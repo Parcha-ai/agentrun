@@ -689,9 +689,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
   const keys = { store, sealKey, env: deps.env, handBack: undefined, signal: undefined };
   // The plane's browser for the claim (plane-browser.ts): its vendors' keys read here, once, and never handed to the run.
+  // A session the run's process opens on it has the profile of the sign-in this runner handed it (runSignIn, below), or
+  // none; its sessions still open at the claim's release end there.
+  const handedSignIns = new Map<string, { readonly ref: string; readonly save: boolean }>();
   let planes: Promise<PlaneBrowsers> | undefined;
-  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim)));
-  const releases: (() => Promise<void> | void)[] = [() => bigs.close()];
+  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim, { redact: cut, signIn: (vendor) => handedSignIns.get(vendor) })));
+  const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.()];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
   const moved = !!source && !!placed && source.id === placed.sourceId && source.project === placed.digest && placed.baselineRevision === run.revisionId;
   const projectGate = moved ? new ProjectHostGate() : undefined;
@@ -868,7 +871,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     runSignIn: async (resolution) => {
       // A sign-in made at the vendor is made on the keys the runner holds for the claim (claimPlanes), never on the run's.
-      return runSignIn(store, sealKey, claim, String(resolution), { vendors: (await claimPlanes()).vendors!, log });
+      const kept = await runSignIn(store, sealKey, claim, String(resolution), { vendors: (await claimPlanes()).vendors!, log });
+      if (kept) handedSignIns.set(kept.provider, { ref: kept.ref, save: kept.save });
+      return kept;
     },
     verifySignIn: (kept, at) => verifyRunSignIn(store, sealKey, claim, kept, Number(at)),
     // None for a held run its model kept from running: nothing can call it, so no credential of it is opened.

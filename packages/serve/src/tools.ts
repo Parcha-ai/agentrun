@@ -577,6 +577,10 @@ const browserTool: ToolEntry = {
         cursor = page.next;
       }
     }, context)) ?? [];
+    // The values the browser's own words and records are cut of, beside the run's cut (host.redact): the secrets its env
+    // holds (runnerSecrets: hostSecrets and every launcher name's value), the plane's browser keys where the runner holds
+    // them in this process (host.planeBrowsers.vendorEnv), and its sign-in's pointer.
+    const heldHere = (): string[] => [...runnerSecrets(host.env), ...runnerSecrets(host.planeBrowsers?.vendorEnv?.() ?? {}), ...(kept ? [kept.ref] : [])];
     // The browser's take as the server reads it: written in order, and none from an earlier process of the run kept.
     const holdWriter = host.store && host.claim ? browserHoldWriter(host.store.settings, host.claim.runId, host.claim.epoch) : undefined;
     const hands = person.personHands({
@@ -584,9 +588,8 @@ const browserTool: ToolEntry = {
       personTime: (what, seconds, options) => spend.personTime(what, seconds, options),
       carry: (tag, seconds) => spend.carry(tag, seconds),
       // The model's words for the person, with every value this run holds cut, whole, before they are cut to their bound:
-      // the run's own cut on the runner (host.redact: the claim's keys too, every tool's, in every form), and the secrets
-      // its env holds (runnerSecrets: hostSecrets and every launcher name's value) with its sign-in's pointer.
-      redact: (text) => redactedAnswer(host.redact(text), [...runnerSecrets(host.env), ...runnerSecrets(host.planeBrowsers?.vendorEnv?.() ?? {}), ...(kept ? [kept.ref] : [])]),
+      // the run's own cut on the runner (host.redact: the claim's keys too, every tool's, in every form), then heldHere.
+      redact: (text) => redactedAnswer(host.redact(text), heldHere()),
       // The Screen tab's ended state, one settings row the server reads per poll (browser-wait-ended.ts); cleared as a
       // session opens (onSessions, below).
       waitEnded: (at, why) => {
@@ -699,7 +702,7 @@ const browserTool: ToolEntry = {
     // vendor's refusal can quote it, as pi-browser's one-saver rule names Kernel's profile.
     // A run handed its agent's sign-in tells the model its browser keeps it (`run`'s description): one with none claims
     // cookies across pages only.
-    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: () => [...runnerSecrets(host.env), ...runnerSecrets(host.planeBrowsers?.vendorEnv?.() ?? {}), ...(kept ? [kept.ref] : [])] }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased });
+    const browser = createBrowserExtension({ provider, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
