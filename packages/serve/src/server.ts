@@ -6069,6 +6069,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "enrollCliLearning": {
         if(!loopbackAddress(req.socket.remoteAddress ?? ""))throw new ApiError("forbidden","CLI learning enrollment must come from the local source machine.");
         const { source_sync, ...body } = await bodyOf(req);
+        // Asked for source sync, the server's refusal of it comes before anything is saved (LocalSources.mayCapture).
+        if (source_sync !== undefined) await localSources.mayCapture();
         const connection = await new CliLearningConnections(store,sdkSecret).enroll(body);
         if (source_sync !== undefined) {
           await localSources.grant(connection.agent_id, source_sync); await sources.sync.grant(connection.agent_id);
@@ -6161,6 +6163,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "connectNative": {
         const { source_sync, ...body } = await bodyOf(req);
+        if (source_sync !== undefined) await localSources.mayCapture();
         const entry=await connectNative(store,body);
         if (source_sync !== undefined) { await localSources.grant(entry.agent.id, source_sync); await sources.sync.grant(entry.agent.id); void sweepLocalSources(); }
         return send(res,200,{agent:agentView(entry,linkOrigin(req),await agentExtra(entry)),native:nativeOf(entry.revision?.body)});

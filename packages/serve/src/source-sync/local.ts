@@ -78,10 +78,16 @@ export interface LocalSourcesOptions {
 export class LocalSources {
   constructor(readonly store: Store, readonly options: LocalSourcesOptions = {}) {}
 
-  private async capture(agentId: string, row?: LocalRecord, freshConsent = false) {
-    // A local source is read on this host as the server's user: only where the server can show it serves no one else.
+  /** Refuses (403, ApiError) where this server may not read a local source: a local source is read on this host as the
+   *  server's user, only where the server can show it serves no one else (servesOthersRefusal, on its facts now). Every
+   *  capture asks; a route that saves a connection asking for source sync asks first, so a refusal saves nothing. */
+  async mayCapture(): Promise<void> {
     const servesOthers = await servesOthersRefusal(this.options.serverFacts);
     if (servesOthers !== undefined) throw denied(`${LOCAL_SOURCE_SERVES_OTHERS} ${servesOthers.byEnv ? "This server's environment says it serves others" : "This server can't show that it serves no one else"}: ${servesOthers.why}.`);
+  }
+
+  private async capture(agentId: string, row?: LocalRecord, freshConsent = false) {
+    await this.mayCapture();
     const entry = await getAgent(this.store, agentId);
     if (!entry?.revision || entry.agent.archivedAt || entry.agent.purgedAt || entry.agent.externalRef) throw denied();
     const moved = sourceSyncOf(entry.revision.body), source = await this.store.settings.get(sourceKey(agentId)) as SourceRecord | undefined;
