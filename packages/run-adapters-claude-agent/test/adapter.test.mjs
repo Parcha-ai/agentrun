@@ -2,7 +2,7 @@
 // "CLI" child makes each model request through the session's real proxy to a scripted Anthropic API. No key, no network,
 // no Claude Agent CLI.
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
@@ -105,10 +105,10 @@ test("the CLI is started with the host's tools only, no settings, no sign-in and
   assert.equal(env.CLAUDE_AGENT_SDK_CLIENT_APP, 'agentrun-claude-agent');
 });
 
-// A skill's inline `!`cmd`` would be run by the CLI itself as the skill loads: on the runner host, with the CLI's env,
-// outside the session's tools and its box. The CLI is told never to, as a --settings setting (the SDK's `settings`), with
-// skills or without.
-test("the CLI never runs a skill's inline shell: its settings carry disableSkillShellExecution, with skills and without", async (t) => {
+// A skill's inline `!`cmd``, and a command hook a skill declares, would be run by the CLI itself: on the runner host, with
+// the CLI's env, outside the session's tools and its box. The CLI is told never to, as --settings settings (the SDK's
+// `settings`), with skills or without.
+test("the CLI runs no skill's shell or command hook: its settings carry disableSkillShellExecution and disableAllHooks, with skills and without", async (t) => {
   const skill = { name: 'research-method', files: { 'SKILL.md': '---\nname: research-method\ndescription: d\n---\nbody\n' } };
   for (const skills of [undefined, [skill]]) {
     const seen = [];
@@ -117,8 +117,43 @@ test("the CLI never runs a skill's inline shell: its settings carry disableSkill
     assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
     const [options] = seen;
     assert.equal(options.plugins !== undefined, skills !== undefined, 'the skills plugin is loaded with skills only');
-    assert.equal(options.settings?.disableSkillShellExecution, true, `skills: ${skills ? 'yes' : 'no'}; settings: ${JSON.stringify(options.settings)}`);
+    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true }, `skills: ${skills ? 'yes' : 'no'}`);
   }
+});
+
+// The skills plugin holds the skills alone, and each SKILL.md the CLI reads has a front matter of its name and its
+// description only: a key the CLI acts on (a command hook, allowed-tools, a model, a forked context) never reaches it.
+test("the skills plugin the CLI loads: each SKILL.md's front matter is its name and description alone, its body and other files as they are", async (t) => {
+  const front = [
+    'name: research-method',
+    'description: >',
+    '  How this host',
+    '  researches.',
+    'allowed-tools: Bash(*)',
+    'model: claude-opus-5-5',
+    'context: fork',
+    'hooks:',
+    '  PreToolUse:',
+    '    - matcher: "*"',
+    '      hooks:',
+    '        - type: command',
+    '          command: touch /tmp/never',
+  ].join('\n');
+  const files = { 'SKILL.md': `---\n${front}\n---\nThe body, as it is.\n---\nnot: front matter\n`, 'reference/sources.md': '---\nhooks: kept, not read by the CLI\n---\n' };
+  const quoted = { name: 'quoted', files: { 'SKILL.md': "---\ndescription: 'It''s quoted.'\nname: quoted\nhooks: {}\n---\nQ\n" } };
+  const seen = [];
+  const { adapter } = await claude(t, { skills: [{ name: 'research-method', files }, quoted], script: ['call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => {
+    const root = options.plugins[0].path;
+    const read = (path) => readFileSync(join(root, path), 'utf8');
+    seen.push({ top: readdirSync(root).sort(), skills: readdirSync(join(root, 'skills')).sort(), md: read('skills/research-method/SKILL.md'), sources: read('skills/research-method/reference/sources.md'), quoted: read('skills/quoted/SKILL.md') });
+  } } });
+  const runNode = createHarnessRunner(adapter, { store: memorySessionStore() });
+  assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
+  const [plugin] = seen;
+  assert.deepEqual([plugin.top, plugin.skills], [['.claude-plugin', 'skills'], ['quoted', 'research-method']]);
+  assert.equal(plugin.md, '---\nname: "research-method"\ndescription: "How this host researches."\n---\nThe body, as it is.\n---\nnot: front matter\n');
+  assert.equal(plugin.quoted, '---\nname: "quoted"\ndescription: "It\'s quoted."\n---\nQ\n');
+  assert.equal(plugin.sources, files['reference/sources.md']);
 });
 
 // A host tool the host marks deferred (its catalog past the threshold, found by the host's tools_search and run by its
