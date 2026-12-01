@@ -151,6 +151,8 @@ If that check returns Not Found, run `~/.agentrun/bin/agentrun server capabiliti
 login. Its `source_deployment.workspace_id`, when present, identifies the workspace verified by that authenticated
 request; a bare capabilities response without a workspace does not verify sign-in. If accepted, tell the person
 that a saved login is being reused and name its server and workspace.
+Require that workspace to match the one whose funding was confirmed; resolve a mismatch before preparing or
+uploading the agent, using device sign-in for the selected workspace if needed.
 If no working login exists, run `~/.agentrun/bin/agentrun login --to "$BASE"`, open the device sign-in page and wait
 for the person to approve it for the same funded workspace, then repeat the supported login check above. A successful health check is not a login. If the server does
 not report the workspace, confirm it in the person's signed-in Console before uploading; never infer it from a
