@@ -18,16 +18,16 @@ Use `--agent NAME` for a discovered Claude named agent. Use `--data DIR` for ano
 
 For an agent your backend or terminal already runs, use [metadata observation](../connector/README.md#observe-agents-that-already-run-elsewhere). The OSS server accepts the existing hosted CLI/Collector protocol. It shows observed sessions without creating runnable copies of the agent. The following remote execution path is for jobs AgentRun starts.
 
-The existing Python AgentRun CLI is bundled in `connector/`, with an opt-in `remote` command. Install it and the Node runtime from the same reviewed build as the server. Older released observation-only launchers do not provide remote native execution. From a built source checkout, use `uv tool install ./connector`; its `agentrun` command accepts `remote discover`, `remote connect`, `remote worker`, `remote status` and `remote disconnect`. `python -m agentrun_cli` in that installed environment avoids a command-name collision with the Node management CLI.
+The Python AgentRun connector is in `connector/`, with an opt-in `remote` command. It is the PyPI package `parcha-agentrun-connector`, and its command is `agentrun-connector` (or `python -m agentrun_connector`), separate from the Node management CLI's `agentrun`. The PyPI package `agentrun-cli` is a different company's product, not this project. For remote execution, install the connector and the Node runtime from the same reviewed build as the server: from a built source checkout, `uv tool install ./connector`. Its `agentrun-connector remote` command accepts `discover`, `connect`, `worker`, `status` and `disconnect`.
 
-1. On the source machine, run `agentrun remote discover --project /absolute/project --runtime claude-code` or `codex`. Only the selected project is discovered; past sessions are not read.
+1. On the source machine, run `agentrun-connector remote discover --project /absolute/project --runtime claude-code` or `codex`. Only the selected project is discovered; past sessions are not read.
 2. In the destination console, open **Connect agent → Another machine**, select **Live agent**, and create a one-use connection code. Enter it into the CLI's secure prompt, never a command argument or coding-agent prompt. Choose **History only** or **Both** only when that transfer is wanted; the default code does not grant history upload.
-3. Run `agentrun remote connect --origin https://console.example.com --project /absolute/project --runtime claude-code`, using the intended server's origin. `--selector-kind agent --selector-name NAME` selects a Claude named agent; `--selector-kind profile --selector-name NAME` selects a Codex profile. Connection imports exactly that source-bound setup and starts the worker, without starting a model task.
+3. Run `agentrun-connector remote connect --origin https://console.example.com --project /absolute/project --runtime claude-code`, using the intended server's origin. `--selector-kind agent --selector-name NAME` selects a Claude named agent; `--selector-kind profile --selector-name NAME` selects a Codex profile. Connection imports exactly that source-bound setup and starts the worker, without starting a model task.
 4. Verify the source worker is online and open its imported agent. Turn Self-improving On when wanted, then start a normal AgentRun job.
 
 The CLI finds `agentrun-serve remote-bridge` from the matching Node installation. For a source checkout, pass `--bridge /path/to/checkout/packages/serve/dist/native/remote-worker-bridge.js`. Use a private `--state-dir` per connection; `--no-start` registers without starting observation/execution. An approved unattended connection can use `--credential-file /private/enrollment.json`: an owner-only file with `origin` and the one-use code in `api_key`. The broad server API token stays off the source machine. Only a restricted connector credential is retained after enrollment.
 
-`agentrun remote worker --state-dir /private/connector --foreground` owns the worker in a terminal. A persistent service is optional and must be explicitly installed by the source operator. `remote disconnect` or the console's Revoke action prevents future work and stops the worker on its next poll. Loss of a command lease closes native execution; an interrupted dispatch is recorded as uncertain and never automatically replayed. The source worker makes outbound HTTPS requests only, with no public inbound listener.
+`agentrun-connector remote worker --state-dir /private/connector --foreground` owns the worker in a terminal. A persistent service is optional and must be explicitly installed by the source operator. `remote disconnect` or the console's Revoke action prevents future work and stops the worker on its next poll. Loss of a command lease closes native execution; an interrupted dispatch is recorded as uncertain and never automatically replayed. The source worker makes outbound HTTPS requests only, with no public inbound listener.
 
 Import here means an ordinary agent/revision referencing the selected source setup. Its configuration, skills, MCP, hooks and sign-in stay on that machine. Run prompts, results, tool activity, usage and an immutable standing-instruction snapshot are sent to the destination for the approved runs and learning. The server cannot select another source path, executable or environment through the worker protocol. The original source permissions remain authoritative. Metadata observation uses the existing observer protocol on both hosted and OSS servers.
 
@@ -36,20 +36,20 @@ Import here means an ordinary agent/revision referencing the selected source set
 The same Connect agent skill can import completed Claude Code or Codex sessions from another machine. First preview one exact project and runtime on the source; nothing is uploaded:
 
 ```sh
-agentrun remote history-preview --project /absolute/project --runtime codex
+agentrun-connector remote history-preview --project /absolute/project --runtime codex
 ```
 
 Review the selected destination and candidate session counts. Export can skip oversized or unsettled content after this metadata preview. The destination owner must create a code with **History only** or **Both** access, and the source operator must explicitly choose the matching flag:
 
 ```sh
 # Historical records only; no executing worker or self-improvement.
-agentrun remote connect --origin https://console.example.com --project /absolute/project --runtime codex --history-only
+agentrun-connector remote connect --origin https://console.example.com --project /absolute/project --runtime codex --history-only
 
 # A live project connection plus its completed session history.
-agentrun remote connect --origin https://console.example.com --project /absolute/project --runtime codex --history
+agentrun-connector remote connect --origin https://console.example.com --project /absolute/project --runtime codex --history
 ```
 
-Use only the selected command. History-only needs no native sign-in or model call. It cannot become runnable without a new owner enrollment. Completed sessions are imported as ordinary historical run records with source provenance, without executing them or using them as learning. Recent sessions (last ten minutes) and child sessions are skipped. `agentrun remote import-history --state-dir /private/connector` imports newly eligible sessions for the same approved target; repeated uploads skip duplicates. This is an explicit import, not continuous transcript collection or attachment to a conversation in progress.
+Use only the selected command. History-only needs no native sign-in or model call. It cannot become runnable without a new owner enrollment. Completed sessions are imported as ordinary historical run records with source provenance, without executing them or using them as learning. Recent sessions (last ten minutes) and child sessions are skipped. `agentrun-connector remote import-history --state-dir /private/connector` imports newly eligible sessions for the same approved target; repeated uploads skip duplicates. This is an explicit import, not continuous transcript collection or attachment to a conversation in progress.
 
 History is scoped to the selected project/runtime. Native logs cannot reliably attribute sessions to a named Claude agent or Codex profile, so history flags reject those selectors. Connect a named setup separately and use a project-level history-only connection when both are needed. Local-store import remains available for local Claude Code, Codex, pi and Cursor CLI histories; follow the skill's maintenance-window instructions before taking ownership of a running server's store.
 

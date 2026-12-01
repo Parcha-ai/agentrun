@@ -223,7 +223,7 @@ def configure(state):
                 f"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:{port}/v1/logs",
                 "OTEL_LOG_USER_PROMPTS=0", "OTEL_LOG_TOOL_DETAILS=0", ""]))
             files.append(str(directory / "claude.env"))
-            hook_command = shlex.join([sys.executable, "-I", "-m", "agentrun_cli", "hook"])
+            hook_command = shlex.join([sys.executable, "-I", "-m", "agentrun_connector", "hook"])
             hooks = {"hooks": {event: [{"hooks": [{"type": "command", "command": hook_command, "timeout": 2}]}]
                                for event in ["UserPromptSubmit", "Stop", "SessionEnd"]}}
             hooks["hooks"]["Notification"] = [{"matcher": "permission_prompt|elicitation_dialog",
