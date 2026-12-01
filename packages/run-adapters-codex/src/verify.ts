@@ -1,11 +1,11 @@
 // The installed Codex checked against the pins (src/versions.ts) before anything runs, with the typed errors a host maps
 // to a run's failure line. Written for AgentRun.
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { env } from "node:process";
 import { type BinaryProbe, checkedOnce, checkedOnceAsync } from "@parcha/agentrun-kernel/host";
 import { codexTarget, findCodex } from "./binary.js";
-import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from "./versions.js";
+import { CODE_MODE_HOST_SHA256, CODEX_BINARY_SHA256, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from "./versions.js";
 
 export interface CodexPins {
   /** The release `codex --version` must report. */
@@ -14,16 +14,31 @@ export interface CodexPins {
   sha256?: string;
   /** The platform package's version (`<version>-<platform>`), when the binary came from one. */
   packageVersion?: string;
+  /** The code-mode host's sha256 (CODE_MODE_HOST_SHA256), wherever Codex finds it (codeModeHostOf); unchecked when
+   *  undefined. */
+  hostSha256?: string;
 }
 
 /** The pins for this platform's binary. */
 export function codexPins(target = codexTarget()): CodexPins {
-  return { version: CODEX_VERSION, sha256: target ? CODEX_BINARY_SHA256[target.target] : undefined, packageVersion: target ? `${CODEX_VERSION}-${target.pkg}` : undefined };
+  return { version: CODEX_VERSION, sha256: target ? CODEX_BINARY_SHA256[target.target] : undefined, packageVersion: target ? `${CODEX_VERSION}-${target.pkg}` : undefined, hostSha256: target ? CODE_MODE_HOST_SHA256[target.target] : undefined };
+}
+
+/** The code-mode host Codex at `codex` runs, as Codex finds it (codex-rs install-context, code_mode_host_program): its
+ *  package's `codex-resources/codex-code-mode-host` when that is a file, else `codex-code-mode-host` beside it. */
+export function codeModeHostOf(codex: string): string {
+  const resources = join(dirname(dirname(codex)), "codex-resources", "codex-code-mode-host");
+  try {
+    if (statSync(resources).isFile()) return resources;
+  } catch {
+    // none there: the one beside Codex
+  }
+  return join(dirname(codex), "codex-code-mode-host");
 }
 
 /**
  * The binary at `found.path` checked against `pins`, in order: the platform package's version, the binary's sha256,
- * then the version it reports. Returns the path, or the typed error (not thrown) naming the pin, what was expected and
+ * its code-mode host's sha256 (codeModeHostOf), then the version it reports. Returns the path, or the typed error (not thrown) naming the pin, what was expected and
  * what was found. No path, or a binary that cannot be read or run, is `CodexNotInstalled`. The path is made absolute
  * first, from this process's working directory, and that is the one checked and returned: a session starts the binary
  * from its own directory, where a relative `CODEX_BIN` names nothing. The sha256 is read a chunk at a time, never the
@@ -66,6 +81,16 @@ function* checkBinary(path: string, pins: CodexPins): Generator<BinaryProbe, { p
       return new CodexNotInstalled(`${path} could not be read: ${String((error as Error)?.message ?? error).slice(0, 120)}`);
     }
     if (sha256 !== pins.sha256) return new CodexPinMismatch("binary_sha256", pins.sha256, sha256, path);
+  }
+  if (pins.hostSha256) {
+    const host = codeModeHostOf(path);
+    let sha256: string;
+    try {
+      sha256 = yield { kind: "sha256", path: host };
+    } catch (error) {
+      return new CodexNotInstalled(`its code-mode host ${host} could not be read: ${String((error as Error)?.message ?? error).slice(0, 120)}`);
+    }
+    if (sha256 !== pins.hostSha256) return new CodexPinMismatch("code_mode_host_sha256", pins.hostSha256, sha256, host);
   }
   let reported: string;
   try {

@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { CODEX_BINARY_SHA256, CODEX_NPM_INTEGRITY, CODEX_VERSION } from "@parcha/agentrun-harness-codex";
 import { installDirOf, installMarkOf } from "../dist/harness-install.js";
 import { codexTarget, findCodex } from "../../run-adapters-codex/dist/binary.js";
-import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
+import { codeModeHostOf, verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { agent, follow, scratch, serve } from "./support.mjs";
 import { descendants, fakeNpmRegistry, npmOn, npmTarball, until } from "./fake-npm.mjs";
@@ -55,6 +55,9 @@ after(() => rmSync(made, { recursive: true, force: true }));
 const launcher = (version) => ({ name: CODEX, version, bin: { codex: "bin/codex.js" }, optionalDependencies: { [PLATFORM]: `npm:${CODEX}@${version}-${TARGET?.pkg}` } });
 const platformManifest = { name: CODEX, version: `${PIN}-${TARGET?.pkg}`, os: [process.platform], cpu: [process.arch] };
 const STUB = "#!/bin/sh\necho codex-cli 0.164.0\n";
+/** The pinned binary's code-mode host beside it, as the published package has it (the adapter checks its sha256 too):
+ *  this checkout's, put in whole. A stub binary gets none. */
+const hostBeside = (binary) => typeof binary === "string" ? {} : { [`vendor/${TARGET.target}/bin/codex-code-mode-host`]: { link: codeModeHostOf(binary.link) } };
 const packageSets = new Map();
 const packagesWith = (binary) => {
   if (!TARGET) return {};
@@ -66,7 +69,7 @@ const packagesWith = (binary) => {
         versions: {
           [PIN]: { manifest: launcher(PIN), ...npmTarball(made, `${key}-${CODEX}-${PIN}`, { "package.json": JSON.stringify(launcher(PIN)), "bin/codex.js": "#!/usr/bin/env node\n" }) },
           [LATER]: { manifest: launcher(LATER), file: join(made, "missing.tgz"), integrity: "sha512-AAAA" },
-          [`${PIN}-${TARGET.pkg}`]: { manifest: platformManifest, ...npmTarball(made, `${key}-${CODEX}-${PIN}-${TARGET.pkg}`, { "package.json": JSON.stringify(platformManifest), [`vendor/${TARGET.target}/bin/codex`]: binary }) },
+          [`${PIN}-${TARGET.pkg}`]: { manifest: platformManifest, ...npmTarball(made, `${key}-${CODEX}-${PIN}-${TARGET.pkg}`, { "package.json": JSON.stringify(platformManifest), [`vendor/${TARGET.target}/bin/codex`]: binary, ...hostBeside(binary) }) },
         },
       },
     });

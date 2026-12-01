@@ -12,7 +12,7 @@ import { localMachine } from '../dist/host/machine.js';
 import { CODEX_ROUTES, gatewayHandler } from '../dist/host/process.js';
 import { codexPins, verifyCodex, verifyCodexBinary, verifyCodexBinaryAsync } from '../dist/verify.js';
 import { lockedEntry, readLock } from '../../../scripts/pnpm-lock.mjs';
-import { CODEX_BINARY_SHA256, CODEX_NPM_INTEGRITY, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from '../dist/versions.js';
+import { CODE_MODE_HOST_SHA256, CODEX_BINARY_SHA256, CODEX_NPM_INTEGRITY, CODEX_VERSION, CodexNotInstalled, CodexPinMismatch } from '../dist/versions.js';
 
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-pins-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -31,7 +31,7 @@ test('the pin is Codex 0.164.0, with a binary sha256 for every target the lookup
   for (const [platform, arch] of [['linux', 'x64'], ['linux', 'arm64'], ['darwin', 'x64'], ['darwin', 'arm64']]) {
     const target = codexTarget(platform, arch);
     assert.match(CODEX_BINARY_SHA256[target.target] ?? '', /^[0-9a-f]{64}$/, target.target);
-    assert.deepEqual(codexPins(target), { version: '0.164.0', sha256: CODEX_BINARY_SHA256[target.target], packageVersion: `0.164.0-${target.pkg}` });
+    assert.deepEqual(codexPins(target), { version: '0.164.0', sha256: CODEX_BINARY_SHA256[target.target], packageVersion: `0.164.0-${target.pkg}`, hostSha256: CODE_MODE_HOST_SHA256[target.target] });
   }
 });
 
