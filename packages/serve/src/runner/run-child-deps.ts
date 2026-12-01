@@ -5,7 +5,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { recordedClient } from "../computer-calls.js";
 import { heldInstall, type HeldComputerAsk, type Held } from "./held.js";
 import type { ComputeLedger } from "../compute-cost.js";
-import { roomPart } from "../paid-calls.js";
+import { roomPart, timePause } from "../paid-calls.js";
 import type { Claim, Journal } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
 import type { Channel } from "./run-channel.js";
@@ -138,7 +138,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     const paid = ledger?.paid;
     const ask: HeldComputerAsk = {
       hadComputer: given.hadComputer as () => Promise<boolean>,
-      ...(paid ? { compute: { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options), ...roomPart(paid) }, ...(ledger.pause ? { pause: ledger.pause } : {}), judged: () => ledger.judged?.() ?? Promise.resolve() } } : {}),
+      ...(paid ? { compute: { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options), ...roomPart(paid) }, ...(ledger.pause ? { pause: timePause(ledger.pause) } : {}), judged: () => ledger.judged?.() ?? Promise.resolve() } } : {}),
       ...(typeof given.stopRun === "function" ? { stopRun: given.stopRun as HeldComputerAsk["stopRun"] } : {}),
       ...(typeof given.turnedOff === "string" ? { turnedOff: given.turnedOff } : {}),
       ...(given.signal instanceof AbortSignal ? { signal: given.signal } : {}),

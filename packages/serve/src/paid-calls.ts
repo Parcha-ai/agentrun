@@ -33,8 +33,13 @@ export type Ledger = {
    *  A refusal for good (stopRun) ends the run there instead. */
   pause?: (refusal: LedgerRefusal) => Promise<void>;
 };
-/** A cap refusal as the run's pause reads it: its words, and for room its figures. */
-export type LedgerRefusal = Refusal;
+/** A cap refusal as the run's pause reads it: its words, for room its figures, and its cause where the step refused was
+ *  `time`: the next stretch of a machine that bills while it runs (a computer's, a browser session's reserve), whatever
+ *  the run asks next, so the run's tool calls in flight are cut and it parks now (adapter-loop.ts). Absent: a step refused
+ *  before it ran (a call's request), and the run parks at its next model request. */
+export type LedgerRefusal = Refusal & { readonly cause?: "time" };
+/** `pause` as a time hold's ledger takes it (a computer's meter, a browser's spend): each refusal said with cause `time`. */
+export const timePause = (pause: (refusal: LedgerRefusal) => Promise<void>) => (refusal: Refusal): Promise<void> => pause({ ...refusal, cause: "time" });
 /** `error`, a refusal of the run's one ledger, as its pause takes it: the cap's refusal for room (a raise would send
  *  the step) with its figures; undefined for anything else (a refusal for good, a hold that could not be kept). */
 const roomOf = (error: unknown): LedgerRefusal | undefined => {

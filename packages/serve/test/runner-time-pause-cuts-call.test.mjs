@@ -3,10 +3,11 @@
 // money right then. Its computer goes with that park, nothing kept. Before, the pause was only recorded, and the run
 // parked at its next model request, after the command's own timeout.
 //
-// Through the runner, the pi spec and the adapter loop as they really run, with a sandbox on Daytona standing in for its
-// vendor. Its bash runs until it is signalled, and its model is a loopback gateway. The run's limits are a $1 Daytona
-// allowance, and only that, so its cap is $1. Daytona's vCPU is priced at $0.001 a second: the sandbox's two cost $0.002 a
-// second, $0.60 a stretch. The meter's clock and its stretches are the test's (computerForClaim's now, compute.every): the
+// Through the runner, the pi spec and the adapter loop as they really run, with a desktop on Daytona (which has a shell)
+// from a stand-in for its vendor. The command is a script's computer.shell.run: it runs until its call is aborted, as
+// computerd's exec.run does, and the model is a loopback gateway. The run's limits are a $1 Daytona allowance, and only
+// that, so its cap is $1. Daytona's vCPU is priced at $0.001 a second: the desktop's two cost $0.002 a second, $0.60 a
+// stretch. The meter's clock and its stretches are the test's (computerForClaim's now, compute.every): the
 // command runs for 10 minutes on that clock, never in a sleep.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -39,10 +40,10 @@ const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
 after(closeOpenSessions);
 
-/** Daytona's vCPU at $0.001 a second: the sandbox's two are $0.002 a second. */
+/** Daytona's vCPU at $0.001 a second: the desktop's two are $0.002 a second. */
 const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.001" };
 const RATE = 0.002;
-/** A stretch of the meter's clock (compute-cost.ts COMPUTE_STRETCH_S, in ms): $0.60 of the sandbox's time. */
+/** A stretch of the meter's clock (compute-cost.ts COMPUTE_STRETCH_S, in ms): $0.60 of the desktop's time. */
 const STRETCH_MS = 300_000;
 /** The command's own length on the meter's clock: 10 minutes. */
 const COMMAND_MS = 600_000;
@@ -131,7 +132,7 @@ function daytona(dir) {
   return { provider, held, released, cut, started };
 }
 
-/** run-1 on a Daytona sandbox under a $1 Daytona allowance, its model asking for a 10-minute command and then saying
+/** run-1 on a Daytona desktop under a $1 Daytona allowance, its model asking for a 10-minute command and then saying
  *  done. Once the command runs, the meter's clock passes one stretch: the stretch it ran is booked, and the next one,
  *  which the allowance can't hold, is refused. Its row once it rests (or once `restMs` passed), the vendor, the
  *  pauses and the interval. */
@@ -172,8 +173,14 @@ async function longCommandRun(t, { restMs = 30_000 } = {}) {
   const createLoop = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) });
   runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
   await Promise.race([vendor.started, until(async () => ["ended", "failed", "stopped", "parked"].includes((await server.runs.get(RUN)).state), "the command starts", 60_000).then(async () => { const row = await server.runs.get(RUN); const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx); assert.fail(`the run rested before its command started: ${JSON.stringify(row)} ${JSON.stringify(records.entries.filter((e) => /tool|result/i.test(e.kind) || /bash/.test(JSON.stringify(e.data ?? "").slice(0, 2000))).map((e) => [e.kind, JSON.stringify(e.data).slice(0, 600)]))}`); })]);
-  // The command runs: one stretch passes on the meter's clock, the stretch's tick booking it and asking for the next.
-  clock.pass(STRETCH_MS);
+  // The command runs: stretches pass on the meter's clock, each tick booking what ran and asking for the next, until the
+  // allowance refuses one, at most the command's 10 minutes.
+  let passed = 0;
+  while (paused.length === 0 && passed < COMMAND_MS) {
+    clock.pass(STRETCH_MS);
+    passed += STRETCH_MS;
+    await within(async () => paused.length > 0 || (await interval())?.bookedMs >= passed, 15_000);
+  }
   await within(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null;
@@ -181,7 +188,7 @@ async function longCommandRun(t, { restMs = 30_000 } = {}) {
   return { server, store, vendor, paused, row: await server.runs.get(RUN), interval: await interval() };
 }
 
-/** What the run's journal booked of the sandbox's time, in USD: its compute steps' settled charges (no hold-only step). */
+/** What the run's journal booked of the desktop's time, in USD: its compute steps' settled charges (no hold-only step). */
 async function bookedComputeUsd(server, row) {
   const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
   const requests = records.entries.filter((entry) => entry.kind === "runner.request" && entry.data?.tool === "compute" && entry.data.hold !== true);
@@ -189,7 +196,7 @@ async function bookedComputeUsd(server, row) {
   return requests.reduce((sum, request) => sum + (turns.find((turn) => turn.data?.turn === request.data.turn)?.data?.usd ?? 0), 0);
 }
 
-test("a 10-minute shell command on a $1 Daytona allowance stops within one tick of $1, with no kept row: the refused stretch cuts the command and parks the run for money, its sandbox deleted", { timeout: 120_000 }, async (t) => {
+test("a 10-minute shell command on a $1 Daytona allowance stops within one tick of $1, with no kept row: the refused stretch cuts the command and parks the run for money, its desktop deleted", { timeout: 120_000 }, async (t) => {
   const { server, vendor, paused, row, interval } = await longCommandRun(t);
   assert.equal(paused.length, 1, `the allowance refused the next stretch once: ${JSON.stringify(paused)}`);
   assert.equal(paused[0].code, "spend_cap_reached");
@@ -197,12 +204,12 @@ test("a 10-minute shell command on a $1 Daytona allowance stops within one tick 
   assert.ok(vendor.cut.length === 1 && vendor.cut[0].endsWith(`sleep ${COMMAND_MS / 1000}`), `the command in flight was cut at the refused tick: ${JSON.stringify(vendor.cut)}`);
   assert.equal(row.state, "parked", `the run parked at the refused tick, its command cut: ${JSON.stringify(row)}`);
   assert.equal(row.runner, null);
-  // A park for money keeps nothing: no kept row, the sandbox deleted at the park.
+  // A park for money keeps nothing: no kept row, the desktop deleted at the park.
   assert.equal(await server.settings.get(keptKeyOf(RUN)), undefined, "no kept row");
-  assert.deepEqual(vendor.released.filter(([, how]) => how === "delete").map(([id]) => id), ["sb1"], `the sandbox deleted at the park: ${JSON.stringify(vendor.released)}`);
-  assert.equal(vendor.held.size, 0, "Daytona holds none of the run's sandboxes");
+  assert.deepEqual(vendor.released.filter(([, how]) => how === "delete").map(([id]) => id), ["sb1"], `the desktop deleted at the park: ${JSON.stringify(vendor.released)}`);
+  assert.equal(vendor.held.size, 0, "Daytona holds none of the run's desktops");
   // What it ran is booked, within one tick of the allowance's $1: a whole stretch, never past $1.
   const usd = await bookedComputeUsd(server, row);
   assert.ok(usd <= 1 + 1e-9 && usd >= 1 - RATE * (STRETCH_MS / 1000) - 1e-9, `booked within one tick of $1: ${usd}`);
-  assert.ok(interval?.bookedMs >= STRETCH_MS && interval.bookedMs < COMMAND_MS, `the sandbox's time booked up to the cut, never the command's 10 minutes: ${interval?.bookedMs} ms`);
+  assert.ok(interval?.bookedMs >= STRETCH_MS && interval.bookedMs < COMMAND_MS, `the desktop's time booked up to the cut, never the command's 10 minutes: ${interval?.bookedMs} ms`);
 });
