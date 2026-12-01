@@ -1188,7 +1188,7 @@ Raise a run's spend cap.
 
 Route: `PATCH /runs/{run_id}`.
 
-- `--max-cost-usd NUMBER` (number, required): The new cap, above the run's current cap.
+- `--max-cost-usd NUMBER` (number): The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
 - `--body-type TYPE` (string): The body's type, one of application/json; any other than JSON is sent as given.
 

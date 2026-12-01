@@ -63,6 +63,7 @@ __all__ = [
     "CancelResult",
     "CancelRunResponse",
     "Capabilities",
+    "CapabilitiesBudgets",
     "CapabilitiesHarnessesItem",
     "CapabilitiesHarnessesItemFreeModelsItem",
     "CapabilitiesHarnessesItemPromises",
@@ -120,6 +121,8 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostLimits",
+    "CostLimitsAllowancesItem",
     "CostPlan",
     "CostTokens",
     "CreateAgentBody",
@@ -176,6 +179,8 @@ __all__ = [
     "CreateTriggerBodySource8AcceptItemWhereItem2",
     "CreateTriggerBodySource8AcceptItemWhereItem3",
     "CreateTriggerBodyTarget1",
+    "CreateTriggerBodyTarget1Limits",
+    "CreateTriggerBodyTarget1LimitsAllowancesItem",
     "CreateTriggerBodyTarget2",
     "CreateTriggerBodyTarget2Input",
     "CreateTriggerResponse",
@@ -216,6 +221,8 @@ __all__ = [
     "CreateTriggerResponseSource8AcceptItemWhereItem2",
     "CreateTriggerResponseSource8AcceptItemWhereItem3",
     "CreateTriggerResponseTarget1",
+    "CreateTriggerResponseTarget1Limits",
+    "CreateTriggerResponseTarget1LimitsAllowancesItem",
     "CreateTriggerResponseTarget2",
     "CreateTriggerResponseTarget2Input",
     "Definition",
@@ -633,6 +640,8 @@ __all__ = [
     "GetTriggerResponseSource8AcceptItemWhereItem2",
     "GetTriggerResponseSource8AcceptItemWhereItem3",
     "GetTriggerResponseTarget1",
+    "GetTriggerResponseTarget1Limits",
+    "GetTriggerResponseTarget1LimitsAllowancesItem",
     "GetTriggerResponseTarget2",
     "GetTriggerResponseTarget2Input",
     "GetUsageResponse",
@@ -897,6 +906,8 @@ __all__ = [
     "ListTriggersResponseTriggersItemSource8AcceptItemWhereItem2",
     "ListTriggersResponseTriggersItemSource8AcceptItemWhereItem3",
     "ListTriggersResponseTriggersItemTarget1",
+    "ListTriggersResponseTriggersItemTarget1Limits",
+    "ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem",
     "ListTriggersResponseTriggersItemTarget2",
     "ListTriggersResponseTriggersItemTarget2Input",
     "ListWebhookDeliveriesResponse",
@@ -977,7 +988,11 @@ __all__ = [
     "PutWorkspaceArchilResponse",
     "PutWorkspaceArchilResponseSecret",
     "RaiseRunCapBody",
+    "RaiseRunCapBodyLimits",
+    "RaiseRunCapBodyLimitsAllowancesItem",
     "RaiseRunCapResponse",
+    "RaiseRunCapResponseLimits",
+    "RaiseRunCapResponseLimitsAllowancesItem",
     "ReadLearningFileResponse",
     "ReceiveHookComposioResponse",
     "ReceiveHookComposioResponseObject11",
@@ -1062,9 +1077,13 @@ __all__ = [
     "RunCreateArchilDisk",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineLimits",
+    "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
     "RunCreateLearning",
     "RunCreateLearningSettings",
+    "RunCreateLimits",
+    "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
     "RunCreateTriggerFiring",
     "RunError",
@@ -1340,6 +1359,8 @@ __all__ = [
     "UpdateTriggerBodySource8AcceptItemWhereItem2",
     "UpdateTriggerBodySource8AcceptItemWhereItem3",
     "UpdateTriggerBodyTarget1",
+    "UpdateTriggerBodyTarget1Limits",
+    "UpdateTriggerBodyTarget1LimitsAllowancesItem",
     "UpdateTriggerBodyTarget2",
     "UpdateTriggerBodyTarget2Input",
     "UpdateTriggerResponse",
@@ -1381,6 +1402,8 @@ __all__ = [
     "UpdateTriggerResponseSource8AcceptItemWhereItem2",
     "UpdateTriggerResponseSource8AcceptItemWhereItem3",
     "UpdateTriggerResponseTarget1",
+    "UpdateTriggerResponseTarget1Limits",
+    "UpdateTriggerResponseTarget1LimitsAllowancesItem",
     "UpdateTriggerResponseTarget2",
     "UpdateTriggerResponseTarget2Input",
     "UploadFileResponse",
@@ -3570,6 +3593,7 @@ class Cost(_CostRequired, total=False):
     upper_bound: Literal[True]
     credits_charged: int
     credits_held: int
+    limits: CostLimits
     unknown: Literal["booking_unread"]
     tokens: CostTokens
     learning_usd: float | None
@@ -3582,6 +3606,20 @@ class Cost(_CostRequired, total=False):
     check_usd: float | None
     share_usd: float | None
     plan: CostPlan
+
+
+class _CostLimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class CostLimits(_CostLimitsRequired, total=False):
+    allowances: list[CostLimitsAllowancesItem]
+
+
+class CostLimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class _CostTokensRequired(TypedDict):
@@ -7960,6 +7998,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    limits: RunCreateInlineLimits
     model_key: str
     keys: dict[str, str]
     mcp_auth: dict[str, RunCreateInlineMcpAuthValue | ComposioRunBinding]
@@ -7978,6 +8017,20 @@ class ExternalRef(TypedDict):
     kind: str
     id: str
     version: str | int
+
+
+class _RunCreateInlineLimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class RunCreateInlineLimits(_RunCreateInlineLimitsRequired, total=False):
+    allowances: list[RunCreateInlineLimitsAllowancesItem]
+
+
+class RunCreateInlineLimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -8378,8 +8431,20 @@ class PauseRunResponse(TypedDict):
     status: RunStatus
 
 
-class RaiseRunCapBody(TypedDict):
+class RaiseRunCapBody(TypedDict, total=False):
     max_cost_usd: float
+    limits: RaiseRunCapBodyLimits
+
+
+class RaiseRunCapBodyLimits(TypedDict, total=False):
+    time_usd: float
+    other_usd: float
+    allowances: list[RaiseRunCapBodyLimitsAllowancesItem]
+
+
+class RaiseRunCapBodyLimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class _RaiseRunCapResponseRequired(TypedDict):
@@ -8391,8 +8456,23 @@ class _RaiseRunCapResponseRequired(TypedDict):
 
 
 class RaiseRunCapResponse(_RaiseRunCapResponseRequired, total=False):
+    limits: RaiseRunCapResponseLimits
     message_id: str
     note: str
+
+
+class _RaiseRunCapResponseLimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class RaiseRunCapResponseLimits(_RaiseRunCapResponseLimitsRequired, total=False):
+    allowances: list[RaiseRunCapResponseLimitsAllowancesItem]
+
+
+class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class ResumeRunResponse(TypedDict):
@@ -8413,6 +8493,7 @@ class RunCreate(_RunCreateRequired, total=False):
     effort: Effort
     max_cost_usd: float
     quote_id: str
+    limits: RunCreateLimits
     model_key: str
     keys: dict[str, str]
     mcp_auth: dict[str, RunCreateMcpAuthValue | ComposioRunBinding]
@@ -8425,6 +8506,20 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     trigger_firing: RunCreateTriggerFiring
+
+
+class _RunCreateLimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class RunCreateLimits(_RunCreateLimitsRequired, total=False):
+    allowances: list[RunCreateLimitsAllowancesItem]
+
+
+class RunCreateLimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -8970,6 +9065,7 @@ class _CapabilitiesRequired(TypedDict):
     features: Features
     regions: list[Region]
     limits: Limits
+    budgets: CapabilitiesBudgets
     learning_model: CapabilitiesLearningModel
     learning: CapabilitiesLearning
     places: CapabilitiesPlaces
@@ -9232,6 +9328,10 @@ class LimitsMaxCostUsd(TypedDict):
 
 
 Usd: TypeAlias = "float"
+
+
+class CapabilitiesBudgets(TypedDict):
+    limits: bool
 
 
 class CapabilitiesLearningModel(TypedDict):
@@ -10730,8 +10830,23 @@ class _CreateTriggerBodyTarget1Required(TypedDict):
 
 
 class CreateTriggerBodyTarget1(_CreateTriggerBodyTarget1Required, total=False):
+    limits: CreateTriggerBodyTarget1Limits
     effort: Effort
     max_cost_usd: float
+
+
+class _CreateTriggerBodyTarget1LimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class CreateTriggerBodyTarget1Limits(_CreateTriggerBodyTarget1LimitsRequired, total=False):
+    allowances: list[CreateTriggerBodyTarget1LimitsAllowancesItem]
+
+
+class CreateTriggerBodyTarget1LimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class CreateTriggerBodyTarget2(TypedDict):
@@ -10958,8 +11073,23 @@ class _CreateTriggerResponseTarget1Required(TypedDict):
 
 
 class CreateTriggerResponseTarget1(_CreateTriggerResponseTarget1Required, total=False):
+    limits: CreateTriggerResponseTarget1Limits
     effort: Effort
     max_cost_usd: float
+
+
+class _CreateTriggerResponseTarget1LimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class CreateTriggerResponseTarget1Limits(_CreateTriggerResponseTarget1LimitsRequired, total=False):
+    allowances: list[CreateTriggerResponseTarget1LimitsAllowancesItem]
+
+
+class CreateTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class CreateTriggerResponseTarget2(TypedDict):
@@ -11305,8 +11435,23 @@ class _GetTriggerResponseTarget1Required(TypedDict):
 
 
 class GetTriggerResponseTarget1(_GetTriggerResponseTarget1Required, total=False):
+    limits: GetTriggerResponseTarget1Limits
     effort: Effort
     max_cost_usd: float
+
+
+class _GetTriggerResponseTarget1LimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class GetTriggerResponseTarget1Limits(_GetTriggerResponseTarget1LimitsRequired, total=False):
+    allowances: list[GetTriggerResponseTarget1LimitsAllowancesItem]
+
+
+class GetTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class GetTriggerResponseTarget2(TypedDict):
@@ -11594,8 +11739,23 @@ class _ListTriggersResponseTriggersItemTarget1Required(TypedDict):
 
 
 class ListTriggersResponseTriggersItemTarget1(_ListTriggersResponseTriggersItemTarget1Required, total=False):
+    limits: ListTriggersResponseTriggersItemTarget1Limits
     effort: Effort
     max_cost_usd: float
+
+
+class _ListTriggersResponseTriggersItemTarget1LimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class ListTriggersResponseTriggersItemTarget1Limits(_ListTriggersResponseTriggersItemTarget1LimitsRequired, total=False):
+    allowances: list[ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem]
+
+
+class ListTriggersResponseTriggersItemTarget1LimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class ListTriggersResponseTriggersItemTarget2(TypedDict):
@@ -11906,8 +12066,23 @@ class _UpdateTriggerBodyTarget1Required(TypedDict):
 
 
 class UpdateTriggerBodyTarget1(_UpdateTriggerBodyTarget1Required, total=False):
+    limits: UpdateTriggerBodyTarget1Limits
     effort: Effort
     max_cost_usd: float
+
+
+class _UpdateTriggerBodyTarget1LimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class UpdateTriggerBodyTarget1Limits(_UpdateTriggerBodyTarget1LimitsRequired, total=False):
+    allowances: list[UpdateTriggerBodyTarget1LimitsAllowancesItem]
+
+
+class UpdateTriggerBodyTarget1LimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class UpdateTriggerBodyTarget2(TypedDict):
@@ -12133,8 +12308,23 @@ class _UpdateTriggerResponseTarget1Required(TypedDict):
 
 
 class UpdateTriggerResponseTarget1(_UpdateTriggerResponseTarget1Required, total=False):
+    limits: UpdateTriggerResponseTarget1Limits
     effort: Effort
     max_cost_usd: float
+
+
+class _UpdateTriggerResponseTarget1LimitsRequired(TypedDict):
+    time_usd: float
+    other_usd: float
+
+
+class UpdateTriggerResponseTarget1Limits(_UpdateTriggerResponseTarget1LimitsRequired, total=False):
+    allowances: list[UpdateTriggerResponseTarget1LimitsAllowancesItem]
+
+
+class UpdateTriggerResponseTarget1LimitsAllowancesItem(TypedDict):
+    provider: str
+    usd: float
 
 
 class UpdateTriggerResponseTarget2(TypedDict):

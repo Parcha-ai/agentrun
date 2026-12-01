@@ -29,6 +29,7 @@ import { BOUND_TOOLS, toolOf } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { MOVE_FIELD } from "./trigger-composio.js";
 import { triggerBodyIssues } from "./triggers.js";
+import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
 import { schemaCheck } from "./answer-json.js";
 import { webFixtureOf } from "./web-fake.js";
@@ -1061,7 +1062,8 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
 export function madeTriggerIssues(made: Json[], now: number, inputSchema?: Json): InputIssue[] {
   const schema = inputSchemaOf(inputSchema);
   return made.flatMap((trigger, i) => {
-    const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now);
+    // A target's allowance names a provider as this process prices it; the apply's POST /triggers checks it again.
+    const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now, () => budgetProviders(process.env));
     const input = isObject(trigger.target) ? trigger.target.input : undefined;
     if (isObject(input)) issues.push(...inputIssues(input, schema, "target.input"));
     return issues.map((issue) => ({ ...issue, field: `triggers.${i}.${issue.field}` }));
