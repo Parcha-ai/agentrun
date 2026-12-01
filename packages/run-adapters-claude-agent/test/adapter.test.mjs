@@ -140,19 +140,30 @@ test("the skills plugin the CLI loads: each SKILL.md's front matter is its name 
     '          command: touch /tmp/never',
   ].join('\n');
   const files = { 'SKILL.md': `---\n${front}\n---\nThe body, as it is.\n---\nnot: front matter\n`, 'reference/sources.md': '---\nhooks: kept, not read by the CLI\n---\n' };
-  const quoted = { name: 'quoted', files: { 'SKILL.md': "---\ndescription: 'It''s quoted.'\nname: quoted\nhooks: {}\n---\nQ\n" } };
+  const skill = (name, front, body = 'B\n') => ({ name, files: { 'SKILL.md': `---\n${front}\n---\n${body}` } });
+  const others = [
+    skill('quoted', "description: 'It''s quoted.'\nname: quoted\nhooks: {}", 'Q\n'),
+    // A block description with a blank line inside: both paragraphs, joined as YAML joins them.
+    skill('folded', 'name: folded\ndescription: >\n  First paragraph\n  wraps.\n\n  When to use it.\nhooks: {}'),
+    skill('literal', 'name: literal\ndescription: |\n  First line\n\n  When to use it.\nmodel: m'),
+    // A front matter that does not parse as YAML: no description, and none of its other keys.
+    skill('unread', 'name: unread\ndescription: [never closed\nhooks: {}'),
+  ];
   const seen = [];
-  const { adapter } = await claude(t, { skills: [{ name: 'research-method', files }, quoted], script: ['call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => {
+  const { adapter } = await claude(t, { skills: [{ name: 'research-method', files }, ...others], script: ['call submit {"value":{"answer":"ok"}}'], sdk: { onQuery: (options) => {
     const root = options.plugins[0].path;
     const read = (path) => readFileSync(join(root, path), 'utf8');
-    seen.push({ top: readdirSync(root).sort(), skills: readdirSync(join(root, 'skills')).sort(), md: read('skills/research-method/SKILL.md'), sources: read('skills/research-method/reference/sources.md'), quoted: read('skills/quoted/SKILL.md') });
+    seen.push({ top: readdirSync(root).sort(), skills: readdirSync(join(root, 'skills')).sort(), md: read('skills/research-method/SKILL.md'), sources: read('skills/research-method/reference/sources.md'), ...Object.fromEntries(others.map(({ name }) => [name, read(`skills/${name}/SKILL.md`)])) });
   } } });
   const runNode = createHarnessRunner(adapter, { store: memorySessionStore() });
   assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
   const [plugin] = seen;
-  assert.deepEqual([plugin.top, plugin.skills], [['.claude-plugin', 'skills'], ['quoted', 'research-method']]);
+  assert.deepEqual([plugin.top, plugin.skills], [['.claude-plugin', 'skills'], ['folded', 'literal', 'quoted', 'research-method', 'unread']]);
   assert.equal(plugin.md, '---\nname: "research-method"\ndescription: "How this host researches."\n---\nThe body, as it is.\n---\nnot: front matter\n');
   assert.equal(plugin.quoted, '---\nname: "quoted"\ndescription: "It\'s quoted."\n---\nQ\n');
+  assert.equal(plugin.folded, '---\nname: "folded"\ndescription: "First paragraph wraps.\\nWhen to use it."\n---\nB\n');
+  assert.equal(plugin.literal, '---\nname: "literal"\ndescription: "First line\\n\\nWhen to use it."\n---\nB\n');
+  assert.equal(plugin.unread, '---\nname: "unread"\ndescription: ""\n---\nB\n');
   assert.equal(plugin.sources, files['reference/sources.md']);
 });
 
