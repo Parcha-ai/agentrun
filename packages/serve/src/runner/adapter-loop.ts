@@ -2151,11 +2151,24 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A paid step that waited on the spec (paidOf) fails with it: nothing was booked.
           specFailed(error);
           if (error instanceof Fenced) return await interrupted("its claim was lost while its MCP credentials were made fresh");
-          if (error instanceof McpClaimRefused) return await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: error.message }, []);
-          if (error instanceof ClaimRefused) return await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: error.message }, []);
+          // A parked run's held keep, which this claim's computer books once the spec is built (so never now): booked on the
+          // run's paid tools under no cap (what the keep ran is owed), before an end written below, so that end's cost holds
+          // it, once by its ref, as a stop with no loop books it (runner.ts endRetried). A failed booking is only logged.
+          const bookKept = async (): Promise<void> => {
+            try {
+              const keep = await deps.keptAtEnd?.();
+              if (!keep) return;
+              const tools = await runCap({ sessions: { keys: () => sessions.keys(), read: (key) => sessions.read(key) }, capUsd: () => undefined, modelOf: () => undefined }).tools(await sessions.open(TOOL_SESSION), flushed);
+              await keep({ admit: (request) => tools.admit(request), settle: (id, usd, options) => tools.settle(id, usd, options) });
+            } catch (booking) {
+              console.warn(`[runner] a parked run's kept time was not booked at its end: ${said(booking)}`);
+            }
+          };
+          if (error instanceof McpClaimRefused) return (await bookKept(), await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: error.message }, []));
+          if (error instanceof ClaimRefused) return (await bookKept(), await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: error.message }, []));
           // A person's stop while the spec was built (it waited on a harness's install): the run ends stopped, in the stop's
           // words, its row taken; the work it waited on goes on for the next run. A stop wins over the build's own failure.
-          if (stopReason?.kind === "command") return await writeEnd(harness, await harness.root(context), gate, stopEnd(stopReason.cancel), [stopReason.commandId]);
+          if (stopReason?.kind === "command") return (await bookKept(), await writeEnd(harness, await harness.root(context), gate, stopEnd(stopReason.cancel), [stopReason.commandId]));
           // A spec that failed after a phase made the run's root (its computer's image build failed): the end goes on that
           // root with why (said: cut of every secret the runner holds), as run()'s catch writes it once the session's root
           // is known, so the timeline keeps the phase row and reads the failure after it. Every phase said before the
