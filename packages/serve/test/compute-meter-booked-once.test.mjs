@@ -13,15 +13,21 @@ const settle = async () => {
   for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
 };
 
-/** A ledger with no cap that books each ref once: a ref booked already is answered `booked`, as the run's paid steps do. */
-function onceLedger() {
+/** A ledger with no cap that books each ref once: a ref booked already is answered `booked`, as the run's paid steps do.
+ *  `failOnce`: the first step of that resource (its tag) is not written. */
+function onceLedger({ failOnce } = {}) {
   const refs = new Set();
+  let failed = false;
   const booked = [];
   return {
     booked,
     ledger: {
       paid: {
         admit: async (request) => {
+          if (request.tag === failOnce && !failed) {
+            failed = true;
+            throw new Error("the ledger could not be written");
+          }
           if (request.ref !== undefined) {
             if (refs.has(request.ref)) return { id: request.id, heldUsd: 0, booked: true };
             refs.add(request.ref);
@@ -51,4 +57,22 @@ test("the same stretch booked from two paths moves the computer's booked time on
   await first.stop("daytona", "sb-1");
   await second.stop("daytona", "sb-1");
   assert.deepEqual(moved, [["daytona", "sb-1", COMPUTE_STRETCH_S * 1000]], `its booked time moved once: ${JSON.stringify(moved)}`);
+});
+
+test("a stretch one path booked in part (a resource's step not written) moves its booked time once the other path books the rest", async () => {
+  let at = 1_000_000;
+  const clock = { now: () => at, every: () => () => {} };
+  const { ledger } = onceLedger({ failOnce: "memory" });
+  const moved = [];
+  const meterOf = () => computeMeter({ env: ENV, ledger, now: clock.now, every: clock.every, log: () => {}, booked: async (provider, id, ms) => void moved.push([provider, id, ms]) });
+  const first = meterOf();
+  const second = meterOf();
+  first.start("daytona", "sb-2", FIGURES);
+  second.start("daytona", "sb-2", FIGURES);
+  await settle();
+  at += COMPUTE_STRETCH_S * 1000;
+  await first.stop("daytona", "sb-2");
+  assert.deepEqual(moved, [], "its memory step not written: no time moved");
+  await second.stop("daytona", "sb-2");
+  assert.deepEqual(moved, [["daytona", "sb-2", COMPUTE_STRETCH_S * 1000]], `moved once the rest landed: ${JSON.stringify(moved)}`);
 });
