@@ -98,7 +98,8 @@ async function heldRun(t) {
     /** How many writes the runner has pulled in pieces. */
     pieced: () => pieced,
     async attach() {
-      const attachable = { id: "c1", client: computer.client, readBack: async () => ({ ok: true, value: readBackOf(await ws.mountSpec(), EPOCH) }) };
+      // The computer's read-back of the run's folder, which never holds the token (the run's process can't ask for one).
+      const attachable = { id: "c1", client: computer.client, readBack: async () => ({ ok: true, value: readBackOf({ kind: "archil", disk: disk.id, region: DISK.region, folder: ROOT }, EPOCH) }) };
       const attached = await ws.attach(attachable, { readBackOf: (spec, epoch) => readBackOf(spec, epoch), epoch: EPOCH });
       disk.delegate(ROOT);
       return attached;

@@ -1468,8 +1468,12 @@ owner's.
 - **Before you upgrade.** In Archil mode, an agent's files from before this release stay on the old server disk at
   Archil; the agent starts on a new disk of its own. `diskId` is no longer a setting: there is no server-wide disk, and
   no agent falls back to one.
-- **Later, narrower tokens.** Archil's tokens reach a whole disk; nothing narrower exists today. If Archil ships
-  path-scoped tokens, a run's token narrows from its disk to its own folder with no other change.
+- **Who holds a run's token.** Archil's tokens reach a whole disk; nothing narrower exists today (a token user names
+  no folder, and a mount names its folder on the client's side). So the token stays out of the run's reach: the runner
+  mints it for the computer that mounts the run's folder, whose root helper alone takes it, and the run's tools in that
+  computer never see it. The folder Workspace a runner hands a run's own process refuses `mountSpec()` and mints
+  nothing. If Archil ships path-scoped tokens, a run's token narrows from its disk to its own folder with no other
+  change.
 
 **A Daytona computer's snapshot.** `AGENTRUN_DAYTONA_SNAPSHOT` names the snapshot (its id or name) every Daytona
 computer is made from, as `AGENTRUN_DOCKER_IMAGE` names Docker's image; unset, it is Daytona's default snapshot. One of
