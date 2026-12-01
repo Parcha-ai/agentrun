@@ -78,8 +78,8 @@ const SAMPLE = 260;
 // the matcher does; where the pass reads the padding's quotes as main's reading pairs them, it finds the value and
 // withholds the text. These rows of seeds 2 to 5 are pinned as found (25 of the 30 shown past the read after a call's
 // stop, 25 after a run too long to read; main shows all 30 both ways), and left out of the seeds' runs; a change either
-// way fails here. Ten more (nine in a JSON string, one in a Python repr's) left the family when the matcher came to read
-// Python's escapes outside a quote: it withholds their long text, and so do both reads, so the seeds' runs read them.
+// way fails here. Ten others (nine in a JSON string, one in a Python repr's) left when the matcher came to read Python's
+// escapes outside a quote; the seeds' runs read them.
 // Follow-up: the matcher's quote pairing.
 // [seed, padding, wrap, shown past a call's stop, shown after a run too long to read]
 const SHOWN_BY_THE_MATCHER = [
