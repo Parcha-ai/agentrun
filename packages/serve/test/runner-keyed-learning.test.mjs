@@ -151,11 +151,13 @@ async function world(t, { learning = true, prior = 0, promoted = false, hold, le
   });
   /** A killed runner's loops end with the test, as its process's death would have ended them: each one left (a learning
    *  child's request waiting at its deadline's gate for a cancel a dead runner never hands it) would keep this file's
-   *  process alive until its node's own timeout, minutes past its last test. */
+   *  process alive until its node's own timeout, minutes past its last test. One bound from the stops' sending covers
+   *  both their answers and the loops' ends, so a stop that is slow or never answers fails the test, never holds it. */
   const bury = async () => {
     const left = dead.splice(0).flat();
-    await Promise.all(left.map((one) => one.loop.stop({ kind: "shutdown" }).catch(() => {})));
-    await until(() => left.every((one) => !one.started || one.settled), `the killed runner's ${left.length} loops ended`, 10_000);
+    let stopped = false;
+    void Promise.all(left.map((one) => one.loop.stop({ kind: "shutdown" }).catch(() => {}))).then(() => (stopped = true));
+    await until(() => stopped && left.every((one) => !one.started || one.settled), `the killed runner's ${left.length} loops stopped and ended`, 10_000);
   };
   /** createAdapterLoop's loops, each kept in `made` with whether it was started and has ended. */
   const kept = (made) => {
