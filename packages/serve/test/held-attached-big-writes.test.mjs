@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const host = await import("../dist/runner/run-child-host.js");
 const { Channel } = await import("../dist/runner/run-channel.js");
@@ -91,7 +93,7 @@ async function heldRun(t) {
   t.after(async () => { setHeld(undefined); child.close(); runner.close(); await side.release(); rmSync(scratch, { recursive: true, force: true }); });
   setHeld(child.remote("held"));
   const claim = await archilWhereHeld({ signal: new AbortController().signal });
-  const ws = (await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claim, log: () => {} })).workspace;
+  const ws = (await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claim, log: () => {} })).workspace;
   const computer = fakeComputer(scratch);
   return {
     disk, ws, computer, scratch,

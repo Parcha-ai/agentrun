@@ -86,9 +86,13 @@ export function mustSeed(redact: Redact): void {
  *  as it was, so a request stays the request it was (an image's base64, a tool's arguments) less the secrets in it. A
  *  text that still holds a held value after those cuts, in a form no cut in place covers (a value some of whose letters
  *  are percent-encoded, as a URL may carry it: valueMatcher reads it decoded), is put as "[redacted]" whole, as the
- *  answer redactor puts a text it cannot cut. Its forms are found again only when the values change (a claim holds
- *  more). A redactor that does not know its values cuts `text` with itself, whole. */
-export function requestCut(redact: Redact): (text: string) => string {
+ *  answer redactor puts a text it cannot cut; with `left: "throw"`, it throws HeldLeft instead (a file, refused rather
+ *  than replaced). Its forms are found again only when the values change (a claim holds more). A redactor that does not
+ *  know its values cuts `text` with itself, whole (with `left: "throw"`, a text it changes throws HeldLeft). `keep:
+ *  false` keeps no cut (a file's text, cut once as it is written). */
+export function requestCut(redact: Redact, options: { readonly keep?: boolean; readonly left?: "redact" | "throw" } = {}): (text: string) => string {
+  const keep = options.keep !== false;
+  const throws = options.left === "throw";
   let values: readonly string[] = [];
   let shortest = Infinity;
   let left: (text: string) => boolean = () => false;
@@ -109,15 +113,21 @@ export function requestCut(redact: Redact): (text: string) => string {
   return (text) => {
     if (!text) return text;
     const now = redact.heldValues?.();
-    if (now === undefined) return redact(text);
+    if (now === undefined) {
+      const whole = redact(text);
+      if (throws && whole !== text) throw new HeldLeft();
+      return whole;
+    }
     ready(now);
     if (values.length === 0 || text.length < shortest) return text;
     const known = kept.get(text);
     if (known !== undefined) return known;
     const spans = merged(heldSpans(text, values));
     const cut = spans.length ? cutAt(text, spans) : text;
-    const out = left(cut) ? "[redacted]" : cut;
-    if (text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
+    const holds = left(cut);
+    if (holds && throws) throw new HeldLeft();
+    const out = holds ? "[redacted]" : cut;
+    if (keep && text.length >= CUT_KEPT_MIN && text.length <= CUT_KEPT_CHARS) {
       kept.set(text, out);
       keptChars += text.length;
       for (const [old] of kept) {
@@ -127,6 +137,32 @@ export function requestCut(redact: Redact): (text: string) => string {
       }
     }
     return out;
+  };
+}
+
+/** What requestCut with `left: "throw"` throws: the text holds a held value in a form no cut in place covers. Its words
+ *  carry none of the text. */
+export class HeldLeft extends Error {
+  constructor() {
+    super("the text holds a value the runner keeps secret in a form that can't be cut where it stands");
+    this.name = "HeldLeft";
+  }
+}
+
+/** Whether bytes read one to a character (latin1, a file that is not UTF-8 text) hold a value `redact` holds, in a form
+ *  the held rule finds in place (heldSpans: as written, JSON-escaped, base64 and base64url, percent-encoded, hex, folded,
+ *  split by blanks). Each encoded form is made from the value itself, as its UTF-8 bytes encode (a value past ASCII's
+ *  base64, hex or percent-encoding is ASCII, read the same either way); its raw bytes are found by its UTF-8 bytes read
+ *  one to a character too. Not the decoded reads requestCut adds for text: on bytes that are no text they cost about 50
+ *  ms a kilobyte. A redactor that does not know its values: whether it changes them. */
+export function bytesHold(redact: Redact): (latin1: string) => boolean {
+  const known = redact.heldValues;
+  if (known === undefined) return (latin1) => redact(latin1) !== latin1;
+  return (latin1) => {
+    const values = known();
+    if (values.length === 0) return false;
+    const spelled = values.map((value) => Buffer.from(value, "utf8").toString("latin1"));
+    return heldSpans(latin1, [...new Set([...values, ...spelled])]).length > 0;
   };
 }
 

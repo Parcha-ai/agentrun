@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { layOwnSkills, openRunWorkspace, runFolder, runKey } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const AGENT = "acme";
 const RUN = "r1";
@@ -30,7 +32,7 @@ test("run workspace (Mode 2): opening sweeps what a killed exec left in the spil
   disk.files.set(`${OUT}/old.err`, Buffer.from("left"));
   disk.dirs.add(OUT);
   const logged = [];
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
   assert.deepEqual([...disk.files.keys()].filter((key) => under(key, OUT)), [], "the leftovers are gone");
   assert.equal(text(await run.workspace.read("notes.md")), "kept", "the workspace is the run's folder, untouched");
   assert.deepEqual(logged, []);
@@ -40,7 +42,7 @@ test("run workspace (Mode 2), sweep: false: a Workspace that only writes files, 
   const disk = new FakeArchilDisk();
   disk.files.set(`${OUT}/exec-in-flight.out`, Buffer.from("an exec of the run's other Workspace"));
   disk.dirs.add(OUT);
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {}, sweep: false });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {}, sweep: false });
   await run.workspace.write("evidence/a.txt", "filed");
   await run.end();
   assert.equal(text(disk.files.get(`${OUT}/exec-in-flight.out`) ?? new Uint8Array()), "an exec of the run's other Workspace", "the other exec's spill file stays");
@@ -50,7 +52,7 @@ test("run workspace (Mode 2), sweep: false: a Workspace that only writes files, 
 
 test("run workspace (Mode 2): end() sweeps the spill folder, once", async () => {
   const disk = new FakeArchilDisk();
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {} });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: () => {} });
   await run.workspace.exec(["bash", "-c", "echo hi; mkdir -p /mnt/archil/out/d"], { env: ENV, timeoutMs: 10_000 });
   disk.files.set(`${OUT}/killed.out`, Buffer.from("left"));
   await run.end();
@@ -63,7 +65,7 @@ test("run workspace (Mode 2): end() sweeps the spill folder, once", async () => 
 test("run workspace (Mode 2): a cleanup that leaves files goes to the run's log once, and the exec's result stands", async () => {
   const disk = new FakeArchilDisk();
   const logged = [];
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
   const deleteObjects = disk.deleteObjects.bind(disk);
   disk.deleteObjects = async (keys) => keys.map((key) => ({ key, code: "InternalError", message: "try later" }));
   const ran = await run.workspace.exec(["bash", "-c", "echo fine"], { env: ENV, timeoutMs: 10_000 });
@@ -83,7 +85,7 @@ test("run workspace (Mode 2): a sweep that fails is logged, never thrown, at the
     if (under(prefix.replace(/\/$/, ""), OUT)) throw Object.assign(new Error("listing down"), { status: 503 });
     return listPage(prefix, options);
   };
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
   await run.end();
   // Each sweep: Archil's words on the provider's line, and serve's line saying the sweep failed, in serve's words.
   const swept = logged.filter((line) => /exec spill folder/.test(line));
@@ -103,7 +105,7 @@ test("run workspace (Mode 2): a run's folder that can't be made fails the claim 
   };
   const logged = [];
   await assert.rejects(
-    openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) }),
+    openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) }),
     (error) => /^the run's folder on its Archil disk could not be made: .*Archil couldn't be reached\. Try again, or pick another place in Settings\.$/.test(error.message) && !error.message.includes("try later"),
   );
   assert.equal(logged.length, 1);
@@ -117,7 +119,7 @@ test("run workspace (Mode 2): a run's folder already there is not put again, so 
   // A computer a park kept still mounts the run's folder: its write delegation refuses any put there (409).
   const release = disk.delegate(WORK);
   const logged = [];
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
   release();
   assert.equal(disk.calls.filter((call) => call.op === "putObject" && call.key === `${WORK}/`).length, 0, "no put of the folder");
   assert.equal(text(await run.workspace.read("notes.md")), "kept");
@@ -128,7 +130,7 @@ test("run workspace (Mode 2): a fresh run's folder on an Archil that makes no pa
   const disk = new FakeArchilDisk();
   disk.parentless = true;
   const logged = [];
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claimOf(disk), log: (message) => logged.push(message) });
   assert.ok(disk.dirs.has(WORK), "the run's folder is there");
   await layOwnSkills(run.workspace, { "triage/SKILL.md": "# triage\n" });
   assert.equal(text(await run.workspace.read(".agents/skills/triage/SKILL.md")), "# triage\n");
@@ -139,13 +141,13 @@ test("run workspace (Mode 2): the image and the mount's region come from the cla
   const disk = new FakeArchilDisk();
   const image = { baseImage: `docker.io/library/debian@sha256:${"9e".repeat(32)}` };
   const claim = { ...claimOf(disk), image };
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claim, log: () => {} });
+  const run = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, archil: claim, log: () => {} });
   await run.workspace.exec(["true"], { env: ENV, timeoutMs: 10_000 });
   assert.deepEqual(disk.calls.filter((call) => call.op === "exec").map((call) => call.image), [image]);
 });
 
 test("run workspace (Mode 2): no claim is refused in words", async () => {
-  await assert.rejects(openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, log: () => {} }), /Archil claim/);
+  await assert.rejects(openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: AGENT, runId: RUN, log: () => {} }), /Archil claim/);
 });
 
 test("run workspace (Mode 1): the run's local folder, and end() does nothing", async () => {

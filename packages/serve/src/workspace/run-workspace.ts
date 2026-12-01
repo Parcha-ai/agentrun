@@ -8,13 +8,18 @@
 // killed exec, a crash or a failed cleanup left) and again at its end. A cleanup that leaves spill files
 // (onCleanupFailed), or a sweep that fails, goes to the run's log in words and never fails the run: the spill folder is
 // beside the run's folder, each exec's files are its own, and the next sweep takes what is left.
+// Every file the Mode 2 Workspace writes leaves the runner (to the disk, or to the computer that mounts it), so it is cut
+// of every value the claim's redactor holds first (held-files.ts): text cut in place, a file that is not text and holds a
+// value refused, and so is a path that holds one. A run's own process's Workspace crosses to its runner's, which cuts.
 // Mode 1: the run's local folder (runFolder). Its end does nothing here; the tools' end clears what they keep in it.
 import { mkdir } from "node:fs/promises";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
+import { heldFilesWorkspace } from "./held-files.js";
 import { localWorkspace } from "./local.js";
 import { runFolder, runKey } from "./paths.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
+import type { Redact } from "../runner/redact.js";
 
 export type RunWorkspaceOptions = {
   readonly agentId: string;
@@ -27,6 +32,10 @@ export type RunWorkspaceOptions = {
     readonly mode: 2;
     /** The claim's Archil step. */
     readonly archil?: ArchilClaim;
+    /** The claim's redactor (the runner's held one): what the Workspace writes is cut of every value it holds, at each
+     *  write, so a value the claim opens later is cut from then on (held-files.ts). Required: a Mode 2 Workspace opened
+     *  without one is refused. */
+    readonly redact: Redact;
     /** The run's mount credential, minted per run from the account key when a computer's mount asks for it: by default
      *  the claim's own (its token(), minted once and removed by its revoke()). No disk token is kept. */
     readonly mountToken?: () => Promise<string>;
@@ -89,6 +98,8 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   // A run's own process: the folder its runner opened on the disk (archil-claim.ts archilWhereHeld).
   const heldThere = HELD_ARCHIL.get(claim);
   if (heldThere) return { workspace: heldThere, end: async () => {} };
+  const redact = options.redact;
+  if (typeof redact !== "function") throw new TypeError("a Mode 2 run's Workspace is opened with its claim's redactor (redact), so what it writes to the disk is cut of the runner's secrets");
   const say = (message: string): void => {
     try { log(message); } catch { /* the caller's log */ }
   };
@@ -114,8 +125,9 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   await workspace.ensureRoot().catch((error: WorkspaceError) => {
     throw new WorkspaceError(error.code, `the run's folder on its Archil disk could not be made: ${error.message}`, { cause: error, words: error.words });
   });
-  if (options.sweep === false) return { workspace, end: async () => {} };
+  const cut = heldFilesWorkspace(workspace, redact);
+  if (options.sweep === false) return { workspace: cut, end: async () => {} };
   await sweep("start");
   let ended: Promise<void> | undefined;
-  return { workspace, end: () => (ended ??= sweep("end")) };
+  return { workspace: cut, end: () => (ended ??= sweep("end")) };
 }
