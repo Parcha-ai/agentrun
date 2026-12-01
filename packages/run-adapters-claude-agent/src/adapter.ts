@@ -11,6 +11,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type GateCall, type HostSkill, type HostTool, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
@@ -44,23 +45,24 @@ export interface ClaudeAgentSkill extends HostSkill {}
  *  relative paths, 1 MiB in all; or the problems. @parcha/agentrun-kernel' own check, which the Codex adapter runs too. */
 export { skillProblems };
 
+/** A front matter's description, as YAML reads it (core schema, unique keys, no merge keys, no aliases, as serve reads
+ *  front matter), its ends trimmed; empty when the front matter does not parse or has no scalar description. */
+function descriptionOf(front: string): string {
+  const doc = parseDocument(front, { schema: "core", merge: false, uniqueKeys: true, strict: true });
+  if (doc.errors.length) return "";
+  let data: unknown;
+  try { data = doc.toJS({ maxAliasCount: 0 }); } catch { return ""; }
+  const value = data !== null && typeof data === "object" && !Array.isArray(data) ? (data as Record<string, unknown>).description : undefined;
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value).trim() : "";
+}
+
 /** A skill's SKILL.md as the CLI is handed it: front matter with its name and its description alone, each as JSON writes
  *  it (which YAML reads back as that very string), then its body as it is. Any other key (`hooks`, `allowed-tools`,
  *  `model`, `context`) never reaches the CLI: a skill, or a model that edits one, declares nothing the CLI would run. */
 function servedSkillMd(name: string, text: string): string {
   const lf = text.replace(/\r\n/g, "\n");
   const front = /^---\n([\s\S]*?)\n---\n/.exec(lf);
-  const lines = front ? front[1]!.split("\n") : [];
-  const at = lines.findIndex((line) => line.startsWith("description:"));
-  const own = at < 0 ? "" : lines[at]!.slice("description:".length).trim();
-  const more: string[] = [];
-  if (at >= 0) for (const line of lines.slice(at + 1)) if (/^\s+\S/.test(line)) more.push(line.trim()); else break;
-  const quoted = (): string | undefined => {
-    if (own.startsWith('"')) try { return JSON.parse(own) as string; } catch { return undefined; }
-    if (own.length > 1 && own.startsWith("'") && own.endsWith("'")) return own.slice(1, -1).replaceAll("''", "'");
-    return undefined;
-  };
-  const description = !own || /^[>|][-+]?$/.test(own) ? more.join(" ") : quoted() ?? [own, ...more].join(" ");
+  const description = front ? descriptionOf(front[1]!) : "";
   return `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n---\n${front ? lf.slice(front[0].length) : lf}`;
 }
 
