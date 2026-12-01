@@ -308,7 +308,9 @@ jobs:
         run: node scripts/python-release.mjs --on-pypi "$RUNNER_TEMP/python-dist" --python python
       # A failed upload is tried once more, a minute later, with the same archives; that second failure fails the job. The
       # action writes <archive>.publish.attestation beside each archive before it uploads and refuses a directory that
-      # already holds one, so the first try's attestations go before the second.
+      # already holds one, so the first try's attestations go before the second. The first try may have uploaded the wheel
+      # before the sdist was refused, so the second skips a file PyPI already has: both were absent from PyPI when the probe
+      # above asked, and the release's concurrency group lets no other run upload in between.
       - name: Upload to PyPI
         id: upload
         if: steps.pypi.outputs.publish == 'true'
@@ -326,6 +328,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: ${{ runner.temp }}/python-dist
+          skip-existing: true
       # The plan and the exact archives, kept as the publish job keeps its evidence (the repository's retention).
       - name: Retain the Python archives and plan
         if: always()
