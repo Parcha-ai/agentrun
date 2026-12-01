@@ -50,11 +50,39 @@ test('a gate job checks the tag and its CI run before anything else starts', () 
 // Every job a job waits for, and every job those wait for.
 const upstream = (name, seen = new Set()) => { for (const dep of needs(name)) if (!seen.has(dep)) { seen.add(dep); upstream(dep, seen); } return seen; };
 
-test('every other job starts after the gate, and the jobs npm-release holds all wait for it at the same moment, so one approval covers them', () => {
+test('every other job starts after the gate, and publish and box wait for it at the same moment, so one approval covers them; pypi asks once its build and smoke pass', () => {
   for (const name of Object.keys(jobs).filter(name => name !== 'gate')) assert.ok(upstream(name).has('gate'), `${name} runs after the gate`);
   const held = Object.keys(jobs).filter(name => jobs[name].environment === 'npm-release').sort();
   assert.deepEqual(held, ['box', 'publish', 'pypi'], 'the jobs that publish or read the release environment\'s secret');
-  for (const name of held) assert.deepEqual(needs(name), ['gate'], `${name} waits for nothing but the gate, so it asks for approval with the others`);
+  for (const name of ['box', 'publish']) assert.deepEqual(needs(name), ['gate'], `${name} waits for nothing but the gate, so it asks for approval with the others`);
+  assert.deepEqual(needs('pypi'), ['pypi-build', 'pypi-smoke'], 'pypi asks once the archives are built, checked and smoked');
+  assert.deepEqual(needs('pypi-build'), ['gate']);
+  assert.deepEqual(needs('pypi-smoke'), ['pypi-build']);
+});
+
+// The Python release in three jobs (python-release.test.mjs runs their steps): nothing from PyPI runs beside an OIDC token,
+// which the npm trusted publishers would take as well as PyPI's (they name the same repository, workflow and environment).
+test('only publish and pypi hold id-token; pypi runs no Python, no pip and no checkout; every pip install is hash-checked; pypi keeps the watchdog\'s name', () => {
+  const minting = Object.keys(jobs).filter(name => jobs[name].permissions?.['id-token'] === 'write').sort();
+  assert.deepEqual(minting, ['publish', 'pypi'], 'the two jobs that publish by trusted publishing, and no other');
+  assert.equal(workflow.permissions?.['id-token'], undefined, 'not granted to every job from the top');
+  const { pypi } = jobs;
+  assert.deepEqual(pypi.permissions, { 'id-token': 'write' }, 'the token and nothing else, not even contents');
+  for (const step of pypi.steps) {
+    assert.doesNotMatch(step.uses ?? '', /^actions\/(checkout|setup-python|setup-node)@/, `${step.name ?? step.uses}: pypi checks nothing out and sets up no Python or Node`);
+    assert.doesNotMatch(step.run ?? '', /(?<![\w-])(pip3?|python3?|node|npm|npx|pnpm|uv|uvx)(?![\w-])/, `${step.name ?? step.uses}: pypi runs no Python, pip or Node`);
+  }
+  assert.deepEqual(pypi.steps.filter(step => step.uses).map(step => step.uses.split('@')[0]), ['actions/download-artifact', 'pypa/gh-action-pypi-publish', 'pypa/gh-action-pypi-publish'], 'the build\'s archives, and the publish action alone beside the token');
+  pinned(pypi.steps);
+  const installs = Object.entries(jobs).flatMap(([name, job]) => (job.steps ?? []).flatMap(step => (step.run ?? '').split('\n').filter(line => /\bpip3? install\b/.test(line)).map(line => `${name}: ${line.trim()}`)));
+  assert.ok(installs.length > 0, 'pypi-build installs its tools');
+  assert.deepEqual(installs.filter(line => !/ --require-hashes\b/.test(line)), [], 'every pip install checks each file by its hash');
+  assert.deepEqual(jobs['pypi-smoke'].permissions, {}, 'the smoke holds no permission');
+  assert.ok(!jobs['pypi-smoke'].steps.some(step => /^actions\/checkout@/.test(step.uses ?? '')), 'and checks nothing out: it runs the script pypi-build kept');
+  assert.deepEqual(jobs['pypi-build'].permissions, { contents: 'read' });
+  const watch = jobs['pypi-watchdog'].steps.find(step => step.id === 'watch');
+  assert.match(watch.run, /select\(\.name == "pypi"\)/, 'the watchdog watches the job named pypi');
+  assert.equal(pypi.environment, 'npm-release', 'and that is the job the approval holds');
 });
 
 // A launcher held off `latest` for hosted is still published, by the publish step, at the `next` dist-tag
@@ -62,7 +90,7 @@ test('every other job starts after the gate, and the jobs npm-release holds all 
 // move `latest` afterwards anyway, since a trusted publisher can't run `npm dist-tag`.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', () => {
   const { publish } = jobs;
-  assert.deepEqual(Object.keys(jobs), ['gate', 'publish', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
+  assert.deepEqual(Object.keys(jobs), ['gate', 'publish', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
   assert.deepEqual(writesNpm, ['publish'], 'publish alone writes to npm');
   assert.equal(publish.outputs, undefined, 'publish hands nothing on: nothing is left for a later job');
@@ -78,7 +106,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.doesNotMatch(run, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
-  assert.equal(env.OTHER_JOBS, 'gate publish box image image-release chart chart-public');
+  assert.equal(env.OTHER_JOBS, 'gate publish pypi-build pypi-smoke box image image-release chart chart-public');
 });
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {

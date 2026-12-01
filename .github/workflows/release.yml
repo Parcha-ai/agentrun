@@ -22,9 +22,10 @@ jobs:
   # The release's preconditions, checked once before anything else starts: the tag is a reviewed beta tag, the run was
   # dispatched at it, it is newer than what is out and is the version the manifests at it say, and the tagged commit passed
   # every check main requires, and its tree is the one the release gate ran on (the release pull request's "Gated cut:"
-  # line). Every other job needs it, so the jobs the npm-release approval holds (publish, pypi, box)
-  # all ask for it at the same moment and one approval covers them. Anyone with write access may dispatch the workflow;
-  # the npm-release environment's required reviewers are the approval, and nothing here names a person.
+  # line). Every other job needs it, so the jobs the npm-release approval holds that need nothing else (publish, box)
+  # ask for it at the same moment and one approval covers them. pypi asks once pypi-build and pypi-smoke have passed, a
+  # few minutes later: a build or smoke that fails never reaches the approval. Anyone with write access may dispatch the
+  # workflow; the npm-release environment's required reviewers are the approval, and nothing here names a person.
   gate:
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
@@ -275,15 +276,23 @@ jobs:
   # PyPI from the same reviewed tag, beside the npm packages: it depends on none of them, and waiting for them would ask for the
   # npm-release approval a second time. PyPI trusted publishing: no token or secret, only this job's OIDC token, so every action is
   # pinned by commit. A version already on PyPI is not published again.
-  pypi:
+  # The Python projects, the client (python/) and the connector (connector/), each on its own version line
+  # (scripts/python-release.mjs PROJECTS), go to PyPI in three jobs, so nothing from PyPI runs beside an OIDC token. The
+  # npm trusted publishers name the same repository, workflow and environment as PyPI's, so a token any of these jobs
+  # could mint would publish to npm too. pypi-build builds, checks and probes with hash-pinned tools and no token;
+  # pypi-smoke installs the wheels with their hash-pinned dependencies and holds no permission at all; pypi alone holds
+  # id-token, and runs no Python, no pip and no checkout: it uploads the archives pypi-build kept, once their SHA-256 match
+  # the manifest pypi-build kept before anything else read them.
+  pypi-build:
     needs: gate
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: npm-release
     permissions:
       contents: read
-      id-token: write
+    outputs:
+      client: ${{ steps.pypi.outputs.publish }}
+      connector: ${{ steps.connector.outputs.publish }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -297,40 +306,111 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13'
-      - run: python -m pip install --disable-pip-version-check build==1.6.1 twine==7.0.0
-      # Two projects, one job: the client (python/) and the connector (connector/), each on its own version line
-      # (scripts/python-release.mjs PROJECTS). One job keeps one approval, one trusted publisher environment and one watchdog.
+      # build, twine and the client's setuptools, with every dependency, each file by its SHA-256
+      # (scripts/python-release-lock.mjs). The builds take setuptools from here: --no-isolation resolves nothing.
+      - name: Install the hash-pinned build tools
+        run: python -m pip install --disable-pip-version-check --require-hashes -r scripts/python-release/build-requirements.txt
       - name: Build the sdists and wheels
         run: |
-          python -m build --sdist --wheel --outdir "$RUNNER_TEMP/python-dist" python
-          python -m build --sdist --wheel --outdir "$RUNNER_TEMP/connector-dist" connector
-      # Each project, its archives against this tree's directory file for file, twine check, and a clean venv's offline smoke.
-      - run: node scripts/python-release.mjs --verify "$RUNNER_TEMP/python-dist" --python python
-      - run: node scripts/python-release.mjs --project connector --verify "$RUNNER_TEMP/connector-dist" --python python
+          python -m build --no-isolation --sdist --wheel --outdir "$RUNNER_TEMP/pypi-dist/python-dist" python
+          python -m build --no-isolation --sdist --wheel --outdir "$RUNNER_TEMP/pypi-dist/connector-dist" connector
+      # The archives' SHA-256, and the smoke's script and dependency set, kept before twine or any smoke reads the
+      # archives: an artifact cannot be changed once uploaded, so pypi checks what it uploads against this manifest.
+      - name: Record each archive's SHA-256
+        run: |
+          cd "$RUNNER_TEMP/pypi-dist"
+          sha256sum -- python-dist/* connector-dist/* > SHA256SUMS
+          mkdir smoke
+          cp -- "$GITHUB_WORKSPACE/scripts/python-release-smoke.mjs" "$GITHUB_WORKSPACE/scripts/python-release/connector-smoke-requirements.txt" smoke/
+          cat SHA256SUMS
+      - name: Keep the archives and their manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pypi-dist-${{ github.run_id }}
+          path: ${{ runner.temp }}/pypi-dist
+          if-no-files-found: error
+      # Each project, its archives against this tree's directory file for file, and twine check.
+      - run: node scripts/python-release.mjs --check "$RUNNER_TEMP/pypi-dist/python-dist" --python python
+      - run: node scripts/python-release.mjs --project connector --check "$RUNNER_TEMP/pypi-dist/connector-dist" --python python
       # On PyPI already: skipped only when its wheel is this build's package, byte for byte; other contents stop the job.
       - name: Is this version on PyPI already?
         id: pypi
-        run: node scripts/python-release.mjs --on-pypi "$RUNNER_TEMP/python-dist" --python python
+        run: node scripts/python-release.mjs --on-pypi "$RUNNER_TEMP/pypi-dist/python-dist" --python python
       - name: Is this connector version on PyPI already?
         id: connector
-        run: node scripts/python-release.mjs --project connector --on-pypi "$RUNNER_TEMP/connector-dist" --python python
-      # The archives to upload: each project's whose version PyPI does not hold. publish=true when there is any.
-      - name: Gather what PyPI does not hold
+        run: node scripts/python-release.mjs --project connector --on-pypi "$RUNNER_TEMP/pypi-dist/connector-dist" --python python
+      - name: Retain the plans
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pypi-plan-${{ github.run_id }}
+          path: |
+            .release/python-plan.json
+            .release/connector-plan.json
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+  # Each wheel installed into a clean venv by the SHA-256 the manifest names, the connector's dependencies from the
+  # hash-pinned set, then a smoke with every connection refused (scripts/python-release-smoke.mjs). It holds no
+  # permission and checks nothing out: the script and the dependency set are the ones pypi-build kept with the archives.
+  pypi-smoke:
+    needs: pypi-build
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pypi-dist-${{ github.run_id }}
+          path: ${{ runner.temp }}/pypi-dist
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+      - name: The client's clean-venv smoke
+        working-directory: ${{ runner.temp }}/pypi-dist
+        run: node smoke/python-release-smoke.mjs --dist python-dist --sums SHA256SUMS --python python
+      - name: The connector's clean-venv smoke
+        working-directory: ${{ runner.temp }}/pypi-dist
+        run: node smoke/python-release-smoke.mjs --project connector --dist connector-dist --sums SHA256SUMS --requirements smoke/connector-smoke-requirements.txt --python python
+
+  pypi:
+    needs: [pypi-build, pypi-smoke]
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: npm-release
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pypi-dist-${{ github.run_id }}
+          path: ${{ runner.temp }}/pypi-dist
+      # Every archive is one the manifest names, at its SHA-256; then the archives to upload: each project's whose version
+      # PyPI does not hold, as pypi-build's probes found. publish=true when there is any.
+      - name: Check the archives against the manifest and gather what PyPI does not hold
         id: stage
         env:
-          CLIENT: ${{ steps.pypi.outputs.publish }}
-          CONNECTOR: ${{ steps.connector.outputs.publish }}
+          CLIENT: ${{ needs.pypi-build.outputs.client }}
+          CONNECTOR: ${{ needs.pypi-build.outputs.connector }}
         run: |
+          cd "$RUNNER_TEMP/pypi-dist"
+          test "$(cut -d' ' -f3- SHA256SUMS | sort)" = "$(printf '%s\n' python-dist/* connector-dist/* | sort)"
+          sha256sum --check --strict SHA256SUMS
           mkdir -p "$RUNNER_TEMP/pypi-upload"
-          if [ "$CLIENT" = true ]; then cp -- "$RUNNER_TEMP"/python-dist/* "$RUNNER_TEMP/pypi-upload/"; fi
-          if [ "$CONNECTOR" = true ]; then cp -- "$RUNNER_TEMP"/connector-dist/* "$RUNNER_TEMP/pypi-upload/"; fi
+          if [ "$CLIENT" = true ]; then cp -- python-dist/* "$RUNNER_TEMP/pypi-upload/"; fi
+          if [ "$CONNECTOR" = true ]; then cp -- connector-dist/* "$RUNNER_TEMP/pypi-upload/"; fi
           if [ -n "$(ls -A "$RUNNER_TEMP/pypi-upload")" ]; then echo publish=true >> "$GITHUB_OUTPUT"; else echo publish=false >> "$GITHUB_OUTPUT"; fi
           ls -l "$RUNNER_TEMP/pypi-upload"
       # A failed upload is tried once more, a minute later, with the same archives; that second failure fails the job. The
       # action writes <archive>.publish.attestation beside each archive before it uploads and refuses a directory that
       # already holds one, so the first try's attestations go before the second. The first try may have uploaded some of the
       # archives before one was refused, so the second skips a file PyPI already has: every archive here was absent from PyPI
-      # when the probes above asked, and the release's concurrency group lets no other run upload in between.
+      # when the probes asked, and the release's concurrency group lets no other run upload in between.
       - name: Upload to PyPI
         id: upload
         if: steps.stage.outputs.publish == 'true'
@@ -349,19 +429,6 @@ jobs:
         with:
           packages-dir: ${{ runner.temp }}/pypi-upload
           skip-existing: true
-      # The plans and the exact archives, kept as the publish job keeps its evidence (the repository's retention).
-      - name: Retain the Python archives and plan
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: pypi-release-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/python-dist
-            ${{ runner.temp }}/connector-dist
-            .release/python-plan.json
-            .release/connector-plan.json
-          if-no-files-found: ignore
-          include-hidden-files: true
 
   # A pypi job no runner picks up stays queued and holds the release open. The watchdog starts once publish has passed, so
   # the npm-release approval is behind both, reads this run's jobs every 30 seconds, and is done as soon as pypi has
@@ -389,7 +456,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           NPM_JOBS: publish
-          OTHER_JOBS: gate publish box image image-release chart chart-public
+          OTHER_JOBS: gate publish pypi-build pypi-smoke box image image-release chart chart-public
           POLL_SECONDS: 30
           QUEUED_LIMIT_SECONDS: 900
           WATCH_SECONDS: 1380

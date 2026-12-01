@@ -126,43 +126,56 @@ test('the sdist and wheel are this tree\'s python/, file for file and by their v
   assert.equal(await readFile(join(root, 'python/agentrun/_live.py'), 'utf8'), 'LIVE = 1\n');
 });
 
-test('release.yml publishes parcha-agentrun beside the npm packages under the same approval, by trusted publishing, after its checks, and never twice', async () => {
+test('release.yml builds and checks the Python archives with hash-pinned tools and no token, smokes them with no permission, and uploads them by trusted publishing, never twice', async () => {
   const { parse } = await import('yaml');
   const workflow = parse(await readFile(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
-  const job = workflow.jobs.pypi;
-  assert.equal(job.needs, 'gate', 'after the gate alone, so it asks for the npm-release approval with the publish job');
-  assert.equal(job.if, workflow.jobs.publish.if, 'where npm publishing runs, and nowhere else');
+  const { 'pypi-build': build, 'pypi-smoke': smoke, pypi: job } = workflow.jobs;
+  for (const each of [build, smoke, job]) {
+    assert.equal(each.if, workflow.jobs.publish.if, 'where npm publishing runs, and nowhere else');
+    for (const step of each.steps.filter((step) => step.uses)) assert.match(step.uses, /@[0-9a-f]{40}$/, `${step.uses} is pinned by commit`);
+  }
+  // pypi-build: the hash-pinned tools, the builds with no isolation, the manifest kept before anything reads the archives,
+  // then the checks and the probes.
+  const at = (steps, pattern) => steps.findIndex((step) => pattern.test(step.run ?? step.uses ?? ''));
+  const tools = at(build.steps, /pip install/);
+  assert.equal(build.steps[tools].run, 'python -m pip install --disable-pip-version-check --require-hashes -r scripts/python-release/build-requirements.txt');
+  const made = build.steps[at(build.steps, /python -m build /)].run;
+  assert.match(made, /^python -m build --no-isolation --sdist --wheel --outdir "\$RUNNER_TEMP\/pypi-dist\/python-dist" python$/m, 'the client, with setuptools from the pinned set');
+  assert.match(made, /^python -m build --no-isolation --sdist --wheel --outdir "\$RUNNER_TEMP\/pypi-dist\/connector-dist" connector$/m);
+  const sums = at(build.steps, /sha256sum -- python-dist\/\* connector-dist\/\* > SHA256SUMS/);
+  const kept = build.steps.findIndex((step) => /^actions\/upload-artifact@/.test(step.uses ?? '') && step.with.name === 'pypi-dist-${{ github.run_id }}');
+  assert.equal(build.steps[kept].with.path, '${{ runner.temp }}/pypi-dist');
+  assert.match(build.steps[sums].run, /cp -- "\$GITHUB_WORKSPACE\/scripts\/python-release-smoke\.mjs" "\$GITHUB_WORKSPACE\/scripts\/python-release\/connector-smoke-requirements\.txt" smoke\//, 'the smoke\'s script and dependency set travel with the archives');
+  const [check, checkConnector] = [at(build.steps, /python-release\.mjs --check "\$RUNNER_TEMP\/pypi-dist\/python-dist" --python python/), at(build.steps, /python-release\.mjs --project connector --check "\$RUNNER_TEMP\/pypi-dist\/connector-dist" --python python/)];
+  const [probe, probeConnector] = [at(build.steps, /python-release\.mjs --on-pypi "\$RUNNER_TEMP\/pypi-dist\/python-dist" --python python/), at(build.steps, /python-release\.mjs --project connector --on-pypi "\$RUNNER_TEMP\/pypi-dist\/connector-dist" --python python/)];
+  assert.ok(tools < at(build.steps, /python -m build /) && at(build.steps, /python -m build /) < sums && sums < kept && kept < check && kept < checkConnector && check < probe && checkConnector < probeConnector, 'tools, builds, manifest, kept, then twine and the checks, then the probes');
+  assert.deepEqual(build.outputs, { client: '${{ steps.pypi.outputs.publish }}', connector: '${{ steps.connector.outputs.publish }}' }, 'each probe decides for its own project');
+  assert.equal(build.steps[probe].id, 'pypi');
+  assert.equal(build.steps[probeConnector].id, 'connector');
+  const plans = build.steps.find((step) => /^actions\/upload-artifact@/.test(step.uses ?? '') && /plan/.test(step.with.name));
+  assert.equal(plans.if, 'always()', 'the plans are kept whether the job passed or not');
+  assert.match(plans.with.path, /\.release\/python-plan\.json/);
+  assert.match(plans.with.path, /\.release\/connector-plan\.json/);
+  assert.equal(plans.with['include-hidden-files'], true, 'the plans sit under the hidden .release/, which upload-artifact leaves out unless told');
+  // pypi-smoke: the kept artifact, and the kept script, with no checkout.
+  assert.deepEqual(smoke.needs, 'pypi-build');
+  assert.equal(smoke.steps[0].with.name, 'pypi-dist-${{ github.run_id }}');
+  const runs = smoke.steps.filter((step) => step.run).map((step) => step.run);
+  assert.deepEqual(runs, [
+    'node smoke/python-release-smoke.mjs --dist python-dist --sums SHA256SUMS --python python',
+    'node smoke/python-release-smoke.mjs --project connector --dist connector-dist --sums SHA256SUMS --requirements smoke/connector-smoke-requirements.txt --python python',
+  ]);
+  // pypi: the approval, the token, the manifest checked, then the upload of what the probes found absent.
   assert.equal(job.environment, 'npm-release', 'the approved release environment, the one the PyPI trusted publisher names');
-  assert.deepEqual(job.permissions, { contents: 'read', 'id-token': 'write' });
-  const uses = job.steps.filter((step) => step.uses).map((step) => step.uses);
-  for (const action of uses) assert.match(action, /@[0-9a-f]{40}$/, `${action} is pinned by commit: the job holds an OIDC token`);
   const text = JSON.stringify(job);
   assert.ok(!/secrets\.|password|token:/i.test(text.replace(/"id-token":"write"/, '')), 'no token or secret: trusted publishing only');
-  const at = (pattern) => job.steps.findIndex((step) => pattern.test(step.run ?? step.uses ?? ''));
-  const upload = at(/^pypa\/gh-action-pypi-publish@/);
-  const build = job.steps[at(/python -m build /)].run;
-  assert.match(build, /--outdir "\$RUNNER_TEMP\/python-dist" python$/m, 'the client is built');
-  assert.match(build, /--outdir "\$RUNNER_TEMP\/connector-dist" connector$/m, 'the connector is built');
-  const [verify, verifyConnector] = [at(/python-release\.mjs --verify/), at(/python-release\.mjs --project connector --verify "\$RUNNER_TEMP\/connector-dist" --python python/)];
-  const [probe, probeConnector] = [at(/python-release\.mjs --on-pypi/), at(/python-release\.mjs --project connector --on-pypi "\$RUNNER_TEMP\/connector-dist" --python python/)];
   const stage = job.steps.findIndex((step) => step.id === 'stage');
-  assert.ok(at(/python -m build /) < verify && verify < probe && verifyConnector < probe && probe < stage && probeConnector < stage && stage < upload, 'build, then both projects\' checks, then the PyPI probes, then the archives gathered, then the upload');
-  assert.equal(job.steps[probe].id, 'pypi');
-  assert.equal(job.steps[probeConnector].id, 'connector');
-  assert.deepEqual(job.steps[stage].env, { CLIENT: '${{ steps.pypi.outputs.publish }}', CONNECTOR: '${{ steps.connector.outputs.publish }}' }, 'each probe decides for its own project');
+  const upload = at(job.steps, /^pypa\/gh-action-pypi-publish@/);
+  assert.ok(at(job.steps, /^actions\/download-artifact@/) < stage && stage < upload, 'the archives, checked against the manifest, then uploaded');
+  assert.match(job.steps[stage].run, /sha256sum --check --strict SHA256SUMS/);
+  assert.deepEqual(job.steps[stage].env, { CLIENT: '${{ needs.pypi-build.outputs.client }}', CONNECTOR: '${{ needs.pypi-build.outputs.connector }}' });
   assert.equal(job.steps[upload].if, "steps.stage.outputs.publish == 'true'", 'a version on PyPI already is not published again');
   assert.equal(job.steps[upload].with['packages-dir'], '${{ runner.temp }}/pypi-upload', 'only what the probes found absent is uploaded');
-  assert.match(job.steps[probe].run, /--on-pypi "\$RUNNER_TEMP\/python-dist" --python python/, 'the probe compares PyPI\'s wheel with this build');
-  const kept = job.steps.find((step) => /^actions\/upload-artifact@/.test(step.uses ?? ''));
-  assert.ok(kept, 'the plan and archives are kept');
-  assert.equal(kept.if, 'always()', 'kept whether the job passed or not');
-  assert.match(kept.with.path, /\$\{\{ runner\.temp \}\}\/python-dist/);
-  assert.match(kept.with.path, /\.release\/python-plan\.json/);
-  assert.match(kept.with.path, /\$\{\{ runner\.temp \}\}\/connector-dist/);
-  assert.match(kept.with.path, /\.release\/connector-plan\.json/);
-  assert.equal(kept.with['include-hidden-files'], true, 'the plan sits under the hidden .release/, which upload-artifact leaves out unless told');
-  const evidence = workflow.jobs.publish.steps.find((step) => /^actions\/upload-artifact@/.test(step.uses ?? ''));
-  assert.equal(kept.with['retention-days'], evidence.with['retention-days'], 'kept as long as the publish job keeps its evidence');
 });
 
 test('the wheel carries the root LICENSE and NOTICE as its packaged licence files, byte for byte', { skip: !python && 'no python3 to write the archives with' }, async (t) => {
@@ -210,30 +223,90 @@ test('a version on PyPI already is skipped only when its wheel is this build\'s 
   await assert.rejects(publishedState('0.3.0', builtWheel, 'python3', async () => { throw new TypeError('fetch failed'); }), /fetch failed/, 'a network failure is never read as a skip');
 });
 
-test('the release uploads each project whose version PyPI does not hold, and nothing when it holds both', async (t) => {
+test('pypi uploads each project whose version PyPI does not hold, every archive at the SHA-256 the build kept, and nothing when PyPI holds both', async (t) => {
   const { parse } = await import('yaml');
   const workflow = parse(await readFile(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
   const step = workflow.jobs.pypi.steps.find((candidate) => candidate.id === 'stage');
   const client = ['parcha_agentrun-0.4.0-py3-none-any.whl', 'parcha_agentrun-0.4.0.tar.gz'];
   const connector = ['parcha_agentrun_connector-0.1.11-py3-none-any.whl', 'parcha_agentrun_connector-0.1.11.tar.gz'];
+  /** A downloaded pypi-dist as pypi-build kept it, `edit` changing it after its manifest was written. */
+  const downloaded = async (edit = async () => {}) => {
+    const temp = await mkdtemp(join(tmpdir(), 'pypi-stage-'));
+    t.after(() => rm(temp, { recursive: true, force: true }));
+    const dist = join(temp, 'pypi-dist');
+    const lines = [];
+    for (const [dir, names] of [['python-dist', client], ['connector-dist', connector]]) {
+      await mkdir(join(dist, dir), { recursive: true });
+      for (const name of names) {
+        await writeFile(join(dist, dir, name), name);
+        lines.push(`${createHash('sha256').update(name).digest('hex')}  ${dir}/${name}`);
+      }
+    }
+    await writeFile(join(dist, 'SHA256SUMS'), `${lines.join('\n')}\n`);
+    await mkdir(join(dist, 'smoke'));
+    await writeFile(join(dist, 'smoke', 'python-release-smoke.mjs'), '');
+    await edit(dist);
+    return temp;
+  };
+  const stage = (temp, CLIENT, CONNECTOR) => spawnSync('bash', ['-e', '-c', step.run], { env: { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_OUTPUT: join(temp, 'output'), CLIENT, CONNECTOR }, encoding: 'utf8' });
   for (const [CLIENT, CONNECTOR, expected, publish] of [
     ['true', 'true', [...client, ...connector], 'true'],
     ['true', 'false', client, 'true'],
     ['false', 'true', connector, 'true'],
     ['false', 'false', [], 'false'],
   ]) {
-    const temp = await mkdtemp(join(tmpdir(), 'pypi-stage-'));
-    t.after(() => rm(temp, { recursive: true, force: true }));
-    for (const [dir, names] of [['python-dist', client], ['connector-dist', connector]]) {
-      await mkdir(join(temp, dir));
-      for (const name of names) await writeFile(join(temp, dir, name), name);
-    }
-    const output = join(temp, 'output');
-    const run = spawnSync('bash', ['-e', '-c', step.run], { env: { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_OUTPUT: output, CLIENT, CONNECTOR }, encoding: 'utf8' });
+    const temp = await downloaded();
+    const run = stage(temp, CLIENT, CONNECTOR);
     assert.equal(run.status, 0, run.stderr);
     assert.deepEqual((await readdir(join(temp, 'pypi-upload'))).sort(), expected.sort(), `client ${CLIENT}, connector ${CONNECTOR}`);
-    assert.equal(await readFile(output, 'utf8'), `publish=${publish}\n`);
+    assert.equal(await readFile(join(temp, 'output'), 'utf8'), `publish=${publish}\n`);
   }
+  for (const [name, edit] of [
+    ['an archive changed after its manifest', (dist) => writeFile(join(dist, 'python-dist', client[0]), 'other bytes')],
+    ['an archive the manifest does not name', (dist) => writeFile(join(dist, 'connector-dist', 'parcha_agentrun_connector-0.1.12.tar.gz'), 'x')],
+    ['an archive the manifest names gone', (dist) => rm(join(dist, 'python-dist', client[1]))],
+  ]) {
+    const temp = await downloaded(edit);
+    const run = stage(temp, 'true', 'true');
+    assert.notEqual(run.status, 0, `${name}: nothing is gathered`);
+    await assert.rejects(readdir(join(temp, 'pypi-upload')), { code: 'ENOENT' }, `${name}: stopped before the upload directory`);
+  }
+});
+
+test('the release\'s Python requirements are this tree\'s: resolved from its inputs, every package pinned with == and a hash', async () => {
+  const { lockInputs, lockProblems, satisfies, tomlStrings } = await import('./python-release-lock.mjs');
+  const files = await lockInputs();
+  assert.deepEqual(Object.keys(files), ['build-requirements.txt', 'connector-smoke-requirements.txt']);
+  assert.ok(files['build-requirements.txt'].inputs.includes('setuptools>=77'), 'the client\'s build backend, as python/pyproject.toml asks for it');
+  for (const [name, { inputs }] of Object.entries(files)) {
+    assert.deepEqual(lockProblems(name, await readFile(new URL(`./python-release/${name}`, import.meta.url), 'utf8'), inputs), [], name);
+  }
+  const good = '# input: pydantic>=2.12,<3\n# exclude-newer: 2026-12-01T00:00:00Z\npydantic==2.14.4 \\\n    --hash=sha256:' + 'a'.repeat(64) + '\n';
+  assert.deepEqual(lockProblems('x', good, ['pydantic>=2.12,<3']), []);
+  assert.match(lockProblems('x', good, ['pydantic>=2.12,<3', 'websockets>=15'])[0], /was resolved from .* this tree asks for/, 'a new input is a new resolution');
+  assert.match(lockProblems('x', good.replace(/ \\\n.*\n/, '\n'), ['pydantic>=2.12,<3']).join(), /pydantic has no sha256 hash/);
+  assert.match(lockProblems('x', good.replace('pydantic==2.14.4', 'pydantic>=2.14'), ['pydantic>=2.12,<3']).join(), /is not pinned with ==/);
+  assert.match(lockProblems('x', good.replace('2.14.4', '3.0.0'), ['pydantic>=2.12,<3']).join(), /pins pydantic==3\.0\.0, which pydantic>=2\.12,<3 does not allow/);
+  assert.ok(satisfies('3.0.53', '>=3.0.52,<4') && !satisfies('3.0.51', '>=3.0.52,<4') && satisfies('1.6.1', '==1.6.1') && !satisfies('1.6.10', '==1.6.1'));
+  assert.deepEqual(tomlStrings('[project]\nname = "x"\ndependencies = [\n  "a>=1",\n  "b<2",\n]\n[build-system]\nrequires = []\n', 'project', 'dependencies'), ['a>=1', 'b<2']);
+  assert.deepEqual(tomlStrings('[project]\ndependencies = ["a"]\n[build-system]\nrequires = []\n', 'build-system', 'requires'), []);
+});
+
+test('the smoke installs every file by its hash, and finds the one wheel the manifest names', async (t) => {
+  const { installArgs, SMOKES, wheelOf } = await import('./python-release-smoke.mjs');
+  assert.deepEqual(installArgs('r.txt', SMOKES.python), ['-m', 'pip', 'install', '--require-hashes', '--no-index', '--disable-pip-version-check', '--quiet', '-r', 'r.txt'], 'the client: its wheel alone, no index');
+  assert.deepEqual(installArgs('r.txt', SMOKES.connector), ['-m', 'pip', 'install', '--require-hashes', '--only-binary', ':all:', '--disable-pip-version-check', '--quiet', '-r', 'r.txt'], 'the connector: its dependencies as wheels, each by its hash');
+  const dist = await mkdtemp(join(tmpdir(), 'pypi-smoke-'));
+  t.after(() => rm(dist, { recursive: true, force: true }));
+  const wheel = 'parcha_agentrun_connector-0.1.11-py3-none-any.whl';
+  await writeFile(join(dist, wheel), 'w');
+  await writeFile(join(dist, 'parcha_agentrun_connector-0.1.11.tar.gz'), 's');
+  const sums = join(dist, 'SHA256SUMS');
+  await writeFile(sums, `${'a'.repeat(64)}  python-dist/parcha_agentrun-0.4.0-py3-none-any.whl\n${'b'.repeat(64)}  connector-dist/${wheel}\n`);
+  assert.deepEqual(await wheelOf('connector', dist, sums), { wheel: join(dist, wheel), version: '0.1.11', sha256: 'b'.repeat(64) });
+  await assert.rejects(wheelOf('python', dist, sums), /is not a parcha-agentrun wheel/);
+  await writeFile(sums, `${'a'.repeat(64)}  other.whl\n`);
+  await assert.rejects(wheelOf('connector', dist, sums), /names parcha_agentrun_connector-0\.1\.11-py3-none-any\.whl once, not 0 times/);
 });
 
 // The connector: its package under src/, the root's LICENSE and a NOTICE of its own, its PROVENANCE.md in the sdist.
