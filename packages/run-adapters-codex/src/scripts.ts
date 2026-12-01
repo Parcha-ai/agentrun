@@ -27,8 +27,9 @@ export const UNWATCHED = "(unwatched answer)";
 export type Tie = { kind: "tied"; exec: string } | { kind: "held"; exec: string } | { kind: "ambiguous"; live: string[] } | { kind: "none" };
 
 /** What a rollout line says of a script: its `exec` line opened it (`input`, the script), or an output finished it (`output`,
- *  that output's text; `failed`, the script failed, as its status header says). */
-export type ScriptEvent = { kind: "opened"; exec: string; input: string } | { kind: "finished"; exec: string; output: string; failed: boolean };
+ *  that output's text; `failed`, the script failed, as its status header says; `hostDown`, Codex's own answer when it never
+ *  handed the script to its code-mode host, CODE_MODE_HOST_FAILURES). */
+export type ScriptEvent = { kind: "opened"; exec: string; input: string } | { kind: "finished"; exec: string; output: string; failed: boolean; hostDown?: string };
 
 /** Codex's status header of an exec's or a wait's output: the text it starts with (its first part), never what the script printed after it. */
 const statusOf = (output: unknown): string =>
@@ -38,6 +39,21 @@ const RUNNING = /^Script running with cell ID (\S+)/;
 /** A script that failed (it threw, or its cell was gone), as its status header says. The rollout's output line has no
  *  status field of its own: this header is the only place Codex says how a script ended. */
 const FAILED = /^Script failed\b/;
+/**
+ * How Codex answers an exec itself when it could not hand the script to its code-mode host, which then never ran it: the
+ * host turned off, or not started (not there, exited at start, answered another protocol, never answered). Codex ends that
+ * turn completed; the session fails it (CodeModeDeps.hostDown). Codex 0.164.0's words, the one place they live: an output
+ * that starts with one of them is the host's failure, and nothing else is. A Codex release may reword them:
+ * test/code-mode-host-down.test.mjs, which CI runs on the pinned binary under AGENTRUN_CODEX_REQUIRE_BINARY=1, finds each
+ * in the pinned binary and runs each failed start end to end, so a pin bump that rewords one fails the build there.
+ */
+export const CODE_MODE_HOST_FAILURES: readonly string[] = Object.freeze([
+  "code-mode host is disabled",
+  "failed to spawn code-mode host",
+  "code-mode host exited during handshake",
+  "failed to read code-mode host hello",
+  "timed out negotiating with the code-mode host",
+]);
 
 const textOf = (output: unknown): string =>
   typeof output === "string" ? output : Array.isArray(output) ? output.map((part: { text?: unknown }) => (typeof part?.text === "string" ? part.text : "")).join("\n") : "";
@@ -82,7 +98,8 @@ export class Scripts {
   private finish(at: number, output: unknown): ScriptEvent {
     const exec = this.open.splice(at, 1)[0]!.exec;
     this.done.add(exec);
-    return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(statusOf(output)) };
+    const status = statusOf(output);
+    return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(status), ...(CODE_MODE_HOST_FAILURES.some((words) => status.startsWith(words)) ? { hostDown: status } : {}) };
   }
 
   /** The unfinished `exec` that yielded on cell `cell`, if any. */

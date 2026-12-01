@@ -72,6 +72,9 @@ export interface CodeModeDeps {
   /** The bridge's budget (CodexHarnessOptions.resultBudget): a result handed Codex from the log is held to it as the
    *  bridge holds one it runs. */
   budget?: ResultBudget;
+  /** Told, live, of an exec Codex answered itself because its code-mode host is off or did not start (ScriptEvent.hostDown,
+   *  Codex's words), when none of that exec's nested calls ran: the script never ran, and the turn fails on it. */
+  hostDown?(text: string): void;
 }
 
 interface Dangling {
@@ -195,6 +198,8 @@ export function codeMode(deps: CodeModeDeps) {
   const scripts = new Scripts();
   /** The exec each nested call was admitted under. */
   const execOf = new Map<string, string>();
+  /** The execs a nested call of which ran and succeeded: their host started, whatever Codex answered after. */
+  const ranUnder = new Set<string>();
   /** After a recovery: the `never` calls the log holds a completed outcome for, by tool and arguments, until the turn ends. Each answers one re-issue. */
   const recovered = new Map<string, { tool: string; text: string; sent?: string }[]>();
   /** Each `exec` whose row this drive opened on the host's record (SessionIO.ownCalls): its end waits for that write. */
@@ -234,6 +239,7 @@ export function codeMode(deps: CodeModeDeps) {
   // recovery ran or found cut off, failed as the recovery recorded (RECOVERED_END_STREAM).
   machine.onRolloutLine?.((line) => {
     const said = scripts.note(line);
+    if (said?.kind === "finished" && said.hostDown !== undefined && !ranUnder.has(said.exec)) deps.hostDown?.(said.hostDown);
     if (!said || !deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
     else endRow(said.exec, said.output, said.failed);
@@ -348,6 +354,8 @@ export function codeMode(deps: CodeModeDeps) {
           } finally {
             extras = deps.bridge.take?.(callId);
           }
+          const under = NESTED_CALL.test(callId) ? execOf.get(callId) : undefined;
+          if (under !== undefined && (answer as { success?: unknown } | undefined)?.success !== false) ranUnder.add(under);
           // A script's nested call gets the tool's value, images and all, to compute on (scriptAnswer); the model's own
           // call gets the words and the images to look at.
           return NESTED_CALL.test(callId) ? scriptAnswer(answer, extras) : withImages(answer, extras?.images);
