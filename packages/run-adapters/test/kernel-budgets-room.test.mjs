@@ -64,10 +64,10 @@ test("an allowance and time route: the allowance's room and time's added, never 
 test("a budget over its limit adds $0 to the room of the budgets beside it, never less", async () => {
   const { tools } = await runUnder({ timeUsd: 0.2, otherUsd: 1, allowances: [{ provider: "daytona", usd: 0.5 }] }, 1.7);
   // $0.50 owed on time by a provider with no allowance: time is $0.30 past its limit.
-  await tools.admit({ id: "m1", name: "modal's computer time", holdUsd: 0.5, basis: "time owed", chargedBy: "modal", tool: "compute", owed: true });
+  await tools.admit({ id: "m1", name: "morph's computer time", holdUsd: 0.5, basis: "time owed", chargedBy: "morph", tool: "compute", owed: true });
   await tools.settle("m1", 0.5);
   near(await tools.room(COMPUTE), 0.5, "Daytona's allowance whole, time over: $0, not -$0.30");
-  near(await tools.room({ chargedBy: "modal", tool: "compute" }), 0, "time alone, over its limit: $0");
+  near(await tools.room({ chargedBy: "morph", tool: "compute" }), 0, "time alone, over its limit: $0");
 });
 
 test("a run with no cap has no room to read: undefined", async () => {
