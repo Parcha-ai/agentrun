@@ -1007,7 +1007,9 @@ test("a Mode 2 run's process writes a file bigger than its channel's frame throu
   // pieces a quarter of a frame.
   const FRAME = 1024 * 1024;
   const bigs = bigWrites.runBigWrites?.({ gate: saveSlots(4), piece: FRAME / 4 });
-  const side = bigs ? host.heldFor(deps, reads, heldRedactor((text) => text), () => {}, bigs) : host.heldFor(deps, reads, heldRedactor((text) => text), () => {});
+  const { keepText } = await import("../dist/runner/redact.js");
+  // The runner's redactor knows its values, as a runner's always does: the claim holds the Archil keys it opens and mints.
+  const side = bigs ? host.heldFor(deps, reads, heldRedactor(keepText), () => {}, bigs) : host.heldFor(deps, reads, heldRedactor(keepText), () => {});
   const [runnerEnd, childEnd] = duplexPair();
   const runner = host.runChannel(runnerEnd, () => {}, saveSlots(4), { ...(bigs ? { bigs } : {}), maxFrame: FRAME });
   runner.expose("held", (method, args) => side.held[method](...args));
@@ -1080,4 +1082,25 @@ test("a run in the runner that sends no model key (held, on a --faux runner, fau
     assert.equal(await spec.runLoginOf({ store: counted, data, env, sealKey: KEY }, false, "claude-agent", launch, hold), undefined, `a run ${what} starts on no login`);
     assert.deepEqual(reads, [], `a run ${what} never reads the login's setting`);
   }
+});
+
+test("a Mode 2 run's mount credential, minted on its runner for the computer that mounts the run's folder, joins its runner's redactor with the account key it was minted on", async (t) => {
+  const { keepText } = await import("../dist/runner/redact.js");
+  const { store } = await storeOn(t);
+  const DISK = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+  await saveArchilSettings(store, DISK);
+  await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
+  await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+  const disk = new FakeArchilDisk();
+  const control = archilControlFetch();
+  const deps = { store, sealKey: KEY, env: {}, data: "/nonexistent-data", makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
+  const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
+  const cut = heldRedactor(keepText);
+  const side = host.heldFor(deps, reads, cut, () => {});
+  t.after(() => side.release());
+  // The computer's mount asks the run's folder for its spec, as a mounting provider's start does: the mint.
+  await (await side.held.archil()).workspace.mountSpec();
+  assert.ok(control.requests.some((request) => request.method === "POST"), "a credential was minted");
+  const left = ["fake-minted-token-1", "fake-test-key-api-0001"].filter((value) => cut(`the mount said ${value} once`) !== "the mount said [redacted] once");
+  assert.deepEqual(left, [], "values the runner's redactor does not cut");
 });
