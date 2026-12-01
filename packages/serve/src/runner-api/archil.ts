@@ -22,7 +22,7 @@ import type { ArchilDisk, ArchilDiskOptions } from "../workspace/archil-disk.js"
 import { JANITOR_EVERY_MS, keptMountRevoke } from "../workspace/computer-janitor.js";
 import { type MountRevokeStart, sweepMountRevokes } from "../workspace/mount-revoke-left.js";
 import { scrub } from "../mcp-wire.js";
-import { SAVE_MAX_BYTES } from "../web-save.js";
+import { BIG_WRITE_MAX, BIG_WRITES } from "../runner/big-writes.js";
 import { claimLapsed, HELD_SWEEP_MS } from "./held-claims.js";
 
 /** The ArchilDisk calls a runner's Workspace makes on its run's disk, and whether each one writes (sent once, never again). */
@@ -64,8 +64,11 @@ export type ArchilOpened = { readonly disk: string; readonly region: string; rea
 /** The most bytes one staged piece of a write carries across the runner API (archil:stage): well under its 32 MiB body
  *  bound once base64 and JSON are added. A write past it crosses in pieces and is made on the disk in one call. */
 export const STAGE_PIECE_BYTES = 8 * 1024 * 1024;
-/** The most bytes one claim holds staged at once: the biggest write a run's process makes (big-writes.ts BIG_WRITE_MAX). */
-export const STAGED_MAX_BYTES = SAVE_MAX_BYTES;
+/** The most uploads one claim stages at once: the most big writes its runner assembles at once (big-writes.ts BIG_WRITES),
+ *  so the runner's own gate never lets more reach here. */
+export const STAGED_UPLOADS_MAX = BIG_WRITES;
+/** The most bytes one upload stages: the biggest write a run's process makes (big-writes.ts BIG_WRITE_MAX). */
+export const STAGED_UPLOAD_MAX_BYTES = BIG_WRITE_MAX;
 /** The calls whose second argument is the bytes written, which may be staged ({ staged: <upload> }). */
 const WRITES: ReadonlySet<string> = new Set(["putObject", "createObject", "appendObject"]);
 const UPLOAD = /^[A-Za-z0-9_-]{8,64}$/;
@@ -76,8 +79,8 @@ const UPLOAD = /^[A-Za-z0-9_-]{8,64}$/;
 export class ServedArchil {
   readonly #deps: ArchilProxyDeps;
   readonly #claims = new Map<string, { readonly claim: Claim; readonly made: Promise<ArchilClaim | undefined> }>();
-  /** Each claim's staged writes, by its key and the upload's name. */
-  readonly #staged = new Map<string, Map<string, Buffer[]>>();
+  /** Each claim's staged writes, by its key and the upload's name, each with its size. */
+  readonly #staged = new Map<string, Map<string, { readonly pieces: Buffer[]; size: number }>>();
   readonly #sweep: NodeJS.Timeout;
   constructor(deps: ArchilProxyDeps, sweepMs = HELD_SWEEP_MS) {
     this.#deps = deps;
@@ -114,20 +117,31 @@ export class ServedArchil {
     }
   }
 
-  /** A piece of a write's bytes kept for the claim under `upload`, until the write that names it: its size so far. */
+  /** A piece of a write's bytes kept for the claim under `upload`, until the write that names it or its discard: its size
+   *  so far. Bounded per claim: at most STAGED_UPLOADS_MAX uploads, each at most STAGED_UPLOAD_MAX_BYTES, each piece at
+   *  most STAGE_PIECE_BYTES and never empty. */
   async stage(claim: Claim, upload: unknown, bytes: unknown): Promise<number> {
     await this.#made(claim);
-    if (typeof upload !== "string" || !UPLOAD.test(upload) || !Buffer.isBuffer(bytes)) throw new ArchilProxyRefused(400, "bad_request", "archil:stage takes { upload, bytes }");
+    if (typeof upload !== "string" || !UPLOAD.test(upload) || !Buffer.isBuffer(bytes) || bytes.byteLength === 0) throw new ArchilProxyRefused(400, "bad_request", "archil:stage takes { upload, bytes }, its bytes not empty");
     if (bytes.byteLength > STAGE_PIECE_BYTES) throw new ArchilProxyRefused(413, "too_large", `a staged piece holds at most ${STAGE_PIECE_BYTES} bytes`);
     const key = keyOf(claim);
-    const uploads = this.#staged.get(key) ?? new Map<string, Buffer[]>();
-    const held = [...uploads.values()].flat().reduce((sum, one) => sum + one.byteLength, 0);
-    if (held + bytes.byteLength > STAGED_MAX_BYTES) throw new ArchilProxyRefused(413, "too_large", `a claim holds at most ${STAGED_MAX_BYTES} bytes staged`);
-    const pieces = uploads.get(upload) ?? [];
-    pieces.push(bytes);
-    uploads.set(upload, pieces);
+    const uploads = this.#staged.get(key) ?? new Map<string, { readonly pieces: Buffer[]; size: number }>();
+    const staged = uploads.get(upload) ?? { pieces: [], size: 0 };
+    if (!uploads.has(upload) && uploads.size >= STAGED_UPLOADS_MAX) throw new ArchilProxyRefused(429, "too_many", `a claim stages at most ${STAGED_UPLOADS_MAX} writes at once`);
+    if (staged.size + bytes.byteLength > STAGED_UPLOAD_MAX_BYTES) {
+      uploads.delete(upload);
+      throw new ArchilProxyRefused(413, "too_large", `a staged write holds at most ${STAGED_UPLOAD_MAX_BYTES} bytes`);
+    }
+    staged.pieces.push(bytes);
+    staged.size += bytes.byteLength;
+    uploads.set(upload, staged);
     this.#staged.set(key, uploads);
-    return pieces.reduce((sum, one) => sum + one.byteLength, 0);
+    return staged.size;
+  }
+
+  /** A staged write let go before its write named it (its staging failed partway). */
+  async unstage(claim: Claim, upload: unknown): Promise<void> {
+    if (typeof upload === "string") this.#staged.get(keyOf(claim))?.delete(upload);
   }
 
   /** The run's mount credential's token, minted for the claim (ArchilClaim.token). */
@@ -179,10 +193,10 @@ export class ServedArchil {
     if (typeof given !== "object" || given === null || Buffer.isBuffer(given) || !("staged" in given)) return given;
     const upload = (given as { staged: unknown }).staged;
     const uploads = this.#staged.get(keyOf(claim));
-    const pieces = typeof upload === "string" ? uploads?.get(upload) : undefined;
-    if (!pieces) throw new ArchilProxyRefused(400, "bad_request", `no write is staged as ${JSON.stringify(upload)} for this claim`);
+    const staged = typeof upload === "string" ? uploads?.get(upload) : undefined;
+    if (!staged) throw new ArchilProxyRefused(400, "bad_request", `no write is staged as ${JSON.stringify(upload)} for this claim`);
     uploads!.delete(upload as string);
-    return Buffer.concat(pieces);
+    return Buffer.concat(staged.pieces);
   }
 
   /** Lets go of each claim whose lease ran out with no release. */

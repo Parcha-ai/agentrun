@@ -429,6 +429,11 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       opening();
       return { size: await archil!.stage(claimOf(request), request.body.upload, decodeWire(request.body.bytes)) };
     })),
+    route("POST", "/claims/{run}/archil:unstage", "claim", proxied(async (request) => {
+      opening();
+      await archil!.unstage(claimOf(request), request.body.upload);
+      return {};
+    })),
     route("POST", "/claims/{run}/archil:mount", "claim", proxied(async (request) => {
       opening();
       return { token: await archil!.mount(claimOf(request)) };

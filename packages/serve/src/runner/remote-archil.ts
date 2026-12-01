@@ -30,8 +30,14 @@ export async function remoteArchilClaim(port: Pick<RemoteRunnerPort, "callClaim"
   const write = async (method: string, key: string, body: Uint8Array): Promise<never> => {
     if (body.byteLength <= STAGE_PIECE_BYTES) return call(method, [key, body]);
     const upload = randomBytes(12).toString("base64url");
-    for (let at = 0; at < body.byteLength; at += STAGE_PIECE_BYTES) {
-      await port.callClaim(claim, "/archil:stage", { upload, bytes: encodeWire(body.subarray(at, at + STAGE_PIECE_BYTES)) }, null, true);
+    try {
+      for (let at = 0; at < body.byteLength; at += STAGE_PIECE_BYTES) {
+        await port.callClaim(claim, "/archil:stage", { upload, bytes: encodeWire(body.subarray(at, at + STAGE_PIECE_BYTES)) }, null, true);
+      }
+    } catch (error) {
+      // Its pieces let go on the server, so a failed write holds none of the claim's staging room.
+      await port.callClaim(claim, "/archil:unstage", { upload }, null, true).catch(() => undefined);
+      throw error;
     }
     return call(method, [key, { staged: upload }]);
   };

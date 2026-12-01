@@ -16,7 +16,7 @@ const { openRunWorkspace } = await import("../dist/workspace/run-workspace.js");
 const { encodeWire } = await import("../dist/runner-api/wire.js");
 const { leaveMountRevoke, mountRevokeKeyOf } = await import("../dist/workspace/mount-revoke-left.js");
 const { nicknameOf } = await import("../dist/workspace/archil-mount-credential.js");
-const { ServedArchil, STAGE_PIECE_BYTES } = await import("../dist/runner-api/archil.js");
+const { ServedArchil, STAGE_PIECE_BYTES, STAGED_UPLOADS_MAX } = await import("../dist/runner-api/archil.js");
 const { createHash, randomBytes } = await import("node:crypto");
 
 const log = () => {};
@@ -190,4 +190,21 @@ test("D3a: a claim whose lease ran out with no release has its Archil claim let 
   } finally {
     clock.skewMs -= 3_600_000;
   }
+});
+
+test("D3a: staging is bounded per upload, never shared: big writes at once all land, an empty piece and an upload past the cap are refused, and a discarded upload frees its room", { timeout: 60_000 }, async (t) => {
+  const { server, archil, api, port } = await setup(t);
+  const claim = await claimedVia(server, port, "run-stage", { agentId: "agent-a", revisionId: "rev-a" });
+  const made = await remoteArchilClaim(port, claim, log);
+  const bodies = Array.from({ length: STAGED_UPLOADS_MAX }, () => randomBytes(2 * STAGE_PIECE_BYTES + 7));
+  await Promise.all(bodies.map((body, i) => made.disk.putObject(`agents/agent-a/runs/run-stage/work/at-once-${i}.bin`, body)));
+  const disk = archil.disks.get(made.disk.id);
+  for (const [i, body] of bodies.entries()) assert.ok(Buffer.from(disk.files.get(`agents/agent-a/runs/run-stage/work/at-once-${i}.bin`)).equals(body), `write ${i} landed whole`);
+  const stage = (upload, bytes) => api.call("POST", `/v2/runner/claims/${claim.runId}/archil:stage`, { token: port.tokenOf(claim), epoch: claim.epoch, body: { upload, bytes: encodeWire(bytes) } });
+  assert.equal((await stage("empty-upload-1", Buffer.alloc(0))).status, 400, "an empty piece is refused");
+  for (let i = 0; i < STAGED_UPLOADS_MAX; i++) assert.equal((await stage(`held-upload-${i}`, Buffer.from("x"))).status, 200);
+  const over = await stage("one-too-many", Buffer.from("x"));
+  assert.equal(over.status, 429, JSON.stringify(over.body));
+  assert.equal((await api.call("POST", `/v2/runner/claims/${claim.runId}/archil:unstage`, { token: port.tokenOf(claim), epoch: claim.epoch, body: { upload: "held-upload-0" } })).status, 200);
+  assert.equal((await stage("one-too-many", Buffer.from("x"))).status, 200, "a discarded upload frees its room");
 });
