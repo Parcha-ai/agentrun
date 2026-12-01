@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { ID } from "../validate.js";
+import { foldedName } from "./folded.js";
 import { WorkspaceError } from "./workspace.js";
 
 /** The disk's folder under the data directory: everything the agents make. */
@@ -105,10 +106,6 @@ export const AGENTS_DIR = ".agents";
 export function underAgents(path: string): boolean {
   return foldedName(path.split("/")[0] ?? "") === AGENTS_DIR;
 }
-
-/** A path segment as a filesystem that folds case or Unicode compatibility forms, or drops trailing dots and spaces,
- *  would resolve it: ".AGENTS." and ".agents" are one name. */
-export const foldedName = (segment: string): string => segment.normalize("NFKC").toUpperCase().toLowerCase().replace(/[. ]+$/, "");
 
 /**
  * `text` with the folder's absolute names taken out: `<work>/notes/a.md` reads `notes/a.md`, the folder itself `.`, a

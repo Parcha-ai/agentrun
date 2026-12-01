@@ -10,7 +10,8 @@
 import type { SkillTexts } from "../skills.js";
 import { kindSkillOf } from "./kind-skills.js";
 import { grepTexts } from "./local.js";
-import { AGENTS_DIR, foldedName, relativeSegments } from "./paths.js";
+import { foldedBelow, foldedName } from "./folded.js";
+import { AGENTS_DIR, relativeSegments } from "./paths.js";
 import { type Entry, GREP_MAX, type GrepOptions, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
 /** Where a run's skills are, from its folder's root. */
@@ -74,7 +75,7 @@ const laidFolders = new WeakMap<SkillTexts, readonly string[]>();
  *  folder's) has one, and setting each of `paths`' to its own in the run's folder. */
 export type SkillModes = { readonly has: (path: string) => boolean; readonly set: (paths: readonly string[]) => Promise<void> };
 
-/** Whether skill path `path` ends in a name a filesystem that folds names reads as SKILL.md (paths.ts foldedName:
+/** Whether skill path `path` ends in a name a filesystem that folds names reads as SKILL.md (folded.ts foldedName:
  *  `skill.md`, `Skill.MD`, `SKILL.md.`) and is not exactly SKILL.md. On a server whose disk folds names it is the
  *  SKILL.md beside it (the later write replaces the other), so it is never laid, listed or read. A skill is each
  *  exact `<name>/SKILL.md` (validate.ts skillNames), so `team/review/SKILL.md` is the skill team/review's. */
@@ -175,8 +176,8 @@ function laidFailed(error: unknown): unknown {
 }
 
 /** Workspace path `path`'s segments below the run's `.agents/skills/` ([] for that folder itself), as a filesystem that
- *  folds names would resolve it (paths.ts foldedName: ".AGENTS/Skills" is it too); undefined for a path not under it, or
- *  one the Workspace refuses. */
+ *  folds names would resolve it (folded.ts foldedBelow: ".AGENTS/Skills" is it too); undefined for a path not under it,
+ *  or one the Workspace refuses. */
 export function inRunSkills(path: string): string[] | undefined {
   let segments: string[];
   try {
@@ -184,8 +185,7 @@ export function inRunSkills(path: string): string[] | undefined {
   } catch {
     return undefined;
   }
-  if (segments.length < 2 || foldedName(segments[0]!) !== AGENTS_DIR || foldedName(segments[1]!) !== "skills") return undefined;
-  return segments.slice(2);
+  return foldedBelow(segments, RUN_SKILLS_DIR.split("/"));
 }
 
 /** Whether a grep from Workspace path `path` reaches into `.agents/skills/`: the root, or `.agents/` itself. */
@@ -268,11 +268,11 @@ export function readingSkills(workspace: Workspace, skills: SkillTexts): Pick<Wo
         // The skills' lines, searched in grep's worker as a folder is (local.ts grepTexts): the caller's regex never runs
         // on the run's thread, and the search stops at grep's deadline (truncated "time") and at `max` matches.
         grepTexts(texts, pattern, options),
-        // The folder's own lines, past .agents/skills/ (the computer's copy there is never shown).
-        below !== undefined ? { matches: [], truncated: false as const } : workspace.grep(pattern, options),
+        // The folder's own lines, its .agents/skills/ never searched (GrepOptions skip): the computer's copy there is
+        // never shown, and never counts toward `max`.
+        below !== undefined ? { matches: [], truncated: false as const } : workspace.grep(pattern, { ...options, skip: RUN_SKILLS_DIR }),
       ]);
-      const matches = [...theirs.matches.filter((match) => inRunSkills(match.path) === undefined), ...ours.matches]
-        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line));
+      const matches = [...theirs.matches, ...ours.matches].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line));
       const max = Math.min(options.max ?? GREP_MAX, GREP_MAX);
       if (matches.length > max) return { matches: matches.slice(0, max), truncated: "max" };
       return { matches, truncated: ours.truncated || theirs.truncated };

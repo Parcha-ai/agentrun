@@ -49,7 +49,8 @@ import { dayIn, serverZone } from "./environment.js";
 import { instantOf } from "./trigger-adapter.js";
 import { applyBodyOf, compiled, filledPins, filledSource, onServerName, onServers, type Package, packageView, readPackage } from "./templates.js";
 import { INPUTS_DIR } from "./uploads.js";
-import { AGENTS_DIR, foldedName } from "./workspace/paths.js";
+import { foldedName } from "./workspace/folded.js";
+import { AGENTS_DIR } from "./workspace/paths.js";
 import { inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF } from "./validate.js";
 import { RUN_FILE_CUT_MAX } from "./run-files.js";
 import { errLine } from "./line-out.js";
@@ -95,7 +96,7 @@ export { ON_DATA_WITH_SERVER };
 export { PATTERN_MS };
 
 const PROMPT_FIELDS = ["description", "runs", "max_cost_usd", "input"];
-/** The run folder's own configuration a case's files never seed, by its folded name (paths.ts foldedName): the agent's
+/** The run folder's own configuration a case's files never seed, by its folded name (folded.ts foldedName): the agent's
  *  skills (only the server lays them, from the revision) and Claude's settings and skills, which a harness loads. */
 const OWN_CONFIG_DIRS: readonly string[] = [AGENTS_DIR, ".claude"];
 const CASE_FIELDS = ["parameters", "grants", "mcp", "web", "monid", "learning", "now", "email", "calendar", "feed", "previous", "files"];

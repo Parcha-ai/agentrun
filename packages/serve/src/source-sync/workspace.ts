@@ -63,7 +63,7 @@ function localFolder(data: string, key: string): Workspace {
     mkdir: async path => { await ensure(); await base.mkdir(at(path)); },
     remove: (path, options) => base.remove(at(path), options),
     grep: async (pattern, options) => {
-      const result = await base.grep(pattern, { ...options, path: at(options?.path) });
+      const result = await base.grep(pattern, { ...options, path: at(options?.path), ...(options?.skip === undefined ? {} : { skip: at(options.skip) }) });
       return { ...result, matches: result.matches.map(match => ({ ...match, path: match.path.slice(prefix.length + 1) })) };
     },
     exec: async (argv, options) => { await ensure(); return base.exec(argv, { ...options, cwd: at(options.cwd) }); },

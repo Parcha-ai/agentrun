@@ -725,7 +725,10 @@ function grepRules(pattern: string, options: GrepOptions): { rules: GrepRules; t
   if (!Number.isSafeInteger(max) || max < 1) throw new WorkspaceError("REFUSED", "grep's max is a whole number, 1 or more");
   const timeMs = options.timeMs ?? GREP_TIME_MS;
   if (!Number.isFinite(timeMs) || timeMs <= 0) throw new WorkspaceError("REFUSED", "grep's timeMs is a number above 0");
-  const rules = { pattern, glob: options.glob, limit: Math.min(max, GREP_MAX), fileMax: GREP_FILE_MAX, lineMax: GREP_LINE_MAX, probe: BINARY_PROBE };
+  const rules = {
+    pattern, glob: options.glob, limit: Math.min(max, GREP_MAX), fileMax: GREP_FILE_MAX, lineMax: GREP_LINE_MAX, probe: BINARY_PROBE,
+    ...(options.skip === undefined ? {} : { skip: relativeSegments(options.skip) }),
+  };
   return { rules, timeMs: Math.min(timeMs, GREP_TIME_MS) };
 }
 

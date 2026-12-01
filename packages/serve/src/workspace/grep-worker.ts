@@ -5,11 +5,13 @@
 // for a link mid-search, each entry is opened by its path below `root` through no link anywhere on the way (beneath.ts:
 // macOS's O_NOFOLLOW_ANY), so a link swapped in fails the open and the entry is skipped: no byte from outside is read.
 // A job with `texts` searches those files' bytes instead, handed over whole (a claim's skills, revision-skills.ts
-// readingSkills), by the same rules and under the same deadline.
+// readingSkills), by the same rules and under the same deadline. A job's `skip` folder is never opened, so nothing in it
+// counts toward the limit.
 // Each match is posted as it is found; the last message is `{ done: false | "max" }`.
 import { closeSync, constants, fstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { parentPort, workerData } from "node:worker_threads";
 import { openBeneathSync } from "./beneath.js";
+import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
 
 /** A file grep searches from its bytes: `path` is its match path, and what a glob is tested against. */
@@ -35,6 +37,8 @@ export type GrepRules = {
   readonly fileMax: number;
   readonly lineMax: number;
   readonly probe: number;
+  /** A folder's segments (GrepOptions skip): an entry there, by folded names (foldedBelow), is never opened. */
+  readonly skip?: readonly string[];
 };
 type Match = { path: string; line: number; text: string };
 
@@ -48,6 +52,8 @@ function run(job: GrepJob, post: (message: unknown) => void): void {
   let found = 0;
   const STOP = Symbol("stop");
 
+  /** Whether `rel` is in the folder the job skips. */
+  const skipped = (rel: string): boolean => job.skip !== undefined && foldedBelow(rel.split("/"), job.skip) !== undefined;
   /** Whether a file of `size` bytes at `rel`, named `name`, is searched: within the size, and the glob's. */
   const searched = (size: number, rel: string, name: string): boolean => size <= job.fileMax && !(glob && !glob.regex.test(glob.whole ? rel : name));
   const searchFile = (fd: number, size: number, rel: string, name: string): void => {
@@ -77,8 +83,9 @@ function run(job: GrepJob, post: (message: unknown) => void): void {
     }
   };
   /** Entry `name` of folder `dir` (`rel` below the root), opened without following a link (off /proc/self/fd, none on
-   *  the way either), searched if it is a file or a folder. */
+   *  the way either), searched if it is a file or a folder; never opened in the folder the job skips. */
   const searchEntry = (folder: GrepFolder, dir: string, name: string, rel: string): void => {
+    if (skipped(rel)) return;
     let fd: number;
     try {
       fd = folder.procFd ?openSync(`${dir}/${name}`, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) : openBeneathSync(folder.root, rel, O_RDONLY | O_NONBLOCK);
@@ -105,7 +112,7 @@ function run(job: GrepJob, post: (message: unknown) => void): void {
 
   try {
     if ("texts" in job) {
-      for (const { path, bytes } of job.texts) if (searched(bytes.byteLength, path, path.slice(path.lastIndexOf("/") + 1))) searchBytes(bytes, path);
+      for (const { path, bytes } of job.texts) if (!skipped(path) && searched(bytes.byteLength, path, path.slice(path.lastIndexOf("/") + 1))) searchBytes(bytes, path);
     } else if (job.only === undefined) searchDir(job, job.dir, job.rel);
     else searchEntry(job, job.dir, job.only, job.rel);
     post({ done: false });
