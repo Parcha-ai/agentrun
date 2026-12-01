@@ -22,6 +22,9 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
+/** Whose run each claim here is (computer-for-claim.ts ClaimIdentity). A browser session keeps the run's labels alone. */
+const WHOSE = { server: "0123456789ab", startedAt: 1_764_547_200_000 };
+
 /** A browser provider in the computer module's shape: each create a session under its labels, its connect handing over
  *  `url` as its CDP target (as Browserbase's, Kernel's and the local Chrome's do) or `gone` once it has ended. */
 function browserProvider(id, url, record) {
@@ -78,7 +81,7 @@ for (const [provider, keys, url] of [
     const providers = { [provider]: () => browserProvider(provider, url, record) };
     const spec = () => ({ image: "browser", lifetimeMs: 600_000, network: "open" });
 
-    const answer = await computerForClaim({ runId: "run-1", epoch: 2, computer: { kind: "browser", provider } }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec, workspace: localWorkspace(root), check: { readBackOf, epoch: 2 } });
+    const answer = await computerForClaim({ runId: "run-1", epoch: 2, ...WHOSE, computer: { kind: "browser", provider } }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec, workspace: localWorkspace(root), check: { readBackOf, epoch: 2 } });
     assert.equal(answer.computer?.kind, "browser");
     assert.deepEqual(record.created, [], "the claim makes no session");
     const sessions = claimBrowserProvider(answer.computer.browser);
@@ -125,7 +128,7 @@ test("a browser computer's live view rides the session the browser tool opened: 
   const url = "ws://127.0.0.1:9222/devtools/browser/abc";
   const record = { created: [], released: [], connects: 0 };
   const viewers = [];
-  const answer = await computerForClaim({ runId: "run-1", epoch: 2, computer: { kind: "browser", provider: "local-chrome" } }, store, {
+  const answer = await computerForClaim({ runId: "run-1", epoch: 2, ...WHOSE, computer: { kind: "browser", provider: "local-chrome" } }, store, {
     mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: { "local-chrome": () => browserProvider("local-chrome", url, record) },
     spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), workspace: localWorkspace(root), check: { readBackOf, epoch: 2 },
     // The desktop's and phone's viewer (computer-live.ts): never for a browser, whose view is the browser tool's own.
@@ -161,7 +164,7 @@ test("a browser computer's claim releases the run's sessions of a lower epoch fi
   };
   // An earlier claim's session (epoch 1) its runner never let go, and another run's, which is never touched.
   const record = { created: [{ id: "left-1", labels: { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.session": "ar-run-1-1" } }, { id: "other-1", labels: { "agentrun.run": "run-2", "agentrun.epoch": "1" } }], released: [], connects: 0 };
-  const claim = (epoch) => computerForClaim({ runId: "run-1", epoch, computer: { kind: "browser", provider: "local-chrome" } }, store, {
+  const claim = (epoch) => computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: { kind: "browser", provider: "local-chrome" } }, store, {
     mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: { "local-chrome": () => browserProvider("local-chrome", "ws://127.0.0.1:9222/devtools/browser/abc", record) },
     spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), workspace: localWorkspace(root), check: { readBackOf, epoch },
   });

@@ -22,7 +22,7 @@ import { readBackOf as bindReadBackOf } from "@parcha/agentrun-computer";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { openSqliteStore } from "../dist/store/index.js";
-import { archilClaim, archilWorkspace, computerForClaim, localWorkspace } from "../dist/workspace/index.js";
+import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, serverIdOf } from "../dist/workspace/index.js";
 import { agentDiskStore, archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf as archilReadBackOf } from "./fixtures/archil-readback.mjs";
@@ -121,7 +121,9 @@ test("Rule 5: with every key planted, a Mode 1 sandbox's computer, a faux deskto
 
   // Mode 1, a sandbox on faux-sandbox: the provider is made with its key; the computer is sent none.
   const record = { created: [], options: [] };
-  const sandbox = await computerForClaim({ runId: "run-1", epoch: 1, computer: { kind: "sandbox", provider: "faux-sandbox" } }, store, {
+  // The claims' server and run start (a claim's identity beside its run and epoch).
+  const whose = { server: await serverIdOf(store), startedAt: 1_764_547_200_000 };
+  const sandbox = await computerForClaim({ runId: "run-1", epoch: 1, ...whose, computer: { kind: "sandbox", provider: "faux-sandbox" } }, store, {
     mode: 1, kinds: faux.kinds, keyTable: faux.keyTable, sealKey, spec: SPEC,
     providers: { "faux-sandbox": (options) => (record.options.push(options), recordingProvider(join(scratch, "work"), record)) },
     workspace: localWorkspace(join(scratch, "work")), check: { readBackOf: bindReadBackOf, epoch: 1 },
@@ -133,7 +135,7 @@ test("Rule 5: with every key planted, a Mode 1 sandbox's computer, a faux deskto
 
   // Mode 1, a desktop on faux-desktop: --faux's own launch, handed no key (it declares none).
   const launched = [];
-  const desktop = await computerForClaim({ runId: "run-2", epoch: 1, computer: { kind: "desktop", provider: "faux-desktop" } }, store, {
+  const desktop = await computerForClaim({ runId: "run-2", epoch: 1, ...whose, computer: { kind: "desktop", provider: "faux-desktop" } }, store, {
     mode: 1, kinds: faux.kinds, keyTable: faux.keyTable, sealKey, spec: SPEC, providers: {},
     launch: async (entry, spec) => (launched.push({ provider: entry.id, spec }), faux.launch(entry, spec)),
     workspace: localWorkspace(join(scratch, "work")), check: { readBackOf: bindReadBackOf, epoch: 1 },
@@ -156,7 +158,7 @@ test("Rule 5: with every key planted, a Mode 1 sandbox's computer, a faux deskto
   const archilKinds = { ...faux.kinds, PROVIDERS: faux.kinds.PROVIDERS.map((one) => (one.id === "faux-sandbox" ? { ...one, mounts: ["archil"], imageNamed: true } : one)) };
   // The run's row as the claim's own (epoch 1, its runner), which fences the claim's writes of the run's folder.
   const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 1, runner: "runner-1" }) } };
-  const remote = await computerForClaim({ runId: "run-3", epoch: 1, computer: { kind: "sandbox", provider: "faux-sandbox" } }, claimStore, {
+  const remote = await computerForClaim({ runId: "run-3", epoch: 1, ...whose, computer: { kind: "sandbox", provider: "faux-sandbox" } }, claimStore, {
     mode: 2, kinds: archilKinds, keyTable: faux.keyTable, sealKey, spec: SPEC,
     providers: { "faux-sandbox": (options) => (mounted.options.push(options), recordingProvider(join(scratch, "work"), mounted)) },
     workspace, check: { readBackOf: archilReadBackOf, epoch: 1 }, revokeMount: () => claim.revoke(),

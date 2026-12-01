@@ -5,6 +5,8 @@
 // deleted: its live view closed, its hold ended, its connection closed and its meter stopped, but the machine, its files
 // and its background processes as they were. The next claim of the run by the same runner, under the same presence
 // incarnation (this process), attaches it again (computer-for-claim.ts reattach) and is never told it was replaced.
+// The run is the same run alone: of the same server, started when the one that left it was (a run id is a caller's,
+// one run's within one server's store, and a run made again under a freed id is another run).
 //
 // It lives in this process's memory alone: a crash, a restart or another runner never finds it, and makes a new
 // computer, the old one deleted by that claim's release of the run's older computers (its labels carry the lost claim's
@@ -12,15 +14,19 @@
 // removed. One whose process exits first is deleted by the next claim's release of the run's older computers, the run's
 // end, or the janitor's sweep at its deadline.
 import type { MountKind } from "@parcha/agentrun-computer";
+import type { ClaimIdentity } from "./computer-for-claim.js";
 import type { KeptHolder } from "./computer-kept.js";
 
 /** How long a computer a lost claim left waits for the same runner's next claim: one minute. */
 export const LEFT_MS = 60_000;
 
-/** A computer a lost claim left running: who left it (its runner and incarnation), the claim epoch its labels carry, its
- *  provider (registry id), kind and ref, how it holds the run's folder, and its delete. */
+/** A computer a lost claim left running: whose run it is (its id, its server's and its start: ClaimIdentity's), who
+ *  left it (its runner and incarnation), the claim epoch its labels carry, its provider (registry id), kind and ref, how
+ *  it holds the run's folder, and its delete. */
 export type Left = {
   readonly runId: string;
+  readonly server: string;
+  readonly startedAt: number;
   readonly holder: KeptHolder;
   readonly epoch: number;
   readonly provider: string;
@@ -36,40 +42,45 @@ export type Left = {
 
 const left = new Map<string, { readonly entry: Left; readonly timer: ReturnType<typeof setTimeout> }>();
 
+/** The key a run's left computer is kept under: its server, its start and its id. */
+const keyOf = (run: Pick<ClaimIdentity, "runId" | "server" | "startedAt">) => `${run.server}\n${run.startedAt}\n${run.runId}`;
+
 /** `entry` left for the same runner's next claim of its run, until `ms`; then dropped. One left before it for the run is
  *  dropped at once. */
 export function leaveComputer(entry: Left, ms: number = LEFT_MS, log: (line: string) => void = () => {}): void {
-  const before = left.get(entry.runId);
+  const key = keyOf(entry);
+  const before = left.get(key);
   if (before) {
-    left.delete(entry.runId);
+    left.delete(key);
     clearTimeout(before.timer);
     void drop(before.entry, log);
   }
   const timer = setTimeout(() => {
-    if (left.get(entry.runId)?.entry !== entry) return;
-    left.delete(entry.runId);
+    if (left.get(key)?.entry !== entry) return;
+    left.delete(key);
     void drop(entry, log);
   }, ms);
   timer.unref?.();
-  left.set(entry.runId, { entry, timer });
+  left.set(key, { entry, timer });
 }
 
-/** The computer left for run `runId`, taken: only by a claim of the same runner and incarnation at a later epoch, of the
- *  same provider and kind, holding the run's folder the same way. Any other finds none, and the left one waits for its
- *  time (or the claim's release of the run's older computers deletes it first). */
-export function takeLeft(runId: string, holder: KeptHolder | undefined, epoch: number, match: { readonly provider: string; readonly kind: string; readonly folder?: MountKind }): Left | undefined {
-  const held = left.get(runId);
+/** The computer left for the claim's run (its id, server and start), taken: only by a claim of the same runner and
+ *  incarnation at a later epoch, of the same provider and kind, holding the run's folder the same way. Any other finds
+ *  none, and the left one waits for its time (or the claim's release of the run's older computers deletes it first). */
+export function takeLeft(claim: ClaimIdentity, holder: KeptHolder | undefined, match: { readonly provider: string; readonly kind: string; readonly folder?: MountKind }): Left | undefined {
+  const key = keyOf(claim);
+  const held = left.get(key);
   if (!held || !holder) return undefined;
   const { entry } = held;
-  if (entry.holder.runner !== holder.runner || entry.holder.incarnation !== holder.incarnation || entry.epoch >= epoch) return undefined;
+  if (entry.holder.runner !== holder.runner || entry.holder.incarnation !== holder.incarnation || entry.epoch >= claim.epoch) return undefined;
   if (entry.provider !== match.provider || entry.kind !== match.kind || entry.folder !== match.folder) return undefined;
-  left.delete(runId);
+  left.delete(key);
   clearTimeout(held.timer);
   return entry;
 }
 
-/** The computer left for run `runId`, if one is: what a test reads. */
-export const leftOf = (runId: string): Left | undefined => left.get(runId)?.entry;
+/** The computer left for a run of id `runId`, if one is: what a test reads. */
+export const leftOf = (runId: string): Left | undefined => [...left.values()].find((held) => held.entry.runId === runId)?.entry;
 
 async function drop(entry: Left, log: (line: string) => void): Promise<void> {
   await entry.drop().catch((error: unknown) => log(`the ${entry.kind} run ${entry.runId}'s lost claim left could not be deleted: ${error instanceof Error ? error.message : String(error)} (the next claim's release of the run's older computers, the run's end or the janitor deletes it)`));

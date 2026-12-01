@@ -133,6 +133,11 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 	return ok({ deleted, kept, ...(leftovers === undefined ? {} : { leftovers }) });
 }
 
+export interface ReleaseOlderOptions extends CallContext {
+	/** More labels every computer it releases carries, beside the run's (serve: its server's, SERVER_LABEL). */
+	labels?: Record<string, string>;
+}
+
 export interface ReleasedOlder {
 	/** The run's computers deleted: each with a lower epoch, and each that carries no epoch it can read. */
 	released: ComputerRef[];
@@ -149,7 +154,9 @@ export interface ReleasedOlder {
  * epoch, and every one of the run whose epoch label is missing or unreadable, since it cannot prove it is current. The
  * run's computers of this epoch are kept. A computer of the run with a higher epoch means a later claim holds the run:
  * the call is refused as fenced before it releases anything. It lists by the run's label, and still holds each listed
- * computer to it: a computer of another run is never touched, whatever list gives.
+ * computer to it: a computer of another run is never touched, whatever list gives. With `labels`, it lists by those too
+ * and holds each listed computer to every one of them, so a computer that lacks one (serve: another server's run of the
+ * same id, by its agentrun.server) is never touched, released or counted as a later claim's.
  *
  * Every release is attempted. When any fails, the result is an error naming each computer left and why, and what was
  * released: a partial cleanup is never a success, so a caller revokes nothing and mounts nothing after it. An aborted
@@ -159,12 +166,12 @@ export interface ReleasedOlder {
  * An agent's computer (an owner label, readable or not, or an info marked owned, of a provider that declares
  * persistence) of a lower epoch is detached, never deleted: its state is the agent's, and the new claim attaches it.
  */
-export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal }: CallContext = {}): Promise<Result<ReleasedOlder>> {
+export async function releaseOlder(provider: ComputerProvider, run: string, epoch: number, { signal, labels: also = {} }: ReleaseOlderOptions = {}): Promise<Result<ReleasedOlder>> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) return fail("invalid", problem);
 	const what = `the release of run ${JSON.stringify(run)}'s computers below epoch ${epoch}`;
 	if (signal?.aborted) return fail("aborted", `${what} was aborted before it began`);
-	const listed = await provider.list({ [RUN_LABEL]: run }, { signal });
+	const listed = await provider.list({ ...also, [RUN_LABEL]: run }, { signal });
 	if (!listed.ok) return failAs(listed.error, `could not list run ${JSON.stringify(run)}'s computers: ${listed.error.message}`);
 
 	const { persistence } = provider.capabilities();
@@ -174,7 +181,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	const newer: string[] = [];
 	for (const info of listed.value) {
 		const { ref, labels } = info;
-		if (labels?.[RUN_LABEL] !== run) continue;
+		if (labels?.[RUN_LABEL] !== run || Object.entries(also).some(([key, value]) => labels[key] !== value)) continue;
 		const read = epochOf(labels);
 		const owned = tenureOf(info, persistence).agent;
 		if (!read.ok) {

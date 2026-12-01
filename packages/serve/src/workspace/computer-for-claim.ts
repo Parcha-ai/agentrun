@@ -48,7 +48,7 @@
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
 import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
-import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels, SERVER_LABEL } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
@@ -76,11 +76,19 @@ import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced,
 import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
 import type { Workspace } from "./workspace.js";
 
-/** What the claim knows of the run: its id, the claim's epoch, and where its computer setting is (the launch's own, else
- *  the revision's, else the launch's place, its v2 view). */
-export interface ClaimLaunch {
+/** Whose claim a run's computer is made for: the run, the claim's epoch, the server whose run it is (its id, serverIdOf:
+ *  a run id is a caller's, one run's within one server's store alone), and when the run's row was made (its started_at,
+ *  the store's clock at its insert), which a run made again under a freed id (its agent deleted with it) never shares. */
+export interface ClaimIdentity {
   readonly runId: string;
   readonly epoch: number;
+  readonly server: string;
+  readonly startedAt: number;
+}
+
+/** What the claim knows of the run: its identity (ClaimIdentity), and where its computer setting is (the launch's own,
+ *  else the revision's, else the launch's place, its v2 view). */
+export interface ClaimLaunch extends ClaimIdentity {
   /** The run's agent: the owner of its own computer where its setting is persistent (agent-computer.ts). */
   readonly agentId?: string;
   /** The claim itself, as the live view's registration fences on it (absent: its run and epoch). */
@@ -341,13 +349,24 @@ const unavailable = (words: string): Error => Object.assign(new Error(words), { 
 const claimLost = (words: string): Error => Object.assign(new Error(words), { code: "claim_lost" });
 const noop = async (): Promise<void> => {};
 
-/** A claim's create request: the run and its claim epoch, so a retry of the claim's create finds the computer it made.
- *  Each claim takes the run's next epoch, so two claims of one run never share a request, and so never a computer's
- *  name: a dial machine's token and hub socket go by that name (the computer package's hosted/provider.ts). */
-export const claimRequestId = (claim: { readonly runId: string; readonly epoch: number }) => `${claim.runId}#${claim.epoch}`;
+/** A claim's create request: <server>:<run's start>:<run>#<epoch>, so a retry of the claim's create finds the computer
+ *  it made. Each claim takes the run's next epoch, so two claims of one run never share a request, and so never a
+ *  computer's name: a dial machine's token and hub socket go by that name (the computer package's hosted/provider.ts).
+ *  A provider finds a create's computer by that name across its whole vendor account, so the server's id and the run's
+ *  start are in it too: another server's run of the same id, or a run made again under a freed id, never has this
+ *  request, and so is never handed this claim's computer. An identity without both is a caller's mistake: it throws. */
+export const claimRequestId = (claim: ClaimIdentity): string => {
+  if (typeof claim.server !== "string" || !/^[0-9a-f]{12}$/.test(claim.server)) throw new TypeError(`a claim's server must be this server's id (12 hex digits), not ${JSON.stringify(claim.server)}`);
+  if (!Number.isSafeInteger(claim.startedAt) || claim.startedAt < 0) throw new TypeError(`a claim's startedAt must be its run's start in whole milliseconds, not ${JSON.stringify(claim.startedAt)}`);
+  return `${claim.server}:${claim.startedAt}:${claim.runId}#${claim.epoch}`;
+};
 
 /** The create request of the claim's `times`th sandbox made after a loss: the claim's own, then the count. */
-export const lostRequestId = (claim: { readonly runId: string; readonly epoch: number }, times: number) => `${claimRequestId(claim)}#lost-${times}`;
+export const lostRequestId = (claim: ClaimIdentity, times: number) => `${claimRequestId(claim)}#lost-${times}`;
+
+/** The labels of a computer of this claim: its run's, its epoch's (`epoch`, the claim's unless given: a computer kept or
+ *  left by an earlier one) and its server's (runLabels). */
+const claimLabels = (claim: ClaimIdentity, epoch = claim.epoch) => runLabels(claim.runId, epoch, claim.server);
 
 /** A kept machine (its provider's `id`) a claim gave back, and what marks its row ended once it is gone. */
 type KeptGone = { readonly id: string; readonly gone: () => Promise<void> };
@@ -373,20 +392,22 @@ function keptDeletes(provider: ComputerProvider, kept: KeptGone): ComputerProvid
  *  failure thrown in its words; the ones it deleted, each an earlier claim's computer its runner never let go (a runner
  *  lost, a crash). A run's first claim is epoch 1 (a queued run is epoch 0; each claim and release moves it up one): no
  *  claim came before it to leave a computer, so the provider is not asked (its list is a vendor round trip before the
- *  create). */
-async function releaseOlderClaims(provider: ComputerProvider, claim: { readonly runId: string; readonly epoch: number }, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }): Promise<readonly ComputerRef[]> {
+ *  create). Only the computers of this server's run (its server label, `claim.server`) are: another server's run of the
+ *  same id is never touched. A browser's sessions carry no server label (`server` absent): the run's alone. */
+async function releaseOlderClaims(provider: ComputerProvider, claim: { readonly runId: string; readonly epoch: number; readonly server?: string }, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }): Promise<readonly ComputerRef[]> {
   if (claim.epoch <= 1) return [];
   // Each delete that answers ok ends its interval as it answers (computer-intervals.ts endingDeletes), so one deleted
   // before another failed, or before the call was cut, keeps its end; one detached or not let go is left open.
   const releasing = ending ? endingDeletes(provider, ending.entry, ending.writes) : provider;
-  const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, signal ? { signal } : {});
+  const labels: Record<string, string> = claim.server === undefined ? {} : { [SERVER_LABEL]: claim.server };
+  const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, { labels, ...(signal ? { signal } : {}) });
   if (!older.ok) throw failed(older.error);
   return older.value.released;
 }
 
 /** The agent's computer setting: the launch's, else its revision's (computer, else place), else the launch's place. The
  *  run's end reads it the same way (run-end-computers.ts). */
-export async function settingOf(launch: ClaimLaunch, store: Pick<Store, "agents">): Promise<ComputerSetting | undefined> {
+export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revisionId" | "place">, store: Pick<Store, "agents">): Promise<ComputerSetting | undefined> {
   if (launch.computer) return launch.computer;
   const body = launch.revisionId ? ((await store.agents.revision(launch.revisionId))?.body as { computer?: RevisionComputer; place?: PlaceView } | undefined) : undefined;
   if (body?.computer) return body.computer;
@@ -641,7 +662,7 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
  *  ended by each delete that answers ok. A create refused for capacity is said on `log` (createRefusal). */
 async function providerLaunch(
   provider: ComputerProvider,
-  claim: { readonly runId: string; readonly epoch: number },
+  claim: ClaimIdentity,
   spec: ComputerSpec,
   signal: AbortSignal | undefined,
   interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone },
@@ -894,7 +915,7 @@ type OwnedContext = {
  */
 async function ownedLaunch(
   provider: ComputerProvider,
-  claim: { readonly runId: string; readonly epoch: number },
+  claim: ClaimIdentity,
   spec: ComputerSpec,
   context: OwnedContext,
   signal: AbortSignal | undefined,
@@ -926,7 +947,7 @@ async function ownedLaunch(
 /** The owned launch once the run holds the agent's computer (ownedLaunch): found and attached, or made; connected. */
 async function ownedStart(
   provider: ComputerProvider,
-  claim: { readonly runId: string; readonly epoch: number },
+  claim: ClaimIdentity,
   spec: ComputerSpec,
   context: OwnedContext,
   hold: AgentComputerHold,
@@ -1164,7 +1185,9 @@ export async function computerForClaim(
     const ready = await readyImage(entry, provider, signal, deps.onImageWait);
     const image = ready ?? asked.image;
     if (image === undefined) throw ownWords(`${entry.label} names no image for its ${kind} computer and prepares none`);
-    return { ...asked, image, labels: runLabels(launch.runId, launch.epoch), ...(gpu ? { gpu } : {}) };
+    // Every computer of this server's run carries its server's label too (claimLabels); a browser's sessions, each its
+    // own request, carry the run's alone.
+    return { ...asked, image, labels: kind === "browser" ? runLabels(launch.runId, launch.epoch) : claimLabels(launch), ...(gpu ? { gpu } : {}) };
   };
   /** How a sandbox of `provider` this claim holds is started again once its provider lost it (lostAware): made from
    *  `specNow` (the lost one's spec, or for one taken back from the park this claim's own, read when it is needed), under
@@ -1258,7 +1281,7 @@ export async function computerForClaim(
       ownKind = back.kind;
       reach = reachSpec(entry, provider, back.kind, configuration);
       const screen = back.kind === "sandbox" ? undefined : back.kind;
-      made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, runLabels(launch.runId, back.epoch), screen) } : {}) };
+      made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, back.epoch), screen) } : {}) };
       madeBy = entry;
       const { os, osVersion, arch } = again.hello;
       deps.onConnected?.({ provider: entry.label, kind: back.kind, hello: { os, ...(osVersion ? { osVersion } : {}), arch } });
@@ -1280,9 +1303,11 @@ export async function computerForClaim(
     // paired one or --faux's. One that isn't this setting's is left to the launch's releaseOlderClaims and its keep's end.
     // Before it, the computer this runner's lost claim of the run left in this process (computer-left.ts): taken only by
     // this runner under the same incarnation, of this setting's provider and kind, holding the run's folder the same way.
+    // Either is taken only by the same run: this server's, started when the one that kept or left it was (a run made
+    // again under a freed id never takes the deleted run's computer).
     async reattach(entry, { kind, keys, configuration, folder, gpu, persistent, signal }) {
       const ours = !persistent && !paired.some((row) => row.id === entry.id) && !(deps.launch && (deps.launches?.(entry.id) ?? true));
-      const back = ours ? takeLeft(launch.runId, launch.holder, launch.epoch, { provider: entry.id, kind, ...(folder ? { folder } : {}) }) : undefined;
+      const back = ours ? takeLeft(launch, launch.holder, { provider: entry.id, kind, ...(folder ? { folder } : {}) }) : undefined;
       if (back) {
         const again = await leftBack(entry, back, { kind, keys, configuration, folder, gpu, signal });
         if (again) return again;
@@ -1290,6 +1315,9 @@ export async function computerForClaim(
       const record = kept;
       kept = undefined;
       if (!record || !store.settings) return undefined;
+      // Kept by another run of this id (one deleted with its agent, whose id was given again; a row with no start is from
+      // before runs' computers carried one): never this run's to take, its end is its row's.
+      if (record.started !== launch.startedAt) return undefined;
       if (persistent || paired.some((row) => row.id === entry.id) || (deps.launch && (deps.launches?.(entry.id) ?? true)) || record.provider !== entry.id || record.kind !== kind || record.folder !== folder) return undefined;
       // Kept pinned to another runner (or another process of this runner's name): the claim rule let this claim have the
       // run only once that runner was gone, or no longer claiming. Taken off its row, it is tried here all the same (a
@@ -1378,7 +1406,7 @@ export async function computerForClaim(
         // Made under this launch by the claim that parked it, so with the network this claim's spec asks.
         reach = reachSpec(entry, provider, record.kind, configuration);
         const screen = record.kind === "sandbox" ? undefined : record.kind;
-        made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, runLabels(launch.runId, record.epoch), screen) } : {}) };
+        made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, claimLabels(launch, record.epoch), screen) } : {}) };
         madeBy = entry;
         const { os, osVersion, arch } = again.hello;
         deps.onConnected?.({ provider: entry.label, kind: record.kind, hello: { os, ...(osVersion ? { osVersion } : {}), arch }, kept: true });
@@ -1422,8 +1450,8 @@ export async function computerForClaim(
       // booked) only while the tool holds it.
       if (kind === "browser") {
         // The run's sessions of a lower claim epoch go first, as a computer's do (the janitor's releaseOlder); the ones it
-        // released, by id and when, are the browser's sweptOlder.
-        const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
+        // released, by id and when, are the browser's sweptOlder. Its sessions carry the run's labels alone (specOf).
+        const swept = await saying(releaseOlderClaims(provider, { runId: launch.runId, epoch: launch.epoch }, signal, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
         const opened = claimBrowser(provider, spec);
         madeBy = entry;
@@ -1656,7 +1684,7 @@ export async function computerForClaim(
         const ref = keeps.computer.ref;
         const fence = (launch.claim ?? { runId: launch.runId, epoch: launch.epoch }) as Claim;
         const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
-        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + KEEP_MS, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}) }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
+        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + KEEP_MS, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
         return row ? { row, stamped } : undefined;
       } catch {
         return undefined;
@@ -1723,7 +1751,7 @@ export async function computerForClaim(
           await revoke();
         }
       };
-      leaveComputer({ runId: launch.runId, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), drop }, undefined, deps.log ?? stderrLog);
+      leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), drop }, undefined, deps.log ?? stderrLog);
       return true;
     },
     async park(cause: ParkCause): Promise<boolean> {

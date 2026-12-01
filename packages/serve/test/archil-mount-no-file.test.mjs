@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { putSealedKey } from "../dist/server-keys.js";
-import { archilClaim, archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
+import { archilClaim, archilWorkspace, computerForClaim, serverIdOf } from "../dist/workspace/index.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
@@ -81,7 +81,7 @@ async function mountedRun(t, { existing = [] } = {}) {
   };
   // The run's row as the claim's own (epoch 3, its runner), which fences the claim's writes of the run's folder.
   const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
-  const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
+  const answer = await computerForClaim({ runId: "run-1", epoch: 3, server: await serverIdOf(store), startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
     mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
     spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
     workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),

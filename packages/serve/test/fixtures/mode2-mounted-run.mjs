@@ -18,7 +18,7 @@ const { saveArchilSettings, storeAgentDisk } = await import("../../dist/archil-s
 const { ARCHIL_API_KEY_ROW } = await import("../../dist/workspace/index.js");
 const { sealColumn, sealedAt } = await import("../../dist/store/seal.js");
 const { OPENCODE_STANDIN_ENV } = await import("../../dist/adapters.js");
-const { computerForClaim } = await import("../../dist/workspace/index.js");
+const { computerForClaim, serverIdOf } = await import("../../dist/workspace/index.js");
 const { putSealedKey } = await import("../../dist/server-keys.js");
 const { FakeArchilDisk } = await import("./archil-fake.mjs");
 const { readBackOf } = await import("./archil-readback.mjs");
@@ -73,12 +73,17 @@ function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach) {
       return { ok: true, value: undefined };
     },
   };
-  // The claim's own read-back check, under its epoch, as the runner's composer gives it.
-  return (launch, store, given) => (epoch = launch.epoch, computerForClaim(launch, store, {
-    ...given, kinds: KINDS, providers: { e2b: () => provider },
-    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
-    check: { readBackOf, epoch: launch.epoch },
-  }));
+  // The claim's own read-back check, under its epoch, as the runner's composer gives it; whose run it is (this server's
+  // id and the run's start) read from the store, as claimComputer reads it.
+  return async (launch, store, given) => {
+    epoch = launch.epoch;
+    const whose = { server: await serverIdOf(store), startedAt: (await store.runs.get(launch.runId)).startedAt };
+    return computerForClaim({ ...launch, ...whose }, store, {
+      ...given, kinds: KINDS, providers: { e2b: () => provider },
+      spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+      check: { readBackOf, epoch: launch.epoch },
+    });
+  };
 }
 
 /** A Mode 2 run of a revision with one skill, over the Archil fake `disk`, in a fresh store (`learns`: a learning run, its seed

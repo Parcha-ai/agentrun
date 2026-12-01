@@ -29,7 +29,7 @@ const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/index.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { FAUX_BROWSER_ENV } = await import("../dist/tools.js");
 const { FAUX_ENV } = await import("../dist/model.js");
@@ -597,7 +597,7 @@ async function cliRun(t, prefix, { runnerOptions = {}, hooks = (registered) => r
   const computerDeps = { kinds: faux.kinds, keyTable: faux.keyTable, providers: { "faux-desktop": () => vendor }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open", cpus: 2, memoryMb: 4096 }), check: { readBackOf } };
   // The harness table loads a test's module only under a test runner (harness-table.ts): the flag is handed the runner.
   const env = { ...PRICES, ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: gw.url, AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
-  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim, computerDeps };
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps };
   const specOf = async (claim, run, given) => {
     const spec = await cliRunSpecFromLaunch(given, run, deps, claim);
     return { ...spec, lifecycle: { ...spec.lifecycle, beforeRelease: hooks(spec.lifecycle?.beforeRelease ?? []) } };

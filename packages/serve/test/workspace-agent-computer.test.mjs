@@ -30,6 +30,8 @@ function scratch() {
 }
 
 const PERSISTENT = { kind: "desktop", provider: "orgo", persistent: true };
+/** Each run's row's start (runs.started_at), whose run a claim's computer is with the server's id. */
+const STARTED = 1_764_547_200_000;
 const KEYS = { ORGO_API_KEY: "fake-test-key", ORGO_WORKSPACE_ID: "ws-fake" };
 const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys"];
 
@@ -133,8 +135,10 @@ async function setup(setting = PERSISTENT, keys = KEYS) {
   const notes = [];
   const provider = keeperProvider(root, computers, calls);
   const providers = { orgo: () => provider };
+  // Whose each run is (computer-for-claim.ts ClaimIdentity): this server's id, and the run row's start.
+  const whose = { server: await serverIdOf(store), startedAt: STARTED };
   const claim = (runId, epoch = 1, extra = {}) =>
-    computerForClaim({ runId, epoch, agentId: "agent-1", computer: setting }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch }, onComputerNote: (words) => notes.push(words), ...extra });
+    computerForClaim({ runId, epoch, ...whose, agentId: "agent-1", computer: setting }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch }, onComputerNote: (words) => notes.push(words), ...extra });
   return { store, computers, calls, notes, provider, claim };
 }
 
@@ -146,7 +150,7 @@ test("a persistent setting's first run makes the agent's computer under its owne
   const server = await serverIdOf(store);
   assert.deepEqual(spec.owner, { agent: "agent-1", server });
   assert.equal(spec.lifetimeMs, undefined, "an agent's computer has no run deadline");
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "1" });
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.server": server });
   assert.match(notes[0], /^Made this agent's own computer computer-c-1/);
   assert.deepEqual(agentComputerView(await agentComputerOf(store, "agent-1")), { provider: "orgo", image: "linux", id: "c-1", name: "computer-c-1", state: "held", run_id: "run-1", since: agentComputerView(await agentComputerOf(store, "agent-1")).since });
   await first.release();
@@ -530,7 +534,7 @@ test("a persistent run needs its agent: without one it is refused in words, with
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(KEYS)) await putSealedKey(store, sealKey, name, value);
   await assert.rejects(
-    computerForClaim({ runId: "run-1", epoch: 1, computer: PERSISTENT }, store, { mode: 1, kinds: KINDS, sealKey, providers: { orgo: () => keeperProvider(root, new Map(), calls) }, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } }),
+    computerForClaim({ runId: "run-1", epoch: 1, server: await serverIdOf(store), startedAt: STARTED, computer: PERSISTENT }, store, { mode: 1, kinds: KINDS, sealKey, providers: { orgo: () => keeperProvider(root, new Map(), calls) }, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } }),
     (error) => error.code === "computer_unavailable" && /persistent off/.test(error.message),
   );
   assert.deepEqual(calls, []);
@@ -650,7 +654,7 @@ test("the claim refuses a persistent setting on a configuration that keeps none,
   const root = scratch();
   const store = memoryStore({ kind: "sandbox", provider: "docker", persistent: true });
   await assert.rejects(
-    computerForClaim({ runId: "run-1", epoch: 1, agentId: "agent-1", computer: { kind: "sandbox", provider: "docker", persistent: true } }, store, { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: {}, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } }),
+    computerForClaim({ runId: "run-1", epoch: 1, server: await serverIdOf(store), startedAt: STARTED, agentId: "agent-1", computer: { kind: "sandbox", provider: "docker", persistent: true } }, store, { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: {}, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 1 } }),
     (error) => error.code === "computer_unavailable" && /keeps no computer for an agent between runs/.test(error.message),
   );
   assert.deepEqual(calls, []);

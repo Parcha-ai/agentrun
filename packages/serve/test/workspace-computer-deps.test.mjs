@@ -21,7 +21,7 @@ import { fauxComputers } from "../dist/faux-computers.js";
 import { DEFAULT_BOX_ALLOW } from "../dist/box-settings.js";
 import { startServe } from "../dist/index.js";
 import { putSealedKey } from "../dist/server-keys.js";
-import { boxMaxTunnelsOf, computerDepsFrom as depsFrom, computerSpecOf, dockerHostAddressesOf, dockerVolumeOf, localWorkspace } from "../dist/workspace/index.js";
+import { boxMaxTunnelsOf, computerDepsFrom as depsFrom, computerSpecOf, dockerHostAddressesOf, dockerVolumeOf, localWorkspace, serverIdOf } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 import { withEnv } from "./support.mjs";
@@ -61,14 +61,21 @@ const ENV = {
   PATH: "/usr/bin:/bin",
 };
 
-/** The store's three parts the claim reads: no revision, sealed keys in memory, a ledger in memory. */
+/** The run row's start each claim here reads (runs.get): with the server's id, whose run the computer is. */
+const STARTED = 1_764_547_200_000;
+
+/** The store's parts the claim reads: no revision, sealed keys in memory, a ledger in memory, settings in memory (where
+ *  the server's id is), and each run's row with its start. */
 function memoryStore() {
   const keys = new Map();
   const ledger = new Map();
+  const saved = new Map();
   return {
     agents: { revision: async () => undefined },
     sealedKeys: { get: async (name) => keys.get(name), put: async (name, sealed) => void keys.set(name, sealed), remove: async (name) => void keys.delete(name), all: async () => [...keys].map(([name]) => ({ name })) },
     computerLedger: { put: async (p, id, labels, detail) => void ledger.set(`${p}/${id}`, { sessionId: id, labels, detail }), get: async (p, id) => ledger.get(`${p}/${id}`), list: async () => [...ledger.values()], remove: async (p, id) => void ledger.delete(`${p}/${id}`) },
+    settings: { get: async (key) => saved.get(key), putIfAbsent: async (key, value) => (saved.has(key) ? saved.get(key) : (saved.set(key, value), value)), all: async () => [] },
+    runs: { get: async (id) => ({ id, startedAt: STARTED }), launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t" }, sealed: null, createdAt: 0 }) },
   };
 }
 
@@ -110,20 +117,20 @@ async function desktopOn(provider) {
   const { computerForClaim, computerDeps } = computerDepsFrom({ env: ENV, store, sealKey, load });
   // As the spec builders call it: the composer's deps, then the claim's own.
   const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "desktop", provider } }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey });
-  return { answer, record };
+  return { answer, record, server: await serverIdOf(store) };
 }
 
 /** Every planted value found anywhere in `value` (its JSON). */
 const plantsIn = (value) => Object.entries(PLANTED).filter(([, planted]) => JSON.stringify(value).includes(planted)).map(([name]) => name);
 
 test("a key named in the server's environment wins over its saved one, and goes only into the provider call: the computer's spec carries no key, account key or database credential", async () => {
-  const { answer, record } = await desktopOn("e2b");
+  const { answer, record, server } = await desktopOn("e2b");
   assert.equal(answer.computer?.kind, "desktop");
   assert.deepEqual(record.loaded.map(([id, options]) => [id, options.apiKey]), [["e2b", PLANTED.envKey]], "the provider is built with the environment's key, over the saved one");
   assert.equal(record.created.length, 1);
   const [spec] = record.created;
   assert.deepEqual(plantsIn(spec), [], `no planted value in the computer's spec: ${JSON.stringify(spec)}`);
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "its labels are the run's, and only those");
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server }, "its labels are the run's and this server's, and only those");
   assert.equal(spec.env, undefined, "no environment is handed to the computer");
   assert.equal(spec.image, PREPARED, "the box template E2B's prepareImage() answers");
   assert.ok(spec.lifetimeMs > 0, "a deadline");
@@ -132,12 +139,12 @@ test("a key named in the server's environment wins over its saved one, and goes 
 });
 
 test("a key only saved in the store is opened with the server's seal key for the provider call alone: the computer's spec carries none of it", async () => {
-  const { answer, record } = await desktopOn("orgo");
+  const { answer, record, server } = await desktopOn("orgo");
   assert.equal(answer.computer?.kind, "desktop");
   assert.deepEqual(record.loaded.map(([id, options]) => [id, options.apiKey, options.workspaceId]), [["orgo", PLANTED.orgoKey, "ws-orgo-1"]], "the saved key and the workspace, opened for the provider");
   const [spec] = record.created;
   assert.deepEqual(plantsIn(spec), [], `no planted value in the computer's spec: ${JSON.stringify(spec)}`);
-  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" });
+  assert.deepEqual(spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": server });
   assert.equal(spec.image, "linux", "Orgo's base desktop");
   await answer.release();
 });
@@ -236,7 +243,8 @@ function fakeSandbox(root, record, declared = {}) {
 async function placeClaim(place, boxAllow, declared = {}, env = ENV) {
   const root = scratch();
   const sealKey = randomBytes(32);
-  const store = { ...(await savedKeysStore(sealKey)), runs: { launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, ...(boxAllow === undefined ? {} : { box_allow: boxAllow }) }, sealed: null, createdAt: 0 }) } };
+  const saved = await savedKeysStore(sealKey);
+  const store = { ...saved, runs: { ...saved.runs, launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, ...(boxAllow === undefined ? {} : { box_allow: boxAllow }) }, sealed: null, createdAt: 0 }) } };
   const record = { created: [], released: [], loaded: [] };
   const load = async (id, options) => (record.loaded.push([id, options]), fakeSandbox(root, record, declared));
   const { computerForClaim, computerDeps } = computerDepsFrom({ env, store, sealKey, kinds: KINDS, load });
