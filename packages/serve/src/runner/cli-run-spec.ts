@@ -23,7 +23,7 @@ import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, t
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
-import { claimSettled, claudeCliIn, installDirOf, installForClaim, installingWords } from "../harness-install.js";
+import { claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { HarnessUnavailable } from "../provider.js";
 import type { Approvals } from "../approvals.js";
 import { effortGuidance } from "../effort-guidance.js";
@@ -73,7 +73,7 @@ import { decisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
 import { entriesOf } from "./loop.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
-import { CLAUDE_SKILLS_OFF, claudeSkillArgs, claudeSkillsOff, KNOWS_NOTHING, skillsCarried } from "../claude-skills-off.js";
+import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
@@ -345,14 +345,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   const body = (revisionRow.body ?? {}) as RevisionBody;
-  // claude-agent on a server that serves others, or on a runner that can't prove it doesn't (claude-skills-off.ts): its CLI
-  // is handed no skill, and a run whose agent carries skills of its own is refused here, before anything of the run is
-  // laid, an agent saved before the rule and a run queued before it included.
-  const skillsOff = await claudeSkillsOff(launch.harness ?? body.harness, deps.serverFacts?.() ?? KNOWS_NOTHING, deps.env);
-  // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone (the same facts):
-  // a runner apart from its server that can't prove it, and a server that serves others, drop them.
+  // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone
+  // (claude-skill-args.ts): a runner apart from its server that can't prove it, and a server that serves others, drop them.
   const skillArgs = await claudeSkillArgs(deps.serverFacts?.() ?? KNOWS_NOTHING);
-  if (skillsOff && skillsCarried(body, revisionRow.skills) > 0) throw new ClaimRefused(CLAUDE_SKILLS_OFF);
   const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
   const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, sourceOptions);
   const revision = { kind: revisionRow.kind, body } as { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } };
@@ -547,9 +542,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // launch's learning start, so the runner reads no learning rows), then the effort guidance.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
   const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
-  // With claude-agent's skills off, no check: what skills the run has (its computer kind's own, the host's) stay in its
-  // prompt, and its adapter is handed none, so the CLI keeps its Skill tool off.
-  const check = movedProject || skillsOff ? undefined : await entry.skillCheck?.();
+  const check = movedProject ? undefined : await entry.skillCheck?.();
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const { system: instructions, native } = systemOf((body.instructions ?? "").trim(), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
@@ -623,7 +616,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       if (loginByToken(login)) await login.token();
       else {
         const claude = await import("@parcha/agentrun-harness-claude");
-        await loginBeforeRun(login, loginCli(claudeCliIn(installDirOf(deps.data, name!), claude.claudeAgentPlatform()), env), (cli, at) => claude.claudeLoginStatus(cli, at, env.PATH ? { path: env.PATH } : {}), { data: deps.data });
+        await loginBeforeRun(login, loginCli(await claudeCliOf(installDirOf(deps.data, name!), { version: claude.CLAUDE_AGENT_SDK_VERSION, platform: claude.claudeAgentPlatform() }), env), (cli, at) => claude.claudeLoginStatus(cli, at, env.PATH ? { path: env.PATH } : {}), { data: deps.data });
       }
     }
   }

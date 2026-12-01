@@ -74,9 +74,8 @@ import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostMod
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses } from "./harness-allow.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
-import { claudeSkillsRefusal, skillsCarried } from "./claude-skills-off.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
-import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
+import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
@@ -102,7 +101,7 @@ import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, 
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
-import { dialHost, liveReachOf, reachForRun } from "./live-reach.js";
+import { dialHost, liveReachOf, reachForRun, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
@@ -698,7 +697,8 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  options (API-only, its public URL, the address it listens on and its resolver, its tokens), what it holds (its
    *  store's URL), what it is bound to once it listens and the API keys made in its console, never the environment. The
    *  runner beside it reads them at each claim (runner/beside.ts serverFacts), for the harnesses it offers
-   *  (harness-allow.ts), and hands claude-agent's CLI no skill where they say it serves others (claude-skills-off.ts). */
+   *  (harness-allow.ts), and drops the arguments a model's Skill call hands claude-agent's skills where they say it serves
+   *  others (claude-skill-args.ts). */
   serverFacts: () => ServesOthersFacts;
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
@@ -1540,7 +1540,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const serverFacts = (): ServesOthersFacts => ({ ...ownFacts, ...(bound ? { bound } : {}), apiKeys: apiKeys.count });
   // Whether it serves others: what native connections and CLI learning run only without. Read again once it listens.
   let servesOthers = await servesOthersOf(ownFacts);
-  /** The facts the harnesses it offers (harness-allow.ts) and claude-agent's skills (claude-skills-off.ts) are decided by:
+  /** The facts the harnesses it offers (harness-allow.ts) are decided by:
    *  the server's own, with its runs' runners where they are. Under --no-runner they run on runners in processes of their
    *  own, which prove nothing of whom it serves. */
   const harnessFacts = (): ServesOthersFacts => ({ ...serverFacts(), runner: options.runnerApart === true ? { placement: "separate" } : { placement: "beside" } });
@@ -1552,10 +1552,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const why = harnessRefusal(await harnessesAllowed(), harness);
     if (why) throw new ApiError(HARNESS_NOT_ALLOWED, why, { details: { harness } });
   };
-  /** Why an agentic `body` (with its revision's skill `files`) is refused here for the skills it carries
-   *  (claude-skills-off.ts): claude-agent with skills on a server that serves others, by the same facts as the harnesses
-   *  it offers. Undefined where it runs. */
-  const skillsRefusal = (body: { harness?: string; skills?: unknown }, files: unknown) => claudeSkillsRefusal(harnessOfBody(body), skillsCarried(body, files), harnessFacts(), base);
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
@@ -1673,9 +1669,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   await recordRunEnv(store, runFacingNames((name) => startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name], Object.keys(base)));
   // Its runners on other hosts (AGENTRUN_RUNNER_HOSTS): a viewer's row naming one of their hosts is dialled there, with
-  // the proxy's proof under the seal key (live-reach.ts); any other host is never dialled. A hosted machine a runner in a
-  // process of its own made is relayed to that runner's attach listener the same way (dial-relay.ts).
-  const reach = liveReachOf(process.env, seal.key);
+  // the proxy's proofs (live-reach.ts): an HMAC under the seal key, and a signature where the server has its signing key
+  // (AGENTRUN_RELAY_SIGNING_KEY, a secret, so read as the launcher hands it over; a bad one stops the start); any other
+  // host is never dialled. A hosted machine a runner in a process of its own made is relayed to that runner's attach
+  // listener the same way (dial-relay.ts).
+  const reach = liveReachOf({ AGENTRUN_RUNNER_HOSTS: process.env.AGENTRUN_RUNNER_HOSTS, [RELAY_SIGNING_KEY_ENV]: secret(RELAY_SIGNING_KEY_ENV) }, seal.key);
   // The runner API (runner-api/routes.ts), when AGENTRUN_RUNNER_API is on: runners in remote mode reach the store through
   // it, on its own port, with TLS and their runner key; a setting it lacks refuses this start in words.
   const runnerApi = await runnerApiFromEnv({ store, storeKind: onSqlite ? "sqlite" : "postgres", env: process.env, secretOf: secret, log: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ...(options.runnerApiHost ? { host: options.runnerApiHost } : {}) });
@@ -2116,7 +2114,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       settings: store.settings,
       data,
       env: base,
-      pinned: async () => claudeCliIn(installDirOf(data, LOGIN_HARNESS), (await import("@parcha/agentrun-harness-claude")).claudeAgentPlatform()),
+      pinned: async () => {
+        const claude = await import("@parcha/agentrun-harness-claude");
+        return claudeCliOf(installDirOf(data, LOGIN_HARNESS), { version: claude.CLAUDE_AGENT_SDK_VERSION, platform: claude.claudeAgentPlatform() });
+      },
       // `refused` and `turn`: the keys are counted when the refusal is asked (inside the turn-on's turn, the keys' own).
       ...oneOwner,
       startOff: signInHereOff(host, options.publicUrl, boundLoopback, options.publicUrlFrom),
@@ -2687,7 +2688,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The runner beside this server, when its run isolation was refused (cli.ts): its word, kept in this store until the stop.
   let refusedBeside: Presence | undefined;
   const sourceWorkspaces = { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) };
-  const localSources = new LocalSources(store, { secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
+  // What the server knows of whom it serves, its environment with it: a capture runs only where it serves no one else.
+  const localSources = new LocalSources(store, { serverFacts: () => ({ env: process.env, ...serverFacts() }), secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
   const sources = sourceService(store, sourceWorkspaces, async (entry, snapshot) => {
     const prepared = await prepareSource(snapshot, destinationPreparation(store, entry.agent.id, {
       env: () => env, boxes: () => boxOffers, check: async (revision) => saveable(revision, null, { workspace: (await store.agents.workspace(entry.agent.id)) ?? null }),
@@ -3980,10 +3982,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A harness this server does not offer (harness-allow.ts), first: every start (a run's create, an inline run, a
     // trigger's or a schedule's firing) comes through here before anything is queued.
     await refuseHarness(harnessOfBody(revision.body as { harness?: string }));
-    // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused before anything
-    // else is read, an agent saved before this rule included.
-    const skillsOff = revision.kind === "agentic" ? await skillsRefusal(revision.body as AgenticBody, (revision as { skills?: unknown }).skills) : undefined;
-    if (skillsOff) throw new ApiError("agent_not_runnable", skillsOff, { fields: [{ field: "definition.skills", reason: "not_allowed", message: skillsOff }] });
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
     const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
@@ -4165,10 +4163,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // template's agent come through here before anything is written, a CLI-learning or SDK agent's too.
     await refuseHarness(harnessOfBody(body));
     if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
-    // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused, never saved with
-    // its skills left for a run to drop.
-    const skillsOff = revision.kind === "agentic" ? await skillsRefusal(body, revision.skills) : undefined;
-    if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -6092,6 +6086,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "enrollCliLearning": {
         if(!loopbackAddress(req.socket.remoteAddress ?? ""))throw new ApiError("forbidden","CLI learning enrollment must come from the local source machine.");
         const { source_sync, ...body } = await bodyOf(req);
+        // Asked for source sync, the server's refusal of it comes before anything is saved (LocalSources.mayCapture).
+        if (source_sync !== undefined) await localSources.mayCapture();
         const connection = await new CliLearningConnections(store,sdkSecret).enroll(body);
         if (source_sync !== undefined) {
           await localSources.grant(connection.agent_id, source_sync); await sources.sync.grant(connection.agent_id);
@@ -6184,6 +6180,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "connectNative": {
         const { source_sync, ...body } = await bodyOf(req);
+        if (source_sync !== undefined) await localSources.mayCapture();
         const entry=await connectNative(store,body);
         if (source_sync !== undefined) { await localSources.grant(entry.agent.id, source_sync); await sources.sync.grant(entry.agent.id); void sweepLocalSources(); }
         return send(res,200,{agent:agentView(entry,linkOrigin(req),await agentExtra(entry)),native:nativeOf(entry.revision?.body)});
@@ -6342,9 +6339,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             const execution = nativeExecutionOverrides(candidate.revision.body);
             if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
           }
-          // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): never made current here.
-          const skillsOff = candidate.revision.kind === "agentic" ? await skillsRefusal(candidate.revision.body as AgenticBody, (candidate.revision as { skills?: unknown }).skills) : undefined;
-          if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
           return agents.setCurrent(entry, revision);
         });
         reconcileComputer(id);

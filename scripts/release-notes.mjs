@@ -155,12 +155,15 @@ export function installLines({ version, launcher, python, connector, image, plat
 }
 
 /**
- * The body: the packages' Breaking block (`packageBreaking`) when there is one, the section, then the install block. A body over
+ * The body: the packages' Breaking block (`packageBreaking`) when there is one, the section, then the install block. After the block, a
+ * section that opens with bare bullets is labelled **Changes:**, so its entries don't read as more of the block; a section that opens
+ * with a block label of its own (the fold's **Breaking:**) already says what follows. A body over
  * MAX_BODY is cut after a whole line of the block and the section and links the rest: the tag's changes/ fragments, which are what the
  * section was folded from (the fold is not committed at the tag, so CHANGELOG.md there has no section for this version).
  */
 export function releaseNotes({ breaking = '', section, install, tag, repository }) {
-  const notes = breaking ? `${breaking}\n\n${section}` : section;
+  const labelled = blockLabel.test(section.split('\n', 1)[0]) ? section : `**Changes:**\n\n${section}`;
+  const notes = breaking ? `${breaking}\n\n${labelled}` : section;
   const whole = `${notes}\n\n${install}\n`;
   if (whole.length <= MAX_BODY) return whole;
   const rest = `\n\nThe rest of this release's changes are in [its fragments in changes/ at ${tag}](https://github.com/${repository}/tree/${tag}/changes).\n\n${install}\n`;

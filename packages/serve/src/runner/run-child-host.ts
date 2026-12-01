@@ -105,7 +105,7 @@ import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import { servesOthers } from "../serves-others.js";
-import { KNOWS_NOTHING } from "../claude-skills-off.js";
+import { KNOWS_NOTHING } from "../claude-skill-args.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -431,10 +431,6 @@ const ownClaim: Check = (args, bound) => {
   const claim = args[0] as Partial<Claim> | undefined;
   return claim?.runId === bound.claim.runId && claim.epoch === bound.claim.epoch;
 };
-const agentQuery: Check = (args, bound) => {
-  const query = args[0] as { agentId?: unknown } | undefined;
-  return typeof query === "object" && query !== null && query.agentId === bound.agentId;
-};
 const always: Check = () => true;
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
@@ -499,15 +495,14 @@ const writableSetting: Check = ([key, value], bound) => {
 /** The store's methods a run's loop calls, each with what binds it to the claim. A method not here is refused, and the
  *  refusal is said on the runner's log. Reads of the claim's run, its launch, its commands and its agent's revisions;
  *  of what was spent beside it (its learning grades, its own audit's shadow run's row and launch, which its cap gates
- *  read; the replays it started on its own key are summed by its runner, Held.keyedBeside); of the agent's own runs (its
- *  learning reads its past runs); the server's settings its tools read and the claim's own rows (settingReadable).
- *  Writes only under the claim. */
+ *  read; the replays it started on its own key are summed by its runner, Held.keyedBeside); the server's settings its
+ *  tools read and the claim's own rows (settingReadable). Writes only under the claim. No list of runs: runs that
+ *  different callers started on one agent are not each other's to read, and what reads an agent's past runs (learning's
+ *  end-of-run step, the learned-workflow choice) runs in the runner (Held.endOfRun, Held.learnedFirst). */
 const STORE_CALLS: ReadonlyMap<string, Check> = new Map<string, Check>([
   ["flush", always],
   ["runs.get", ownRunOrShadow],
   ["runs.launch", ownRunOrShadow],
-  ["runs.list", agentQuery],
-  ["runs.ofAgent", ownAgent],
   ["runs.update", ownClaim],
   ["runs.metrics", ownRun],
   ["runs.children", ownRun],
@@ -1136,7 +1131,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const live = runnerLiveOf(deps.env ?? {}, sealKey);
       if (!live) return undefined;
       const own = liveForRun(live, claim.runId);
-      return { host: own.host, bind: own.bind, key: new Uint8Array(own.key) };
+      return own.publicKey
+        ? { host: own.host, bind: own.bind, publicKey: own.publicKey.export({ type: "spki", format: "pem" }).toString() }
+        : { host: own.host, bind: own.bind, key: new Uint8Array(own.key) };
     },
   };
   return {

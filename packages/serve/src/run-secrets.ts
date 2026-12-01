@@ -8,13 +8,14 @@ import { COMPUTER_KEY_NAMES } from "./computer-keys.js";
 import { providersNamed } from "./decisions.js";
 import { harnessOfBody } from "./harness.js";
 import { BUILTIN_OWN_KEYS, builtinOwns, harnessOf } from "./harness-table.js";
+import { RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { GATEWAY_KEY_ENV, llmTiers, modelKeys, nodeTiers, PROVIDER_KEYS, type Tier, workflowNodes } from "./model.js";
 import { DECISION_KEYS, SECRET_NAMES } from "./secrets.js";
 import { TOOL_KEYS, unlocksTool } from "./tool-keys.js";
 import { workflowTools } from "./tools.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "./trigger-launch-hook.js";
 import { ARCHIL_API_KEY_ENV } from "./workspace/archil-key.js";
-import { RELAY_SIGNING_KEY_ENV, RUNNER_KEY_ENV, RUNNER_TLS_KEY_ENV } from "./runner-api/names.js";
+import { RUNNER_KEY_ENV, RUNNER_TLS_KEY_ENV } from "./runner-api/names.js";
 
 /** The browser vendors' fields (Browserbase's key and project, Kernel's key: the `tool` rows that unlock `browser`). A run
  *  is handed none of them: its runner holds them and opens the vendor's browser for it (runner/plane-browser.ts), as it

@@ -121,7 +121,28 @@ Recommendation: Deploy an existing agent because it reuses instructions and skil
 - Deploy an existing agent (Recommended): copy selected instructions and portable skills, keeping its harness and model.
 - Create a new agent: describe its task and choose a Cloud harness, model and compute; no local setup needed.
 
-For either path, sign in before preparing the agent. Reuse the installed CLI; if absent, install only the command with
+For either choice, explain before confirmation: "Deploying makes this agent available in AgentRun. It does not
+start a run." Creating or deploying an agent is separate from running it. Do not start a task, test run, loop or
+schedule as part of deployment; a first run needs its own explicit request.
+
+For either path, complete these steps in order before preparing the agent:
+
+1. **Sign in to the Console.** Open [Billing](https://console.agentrun.ai/settings?section=billing) and have the person
+   sign in and select the workspace where the agent will live. Reuse an existing signed-in session. For a named
+   preview or another Cloud server, use that server's Console and Billing page throughout, not these production links.
+2. **Fund the account or claim credits.** If that workspace is not funded or has no available credit, guide the person
+   to [Partner credits](https://console.agentrun.ai/settings?section=billing#partner-credits), where they can claim
+   $1,000 in free credits subject to the displayed offers and eligibility, or to Billing to add funds. They complete
+   any required verification or payment in the Console; never collect payment details or verification codes in chat.
+   Do not require every offer or a new payment when the workspace already has funding and available credit. Wait
+   until the Console confirms the funding or credit claim and shows available credit. If you cannot observe that
+   confirmation, use the question tool to confirm completion and wait for the answer. Opening the page, saving a
+   payment method or starting a claim is not completion.
+3. **Authorize the CLI only after funding is confirmed.** Device authorization cannot finish for an unfunded Cloud
+   workspace. Do not generate a device code while the person is signing in, claiming credits or adding funds. If
+   authorization reports a funding requirement, return to step 2; do not keep generating replacement codes.
+
+After that account setup, reuse the installed CLI; if absent, install only the command with
 `curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`. Set `BASE` to the chosen API address ending in `/v2`
 and use it on every request. A named preview or another server stays that destination throughout, never silently
 Cloud production. Run `~/.agentrun/bin/agentrun whoami --base-url "$BASE"` to check an existing login without printing
@@ -130,8 +151,10 @@ If that check returns Not Found, run `~/.agentrun/bin/agentrun server capabiliti
 login. Its `source_deployment.workspace_id`, when present, identifies the workspace verified by that authenticated
 request; a bare capabilities response without a workspace does not verify sign-in. If accepted, tell the person
 that a saved login is being reused and name its server and workspace.
+Require that workspace to match the one whose funding was confirmed; resolve a mismatch before preparing or
+uploading the agent, using device sign-in for the selected workspace if needed.
 If no working login exists, run `~/.agentrun/bin/agentrun login --to "$BASE"`, open the device sign-in page and wait
-for the person to approve it, then repeat the supported login check above. A successful health check is not a login. If the server does
+for the person to approve it for the same funded workspace, then repeat the supported login check above. A successful health check is not a login. If the server does
 not report the workspace, confirm it in the person's signed-in Console before uploading; never infer it from a
 local folder or agent name. Cloud supplies model access; never request a provider key or transfer a local sign-in.
 
@@ -156,7 +179,8 @@ If the deployment credential cannot create it, use the person's authorized Conso
 agent-creation flow; do not request broader credentials. On an uncertain response, read the chosen agent ID rather
 than blindly creating it again. Read the saved agent with `~/.agentrun/bin/agentrun agents get "$AGENT_ID" --base-url "$BASE"`
 and compare its instructions, harness, model, compute and empty tools/skills with the review. Stop on a mismatch or
-run blocker. Open its existing Console page and follow the first-run guidance in step 8 below; skip the deployment recipe.
+run blocker. Share a clickable link to its existing Console page and say "Available in AgentRun; no runs started."
+Then follow the first-run guidance in step 8 below; skip the deployment recipe.
 
 #### Deploy an existing agent
 
@@ -218,7 +242,8 @@ The new-agent choices do not override an existing agent's harness or model.
    This reads the apply plan without creating an agent. The plan does not expose its resolved harness and model:
    `overrides.model` and the one-element harness list are required; `model.prefer` can fall back through a gateway.
    Stop on an unavailable harness/model or other blocker; do not change the model to make the plan pass.
-6. After the person approves the reviewed copy and plan, create and retain a request UUID as `APPLY_REQUEST_ID`,
+6. At the deployment confirmation, repeat that this only makes the agent available in AgentRun and starts no run.
+   After the person approves the reviewed copy and plan, create and retain a request UUID as `APPLY_REQUEST_ID`,
    then apply that same SHA and model once:
 
    ```sh
@@ -239,8 +264,10 @@ The new-agent choices do not override an existing agent's harness or model.
    review. Compare the complete `skills` inventory (`path`, `sha256`, `size_bytes`) with every reviewed skill file;
    its paths are relative to the package's `skills/` directory. These hashes verify the installed bytes without
    downloading them. Verify that its tools are only `read`, with no
-   MCP, checkout or triggers added. Any mismatch, missing size/hash or run blocker stops the flow. Open the
-   agent's existing Console page; external tools can be connected there later if requested.
+   MCP, checkout or triggers added. Any mismatch, missing size/hash or run blocker stops the flow. Share a clickable
+   link to the agent's existing Console page immediately after verification, before offering a first run, and say
+   "Deployed to AgentRun; no runs started." Use the verified public Console URL, never an internal server address
+   or a template's URL in place of the agent link. External tools can be connected there later if requested.
 8. Offer a first task using only the copied content. Run it only when requested, on the verified harness and model,
    with no invented spend cap. The Cloud CLI sign-in grants deployment access, not run access: use the person's
    authorized Console session, or open the agent page and give them the task to submit with **Run agent**. Follow

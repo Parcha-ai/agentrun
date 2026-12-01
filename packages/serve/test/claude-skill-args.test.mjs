@@ -8,10 +8,10 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { CLAUDE_SKILLS_OFF, claudeSkillArgs, KNOWS_NOTHING } from "../dist/claude-skills-off.js";
+import { claudeSkillArgs, KNOWS_NOTHING } from "../dist/claude-skill-args.js";
 import { agent, follow, serve, startInProcessRunner } from "./support.mjs";
 
-// The decision itself (claude-skills-off.ts claudeSkillArgs), on the facts a runner is handed: the arguments are kept only
+// The decision itself (claude-skill-args.ts claudeSkillArgs), on the facts a runner is handed: the arguments are kept only
 // where the server serves its owner alone. A runner apart from its server keeps them only with a verified, fresh answer
 // from it that says it serves no one; told nothing (KNOWS_NOTHING, as a runner started on a store's URL is), it drops them.
 const OWNER_ALONE = { env: { AGENTRUN_API_ONLY: "0" }, host: "127.0.0.1", tokens: 1 };
@@ -92,11 +92,11 @@ for (const [where, options] of [["in the runner beside it", {}], ["in a run's ow
   });
 }
 
-// A runner apart from its server that can't prove what its server serves counts as serving others: its claim of a queued
-// run whose agent carries skills is refused, in the rule's words (claude-skills-off.ts), before the CLI starts, so no Skill
-// call and no argument of one is ever made. The unit rows above pin the arguments' half of the same decision.
-test("a runner apart from its server, told nothing of it: a queued run whose agent has skills is refused at its claim, in the rule's words, and no request reaches the model", { timeout: 180_000, skip: SKIP }, async (t) => {
-  const fake = await probeModel(t, "not-a-secret-skill-arg-3");
+// A runner apart from its server that can't prove what its server serves counts as serving others: it claims a queued run
+// whose agent carries skills and runs it, the skill loaded by its name alone. The model's arguments never reach it.
+test("a runner apart from its server, told nothing of it: a queued run whose agent has skills completes, and the model's Skill arguments never reach the skill", { timeout: 180_000, skip: SKIP }, async (t) => {
+  const arg = "not-a-secret-skill-arg-3";
+  const fake = await probeModel(t, arg);
   claudeEnv(t, fake);
   // On its owner's machine with no runner: the agent saves, and its run waits queued.
   const own = await serve(t, { faux: undefined, runner: false });
@@ -106,15 +106,66 @@ test("a runner apart from its server, told nothing of it: a queued run whose age
   // A runner apart, told nothing of its server (KNOWS_NOTHING, as one started on a store's URL is), claims it.
   const closeRunner = await startInProcessRunner(own.data, { faux: undefined, serverFacts: () => KNOWS_NOTHING });
   t.after(() => closeRunner());
-  const end = Date.now() + 120_000;
-  let body;
+  await follow(own.api, queued.body.run_id, ["completed"], { deadlineMs: 120_000 });
+  const loaded = afterLoad(fake);
+  assert.ok(loaded.some((sent) => sent.includes("Look at:")), "the skill loaded");
+  assert.ok(!loaded.some((sent) => sent.includes(arg)), "the model's argument never reached the skill");
+});
+
+// A runner beside a loopback server's data whose server's facts are missing, answer nothing or throw. Missing or empty,
+// it is told nothing of whom its server serves: serving others, so the model's Skill arguments are dropped, in the
+// runner's process and in each run's own (run-child-host.ts hands a run's process `servesOwner` only on a proof). One
+// whose facts throw fails the run at its claim with the error, before any request reaches the model. Told its owner's
+// facts ({}), the arguments reach the skill: the control that the rows above can see them.
+const { runnerBeside } = await import("../dist/runner/beside.js");
+const { besideRunEnv } = await import("../dist/runner/main.js");
+
+/** A run's row once it is in one of `states`. */
+async function until(api, runId, states, deadlineMs = 120_000) {
+  const end = Date.now() + deadlineMs;
   for (;;) {
-    ({ body } = await own.api("GET", `/runs/${queued.body.run_id}`));
-    if (["failed", "completed", "ended"].includes(body.status)) break;
-    assert.ok(Date.now() < end, `the run ends: ${JSON.stringify(body)}`);
+    const { body } = await api("GET", `/runs/${runId}`);
+    if (states.includes(body.status)) return body;
+    assert.ok(Date.now() < end, `run ${runId} reaches ${states.join(" or ")}: ${JSON.stringify(body)}`);
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  assert.equal(body.status, "failed", JSON.stringify(body));
-  assert.ok(JSON.stringify(body).includes(CLAUDE_SKILLS_OFF), `the claim's refusal is the rule's: ${JSON.stringify(body)}`);
-  assert.equal(fake.messages().length, 0, "no request reached the model");
-});
+}
+
+const TOLD = [
+  ["missing", undefined, "dropped"],
+  ["answering undefined", () => undefined, "dropped"],
+  ["throwing", () => { throw new Error("not-a-secret-facts-error"); }, "failed"],
+  ["its owner's ({})", () => ({}), "kept"],
+];
+for (const ownProcesses of [false, true]) {
+  for (const [n, [what, facts, outcome]] of TOLD.entries()) {
+    test(`a runner beside a loopback server${ownProcesses ? ", each run in its own process" : ""}, its server's facts ${what}: ${outcome === "failed" ? "the run fails at its claim, and no request reaches the model" : `the model's Skill arguments are ${outcome}`}`, { timeout: 180_000, skip: SKIP }, async (t) => {
+      const arg = `not-a-secret-skill-arg-${10 + n + (ownProcesses ? 10 : 0)}`;
+      const fake = await probeModel(t, arg);
+      claudeEnv(t, fake);
+      const own = await serve(t, { faux: undefined, runner: false });
+      assert.equal((await own.api("POST", "/agents", probeAgent())).status, 201);
+      const queued = await own.api("POST", "/agents/probed/runs", { input: { content: "Use the probe skill, then answer." } });
+      assert.equal(queued.status, 202, JSON.stringify(queued.body));
+      // Closed here, before serve()'s own after-hook stops the server and removes its data: a runner still at work there
+      // would fail its cleanup and hide this test's error.
+      const beside = await runnerBeside(own.data, { env: besideRunEnv(process.env, {}), ownProcesses, ...(facts ? { serverFacts: facts } : {}) });
+      let ended;
+      try {
+        ended = await until(own.api, queued.body.run_id, ["failed", "completed", "cancelled"]);
+      } finally {
+        await beside.close();
+      }
+      if (outcome === "failed") {
+        assert.equal(ended.status, "failed", JSON.stringify(ended));
+        assert.ok(JSON.stringify(ended).includes("not-a-secret-facts-error"), `the claim fails with the facts' error: ${JSON.stringify(ended)}`);
+        assert.equal(fake.messages().length, 0, "no request reaches the model");
+        return;
+      }
+      assert.equal(ended.status, "completed", JSON.stringify(ended));
+      const loaded = afterLoad(fake);
+      assert.ok(loaded.some((sent) => sent.includes("Look at:")), "the skill loaded");
+      assert.equal(loaded.some((sent) => sent.includes(`Look at: ${arg}`)), outcome === "kept", `the model's argument ${outcome === "kept" ? "reached" : "never reached"} the skill`);
+    });
+  }
+}

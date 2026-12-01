@@ -20,12 +20,15 @@
 # server keeps its own in seal/seal.key in its data directory, beside the store, made at its first start: this launcher
 # neither makes nor reads one.
 #
+# AGENTRUN_RELAY_SIGNING_KEY, the Ed25519 private key the server signs its proofs to its runners with (src/live-reach.ts),
+# is one too: only the server reads it, and neither a runner nor a run is handed it. A runner holds the public key
+# (AGENTRUN_RELAY_PUBLIC_KEY), which is no secret.
+#
 # AGENTRUN_STORE_URL, the store's connection, is one too: its URL may hold the database's password. The server and the
 # runner each read it from what they were handed (secrets.ts secret), and no run is handed it.
 #
 # AGENTRUN_RUNNER_KEY, the key a runner in remote mode proves itself to the server's runner API with, is a runner's alone;
-# AGENTRUN_RUNNER_TLS_KEY, the runner API certificate's private key, and AGENTRUN_RELAY_SIGNING_KEY, the key the server
-# signs its proofs to runners with, are the server's alone. No run is handed any of them.
+# AGENTRUN_RUNNER_TLS_KEY, the runner API certificate's private key, is the server's alone. No run is handed either.
 #
 # BROWSERBASE_PROJECT_ID is no secret, but a tool key's field: every field a person may save is on this list, so a
 # saved one is read by the same name and reaches a run's process over its pipe, as the launcher's does.

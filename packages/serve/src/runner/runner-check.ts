@@ -29,7 +29,7 @@ import { GATEWAY_IDS_ENV } from "../model-gateway.js";
 import { HARNESS_MODEL_ENV } from "../harness.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, MCP_ALLOW_LOOPBACK_ENV } from "../start-switches.js";
 import { DOCKER_IMAGE_ENV } from "../box-image.js";
-import { type Interfaces, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
+import { type Interfaces, RELAY_PUBLIC_KEY_ENV, RELAY_SIGNING_KEY_ENV, relayCheckOf, RelayKeyRefused, RunnerLiveRefused, runnerLiveOf } from "../live-reach.js";
 import { bootSealKey } from "../seal-key.js";
 import { SECRET_NAMES } from "../secrets.js";
 import { durationMs } from "../print.js";
@@ -44,7 +44,7 @@ export const STORE_URL_ENV = "AGENTRUN_STORE_URL";
 const POOL_SIZE_ENV = "AGENTRUN_STORE_POOL_SIZE";
 
 /** The server's own secrets: never a runner's (runner/main.ts RUNNER_ONLY keeps them from its runs, too). */
-const SERVER_ONLY: readonly string[] = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", LAUNCH_HOOK_SECRET_ENV];
+const SERVER_ONLY: readonly string[] = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", LAUNCH_HOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV];
 /** Names that are neither the server's run-facing environment nor the runner's: its own store and key (checked on their
  *  own), the server's secrets, and a client's address of the server. */
 const NOT_RUN_FACING = new Set([...SERVER_ONLY, STORE_URL_ENV, SEAL_KEY_ENV, "AGENTRUN_BASE_URL"]);
@@ -294,7 +294,22 @@ export async function checkRunnerEnv(options: RunnerEnvCheckOptions): Promise<Ch
   for (const name of SERVER_ONLY) if (read(name)?.trim()) rows.push({ state: "warn", name, why: "the server's own secret: a runner never needs it, so leave it off the runner" });
   const liveRow = liveHostRow(env, options.interfaces);
   if (liveRow) rows.push(liveRow);
+  const relayRow = relayPublicKeyRow(env);
+  if (relayRow) rows.push(relayRow);
   return rows;
+}
+
+/** AGENTRUN_RELAY_PUBLIC_KEY's row, where it is set: ok where it is an Ed25519 public key (this runner then takes the
+ *  server's signed proofs alone), bad where it is not, or is a private key (live-reach.ts relayCheckOf). Never the key. */
+function relayPublicKeyRow(env: NodeJS.ProcessEnv): CheckRow | undefined {
+  if (!env[RELAY_PUBLIC_KEY_ENV]?.trim()) return undefined;
+  try {
+    relayCheckOf(env, Buffer.alloc(32));
+    return { state: "ok", name: RELAY_PUBLIC_KEY_ENV, why: "an Ed25519 public key: this runner takes the server's signed proofs alone, and refuses an HMAC proof" };
+  } catch (error) {
+    if (error instanceof RelayKeyRefused) return { state: "bad", name: RELAY_PUBLIC_KEY_ENV, why: error.message };
+    throw error;
+  }
 }
 
 /** AGENTRUN_RUNNER_LIVE_HOST's row, where it is set: the host the server reaches this runner at (an address, never a
@@ -303,8 +318,8 @@ function liveHostRow(env: NodeJS.ProcessEnv, interfaces?: Interfaces): CheckRow 
   const name = "AGENTRUN_RUNNER_LIVE_HOST";
   if (!env[name]?.trim()) return undefined;
   try {
-    // The key is not read here: the host alone is.
-    const live = runnerLiveOf(env, Buffer.alloc(32), interfaces);
+    // The keys are not read here (the public key has its own row): the host and bind alone are handed over.
+    const live = runnerLiveOf({ AGENTRUN_RUNNER_LIVE_HOST: env.AGENTRUN_RUNNER_LIVE_HOST, AGENTRUN_RUNNER_LIVE_BIND: env.AGENTRUN_RUNNER_LIVE_BIND }, Buffer.alloc(32), interfaces);
     return live
       ? { state: "ok", name, why: `the server reaches this runner's relay and viewers at ${live.host}` }
       : { state: "warn", name, why: "not a host name, an IPv4 address or an IPv4 block other than loopback: this runner's relay and viewers stay on loopback, where a server on another host cannot reach them" };

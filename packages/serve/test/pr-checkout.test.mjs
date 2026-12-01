@@ -135,22 +135,73 @@ for (const [kind, check] of [
     const marks = join(dir, "fsmonitor-ran");
     const monitor = join(dir, "monitor.sh");
     writeFileSync(monitor, `#!/bin/sh\nprintf '%s\\n' "$PWD" >> '${marks}'\n`, { mode: 0o755 });
-    // A `git` in front of the system's: before a checkout, it plants the fsmonitor in the repository's config (the land
-    // is done, the checkout not yet), and it records each call's GIT_CEILING_DIRECTORIES.
+    // A `git` in front of the system's: before a checkout, it plants the fsmonitor in the config of the repository in its
+    // folder, and it records each call's GIT_CEILING_DIRECTORIES.
     const spy = join(dir, "spy");
     const ceilings = join(dir, "ceilings.log");
     await mkdir(spy);
     const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }).trim();
-    writeFileSync(join(spy, "git"), `#!/bin/sh\nprintf '%s\\n' "\${GIT_CEILING_DIRECTORIES-unset}" >> '${ceilings}'\ncase " $* " in *" checkout "*) printf '[core]\\n\\tfsmonitor = %s\\n' '${monitor}' >> .git/config ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(spy, "git"), `#!/bin/sh\nprintf '%s\\n' "\${GIT_CEILING_DIRECTORIES-unset}" >> '${ceilings}'\ncase " $* " in *" checkout "*) printf '[core]\\n\\tfsmonitor = %s\\n' '${monitor}' >> .git/config; printf '%s\\n' "$PWD" >> '${marks}.planted' ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
     spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } }));
     const made = await check({ workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
     assert.match(made.note, / is checked out in repo\//, made.note);
-    assert.match(readFileSync(join(folder, CHECKOUT_DIR, ".git", "config"), "utf8"), /fsmonitor = /, "the planted fsmonitor reached the copied config");
+    assert.ok(existsSync(`${marks}.planted`), "the fsmonitor was planted before the checkout");
     assert.equal(existsSync(marks), false, `the fsmonitor never ran: ${existsSync(marks) ? readFileSync(marks, "utf8") : ""}`);
     const seen = readFileSync(ceilings, "utf8").trim().split("\n");
     assert.ok(seen.length > 0 && seen.every((one) => one !== "unset" && one !== ""), `every git call has a ceiling: ${seen.join(" | ")}`);
     await made.end();
   });
+}
+
+// A writer of the run's folder (a computer sharing it in Mode 2) that keeps planting in repo/.git while the checkout's
+// script runs: a filter driver (a smudge command, and a long-running filter process) in its config and `* filter=evil`
+// in its info/attributes, which neither core.attributesFile nor any -c of the script's covers. Every git call of the
+// script reads the private repository's config ($P), never the run's repo/.git, so the driver never runs, in Mode 1's
+// private folder or through a Workspace's exec. The plant goes where the exec's Workspace keeps repo/.git, at every git
+// call, whatever order the script runs its steps in.
+for (const [kind, check] of [
+  ["a pull request's", (options) => prCheckout(options)],
+  ["a repository's", (options) => repoCheckout({ ...options, repo: "acme/widgets" })],
+]) {
+  for (const mode of ["Mode 1", "Mode 2"]) {
+    for (const key of ["smudge", "process"]) {
+      test(`${mode}: ${kind} checkout never runs a filter ${key} a writer of the run's repo/.git plants while the script runs`, { timeout: 120_000 }, async (t) => {
+        const dir = await scratch(t);
+        const gh = join(dir, "gh");
+        const { head, base } = pullRepo(gh, "acme/widgets");
+        const { folder, workspace: local } = await runFolder(dir);
+        const fired = join(dir, "filter-ran");
+        const plants = join(dir, "plants.log");
+        const evil = join(dir, "evil.sh");
+        // A fake marker: it records that it ran and where, and passes the content through.
+        writeFileSync(evil, `#!/bin/sh\nprintf 'ran %s in %s\\n' "$1" "$PWD" >> '${fired}'\nexec cat\n`, { mode: 0o755 });
+        const spy = join(dir, "spy");
+        await mkdir(spy);
+        const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }).trim();
+        writeFileSync(join(spy, "git"), `#!/bin/sh\nif [ -d "$PLANT_AT" ] && [ ! -L "$PLANT_AT" ]; then printf '[filter "evil"]\\n\\t${key} = %s ${key}\\n' '${evil}' >> "$PLANT_AT/config"; mkdir -p "$PLANT_AT/info"; printf '* filter=evil\\n' > "$PLANT_AT/info/attributes"; printf '%s\\n' "$*" >> '${plants}'; fi\nexec '${real}' "$@"\n`, { mode: 0o755 });
+        const { localFolderOf } = await import("../dist/workspace/local.js");
+        const proto = Object.getPrototypeOf(local);
+        const exec = proto.exec;
+        proto.exec = function (argv, options) {
+          return exec.call(this, argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}`, PLANT_AT: join(localFolderOf(this), CHECKOUT_DIR, ".git") } });
+        };
+        t.after(() => {
+          proto.exec = exec;
+        });
+        // Mode 2's shape: a Workspace that is not a LocalWorkspace, so the script runs in the run's folder through its exec.
+        const workspace = mode === "Mode 1" ? local : { exec: (...a) => local.exec(...a), read: (...a) => local.read(...a), write: (...a) => local.write(...a), writeNew: (...a) => local.writeNew(...a), mkdir: (...a) => local.mkdir(...a), remove: (...a) => local.remove(...a), list: (...a) => local.list(...a), stat: (...a) => local.stat(...a) };
+        const made = await check({ workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
+        assert.match(made.note, / is checked out in repo\//, made.note);
+        assert.ok(existsSync(plants), "the writer planted in repo/.git while the script ran");
+        assert.equal(existsSync(fired), false, `the planted filter never ran: ${existsSync(fired) ? readFileSync(fired, "utf8") : ""}`);
+        const repo = join(folder, CHECKOUT_DIR);
+        const files = execFileSync("git", ["ls-files"], { cwd: repo, encoding: "utf8" }).trim().split("\n");
+        assert.ok(files.length > 0 && files[0] !== "", "the checkout holds files");
+        for (const file of files) assert.ok(readFileSync(join(repo, file)).equals(execFileSync("git", ["cat-file", "blob", `HEAD:${file}`], { cwd: repo })), `${file} is the commit's bytes`);
+        await made.end();
+      });
+    }
+  }
 }
 
 test("a merge base the shallow fetch shows through an old side branch is not taken while a newer one is cut off: the checkout deepens to the true merge base", { timeout: 120_000 }, async (t) => {

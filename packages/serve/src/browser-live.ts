@@ -17,7 +17,7 @@
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect } from "node:net";
 import type { Duplex } from "node:stream";
-import { dialHost, isLiveHost, LIVE_PROOF_HEADER, liveProof, type LiveReach } from "./live-reach.js";
+import { dialHost, isLiveHost, liveProofHeaders, type LiveReach } from "./live-reach.js";
 import { sealColumn, sealedAt, unsealColumn } from "./store/seal.js";
 import type { Claim, LiveViewerRow, Store, ViewerKind } from "./store/store.js";
 
@@ -120,7 +120,7 @@ export function viewerAnswers(handover: LiveHandover, reach?: LiveReach, ms = 1_
   const host = dialHost(handover.host, reach);
   if (host === undefined) return Promise.resolve(false);
   return new Promise((resolve) => {
-    const headers = reach ? { [LIVE_PROOF_HEADER]: liveProof(reach, handover.id) } : {};
+    const headers = reach ? liveProofHeaders(reach, handover.id) : {};
     const req = httpRequest({ host, port: handover.port, method: "HEAD", path: `/v/${handover.id}`, timeout: ms, headers }, (res) => {
       res.resume();
       resolve(res.statusCode === 200);
@@ -269,7 +269,7 @@ export function proxyLiveUpgrade(req: IncomingMessage, socket: Duplex, head: Buf
   if (!/^[A-Za-z0-9+/]{22}==$/.test(key) || version !== "13") return void socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   const host = dialHost(handover.host, reach);
   if (host === undefined) return void socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-  const proof = reach ? `${LIVE_PROOF_HEADER}: ${liveProof(reach, handover.id)}\r\n` : "";
+  const proof = reach ? Object.entries(liveProofHeaders(reach, handover.id)).map(([name, value]) => `${name}: ${value}\r\n`).join("") : "";
   const upstream = connect({ host, port: handover.port });
   let piping = false;
   const end = () => {

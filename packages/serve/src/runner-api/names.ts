@@ -14,8 +14,6 @@ export const RUNNER_KEY_HASHES_ENV = "AGENTRUN_RUNNER_KEY_HASHES";
 export const RUNNER_TLS_KEY_ENV = "AGENTRUN_RUNNER_TLS_KEY";
 /** The API's self-signed certificate (PEM). Not secret. */
 export const RUNNER_TLS_CERT_ENV = "AGENTRUN_RUNNER_TLS_CERT";
-/** The Ed25519 key (PKCS#8 PEM) the server signs its dial and live-view proofs with: a secret of the server's alone. */
-export const RELAY_SIGNING_KEY_ENV = "AGENTRUN_RELAY_SIGNING_KEY";
 /** The most claims one runner holds through the API at once. */
 export const RUNNER_MAX_CLAIMS_ENV = "AGENTRUN_RUNNER_MAX_CLAIMS";
 /** The most runners one runner key keeps live at once. */

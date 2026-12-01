@@ -151,6 +151,8 @@ export interface HarnessRunnerOptions {
   signal?: AbortSignal;
   /** The host's check before each paid request: its budget, `max_cost_usd`. */
   beforeRequest?: BeforeRequest;
+  /** The host's cut of every string a request body carries, before the session's proxy reads it (ModelPort.cutRequest). */
+  cutRequest?: (text: string) => string;
   /** Every event, with the node it belongs to. A `request_start` handler's promise is awaited before the request leaves. */
   onEvent?: (event: HarnessEvent) => void | Promise<void>;
   /** The private directory of a session, when the adapter needs one. */
@@ -219,6 +221,8 @@ export interface ModelPortOptions {
   note?: (model: string, request?: NoteRequest) => string | undefined;
   /** A note given back by the request that took it, before its admission (ModelPort.noteReturned). */
   noteReturned?: (note: string) => void;
+  /** The host's cut of every string a request body carries, before the proxy reads it (ModelPort.cutRequest). */
+  cutRequest?: (text: string) => string;
   /** The port ends the attempt (the turn limit, the host's refusal, a cost it could not record): the error it throws. */
   stop?: (reason: "turn_limit" | "refused" | "model_error", message?: string, code?: string) => Error;
   /** The clock a request's record is stamped with (`at`, when it left), in ms since the epoch (default: Date.now). */
@@ -597,6 +601,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
   const models: ModelPort = {
     ...(options.note ? { note: options.note } : {}),
     ...(options.noteReturned ? { noteReturned: options.noteReturned } : {}),
+    ...(options.cutRequest ? { cutRequest: options.cutRequest } : {}),
     beforeRequest: (request: ModelRequest) => {
       const admitted = admitting.then(() => admit(request));
       admitting = admitted.catch(() => {});
@@ -969,6 +974,7 @@ export function createHarnessRunner(adapter: AgentAdapter, options: HarnessRunne
       ...node, maxTurns: limit, records: earlier, append,
       ...(request.budgetUsd === undefined ? {} : { budgetUsd: request.budgetUsd }),
       ...(options.beforeRequest ? { beforeRequest: options.beforeRequest } : {}),
+      ...(options.cutRequest ? { cutRequest: options.cutRequest } : {}),
       onEvent: (event) => emit(event),
       stopped: () => stopped,
       draining: () => (draining ? failure("aborted", "harness node pausing: no new paid request") : undefined),

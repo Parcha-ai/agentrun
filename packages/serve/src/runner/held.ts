@@ -174,9 +174,10 @@ export interface Held {
    *  claim's seed: `laid` says only whether the process's seed lay laid any (false: none is laid). Its audits, promotion
    *  and replay reads are the runner's. */
   learnedFirst(ask: { readonly laid: boolean }): Promise<LearnedFirst>;
-  /** The runner's live address (live-reach.ts runnerLiveOf) with the claim's own proof key (liveForRun): what proves a
-   *  request for this run's viewers alone. None on a runner on its server's machine. */
-  liveAt(): Promise<{ readonly host: string; readonly bind: string; readonly key: Uint8Array } | undefined>;
+  /** The runner's live address (live-reach.ts runnerLiveOf) with what checks a request for this run's viewers alone
+   *  (liveForRun): the claim's own HMAC proof key, or the server's public key (SPKI PEM) where the runner has it, and
+   *  then no HMAC key. None on a runner on its server's machine. */
+  liveAt(): Promise<({ readonly host: string; readonly bind: string } & ({ readonly key: Uint8Array } | { readonly publicKey: string })) | undefined>;
 }
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the

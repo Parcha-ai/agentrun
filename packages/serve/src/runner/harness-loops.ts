@@ -20,7 +20,7 @@ import { hostMemory, neverFits } from "../host.js";
 import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd } from "../harness-allow.js";
 import { servesOthers } from "../serves-others.js";
 // A runner told nothing of its server (AdapterSpecDeps.serverFacts absent) knows only that it is apart: serving others.
-import { KNOWS_NOTHING } from "../claude-skills-off.js";
+import { KNOWS_NOTHING } from "../claude-skill-args.js";
 import { personStarted, type RunLaunch } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES } from "./adapter-run-spec.js";

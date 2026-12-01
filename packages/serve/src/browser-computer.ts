@@ -157,7 +157,8 @@ export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserCom
       const lifetimeS = Math.max(asked, Math.ceil((features.minLifetimeMs ?? 0) / 1000));
       let id: string;
       try {
-        id = await computer.open(spec.tag, lifetimeS, session, signal);
+        // An idle-ended session is still deleted at the session timeout, never at its idle release while in use.
+        id = await computer.open(spec.tag, lifetimeS, session, signal, Math.max(spec.maxLifetimeS, lifetimeS));
       } catch (error) {
         // A refusal made nothing, so no session saves. Any other failure may have left its computer running (the provider
         // looks it up by its create label and releases it, and may fail at that too): the claim stays, held by whether the
