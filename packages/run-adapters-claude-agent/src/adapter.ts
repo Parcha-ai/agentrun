@@ -44,7 +44,28 @@ export interface ClaudeAgentSkill extends HostSkill {}
  *  relative paths, 1 MiB in all; or the problems. @parcha/agentrun-kernel' own check, which the Codex adapter runs too. */
 export { skillProblems };
 
-/** Writes the skills as the local plugin at `dir` (replacing what was there), and returns their plugin-qualified names. */
+/** A skill's SKILL.md as the CLI is handed it: front matter with its name and its description alone, each as JSON writes
+ *  it (which YAML reads back as that very string), then its body as it is. Any other key (`hooks`, `allowed-tools`,
+ *  `model`, `context`) never reaches the CLI: a skill, or a model that edits one, declares nothing the CLI would run. */
+function servedSkillMd(name: string, text: string): string {
+  const lf = text.replace(/\r\n/g, "\n");
+  const front = /^---\n([\s\S]*?)\n---\n/.exec(lf);
+  const lines = front ? front[1]!.split("\n") : [];
+  const at = lines.findIndex((line) => line.startsWith("description:"));
+  const own = at < 0 ? "" : lines[at]!.slice("description:".length).trim();
+  const more: string[] = [];
+  if (at >= 0) for (const line of lines.slice(at + 1)) if (/^\s+\S/.test(line)) more.push(line.trim()); else break;
+  const quoted = (): string | undefined => {
+    if (own.startsWith('"')) try { return JSON.parse(own) as string; } catch { return undefined; }
+    if (own.length > 1 && own.startsWith("'") && own.endsWith("'")) return own.slice(1, -1).replaceAll("''", "'");
+    return undefined;
+  };
+  const description = !own || /^[>|][-+]?$/.test(own) ? more.join(" ") : quoted() ?? [own, ...more].join(" ");
+  return `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(description)}\n---\n${front ? lf.slice(front[0].length) : lf}`;
+}
+
+/** Writes the skills as the local plugin at `dir` (replacing what was there: the plugin holds the skills alone), and
+ *  returns their plugin-qualified names. */
 function writeSkillsPlugin(dir: string, skills: readonly ClaudeAgentSkill[]): string[] {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, ".claude-plugin"), { recursive: true, mode: 0o700 });
@@ -53,7 +74,7 @@ function writeSkillsPlugin(dir: string, skills: readonly ClaudeAgentSkill[]): st
     for (const [path, text] of Object.entries(skill.files)) {
       const file = join(dir, "skills", skill.name, path);
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      writeFileSync(file, text, { mode: 0o600 });
+      writeFileSync(file, path === "SKILL.md" ? servedSkillMd(skill.name, text) : text, { mode: 0o600 });
     }
   }
   return skills.map((skill) => `${CLAUDE_AGENT_SKILLS_PLUGIN}:${skill.name}`);
