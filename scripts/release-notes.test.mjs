@@ -115,25 +115,27 @@ test('the notes of a section the fold gave a breaking change show the Breaking h
   assert.equal((await readFile(join(dir, 'CHANGELOG.md'), 'utf8')).match(/^- Late fix\. <!-- changes\/late-fix\.md -->$/gm)?.length, 2, 'beta.41\'s and beta.45\'s');
 });
 
-test('the install lines name the npm version, the launcher\'s, the Python client\'s, the image tag with its platforms, and the Helm chart', () => {
-  const lines = installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', image: 'ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.44', platforms: ['linux/amd64', 'linux/arm64'], chart: 'oci://ghcr.io/parcha-ai/charts/agentrun' });
+test('the install lines name the npm version, the launcher\'s, the Python client\'s, the connector\'s, the image tag with its platforms, and the Helm chart', () => {
+  const lines = installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', connector: '0.1.11', image: 'ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.44', platforms: ['linux/amd64', 'linux/arm64'], chart: 'oci://ghcr.io/parcha-ai/charts/agentrun' });
   assert.equal(lines, [
     '## Install',
     '',
     '- Server: `npx @parcha/agentrun-serve@0.1.0-beta.44`; every `@parcha/agentrun-*` package of this release is 0.1.0-beta.44 on npm',
     '- Launcher and CLI: `npx @parcha/agentrun@0.4.12`',
     '- Python client: `pip install parcha-agentrun==0.3.12`',
+    '- Source connector: `pipx install parcha-agentrun-connector==0.1.11` (the `agentrun-connector` command)',
     '- Server image: `docker pull ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.44` (linux/amd64, linux/arm64)',
     '- Helm chart: `helm install agentrun oci://ghcr.io/parcha-ai/charts/agentrun --version 0.1.0-beta.44`',
   ].join('\n'));
-  assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', image: 'i:t', platforms: ['linux/amd64'] }), /chart/);
+  assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', connector: '0.1.11', image: 'i:t', platforms: ['linux/amd64'] }), /chart/);
+  assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', image: 'i:t', platforms: ['linux/amd64'], chart: 'oci://c' }), /connector/);
   assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: undefined, image: 'i:t', platforms: ['linux/amd64'] }), /python/);
-  assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', image: 'i:t', platforms: [], chart: 'oci://c' }), /platforms/);
+  assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', connector: '0.1.11', image: 'i:t', platforms: [], chart: 'oci://c' }), /platforms/);
 });
 
-test('this checkout\'s versions: the workspace\'s, the launcher\'s own line and the Python client\'s', () => {
-  const { version, launcher, python } = releaseVersions();
-  for (const value of [version, launcher, python]) assert.match(value, /^\d+\.\d+\.\d+/);
+test('this checkout\'s versions: the workspace\'s, the launcher\'s own line, the Python client\'s and the connector\'s', () => {
+  const { version, launcher, python, connector } = releaseVersions();
+  for (const value of [version, launcher, python, connector]) assert.match(value, /^\d+\.\d+\.\d+/);
   assert.notEqual(launcher, version, '@parcha/agentrun is on a line of its own');
 });
 

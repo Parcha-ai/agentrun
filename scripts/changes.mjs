@@ -541,13 +541,17 @@ export async function movedOwnVersions(root, base) {
 /** Whether a changelog's text has the section for `version`. */
 export const hasVersionSection = (text, version) => text.split('\n').some(line => isVersionHeading(line, version));
 
-// The Python client, parcha-agentrun (python/), is on a version line of its own too: python/pyproject.toml's version, above the 0.2.x
-// the old hosted SDK left on PyPI (scripts/python-release.mjs checks it). The same two rules hold for it as for the packages above.
-const PYTHON_PROJECT = 'python/pyproject.toml';
+// The Python projects the release publishes to PyPI are on version lines of their own too: the client, parcha-agentrun
+// (python/), above the 0.2.x the old hosted SDK left on PyPI, and the connector, parcha-agentrun-connector (connector/), each at
+// its pyproject.toml's version (scripts/python-release.mjs checks them). The same two rules hold for each as for the packages above.
 /** The version a pyproject.toml's [project] table names, or undefined. */
 export const pythonVersionOf = text => /^\[project\][\s\S]*?^version\s*=\s*"([^"]*)"/m.exec(text)?.[1];
-/** What the Python client publishes, by its path under python/: its project, README, LICENSE and NOTICE, and its package. */
-const pythonShipped = path => ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE'].includes(path) || path.startsWith('agentrun/');
+/** Each Python project by its directory, and what it publishes, by its path under that directory: its project files and its
+ *  package (the connector's sdist carries its in-tree build backend too). */
+export const PYTHON_PROJECTS = {
+  python: path => ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE'].includes(path) || path.startsWith('agentrun/'),
+  connector: path => ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'].includes(path) || path.startsWith('src/') || path.startsWith('build_support/'),
+};
 
 /** The newest release tag (v*) reachable from HEAD, or null when there is none. */
 async function lastReleaseTag(root) {
@@ -577,29 +581,33 @@ export async function checkBase(root, base) {
   }
 }
 
-/** Whether the Python client's published files differ from the last release's (the newest v* tag reachable from HEAD) while
- *  its version does not: the release would find that version on PyPI already and publish nothing. Against the last release,
- *  not the pull request's base, so a client change merged in an earlier pull request still needs the release to bump it.
- *  With no release tag, or a release that had no client, nothing has been published to go stale. `base` is the caller's. */
-export async function stalePython(root, base) {
+/** Whether a Python project's published files (`dir`, python/ by default) differ from the last release's (the newest v* tag
+ *  reachable from HEAD) while its version does not: the release would find that version on PyPI already and publish nothing,
+ *  or stop on it. Against the last release, not the pull request's base, so a change merged in an earlier pull request still
+ *  needs the release to bump it. With no release tag, or a release that had no such project, nothing has been published to go
+ *  stale. `base` is the caller's. */
+export async function stalePython(root, base, dir = 'python') {
   void base;
   const tag = await lastReleaseTag(root);
   if (tag === null) return false;
-  const was = await gitShow(root, tag, PYTHON_PROJECT);
-  const now = await readOptional(join(root, PYTHON_PROJECT));
+  const project = `${dir}/pyproject.toml`;
+  const was = await gitShow(root, tag, project);
+  const now = await readOptional(join(root, project));
   if (was === null || now === null || pythonVersionOf(was) !== pythonVersionOf(now)) return false;
-  const under = list => list.split('\n').filter(Boolean).map(path => path.slice('python/'.length));
-  const changed = under(await git(root, ['diff', '--name-only', tag, '--', 'python']));
-  const added = under(await git(root, ['ls-files', '--others', '--exclude-standard', '--', 'python']));
-  return [...changed, ...added].some(pythonShipped);
+  const under = list => list.split('\n').filter(Boolean).map(path => path.slice(`${dir}/`.length));
+  const changed = under(await git(root, ['diff', '--name-only', tag, '--', dir]));
+  const added = under(await git(root, ['ls-files', '--others', '--exclude-standard', '--', dir]));
+  return [...changed, ...added].some(PYTHON_PROJECTS[dir]);
 }
 
-/** The Python client's version move against the merge base, `{ was, now }`, or null. Only the release sets it. A base on a
- *  pre-release (0.3.0a0, before the client was published) had no line yet, so the move that starts it is no move. */
-export async function movedPython(root, base) {
+/** A Python project's version move against the merge base, `{ was, now }`, or null. Only the release sets it. A base on a
+ *  pre-release or development version (0.3.0a0, 0.1.11.dev0: before the project was published) had no line yet, so the move
+ *  that starts it is no move. */
+export async function movedPython(root, base, dir = 'python') {
   const mergeBase = (await git(root, ['merge-base', base, 'HEAD'])).trim();
-  const was = await gitShow(root, mergeBase, PYTHON_PROJECT);
-  const now = await readOptional(join(root, PYTHON_PROJECT));
+  const project = `${dir}/pyproject.toml`;
+  const was = await gitShow(root, mergeBase, project);
+  const now = await readOptional(join(root, project));
   if (was === null || now === null) return null;
   const [before, after] = [pythonVersionOf(was), pythonVersionOf(now)];
   if (before === after || !/^\d+\.\d+\.\d+$/.test(before ?? '')) return null;
@@ -623,12 +631,16 @@ async function main() {
     if (!release) {
       const moved = await movedOwnVersions(root, base);
       if (moved.length) throw new Error(moved.map(({ directory, was, now }) => `packages/${directory} moved its version from ${was} to ${now}; the release sets it (docs/releasing.md), so a pull request leaves it at ${was}`).join('\n'));
-      const python = await movedPython(root, base);
-      if (python) throw new Error(`python moved its version from ${python.was} to ${python.now}; the release sets it (docs/releasing.md), so a pull request leaves it at ${python.was}`);
+      for (const dir of Object.keys(PYTHON_PROJECTS)) {
+        const python = await movedPython(root, base, dir);
+        if (python) throw new Error(`${dir} moved its version from ${python.was} to ${python.now}; the release sets it (docs/releasing.md), so a pull request leaves it at ${python.was}`);
+      }
     }
     const stale = release ? await staleOwnVersions(root, base) : [];
     if (stale.length) throw new Error(`${stale.map(directory => `packages/${directory}`).join(', ')} changed the files it publishes and kept its version; the release sets its next version in its package.json (it is published at its own version, and a release stops on a version already published with other bytes)`);
-    if (release && await stalePython(root, base)) throw new Error(`python changed the files it publishes and kept its version ${pythonVersionOf(await readFile(join(root, PYTHON_PROJECT), 'utf8'))}; the release sets its next version in python/pyproject.toml (PyPI holds each version once, and the release skips one already there)`);
+    for (const dir of release ? Object.keys(PYTHON_PROJECTS) : []) {
+      if (await stalePython(root, base, dir)) throw new Error(`${dir} changed the files it publishes and kept its version ${pythonVersionOf(await readFile(join(root, dir, 'pyproject.toml'), 'utf8'))}; the release sets its next version in ${dir}/pyproject.toml (PyPI holds each version once, and the release skips one already there)`);
+    }
     console.log(`Changes: ${fragments.length} fragment(s) valid; no Unreleased section edited${isFold ? ' (the fold)' : ''}.`);
   } else if (args[0] === '--fold') {
     const version = args[1];
