@@ -705,17 +705,20 @@ test("a claim of another run never takes run-1's kept desktop: it makes its own,
   assert.deepEqual(deletes(one.account), ["c2"], "run-2's end lets go of its own alone");
 });
 
-test("a run made again under run-1's id (another start) never takes the kept desktop of the run-1 before it: it makes its own", async () => {
+test("a run made again under run-1's id (another start) never takes the kept desktop of the run-1 before it, at its first claim or a later one within the keep: it makes its own", async () => {
   const one = await server();
-  await (await one.claim(3)).park();
+  await (await one.claim(1)).park();
   const row = await readKept(one.store.settings, "run-1");
-  assert.equal(row.started, STARTED);
-  // The new run's first claim: epoch 1 again, as the run before it had.
-  const again = await one.claim(1, {}, { startedAt: STARTED + 1 });
-  assert.deepEqual(creates(one.account), ["c1", "c2"], "a desktop of its own");
+  assert.deepEqual([row.started, row.epoch], [STARTED, 1]);
+  // The new run's first claim (epoch 1 again, as the run before it had), then a later one (its runner lost), both while
+  // the earlier run's row is kept.
+  await one.claim(1, {}, { startedAt: STARTED + 1 });
+  const later = await one.claim(2, {}, { startedAt: STARTED + 1 });
+  assert.deepEqual(creates(one.account), ["c1", "c2", "c3"], "desktops of its own");
   assert.ok(!one.account.calls.some(([verb, id]) => verb === "attach" && id === "c1"), "the earlier run's kept desktop is never attached");
-  assert.deepEqual(again.replaced, undefined, "nothing of this run's was kept, so nothing was replaced");
-  await again.release();
+  assert.equal((await readKept(one.store.settings, "run-1"))?.taking, undefined, "nor its row taken");
+  // The later claim's takeover let go of the claims' computers before it (the first claim's c2, and the earlier run's c1).
+  await later.release();
 });
 
 test("the park's hold words and the timeout words name the kind and the 10 minutes", () => {
