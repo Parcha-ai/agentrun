@@ -41,6 +41,25 @@ test("a run paused at its other budget says so, and its pending budget names it"
   assert.equal(run.pending.raise.budget, "other");
 });
 
+test("a run paused at its other budget, raised by its budgets, goes on under them: its cap is their sum, read and enforced", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED });
+  assert.equal((await api("POST", "/agents", agent("raised"))).status, 201);
+  const created = await api("POST", "/agents/raised/runs", { input: { content: "Answer soon." }, limits: { time_usd: 1, other_usd: 0.05 } });
+  await follow(api, created.body.run_id, SETTLED);
+  const paused = (await api("GET", `/runs/${created.body.run_id}`)).body;
+  assert.equal(paused.pending?.raise?.budget, "other", JSON.stringify(paused.pending));
+  const raised = await api("PATCH", `/runs/${created.body.run_id}`, { limits: { other_usd: 5 } });
+  assert.equal(raised.status, 200, JSON.stringify(raised.body));
+  assert.deepEqual([raised.body.max_cost_usd, raised.body.resumed], [6, true]);
+  await follow(api, created.body.run_id, ["completed"]);
+  const cost = (await api("GET", `/runs/${created.body.run_id}`)).body.cost;
+  const sum = cost.limits.time_usd + cost.limits.other_usd + cost.limits.allowances.reduce((all, one) => all + one.usd, 0);
+  assert.deepEqual([cost.cap_usd, sum], [6, 6], JSON.stringify(cost));
+  assert.deepEqual(cost.budgets.map((one) => [one.budget, one.limit_usd]), [["time", 1], ["other", 5]], "the budgets the run went on under");
+  // Its request needs a least ($0.1024) the $0.05 could not hold: sent once raised, and booked on other.
+  assert.ok(cost.budgets[1].used_usd > 0 && Math.abs(cost.budgets[1].used_usd - cost.usd) < 1e-9, `its answer booked on other: ${JSON.stringify(cost)}`);
+});
+
 test("capabilities say this server enforces a run's budgets", async (t) => {
   const { api } = await serve(t, { runner: false });
   assert.deepEqual((await api("GET", "/capabilities")).body.budgets, { limits: true });
