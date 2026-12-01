@@ -41,7 +41,7 @@ function find(dir, name) {
 
 /** What another process of this user gets from the proxy with the config's key: its status. */
 const OUTSIDER = `
-const { provider } = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+const { provider } = JSON.parse(require("node:fs").readFileSync(process.argv.at(-1), "utf8"));
 const { baseURL, apiKey } = provider.openai.options;
 fetch(baseURL + "/responses", { method: "POST", headers: { authorization: "Bearer " + apiKey, "content-type": "application/json", accept: "text/event-stream" }, body: JSON.stringify({ model: "gpt-test", input: "hi", stream: true }) })
   .then((res) => { process.stdout.write(String(res.status)); process.exit(0); }, (error) => { process.stderr.write(String(error)); process.exit(1); });
