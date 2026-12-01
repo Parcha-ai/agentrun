@@ -1023,6 +1023,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         store,
         {
           ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
+          // The agent's browser computer opens a profile only of the sign-in handed to this run (runSignIn below), as the
+          // plane's browser does.
+          signIn: (vendor: string) => handedSignIns.get(vendor),
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The run's ledger, in its process: the claim's computers' time metered on it, priced by this runner's settings.
