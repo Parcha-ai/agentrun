@@ -2456,6 +2456,19 @@ test("an approval park whose keep's hold does not fit keeps nothing: no room for
   }
 });
 
+test("an approval park whose keep's hold is held but whose row can't be written (its claim fenced) keeps nothing, and gives the hold back", async () => {
+  const one = await server();
+  const parking = ledgerOf({ room: () => 1 });
+  const first = await one.claim(3, priced(parking.ledger));
+  // Another claim took the run since: the keep's row, written under this claim, is fenced.
+  one.store.runs.take("run-1", 5);
+  assert.equal(await first.keep("approval"), "nothing");
+  assert.deepEqual(keepHolds(parking.admits), [[KEEP_HOLD, "e2b", "compute", false]], "the keep was held first");
+  assert.equal(await readKept(one.store.settings, "run-1"), undefined, "no kept row");
+  const keepIds = parking.admits.filter((one) => String(one.id).includes("#kept")).map((one) => one.id);
+  assert.deepEqual(parking.settles.filter(([id]) => keepIds.includes(id)).map(([, usd, givenBack]) => [usd, givenBack]), [[0, true]], "its hold given back");
+});
+
 test("a run with no cap keeps its computer at a park as before, unheld: nothing held, its row says no hold, and the resume books none of the kept time", async () => {
   const one = await server();
   const parking = ledgerOf({ room: () => undefined });
