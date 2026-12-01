@@ -700,9 +700,12 @@ export interface ModelProxyOptions {
    *  process that calls the provider), read from Linux's /proc by the connection's socket (peer.ts). The key alone can't
    *  tell them from another process of the same user, which can read the harness's environment. `mode`: `log` (the
    *  default, peerModeOf) admits and logs each connection it would refuse (`would_refuse`); `enforce` refuses it with a
-   *  403. Either way each such connection is logged once, with `session`, and never with a key. A host without /proc logs
-   *  that once and admits on the key alone. Side keys are the host's own, never in a child's environment: not checked. */
-  peers?: { mode: PeerMode; session?: string };
+   *  403. Either way each such connection is logged once, with `session`, and never with a key. `runUid`: the user the
+   *  session's processes run as when the host starts them as another user than its own; a socket of that user is admitted
+   *  on the key alone (its open files can't be read from here), and one of any other user but the host's is refused. On
+   *  Linux, a host whose /proc can't be read refuses to start the proxy; elsewhere (no /proc) it logs that once and admits
+   *  on the key alone. Side keys are the host's own, never in a child's environment: not checked. */
+  peers?: { mode: PeerMode; session?: string; runUid?: number };
 }
 
 /** How long the provider may send nothing on a request before the proxy stops it: 4 minutes, under the 5 minutes Node's
@@ -711,6 +714,9 @@ export interface ModelProxyOptions {
 export const MODEL_STALL_MS = 240_000;
 
 /** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
+/** Why a Linux host whose /proc can't be read starts no proxy that checks its callers. */
+export const PROC_UNREADABLE = "agentrun-kernel: the model proxy can't read /proc/self/net/tcp or /proc/self/stat, so it can't tell the session's process from another; it won't start without them";
+
 const NOT_THE_SESSION = "the session's key is admitted only from the session's own process";
 /** The stall bound for a model on the host's own machine (an Ollama model), which says nothing while it loads or reads a
  *  long prompt: 30 minutes, as long as the CLIs wait on one (their LOCAL_STREAM_IDLE_MS). Its route's own fetch must not
@@ -1307,6 +1313,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
 
   /** With `peers`: the session's processes (admitProcess), each pinned once read, and the connections already checked. */
   const peerCheck = options.peers !== undefined && (await peerCheckable());
+  // On Linux the check is the point: a /proc it can't read is refused, not passed over.
+  if (options.peers !== undefined && !peerCheck && process.platform === "linux") throw new Error(PROC_UNREADABLE);
   const pins: Promise<ProcessPin | undefined>[] = [];
   const checked = new WeakMap<Socket, Promise<boolean>>();
   const accepted = new WeakMap<Socket, string | undefined>();
@@ -1315,7 +1323,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
    *  `log` a connection the check would refuse is admitted. */
   const fromSession = async (req: IncomingMessage): Promise<boolean> => {
     if (!peerCheck || !options.peers) return true;
-    const { mode, session } = options.peers;
+    const { mode, session, runUid } = options.peers;
     const socket = req.socket;
     let admitted = checked.get(socket);
     if (!admitted) {
@@ -1323,7 +1331,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const own = (await Promise.all(pins)).filter((pin): pin is ProcessPin => pin !== undefined);
         const verdict: PeerVerdict = socket.localPort === undefined || socket.remotePort === undefined || !socket.localAddress || !socket.remoteAddress
           ? { ok: false, step: "inode-not-found", holders: [], unknown: [] }
-          : await peerOf({ socket: accepted.get(socket), proxy: { address: socket.localAddress, port: socket.localPort }, client: { address: socket.remoteAddress, port: socket.remotePort } }, own, uid)
+          : await peerOf({ socket: accepted.get(socket), proxy: { address: socket.localAddress, port: socket.localPort }, client: { address: socket.remoteAddress, port: socket.remotePort } }, own, uid, runUid ?? uid)
             .catch((): PeerVerdict => ({ ok: false, step: "inode-not-found", holders: [], unknown: [] }));
         if (verdict.ok) return true;
         // One line per connection: the session, the step that refused it, and what /proc said. No key, no header, no body.

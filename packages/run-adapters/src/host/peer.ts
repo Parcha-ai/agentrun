@@ -283,8 +283,10 @@ export type PeerStep =
   | "pinned"
   /** No holder can be read; a pin of the session can't be read, and no other process of the user hides its files. */
   | "pinned-unreadable"
-  /** The client's socket is another user's: admitted on the key. */
+  /** The client's socket is the session's run user's, not the proxy's: admitted on the key (its holders can't be read). */
   | "other-user"
+  /** The client's socket is a user's that is neither the proxy's nor the session's run user. */
+  | "wrong-user"
   /** The connection is not established with the ends the proxy reads, or the client's socket is not listed. */
   | "inode-not-found"
   /** A process that holds the client's socket is not a pin of the session (another process, a pin's child, a pid taken
@@ -313,14 +315,16 @@ const samePin = (a: ProcessPin, b: ProcessPin): boolean => a.pid === b.pid && a.
 
 /**
  * Whether the client of `conn` is the session's: see the header. `pins`: the session's own processes, the exact ones that
- * call the proxy. `uid`: the user the proxy runs as. The only processes that may hide their files without that being a
+ * call the proxy. `uid`: the user the proxy runs as. `runUid`: the user the session's processes run as, when that is
+ * another (the proxy's own by default); a socket of any other user is refused. The only processes that may hide their files without that being a
  * refusal are the session's own pins and this process and its parents. Another session's pin is not one of them: it could
  * hold this session's key as well as its own.
  */
-export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[], uid: number): Promise<PeerVerdict> {
+export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[], uid: number, runUid: number = uid): Promise<PeerVerdict> {
   const socket = await clientSocket(conn);
   if (!socket) return { ok: false, step: "inode-not-found", holders: [], unknown: [] };
   const { inode } = socket;
+  if (socket.uid !== uid && socket.uid !== runUid) return { ok: false, step: "wrong-user", inode, uid: socket.uid, holders: [], unknown: [] };
   if (socket.uid !== uid) return { ok: true, step: "other-user", inode, uid: socket.uid, holders: [], unknown: [] };
   // The pins still running as the processes they were pinned as.
   const live = (await Promise.all(pins.map(async (pin) => {

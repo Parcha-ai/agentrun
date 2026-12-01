@@ -447,13 +447,53 @@ test("an outsider can make a pinned process ask for it by writing into a pipe it
   assert.throws(() => writeFileSync(`/proc/${pid}/fd/0`, 'exit\n'), (error) => error.code === 'EACCES' || error.code === 'EPERM', 'once it hides its files, the route is closed');
 });
 
-test("a socket of another user is admitted on its key alone: its holders can't be read from here (split run users)", { skip: skipPy }, async (t) => {
-  // Pinned as it is, so a change to it shows up here. Under one run user (hosted), every caller is this user's.
+test("a socket of the session's run user, when that is another user, is admitted on its key alone; a socket of any other user is refused", { skip: skipPy }, async (t) => {
+  // Pinned as it is, so a change to it shows up here. Under one run user (hosted), every caller is this user's. Here the
+  // proxy is told it runs as another user, so this test's own socket reads as another user's.
   const server = await serverFor(t);
   await connected(t, server.port);
   const { inode, ends } = await server.next(1);
-  const asAnother = await peerOf({ socket: inode, ...ends }, [], uid + 1);
-  assert.deepEqual([asAnother.ok, asAnother.step, asAnother.holders], [true, 'other-user', []]);
+  const asRunUser = await peerOf({ socket: inode, ...ends }, [], uid + 1, uid);
+  assert.deepEqual([asRunUser.ok, asRunUser.step, asRunUser.holders], [true, 'other-user', []], "the session's run user: its open files can't be read from here");
+  const asStranger = await peerOf({ socket: inode, ...ends }, [], uid + 1);
+  assert.deepEqual([asStranger.ok, asStranger.step, asStranger.uid], [false, 'wrong-user', uid], 'a user that is neither the host nor the run user');
+});
+
+/** Whether this host lets a test lay an empty /proc over its own in a user and mount namespace of its own. */
+const procHidable = (() => {
+  try {
+    execFileSync('unshare', ['-Urm', 'sh', '-c', 'mount -t tmpfs none /proc'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+test("on Linux, a host whose /proc can't be read starts no proxy that checks its callers: it refuses to start, it doesn't admit on the key alone", { skip: skip || (procHidable ? false : 'needs unshare -Urm (a user and mount namespace)') }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agentrun-peer-noproc-'));
+  try {
+    const script = join(dir, 'start.mjs');
+    writeFileSync(script, `
+const { startModelProxy, PROC_UNREADABLE } = await import(${JSON.stringify(import.meta.resolve('@parcha/agentrun-kernel/host'))});
+const policy = { id: 'test', routes: [{ method: 'POST', path: '/v1/test' }], keyOf: () => '', authHeaders: () => ({}), apply: (b) => b, usageOf: () => undefined };
+const base = { policy, model: 'm', origin: 'https://provider.invalid', credential: () => 'fake', price: () => 0, log: () => {}, hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} }, fetch: async () => Response.json({}) };
+const out = [];
+for (const peers of [{ mode: 'log' }, { mode: 'enforce' }, undefined]) {
+  try {
+    const p = await startModelProxy({ ...base, ...(peers ? { peers } : {}) }, 'fake');
+    out.push('started');
+    await p.close();
+  } catch (error) {
+    out.push(error.message === PROC_UNREADABLE ? 'refused' : 'other: ' + error.message);
+  }
+}
+process.stdout.write(out.join(' '));
+`);
+    const out = execFileSync('unshare', ['-Urm', 'sh', '-c', 'mount -t tmpfs none /proc && exec "$0" "$1"', process.execPath, script], { encoding: 'utf8' });
+    assert.equal(out, 'refused refused started', 'with peers, log or enforce: refused; without peers: started as before');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("log-only (the default) admits every connection enforce refuses, and logs exactly those as would_refuse, without a key", { skip: skipPy }, async (t) => {

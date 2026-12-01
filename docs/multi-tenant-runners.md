@@ -48,7 +48,11 @@ holds: nothing below defends against that.
 - **A same-user process can drive the session's own process.** The model proxy's peer check refuses a key used from
   any other process, but a process of the same user can trace a dumpable session process (when Yama's
   `ptrace_scope` is 0) or write into a pipe it reads (`/proc/<pid>/fd`), and make it ask. Only a session process that is
-  not dumpable (an unreadable binary) closes that. Across run users the check admits on the key alone.
+  not dumpable (an unreadable binary) closes that. A socket of the user the host names as the session's run user
+  (`peers.runUid`, when that is another user) is admitted on the key alone; any other user's is refused.
+- **Session processes that hide their open files.** Exec-only harness binaries hide their open files, so the check can't
+  see which of them holds a socket. Codex's code-mode host, and a second such session in the same host, then make
+  `enforce` refuse the session's own requests. Keep the check log-only on such hosts.
 - **Noisy neighbours.** CPU, memory and disk are shared; `AGENTRUN_MAX_RUNS` bounds the count, not the size.
 
 ## What to set on a shared runner
