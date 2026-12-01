@@ -46,12 +46,13 @@ export const MCP_CONFIG_MAX = 1024 * 1024;
  *  there and is no regular file (a FIFO, a folder), larger than MCP_CONFIG_MAX, or its read failed. Undefined when none
  *  does. One that is not there declares nothing; `log` is told of each one refused unread or unparsed. The file is
  *  opened once and what it is checked on is what is read (no stat of one file and a read of another), and it is never
- *  opened so as to wait on a writer; nothing is written. */
-export function configDeclaring(name: string, configs: readonly string[], home: string, work: string, log: (message: string, fields?: Record<string, unknown>) => void): { readonly file: string; readonly how: Refusal } | undefined {
+ *  opened so as to wait on a writer; nothing is written. `work` undefined: the agent's cwd is a private one made afresh
+ *  at each start (recipe.cwd "private"), which holds no config, and the work directory's are never the agent's. */
+export function configDeclaring(name: string, configs: readonly string[], home: string, work: string | undefined, log: (message: string, fields?: Record<string, unknown>) => void): { readonly file: string; readonly how: Refusal } | undefined {
   for (const config of configs) {
     const where = mcpConfigPath(config);
-    if (!where) continue;
-    const file = join(where.in === "home" ? home : work, where.path);
+    if (!where || (where.in !== "home" && work === undefined)) continue;
+    const file = join(where.in === "home" ? home : work!, where.path);
     let text: string;
     let fd: number | undefined;
     try {

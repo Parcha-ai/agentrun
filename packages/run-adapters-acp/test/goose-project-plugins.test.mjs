@@ -1,7 +1,7 @@
 // Goose 1.59.2 never runs a plugin the run's folder holds. Goose loads `<its cwd>/.agents/plugins/*/`: each plugin's
 // `.mcp.json` MCP servers (at session/new, from the session's cwd) and its `hooks/hooks.json` commands (at its process's
 // start, from the process's cwd). The run's folder is the model's and the computer's to write, so the recipe runs Goose
-// in a private, empty folder of the session's own (recipe.cwd "private") while our tools act on the run's folder.
+// in a private folder of each start's own (recipe.cwd "private") while our tools act on the run's folder.
 // The real pinned binary, which AGENTRUN_TEST_GOOSE names, against a fake Anthropic origin on loopback; without it each
 // test skips and says why. The oracle: each plant only creates a marker file outside the run's folder; none may appear.
 //  (a) the plants in the run's folder before the run starts: SessionStart, UserPromptSubmit and PreToolUse hooks and an
@@ -146,7 +146,7 @@ test('(c) Goose\'s process and its session run in the session\'s private folder,
   const cwd = readlinkSync(`/proc/${opened()[0].pid}/cwd`);
   assert.notEqual(cwd, run, "not the run's folder");
   assert.ok(cwd.startsWith(sessionsDir), `in the session's own directory: ${cwd}`);
-  assert.deepEqual(readdirSync(cwd), [], 'an empty folder');
+  assert.deepEqual(readdirSync(cwd), ['.git'], 'a folder that holds its empty repository alone');
   // The session's cwd, as Goose recorded it in its session store (the database and its log), is the same private folder.
   const store = join(dirname(cwd), 'home', '.local', 'share', 'goose', 'sessions');
   const sessions = Buffer.concat(readdirSync(store).map((name) => readFileSync(join(store, name))));

@@ -1,0 +1,7 @@
+---
+packages: @parcha/agentrun-harness-acp, @parcha/agentrun-serve
+kind: fix
+---
+ACP harnesses never load plugins, hooks or MCP servers from the run's folder. Goose 1.59.2 starts the MCP servers and hooks of every plugin in `.agents/plugins/` under its working directory. Antigravity 1.5.14 starts those of `.agents/hooks.json`, `.agents/mcp_config.json` and its other spellings (`.agent`, `_agents`, `_agent`) in its working directory and every folder above it, up to the top of the git repository that holds it. Cursor 2026.11.13 runs the hooks in `.cursor/hooks.json` and `.claude/settings.json` in its working directory. None of them has a setting that turns this off. Each now runs in a private folder that belongs to one start. The folder holds only an empty git repository of its own, so a walk up from it stops there, and it is removed when the start ends. The run's tools still act on the run's folder.
+- An ACP recipe can set `cwd: "private"` for this, and `refuseInCwd` to list the paths its agent loads from its working directory. A start whose working directory holds one of those paths, matched case-insensitively, fails with `ACP_CWD_LOADS` and names the path. Nothing in the folder is changed. The Goose, Cursor and Antigravity recipes set both, and an owner's harness recipe can set them too (HARNESS.md).
+- Goose, Cursor and Antigravity no longer read project files of their own (`AGENTS.md`, `.goosehints`, skills or rules folders) from the folder they were started in. The run's instructions and skills still reach them through the prompt.

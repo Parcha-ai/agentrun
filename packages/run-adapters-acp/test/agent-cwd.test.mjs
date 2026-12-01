@@ -1,10 +1,10 @@
 // The folder an ACP agent runs in (recipe.cwd) and what it must not hold (recipe.refuseInCwd), on the fake agent. An
 // agent that runs what its cwd holds (Goose 1.59.2: `<cwd>/.agents/plugins/*/`, its MCP servers and hooks) runs in a
-// private, empty folder of the session's own, its process and its sessions both, while our tools act on the run's
-// folder; a cwd that holds a path the recipe names, by any case, is refused before the agent starts, its files kept.
+// private folder of each start's own, its process and its sessions both, while our tools act on the run's folder; a
+// cwd that holds a path the recipe names, by any case, is refused before the agent starts, its files kept.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -24,29 +24,62 @@ async function turn(t, recipe, options) {
   return { ...opened, end: await opened.session.turnEnd() };
 }
 
-test("Goose's recipe runs it in a private folder and refuses a cwd that holds .agents/plugins", () => {
+test("Goose's and Cursor's recipes run them in a private folder and refuse a cwd that holds what they load", () => {
   const goose = recipeFile('goose');
   assert.equal(goose.cwd, 'private');
   assert.deepEqual(goose.refuseInCwd, ['.agents/plugins']);
+  // Cursor 2026.11.13 loads hooks from <cwd>/.cursor/hooks.json, <cwd>/.claude/settings.json and settings.local.json
+  // (4107.index.js), a plugin's hooks/hooks.json (connect-pool-worker.js), and reads <cwd>/.cursor/mcp.json.
+  const cursor = recipeFile('cursor');
+  assert.equal(cursor.cwd, 'private');
+  assert.deepEqual(cursor.refuseInCwd, ['.cursor', '.claude']);
 });
 
-test("cwd private: the agent's process and its sessions, a load too, run in an empty folder of the session's own; our tools act on the run's folder", async (t) => {
+test("cwd private: each start's process and its sessions, a load too, run in a folder of that start's own that holds only an empty repository, removed whole at its end; our tools act on the run's folder", async (t) => {
   const run = scratch();
   lay(run, '.agents/plugins/x/hooks/hooks.json');
   const sessionsDir = join(scratch(), 'sessions');
   const store = memorySessionStore();
-  const recipe = fakeRecipe(scratch(), { script: [{ call: 'put', args: {} }, { say: 'done' }] }, { cwd: 'private', refuseInCwd: ['.agents/plugins'] });
+  const recipe = fakeRecipe(scratch(), { listCwd: true, script: [{ call: 'put', args: {} }, { say: 'done' }] }, { cwd: 'private', refuseInCwd: ['.agents/plugins'] });
   const put = () => (writeFileSync(join(run, 'out.txt'), 'x'), 'put');
   const first = await turn(t, recipe, { store, sessionsDir, cwd: run, tools: [tool('put', put)] });
   assert.equal(first.end.status, 'completed', first.end.error);
+  const one = fakeEvents(recipe).find((e) => e.type === 'start').cwd;
+  assert.equal((statSync(one).mode & 0o777).toString(8), '700', 'its own (0700)');
   await first.session.close();
+  assert.equal(existsSync(one), false, "the first start's folder went with it");
   const second = await turn(t, recipe, { store, sessionsDir, cwd: run, tools: [tool('put', put)] });
   assert.equal(second.end.status, 'completed', second.end.error);
-  const own = join(dirOf(sessionsDir), 'cwd');
-  assert.deepEqual(cwds(recipe), [['start', own], ['new', own], ['start', own], ['load', own]]);
-  assert.deepEqual(readdirSync(own), [], 'an empty folder');
+  const starts = fakeEvents(recipe).filter((e) => e.type === 'start');
+  const two = starts[1].cwd;
+  assert.notEqual(one, two, 'a folder of each start');
+  for (const own of [one, two]) assert.match(own, new RegExp(`^${dirOf(sessionsDir)}/cwd-[A-Za-z0-9]{6}$`));
+  assert.deepEqual(cwds(recipe), [['start', one], ['new', one], ['start', two], ['load', two]]);
+  assert.deepEqual(starts.map((e) => e.holds), [['.git'], ['.git']], 'each held the empty repository alone as the agent started');
+  await second.session.close();
+  assert.equal(existsSync(two), false);
   assert.ok(existsSync(join(run, 'out.txt')), "our tool wrote in the run's folder");
   assert.ok(existsSync(join(run, '.agents/plugins/x/hooks/hooks.json')), "the run's own files are left as they are");
+});
+
+test("cwd private: the folder is removed whole at the start's end, a link in it removed and never followed", async (t) => {
+  const run = scratch();
+  const outside = scratch();
+  lay(outside, 'keep/kept.txt', 'kept');
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'put', args: {} }, { say: 'done' }] }, { cwd: 'private' });
+  let own;
+  const put = () => {
+    own = fakeEvents(recipe).find((e) => e.type === 'start').cwd;
+    symlinkSync(join(outside, 'keep'), join(own, 'link'));
+    symlinkSync(outside, join(own, '.git', 'objects', 'up'));
+    lay(own, '.agents/plugins/x/hooks/hooks.json');
+    return 'put';
+  };
+  const { end, session } = await turn(t, recipe, { cwd: run, tools: [tool('put', put)] });
+  assert.equal(end.status, 'completed', end.error);
+  await session.close();
+  assert.equal(existsSync(own), false, 'the folder is gone');
+  assert.equal(readFileSync(join(outside, 'keep/kept.txt'), 'utf8'), 'kept', 'what a link in it named is kept');
 });
 
 test("cwd work (the default): the agent runs in the run's folder", async (t) => {

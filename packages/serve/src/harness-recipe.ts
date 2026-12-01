@@ -109,6 +109,12 @@ export interface Recipe {
    *  private HOME, any other a path in the work directory. Under a per-start name for ours, listing one has the run keep
    *  one name, and one that declares a server under it has it refused at a start (the adapter's mcpConfigs). */
   readonly mcpConfigs?: readonly string[];
+  /** `private`: the agent runs in a folder of each start's own, never the work directory, for an agent that loads and
+   *  runs what its cwd or a folder above it holds (the adapter's cwd); absent, the work directory. */
+  readonly cwd?: "private";
+  /** Paths in its cwd the agent loads and runs: a start whose cwd holds one (case-folded) is refused (the adapter's
+   *  refuseInCwd). */
+  readonly refuseInCwd?: readonly string[];
   readonly declares: { readonly load: boolean; readonly mcp: "http" | "stdio" };
   /** `permissionTie: "title"`: the adapter answers the agent's permission request for one of our announced calls
    *  allow_once (Cursor's way); absent, every request goes to the server's gate. */
@@ -125,7 +131,7 @@ export class RecipeRefused extends Error {
 }
 
 /** The fields a recipe has. */
-const FIELDS = new Set(["id", "label", "release", "args", "keys", "keyMethod", "env", "model", "files", "allowFile", "announces", "state", "mcpConfigs", "declares", "quirks", "signIn", "description", "$schema"]);
+const FIELDS = new Set(["id", "label", "release", "args", "keys", "keyMethod", "env", "model", "files", "allowFile", "announces", "state", "mcpConfigs", "cwd", "refuseInCwd", "declares", "quirks", "signIn", "description", "$schema"]);
 /** Fields that would run something of the recipe's own at install or start (rule 4). */
 const INSTALL_FIELDS = new Set(["install", "installCommand", "postinstall", "preinstall", "setup", "script", "scripts", "run", "hooks", "update"]);
 /** Fields that would name a binary other than the release's archive (rule 2). */
@@ -338,6 +344,9 @@ export function recipeProblems(parsed: unknown): { code: RecipeCode; words: stri
   else for (const path of (r.state as string[] | undefined) ?? []) if (!insideHome(path)) say(RECIPE_CODES.paths, `the state folder ${JSON.stringify(path)} must be inside the session's private HOME`);
   if (r.mcpConfigs !== undefined && !strings(r.mcpConfigs)) say(RECIPE_CODES.paths, "mcpConfigs is a list of MCP config files the agent reads");
   else for (const path of (r.mcpConfigs as string[] | undefined) ?? []) if (!insideHome(path.startsWith("~/") ? path.slice(2) : path)) say(RECIPE_CODES.paths, `the mcpConfigs file ${JSON.stringify(path)} must be ~/<a path inside the session's private HOME> or a path inside its work directory`);
+  if (r.cwd !== undefined && r.cwd !== "private") say(RECIPE_CODES.invalid, 'cwd is "private"');
+  if (r.refuseInCwd !== undefined && !strings(r.refuseInCwd)) say(RECIPE_CODES.paths, "refuseInCwd is a list of paths in the agent's cwd");
+  else for (const path of (r.refuseInCwd as string[] | undefined) ?? []) if (path.startsWith("~/") || path.startsWith("$HOME/") || !insideHome(path)) say(RECIPE_CODES.paths, `the refuseInCwd path ${JSON.stringify(path)} must be a path inside the agent's cwd`);
 
   const declares = r.declares;
   if (!isPlain(declares) || typeof declares.load !== "boolean" || (declares.mcp !== "http" && declares.mcp !== "stdio")) say(RECIPE_CODES.invalid, 'declares is { "load": true or false, "mcp": "http" or "stdio" }');
@@ -376,6 +385,8 @@ export function parseRecipe(text: string): Recipe {
     ...(r.announces ? { announces: Object.freeze({ tool: r.announces.tool, ...(r.announces.server !== undefined ? { server: r.announces.server } : {}), ...(r.announces.prefix !== undefined ? { prefix: r.announces.prefix } : {}), ...(r.announces.args !== undefined ? { args: r.announces.args } : {}), ...(r.announces.extras !== undefined ? { extras: Object.freeze([...r.announces.extras]) } : {}) }) } : {}),
     state: (r.state ?? []).map((path) => insideHome(path)!),
     ...(r.mcpConfigs?.length ? { mcpConfigs: Object.freeze([...r.mcpConfigs]) } : {}),
+    ...(r.cwd ? { cwd: r.cwd } : {}),
+    ...(r.refuseInCwd?.length ? { refuseInCwd: Object.freeze([...r.refuseInCwd]) } : {}),
     declares: r.declares,
     quirks: r.quirks ?? {},
     ...(r.signIn ? { signIn: Object.freeze({ args: Object.freeze([...r.signIn.args]), homeArg: r.signIn.homeArg, ...(r.signIn.terms ? { terms: r.signIn.terms } : {}) }) } : {}),

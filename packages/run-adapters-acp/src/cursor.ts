@@ -4,6 +4,13 @@
 // Cursor's config directory is $CURSOR_CONFIG_DIR, else $XDG_CONFIG_HOME/cursor, else $HOME/.cursor (its
 // cursor-config/dist/paths.js, Cursor 2026.11.13-eacade1): the adapter sets XDG_CONFIG_HOME to $HOME/.config, so the
 // recipe's config and sessions are under `$HOME/.config/cursor`, and a file under ~/.cursor is never read.
+//
+// Cursor runs the hooks its working directory holds: `.cursor/hooks.json`, `.claude/settings.json` and
+// `.claude/settings.local.json` (4107.index.js, the hooks loader's project paths, `D(e)`, read for each workspace folder
+// `te(e, t)` is given), and each plugin's `hooks/hooks.json` (connect-pool-worker.js), and reads `.cursor/mcp.json`
+// there. So the recipe runs it in a private folder of each start's own (recipe.cwd "private"), never the run's, and
+// refuses a start whose folder holds `.cursor` or `.claude` (refuseInCwd). Its shell, which the person approves call by
+// call, runs in that folder too: what it writes there goes with the start.
 import { normalize, sep } from "node:path";
 import type { AgentAdapter } from "@parcha/agentrun-kernel";
 import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";

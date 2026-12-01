@@ -14,7 +14,7 @@
 //     permission request for a tool of the agent's own through the host's gate, both journaled.
 // ACP's own report of a tool call (its status, its content) is never trusted: what ran is what the bridge recorded.
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
@@ -231,6 +231,35 @@ function heldInCwd(cwd: string, paths: readonly string[]): string | undefined {
     if (found.length) return found[0];
   }
   return undefined;
+}
+
+/**
+ * A private working directory for one start (recipe.cwd "private"): a folder of its own under the session's directory,
+ * made with a random name (0700, this process's), holding only an empty repository of its own. An agent that reads
+ * project files from its cwd finds none; one that walks up to the top of the repository holding its cwd (Antigravity
+ * reads `.agents` and its other spellings from every folder up to it) stops at the cwd, so no folder above it is read
+ * (as OpenCode's project root is laid, serve's harness-opencode/project-root.ts). Checked to hold that repository and
+ * nothing else before the agent starts; the caller removes it whole when the start ends (rmSync removes a link, never
+ * what it names).
+ */
+function privateCwd(base: string): string {
+  const cwd = mkdtempSync(join(base, "cwd-"));
+  try {
+    const git = join(cwd, ".git");
+    mkdirSync(git, { mode: 0o700 });
+    mkdirSync(join(git, "objects"), { mode: 0o700 });
+    mkdirSync(join(git, "refs"), { mode: 0o700 });
+    writeFileSync(join(git, "HEAD"), "ref: refs/heads/main\n", { mode: 0o600, flag: "wx" });
+    const holds = readdirSync(cwd);
+    const owned = lstatSync(cwd);
+    if (holds.length !== 1 || holds[0] !== ".git" || !lstatSync(git).isDirectory() || !owned.isDirectory() || (owned.mode & 0o077) !== 0 || owned.uid !== process.getuid?.()) {
+      throw new Error(`acp: the private working directory ${cwd} holds ${JSON.stringify(holds)} as it was made, not the empty repository alone`);
+    }
+    return cwd;
+  } catch (error) {
+    rmSync(cwd, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 /** Whether every promise in `running` settled within `ms`. */
@@ -665,9 +694,6 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const root = options.cwd === undefined ? join(base, "work") : normalize(options.cwd);
     const home = join(base, "home");
     const tmp = join(base, "tmp");
-    // The folder the agent runs in (recipe.cwd): the work directory, or a private one, empty at each start, for an agent
-    // that runs what its cwd holds. Our tools act on the work directory either way.
-    const agentCwd = recipe.cwd === "private" ? join(base, "cwd") : root;
     // The recipe's keys, read by name from the host's environment (a host may hold them readable by name alone), refused
     // before anything starts when one is not there.
     const hostEnv = options.env ?? process.env;
@@ -683,15 +709,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     if (absent.length) throw new Error(`${ACP_CODES.keyMissing}: ${recipe.label ?? recipe.id} runs on ${absent.join(" and ")}, which this host does not hold; the agent was not started`);
     mkdirSync(base, { recursive: true, mode: 0o700 });
     // Everything the agent kept goes: what it starts with is the session's records, never an earlier process's files.
-    for (const dir of agentCwd === root ? [home, tmp] : [home, tmp, agentCwd]) {
+    for (const dir of [home, tmp]) {
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    // A cwd that holds what the agent loads and runs (recipe.refuseInCwd) is refused before anything starts, its files
-    // left as they are: they are the run's.
-    const held = recipe.refuseInCwd?.length ? heldInCwd(agentCwd, recipe.refuseInCwd) : undefined;
-    if (held !== undefined) throw new Error(`${ACP_CODES.cwdLoads}: ${recipe.label ?? recipe.id} loads and runs what its folder holds at ${held}, so it was not started there; the folder's files are left as they are`);
     const records = (await journal.read<StateRecord>(STATE_STREAM)).map((r) => r.data);
     restoreState(home, records);
     // Our server's name (server-name.ts): under a per-start name and a recipe that lists the configs its agent reads
@@ -702,7 +724,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     let serverName = minted;
     if (minted !== MCP_SERVER && recipe.mcpConfigs?.length) {
       const kept = journal.records<ServerRecord>(SERVER_STREAM).map((r) => r.data?.name).filter((name): name is string => typeof name === "string" && KEPT_SERVER.test(name)).at(-1);
-      const refusal = kept === undefined ? undefined : configDeclaring(kept, recipe.mcpConfigs, home, agentCwd, log);
+      const refusal = kept === undefined ? undefined : configDeclaring(kept, recipe.mcpConfigs, home, recipe.cwd === "private" ? undefined : root, log);
       if (kept !== undefined && refusal === undefined) serverName = kept;
       else {
         journal.append(SERVER_STREAM, { name: minted, ...(refusal !== undefined ? { refused: kept, file: refusal.file, how: refusal.how } : {}) } satisfies ServerRecord);
@@ -757,12 +779,29 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       await open?.close().catch(() => {});
     };
     rt.mcp = mcp;
+    // The folder the agent runs in (recipe.cwd): the work directory, or this start's own private one (privateCwd), for an
+    // agent that loads and runs what its cwd holds. Our tools act on the work directory either way.
+    let agentCwd: string;
+    try {
+      agentCwd = recipe.cwd === "private" ? privateCwd(base) : root;
+    } catch (error) {
+      await mcp.close().catch(() => {});
+      throw error;
+    }
     rt.dispose = () =>
       (disposed ??= (async () => {
         stopped.abort(new Error("the agent's drive ended"));
         if (agent) await Promise.race([agent.exited, sleep(EXIT_WAIT_MS)]);
         await mcp.close().catch(() => {});
         await closeProxy();
+        // The start's private cwd goes whole with its process, a link in it removed, never followed.
+        if (agentCwd !== root) {
+          try {
+            rmSync(agentCwd, { recursive: true, force: true });
+          } catch (error) {
+            log("acp: the agent's private working directory could not be removed", { dir: agentCwd, error: said(error) });
+          }
+        }
         // A recipe that names a credential the agent derives from its key (Cursor's auth.json): its HOME and tmp go with
         // its process, whole, so no credential outlives the drive. What the next start needs comes back from the records.
         if (recipe.credentials?.length) {
@@ -778,6 +817,10 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       })());
     ctx.signal.addEventListener("abort", () => void rt.dispose(), { once: true });
     try {
+      // A cwd that holds what the agent loads and runs (recipe.refuseInCwd) is refused before the agent starts, its files
+      // left as they are (in the work directory they are the run's): a backstop to the private cwd, read just before.
+      const held = recipe.refuseInCwd?.length ? heldInCwd(agentCwd, recipe.refuseInCwd) : undefined;
+      if (held !== undefined) throw new Error(`${ACP_CODES.cwdLoads}: ${recipe.label ?? recipe.id} loads and runs what its folder holds at ${held}, so it was not started there; the folder's files are left as they are`);
       if (options.beforeStart) await unlessAborted(options.beforeStart(recipe.command), signal);
       if (recipe.billing.kind === "proxy") {
         if (!options.proxy) throw new Error("acp: proxy billing needs the adapter's proxy option");
