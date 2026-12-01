@@ -1,0 +1,259 @@
+// Jev through the model gateway (decisions.ts jevGatewayBase, the "gateway" route): on a server whose models go through a
+// gateway at AGENT_MODEL_BASE_URL and that holds no TypeSafe key, a workflow's judge, pick, sift, route and ask nodes and
+// the web tools' Jev ranking reach TypeSafe through the gateway's TypeSafe route (`<gateway>/typesafe/v1/systemone`, as
+// LiteLLM's pass-through serves it) on the run's own model key, the one its claim opens for its model requests. No
+// TypeSafe key is on the server or its runner. Proven here, against a loopback gateway (fixtures/faux-typesafe-gateway.mjs):
+//   1. a workflow's Jev judge, through the runner's real dispatch, reaches the gateway at /typesafe/v1/systemone carrying
+//      the run's own key;
+//   2. TYPESAFE_API_KEY, set, still wins: TypeSafe's API is asked and the gateway never is;
+//   3. a run with no model key of its own is refused in words and sends nothing, the server's gateway key never in its
+//      place;
+//   4. the key a decision sends is its claim's own: two runs in flight at once on one runner each send their own;
+//   5. web_search's results are ranked by Jev through the gateway, on the run's key;
+//   6. capabilities say Jev is available on a gateway server with no TypeSafe key, with a note.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { startTypesafeGateway, SYSTEMONE_PATH } from "./fixtures/faux-typesafe-gateway.mjs";
+import { asked } from "./fixtures/loopback-only-fetch.mjs";
+import { CANARY as PARALLEL_KEY } from "./fixtures/faux-parallel.mjs";
+import { toolLedger } from "./support.mjs";
+
+const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { resolveRunnerLoop } = await import("../dist/runner/harness-loops.js");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { decisionProvidersIn, decisionsOf, FAUX_JEV_ENV, jevNoRunKey, jevRoute, jevRunKeyBudgetSpent, jevRunKeyOf, providerMissing, withJevRunKey } = await import("../dist/decisions.js");
+const { layJevRunKey } = await import("../dist/runner/claim-secrets.js");
+const { FAUX_ENV } = await import("../dist/model.js");
+const { searchFor } = await import("../dist/web-search.js");
+const { jevWebWhy } = await import("../dist/decisions.js");
+const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
+const { bookedIn } = await import("../dist/paid-calls.js");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
+const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+
+/** The run's own model key, as a caller hands it (model_key): a fake, never a key. */
+const RUN_KEY = "not-a-secret-canary-jev-1";
+const RUN_KEY_TWO = "not-a-secret-canary-jev-2";
+/** A key the server holds for its gateway, which Jev on the gateway route must never send. */
+const SERVER_KEY = "not-a-secret-canary-jev-server-9";
+/** TypeSafe's key, which wins where it is set. */
+const TYPESAFE_KEY = "not-a-secret-canary-jev-typesafe-7";
+const LOOPBACK_ONLY = new URL("./fixtures/loopback-only-fetch.mjs", import.meta.url).pathname;
+const FAUX_PARALLEL = new URL("./fixtures/faux-parallel.mjs", import.meta.url).pathname;
+const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
+const SEAL_KEY = Buffer.alloc(32, 7);
+const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
+/** Every variable of this process a run could read a key or a gateway from: cleared for each test. */
+const NAMES = ["TYPESAFE_API_KEY", "TYPESAFE_BASE_URL", "OPENROUTER_API_KEY", "PARALLEL_API_KEY", "AGENT_MODEL_API_KEY", "AGENT_MODEL_BASE_URL", FAUX_ENV];
+/** The gateway's model, which a gateway server names (AGENT_MODEL) before any run is runnable. */
+const MODEL = "claude-sonnet-5-5";
+const QUESTION = { holds: { type: "noul", instructions: "Does it hold?" } };
+const CTX = () => ({ decisionId: "d", signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 });
+
+const schemas = {
+  In: { type: "object", required: ["doc"], properties: { doc: { type: "string" } } },
+  Verdict: { type: "object", additionalProperties: false, required: ["is_coi"], properties: { is_coi: { type: "boolean", description: "Is `doc` a certificate of incorporation?" } } },
+};
+/** A workflow of one Jev judge (a node that names no provider). */
+const FLOW = { v: 2, name: "asked", schemas, input: { schemaId: "In" }, output: { schemaId: "Verdict", path: "verdict" }, root: { node: "chain", steps: [{ node: "judge", label: "ask", state: { doc: "{doc}" }, out: "Verdict", as: "verdict" }] } };
+
+/** This process's environment cleared of NAMES for the test, as it was after. */
+function clearEnv(t) {
+  const saved = Object.fromEntries(NAMES.map((name) => [name, process.env[name]]));
+  for (const name of NAMES) delete process.env[name];
+  t.after(() => { for (const [name, value] of Object.entries(saved)) value === undefined ? delete process.env[name] : (process.env[name] = value); });
+}
+
+async function gatewayFor(t, options) {
+  const gw = await startTypesafeGateway(options);
+  t.after(() => gw.close());
+  return gw;
+}
+
+/** Runs `runs` (each `{ id, doc, key? }`: a workflow run of FLOW whose launch seals `key` as its own model key, bound to
+ *  the gateway's origin, or none) through the runner's real dispatch (harness-loops.ts resolveRunnerLoop, as main.ts runs
+ *  it), on a runner whose environment is `env` and whose store seals `sealed` (name -> value). No --faux: a run's own
+ *  model key is opened only where its model is real. Each run's row once all end. */
+async function workflowRuns(t, { gw, env, runs, sealed = {} }) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-jev-gateway-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const [name, value] of Object.entries(sealed)) await putSealedKey(server, SEAL_KEY, name, value);
+  await server.agents.create({ id: "agent-1", name: "Judge" }, { id: "rev-1", kind: "workflow", body: { workflow: FLOW } });
+  for (const run of runs) {
+    const launch = { body: { input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
+    await server.runs.create({ id: run.id, agentId: "agent-1", revisionId: "rev-1" }, launch);
+  }
+  const deps = {
+    env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY,
+    routeOf: async () => assert.fail("a judge-only workflow resolves no model route"),
+    computerForClaim: async () => ({ release: async () => {} }),
+  };
+  runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: resolveRunnerLoop(deps) }) });
+  const from = Date.now();
+  const rows = {};
+  for (const run of runs) {
+    for (;;) {
+      const row = await server.runs.get(run.id);
+      if (["ended", "failed", "stopped"].includes(row.state) && row.runner === null) {
+        rows[run.id] = row;
+        break;
+      }
+      if (Date.now() - from > 45_000) assert.fail(`run ${run.id} never ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  // run-1's record as the runner wrote it: every entry and task.
+  const journal = await journalRecords(server.readJournal("run-1"), BACKGROUND_CONTEXT);
+  return { rows, journal };
+}
+
+test("1. a workflow's Jev judge on a gateway server with no TypeSafe key reaches the gateway's /typesafe/v1/systemone on the run's own model key", { timeout: 60_000 }, async (t) => {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { keys: [RUN_KEY] });
+  // AGENT_MODEL_BASE_URL with /v1, as a gateway's OpenAI base is often given: Jev's base drops it.
+  const { rows } = await workflowRuns(t, { gw, env: { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: MODEL }, runs: [{ id: "run-1", doc: "Certificate of incorporation of Acme, Inc.", key: RUN_KEY }] });
+  assert.equal(rows["run-1"].state, "ended", `the judge decided: ${JSON.stringify({ state: rows["run-1"].state, summary: rows["run-1"].summary })}`);
+  assert.deepEqual(gw.requests.map((r) => [r.method, r.path, r.bearer]), [["POST", SYSTEMONE_PATH, RUN_KEY]], "one System One request to the gateway's TypeSafe route, on the run's own key");
+  assert.ok(!JSON.stringify(process.env).includes(RUN_KEY), "the run's key is in no environment of this process");
+});
+
+test("2. TYPESAFE_API_KEY, set, still wins on a gateway server: TypeSafe's API is asked on its key and the gateway never is", async (t) => {
+  clearEnv(t);
+  const gw = await gatewayFor(t);
+  asked.length = 0;
+  const server = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, TYPESAFE_API_KEY: TYPESAFE_KEY };
+  assert.equal(jevRoute(server), "typesafe");
+  assert.deepEqual(decisionsOf(server)[0], { id: "jev", available: true }, "TypeSafe's route, with no gateway note");
+  // The claim's environment as the runner lays it on that server: TypeSafe's key for the Jev node; the run holds its own
+  // model key too. layJevRunKey lays no reader there, and the providers are TypeSafe's.
+  const claimEnv = layJevRunKey({ ...server, [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY }, { origin: gw.url, key: () => RUN_KEY });
+  assert.equal(jevRunKeyOf(claimEnv), undefined, "no run key is laid for Jev where TypeSafe's key is");
+  const built = await decisionProvidersIn(claimEnv);
+  await built.providers.jev.decide({ label: "x", kind: "judge", state: {}, questions: QUESTION }, CTX()).catch(() => undefined);
+  assert.deepEqual(asked, ["https://api.typesafe.ai/v1/systemone"], "the request went to TypeSafe's API");
+  assert.deepEqual(gw.requests, [], "and nothing to the gateway");
+});
+
+test("3. a run with no model key of its own on the gateway route is refused in words, nothing is sent, and the server's gateway key never goes in its place", { timeout: 60_000 }, async (t) => {
+  clearEnv(t);
+  const gw = await gatewayFor(t);
+  // Through the runner's real dispatch: a server that holds a gateway key (in its environment and saved), a run that
+  // brought none. Its judge is not asked, and neither key reaches the gateway.
+  const { rows, journal } = await workflowRuns(t, { gw, env: { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: MODEL, AGENT_MODEL_API_KEY: SERVER_KEY }, sealed: { AGENT_MODEL_API_KEY: SERVER_KEY }, runs: [{ id: "run-1", doc: "Certificate of incorporation of Acme, Inc." }] });
+  assert.notEqual(rows["run-1"].state, "ended", "a Jev judge with no run key does not decide");
+  const flow = journal.tasks.find((task) => task.kind === "agentrun.workflow");
+  const failed = flow?.state?.outcome?.error;
+  assert.match(failed?.message ?? "", /through the model gateway at AGENT_MODEL_BASE_URL, on each run's own model key \(model_key\), and this run holds none/, "the run's workflow failed in words: Jev is on the gateway, on the run's own key, and this run brought none");
+  assert.equal(failed.message, jevNoRunKey);
+  assert.deepEqual({ code: failed.detail?.code, unsent: failed.detail?.unsent }, { code: "configuration", unsent: true }, "a configuration failure, nothing sent");
+  assert.ok(!JSON.stringify(journal).includes(SERVER_KEY), "the server's key is not in the run's record");
+  assert.deepEqual(gw.requests, [], "nothing was sent to the gateway: no request on the server's key");
+  // The provider alone: no reader laid (a claim with no key holder), and a reader that answers none (a run whose launch
+  // holds no key yet, or no longer).
+  const env = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL_API_KEY: SERVER_KEY };
+  for (const claimEnv of [{ ...env }, withJevRunKey({ ...env }, () => undefined)]) {
+    const built = await decisionProvidersIn(claimEnv);
+    await assert.rejects(built.providers.jev.decide({ label: "x", kind: "judge", state: {}, questions: QUESTION }, CTX()), (error) => error.code === "configuration" && error.message === jevNoRunKey && error.unsent === true, "refused in words, unsent");
+  }
+  assert.match(jevNoRunKey, /model_key/);
+});
+
+test("4. the key a decision sends is its claim's own: two runs in flight at once on one runner each send their own key", { timeout: 60_000 }, async (t) => {
+  clearEnv(t);
+  // The first request is held until the second arrives, so both runs' decisions are in flight together.
+  let held = 0;
+  const gw = await gatewayFor(t, { keys: [RUN_KEY, RUN_KEY_TWO], hold: () => ++held === 1 });
+  const watch = setInterval(() => { if (gw.requests.length >= 2) gw.release(); }, 10);
+  t.after(() => clearInterval(watch));
+  const { rows } = await workflowRuns(t, { gw, env: { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: MODEL }, runs: [{ id: "run-1", doc: "doc of run one", key: RUN_KEY }, { id: "run-2", doc: "doc of run two", key: RUN_KEY_TWO }] });
+  assert.deepEqual([rows["run-1"].state, rows["run-2"].state], ["ended", "ended"], JSON.stringify(Object.values(rows).map((row) => row.summary)));
+  const byDoc = Object.fromEntries(gw.requests.map((r) => [r.doc, r.bearer]));
+  assert.deepEqual(byDoc, { "doc of run one": RUN_KEY, "doc of run two": RUN_KEY_TWO }, "each run's decision carried its own key, never the other's");
+  // The claims' own readers: one claim's environment answers its own key, and a key handed later is the next request's.
+  let now = RUN_KEY;
+  const one = layJevRunKey({ AGENT_MODEL_BASE_URL: gw.url }, { origin: gw.url, key: () => now });
+  const two = layJevRunKey({ AGENT_MODEL_BASE_URL: gw.url }, { origin: gw.url, key: () => RUN_KEY_TWO });
+  assert.deepEqual([jevRunKeyOf(one)(), jevRunKeyOf(two)()], [RUN_KEY, RUN_KEY_TWO]);
+  now = RUN_KEY_TWO;
+  assert.equal(jevRunKeyOf(one)(), RUN_KEY_TWO, "a message's new key is read at the next request");
+  assert.equal(JSON.stringify(one).includes(RUN_KEY_TWO), false, "the reader is never serialized");
+  assert.equal(jevRunKeyOf(layJevRunKey({ AGENT_MODEL_BASE_URL: gw.url }, { origin: "https://elsewhere.example", key: () => RUN_KEY })), undefined, "a key handed for another origin is never laid for Jev");
+});
+
+test("5. web_search's results are ranked by Jev through the gateway on the run's own key", async (t) => {
+  clearEnv(t);
+  const gw = await gatewayFor(t, { keys: [RUN_KEY] });
+  asked.length = 0;
+  // A claim's tool environment as the runner hands it on a gateway server: Parallel for the web tools, no TypeSafe key,
+  // and the run's own key laid for Jev. Jev's requests go through the loopback-only fetch to the gateway.
+  const env = layJevRunKey({
+    AGENT_MODEL_BASE_URL: `${gw.url}/v1`,
+    [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY, AGENTRUN_SERVE_FAUX_PARALLEL: FAUX_PARALLEL, AGENTRUN_SERVE_FAUX_WEB: FAUX_WEB,
+    PARALLEL_API_KEY: PARALLEL_KEY,
+    [TOOL_PLANE_ENV]: JSON.stringify({ web_search: "parallel", web_fetch: "parallel" }),
+  }, { origin: gw.url, key: () => RUN_KEY });
+  // Inside a call on a run's ledger, as a run's web tool is (paid-calls.ts bookedIn): each request holds its price there.
+  const ledger = await toolLedger();
+  const found = await bookedIn({ call: "test-call", paid: ledger }, () => searchFor(env, { query: "widgets delaware", n: 4 }));
+  assert.equal(found.error, undefined, `the search ran: ${JSON.stringify(found).slice(0, 300)}`);
+  assert.match(found.sift ?? "", /^jev ordered \d+ results by relevance/, `Jev ranked the results: sift ${JSON.stringify(found.sift)}`);
+  assert.ok(gw.requests.length >= 1, "Jev was asked through the gateway");
+  assert.deepEqual([...new Set(gw.requests.map((r) => `${r.path} ${r.bearer}`))], [`${SYSTEMONE_PATH} ${RUN_KEY}`], "every Jev request went to the gateway's TypeSafe route on the run's key");
+  assert.ok(!JSON.stringify(found).includes(RUN_KEY), "the key is not in the answer");
+  assert.match(jevWebWhy({ AGENT_MODEL_BASE_URL: gw.url }, "web_search"), /model gateway.*run's own model key/, "capabilities' why names the gateway and the run's key");
+});
+
+test("6. capabilities say Jev is available on a gateway server with no TypeSafe key, with a note naming the gateway's TypeSafe route and the run's key", () => {
+  const server = { AGENT_MODEL_BASE_URL: "https://gateway.example/v1" };
+  assert.equal(jevRoute(server), "gateway");
+  const [jev] = decisionsOf(server);
+  assert.equal(jev.available, true, JSON.stringify(jev));
+  assert.match(jev.note ?? "", /https:\/\/gateway\.example\/typesafe\b/, "the gateway's TypeSafe route, its /v1 dropped");
+  assert.match(jev.note ?? "", /run's own model key/);
+  assert.equal(providerMissing(server, "jev"), undefined, "a workflow naming Jev is runnable");
+  // Where the route does not apply: no gateway; OpenRouter's own host (its Jev route is its own); an OpenRouter key.
+  assert.equal(jevRoute({}), undefined);
+  assert.equal(decisionsOf({})[0].available, false);
+  assert.equal(jevRoute({ AGENT_MODEL_BASE_URL: "https://openrouter.ai/api/v1" }), undefined);
+  assert.equal(jevRoute({ ...server, OPENROUTER_API_KEY: "not-a-secret-canary-or" }), "openrouter", "the OpenRouter route stays as it is");
+  assert.equal(jevRoute({ AGENT_MODEL_BASE_URL: "http://gateway.example/v1" }), undefined, "a gateway a key may not go to (http off loopback)");
+});
+
+test("7. a run whose own model key has no budget left at the gateway: its Jev decision fails in words, and nothing more is sent, on that key or any other", { timeout: 60_000 }, async (t) => {
+  clearEnv(t);
+  // Through the runner's real dispatch: a server that holds a gateway key of its own (in its environment and saved), and a
+  // run whose own key the gateway refuses as LiteLLM does a key whose max_budget is spent.
+  const gw = await gatewayFor(t, { exhausted: [RUN_KEY] });
+  const { rows, journal } = await workflowRuns(t, { gw, env: { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: MODEL, AGENT_MODEL_API_KEY: SERVER_KEY }, sealed: { AGENT_MODEL_API_KEY: SERVER_KEY }, runs: [{ id: "run-1", doc: "Certificate of incorporation of Acme, Inc.", key: RUN_KEY }] });
+  assert.notEqual(rows["run-1"].state, "ended", "a Jev judge whose key has no budget left does not decide");
+  const failed = journal.tasks.find((task) => task.kind === "agentrun.workflow")?.state?.outcome?.error;
+  assert.match(failed?.message ?? "", /on this run's own model key \(model_key\), and the gateway refused it: that key has no budget left/, `the run's workflow failed in words: ${failed?.message}`);
+  assert.equal(failed.detail?.code, "payment_required");
+  assert.deepEqual(gw.requests.map((r) => [r.path, r.bearer]), [[SYSTEMONE_PATH, RUN_KEY]], "one request, on the run's own key, and none after the refusal: not the server's key, not again");
+  assert.ok(!JSON.stringify(journal).includes(SERVER_KEY), "the server's key is not in the run's record");
+  // The provider alone, for each status LiteLLM refuses a spent key with, on a claim environment that also holds the
+  // server's gateway key. Under --faux every Jev request goes through the loopback-only fetch: a request to TypeSafe's
+  // API, OpenRouter or any host but the gateway would show in `asked`.
+  for (const status of [400, 429]) {
+    const spentGw = await gatewayFor(t, { exhausted: [RUN_KEY], exhaustedStatus: status });
+    asked.length = 0;
+    const env = layJevRunKey({ AGENT_MODEL_BASE_URL: `${spentGw.url}/v1`, AGENT_MODEL_API_KEY: SERVER_KEY, [FAUX_ENV]: "1", [FAUX_JEV_ENV]: LOOPBACK_ONLY }, { origin: spentGw.url, key: () => RUN_KEY });
+    const built = await decisionProvidersIn(env);
+    await assert.rejects(built.providers.jev.decide({ label: "x", kind: "judge", state: {}, questions: QUESTION }, CTX()), (error) => error.code === "payment_required" && error.message === jevRunKeyBudgetSpent && error.status === status, `refused in words on a ${status}`);
+    assert.deepEqual(spentGw.requests.map((r) => [r.path, r.bearer]), [[SYSTEMONE_PATH, RUN_KEY]], `${status}: one request, on the run's own key`);
+    assert.deepEqual(asked, [`${spentGw.url}${SYSTEMONE_PATH}`], `${status}: no request to TypeSafe's API, OpenRouter or any other host`);
+  }
+});

@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { createWeb, destinationsWords, type FetchProvider, type Guard, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient } from "@parcha/agentrun-web";
-import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, handedKeyOf, JEV_KEY_ENV } from "./decisions.js";
+import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { webJevOff } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
@@ -112,15 +112,23 @@ export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fe
 }
 
 /** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0, rerank+label): on the TypeSafe key the claim handed
- *  it (handedKeyOf: in `env`, the claim's own environment, never process.env), unless
+ *  it (handedKeyOf: in `env`, the claim's own environment, never process.env), else, on the gateway route, through the
+ *  model gateway's TypeSafe route on the run's own model key the claim laid (decisions.ts jevRunKeyOf, read at each
+ *  request; none when the run holds no key of its own when its Web is made), unless
  *  Jev is off, in the run's plane (the server's switch at launch, tool-plane.ts planeFor) or by AGENTRUN_WEB_JEV_OFF in
- *  `env`. None on an OpenRouter key: the web decider runs on TypeSafe's route alone. Its requests go through `env`'s
+ *  `env`. None on an OpenRouter key: the web decider runs on TypeSafe's API alone. Its requests go through `env`'s
  *  faux Jev under --faux, priced at Jev's published price for the run's cap. */
 export function jevWebOf(env: NodeJS.ProcessEnv): ReturnType<typeof jevWebDecider> {
-  const key = planeOf(env).jev === "off" || webJevOff(env) ? undefined : handedKeyOf(env, JEV_KEY_ENV);
-  if (key === undefined) return jevWebDecider(null);
+  if (planeOf(env).jev === "off" || webJevOff(env)) return jevWebDecider(null);
   // Each request carries the key, so a redirect is an error and is never followed. The faux Jev gets the same init.
-  return jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: async (input: Parameters<typeof fetch>[0], init?: RequestInit) => ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" }) });
+  const send = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" });
+  const key = handedKeyOf(env, JEV_KEY_ENV);
+  if (key !== undefined) return jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: send });
+  const base = jevGatewayBase(env);
+  const read = jevRunKeyOf(env);
+  const now = read?.();
+  if (base === undefined || read === undefined || typeof now !== "string" || now.trim() === "") return jevWebDecider(null);
+  return jevWebDecider({ key: now, jevProvider: (options) => gatewayJevProvider(jevProvider, base, read, options.fetch), price: JEV_PUBLISHED_PRICING, fetch: send });
 }
 
 /** One Web for each environment a run's calls are given (main's run process hands process.env; the runner hands each
