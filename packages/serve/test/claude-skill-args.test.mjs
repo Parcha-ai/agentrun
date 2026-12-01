@@ -147,9 +147,15 @@ for (const ownProcesses of [false, true]) {
       assert.equal((await own.api("POST", "/agents", probeAgent())).status, 201);
       const queued = await own.api("POST", "/agents/probed/runs", { input: { content: "Use the probe skill, then answer." } });
       assert.equal(queued.status, 202, JSON.stringify(queued.body));
+      // Closed here, before serve()'s own after-hook stops the server and removes its data: a runner still at work there
+      // would fail its cleanup and hide this test's error.
       const beside = await runnerBeside(own.data, { env: besideRunEnv(process.env, {}), ownProcesses, ...(facts ? { serverFacts: facts } : {}) });
-      t.after(() => beside.close());
-      const ended = await until(own.api, queued.body.run_id, ["failed", "completed", "cancelled"]);
+      let ended;
+      try {
+        ended = await until(own.api, queued.body.run_id, ["failed", "completed", "cancelled"]);
+      } finally {
+        await beside.close();
+      }
       if (outcome === "failed") {
         assert.equal(ended.status, "failed", JSON.stringify(ended));
         assert.ok(JSON.stringify(ended).includes("not-a-secret-facts-error"), `the claim fails with the facts' error: ${JSON.stringify(ended)}`);
