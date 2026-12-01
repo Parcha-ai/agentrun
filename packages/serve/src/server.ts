@@ -74,7 +74,6 @@ import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostMod
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses } from "./harness-allow.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
-import { SKILL_HOOKS_OFF, skillsWithHooks } from "./skill-hooks.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
@@ -1545,12 +1544,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const refuseHarness = async (harness: string): Promise<void> => {
     const why = harnessRefusal(await harnessesAllowed(), harness);
     if (why) throw new ApiError(HARNESS_NOT_ALLOWED, why, { details: { harness } });
-  };
-  /** A revision's skills whose SKILL.md declares hooks (skill-hooks.ts), refused in words: 422 at definition.skills, one
-   *  issue for each, naming its file. */
-  const refuseSkillHooks = (files: unknown): void => {
-    const hooked = skillsWithHooks(files);
-    if (hooked.length) throw invalid(hooked.map((path) => ({ field: "definition.skills", reason: "not_allowed", message: `${path}: ${SKILL_HOOKS_OFF}` })));
   };
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
@@ -4151,8 +4144,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A harness this server does not offer (harness-allow.ts), first: an agent's create and save, an inline agent's and a
     // template's agent come through here before anything is written, a CLI-learning or SDK agent's too.
     await refuseHarness(harnessOfBody(body));
-    // A skill whose SKILL.md declares hooks (skill-hooks.ts), whatever the body's shape: refused before anything is written.
-    refuseSkillHooks(revision.skills);
     if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
@@ -4410,8 +4401,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
       }
-      // A skill that declares hooks, refused as the apply's save refuses it (skill-hooks.ts), before its place is read.
-      refuseSkillHooks(revision.skills);
       const refused = await noPlaceOf(revision, p.onto ? false : p.toolsUnnamed, "package");
       if (refused) throw invalid([refused]);
     }

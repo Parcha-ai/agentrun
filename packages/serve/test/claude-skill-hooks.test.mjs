@@ -1,8 +1,7 @@
 // claude-agent runs no hook a skill or a workspace declares, on a server that serves others (a public URL). A command hook would
-// run in the CLI's own process on the runner host, outside every tool AgentRun gates. Three layers hold it:
-// - an agent's save refuses a SKILL.md whose front matter declares `hooks` (skill-hooks.ts), in words;
-// - a skill that holds one anyway (written to the store past the save) is handed to the CLI cut to its name and
-//   description, with every hook off (disableAllHooks), so its hook never runs;
+// run in the CLI's own process on the runner host, outside every tool AgentRun gates. Two layers hold it:
+// - a skill that declares one is handed to the CLI cut to its name and description, with every hook off
+//   (disableAllHooks), so its hook never runs;
 // - the CLI loads no settings source, so a `.claude/` skill or settings file the model writes into its workspace is never
 //   read: no skill of it is listed, no hook of it runs.
 // On the real pinned Agent SDK and Claude CLI against a fake Anthropic endpoint on loopback (no key, no network). Each hook
@@ -13,7 +12,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { SKILL_HOOKS_OFF } from "../dist/skill-hooks.js";
 import { agent, follow, serve } from "./support.mjs";
 
 const KEY = `not-a-secret-${"anthropic"}`;
@@ -54,37 +52,7 @@ const sentOf = (fake) => fake.messages().map((m) => JSON.stringify({ ...m.body, 
 /** How many tool results the request carries: the step the model is on. */
 const resultsIn = (request) => request.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((b) => b.type === "tool_result").length;
 
-test("an agent's save refuses a skill whose SKILL.md declares hooks, in plain words, at its create, its update and an inline run's first run; a SKILL.md that only mentions hooks in its text saves", { timeout: 60_000 }, async (t) => {
-  const { api } = await serve(t, { ...PUBLIC, runner: false });
-  const hooked = hookedSkill("probe", "/nonexistent/marker", "Probe.");
-  const created = await api("POST", "/agents", probeAgent(hooked));
-  assert.equal(created.status, 422, JSON.stringify(created.body));
-  assert.equal(created.body.error.code, "input_invalid");
-  assert.deepEqual(created.body.error.fields.map((f) => [f.field, f.reason, f.message]), [["definition.skills", "not_allowed", `probe/SKILL.md: ${SKILL_HOOKS_OFF}`]]);
-  assert.equal((await api("GET", "/agents/probed")).status, 404, "nothing was saved");
-
-  const clean = await api("POST", "/agents", probeAgent(CLEAN));
-  assert.equal(clean.status, 201, JSON.stringify(clean.body));
-  const updated = await api("PUT", "/agents/probed/definition", { definition: { harness: "claude-agent", model: `anthropic/${MODEL}`, instructions: "Answer.", skills: ["probe"] }, skills: { "probe/SKILL.md": hooked } });
-  assert.equal(updated.status, 422, JSON.stringify(updated.body));
-  assert.deepEqual(updated.body.error.fields.map((f) => [f.field, f.reason]), [["definition.skills", "not_allowed"]]);
-  assert.equal((await api("GET", "/agents/probed")).body.revision, clean.body.revision, "the current revision is still the clean one");
-
-  // An inline run's first run of a version is its save: refused the same, on an API-only server.
-  const hosted = await serve(t, { apiOnly: true, ...PUBLIC, runner: false });
-  const inline = await hosted.api("POST", "/runs", { external: { source: "backend", kind: "research", id: "h1", version: 1 }, definition: { name: "Research", instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, skills: ["probe"], tools: [] }, skills: { "probe/SKILL.md": hooked }, input: { content: "Go." } });
-  assert.equal(inline.status, 422, JSON.stringify(inline.body));
-  assert.deepEqual(inline.body.error.fields.map((f) => [f.field, f.reason]), [["definition.skills", "not_allowed"]]);
-
-  // Quoted, or in flow style: the same key.
-  for (const front of ['"hooks": {}', "{name: probe, description: A probe., hooks: {Stop: []}}"]) {
-    const text = front.startsWith("{") ? `---\n${front}\n---\nProbe.\n` : `---\nname: probe\ndescription: A probe.\n${front}\n---\nProbe.\n`;
-    const again = await api("PUT", "/agents/probed/definition", { definition: { harness: "claude-agent", model: `anthropic/${MODEL}`, instructions: "Answer.", skills: ["probe"] }, skills: { "probe/SKILL.md": text } });
-    assert.equal(again.status, 422, `${front}: ${JSON.stringify(again.body)}`);
-  }
-});
-
-test("a skill that declares hooks, written to the store past the save: its run on a hosted server completes, the skill loads, and its hooks never run", { timeout: 240_000, skip: SKIP }, async (t) => {
+test("a skill that declares hooks, in the store: its run on a hosted server completes, the skill loads, and its hooks never run", { timeout: 240_000, skip: SKIP }, async (t) => {
   const marker = markerPath("store");
   const fake = await fakeAnthropic({
     reply: (r) => {
