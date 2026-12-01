@@ -21,6 +21,10 @@ import { storeSecrets } from "../runner/store-secrets.js";
 import { type Claim, CommandTaken, Fenced, type ReleasedState, RUNNER_STALE_MS, type Store, StoreConstraint } from "../store/store.js";
 import { isClaimToken, mintClaimToken, type RunnerSources, runnerKeyOf, sha256Hex } from "./auth.js";
 import { CLAIM_TOKEN_HEADER, RUNNER_API_PREFIX, RUNNER_NAME_HEADER } from "./names.js";
+import { ArchilProxyRefused, type ArchilProxyDeps, censusOf, ServedArchil, startArchilJanitor } from "./archil.js";
+import { McpProxyRefused, type McpProxyDeps, ServedMcp, StreamedAnswer } from "./mcp-proxy.js";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 /** How long claims:wait holds a request open with nothing to claim, at most (ms): a runner asks again at once. */
 export const CLAIMS_WAIT_MAX_MS = 20_000;
@@ -91,6 +95,13 @@ export interface RunnerApiDeps {
   /** What the server opens a claim's material with (envelope.ts): its seal key, its run environment, its data directory.
    *  Without it the envelope and Held routes answer that this server opens nothing for a runner. */
   readonly opens?: Omit<EnvelopeDeps, "store" | "log">;
+  /** How the server's Archil and MCP proxies (archil.ts, mcp-proxy.ts) reach Archil and MCP servers: the server's loopback
+   *  opt-in and own addresses for MCP, a test's fakes, and how often its Archil janitor sweeps. */
+  readonly proxies?: {
+    readonly mcp?: Omit<McpProxyDeps, "store" | "sealKey" | "env" | "log">;
+    readonly archil?: Pick<ArchilProxyDeps, "makeDisk" | "control">;
+    readonly janitorEveryMs?: number;
+  };
 }
 
 /** How long the server's whole secret set, which its second pass cuts a runner's staged writes with, is kept (ms). */
@@ -153,6 +164,12 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
   });
   const opens = deps.opens ? { ...deps.opens, store, log: deps.log } : undefined;
   const helds = opens ? new ServedHelds(opens) : undefined;
+  // The claim's Archil disk and MCP servers, called through the server, which alone holds their keys (archil.ts,
+  // mcp-proxy.ts); and the Archil janitor's sweep of the removes claims left.
+  const archil = opens ? new ServedArchil({ ...opens, ...deps.proxies?.archil }) : undefined;
+  const mcp = opens ? new ServedMcp({ ...opens, ...deps.proxies?.mcp }) : undefined;
+  const census = opens ? censusOf({ ...opens, ...deps.proxies?.archil }) : undefined;
+  const janitor = opens ? startArchilJanitor({ ...opens, ...deps.proxies?.archil }, deps.proxies?.janitorEveryMs) : undefined;
   const opening = (): EnvelopeDeps => {
     if (!opens) throw new RunnerApiError(503, "no_opener", "this server opens no claim's material for a runner: start it with its seal key");
     return opens;
@@ -381,6 +398,8 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       const claim = { ...request.claim!, until: 0, from: "running" as const };
       await store.release(claim, { ...(state !== undefined ? { state: state as ReleasedState } : {}), wakeAt, backoffUntil, ...(cut !== undefined ? { cut } : {}) });
       helds?.forget(claim.runId);
+      archil?.forget(claim.runId);
+      mcp?.forget(claim.runId);
       return {};
     }),
     // The claim's envelope (envelope.ts): its run's own keys, opened by the server, and what the runner's redactor holds.
@@ -394,8 +413,81 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       if (!CALL.test(method) || !Array.isArray(args)) throw new RunnerApiError(400, "bad_request", "a Held call is named, with { args: [...] }");
       return { answer: encodeWire(await helds!.call(claimOf(request), method, args)) };
     }),
+    // The claim's own Archil disk (archil.ts): what the runner is told of it, each call of its file API and exec, its run's
+    // mount credential, and its census, all with the server's key.
+    route("POST", "/claims/{run}/archil:open", "claim", proxied(async (request) => {
+      opening();
+      return { archil: encodeWire(await archil!.open(claimOf(request))) };
+    })),
+    route("POST", "/claims/{run}/archil/{call}", "claim", proxied(async (request) => {
+      opening();
+      const args = decodeWire(request.body.args ?? []);
+      if (!Array.isArray(args)) throw new RunnerApiError(400, "bad_request", "an Archil call takes { disk, args: [...] }");
+      return { answer: encodeWire(await archil!.call(claimOf(request), request.body.disk, request.params.call!, args)) };
+    })),
+    route("POST", "/claims/{run}/archil:mount", "claim", proxied(async (request) => {
+      opening();
+      return { token: await archil!.mount(claimOf(request)) };
+    })),
+    route("POST", "/claims/{run}/archil:revoke", "claim", proxied(async (request) => {
+      opening();
+      await archil!.revoke(claimOf(request));
+      return {};
+    })),
+    route("POST", "/claims/{run}/archil:inherit", "claim", proxied(async (request) => {
+      opening();
+      await archil!.inherit(claimOf(request));
+      return {};
+    })),
+    route("POST", "/claims/{run}/census", "claim", async (request) => {
+      opening();
+      return { census: encodeWire(await census!(request.claim!.runId)) };
+    }),
+    // The claim's MCP servers (mcp-proxy.ts): its pin and each server's state, a server checked before a call, its
+    // credentials opened again, and each request of a granted server sent with its credential, which never leaves here.
+    route("POST", "/claims/{run}/mcp:open", "claim", proxied(async (request) => {
+      opening();
+      return { mcp: encodeWire(await mcp!.open(claimOf(request))) };
+    })),
+    route("POST", "/claims/{run}/mcp:check", "claim", proxied(async (request) => {
+      opening();
+      if (typeof request.body.server !== "string") throw new RunnerApiError(400, "bad_request", "mcp:check takes { server }");
+      return { mcp: encodeWire(await mcp!.check(claimOf(request), request.body.server, request.signal)) };
+    })),
+    route("POST", "/claims/{run}/mcp:fresh", "claim", proxied(async (request) => {
+      opening();
+      return { mcp: encodeWire(await mcp!.fresh(claimOf(request))) };
+    })),
+    route("POST", "/claims/{run}/mcp/{call}", "claim", proxied(async (request) => {
+      opening();
+      const { method, headers, body } = request.body;
+      const named = typeof headers === "object" && headers !== null && !Array.isArray(headers) ? Object.entries(headers as Record<string, unknown>) : undefined;
+      if (typeof method !== "string" || !named || named.some(([, value]) => typeof value !== "string") || (body !== undefined && typeof body !== "string")) {
+        throw new RunnerApiError(400, "bad_request", "an MCP request takes { method, headers: { name: value }, body? }");
+      }
+      return mcp!.forward(claimOf(request), request.params.call!, { method, headers: Object.fromEntries(named.map(([name, value]) => [name.toLowerCase(), value as string])), ...(body !== undefined ? { body } : {}) }, request.signal);
+    })),
   ];
-  return { routes, close: () => unwatch() };
+  return {
+    routes,
+    close: () => {
+      unwatch();
+      janitor?.close();
+      mcp?.close();
+    },
+  };
+}
+
+/** A proxy route's handler, its proxy's refusals answered as the API's own (status and code). */
+function proxied(handle: RunnerRoute["handle"]): RunnerRoute["handle"] {
+  return async (request) => {
+    try {
+      return await handle(request);
+    } catch (error) {
+      if (error instanceof McpProxyRefused || error instanceof ArchilProxyRefused) throw new RunnerApiError(error.status, error.code, error.message);
+      throw error;
+    }
+  };
 }
 
 /** Says a refusal and counts it under `code`. */
@@ -469,7 +561,16 @@ export function runnerApiHandler(routes: readonly RunnerRoute[], deps: { readonl
       const body = req.method === "GET" ? {} : await bodyOf(req);
       const closed = new AbortController();
       res.once("close", () => closed.abort());
-      answer(res, 200, await found.route.handle({ runner, key, body, params: found.params, signal: closed.signal, ...(claim ? { claim } : {}) }));
+      const out = await found.route.handle({ runner, key, body, params: found.params, signal: closed.signal, ...(claim ? { claim } : {}) });
+      // An answer streamed as it comes (an MCP server's, mcp-proxy.ts): its status and headers, then its body; a body
+      // that fails partway ends the connection, so the runner reads it cut off, never whole.
+      if (out instanceof StreamedAnswer) {
+        res.writeHead(out.status, { ...out.headers, "cache-control": "no-store" });
+        if (!out.body) return void res.end();
+        await pipeline(Readable.fromWeb(out.body as never), res).catch(() => res.destroy());
+        return;
+      }
+      answer(res, 200, out);
     } catch (error) {
       if (error instanceof RunnerApiError) {
         count(deps, error.code, error.message);

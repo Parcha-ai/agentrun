@@ -197,6 +197,8 @@ handles by reference; those stay on the runner side.
 | claim | `PUT {run}/sealed/{kind}` | token; target row belongs to the claim's agent or workspace | `mcp-store.ts:158`, `chatgpt-plan.ts:463`, `harness-keys.ts:328`, `sign-ins-store.ts:62,72`, `computer-live.ts:683`, `browser-live.ts:67`, `sealHandedLaunch` (`store/seal.ts:156`) |
 | claim | `POST {run}/runs` | token; the new run's agent is the claim's agent, or its shadow | `runs.create` (`audit.ts:282`, `promotion.ts:1157`), `runs.reopen`, `reseedLearning`, `store.command` |
 | claim | `POST {run}/archil:mount` | token | `archilClaim` (`workspace/archil-key.ts:36`); the account key leaves the runner |
+| claim | `POST {run}/archil:open`, `{run}/archil/{call}`, `{run}/archil:{revoke,inherit}`, `{run}/census` | token; the disk named is the claim's own (run-disk.ts rules, resolved on the server) | `ArchilDisk` file API and exec (`archil-disk.ts`), the mount credential's remove and take-on, the run's census (`run-census.ts`) |
+| claim | `POST {run}/mcp:{open,check,fresh}`, `{run}/mcp/{server}` | token; the server is granted to the claim's agent, and each JSON-RPC message is a pinned tool's call or the session's own (its pin) | `mcpForClaim` (`runner/mcp-claim.ts`): pin, credentials, OAuth refresh and re-seal; each Streamable HTTP request, the credential added and the answer cut on the server (D5) |
 
 That is about 25 routes. Every claim route goes through one shared `claimScope` table, so a route with no entry is
 refused (section 9, T2).
@@ -335,7 +337,7 @@ All under `packages/serve/src/`.
 |---|---|---|
 | Server down or restarting | Renew and commit calls fail. The runner retries with backoff inside the lease budget (30 s lease, renew every 10 s). Once the lease lapses, the claim is lost, the epoch bumps on reclaim, and the existing recovery path resumes the run elsewhere. | Server deploys with no gap (two instances, rolling) or a longer remote lease (open decision D2). This is a new coupling: today's runners don't need the server to be up. |
 | Network partition, runner alive | Same as above. Fencing stays on the DB, so a late commit with an old epoch is refused. There is no split brain. | none needed |
-| Server bug in claim scope | Cross-tenant read through the API | One table for both channels; the custody matrix (T2); mutants M1-M8 |
+| Server bug in claim scope | Cross-tenant read through the API | One table for both channels; the custody matrix (T2); mutants M1-M13 |
 | Runner key stolen | Inside the private network: the attacker can act as one runner, up to the cap. Outside it: useless. | Private port and CIDR check; live-runner cap; alerts on `hello` anomalies; rotation with two accepted keys |
 | A run on the same uid steals a claim token | Grants that run's own claim only | Accepted by the threat model |
 | Mixed versions: a legacy runner on the DB, a remote runner on the API | Both claim through the same SQL. A legacy reclaim bumps the epoch, which kills the remote runner's token. | T9 |
@@ -425,6 +427,11 @@ must be killed by the named test, and CI fails if one survives.
 | M6 | allow a sealed write without the owner check | T7 |
 | M7 | make the source CIDR check always true | T11 |
 | M8 | ignore the claim cap | cap test (T2 family) |
+| M9 | drop the Archil disk-ownership check | another run's disk is refused |
+| M10 | drop the MCP grant check | an ungranted server is refused |
+| M11 | send an MCP request before its claim token is checked | another run's token is refused at the MCP routes |
+| M12 | hand an MCP answer back uncut | a server that echoes its credential |
+| M13 | let an MCP request call a tool its pin does not hold | an unpinned tool is refused |
 
 **Models.** `spec/receipts/Receipts.tla` assumes fenced, atomic commits. Commits stay one server transaction under the
 same epoch fence, so the model does not move. Say so in the pull request, as `AGENTS.md` asks.

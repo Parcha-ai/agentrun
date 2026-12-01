@@ -49,7 +49,7 @@ import { runZone } from "../environment.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
 import { openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
-import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { type ArchilClaim, archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { type Bound, dataOnly, readOf, storeCall } from "../runner-api/claim-scope.js";
@@ -72,7 +72,8 @@ import { compareEndOfRun } from "./compare-end.js";
 import type { Compared } from "../learn/promote.js";
 import { learnedFirst, type LearnedFirst } from "./learned-first.js";
 import { workflowsAt } from "./learning-seed.js";
-import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
+import { claimMetering, heldMcpOf, mcpForClaim, mcpForRemoteClaim } from "./mcp-run.js";
+import type { RemoteMcp } from "./remote-mcp.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
 import { refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
@@ -457,7 +458,14 @@ export type RunnerCut = HeldRedact;
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
-export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
+/** A runner in remote mode's way to the claim's Archil disk and MCP servers, both through the server, which alone holds
+ *  their keys (remote-archil.ts, remote-mcp.ts). */
+export interface RemoteProxies {
+  archil(): Promise<ArchilClaim | undefined>;
+  readonly mcp: RemoteMcp;
+}
+
+export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer; readonly proxies?: RemoteProxies }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, launch, revision, claimed } = reads;
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
   const handed = (plan: PlanReader): PlanReader => (reads.handBack && reads.signal ? handingBack(plan, reads.handBack, reads.signal) : plan);
@@ -523,6 +531,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let archil: Promise<Awaited<ReturnType<typeof archilClaim>> | undefined> | undefined;
   const archilOf = () =>
     (archil ??= (async () => {
+      // In remote mode the server makes the claim's Archil claim on the run's own disk, with its key (remote-archil.ts).
+      if (deps.proxies) {
+        const made = await deps.proxies.archil();
+        if (made) releases.push(() => made.release());
+        return made;
+      }
       const settings = await loadArchilSettings(store, deps.env);
       if (settings === undefined) return undefined;
       const made = await archilClaim({ settings, keys: store.sealedKeys, sealKey, signal: new AbortController().signal, env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
@@ -675,7 +689,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const overTheDisk = disk === undefined ? undefined : openedAtUse(() => openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: disk, sweep: false, log }));
       if (overTheDisk) releases.push(() => overTheDisk.end());
       const filed = async () => agentsShut(overTheDisk === undefined ? localWorkspace(runFolder(deps.data, run.agentId, claim.runId)) : mountedFolder ?? await overTheDisk.workspace());
-      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...claimMetering(deps, undefined, launch) });
+      // In remote mode the server holds the claim's credentials and sends each request (remote-mcp.ts): the gateway here
+      // holds its pin and each server's state alone.
+      const made = deps.proxies
+        ? await mcpForRemoteClaim({ claim, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, redact: cut, ...claimMetering(deps, undefined, launch), step: (signal) => deps.proxies!.mcp.step(signal), send: (server) => deps.proxies!.mcp.send(server) })
+        : await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...claimMetering(deps, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
       const exposed = heldMcpOf(made, cut);
@@ -1075,7 +1093,7 @@ function heldOrRemote(remote: RemoteClaims | undefined, deps: AdapterSpecDeps & 
     if (!deps.sealKey) throw new Error("a runner on the store holds the seal key: no claim is opened without it");
     return heldFor(deps as AdapterSpecDeps & { readonly sealKey: Buffer }, reads, cut, log, bigs);
   }
-  const local = heldFor(deps as AdapterSpecDeps & { readonly sealKey: Buffer }, reads, cut, log, bigs);
+  const local = heldFor({ ...deps, proxies: remote.proxies(claim, log) } as AdapterSpecDeps & { readonly sealKey: Buffer }, reads, cut, log, bigs);
   return { ...local, held: remote.held(claim, local.held, ((reads.revision.body as { tools?: unknown }).tools as readonly string[] | undefined) ?? []) };
 }
 

@@ -79,6 +79,41 @@ export const MUTANTS = [
     tests: ["runner-api-custody.test.mjs"],
     killedBy: "the claim cap",
   },
+  {
+    id: "M9", name: "a claim's Archil call reaches the disk it names, whichever run's it is (the disk-ownership check dropped)",
+    file: "runner-api/archil.js",
+    edits: [["if (named === undefined || disk !== made.disk.id) {", "if (named === undefined) {"]],
+    tests: ["runner-api-archil.test.mjs"],
+    killedBy: "D3a: another run's disk is refused",
+  },
+  {
+    id: "M10", name: "an MCP request reaches a server the claim's agent is not granted (the grant check dropped)",
+    file: "runner-api/mcp-proxy.js",
+    edits: [["if (!served?.step.pin || !Object.hasOwn(served.step.pin, server)) {", "if (!served?.step.pin) {"]],
+    tests: ["runner-api-mcp.test.mjs"],
+    killedBy: "D5: a server the claim's agent is not granted is refused",
+  },
+  {
+    id: "M11", name: "an MCP request is sent with its credential before its claim token is checked (another run's token taken)",
+    file: "runner-api/routes.js",
+    edits: [["if (!(await deps.store.runs.claimTokenHeld(claim, sha256Hex(token))))", "if (!found.route.path.endsWith(\"/mcp/{call}\") && !(await deps.store.runs.claimTokenHeld(claim, sha256Hex(token))))"]],
+    tests: ["runner-api-mcp.test.mjs"],
+    killedBy: "D5: another run's claim token is refused at the MCP routes",
+  },
+  {
+    id: "M12", name: "an MCP server's answer goes back to the runner uncut (a credential it echoes crosses)",
+    file: "runner-api/mcp-proxy.js",
+    edits: [["const cut = (text) => (values.length > 0 ? scrub(text, values) : text);", "const cut = (text) => text;"]],
+    tests: ["runner-api-mcp.test.mjs"],
+    killedBy: "D5: a server that echoes its credential",
+  },
+  {
+    id: "M13", name: "an MCP request of a granted server may call a tool its pin does not hold (the method check dropped)",
+    file: "runner-api/mcp-proxy.js",
+    edits: [["if (refused !== undefined) {", "if (false) {"]],
+    tests: ["runner-api-mcp.test.mjs"],
+    killedBy: "D5: a server the claim's agent is not granted is refused, and so is a tool its pin does not hold",
+  },
 ];
 
 /** Copies what a mutant's tests read (serve's package.json, launcher, dist and test) into `dir`. */
