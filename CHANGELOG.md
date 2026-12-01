@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.1.0-beta.80 (2026-12-01)
+
+- A browser vendor's account keys (`BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID`, `KERNEL_API_KEY`) now stay with the runner. A run that grants `browser` is no longer handed them in its environment or its process's keys, and that includes a run that carries its own browser key. The runner opens the vendor's sessions on those keys for the run, and the run's browser tool reaches them through it. The run gets each session's CDP URL, never the key. A first saved sign-in is made at the vendor on the runner's keys too. <!-- changes/browser-keys-stay-on-runner.md -->
+  - Code a run executes (a code node, a shell command, an extension) no longer finds these variables in its environment. Under uid isolation it cannot read them from the runner's process either; a run that runs as the runner's own user (`AGENTRUN_RUN_USER=same`) still can. A browser key a run carries with its launch is still the one its sessions open on: its runner uses it in place of the server's.
+  - Through the runner, a run reaches only its own run's sessions on the vendor's account. Another run's session is not running to it and has no CDP URL, usage or downloads, and closing it does nothing. A session's profile is the sign-in the runner handed the run, or none.
+  - The sessions a run's process opened and left open end at its claim's release, and the run's end deletes any of its sessions still at the vendor. A Kernel session, which ends only on idle time, is deleted at its lifetime.
+  - An error a vendor answers with reaches the run with the claim's keys cut out in every form, at any depth of the error.
+  - A vendor CDP URL with an account key in its query (`apiKey`, `api_key`, `key`, in any case) or a user and password in it is refused.
+- A GitHub release's notes now open with the Breaking entries of every package changelog's section for the version. Each entry is the top-level bullet of a package's **Breaking:** list, without its nested bullets or fragment markers, led by the packages it breaks, each linked to its `CHANGELOG.md` at the tag. An entry the root `CHANGELOG.md` section already holds (the same fragment marker, or the same words) stays only there, and a fragment that breaks several packages is one entry. A version with no package Breaking entries gets the notes it got before. The publish job's `release-changelog` artifact now keeps `packages/*/CHANGELOG.md` beside `CHANGELOG.md`, and `scripts/release-notes.mjs` reads them with `--changelog-root <folder>`. <!-- changes/release-notes-package-breaking.md -->
+
 ## 0.1.0-beta.79 (2026-12-01)
 
 - A server whose models go through a model gateway (`AGENT_MODEL_BASE_URL`) and that holds no TypeSafe key now runs Jev through that gateway's TypeSafe pass-through (`<gateway>/typesafe/v1/systemone`) on each run's own model key. Workflow judge, pick, sift, route and ask nodes and web result ranking work there with no TypeSafe key on the server or its runners. <!-- changes/jev-gateway-route.md -->

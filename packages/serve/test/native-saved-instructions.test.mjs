@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { serve, follow } from './support.mjs';
+import { serve, follow, SELF_HOST_FACTS } from './support.mjs';
 import { nativeFixture } from './native-fixtures/setup.mjs';
 import { openSqliteStore } from '../dist/store/index.js';
 import { createDispatchLoop } from '../dist/runner/dispatch.js';
@@ -36,7 +36,7 @@ for (const runtime of ['claude-code', 'codex']) for (const instructions of ['', 
     runnerStore = await openSqliteStore({ dataDir: data, role: 'runner' });
     const dispatch = createDispatchLoop({
       launchOf: runId => runnerStore.runs.launch(runId),
-      resolve: (_harness, launch) => createNativeLoop(launch, { store: runnerStore, data, sealKey: Buffer.alloc(32) }),
+      resolve: (_harness, launch) => createNativeLoop(launch, { store: runnerStore, data, sealKey: Buffer.alloc(32), serverFacts: SELF_HOST_FACTS }),
     });
     runner = startRunner({ store: runnerStore, createLoop: dispatch, name: 'saved-native-policy', leaseMs: 60_000, renewEveryMs: 1000, stopMarginMs: 5000, pollMs: 20, commandPollMs: 30 });
     await follow(api, queued.body.run_id, ['completed']);

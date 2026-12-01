@@ -935,6 +935,20 @@ test("the setup skill asks where AgentRun should run before installation and kee
   assert.match(bring, /need no model key/);
   assert.match(bring, /It is a real run of that job: it may\s+post or write wherever the job does\./, "the first run of a found job is named as a real run");
 });
+test("the setup skill confirms Cloud funding for the selected workspace before device authorization", () => {
+  const cloud = skillSection(setupSkill(), "3. Start it where they chose").split(/^### /m).find((part) => part.startsWith("AgentRun Cloud\n"));
+  const setup = cloud.split(/^#### /m)[0].replace(/\s+/g, " ");
+  const loginAt = setup.indexOf('`~/.agentrun/bin/agentrun login --to "$BASE"`');
+  assert.ok(loginAt > 0, "Cloud setup includes device authorization");
+  const beforeLogin = setup.slice(0, loginAt);
+  assert.match(beforeLogin, /sign in and select the workspace.*funded or has no available credit.*Partner credits/);
+  assert.match(beforeLogin, /until the Console confirms the funding or credit claim and shows available credit/);
+  assert.match(beforeLogin, /use the question tool to confirm completion and wait for the answer/);
+  assert.match(beforeLogin, /Do not generate a device code while the person is signing in, claiming credits or adding funds/);
+  assert.match(beforeLogin, /Do not require every offer or a new payment when the workspace already has funding and available credit/);
+  assert.match(beforeLogin, /Require that workspace to match the one whose funding was confirmed; resolve a mismatch before preparing or uploading the agent/);
+  assert.match(setup.slice(loginAt), /approve it for the same funded workspace/);
+});
 test("the setup skill's new Cloud agent commands discover choices, create once and read back the reviewed definition", (t) => {
   const cloud = skillSection(setupSkill(), "3. Start it where they chose").split(/^### /m).find((part) => part.startsWith("AgentRun Cloud\n"));
   const fresh = cloud.split("#### Create a new agent\n")[1].split("#### Deploy an existing agent\n")[0];

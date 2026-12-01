@@ -111,3 +111,61 @@ test("a runner apart from its server, told nothing of it: a queued run whose age
   assert.ok(loaded.some((sent) => sent.includes("Look at:")), "the skill loaded");
   assert.ok(!loaded.some((sent) => sent.includes(arg)), "the model's argument never reached the skill");
 });
+
+// A runner beside a loopback server's data whose server's facts are missing, answer nothing or throw. Missing or empty,
+// it is told nothing of whom its server serves: serving others, so the model's Skill arguments are dropped, in the
+// runner's process and in each run's own (run-child-host.ts hands a run's process `servesOwner` only on a proof). One
+// whose facts throw fails the run at its claim with the error, before any request reaches the model. Told its owner's
+// facts ({}), the arguments reach the skill: the control that the rows above can see them.
+const { runnerBeside } = await import("../dist/runner/beside.js");
+const { besideRunEnv } = await import("../dist/runner/main.js");
+
+/** A run's row once it is in one of `states`. */
+async function until(api, runId, states, deadlineMs = 120_000) {
+  const end = Date.now() + deadlineMs;
+  for (;;) {
+    const { body } = await api("GET", `/runs/${runId}`);
+    if (states.includes(body.status)) return body;
+    assert.ok(Date.now() < end, `run ${runId} reaches ${states.join(" or ")}: ${JSON.stringify(body)}`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+const TOLD = [
+  ["missing", undefined, "dropped"],
+  ["answering undefined", () => undefined, "dropped"],
+  ["throwing", () => { throw new Error("not-a-secret-facts-error"); }, "failed"],
+  ["its owner's ({})", () => ({}), "kept"],
+];
+for (const ownProcesses of [false, true]) {
+  for (const [n, [what, facts, outcome]] of TOLD.entries()) {
+    test(`a runner beside a loopback server${ownProcesses ? ", each run in its own process" : ""}, its server's facts ${what}: ${outcome === "failed" ? "the run fails at its claim, and no request reaches the model" : `the model's Skill arguments are ${outcome}`}`, { timeout: 180_000, skip: SKIP }, async (t) => {
+      const arg = `not-a-secret-skill-arg-${10 + n + (ownProcesses ? 10 : 0)}`;
+      const fake = await probeModel(t, arg);
+      claudeEnv(t, fake);
+      const own = await serve(t, { faux: undefined, runner: false });
+      assert.equal((await own.api("POST", "/agents", probeAgent())).status, 201);
+      const queued = await own.api("POST", "/agents/probed/runs", { input: { content: "Use the probe skill, then answer." } });
+      assert.equal(queued.status, 202, JSON.stringify(queued.body));
+      // Closed here, before serve()'s own after-hook stops the server and removes its data: a runner still at work there
+      // would fail its cleanup and hide this test's error.
+      const beside = await runnerBeside(own.data, { env: besideRunEnv(process.env, {}), ownProcesses, ...(facts ? { serverFacts: facts } : {}) });
+      let ended;
+      try {
+        ended = await until(own.api, queued.body.run_id, ["failed", "completed", "cancelled"]);
+      } finally {
+        await beside.close();
+      }
+      if (outcome === "failed") {
+        assert.equal(ended.status, "failed", JSON.stringify(ended));
+        assert.ok(JSON.stringify(ended).includes("not-a-secret-facts-error"), `the claim fails with the facts' error: ${JSON.stringify(ended)}`);
+        assert.equal(fake.messages().length, 0, "no request reaches the model");
+        return;
+      }
+      assert.equal(ended.status, "completed", JSON.stringify(ended));
+      const loaded = afterLoad(fake);
+      assert.ok(loaded.some((sent) => sent.includes("Look at:")), "the skill loaded");
+      assert.equal(loaded.some((sent) => sent.includes(`Look at: ${arg}`)), outcome === "kept", `the model's argument ${outcome === "kept" ? "reached" : "never reached"} the skill`);
+    });
+  }
+}

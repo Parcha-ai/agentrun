@@ -229,6 +229,26 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
    *  run (the file's header), `run` as the end read it. Never throws. */
   const endPlaneBrowsers = async (runId: string, epoch: number, run: { readonly revisionId: string; readonly epoch: number }): Promise<void> => {
     if (computers.launch || run.epoch > epoch + 1) return;
+    // A vendor's delete takes no signal and sets no timeout of its own: at the bound the run's end is answered whatever
+    // the vendor is doing (its call is left to finish on its own), as the computers' end is, said once.
+    const bound = deps.timeoutMs ?? RUN_END_COMPUTERS_MS;
+    const signal = AbortSignal.timeout(bound);
+    let stop = () => {};
+    const cut = new Promise<void>((resolve) => {
+      stop = () => {
+        log(`run ${runId} is over, but its browser sessions could not be let go: their vendor did not answer within ${bound / 1000} s, so they are left to it`);
+        resolve();
+      };
+      signal.addEventListener("abort", stop, { once: true });
+    });
+    try {
+      await Promise.race([planeBrowsersEnd(runId, epoch, run, signal), cut]);
+    } finally {
+      signal.removeEventListener("abort", stop);
+    }
+  };
+  /** endPlaneBrowsers' reads and deletes, each vendor's under `signal`. Never throws. */
+  const planeBrowsersEnd = async (runId: string, epoch: number, run: { readonly revisionId: string; readonly epoch: number }, signal: AbortSignal): Promise<void> => {
     try {
       const { FAUX_ENV } = await import("../model.js");
       if (deps.env?.[FAUX_ENV]) return;
@@ -242,7 +262,6 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
       if (vendors.length === 0) return;
       const base: NodeJS.ProcessEnv = {};
       for (const [name, value] of Object.entries(deps.env ?? {})) if (!PLANE_BROWSER_KEYS.includes(name)) base[name] = value;
-      const signal = AbortSignal.timeout(deps.timeoutMs ?? RUN_END_COMPUTERS_MS);
       for (const [vendor] of vendors) {
         try {
           const released = await releaseOlder(await (deps.planeVendor ?? planeComputer)(vendor, { ...base, ...keys }), runId, epoch + 1, { signal });

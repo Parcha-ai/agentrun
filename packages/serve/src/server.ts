@@ -75,7 +75,7 @@ import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harn
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses } from "./harness-allow.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
-import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
+import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
@@ -101,7 +101,7 @@ import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, 
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
-import { dialHost, liveReachOf, reachForRun } from "./live-reach.js";
+import { dialHost, liveReachOf, reachForRun, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
@@ -119,7 +119,7 @@ import { createLister } from "./run-listing.js";
 import { HELD_WAITS } from "./runner/journal-kinds.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
-import { servedRunUsage } from "./run-usage.js";
+import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
@@ -1662,9 +1662,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   await recordRunEnv(store, runFacingNames((name) => startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name], Object.keys(base)));
   // Its runners on other hosts (AGENTRUN_RUNNER_HOSTS): a viewer's row naming one of their hosts is dialled there, with
-  // the proxy's proof under the seal key (live-reach.ts); any other host is never dialled. A hosted machine a runner in a
-  // process of its own made is relayed to that runner's attach listener the same way (dial-relay.ts).
-  const reach = liveReachOf(process.env, seal.key);
+  // the proxy's proofs (live-reach.ts): an HMAC under the seal key, and a signature where the server has its signing key
+  // (AGENTRUN_RELAY_SIGNING_KEY, a secret, so read as the launcher hands it over; a bad one stops the start); any other
+  // host is never dialled. A hosted machine a runner in a process of its own made is relayed to that runner's attach
+  // listener the same way (dial-relay.ts).
+  const reach = liveReachOf({ AGENTRUN_RUNNER_HOSTS: process.env.AGENTRUN_RUNNER_HOSTS, [RELAY_SIGNING_KEY_ENV]: secret(RELAY_SIGNING_KEY_ENV) }, seal.key);
   // A runner in a process of its own that relays its dials (dial-relay.ts): one whose attach listener said it is there
   // within RUNNER_STALE_MS on the store's clock (liveRelays), at a host this server dials.
   const relayedNow = async (): Promise<boolean> => (await liveRelays(store.runners)).some((row) => dialHost(row.host, reach) !== undefined);
@@ -2100,7 +2102,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       settings: store.settings,
       data,
       env: base,
-      pinned: async () => claudeCliIn(installDirOf(data, LOGIN_HARNESS), (await import("@parcha/agentrun-harness-claude")).claudeAgentPlatform()),
+      pinned: async () => {
+        const claude = await import("@parcha/agentrun-harness-claude");
+        return claudeCliOf(installDirOf(data, LOGIN_HARNESS), { version: claude.CLAUDE_AGENT_SDK_VERSION, platform: claude.claudeAgentPlatform() });
+      },
       // `refused` and `turn`: the keys are counted when the refusal is asked (inside the turn-on's turn, the keys' own).
       ...oneOwner,
       startOff: signInHereOff(host, options.publicUrl, boundLoopback, options.publicUrlFrom),
@@ -2671,7 +2676,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The runner beside this server, when its run isolation was refused (cli.ts): its word, kept in this store until the stop.
   let refusedBeside: Presence | undefined;
   const sourceWorkspaces = { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl ? { control: options.archilControl } : {}) };
-  const localSources = new LocalSources(store, { secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
+  // What the server knows of whom it serves, its environment with it: a capture runs only where it serves no one else.
+  const localSources = new LocalSources(store, { serverFacts: () => ({ env: process.env, ...serverFacts() }), secrets: () => [...serverSecrets(), sdkSecret, ...tokens.map(entry => entry.token)] });
   const sources = sourceService(store, sourceWorkspaces, async (entry, snapshot) => {
     const prepared = await prepareSource(snapshot, destinationPreparation(store, entry.agent.id, {
       env: () => env, boxes: () => boxOffers, check: async (revision) => saveable(revision, null, { workspace: (await store.agents.workspace(entry.agent.id)) ?? null }),
@@ -3732,8 +3738,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetSdkCopies(store, agentId, runId);
       await notYetWith(() => forgetLegacyRunLearning(data, agentId, runId, store), ["unavailable"], "The agent's old learning folder keeps the run's text until the DELETE is sent again.");
     },
-    // /usage's meters and a live read's spend, from its journal, as they read now (store-reads/cap.ts), and how its
-    // learning ended as /stats counts it (its state and reason alone).
+    // /usage's meters and a live read's spend, from its journal, as they read now (store-reads/cap.ts), how its
+    // learning ended as /stats counts it (its state and reason alone), and its GET /runs/{run_id}/usage answer as served
+    // now (run-usage.ts keptRunUsage), which that route answers once the run is purged: a billing record outlives the run.
     kept: async (runId) => {
       const spend = await spendOverStore(store, runId, ctx);
       const learning = await runLearningEnd(store, runId);
@@ -3741,6 +3748,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         meters: await metersOverStore(store, runId, ctx),
         spend: { usd: spend.usd, ...(spend.basis === undefined ? {} : { basis: spend.basis }) },
         learning: learning ? { state: learning.state, reason: learning.reason } : null,
+        usage: await keptRunUsage({ serverSecrets, signIns, sealKey }, store, runId),
       };
     },
     turnOver: async (runId) => {
@@ -6053,11 +6061,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (found.pattern.source.startsWith("^\\/triggers\\/([^/]+)") && (await triggerOutOfScope(id))) throw new ApiError("not_found", `no trigger ${id}`);
     }
     // A purged run or agent (DELETE /runs/{id}, /agents/{id}): every route of it but its DELETE answers 410 purged, with
-    // its tombstone in the details.
+    // its tombstone in the details. A purged run's usage is the one read kept: the answer its purge kept, with `purged`
+    // and when (run-usage.ts purgedRunUsage); 410 too when it kept none (a withheld run, a tombstone from before it).
     if (id && ID.test(id)) {
       if (found.name !== "deleteRun" && found.pattern.source.startsWith("^\\/runs\\/([^/]+)")) {
         const row = await store.runs.get(id);
-        if (row && row.purgedAt !== null) throw purgedRun(row);
+        if (row && row.purgedAt !== null) {
+          const usage = found.name === "getRunUsage" ? purgedRunUsage(row) : undefined;
+          if (usage) return send(res, 200, usage);
+          throw purgedRun(row);
+        }
       }
       if (found.name !== "deleteAgent" && found.pattern.source.startsWith("^\\/agents\\/([^/]+)")) {
         const agent = await store.agents.get(id);
@@ -6068,6 +6081,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "enrollCliLearning": {
         if(!loopbackAddress(req.socket.remoteAddress ?? ""))throw new ApiError("forbidden","CLI learning enrollment must come from the local source machine.");
         const { source_sync, ...body } = await bodyOf(req);
+        // Asked for source sync, the server's refusal of it comes before anything is saved (LocalSources.mayCapture).
+        if (source_sync !== undefined) await localSources.mayCapture();
         const connection = await new CliLearningConnections(store,sdkSecret).enroll(body);
         if (source_sync !== undefined) {
           await localSources.grant(connection.agent_id, source_sync); await sources.sync.grant(connection.agent_id);
@@ -6160,6 +6175,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "connectNative": {
         const { source_sync, ...body } = await bodyOf(req);
+        if (source_sync !== undefined) await localSources.mayCapture();
         const entry=await connectNative(store,body);
         if (source_sync !== undefined) { await localSources.grant(entry.agent.id, source_sync); await sources.sync.grant(entry.agent.id); void sweepLocalSources(); }
         return send(res,200,{agent:agentView(entry,linkOrigin(req),await agentExtra(entry)),native:nativeOf(entry.revision?.body)});

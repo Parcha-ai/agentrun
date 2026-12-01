@@ -275,7 +275,9 @@ export async function verifyClaudeAgentCliAsync(path: string | undefined, pins =
 function* checkCli(path: string, pins: { sha256?: string; version: string }): Generator<BinaryProbe, { path: string } | ClaudeAgentPinMismatch | ClaudeAgentNotInstalled, string> {
   try {
     if (!statSync(path).isFile()) throw new Error("not a file");
-    accessSync(path, constants.R_OK);
+    // Runnable is what a CLI must be: an image's baked one is exec-only (root's, 0711), and its sha256 below is then the
+    // one its build sealed (the kernel's sealed-exec.ts), never read here.
+    accessSync(path, constants.X_OK);
   } catch {
     return new ClaudeAgentNotInstalled(`no CLI at ${path}`);
   }

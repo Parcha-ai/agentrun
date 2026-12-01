@@ -18,7 +18,9 @@ import ts from "typescript";
 const NAME = String.raw`(?:[\w.]+|"[^"]+"|\x60[^\x60]+\x60|\[[^\]]+\]|\$\{[^}]*\})`;
 export const SQL = new RegExp(
   [
-    String.raw`\bPRAGMA\s+\w`,
+    // A pragma names one (on a schema or not), then sets it, calls it, or ends (a ;, a SQL comment or the string's end):
+    // "pragma must be …" in a message is prose.
+    String.raw`\bPRAGMA\s+(?:\w+\.)?\w+\s*(?:[=(;]|--|\/\*|$)`,
     String.raw`\bSELECT\b[\s\S]{0,200}?\bFROM\s+${NAME}`,
     String.raw`\b(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+${NAME}`,
     String.raw`\bUPDATE\s+(?:OR\s+\w+\s+)?${NAME}\s+SET\b`,

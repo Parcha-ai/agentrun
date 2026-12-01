@@ -10,6 +10,7 @@
 // tools are the kernel registry's hands on the run's Workspace (runTools), and — once built through the ToolHost below —
 // tools.ts's full set (browser, web, MCP, decisions, monid) by their own names. The gate before a call's intent is the
 // run's revision's tool settings, read through runGate (approvals "never" among them), the adapter loop asking it.
+import { createPublicKey } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { stopRunWith } from "../paid-calls.js";
@@ -1512,15 +1513,19 @@ export function buildToolHost(opts: {
 }
 
 /** Where the claim's viewers answer on a runner on another host than its server (live-reach.ts runnerLiveOf), under the
- *  claim's run's own proof key (liveForRun); none on the server's machine. In a run's own process its runner's
- *  (held.ts liveAt): the process holds its run's key, never the runners' shared one. */
+ *  claim's run's own proof key (liveForRun), or the server's public key for that run's proofs alone; none on the
+ *  server's machine. In a run's own process its runner's (held.ts liveAt): the process holds its run's key or the public
+ *  key, never the runners' shared one. */
 export async function claimLiveAt(deps: Pick<AdapterSpecDeps, "env" | "sealKey">, runId: string): Promise<RunnerLive | undefined> {
   if (deps.sealKey) {
     const live = runnerLiveOf(deps.env ?? {}, deps.sealKey);
     return live && liveForRun(live, runId);
   }
   const given = await runnerSeam()?.liveAt();
-  return given && { host: given.host, bind: given.bind, key: Buffer.from(given.key) };
+  if (!given) return undefined;
+  return "publicKey" in given
+    ? { host: given.host, bind: given.bind, run: runId, publicKey: createPublicKey(given.publicKey) }
+    : { host: given.host, bind: given.bind, run: runId, key: Buffer.from(given.key) };
 }
 
 /** The run's web host tools (tool-list.ts `host` rows: web_fetch, web_search, monid) as HostTool[], each bound through `host` by its

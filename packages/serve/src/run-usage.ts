@@ -661,6 +661,36 @@ export async function runUsageOverStore(store: Store, runId: string): Promise<Ru
   });
 }
 
+/** A purged run's usage as GET /runs/{run_id}/usage answers it (runusage/8): the answer its purge kept (keptRunUsage),
+ *  with its run's id, `purged` and when. */
+export type PurgedRunUsage = RunUsage & { purged: true; purged_at: string };
+
+/** What a run's purge keeps of its usage (PurgeKept.usage): its answer as served now (servedRunUsage: every name cut),
+ *  less its `run_id`, which its tombstone's row holds. Null when none can be read: a run withheld (its sign-in can't be
+ *  read back here), whose usage route answers 403 before the purge and 410 after it. Read before anything of the run
+ *  goes (agent-delete.ts purgeOneOrRefuse), so its journal and sign-ins are still there. */
+export async function keptRunUsage(deps: { serverSecrets: () => string[]; signIns?: SignInReader; sealKey: Buffer | undefined }, store: Store, runId: string): Promise<Omit<RunUsage, "run_id"> | null> {
+  let usage: RunUsage | undefined;
+  try {
+    usage = await servedRunUsage(deps, store, runId);
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "forbidden") return null;
+    throw error;
+  }
+  if (!usage) return null;
+  const { run_id: _, ...kept } = usage;
+  return kept;
+}
+
+/** A purged run's usage from what its purge kept (keptRunUsage), on its tombstone `row`: undefined when it kept none (a
+ *  run withheld, or a tombstone from before runusage/8). */
+export function purgedRunUsage(row: { id: string; purgedAt: number | null; metrics: unknown }): PurgedRunUsage | undefined {
+  if (row.purgedAt === null) return undefined;
+  const kept = (row.metrics as { purged?: { usage?: unknown } } | null)?.purged?.usage;
+  if (kept === null || typeof kept !== "object" || Array.isArray(kept)) return undefined;
+  return { run_id: row.id, ...(kept as Omit<RunUsage, "run_id">), purged: true, purged_at: new Date(row.purgedAt).toISOString() };
+}
+
 /** Run `runId`'s usage lines as served: each name taken from its record (a model, its provider, a tool's charger) through
  *  the run's cut, as its trace serves a model's name, since a decision provider or a tool names itself in what it
  *  returns. A run withheld (its sign-in can't be read back here) is refused (403), as its trace is. */

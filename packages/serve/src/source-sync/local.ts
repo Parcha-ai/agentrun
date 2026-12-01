@@ -6,6 +6,8 @@ import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { getAgent } from "../agents-store.js";
 import type { CliConnection } from "../cli-learning/connections.js";
+import { servesOthersRefusal } from "../serves-others-refusal.js";
+import type { ServesOthersFacts } from "../serves-others.js";
 import { ApiError } from "../errors.js";
 import { nativeOf } from "../native/binding.js";
 import { selectedNative } from "../native/connection.js";
@@ -30,6 +32,7 @@ type LocalRecord = {
 export const sourceLocalKey = (agentId: string): string => `source-sync.local.${agentId}`;
 const digest = (value: unknown): string => createHash("sha256").update(canonical(value)).digest("hex");
 const denied = (message = "Enable sync from this agent's original source machine and user profile."): ApiError => new ApiError("forbidden", message);
+const LOCAL_SOURCE_SERVES_OTHERS = "Local source sync runs only on an AgentRun server on the source machine, bound to loopback without a public URL.";
 const changed = (): ApiError => new ApiError("precondition_failed", "The local source connection changed. Enable sync again from its source.");
 const identity = (target: SourceIdentity): SourceIdentity => ({ runtime: target.runtime, machine_id: target.machine_id, project: target.project, selector: target.selector });
 const consentOf = (value: unknown): value is SourceLocalConsent => isObject(value) && Object.keys(value).every(key => ["version", "scope"].includes(key)) && value.version === 1 && typeof value.scope === "string" && /^[a-f0-9]{64}$/.test(value.scope);
@@ -67,11 +70,24 @@ export interface LocalSourcesOptions {
   readonly selected?: typeof selectedNative;
   readonly export?: typeof exportSourceSnapshot;
   readonly secrets?: () => readonly string[];
+  /** What the server knows of whom it serves, its environment with it (server.ts serverFacts), read at each capture
+   *  (servesOthersRefusal); absent, the process knows nothing of its server and refuses every capture. Not `env`, the
+   *  environment the source's CLI is run with, which carries none of AgentRun's settings (nativeEnvironment). */
+  readonly serverFacts?: () => ServesOthersFacts;
 }
 export class LocalSources {
   constructor(readonly store: Store, readonly options: LocalSourcesOptions = {}) {}
 
+  /** Refuses (403, ApiError) where this server may not read a local source: a local source is read on this host as the
+   *  server's user, only where the server can show it serves no one else (servesOthersRefusal, on its facts now). Every
+   *  capture asks; a route that saves a connection asking for source sync asks first, so a refusal saves nothing. */
+  async mayCapture(): Promise<void> {
+    const servesOthers = await servesOthersRefusal(this.options.serverFacts);
+    if (servesOthers !== undefined) throw denied(`${LOCAL_SOURCE_SERVES_OTHERS} ${servesOthers.byEnv ? "This server's environment says it serves others" : "This server can't show that it serves no one else"}: ${servesOthers.why}.`);
+  }
+
   private async capture(agentId: string, row?: LocalRecord, freshConsent = false) {
+    await this.mayCapture();
     const entry = await getAgent(this.store, agentId);
     if (!entry?.revision || entry.agent.archivedAt || entry.agent.purgedAt || entry.agent.externalRef) throw denied();
     const moved = sourceSyncOf(entry.revision.body), source = await this.store.settings.get(sourceKey(agentId)) as SourceRecord | undefined;
