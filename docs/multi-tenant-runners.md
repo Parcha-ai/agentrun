@@ -52,7 +52,9 @@ holds: nothing below defends against that.
   (`peers.runUid`, when that is another user) is admitted on the key alone; any other user's is refused.
 - **Session processes that hide their open files.** Exec-only harness binaries hide their open files, so the check can't
   see which of them holds a socket. Codex's code-mode host, and a second such session in the same host, then make
-  `enforce` refuse the session's own requests. Keep the check log-only on such hosts.
+  `enforce` refuse the session's own requests. Making session processes not dumpable and the peer check don't add up:
+  with two runs of one user, each run's hidden process makes the other's proxy refuse every request. Keep `enforce` off
+  once session processes are not dumpable.
 - **Noisy neighbours.** CPU, memory and disk are shared; `AGENTRUN_MAX_RUNS` bounds the count, not the size.
 
 ## What to set on a shared runner

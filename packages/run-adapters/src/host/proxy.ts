@@ -702,9 +702,11 @@ export interface ModelProxyOptions {
    *  default, peerModeOf) admits and logs each connection it would refuse (`would_refuse`); `enforce` refuses it with a
    *  403. Either way each such connection is logged once, with `session`, and never with a key. `runUid`: the user the
    *  session's processes run as when the host starts them as another user than its own; a socket of that user is admitted
-   *  on the key alone (its open files can't be read from here), and one of any other user but the host's is refused. On
-   *  Linux, a host whose /proc can't be read refuses to start the proxy; elsewhere (no /proc) it logs that once and admits
-   *  on the key alone. Side keys are the host's own, never in a child's environment: not checked. */
+   *  on the key alone (its open files can't be read from here), and one of any other user but the host's is refused (under
+   *  `log`, logged and admitted). A host that runs its proxy as one user and the harness as another must name that user
+   *  here, or under `enforce` every request is refused. A host whose /proc can't be read: under `enforce` on Linux the
+   *  proxy refuses to start; otherwise it logs once that the check is off and admits on the key alone. Side keys are the
+   *  host's own, never in a child's environment: not checked. */
   peers?: { mode: PeerMode; session?: string; runUid?: number };
 }
 
@@ -713,10 +715,10 @@ export interface ModelProxyOptions {
  *  it. A transport's cut reads as "terminated", which every client retries; a stall the proxy names ends the turn. */
 export const MODEL_STALL_MS = 240_000;
 
-/** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
-/** Why a Linux host whose /proc can't be read starts no proxy that checks its callers. */
+/** Why a Linux host whose /proc can't be read starts no proxy that enforces the check of its callers. */
 export const PROC_UNREADABLE = "agentrun-kernel: the model proxy can't read /proc/self/net/tcp or /proc/self/stat, so it can't tell the session's process from another; it won't start without them";
 
+/** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
 const NOT_THE_SESSION = "the session's key is admitted only from the session's own process";
 /** The stall bound for a model on the host's own machine (an Ollama model), which says nothing while it loads or reads a
  *  long prompt: 30 minutes, as long as the CLIs wait on one (their LOCAL_STREAM_IDLE_MS). Its route's own fetch must not
@@ -1313,8 +1315,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
 
   /** With `peers`: the session's processes (admitProcess), each pinned once read, and the connections already checked. */
   const peerCheck = options.peers !== undefined && (await peerCheckable());
-  // On Linux the check is the point: a /proc it can't read is refused, not passed over.
-  if (options.peers !== undefined && !peerCheck && process.platform === "linux") throw new Error(PROC_UNREADABLE);
+  // Enforcing on Linux, a /proc the check can't read is refused, not passed over. Log-only, the check is off (said below).
+  if (options.peers?.mode === "enforce" && !peerCheck && process.platform === "linux") throw new Error(PROC_UNREADABLE);
   const pins: Promise<ProcessPin | undefined>[] = [];
   const checked = new WeakMap<Socket, Promise<boolean>>();
   const accepted = new WeakMap<Socket, string | undefined>();
@@ -2249,7 +2251,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("agentrun-kernel: the model proxy has no port");
-  if (options.peers !== undefined && !peerCheck) say(`model proxy (${policy.id}): this host has no /proc to read a caller from; the session's key alone admits`);
+  if (options.peers !== undefined && !peerCheck) say(`model proxy (${policy.id}): peer check off: this host's /proc can't be read for a caller; the session's key alone admits`);
   return {
     url: `http://127.0.0.1:${address.port}`,
     key,

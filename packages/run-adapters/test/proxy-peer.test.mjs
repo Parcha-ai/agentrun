@@ -469,28 +469,35 @@ const procHidable = (() => {
   }
 })();
 
-test("on Linux, a host whose /proc can't be read starts no proxy that checks its callers: it refuses to start, it doesn't admit on the key alone", { skip: skip || (procHidable ? false : 'needs unshare -Urm (a user and mount namespace)') }, async () => {
+test("on Linux, a host whose /proc can't be read: under enforce the proxy refuses to start; log-only (the default) starts, says once that the check is off, and admits on the key", { skip: skip || (procHidable ? false : 'needs unshare -Urm (a user and mount namespace)') }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-peer-noproc-'));
   try {
     const script = join(dir, 'start.mjs');
     writeFileSync(script, `
 const { startModelProxy, PROC_UNREADABLE } = await import(${JSON.stringify(import.meta.resolve('@parcha/agentrun-kernel/host'))});
-const policy = { id: 'test', routes: [{ method: 'POST', path: '/v1/test' }], keyOf: () => '', authHeaders: () => ({}), apply: (b) => b, usageOf: () => undefined };
-const base = { policy, model: 'm', origin: 'https://provider.invalid', credential: () => 'fake', price: () => 0, log: () => {}, hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} }, fetch: async () => Response.json({}) };
-const out = [];
-for (const peers of [{ mode: 'log' }, { mode: 'enforce' }, undefined]) {
+const KEY = 'fake-test-key';
+const policy = { id: 'test', routes: [{ method: 'POST', path: '/v1/test' }], keyOf: (h) => String(h.authorization ?? '').replace(/^Bearer /, ''), authHeaders: () => ({}), apply: (b) => b, usageOf: () => undefined };
+const out = {};
+for (const [name, peers] of [['enforce', { mode: 'enforce' }], ['log', { mode: 'log' }], ['none', undefined]]) {
+  const logs = [];
+  let sent = 0;
+  const base = { policy, model: 'm', origin: 'https://provider.invalid', credential: () => 'fake', price: () => 0, log: (m) => logs.push(m), hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} }, fetch: async () => { sent += 1; return Response.json({}); } };
   try {
-    const p = await startModelProxy({ ...base, ...(peers ? { peers } : {}) }, 'fake');
-    out.push('started');
+    const p = await startModelProxy({ ...base, ...(peers ? { peers } : {}) }, KEY);
+    const statuses = [];
+    for (let i = 0; i < 2; i += 1) statuses.push((await fetch(p.url + '/v1/test', { method: 'POST', headers: { authorization: 'Bearer ' + KEY, 'content-type': 'application/json' }, body: '{}' })).status);
     await p.close();
+    out[name] = { started: true, statuses, sent, off: logs.filter((m) => m.includes('peer check off')).length };
   } catch (error) {
-    out.push(error.message === PROC_UNREADABLE ? 'refused' : 'other: ' + error.message);
+    out[name] = { started: false, refused: error.message === PROC_UNREADABLE };
   }
 }
-process.stdout.write(out.join(' '));
+process.stdout.write(JSON.stringify(out));
 `);
-    const out = execFileSync('unshare', ['-Urm', 'sh', '-c', 'mount -t tmpfs none /proc && exec "$0" "$1"', process.execPath, script], { encoding: 'utf8' });
-    assert.equal(out, 'refused refused started', 'with peers, log or enforce: refused; without peers: started as before');
+    const out = JSON.parse(execFileSync('unshare', ['-Urm', 'sh', '-c', 'mount -t tmpfs none /proc && exec "$0" "$1"', process.execPath, script], { encoding: 'utf8' }));
+    assert.deepEqual(out.enforce, { started: false, refused: true }, 'enforce: refuses to start');
+    assert.deepEqual(out.log, { started: true, statuses: [200, 200], sent: 2, off: 1 }, 'log-only: starts, says once the check is off, and admits on the key');
+    assert.deepEqual(out.none, { started: true, statuses: [200, 200], sent: 2, off: 0 }, 'without peers: as before');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
