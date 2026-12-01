@@ -2243,6 +2243,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  cut with it, as a stop's abort cuts them, so the run's next request comes now and parks it, and its computer goes
          *  with the park (a park for money keeps nothing). A new one once that pause is dropped. */
         let pauseCut = new AbortController();
+        /** The pauses whose cause is a machine's time: a money park, never lifted at landing (a request that books for less
+         *  than it held frees room for a request, never for the computer's next stretch, which runs on the cut call's
+         *  computer that the park ends). */
+        const timePauses = new WeakSet<Refusal>();
         /** How the run ends once its booked spend passed its cap (the kernel's overCapEnd, main's run end): every session's
          *  booked spend summed, as the cap reads it; the bound, its model session's requests' since the cost last fit, so a
          *  cache miss within that bound pauses the run at its next request instead. Undefined while it fits, with no cap, or
@@ -2275,8 +2279,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
          *  counts what parallel calls settled since the refusal. Undefined when the call would now fit (one of them settled
          *  for less than it held): no pause, and the request goes to the cap as any does. A refusal with no call named on
-         *  it, or a spend unknown, lands as it was. */
+         *  it, a spend unknown, or a pause for a machine's time (timePauses) lands as it was. */
         const landing = async (pending: Refusal): Promise<Refusal | undefined> => {
+          if (timePauses.has(pending)) return pending;
           const step = pending.figures?.step;
           const cap = capNow();
           if (!step || cap === undefined) return pending;
@@ -2337,6 +2342,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         pauseFor = async ({ cause, ...refusal }) => {
           if (pendingPause?.forGood) return;
           pendingPause = refusal;
+          if (cause === "time") timePauses.add(refusal);
           await keepPending(refusal);
           // A machine's time runs on whatever the run does next (a long command keeps a computer billing until its own
           // timeout), so its pause cuts the tool calls in flight now: the model's next request parks the run.
