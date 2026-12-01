@@ -2,8 +2,9 @@
 // secrets over. dumpable-check.mjs proves that node, sh and tini each refuse their /proc entries once running; this one
 // runs the image's own chain (the launcher, tini, then a node that waits before it reads its pipe) with each secret the
 // launcher names set to a canary, and reads every process of that chain as fast as it can, from its fork to its exec to
-// its end: its environment and each thread's, and every pipe or FIFO it holds, opened through /proc/<pid>/fd/N, kept
-// open and read until the chain ends. One line for each canary read, and it exits 1; else one PASS line.
+// its end: its environment and each thread's, every pipe or FIFO it holds, opened through /proc/<pid>/fd/N, and every
+// FIFO it makes in its TMPDIR (one of this check's own), opened by its name the moment it is seen, each kept open and
+// read until the chain ends. One line for each canary read, and it exits 1; else one PASS line.
 //
 // The Dockerfile runs it as the server's user (node), after dumpable-check.mjs. A reviewer can run any other chain
 // with `-- COMMAND...`: it is started in a session of its own, with the canaries in its environment, and is read
@@ -11,7 +12,9 @@
 //
 //   node exec-window-check.mjs [TRIES] [-- COMMAND...]     (default: 10 tries of the image's chain)
 import { spawn } from "node:child_process";
-import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const LAUNCHER = fileURLToPath(new URL("../launcher/agentrun-serve", import.meta.url));
@@ -48,9 +51,27 @@ const comm = (pid) => {
   }
 };
 
+/** Each FIFO in `dir` and in each directory in it (as mktemp -d, then mkfifo, makes one). */
+function fifos(dir, depth = 2) {
+  const found = [];
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return found;
+  }
+  for (const entry of entries) {
+    if (entry.isFIFO()) found.push(join(dir, entry.name));
+    else if (entry.isDirectory() && depth > 1) found.push(...fifos(join(dir, entry.name), depth - 1));
+  }
+  return found;
+}
+
 /** One run of the chain: every canary read, as "<program>: <where>". */
 async function once() {
-  const env = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: process.env.HOME ?? "/" };
+  // The chain's TMPDIR, this check's own: a FIFO made there is opened by its name.
+  const scratch = mkdtempSync(join(tmpdir(), "exec-window-"));
+  const env = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: process.env.HOME ?? "/", TMPDIR: scratch };
   names.forEach((name, i) => (env[name] = `${CANARY}-${i}`));
   const child = spawn(command[0], command.slice(1), { detached: true, stdio: "ignore", env });
   // Its pid is known once spawn() returns: read from then, not from the "spawn" event a turn later.
@@ -118,6 +139,12 @@ async function once() {
         else held.set(key, { fd, where: `${name}: fd ${n}, a pipe it holds` });
       }
     }
+    for (const path of fifos(scratch)) {
+      if (held.has(path)) continue;
+      try {
+        held.set(path, { fd: openSync(path, constants.O_RDONLY | constants.O_NONBLOCK), where: `${path.slice(scratch.length + 1)} in its TMPDIR: a FIFO opened by its name` });
+      } catch {}
+    }
     for (const { fd, where } of held.values()) {
       try {
         const bytes = Buffer.alloc(65_536);
@@ -131,6 +158,7 @@ async function once() {
   try {
     process.kill(-leader, "SIGKILL");
   } catch {}
+  rmSync(scratch, { recursive: true, force: true });
   const code = await new Promise((resolve) => (child.exitCode !== null || child.signalCode !== null ? resolve(child.exitCode ?? child.signalCode) : child.once("exit", (exit, signal) => resolve(exit ?? signal))));
   return { found: [...found], code };
 }

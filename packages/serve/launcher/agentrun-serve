@@ -7,25 +7,34 @@
 #
 # Each secret named below that is set goes into one pipe as NAME=VALUE and a NUL, AGENTRUN_SECRETS_LEN bytes in all,
 # on fd AGENTRUN_SECRETS_FD; the server reads exactly that many bytes first thing and closes the pipe. First, each
-# secret moves out of the environment into this shell's own memory, so no process it starts (mktemp, mkfifo, rm, rmdir)
-# inherits one; only this launcher's own initial environment ever held them, and its writer's, a fork of it (below). The
-# pipe is a FIFO whose name is gone before any secret is written, and only that fork of this shell writes it, with its
-# builtin printf, as the server reads, so the secrets may come to any length; it is gone once the last byte is in the
-# pipe, or at its next write once the server has exited without reading. No secret is on any command line: not this
-# launcher's, its writer's (a fork with the same one), the server's or COMMAND's.
+# secret moves out of the environment into this shell's own memory, so no process it starts inherits one; only this
+# launcher's own initial environment ever held them, and its writer's, a fork of it (below). The pipe has no name: sh
+# has no pipe(2) of its own but a here-document's, so its read end is an empty one's (fd 3), and its write end (fd 4) is
+# opened through this shell's own /proc/self/fd/3, which no other process may open where it matters (below). Only a
+# fork of this shell writes it, with its builtin printf, as the server reads, so the secrets may come to any length; it
+# is gone once the last byte is in the pipe, or at its next write once the server has exited without reading. No
+# secret is on any command line: not this launcher's, its writer's (a fork with the same one), the server's or COMMAND's.
 #
-# No program but this sh and the server (or COMMAND) ever holds the pipe: mktemp and mkfifo run before it is open, rm and
-# rmdir with it closed, and the server is exec'd straight from this shell, its two AGENTRUN_SECRETS_ variables set here.
-# Another process of the same user can open /proc/<pid>/fd/N of any program that user may read, while it runs, and read
-# the pipe through it: in the image only sh, tini and node are not (root's and 0711, docker/dumpable-check.mjs). The
-# conditions: this runs before any run's process exists, and a process of the same user started earlier could open the
-# FIFO while it is named.
+# No program but this sh and the server (or COMMAND) ever holds the pipe: the server is exec'd straight from this shell,
+# its two AGENTRUN_SECRETS_ variables set here, and the only other program here, the probe below, is node, started
+# before the pipe is made. Another process of the same user can open /proc/<pid>/fd/N of any program that user may
+# read, while it runs, and read the pipe through it: in the image only sh, tini and node are not (root's and 0711,
+# docker/dumpable-check.mjs).
 #
-# fs.suid_dumpable: the kernel starts a program its user cannot read with this setting as its dumpable flag. At 0 or 2
-# no other process of that user reads its environment, descriptors or memory; at 1 any one does, as if the program were
-# readable. Where this sh is one its user can't read (the image's), that is what keeps the secrets from such a process,
-# so the launcher refuses to start unless it reads 0 or 2 there. Where its user can read it, every program here is
-# dumpable whatever the setting, and the launcher does not look.
+# Where this sh is one its user can't read (the image's), that is what keeps the secrets from another process of that
+# user, and the launcher refuses to start unless each of these holds, before it moves a secret:
+#   - fs.suid_dumpable is 0 or 2. The kernel starts a program its user cannot read with this setting as its dumpable
+#     flag: at 0 or 2 no other process of that user reads its environment, descriptors or memory; at 1 any one does, as
+#     if the program were readable. A host with fs.suid_dumpable=1 will not start this image.
+#   - PATH holds only directories this user can't write, nor any directory above one, each named from /: an entry
+#     relative, or one this user could write, could hold a readable program in node's place, which would be handed the
+#     secrets.
+#   - A node it starts gives no other process of its uid its environment (the probe: one of its own reads it).
+# Where its user can read it, every program here is dumpable whatever the setting, and the launcher does not look.
+#
+# A host with no /proc/self/fd (macOS), or whose sh makes a here-document a file, gets no pipe that way: where this sh
+# is readable there, the launcher uses a FIFO, named only until both its ends are open. Any process of this user reads
+# the launcher's environment there, secrets and all, so the name gives it nothing more. Where this sh is not, it refuses.
 #
 # AGENTRUN_SEAL_KEY, the key the server keeps every secret under (src/seal-key.ts), is one of them. Not set, the
 # server keeps its own in seal/seal.key in its data directory, beside the store, made at its first start: this launcher
@@ -56,6 +65,9 @@
 # run's: name it here to keep it from the server's too.
 SECRETS='AGENTRUN_TOKEN AGENTRUN_TOKENS AGENTRUN_API_KEY AGENTRUN_STORE_URL AGENT_MODEL_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY BROWSERBASE_API_KEY BROWSERBASE_PROJECT_ID KERNEL_API_KEY OPENROUTER_API_KEY PARTICLE_API_KEY TYPESAFE_API_KEY PARALLEL_API_KEY MONID_API_KEY CURSOR_API_KEY AGENTRUN_SEAL_KEY AGENTRUN_LAUNCH_HOOK_SECRET COMPOSIO_API_KEY AGENTRUN_COMPOSIO_API_KEY ARCHIL_API_KEY E2B_API_KEY ORGO_API_KEY PHONE_HARNESS_API_KEY AGENT37_API_KEY AGENT37_SSH_KEY DAYTONA_API_KEY BOXD_API_KEY MORPH_API_KEY SMOLCLOUD_API_KEY GROUNDBOX_API_KEY VERCEL_TOKEN SPRITES_TOKEN INSTABOX_API_KEY NORTHFLANK_API_TOKEN MARITIME_API_KEY FREESTYLE_API_KEY CLOUDFLARE_RELAY_TOKEN FLY_API_TOKEN RENDER_API_KEY MODAL_TOKEN_ID MODAL_TOKEN_SECRET ANTHROPIC_AUTH_TOKEN ANTHROPIC_OAUTH_TOKEN AI_GATEWAY_API_KEY ANT_LING_API_KEY AWS_ACCESS_KEY_ID AWS_BEARER_TOKEN_BEDROCK AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AZURE_OPENAI_API_KEY BASETEN_API_KEY CEREBRAS_API_KEY CLOUDFLARE_API_KEY COPILOT_GITHUB_TOKEN DEEPSEEK_API_KEY FIREWORKS_API_KEY GEMINI_API_KEY GOOGLE_CLOUD_API_KEY GROQ_API_KEY HF_TOKEN KIMI_API_KEY META_API_KEY MINIMAX_API_KEY MINIMAX_CN_API_KEY MISTRAL_API_KEY MOONSHOT_API_KEY NVIDIA_API_KEY OPENCODE_API_KEY QWEN_TOKEN_PLAN_API_KEY QWEN_TOKEN_PLAN_CN_API_KEY RADIUS_API_KEY TOGETHER_API_KEY XAI_API_KEY XIAOMI_API_KEY XIAOMI_TOKEN_PLAN_AMS_API_KEY XIAOMI_TOKEN_PLAN_CN_API_KEY XIAOMI_TOKEN_PLAN_SGP_API_KEY ZAI_API_KEY ZAI_CODING_CN_API_KEY'
 set -eu
+# PROGRAM [ARG...]: a program but node or sh, run with no descriptor above stderr, so with no pipe that carries a secret.
+bare() { "$@" 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-; }
+refuse() { echo "agentrun-serve: $*: the launcher refuses to start" >&2; exit 1; }
 dumpable_setting=/proc/sys/fs/suid_dumpable
 this_sh=/bin/sh
 if [ ! -r "$this_sh" ]; then
@@ -65,6 +77,24 @@ if [ ! -r "$this_sh" ]; then
     0 | 2) ;;
     *) echo "agentrun-serve: fs.suid_dumpable is $dumpable, not 0 or 2, so another process of this user could read the server's environment, descriptors and memory, secrets and all: the launcher refuses to start (set it to 2 on the host: sysctl -w fs.suid_dumpable=2)" >&2; exit 1 ;;
   esac
+  # Each PATH entry, and each directory above it to /: none this user may write, and none relative.
+  case ${PATH-} in '' | :* | *: | *::*) refuse "PATH (${PATH-}) has an empty entry, the working directory, where a program of this user's own could run in node's place and be handed the secrets (name each directory from /)" ;; esac
+  set -f
+  ifs=$IFS
+  IFS=:
+  for entry in $PATH; do
+    case $entry in /*) ;; *) refuse "PATH's entry $entry is relative, so a program of this user's own could run in node's place and be handed the secrets (name each directory from /)" ;; esac
+    above=$entry
+    while :; do
+      [ ! -w "$above" ] || refuse "PATH's entry $entry is one this user can write ($above), so a program of its own could run in node's place and be handed the secrets (keep PATH to directories it can't write)"
+      case $above in
+        */?*) above=${above%/*} && above=${above:-/} ;;
+        *) break ;;
+      esac
+    done
+  done
+  IFS=$ifs
+  set +f
 fi
 # Each secret out of the environment and into an unexported variable of this shell (agentrun_secret_<NAME>).
 for name in $SECRETS; do
@@ -83,16 +113,26 @@ locale=${LC_ALL-}
 locale_set=${LC_ALL+x}
 LC_ALL=C
 
-# Every other program this launcher runs, it runs here, before it writes a secret.
-dir=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-serve.XXXXXX")
-mkfifo -m 600 "$dir/secrets"
-# The server's end read-only on 3, the writer's write-only on 4: once the server is gone, no read end is left, and the
-# writer's next write fails (EPIPE) rather than wait. Opened read-write first, so neither one-way open waits for the other.
-exec 4<>"$dir/secrets"
-exec 3<"$dir/secrets"
-exec 4>"$dir/secrets"
-rm -f "$dir/secrets" 3<&- 4>&-
-rmdir "$dir" 3<&- 4>&-
+# The pipe: the server's end read-only on 3, the writer's write-only on 4. Once the server is gone, no read end is left,
+# and the writer's next write fails (EPIPE) rather than wait.
+exec 3<<EOF
+EOF
+if [ -p /proc/self/fd/3 ]; then
+  exec 4>/proc/self/fd/3
+elif [ -r "$this_sh" ]; then
+  # No /proc/self/fd, or a here-document that is a file: a FIFO, opened read-write first so neither one-way open waits
+  # for the other, and its name gone before a byte is written. Its programs run with neither end open.
+  exec 3<&-
+  dir=$(bare mktemp -d "${TMPDIR:-/tmp}/agentrun-serve.XXXXXX")
+  bare mkfifo -m 600 "$dir/secrets"
+  exec 4<>"$dir/secrets"
+  exec 3<"$dir/secrets"
+  exec 4>"$dir/secrets"
+  bare rm -f "$dir/secrets"
+  bare rmdir "$dir"
+else
+  refuse "this sh made its here-document no pipe, or this host has no /proc/self/fd, so the secrets would go through a name another process of this user could open"
+fi
 
 # From here to the exec: this shell's builtins and forks of it only.
 total=0
@@ -103,9 +143,10 @@ for name in $SECRETS; do
   total=$((total + ${#name} + ${#value} + 2))
 done
 # The writer: a fork of this shell, so still its builtin printf, with the launcher's command line, which holds no secret.
-# It writes beside the server rather than before it, so a pipe of any size is enough. It holds no read end of the pipe and none of the caller's stdio (a
-# caller waiting for its output to end waits for the server alone). Forked twice, it belongs to init (in the image, tini)
-# and is reaped there, never left a zombie under a server that reaps only its own children.
+# It writes beside the server rather than before it, so a pipe of any size is enough. It holds no read end of the pipe
+# and none of the caller's stdio (a caller waiting for its output to end waits for the server alone). Forked twice, it
+# belongs to init (in the image, tini) and is reaped there, never left a zombie under a server that reaps only its own
+# children.
 (
   (
     for name in $SECRETS; do
