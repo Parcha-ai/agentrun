@@ -22,7 +22,8 @@
 // boots the machine from command.env); one that cannot (no agentrun-dial in the VM, or not root) exits at once as
 // agentrun-dial would. A command that runs box/install.sh ends at once: as root it makes the VM a box, or ends as
 // install(sandbox, command) says ({ exitCode, stdout, stderr }); else apt's refusal. Any other command exits 0 at once.
-// answer(method, url, body) answers a call first when it returns a Response: a test's refusal.
+// answer(method, url, body, signal) answers a call first when it returns a Response: a test's refusal. It may take its
+// time (a slow answer); a call whose signal is cut by then fails as fetch's does.
 import { dialLaunch } from "../dist/hosted/scripts.js";
 
 export const KEY = "fake-test-key-maritime";
@@ -188,7 +189,9 @@ export function fakeMaritime({ pageSize = 2, startReads = 1, start = () => undef
 		const headers = init.headers ?? {};
 		const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
 		calls.push({ method, url, host: url.hostname, path: url.pathname, query: Object.fromEntries(url.searchParams), body, headers });
-		const said = await answer(method, url, body);
+		const said = await answer(method, url, body, init.signal);
+		// A call its signal cut while the answer was coming fails, as fetch's does.
+		if (init.signal?.aborted) throw init.signal.reason;
 		if (said instanceof Response) return said;
 
 		if (url.hostname.endsWith(".sb.mtm.sh")) {

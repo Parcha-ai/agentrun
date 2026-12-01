@@ -36,6 +36,9 @@ const dir = mkdtempSync(join(tmpdir(), "computer-maritime-"));
 const DAEMON_PATH = join(dir, "computerd");
 writeFileSync(DAEMON_PATH, Buffer.from("a stand-in for computerd, linux/amd64\n"));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
+/** A box build's one deadline (boot, recipe, install.sh, save), and the build VM's delete after it, on its own bound. */
+const BUILD_MS = 45 * 60_000;
+const CLEANUP_MS = 60_000;
 const TIMEOUTS = { requestMs: 2_000, createMs: 3_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 1_000, pollMs: 1, listedMs: 500, listedStableMs: 0 };
 const DAY_MS = 24 * 3_600_000;
 
@@ -177,7 +180,7 @@ test("prepareImage builds the box snapshot once in the key's account: a VM of `b
 	const before = vendor.calls.length;
 	assert.deepEqual(await provider.prepareImage({ onWait: (making, tag) => told.push([making, tag]) }), { ok: true, value: IMAGE });
 	assert.deepEqual(told, [["build", IMAGE]], "a found snapshot is no build");
-	assert.deepEqual(vendor.calls.slice(before).map(({ method, path }) => `${method} ${path}`).filter((line, at, all) => all.indexOf(line) === at), ["GET /v1/snapshots"]);
+	assert.deepEqual(vendor.calls.slice(before).map(({ method, path }) => `${method} ${path}`).filter((line, at, all) => all.indexOf(line) === at), ["GET /v1/sandboxes", "GET /v1/snapshots"], "the build VMs a crash left, then the snapshots");
 	const { id } = await provider.host.create(request(), CTX);
 	const dial = [...vendor.commands.values()].at(-1);
 	assert.deepEqual([dial.cmd, dial.uid, dial.state, dial.env], [DIAL, 0, "running", BOOT], `the VM ${id} from the built snapshot runs agentrun-dial as root through the launcher`);
@@ -234,6 +237,106 @@ test("two builds of one recipe at once: the save that finds the name taken (409 
 	const aborted = await cancelled.provider.prepareImage({ signal: controller.signal });
 	assert.equal(aborted.ok, false);
 	assert.deepEqual([cancelled.vendor.live(), cancelled.vendor.saved()], [[], []]);
+});
+
+/**
+ * `work` on node:test's fake setTimeout and Date, the clock moved a second at a time between turns of the event loop:
+ * its answer, and the fake time it took.
+ */
+async function onFakeClock(t, work) {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-01T00:00:00.000Z") });
+	try {
+		const start = Date.now();
+		let done = false;
+		const running = work().finally(() => {
+			done = true;
+		});
+		while (!done) {
+			await new Promise((resolve) => setImmediate(resolve));
+			if (!done) t.mock.timers.tick(1_000);
+		}
+		return { value: await running, tookMs: Date.now() - start };
+	} finally {
+		t.mock.timers.reset();
+	}
+}
+/** An answer that takes `ms` of the clock, or less when the call's signal is cut first. */
+const slow = (ms, signal) =>
+	new Promise((resolve) => {
+		const timer = setTimeout(resolve, ms);
+		signal?.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+	});
+
+test("a box build has one deadline, 45 min, across the snapshot listing, the build and the save: a listing whose pages pass it, and a save whose retry would, each end in a timeout within it and the build VM's delete; no VM is made past it, and a made one is deleted", async (t) => {
+	// 63 pages of 50 s each: each page within its call's 60 s, all of them past the deadline.
+	const others = Array.from({ length: 60 }, (_, at) => `agentrun-box-other-${at}`);
+	const listing = maritimeOf({ saved: others, pageSize: 1, answer: (method, url, _body, signal) => (method === "GET" && url.pathname === "/v1/snapshots" ? slow(50_000, signal) : undefined) });
+	const listed = await onFakeClock(t, () => listing.provider.prepareImage());
+	assert.equal(listed.value.error?.code, "timeout", JSON.stringify(listed.value));
+	assert.match(listed.value.error.message, /the box build did not end within 2700 s/);
+	assert.ok(listed.tookMs >= BUILD_MS && listed.tookMs <= BUILD_MS + CLEANUP_MS, `the listing ended ${listed.tookMs} ms in`);
+	assert.deepEqual(posts(listing.vendor, "/v1/sandboxes"), [], "no build VM was made past the deadline");
+
+	// A save Maritime answers 429 after 40 min: its retry, on the REST client's own bound per attempt, would end 80 min in.
+	let saves = 0;
+	const saving = maritimeOf({
+		saved: [],
+		answer: async (method, url, _body, signal) => {
+			if (method !== "POST" || !url.pathname.endsWith("/save")) return undefined;
+			saves++;
+			await slow(40 * 60_000, signal);
+			return refuse(429, "rate_limited", "Too many saves");
+		},
+	});
+	const late = await onFakeClock(t, () => saving.provider.prepareImage());
+	assert.equal(late.value.error?.code, "timeout", JSON.stringify(late.value));
+	assert.match(late.value.error.message, /the box build did not end within 2700 s/);
+	assert.ok(late.tookMs >= BUILD_MS && late.tookMs <= BUILD_MS + CLEANUP_MS, `the save ended ${late.tookMs} ms in`);
+	assert.equal(saves, 2, "the retry was cut by the deadline");
+	assert.equal(posts(saving.vendor, "/v1/sandboxes").length, 1);
+	assert.deepEqual([saving.vendor.live(), saving.vendor.saved()], [[], []], "the build VM was deleted, nothing saved");
+});
+
+test("a build VM whose delete fails reaches the caller: a failed build's error and a saved build's note name the VM, the delete's failure and Maritime's time limit that ends it", async () => {
+	const deny = (method, url) => (method === "DELETE" && url.pathname.startsWith("/v1/sandboxes/") ? refuse(403, "forbidden", "Not allowed to delete this sandbox") : undefined);
+	const failing = maritimeOf({ saved: [], install: () => ({ exitCode: 100, stderr: "E: Unable to locate package nftables\n" }), answer: deny });
+	const failed = await failing.provider.prepareImage();
+	const [kept] = failing.vendor.live();
+	assert.match(kept, /^sbx-/);
+	assert.equal(failed.error?.code, "vendor", JSON.stringify(failed));
+	assert.match(failed.error.message, /box\/install\.sh .*exited 100: E: Unable to locate package nftables/);
+	assert.ok(failed.error.message.endsWith(`; its build VM ${kept} was not deleted (DELETE /v1/sandboxes/${kept} answered 403: forbidden: Not allowed to delete this sandbox): Maritime ends it at its 7200 s time limit, and a later prepareImage deletes it`), failed.error.message);
+
+	const notes = [];
+	const saved = maritimeOf({ saved: [], answer: deny }, { onNote: (note) => notes.push(note) });
+	assert.deepEqual(await saved.provider.prepareImage(), { ok: true, value: IMAGE });
+	const [left] = saved.vendor.live();
+	assert.deepEqual(saved.vendor.saved(), [IMAGE]);
+	assert.deepEqual(notes, [{ computer: left, note: `the box snapshot ${IMAGE} was saved, and its build VM ${left} was not deleted (DELETE /v1/sandboxes/${left} answered 403: forbidden: Not allowed to delete this sandbox): Maritime ends it at its 7200 s time limit, and a later prepareImage deletes it` }]);
+});
+
+test("prepareImage deletes the build VMs a crash or a failed delete left (named agentrun-box-build-, labelled agentrun-box-build) once they are older than a build and its delete; one still in its time, a computer, and one not labelled are left; a delete that fails is a note, the snapshot still answered", async () => {
+	const notes = [];
+	const { vendor, provider } = maritimeOf({ pageSize: 1 }, { onNote: (note) => notes.push(note) });
+	const old = new Date(Date.now() - BUILD_MS - CLEANUP_MS - 1_000).toISOString();
+	const build = (name, metadata = { "agentrun-box-build": IMAGE }) => vendor.add({ name, metadata });
+	const stale = build("agentrun-box-build-0123456789ab");
+	const other = build("agentrun-box-build-0123456789ac", { "agentrun-box-build": "agentrun-box-0000000000000000-00000000" });
+	const fresh = build("agentrun-box-build-ba9876543210");
+	const computer = vendor.add({ name: NAME, metadata: LABELS });
+	const unlabelled = build("agentrun-box-build-notlabelled", {});
+	for (const one of [stale, other, computer, unlabelled]) one.createdAt = old;
+	assert.deepEqual(await provider.prepareImage(), { ok: true, value: IMAGE });
+	assert.deepEqual(vendor.live(), [fresh.id, computer.id, unlabelled.id]);
+	assert.deepEqual(notes, []);
+	const listings = vendor.calls.filter((call) => call.method === "GET" && call.path === "/v1/sandboxes");
+	assert.ok(listings.length >= 2 && listings.every((call) => call.query.namePrefix === "agentrun-box-build-"), "listed by the build VMs' name, every page");
+
+	const denied = maritimeOf({ answer: (method, url) => (method === "DELETE" && url.pathname.startsWith("/v1/sandboxes/") ? refuse(403, "forbidden", "Not allowed to delete this sandbox") : undefined) }, { onNote: (note) => notes.push(note) });
+	const leftover = denied.vendor.add({ name: "agentrun-box-build-0123456789ad", metadata: { "agentrun-box-build": IMAGE } });
+	leftover.createdAt = old;
+	assert.deepEqual(await denied.provider.prepareImage(), { ok: true, value: IMAGE });
+	assert.deepEqual(notes, [{ computer: leftover.id, note: `a box build's VM, made ${old}, was not deleted (DELETE /v1/sandboxes/${leftover.id} answered 403: forbidden: Not allowed to delete this sandbox): Maritime ends it at its time limit` }]);
 });
 
 test("create sends a size as Maritime's vcpu and memoryMib, a time limit of 24 h at most and 60 s at least, and refuses a request with no boot env before any call", async () => {
