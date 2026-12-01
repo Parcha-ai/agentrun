@@ -394,6 +394,9 @@ importers:
       '@parcha/agentrun-kernel':
         specifier: 0.1.0-beta.77
         version: link:../run-adapters
+      yaml:
+        specifier: 2.9.0
+        version: 2.9.0
     devDependencies:
       '@anthropic-ai/claude-agent-sdk':
         specifier: 0.3.286

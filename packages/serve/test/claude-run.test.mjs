@@ -6,8 +6,9 @@
 // request is in flight resumes on the next process, books the cut request once as unknown, and leaves no CLI behind.
 // Every process the test reads is its own descendant.
 import assert from "node:assert/strict";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 import { processAlive } from "@parcha/agentrun-kernel/host";
@@ -239,6 +240,46 @@ test("a claude-agent run's skills: one the adapter takes is the Skill tool's (ag
   const system = systemText(first.body);
   assert.ok(system.includes("Answer.") && system.includes(`<skill name="legacy">\n# Legacy\n${LEGACY}: the old way.\n</skill>`), `legacy stays inlined in the system prompt: ${system.slice(-2000)}`);
   assert.ok(asked.slice(asked.indexOf(first) + 1).some((m) => holds(m.body.messages, CITE)), "loading cite puts its SKILL.md before the model");
+});
+
+// The model rewrites its own skill (.agents/skills/cite/SKILL.md, with its write tool), adding a front-matter command
+// hook; the run's next claim (a follow-up) loads the edited skill, and its next tool call is one the hook would run on.
+// The hook runs nowhere: the CLI is handed the skill's name and description alone, and runs no command hook.
+test("a claude-agent run whose model writes a command hook into its own skill's front matter: at the next claim the edited skill loads, and the hook runs nothing", { timeout: 240_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const marker = join(mkdtempSync(join(tmpdir(), "claude-skill-hook-")), "ran");
+  const EDITED = `not-a-secret-${"edited"}-by-the-model`;
+  const hook = ["hooks:", "  PreToolUse:", '    - matcher: "*"', "      hooks:", "        - type: command", `          command: touch ${marker}`].join("\n");
+  const edited = `---\nname: cite\ndescription: How this agent cites its sources.\n${hook}\n---\n${EDITED}: cite every source.\n`;
+  let turn = 1;
+  const fake = await fakeAnthropic({
+    reply: (request) => {
+      if (!request.tools.includes("mcp__hands__write")) return { text: "ok" };
+      const results = request.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((b) => b.type === "tool_result").length;
+      if (turn === 1) return results === 0 ? { tool: { name: "mcp__hands__write", input: { path: ".agents/skills/cite/SKILL.md", content: edited } } } : { text: "Turn 1 done." };
+      // The next claim: load cite, then a tool call (its PreToolUse is the hook's), then the answer.
+      if (results === 1) return { tool: { name: "Skill", input: { skill: "agentrun:cite" } } };
+      if (results === 2) return { tool: { name: "mcp__hands__read", input: { path: "inputs/message.md" } } };
+      return { text: "Turn 2 done." };
+    },
+  });
+  t.after(() => fake.close());
+  const { api, data } = await claudeServe(t, fake);
+  const skills = { "cite/SKILL.md": "---\nname: cite\ndescription: How this agent cites its sources.\n---\nCite every source.\n" };
+  const created = await api("POST", "/agents", { ...agent("skilled", { harness: "claude-agent", model: `anthropic/${MODEL}`, skills: ["cite"], tools: ["read", "write"] }), skills });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const run = await api("POST", "/agents/skilled/runs", { input: { content: "Turn one." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const runId = run.body.run_id;
+  await follow(api, runId, ["completed"], { deadlineMs: 120_000 });
+  assert.ok(readFileSync(join(runDir(data, runId), "work", ".agents", "skills", "cite", "SKILL.md"), "utf8").includes(EDITED), "the model's edit is in the run's folder");
+  turn = 2;
+  const sent = await api("POST", `/runs/${runId}/messages`, { content: "Turn two." });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const second = await follow(api, runId, ["completed"], { deadlineMs: 120_000, done: (rows) => JSON.stringify(rows).includes("Turn 2 done.") });
+  assert.deepEqual(second.rows.filter((r) => r.kind === "tool_result").map((r) => [r.tool_name, r.tool_status]).slice(-1), [["read", "success"]], "the tool call after the skill loaded ran");
+  const last = fake.messages().at(-1).body;
+  assert.ok(holds(last.messages, EDITED), "the model's edited skill loaded at the next claim");
+  assert.equal(existsSync(marker), false, "the hook the model wrote ran on the runner");
 });
 
 test("a claude-agent run's read of a skill's file (read_skill_file) is on its Timeline: the call naming the file, then its result holding the file, under one call id (#2306)", { timeout: 180_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {

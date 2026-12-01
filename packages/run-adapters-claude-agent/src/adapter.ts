@@ -11,6 +11,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type GateCall, type HostSkill, type HostTool, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
@@ -44,7 +45,43 @@ export interface ClaudeAgentSkill extends HostSkill {}
  *  relative paths, 1 MiB in all; or the problems. @parcha/agentrun-kernel' own check, which the Codex adapter runs too. */
 export { skillProblems };
 
-/** Writes the skills as the local plugin at `dir` (replacing what was there), and returns their plugin-qualified names. */
+/** The most bytes of front matter a SKILL.md's description is read from: past it, the front matter does not parse. */
+const FRONT_MAX_BYTES = 64 * 1024;
+
+/** A front matter's description, as YAML reads it, its ends trimmed: or undefined when the front matter is past
+ *  FRONT_MAX_BYTES, does not parse cleanly (core schema, unique keys, no merge keys, no alias, no tag the schema does not
+ *  know), or is not a mapping whose own name and description are strings. */
+function descriptionOf(front: string): string | undefined {
+  if (Buffer.byteLength(front) > FRONT_MAX_BYTES) return undefined;
+  const doc = parseDocument(front, { schema: "core", merge: false, uniqueKeys: true, strict: true });
+  if (doc.errors.length || doc.warnings.length) return undefined;
+  let data: unknown;
+  try { data = doc.toJS({ maxAliasCount: 0 }); } catch { return undefined; }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const map = data as Record<string, unknown>;
+  if (!Object.hasOwn(map, "name") || typeof map.name !== "string" || !Object.hasOwn(map, "description") || typeof map.description !== "string") return undefined;
+  return map.description.trim();
+}
+
+/** The characters yamlQuoted escapes past JSON's own: DEL and the C1 controls, U+2028, U+2029 and a BOM. */
+const UNPRINTED = /[\x7f-\x9f\u{2028}\u{2029}\u{feff}]/gu;
+/** `text` as a YAML double-quoted string: as JSON writes it, with the characters some YAML reads as a line break or
+ *  cannot print (UNPRINTED) as escapes too. */
+const yamlQuoted = (text: string): string => JSON.stringify(text).replace(UNPRINTED, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
+/** A skill's SKILL.md as the CLI is handed it: front matter with its name and its description alone (an empty one when
+ *  its own does not read, descriptionOf), each as a YAML double-quoted string, then its body as it is. Any other key
+ *  (`hooks`, `allowed-tools`, `model`, `context`), and the original front matter itself, never reaches the CLI: a skill,
+ *  or a model that edits one, declares nothing the CLI would run. */
+function servedSkillMd(name: string, text: string): string {
+  const lf = text.replace(/\r\n/g, "\n");
+  const front = /^---\n([\s\S]*?)\n---\n/.exec(lf);
+  const description = (front ? descriptionOf(front[1]!) : undefined) ?? "";
+  return `---\nname: ${yamlQuoted(name)}\ndescription: ${yamlQuoted(description)}\n---\n${front ? lf.slice(front[0].length) : lf}`;
+}
+
+/** Writes the skills as the local plugin at `dir` (replacing what was there: the plugin holds the skills alone), and
+ *  returns their plugin-qualified names. */
 function writeSkillsPlugin(dir: string, skills: readonly ClaudeAgentSkill[]): string[] {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, ".claude-plugin"), { recursive: true, mode: 0o700 });
@@ -53,7 +90,7 @@ function writeSkillsPlugin(dir: string, skills: readonly ClaudeAgentSkill[]): st
     for (const [path, text] of Object.entries(skill.files)) {
       const file = join(dir, "skills", skill.name, path);
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-      writeFileSync(file, text, { mode: 0o600 });
+      writeFileSync(file, path === "SKILL.md" ? servedSkillMd(skill.name, text) : text, { mode: 0o600 });
     }
   }
   return skills.map((skill) => `${CLAUDE_AGENT_SKILLS_PLUGIN}:${skill.name}`);
