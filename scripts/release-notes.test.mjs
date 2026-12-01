@@ -316,3 +316,31 @@ test('the command reads the package changelogs under --changelog-root and opens 
   assert.match(notes, /\): A server that serves others drops opencode by default\. Setting `AGENTRUN_SERVE_HARNESSES` restores it\.\n\n\*\*Breaking:\*\*\n\n- The root has this one already\.\n/);
   assert.ok(!(await run([])).includes('by package'), 'without --changelog-root the notes are the root section alone');
 });
+
+test('an entry\'s markers count wherever the entry holds them: a curated root entry with its marker under its first paragraph still keeps the fragment out of the block', () => {
+  const curated = rootChangelog.replace('- The root has this one already. <!-- changes/root-has-it.md -->', '- The root says it in its own words.\n  - Upgrading: nothing to do.\n    <!-- changes/root-has-it.md --> <!-- changes/serve-harnesses.md -->');
+  assert.equal(packageBreaking({ packages, root: curated, version: '0.1.0-beta.79', tag: 'v0.1.0-beta.79', repository: 'o/r' }),
+    `**Breaking, by package:**\n\n- [\`@parcha/pi-browser\`](${at('pi-browser')}), [\`@parcha/agentrun-serve\`](${at('serve')}): Downloads go through the run's Workspace.`);
+  assert.deepEqual(breakingEntries('## 1.0.0\n\n**Breaking:**\n\n- Words.\n  - Detail.\n  <!-- changes/a.md -->\n- Next. <!-- changes/b.md -->\n', '1.0.0'), [{ text: 'Words.', markers: ['a.md'] }, { text: 'Next.', markers: ['b.md'] }]);
+});
+
+test('an entry that tells two fragments joins every entry of either: one fragment is never split over two entries', () => {
+  const section = bullets => `## 1.0.0\n\n**Breaking:**\n\n${bullets}\n`;
+  const block = packageBreaking({ packages: [
+    { directory: 'a', name: 'a', text: section('- Fragment A. <!-- changes/a.md -->') },
+    { directory: 'b', name: 'b', text: section('- Fragment B. <!-- changes/b.md -->') },
+    { directory: 'c', name: 'c', text: section('- A and B, told together. <!-- changes/a.md --> <!-- changes/b.md -->') },
+  ], root: '## 1.0.0\n\n- Other.\n', version: '1.0.0', tag: 'v1.0.0', repository: 'o/r' });
+  const link = directory => `[\`${directory}\`](${at(directory, 'v1.0.0')})`;
+  assert.equal(block, `**Breaking, by package:**\n\n- ${link('a')}, ${link('b')}, ${link('c')}: Fragment A.`);
+});
+
+test('an entry the tag still carries as a fragment, folded at the tag after the release pull request\'s fold, links its fragment at the tag: the package changelog there does not hold it', () => {
+  const block = packageBreaking({ packages, root: rootChangelog, version: '0.1.0-beta.79', tag: 'v0.1.0-beta.79', repository: 'o/r', late: new Set(['serve-harnesses.md']) });
+  assert.equal(block, [
+    '**Breaking, by package:**',
+    '',
+    `- [\`@parcha/pi-browser\`](${at('pi-browser')}), [\`@parcha/agentrun-serve\`](${at('serve')}): Downloads go through the run's Workspace.`,
+    '- [`@parcha/agentrun-serve`](https://github.com/o/r/blob/v0.1.0-beta.79/changes/serve-harnesses.md): A server that serves others drops opencode by default. Setting `AGENTRUN_SERVE_HARNESSES` restores it.',
+  ].join('\n'));
+});

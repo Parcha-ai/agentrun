@@ -34,20 +34,28 @@ export function changelogSection(text, version) {
   return section;
 }
 
-/** The top-level bullets of `lines`, each `{ text, markers }`: the bullet's first paragraph on one line, markers taken out, and the
- *  fragment markers it carried. A nested bullet, a later paragraph and a block heading are not part of it. */
+/** The top-level bullets of `lines`, each `{ text, markers }`: the bullet's first paragraph on one line with the markers taken out, and
+ *  the fragment markers its entry carries anywhere, nested lines included (a curated entry may keep them there). A nested bullet and a
+ *  later paragraph are not part of the text; a block heading ends the entry. */
 function topLevelBullets(lines) {
   const bullets = [];
-  let open;
+  let bullet;
+  let open = false;
   for (const line of lines) {
-    if (/^[-*+]\s/.test(line)) bullets.push(open = [line.replace(/^[-*+]\s+/, '')]);
-    else if (!line.trim() || /^\s*(?:[-*+]|\d+[.)])\s/.test(line) || blockLabel.test(line)) open = undefined;
-    else open?.push(line);
+    if (/^[-*+]\s/.test(line)) {
+      bullets.push(bullet = { shown: [line.replace(/^[-*+]\s+/, '')], all: [line] });
+      open = true;
+    } else if (blockLabel.test(line)) bullet = undefined;
+    else if (bullet) {
+      bullet.all.push(line);
+      if (!line.trim() || /^\s*(?:[-*+]|\d+[.)])\s/.test(line)) open = false;
+      else if (open) bullet.shown.push(line);
+    }
   }
-  return bullets.map(parts => {
-    const text = parts.join('\n');
-    return { text: withoutMarkers(text).split('\n').map(part => part.trim()).filter(Boolean).join(' '), markers: markersIn(text) };
-  });
+  return bullets.map(({ shown, all }) => ({
+    text: withoutMarkers(shown.join('\n')).split('\n').map(part => part.trim()).filter(Boolean).join(' '),
+    markers: markersIn(all.join('\n')),
+  }));
 }
 
 /** The entries of the **Breaking:** list in `version`'s section of a changelog's text (`topLevelBullets`); none when the section or the
@@ -63,11 +71,14 @@ export function breakingEntries(text, version) {
 
 /**
  * The notes' opening block: every package changelog's Breaking entries for `version` (`breakingEntries`), each led by the packages it
- * is breaking in, linked to their CHANGELOG.md at the tag, where the entry's details are. An entry the root section holds already (a
- * marker of its, or its words) is left to the root section, which keeps its own Breaking list as written. Entries that share a marker
- * or their words (one fragment naming two packages) are one entry. `packages` is `[{ directory, name, text }]`; '' when nothing is left.
+ * is breaking in, linked to their CHANGELOG.md at the tag, where the entry's details are. An entry whose fragment is in `late` (still in
+ * changes/ at the tag: it merged after the release pull request's fold, and the publish job folded it uncommitted) links that fragment
+ * at the tag instead, since the tag's CHANGELOG.md does not hold it. An entry the root section holds already (a marker of its, or its
+ * words) is left to the root section, which keeps its own Breaking list as written. Entries that share a marker or their words (one
+ * fragment naming two packages) are one entry, and an entry that tells two fragments joins the entries of both. `packages` is
+ * `[{ directory, name, text }]`; '' when nothing is left.
  */
-export function packageBreaking({ packages, root, version, tag, repository }) {
+export function packageBreaking({ packages, root, version, tag, repository, late = new Set() }) {
   const inRoot = topLevelBullets(sectionLines(root, version) ?? []);
   const rootMarkers = new Set(inRoot.flatMap(bullet => bullet.markers));
   const rootWords = new Set(inRoot.map(bullet => bullet.text));
@@ -76,17 +87,34 @@ export function packageBreaking({ packages, root, version, tag, repository }) {
   for (const changelog of packages) {
     for (const entry of breakingEntries(changelog.text, version)) {
       if (rootWords.has(entry.text) || entry.markers.some(marker => rootMarkers.has(marker))) continue;
-      const known = entries.find(other => same(other, entry));
-      if (!known) entries.push({ ...entry, packages: [changelog] });
-      else {
-        known.markers.push(...entry.markers);
-        if (!known.packages.includes(changelog)) known.packages.push(changelog);
+      const [into, ...joined] = entries.filter(other => same(other, entry));
+      if (!into) {
+        entries.push({ ...entry, packages: [changelog] });
+        continue;
       }
+      for (const other of [...joined, { ...entry, packages: [changelog] }]) {
+        into.markers.push(...other.markers);
+        into.packages.push(...other.packages.filter(one => !into.packages.includes(one)));
+        if (entries.includes(other)) entries.splice(entries.indexOf(other), 1);
+      }
+      into.packages.sort((a, b) => packages.indexOf(a) - packages.indexOf(b));
     }
   }
   if (!entries.length) return '';
-  const link = ({ directory, name }) => `[\`${name}\`](https://github.com/${repository}/blob/${tag}/packages/${directory}/CHANGELOG.md)`;
-  return ['**Breaking, by package:**', '', ...entries.map(entry => `- ${entry.packages.map(link).join(', ')}: ${entry.text}`)].join('\n');
+  const base = `https://github.com/${repository}/blob/${tag}`;
+  const line = ({ text, markers, packages: names }) => {
+    const fragment = markers.find(marker => late.has(marker));
+    const link = ({ directory, name }) => `[\`${name}\`](${fragment ? `${base}/changes/${fragment}` : `${base}/packages/${directory}/CHANGELOG.md`})`;
+    return `- ${names.map(link).join(', ')}: ${text}`;
+  };
+  return ['**Breaking, by package:**', '', ...entries.map(line)].join('\n');
+}
+
+/** The fragments the checkout at `checkout` still has in changes/: at a release tag, the ones that merged after its release pull request's
+ *  fold (`packageBreaking`'s `late`). */
+export function lateFragments(checkout = resolve(dirname(fileURLToPath(import.meta.url)), '..')) {
+  const folder = join(checkout, 'changes');
+  return new Set(existsSync(folder) ? readdirSync(folder).filter(file => file.endsWith('.md') && file !== 'README.md') : []);
 }
 
 /** The package changelogs under `changelogRoot` (`packages/<directory>/CHANGELOG.md`, as the release-changelog artifact lays them out),
@@ -151,7 +179,7 @@ if (isMain(import.meta)) {
     const root = readFileSync(option('--changelog'), 'utf8');
     const section = changelogSection(root, versions.version);
     const changelogRoot = option('--changelog-root');
-    const breaking = changelogRoot ? packageBreaking({ packages: packageChangelogs(changelogRoot), root, version: versions.version, tag, repository }) : '';
+    const breaking = changelogRoot ? packageBreaking({ packages: packageChangelogs(changelogRoot), root, version: versions.version, tag, repository, late: lateFragments() }) : '';
     const install = installLines({ ...versions, image: option('--image'), platforms: (option('--platforms') ?? '').split(',').filter(Boolean), chart: option('--chart') });
     writeFileSync(option('--out'), releaseNotes({ breaking, section, install, tag, repository }));
     console.log(`Wrote the notes of ${tag}: ${breaking ? `${breaking.split('\n').length - 2} package Breaking entries, ` : ''}its CHANGELOG.md section (${section.split('\n').length} lines) and the install lines.`);
