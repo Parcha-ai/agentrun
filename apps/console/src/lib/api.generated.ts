@@ -151,6 +151,14 @@ export interface components {
     features: components["Features"];
     regions: components["Region"][];
     limits: components["Limits"];
+    hosted?: boolean;
+    deployments?: boolean;
+    sign_in?: {
+      device: {
+        metadata: string;
+        scope: string;
+      };
+    };
     budgets: {
       limits: boolean;
     };

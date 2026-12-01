@@ -4800,6 +4800,25 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, as a create (POST /agents) or a commit (PUT .../definition) answers it, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
+    // hostedcaps/1: what a hosted backend's answer carries beside the contract's fields, declared here so a client
+    // generated from this document reads it and the answer meets its schema. This server sends none of them.
+    hosted: { type: "boolean", description: "True on AgentRun cloud, the hosted API. This server sends none.", "x-agentrun-serve": "hostedcaps/1" },
+    deployments: { type: "boolean", description: "True on a backend that deploys agents for its users (AgentRun cloud). This server sends none.", "x-agentrun-serve": "hostedcaps/1" },
+    sign_in: {
+      type: "object", additionalProperties: false, required: ["device"],
+      properties: {
+        device: {
+          type: "object", additionalProperties: false, required: ["metadata", "scope"],
+          properties: {
+            metadata: { type: "string", format: "uri", description: "The device sign-in metadata's URL, on the backend's own origin: its client_id, device authorization and token endpoints." },
+            scope: { type: "string", maxLength: 1024, description: "The OAuth scopes to ask for, space-separated: the ones the backend grants a device sign-in. The CLI asks for exactly these." },
+          },
+          description: "Device sign-in (RFC 8628): a key bound to the workspace the person approves.",
+        },
+      },
+      description: "How a client signs in to a hosted backend: `agentrun login --to cloud` reads it, and takes no other sign-in. This server sends none: its token is the one it writes to its data directory.",
+      "x-agentrun-serve": "hostedcaps/1",
+    },
     budgets: {
       type: "object", additionalProperties: false, required: ["limits"],
       properties: { limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}). False: it takes, keeps, shows and raises them, and enforces only the cap they add up to, so a caller that needs each budget held sends none." } },
