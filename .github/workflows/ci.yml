@@ -174,7 +174,7 @@ jobs:
         id: codex-pins
         uses: ./.github/actions/changed-paths
         with:
-          paths: packages/run-adapters-codex/src/versions.ts packages/run-adapters-codex/src/binary.ts scripts/check-codex-pins.mjs
+          paths: packages/run-adapters-codex/src/versions.ts packages/run-adapters-codex/src/binary.ts scripts/check-codex-pins.mjs scripts/check-codex-pins.test.mjs scripts/is-main.mjs
           what: Codex pin
       - name: The Codex pins are the published packages' builds, on every platform
         if: matrix.shard == 'checks' && steps.codex-pins.outputs.run == 'true'
