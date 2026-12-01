@@ -4330,13 +4330,14 @@ operator's MCP origins (`AGENTRUN_API_ONLY_MCP_ORIGINS`), any other `404` before
 (`/oauth/start`) and the Composio triggers' routes stay unscoped.
 
 A launch disk (`archil_disk` on a run's start) belongs to the first workspace whose run names it: the server keeps that
-binding, once a disk Archil has passes its check and before the run is made, and a run of any other workspace that names
-it reads it as a disk Archil does not have (`422` at `archil_disk.disk_id`, in those words, never naming the
-workspace that has it), before any run is made or mount credential minted. A run's mount credential is minted on the
-whole disk, so two workspaces on one disk would reach each other's folders, and one's delete of the disk would take the
-other's. Of two workspaces naming a disk at once, one binds it. A run in a workspace names no agent's own disk
-(`GET /agents/{id}/archil`) outside its workspace either, in the same words; its own agent's disk binds nothing. A
-request with no header keeps the reach it has over every workspace's rows: it names any disk and binds none.
+binding, once a disk Archil has passes its check and before the run is made, and every other caller that names it, a
+run of another workspace or a request with no header, reads it as a disk Archil does not have (`422` at
+`archil_disk.disk_id`, in those words, never naming the workspace that has it), before any run is made or mount
+credential minted. A run's mount credential is minted on the whole disk, so two callers on one disk would reach each
+other's folders, and one's delete of the disk would take the other's. Of two workspaces naming a disk at once, one binds
+it. A request with no header has no workspace to bind: it names a disk no workspace has bound, as before, and binds
+none. A run in a workspace names no agent's own disk (`GET /agents/{id}/archil`) outside its workspace either, in the
+same words; an agent's own disk binds nothing.
 
 A computer paired with the server is the operator's own machine, never a workspace's. An agent create or definition edit
 in a workspace that names one as its computer's provider (or its place's box) is `422` at `definition.computer` (or

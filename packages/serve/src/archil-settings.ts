@@ -215,12 +215,18 @@ export const launchDiskKey = (diskId: string): string => `${ARCHIL_SETTINGS_KEY}
 
 /** Binds launch disk `diskId` to `workspace`, the workspace of the run that names it, unless a workspace has it already,
  *  in one write (the first writer wins a race): true when the disk is `workspace`'s after, false when it is another's.
- *  The row is `{ workspace }` under launchDiskKey. A disk once bound stays bound: a run's
- *  mount credential is minted disk-wide, so a second workspace on it would reach the first's folders, and the first's
- *  delete of the disk would take the second's. */
+ *  The row is `{ workspace }` under launchDiskKey. A disk once bound stays bound, and is refused to every other caller,
+ *  a request with no workspace too: a run's mount credential is minted disk-wide, so another run on it would reach the
+ *  workspace's folders, and a delete of the disk for one would take the other's. */
 export async function bindLaunchDisk(store: { settings: Pick<Settings, "putIfAbsent"> }, diskId: string, workspace: string): Promise<boolean> {
   const kept = await store.settings.putIfAbsent(launchDiskKey(diskId), { workspace });
   return (kept as { workspace?: unknown } | null)?.workspace === workspace;
+}
+
+/** Whether no workspace has bound launch disk `diskId` (bindLaunchDisk): only then does a request with no workspace name
+ *  it, since a bound disk is its workspace's alone. */
+export async function launchDiskFree(store: { settings: Pick<Settings, "get"> }, diskId: string): Promise<boolean> {
+  return (await store.settings.get(launchDiskKey(diskId))) === undefined;
 }
 
 /** Forgets agent `agentId`'s disk `diskId`, only while the agent's stored disk is still that one: its next run that uses

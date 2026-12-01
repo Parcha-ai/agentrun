@@ -18,12 +18,12 @@
 //                                     forgotten, with no live run of any agent on it; a disk a launch named is a
 //                                     customer's and never touched here
 // And a launch's archil_disk is read here once before its run is made (checkLaunchDisk), and bound to the workspace of
-// the first scoped run that names it.
+// the first scoped run that names it: refused from then on to every other caller, a request with no workspace too.
 // While the server's environment sets the settings (ARCHIL_SETTINGS_ENV), PUT and DELETE /v2/workspace/archil are 409
 // key_set_by_server: they are changed where the server is started, as a tool key its launcher sets is, never saved here
 // to no effect.
 // archilRoute holds the routes' rules, so serve's dispatch only calls it and sends the answer, or the ApiError's status.
-import { agentDiskOf, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, bindLaunchDisk, clearArchilSettings, forgetAgentDisk, loadArchilSettings, s3UrlFromOf, saveArchilSettings, storeAgentDisk } from "./archil-settings.js";
+import { agentDiskOf, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, bindLaunchDisk, clearArchilSettings, forgetAgentDisk, launchDiskFree, loadArchilSettings, s3UrlFromOf, saveArchilSettings, storeAgentDisk } from "./archil-settings.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
@@ -256,10 +256,12 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   /** A launch's `archil_disk`, read once at Archil before the run is made (run-disk.ts launchDiskProblem): a disk that is
    *  not there, or not in the key's region, is 422 at `archil_disk.disk_id` in words naming the region; Mode 1, or no key,
    *  is 422 at `archil_disk`; Archil not reached (or refusing the key) is 503. The claim reads it again, for a disk
-   *  removed in between. `unseen`: the caller may not name it (another workspace's agent's own disk). `workspace`: the
-   *  scoped request's, which a disk Archil has is bound to here (bindLaunchDisk) unless another workspace has it, and
-   *  then it is unseen too; this is before the run is made, so before any mount credential is minted on it. */
-  async function checkLaunchDisk(diskId: string, { signal, unseen = false, workspace }: { readonly signal?: AbortSignal; readonly unseen?: boolean; readonly workspace?: string } = {}): Promise<void> {
+   *  removed in between. `unseen`: the caller may not name it (another workspace's agent's own disk). `launch`: the disk
+   *  is no agent's, so it is a launch disk, bound to a workspace (bindLaunchDisk): a disk Archil has is bound here to the
+   *  scoped request's `workspace` unless another workspace has it, and a request with no workspace binds none and names
+   *  only one no workspace has; any other is unseen too. This is before the run is made, so before any mount credential
+   *  is minted on it. */
+  async function checkLaunchDisk(diskId: string, { signal, unseen = false, launch }: { readonly signal?: AbortSignal; readonly unseen?: boolean; readonly launch?: { readonly workspace: string | undefined } } = {}): Promise<void> {
     const settings = await loadArchilSettings(store, env);
     if (settings === undefined) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps run folders on its own disk (Mode 1): a run names an Archil disk only in Archil mode (PUT /v2/workspace/archil).", fix: "Remove archil_disk." }]);
     const key = await keyOr("input_invalid", "This server's Archil key can't be read to check the run's disk");
@@ -271,8 +273,10 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       throw new ApiError("unavailable", `Archil could not be asked about the disk ${diskId}: ${describe(error).split(key).join("[the key]")}`);
     }
     // A disk the caller may not name reads as one Archil does not have, asked all the same, so neither the words nor the
-    // wait tell it from a missing one. So does a disk another workspace's run named first: the words never name it.
-    if (unseen || (problem === undefined && workspace !== undefined && !(await bindLaunchDisk(store, diskId, workspace)))) problem = noDiskWords(diskId, on.region);
+    // wait tell it from a missing one. So does a launch disk a workspace's run named first, to every other caller: the
+    // words never name that workspace.
+    const ours = async ({ workspace }: { readonly workspace: string | undefined }) => (workspace === undefined ? launchDiskFree(store, diskId) : bindLaunchDisk(store, diskId, workspace));
+    if (unseen || (problem === undefined && launch !== undefined && !(await ours(launch)))) problem = noDiskWords(diskId, on.region);
     if (problem !== undefined) throw invalid([{ field: "archil_disk.disk_id", reason: "not_an_option", message: problem }]);
   }
 
