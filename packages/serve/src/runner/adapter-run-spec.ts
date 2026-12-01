@@ -50,6 +50,7 @@ import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
 import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
 import { promptOf, readsFiles } from "../skills.js";
+import { serverIdOf } from "../workspace/agent-computer.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { withoutKindSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
@@ -979,7 +980,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // An agent whose computer is a browser the claim started gets the browser tool on that one session (tools.ts).
   const claimBrowser = computer.computer?.kind === "browser" ? computer.computer.browser : undefined;
   const liveAt = await claimLiveAt(deps, claim.runId);
-  const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : {}) };
+  const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, identity: { server: await serverIdOf(deps.store), startedAt: runRow.startedAt }, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : {}) };
   gate.askedOn(host);
 
   // The run's tools. The hands (read/write/edit/bash and the background tools) are the kernel registry's over the run's
@@ -1411,6 +1412,8 @@ export function buildToolHost(opts: {
   readonly root: string;
   readonly workspace: Workspace;
   readonly claim: Claim;
+  /** Whose run the claim is (ToolHost.identity): this server's id and the run row's start. */
+  readonly identity: NonNullable<ToolHost["identity"]>;
   readonly env: NodeJS.ProcessEnv;
   readonly run: AdapterRun;
   readonly store: Store & LiveViewerStore;
@@ -1455,6 +1458,7 @@ export function buildToolHost(opts: {
     ...(run.rowSummaryOn ? { rowSummaryOn: run.rowSummaryOn } : {}),
     store: opts.store,
     claim,
+    identity: opts.identity,
     ...(opts.sealKey ? { sealKey: opts.sealKey } : {}),
     // The run's one ledger, as the adapter loop made it over the run's sessions and handed it on the AdapterRun: the
     // browser holds and settles its calls here (host.ledger.paid), never on this process's own spend, and a refusal at the

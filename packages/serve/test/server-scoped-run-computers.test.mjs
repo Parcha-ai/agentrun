@@ -260,6 +260,8 @@ test("a run made again under a freed id: the old run's computer left at a later 
 
 test("a run made again under a freed id: while the new run is claimed, the computer janitor leaves the old run's leftover until its deadline, then ends it, and leaves the new run's", async (t) => {
   const { a, vendor, clock, madeOld } = await remade(t);
+  // The new run's claims come a skew's length later, so its own computers' deadlines fall after the old one's and the skew.
+  clock.now += SKEW_MS;
   const { one, two, madeTwo } = await claimsOneAndTwo(a, vendor, clock);
   // A claim that holds the run past the old computer's deadline: a claim's own epoch's computer is never swept, and the
   // old one's epoch (10) is above it.

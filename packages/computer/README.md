@@ -1261,6 +1261,9 @@ as a caller's labels, with no code of its own: Docker writes them with `--label`
 - A provider that keeps only a hash of the run (Orgo's names) keeps `runHashOf(run, server?, start?)`: of the run, with
   its server's id and its start where the computer carries them, so a listing by the run, the server and the start is
   read from the name, and a listing with no run to match gives the hash as `agentrun.run.hash` (`RUN_HASH_LABEL`).
+  Render's sandbox names carry the same hash beside the run's labels file: a listing by the run and a server leaves
+  another server's sandbox of the run id out by its name, never reading its file (the guest's root may rewrite it),
+  and a file whose run, server or start is not its name's is not read.
 - An agent's persistent computer attached or released under a claim (`ComputerClaim`, `{ run, epoch, start? }`) is
   fenced only by a claim of the same run and start at a higher epoch: a hold of an earlier run of the id never fences.
 - `epochOf(labels)` reads a computer's epoch: decimal digits with no sign, leading zero or space, up to 2^53 - 1. A
@@ -1272,9 +1275,10 @@ as a caller's labels, with no code of its own: Docker writes them with `--label`
   the run's label and to every one of `labels` again, so a computer of another run, of another server's run of the
   same id, or of an earlier run of the id, is never touched (nor counted as a later claim's), whatever `list` gives. It
   returns `{ released, kept, unproven }`.
-- `releaseUnheld(provider, run, epoch, held, { signal? })` is the claim's own sweep, for when it lets the run go: it
-  lists the run's computers by `agentrun.run` and deletes each of this epoch that `held(info)` refuses, keeping every
-  one of another epoch, another run, or the agent's tenure. A browser one create of a request made and then lost, kept
+- `releaseUnheld(provider, run, epoch, held, { signal?, labels? })` is the claim's own sweep, for when it lets the run
+  go: it lists the run's computers by `agentrun.run` (and by each of `labels`, held to every one again as
+  `releaseOlder` does) and deletes each of this epoch that `held(info)` refuses, keeping every one of another epoch,
+  another run, another server's run of the id or an earlier run of it, or the agent's tenure. A browser one create of a request made and then lost, kept
   by its recovery, is one: nothing holds it, and the vendor alone would end it. It returns
   `{ released, held, failed }`, each released computer with its labels and, when the listing gives it, `createdAt`,
   from which its time is charged; a release that fails is named in `failed` and the rest go on. Its options may carry

@@ -139,6 +139,14 @@ export interface ReleaseOlderOptions extends CallContext {
 	labels?: Record<string, string>;
 }
 
+/** The labels a listing of `run`'s computers asks: the run's first (a vendor that filters by one label lists by it,
+ *  Browserbase's first queryable one), then `also`'s, never another run's. */
+function runFilter(run: string, also: Record<string, string>): Record<string, string> {
+	const filter: Record<string, string> = { [RUN_LABEL]: run, ...also };
+	filter[RUN_LABEL] = run;
+	return filter;
+}
+
 export interface ReleasedOlder {
 	/** The run's computers deleted: each with a lower epoch, and each that carries no epoch it can read. */
 	released: ComputerRef[];
@@ -173,7 +181,7 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	if (problem !== undefined) return fail("invalid", problem);
 	const what = `the release of run ${JSON.stringify(run)}'s computers below epoch ${epoch}`;
 	if (signal?.aborted) return fail("aborted", `${what} was aborted before it began`);
-	const listed = await provider.list({ ...also, [RUN_LABEL]: run }, { signal });
+	const listed = await provider.list(runFilter(run, also), { signal });
 	if (!listed.ok) return failAs(listed.error, `could not list run ${JSON.stringify(run)}'s computers: ${listed.error.message}`);
 
 	const { persistence } = provider.capabilities();
@@ -247,7 +255,9 @@ export interface ReleasedUnheld {
  * its lifetime otherwise: the janitor's sweep refuses such a provider, and releaseOlder takes only lower epochs.
  *
  * It lists by the run's label and holds each listed computer to it, as releaseOlder does: a computer of another run is
- * never touched, whatever list gives. A computer of another epoch is left (a lower one is the next claim's releaseOlder,
+ * never touched, whatever list gives. With `labels`, it lists by those too and holds each listed computer to every one
+ * of them, so a computer that lacks one (serve: another server's run of the same id, by its agentrun.server, or an
+ * earlier run of the id on this server, by its agentrun.run.start) is never released. A computer of another epoch is left (a lower one is the next claim's releaseOlder,
  * a higher one a later claim's own), and so is one whose epoch cannot be read, and an agent's computer (an owner label,
  * or an info marked owned, of a provider that declares persistence), which is never a run's to end. `held` is asked of
  * each computer of the run and epoch once the list has answered, so a host reads what it holds after the list: what it
@@ -257,17 +267,17 @@ export interface ReleasedUnheld {
  * released whatever the others did, so a host books each. A list that fails is the error. An aborted call starts no
  * further release; the result names what it released.
  */
-export async function releaseUnheld(provider: ComputerProvider, run: string, epoch: number, held: (info: ComputerInfo) => boolean | Promise<boolean>, { signal, releasing, released: told }: CallContext & UnheldHooks = {}): Promise<Result<ReleasedUnheld>> {
+export async function releaseUnheld(provider: ComputerProvider, run: string, epoch: number, held: (info: ComputerInfo) => boolean | Promise<boolean>, { signal, releasing, released: told, labels: also = {} }: CallContext & UnheldHooks & Pick<ReleaseOlderOptions, "labels"> = {}): Promise<Result<ReleasedUnheld>> {
 	const problem = runProblem(run) ?? epochProblem(epoch);
 	if (problem !== undefined) return fail("invalid", problem);
 	if (signal?.aborted) return fail("aborted", `the release of run ${JSON.stringify(run)}'s unheld computers was aborted before it began`);
-	const listed = await provider.list({ [RUN_LABEL]: run }, { signal });
+	const listed = await provider.list(runFilter(run, also), { signal });
 	if (!listed.ok) return failAs(listed.error, `could not list run ${JSON.stringify(run)}'s computers: ${listed.error.message}`);
 	const { persistence } = provider.capabilities();
 	const result: ReleasedUnheld = { released: [], held: [], failed: [] };
 	for (const info of listed.value) {
 		const { ref, labels } = info;
-		if (labels?.[RUN_LABEL] !== run) continue;
+		if (labels?.[RUN_LABEL] !== run || Object.entries(also).some(([key, value]) => labels[key] !== value)) continue;
 		const read = epochOf(labels);
 		if (!read.ok || read.value !== epoch || tenureOf(info, persistence).agent) continue;
 		if (await held(info)) {

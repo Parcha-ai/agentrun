@@ -12,11 +12,15 @@
 //   server lists that server's computers too, of runs whose ids may be this store's, and they are left to it; so is one
 //   with no server or start label (made before computers carried them), and one of an earlier run this store removed
 //   and made again under its id (another start), whose claims never hold it. The one exception, so that none is left
-//   with no janitor at all: a run's computer, of whichever server or none, whose deadline is readable and has passed, is
-//   ended (no run uses it any more: its own server's janitor would end it the same);
-// - never one a claim holds, at the computer's own epoch: whether a claim holds the run now is the store's to say
-//   (runs.heldAt), by its own clock, never this process's. A claim that ran out holds nothing, so a run a crashed runner
-//   left parked under its name still has its computer swept at the deadline;
+//   with no janitor at all: a run's computer, of whichever server or none, whose deadline is readable and has passed by
+//   more than the clocks' skew (DEADLINE_SKEW_MS, 15 minutes), is ended (no run uses it any more: its own server's
+//   janitor would end it the same). The deadline was set by its own server's clock: within the skew a claim there may
+//   hold it still;
+// - never one a claim of this store holds, at the computer's own epoch: whether a claim holds the run now is the store's
+//   to say (runs.heldAt), by its own clock, never this process's. A claim that ran out holds nothing, so a run a crashed
+//   runner left parked under its name still has its computer swept at the deadline. Another server's claims are not
+//   this store's to read: its computer, held or not, is ended by the exception above, once its deadline and the skew
+//   have passed;
 // - past its deadline, by the computer package's sweep (janitor.ts): the deadline label, or over the provider's cap; or
 //   its run is over (final in the store), whatever its deadline: the run's end lets go of every claim's computer
 //   (run-end-computers.ts), and this is for one a server that stopped before then left.
@@ -64,6 +68,17 @@ import { intervalWrites } from "./computer-intervals.js";
 
 /** How often the janitor sweeps after its first sweep at the runner's start. */
 export const JANITOR_EVERY_MS = 10 * 60_000;
+/**
+ * How far past its deadline another server's run computer, or one with no server label, must be before this server's
+ * janitor ends it (pastDeadline): 15 minutes. Its deadline label was written by its own server's clock and is read here
+ * by this one, and a claim of its own server may hold it until that server's clock reaches the deadline, so a clock
+ * running ahead here would end a held computer early. 15 minutes is three times Kerberos' default clock tolerance (5
+ * minutes), and above the 10 minutes of skew the red-team case drove; a host off by more than that is off NTP and fails
+ * other checks too. The cost: a computer whose own server is gone runs up to 15 minutes more past its deadline before
+ * another server ends it, beside the up to JANITOR_EVERY_MS (10 minutes) between sweeps. This server's own computers are
+ * held to their deadline alone, read by its own clock.
+ */
+export const DEADLINE_SKEW_MS = 15 * 60_000;
 /** The longest close() waits for a sweep it cut: a vendor call that ignores the cut is left to finish on its own. */
 export const JANITOR_CLOSE_MS = 5_000;
 /** The longest one provider's sweep may take: past it the sweep is cut and left, said as a timeout, and the next provider
@@ -150,21 +165,23 @@ async function runOf(store: JanitorDeps["store"], labels: ComputerInfo["labels"]
 type Ours = Parameters<typeof runOf>[2];
 
 /** Whether a listed computer is a run's computer (its run label, or its hash), whose deadline is readable and passed by
- *  `at`: the one rule a run's computer of another server (or of no server label) is ended by. A computer of no run is
- *  never ended so. */
+ *  more than the clocks' skew (DEADLINE_SKEW_MS) at `at`: the one rule a run's computer of another server (or of no
+ *  server label) is ended by, so a claim of its own server, whose clock may be behind this one, still holds it. A
+ *  computer of no run is never ended so. */
 const pastDeadline = (info: ComputerInfo, at: number): boolean => {
   const named = info.labels[RUN_LABEL];
   const hash = info.labels[RUN_HASH_LABEL];
   if (!(typeof named === "string" && named !== "") && !(typeof hash === "string" && hash !== "")) return false;
   const time = info.deadline instanceof Date ? info.deadline.getTime() : Number.NaN;
-  return !Number.isNaN(time) && time <= at;
+  return !Number.isNaN(time) && time + DEADLINE_SKEW_MS <= at;
 };
 
 /** Whether a listed computer is this server's and no claim holds it: its run (by its label beside this server's, or its
  *  hash with this server's id) is in this store, and no claim holds the run now (by the store's clock), or one holds it
  *  at a later epoch than the computer's. "over" for one of these whose run is over (final in the store): no claim of the
  *  run will use it again. A run's computer that is not so (another server's, one with no server label, or one whose run
- *  is no longer in this store) is ended only once its deadline, readable, has passed by `at`. An agent's own computer
+ *  is no longer in this store) is ended only once its deadline, readable, and the clocks' skew have passed by `at`
+ *  (pastDeadline). An agent's own computer
  *  (owned, or an owner label, readable or not) is this server's when its owner names `serverId`, whatever its run: the
  *  sweep's ownerGone then decides. */
 async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: Ours, serverId: string | undefined, at: number): Promise<boolean | "over"> {

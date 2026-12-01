@@ -699,7 +699,7 @@ test("prepareImage shares an import only between providers of one key: a wrong k
 
 test("a labels file its guest rewrote to another run or epoch than its name's is unread: a listing by run fails closed on it, naming it, and get answers the name's", async () => {
 	for (const [what, rewrite, said] of [
-		["another run", { "agentrun.run": "run-9" }, `run: the name's run hash "${runHash("run-1")}" is not the labels file's run "run-9"`],
+		["another run", { "agentrun.run": "run-9" }, `run: the name's run hash "${runHash("run-1")}" is not the labels file's run "run-9" (server nothing, start nothing)`],
 		["another epoch", { "agentrun.epoch": "7" }, `epoch: the name says "1", the labels file "7"`],
 	]) {
 		const render = fakeRender();

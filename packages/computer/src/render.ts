@@ -34,7 +34,7 @@ import { HostedProvider, type HostedOptions, type HostedTimeouts, mayHaveMade, N
 import { allPages, jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
 import { dateOf, isWhole } from "./hosted/values.js";
-import { EPOCH_LABEL, RUN_LABEL, runHash } from "./labels.js";
+import { EPOCH_LABEL, RUN_LABEL, RUN_START_LABEL, runHashOf, SERVER_LABEL } from "./labels.js";
 import type { CallContext, ComputerResources, ComputerSpec, Refusal } from "./provider.js";
 import { failFor, ok, type Result, vendorFail } from "./result.js";
 
@@ -130,14 +130,27 @@ const BUILD_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 /**
  * A computer's sandbox name: the adapter's name for it (computer-<12 hex>, computerNameFor), then -r<its run's hash>
  * and -e<its epoch> where its labels carry them, as Orgo's names do (orgo-names.ts): at most 57 characters of Render's 64
- * (S, sandboxPOST name). Only a sandbox named so is one of its computers.
+ * (S, sandboxPOST name). The run's hash is of its run with its server and its run's start where it carries them
+ * (runHashOf), so another server's sandbox of the same run id, or one of an earlier run of the id, is told apart by its
+ * name, which Render sets at create, never by its labels file, which the guest's root may rewrite. Only a sandbox named
+ * so is one of its computers.
  */
 const SANDBOX_NAME = /^(computer-[0-9a-f]{12})(?:-r([a-z2-7]{16}))?(?:-e(0|[1-9][0-9]{0,15}))?$/;
 
-/** The run's hash a sandbox of these labels is named with: "" for none. */
+/** The run's hash a sandbox of these labels is named with (runHashOf: its run's, with its server's and its run's start
+ *  where it carries them): "" for none. */
 function runPart(labels: Record<string, string>): string {
 	const run = labels[RUN_LABEL];
-	return typeof run === "string" && run !== "" ? runHash(run) : "";
+	return typeof run === "string" && run !== "" ? runHashOf(run, labels[SERVER_LABEL], labels[RUN_START_LABEL]) : "";
+}
+
+/** The server and start labels of `labels` that a name hashed with its run proves (runHashOf: a start only beside a
+ *  server): none where it asks no run. */
+function hashedWithRun(labels: Record<string, string>): Record<string, string> {
+	const server = labels[SERVER_LABEL];
+	if (labels[RUN_LABEL] === undefined || server === undefined) return {};
+	const start = labels[RUN_START_LABEL];
+	return { [SERVER_LABEL]: server, ...(start === undefined ? {} : { [RUN_START_LABEL]: start }) };
 }
 
 /** The epoch a sandbox of these labels is named with: "" for none, or one that is not a whole number. */
@@ -164,12 +177,13 @@ function wholeName(labels: Record<string, string>): string | undefined {
 }
 
 /**
- * Where a labels file says another run or epoch than its sandbox's name, why, in words; undefined where it agrees. The
- * name is Render's, set at create; the file is the guest's root's to rewrite, so one that disagrees is not read.
+ * Where a labels file says another run, server, run start or epoch than its sandbox's name, why, in words; undefined
+ * where it agrees. The name is Render's, set at create; the file is the guest's root's to rewrite, so one that disagrees
+ * is not read.
  */
 function misnamed(parts: NonNullable<ReturnType<typeof nameParts>>, file: Record<string, string>): string | undefined {
 	const found: string[] = [];
-	if ((parts.run ?? "") !== runPart(file)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(file[RUN_LABEL])}`);
+	if ((parts.run ?? "") !== runPart(file)) found.push(`run: the name's run hash ${show(parts.run)} is not the labels file's run ${show(file[RUN_LABEL])} (server ${show(file[SERVER_LABEL])}, start ${show(file[RUN_START_LABEL])})`);
 	if ((parts.epoch ?? "") !== epochPart(file)) found.push(`epoch: the name says ${show(parts.epoch)}, the labels file ${show(file[EPOCH_LABEL])}`);
 	return found.length === 0 ? undefined : found.join("; ");
 }
@@ -182,16 +196,17 @@ function nameParts(name: unknown): { computer: string; run?: string; epoch?: str
 }
 
 /**
- * Whether a sandbox so named can carry these labels: one of a name, a run or an epoch other than those asked can't, so
- * a listing never reads its guest, and a guest that can't answer refuses no listing it could not be in. A run's own
- * sandboxes always have its hash, so a hash another run shares (16 base32 letters, 80 bits) only adds a sandbox to be
- * read, whose file then says its run, or which fails the listing closed: it never leaves one of the run's out.
+ * Whether a sandbox so named can carry these labels: one of a name, a run (with the server and run start asked beside
+ * it: runPart) or an epoch other than those asked can't, so a listing never reads its guest, and a guest that can't
+ * answer refuses no listing it could not be in: another server's sandbox of the run id is left out of a listing by the
+ * run and this server before its file is read. A run's own sandboxes always have its hash, so a hash another run shares
+ * (16 base32 letters, 80 bits) only adds a sandbox to be read, whose file then says its run, or which fails the listing
+ * closed: it never leaves one of the run's out.
  */
 function mayCarry(parts: NonNullable<ReturnType<typeof nameParts>>, labels: Record<string, string>): boolean {
 	const name = labels[NAME_LABEL];
-	const run = labels[RUN_LABEL];
 	const epoch = labels[EPOCH_LABEL];
-	return (name === undefined || parts.computer === name) && (run === undefined || parts.run === runHash(run)) && (epoch === undefined || parts.epoch === epoch);
+	return (name === undefined || parts.computer === name) && (labels[RUN_LABEL] === undefined || parts.run === runPart(labels)) && (epoch === undefined || parts.epoch === epoch);
 }
 /** S, sandboxPlan: the sizes a sandbox takes, smallest first. */
 const PLANS = [
@@ -410,7 +425,8 @@ class RenderHost implements MachineHost {
 	 * A sandbox's labels: the ones this process knows, else its name's, else its labels file's, read once through runs/sync
 	 * and kept. `need`: a listing's labels; when the name's hold every one asked, no file is read. The name's are the
 	 * computer's and its name, and, for a listing by the whole name (wholeName), the run and epoch asked, which that name
-	 * is made of (the run by its 80-bit hash). A sandbox not named as a computer carries none; one not running, one
+	 * is made of (the run by its 80-bit hash, with the server and run start asked where they are in it: hashedWithRun). A
+	 * sandbox not named as a computer carries none; one not running, one
 	 * terminated from this process, or one with no file yet, its name's. A file whose run or epoch is not the name's
 	 * (misnamed) is not read: the guest's root rewrote it. The read is held to `end` (epoch ms, the call's own bound): one
 	 * that fails, disagrees with the name, or has no answer by then gives the name's, kept for nothing, so the next read
@@ -422,7 +438,7 @@ class RenderHost implements MachineHost {
 		if (parts === undefined) return { labels: {} };
 		const known = this.#labels.get(found.id);
 		if (known !== undefined) return { labels: known };
-		const own: Record<string, string> = { [COMPUTER_LABEL]: "1", [NAME_LABEL]: parts.computer, ...(whole && need ? { [RUN_LABEL]: need[RUN_LABEL] as string, [EPOCH_LABEL]: need[EPOCH_LABEL] as string } : {}) };
+		const own: Record<string, string> = { [COMPUTER_LABEL]: "1", [NAME_LABEL]: parts.computer, ...(whole && need ? { [RUN_LABEL]: need[RUN_LABEL] as string, ...hashedWithRun(need), [EPOCH_LABEL]: need[EPOCH_LABEL] as string } : {}) };
 		if ((need !== undefined && Object.keys(need).every((key) => key in own)) || found.status !== "running" || this.#ending.has(found.id)) return { labels: own };
 		const late = { labels: own, unread: `no answer within ${seconds(ctx.timeoutMs)}` };
 		const left = end - Date.now();
@@ -583,7 +599,9 @@ class RenderHost implements MachineHost {
 	 * first look after its POST do) asks Render for that name, and the name's labels hold all three, so no file is read;
 	 * any other is matched here, over every page (MAX_PAGES at most, then it fails): a create's first check and the
 	 * convergence that settles it, so a create reads the workspace's pages twice. Only sandboxes named as computers whose name may carry the
-	 * labels asked (mayCarry: the adapter's name, the run's hash and the epoch); a label asked that is not the name's is
+	 * labels asked (mayCarry: the adapter's name, the run's hash with the server and run start asked, and the epoch), so
+	 * another server's sandbox of the run id is never read by a listing by the run and this server; a label asked that is
+	 * not the name's is
 	 * read from each running one's labels file (#labelsOf), LABEL_READS at once, all within this call's own bound, and only
 	 * those that carry every label asked are answered. A file that can't be read by then fails the listing closed, once
 	 * every read has ended, naming each such sandbox and why: the listing can't tell whether it carries the labels asked,

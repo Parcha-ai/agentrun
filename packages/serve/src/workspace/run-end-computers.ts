@@ -5,7 +5,7 @@
 // lost runner's computer ran on to its deadline: a day on Docker, the vendor's own lifetime elsewhere, billed all along.
 // The runner calls this once a run it ended is final (runner.ts announceEnd), before it says the run ended: the run's
 // provider, by the agent's computer setting read as the claim reads it (settingOf), lists the run's computers by its
-// label, this server's and the run's start (a browser's sessions by the run's alone, as the claim labels them), and each
+// label, this server's and the run's start (a browser's sessions too, as the claim labels them), and each
 // one at or below the ending claim's epoch is deleted (the computer package's releaseOlder). Another server's run of the
 // same id is never touched, nor an earlier run of the id on this server (removed, then made again): a computer of its
 // left at a later epoch neither fences this end nor goes here, and the janitor ends it at its deadline.
@@ -178,9 +178,8 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
   /** The remove of a kept row's Archil mount credential, its ttl judged on the store's clock. */
   const revokeMount = deps.env !== undefined ? keptMountRevoke({ settings: store.settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock()) : undefined;
   /** The provider the run's computers are on, by the agent's setting, and the labels beside the run's they carry (this
-   *  server's and the run's start, SERVER_LABEL and RUN_START_LABEL; none for a browser's sessions); undefined where none
-   *  of them is this end's to let go (none,
-   *  the agent's own, a paired computer, --faux's). */
+   *  server's and the run's start, SERVER_LABEL and RUN_START_LABEL, a browser's sessions as well); undefined where none
+   *  of them is this end's to let go (none, the agent's own, a paired computer, --faux's). */
   const providerOf = async (runId: string, epoch: number): Promise<{ readonly provider: ComputerProvider; readonly labels: Record<string, string> } | undefined> => {
     const run = await store.runs.get(runId);
     if (!run) return undefined;
@@ -196,7 +195,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: { readonly r
     const keys = await providerKeys(computers.kinds, computers.keyOf ?? (async () => undefined))(entry.id);
     const options = providerOptions(entry.id, keys, computers.settings ?? {}, computers.keyTable ?? KEY_TABLE);
     if (!options.ok) throw new NoProviderHere(options.error.message);
-    const labels: Record<string, string> = setting.kind === "browser" ? {} : { [SERVER_LABEL]: await serverIdOf(store), [RUN_START_LABEL]: String(run.startedAt) };
+    const labels: Record<string, string> = { [SERVER_LABEL]: await serverIdOf(store), [RUN_START_LABEL]: String(run.startedAt) };
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
     return { provider: endingDeletes(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, writes), labels };
   };

@@ -145,6 +145,10 @@ export type ToolHost = {
   /** The claim this run is held under: the live-viewer rows are written under it (its epoch fences them), and the run's
    *  saved sign-in is read and its hand kept under it. Present, the run is on the runner: never the process's own pipe. */
   claim?: Claim;
+  /** Whose run the claim is: this server's id (serverIdOf) and the run row's start. The plane browser's sessions carry
+   *  both (browser-computer.ts BrowserRun), so its sweeps hold to this server's run of this start; a claim with none
+   *  opens no plane browser. */
+  identity?: { readonly server: string; readonly startedAt: number };
   /** The key the live-viewer tokens are sealed under before they go to the store (store/seal.ts). */
   sealKey?: Buffer;
   /** The run's ledger, as the adapter loop hands it (spendcap-1's AdapterRun.ledger): `paid`, the claim's one-ledger
@@ -532,10 +536,14 @@ const browserTool: ToolEntry = {
       : await (async (): Promise<{ browser: ClaimBrowser } | { refused: InstanceType<typeof BrowserFailureError> }> => {
           try {
             if (computer) return { browser: computer };
+            // Under a claim, its sessions carry this server's id and the run's start beside the run's labels; a claim with no
+            // identity to label them by opens none.
+            if (host.claim && !host.identity) return { refused: new BrowserFailureError(browserFailure("browser_unavailable", "The browser does not run here: this run's claim names no server and start to label its sessions with.")) };
+            const run = host.claim && host.identity ? { runId: host.claim.runId, epoch: host.claim.epoch, ...host.identity } : undefined;
             const provider = stand ? (stand.computer as Parameters<typeof planeBrowser>[0]) : await planeComputer(vendor, host.env);
             // The run's older-epoch sessions released first; the ones released ride on the browser (sweptOlder), so an owed one
             // is charged to when the sweep answered (recoverOwed).
-            return { browser: await openPlaneBrowser(provider, host.claim, { sweep: !stand }) };
+            return { browser: await openPlaneBrowser(provider, run, { sweep: !stand }) };
           } catch (error) {
             if (error instanceof BrowserFailureError) return { refused: error };
             return { refused: new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${error instanceof Error ? error.message : String(error)}.`)) };

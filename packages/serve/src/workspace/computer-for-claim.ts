@@ -396,13 +396,13 @@ function keptDeletes(provider: ComputerProvider, kept: KeptGone): ComputerProvid
  *  `claim.startedAt`) are: another server's run of the same id is never touched, and nor is an earlier run of the id on
  *  this server (its run removed and made again), whose computer a failed delete left at any epoch, which neither fences
  *  this claim nor is released by it: the computer janitor ends it at its deadline (computer-janitor.ts). A browser's
- *  sessions carry neither label (`server` absent): the run's alone. */
-async function releaseOlderClaims(provider: ComputerProvider, claim: { readonly runId: string; readonly epoch: number; readonly server?: string; readonly startedAt?: number }, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }): Promise<readonly ComputerRef[]> {
+ *  sessions carry both labels as every computer of the claim does (claimLabels), and are held to them alike. */
+async function releaseOlderClaims(provider: ComputerProvider, claim: ClaimIdentity, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone }): Promise<readonly ComputerRef[]> {
   if (claim.epoch <= 1) return [];
   // Each delete that answers ok ends its interval as it answers (computer-intervals.ts endingDeletes), so one deleted
   // before another failed, or before the call was cut, keeps its end; one detached or not let go is left open.
   const releasing = ending ? endingDeletes(provider, ending.entry, ending.writes) : provider;
-  const labels: Record<string, string> = claim.server === undefined ? {} : { [SERVER_LABEL]: claim.server, ...(claim.startedAt === undefined ? {} : { [RUN_START_LABEL]: String(claim.startedAt) }) };
+  const labels = { [SERVER_LABEL]: claim.server, [RUN_START_LABEL]: String(claim.startedAt) };
   const older = await releaseOlder(ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing, claim.runId, claim.epoch, { labels, ...(signal ? { signal } : {}) });
   if (!older.ok) throw failed(older.error);
   return older.value.released;
@@ -525,9 +525,15 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
   // The tag labels of the sessions this claim is opening now, how many opens each: a let-go never releases one whose
   // create is still in flight (releaseUnheld), which its create answers.
   const creating = new Map<string, number>();
-  // The run and claim epoch its sessions are made under: what a let-go releases the unheld ones of (releaseUnheld).
+  // The run and claim epoch its sessions are made under, with its server and its run's start: what a let-go releases the
+  // unheld ones of (releaseUnheld), never another server's run of the id or an earlier run of the id on this server.
   const run = spec.labels?.[RUN_LABEL];
   const epoch = spec.labels ? epochOf(spec.labels) : undefined;
+  const whose: Record<string, string> = {};
+  for (const key of [SERVER_LABEL, RUN_START_LABEL]) {
+    const value = spec.labels?.[key];
+    if (value !== undefined) whose[key] = value;
+  }
   const unheld = run !== undefined && epoch?.ok
     ? {
         async releaseUnheld(holds: () => BrowserHolds | Promise<BrowserHolds>, { signal, releasing, released }: UnheldOptions = {}) {
@@ -551,6 +557,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
                 return ids.has(info.ref.id) || tags.has(tag);
               },
               {
+                labels: whose,
                 ...(signal ? { signal } : {}),
                 ...(releasing ? { releasing: (one) => releasing(session(one)) } : {}),
                 ...(released ? { released: (one) => released(session(one)) } : {}),
@@ -1198,9 +1205,9 @@ export async function computerForClaim(
     const ready = await readyImage(entry, provider, signal, deps.onImageWait);
     const image = ready ?? asked.image;
     if (image === undefined) throw ownWords(`${entry.label} names no image for its ${kind} computer and prepares none`);
-    // Every computer of this server's run carries its server's label too (claimLabels); a browser's sessions, each its
-    // own request, carry the run's alone.
-    return { ...asked, image, labels: kind === "browser" ? runLabels(launch.runId, launch.epoch) : claimLabels(launch), ...(gpu ? { gpu } : {}) };
+    // Every computer of this server's run carries its server's label and its run's start too (claimLabels), a browser's
+    // sessions as well, so a claim, a let-go or a run's end on another server never takes one.
+    return { ...asked, image, labels: claimLabels(launch), ...(gpu ? { gpu } : {}) };
   };
   /** How a sandbox of `provider` this claim holds is started again once its provider lost it (lostAware): made from
    *  `specNow` (the lost one's spec, or for one taken back from the park this claim's own, read when it is needed), under
@@ -1463,8 +1470,9 @@ export async function computerForClaim(
       // booked) only while the tool holds it.
       if (kind === "browser") {
         // The run's sessions of a lower claim epoch go first, as a computer's do (the janitor's releaseOlder); the ones it
-        // released, by id and when, are the browser's sweptOlder. Its sessions carry the run's labels alone (specOf).
-        const swept = await saying(releaseOlderClaims(provider, { runId: launch.runId, epoch: launch.epoch }, signal, { entry: entry.id, writes }));
+        // released, by id and when, are the browser's sweptOlder. Its sessions carry the claim's labels (specOf), so only
+        // this server's run of this start's are swept.
+        const swept = await saying(releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }));
         const sweptAt = new Date().toISOString();
         const opened = claimBrowser(provider, spec);
         madeBy = entry;

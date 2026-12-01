@@ -23,7 +23,7 @@
 // custody ends a create it refused at once.
 import type { AttachTarget, BrowserProvider, LeaseRef, ProviderCaps, RemoteFile, ResourceStatus, SessionSpec } from "@parcha/pi-browser";
 import { BrowserFailureError, browserFailure, cdpCall, type CdpSession } from "@parcha/pi-browser";
-import { BROWSER_IMAGE, type BrowserSpec, type ComputerProvider, isBrowserProvider, releaseOlder, runLabels } from "@parcha/agentrun-computer";
+import { BROWSER_IMAGE, type BrowserSpec, type ComputerProvider, isBrowserProvider, releaseOlder, RUN_START_LABEL, runLabels, SERVER_LABEL } from "@parcha/agentrun-computer";
 import { providerFromEnv } from "./computer-keys.js";
 import { claimBrowser } from "./workspace/computer-for-claim.js";
 import type { BrowserHolds, ClaimBrowser, UnheldOptions, UnheldSessions } from "./workspace/resolve-computer.js";
@@ -256,17 +256,26 @@ export async function planeComputer(vendor: string, env: NodeJS.ProcessEnv): Pro
   return made.value;
 }
 
+/** The run a plane browser's sessions are made for: its id and claim epoch, the server that holds it and when that run
+ *  started (the run row's startedAt), so its sessions carry each (runLabels) and a sweep holds to them. */
+export type BrowserRun = { readonly runId: string; readonly epoch: number; readonly server: string; readonly startedAt: number };
+
+/** The labels beside the run's that a sweep of `run`'s sessions holds each one to: its server's and its run's start. */
+const whoseLabels = (run: BrowserRun): Record<string, string> => ({ [SERVER_LABEL]: run.server, [RUN_START_LABEL]: String(run.startedAt) });
+
 /** The run's browser sessions of a lower claim epoch released, as a computer's are when a claim starts it (the janitor's
  *  releaseOlder): a runner that died after the vendor made a session and before its id was kept left one this claim's
- *  labels would never find. One that ended may have been saving to the run's sign-in, and this process holds no saver
- *  for it, so when any was ended the provider's settle time is waited out before the plane's browser opens a session.
- *  The ones released, by id, each with when the sweep answered (ClaimBrowser.sweptOlder). */
+ *  labels would never find. Only this server's run of this start's sessions: another server's run of the same id, and an
+ *  earlier run of the id on this server, are neither released nor counted as a later claim's. One that ended may have
+ *  been saving to the run's sign-in, and this process holds no saver for it, so when any was ended the provider's settle
+ *  time is waited out before the plane's browser opens a session. The ones released, by id, each with when the sweep
+ *  answered (ClaimBrowser.sweptOlder). */
 export async function releaseOlderBrowsers(
   provider: ComputerProvider,
-  run: { readonly runId: string; readonly epoch: number },
+  run: BrowserRun,
   { signal, sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) }: { readonly signal?: AbortSignal; readonly sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<ReadonlyMap<string, string>> {
-  const older = await releaseOlder(provider, run.runId, run.epoch, signal ? { signal } : {});
+  const older = await releaseOlder(provider, run.runId, run.epoch, { labels: whoseLabels(run), ...(signal ? { signal } : {}) });
   if (!older.ok) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${older.error.message}.`));
   const at = new Date().toISOString();
   const settleMs = provider.capabilities().browser?.profiles?.settleMs ?? 0;
@@ -275,11 +284,12 @@ export async function releaseOlderBrowsers(
 }
 
 /** A run's browser over `provider`, a browser computer provider (the plane's vendor, or a test's stand-in), as the claim
- *  opens an agent's browser computer: each session made under the run's labels (`run`, when the run holds a claim, so a
- *  sweep finds what it left), for at most the provider's longest lifetime. A provider of another kind is refused. */
-export function planeBrowser(provider: ComputerProvider, run: { readonly runId: string; readonly epoch: number } | undefined): ClaimBrowser {
+ *  opens an agent's browser computer: each session made under the run's labels with its server's and its start's (`run`,
+ *  when the run holds a claim, so this server's sweep finds what it left and no other's), for at most the provider's
+ *  longest lifetime. A provider of another kind is refused. */
+export function planeBrowser(provider: ComputerProvider, run: BrowserRun | undefined): ClaimBrowser {
   if (!isBrowserProvider(provider)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider gives no browser.`));
-  const spec = { image: BROWSER_IMAGE, lifetimeMs: provider.capabilities().maxLifetimeMs, network: "open" as const, labels: run ? runLabels(run.runId, run.epoch) : {} };
+  const spec = { image: BROWSER_IMAGE, lifetimeMs: provider.capabilities().maxLifetimeMs, network: "open" as const, labels: run ? runLabels(run.runId, run.epoch, run.server, run.startedAt) : {} };
   return claimBrowser(provider, spec).browser;
 }
 
@@ -289,7 +299,7 @@ export function planeBrowser(provider: ComputerProvider, run: { readonly runId: 
  *  an owed one to then. A stand-in vendor (a test's) is opened unswept. */
 export async function openPlaneBrowser(
   provider: ComputerProvider,
-  run: { readonly runId: string; readonly epoch: number } | undefined,
+  run: BrowserRun | undefined,
   { sweep = true, signal, sleep }: { readonly sweep?: boolean; readonly signal?: AbortSignal; readonly sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<ClaimBrowser> {
   const plane = planeBrowser(provider, run);
