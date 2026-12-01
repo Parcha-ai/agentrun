@@ -8,9 +8,11 @@
 // - what its own steps for the run have cost and still hold, kept in a store row of its own (runnerLedgerKey) that the
 //   run's process can neither read nor write (run-child-host.ts settingReadable), written under the claim's fence, so a
 //   later claim of the run counts what an earlier one spent.
-// A step that does not fit is refused unsent in the cap's words, as the run's own cap refuses one; one that fits is then
-// booked on the run's ledger too, which keeps the run's records, its timeline and its pause, and may refuse it as well.
-// The run's ledger only ever adds a refusal: it never lets through what the runner refuses. An honest run's cap counts
+// Each step is held here at the price the runner knows, before the run's ledger is asked and whatever it answers: one
+// that does not fit is refused unsent in the cap's words, as the run's own cap refuses one; one that fits is then booked
+// on the run's ledger too, which keeps the run's records, its timeline and its pause, and may refuse it as well. The run's
+// ledger only ever adds a refusal, and only sends a step with a `least` for less (never below that least): it never
+// lets through what the runner refuses, nor shrinks what the runner holds of a step sent at its price. An honest run's cap counts
 // everything the runner counts and more (its model requests, what was spent beside it), so it refuses first and what
 // it books is unchanged.
 import { FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
@@ -114,10 +116,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
   const spentOf = (at: Row): number => at.settled + Object.values(at.open).reduce((sum, step) => sum + step.usd, 0);
   const capNow = async (): Promise<number | undefined> => capOf(launchCapUsd, launchCapUsd === undefined ? [] : await store.commands(claim.runId, 0));
 
-  /** Admits step `request` at `askedUsd` (what the run's ledger held, at most its price): its hold taken here and written,
+  /** Admits step `request` at `askedUsd` (its price): its hold taken here and written,
    *  or a refusal thrown. Answers what it may be sent for (below `askedUsd` only for a step with a `least` the cap holds
    *  part of). An owed step (time a provider is already owed) is never refused: it is taken, its write tried. */
-  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, settledNow: boolean): Promise<number> => inTurn(async () => {
+  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number): Promise<number> => inTurn(async () => {
     const owed = request.owed === true;
     let at: Row;
     try {
@@ -145,7 +147,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
       }
     }
     const usd = micro(Number.isFinite(held) && held >= 0 ? held : 0);
-    const next: Row = settledNow ? { ...at, settled: at.settled + usd } : { ...at, open: { ...at.open, [request.id]: { usd, ...(request.hold ? { hold: true as const } : {}) } } };
+    const next: Row = { ...at, open: { ...at.open, [request.id]: { usd, ...(request.hold ? { hold: true as const } : {}) } } };
     row = next;
     if (owed) {
       // Owed time is never refused, so its booking waits for no write: the write goes in its turn, and one that fails
@@ -163,6 +165,16 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
     }
     if (request.ref !== undefined) refs.add(request.ref);
     return held;
+  });
+
+  /** Holds step `id` at `usd` from now (less than it was held at: what it is sent for). */
+  const shrink = (id: string, usd: number): Promise<void> => inTurn(async () => {
+    const at = row;
+    const step = at?.open[id];
+    if (!at || !step) return;
+    const next: Row = { ...at, open: { ...at.open, [id]: { ...step, usd: Math.min(step.usd, micro(usd)) } } };
+    row = next;
+    void persist(next).catch((error: unknown) => log(`run ${claim.runId}: the runner's ledger could not write a hold (${String((error as Error)?.message ?? error).slice(0, 200)})`));
   });
 
   /** Closes step `id` in memory at once; its write goes in its turn, never waited for by the settle. */
@@ -185,24 +197,34 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim:
         async admit(request) {
           // A ref this claim's runner booked already books nothing new here, whatever the run's ledger answers.
           if (request.ref !== undefined && refs.has(request.ref)) return child ? await child.admit(request) : { booked: true };
-          const answer = child ? await child.admit(request) : undefined;
-          const given = answer as { booked?: unknown; fitUsd?: unknown } | undefined;
-          // A ref the run's ledger says it booked (on an earlier claim) is taken here as settled at its price, once.
-          const booked = given?.booked === true && request.ref !== undefined;
-          const fit = given?.fitUsd;
-          const asked = typeof fit === "number" && Number.isFinite(fit) && fit >= 0 ? Math.min(fit, request.holdUsd) : request.holdUsd;
-          let held: number;
+          // The runner's own admission first, at the price the runner knows: never at what the process answers, and
+          // never waiting on the process to hold or record it.
+          const held = await take(request, request.holdUsd);
+          let answer: unknown;
           try {
-            held = await take(request, asked, booked);
+            answer = child ? await child.admit(request) : undefined;
           } catch (error) {
-            // The run's ledger let it through and the runner did not: its hold there is given back, nothing sent.
-            if (child && !booked) await child.settle(request.id, 0, { givenBack: true }).catch(() => undefined);
+            // The run's ledger refused it: the runner's hold is given back, nothing sent.
+            await close(request.id, 0, { givenBack: true });
             throw error;
           }
-          if (booked) return answer;
-          // A `booked` the run's ledger said of a step with no ref names nothing: the step is the runner's, and settled.
-          const { booked: _booked, ...rest } = (given ?? {}) as Record<string, unknown>;
-          return held < asked || (given && "fitUsd" in given) ? { ...rest, fitUsd: held } : rest;
+          const given = (answer ?? {}) as { booked?: unknown; fitUsd?: unknown } & Record<string, unknown>;
+          // A ref the run's ledger says it booked (on an earlier claim): nothing is sent for it, and the runner counts it
+          // once, at what it held.
+          if (given.booked === true && request.ref !== undefined) {
+            await close(request.id, held);
+            return answer;
+          }
+          // A `booked` the run's ledger said of a step with no ref names nothing. Its `fitUsd` is taken only to send a
+          // step with a `least` for less (what the run's cap has left), never below that least; a step with no `least`
+          // is sent at its price whatever the process says, and held at it here.
+          const { booked: _booked, fitUsd: fit, ...rest } = given;
+          let sent = held;
+          if (request.least && typeof fit === "number" && Number.isFinite(fit) && fit >= request.least.usd && fit < held) {
+            sent = fit;
+            await shrink(request.id, fit);
+          }
+          return sent < request.holdUsd ? { ...rest, fitUsd: sent } : rest;
         },
         async settle(id, usd, options) {
           // The run's ledger hears the settle at once; the runner's tally closes the step beside it.
