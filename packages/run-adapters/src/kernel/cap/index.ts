@@ -2,7 +2,7 @@
 // package's index until the cutover: its tests import it from dist/kernel/cap/.
 export { CapRefused, createCap, DECISION_IMAGE_TOKENS, DecisionPriceUnreadable, END_MARK_WAIT_MS, END_NOT_WRITTEN, MARK_NOT_WRITTEN, openCap } from "./admit.js";
 export { capRule, noteFor, requestFigures, type Judged, type JudgeState, type NoteState } from "./rule.js";
-export { beforeRequestOf, capRequestOf, type BeforeRequestOptions, type PricedRequest } from "./port.js";
+export { beforeRequestOf, capRequestOf, type BeforeRequestOptions, type PricedRequest, type RunBudgets } from "./port.js";
 export { DECISION_SESSION, overCapOf, paidCalls, runCap, TOOL_SESSION, type RunCap, type RunCapOptions, type RunDecisions, type RunTools } from "./run-cap.js";
 export { ANSWER_TOKENS_LEAST, CAP_TOLERANCE, FIT_TOLERANCE, STOP_ALLOWANCE_TOKENS, THINKING_BUDGET_LEAST, inputBound, mostOutput, pricingOf, ratesFor, requestPrice, type Pricing } from "./price.js";
 export { aloneRefusal, CAP_REFUSAL_CODE, SPEND_CAP_REACHED, SUGGESTED_RAISE_FACTOR, centsMoney, leastMoney, money, OVER_CAP_END, overCapEnd, overCapMessage, overCapWords, paidRefusal, raiseFigure, raiseTo, spentMoney, suggestedRaise } from "./words.js";
@@ -15,3 +15,4 @@ export { ownCostsOf, spendOf, toldIn, type Spend } from "./recover.js";
 export { StepNotHeld, StepNotSettled } from "./ledger.js";
 export { reasoningBytes, stoppedTokens, streamedBytes } from "./stopped.js";
 export type { Admission, Cap, CapModel, CapOptions, CapRequest, DecisionCapRequest, ModelCapRequest, ModelPrice, PriceRates, PriceTier, RefusalFigures, Settled, ToolCapRequest } from "./types.js";
+export { BudgetBook, budgetKey, budgetLinesOf, budgetStateOf, drawsOf, judgeBudgets, roomFor, TIME_TOOLS, type Budget, type BudgetLimits, type BudgetLine, type BudgetRaise, type BudgetState, type Draw, type StepRoute } from "./budgets.js";

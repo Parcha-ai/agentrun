@@ -48,7 +48,7 @@
 // - Nothing is admitted once its signal is aborted: a step that comes, or reaches its turn, after its client went or the
 //   run stopped is refused with the signal's reason, before any read, so no call starts or is charged after a stop. Money
 //   already owed (`paid.owed`) is the run's stop's exception: nothing starts with it, and the run books it as it lets go.
-import { type BeforeRequest, type InFlight, sessionSpendOf } from "./runner.js";
+import { type BeforeRequest, type InFlight, sessionSpendOf, type SpentStep, stepRoutesOf } from "./runner.js";
 import { freeRequestsIn, localRequestsIn } from "./kernel/cap/free.js";
 import type { SessionRecord } from "./types.js";
 
@@ -72,6 +72,14 @@ export interface RunBookingOptions {
   stopped?: AbortSignal;
 }
 
+/** The run's totals as an admission is judged beside them (BeforeRequest's request: its spend, routed, its steps in
+ *  flight and its free requests). */
+export type RunTotalsNow = Pick<Parameters<BeforeRequest>[0], "spentUsd" | "spentSteps" | "inFlight" | "freeRequestsMade" | "localRequestsMade">;
+
+/** The run's one booking (runBooking): its check for every step, and `totals`, which reads the run's totals in the
+ *  admissions' turn (a step's room, port.ts budgetRoom, is read beside the same figures its admission would be). */
+export type RunBooking = BeforeRequest & { totals<R>(read: (totals: RunTotalsNow) => R | Promise<R>): Promise<R> };
+
 /** How soon a waiter reads the run's records again, first and at the slowest (it doubles between them). */
 export const WAIT_POLL_FIRST_MS = 50;
 export const WAIT_POLL_MOST_MS = 1_000;
@@ -93,7 +101,7 @@ type Place = { wake?: () => void; under?: true };
 
 /** `before`, asked about each request with the run's totals over `sessions` in place of its session's own; a refusal that
  *  waits is asked again once the room may be there (above). */
-export function runBooking(sessions: RunSessions, before: BeforeRequest, options: RunBookingOptions = {}): BeforeRequest {
+export function runBooking(sessions: RunSessions, before: BeforeRequest, options: RunBookingOptions = {}): RunBooking {
   /** Admitted here and not yet answered, by session and turn, with when. One whose record never lands (its write refused,
    *  its process gone) stays held: the run's spend is never under-counted. */
   const admitted = new Map<string, InFlight & { at: number; key: string }>();
@@ -102,6 +110,58 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
   const line: Place[] = [];
   const stallMs = options.stallMs ?? WAIT_STALL_MS;
 
+  /** The run's totals now (above), as a step is judged beside them; `under`, the session a paid call runs in (its
+   *  requests in flight stay). `settling`: the steps in flight that settle on their own. Read in the line's turn only. */
+  const totalsNow = async (under: string | undefined) => {
+    let spentUsd: number | null = 0;
+    // The same figures routed, each with who charged for it and what it was (its runner.request's), for the budgets.
+    const spentSteps: SpentStep[] = [];
+    // The run's requests on free models so far, each counted once: every one whose runner.request says so, answered, in
+    // flight or cut, in any session and any process, and below, each admitted here not yet recorded.
+    let freeRequestsMade = 0;
+    let localRequestsMade = 0;
+    const recorded = new Set<string>();
+    const answered = new Set<string>();
+    for (const key of await sessions.keys()) {
+      const records = await sessions.read(key);
+      const spend = sessionSpendOf(records);
+      freeRequestsMade += freeRequestsIn(records);
+      localRequestsMade += localRequestsIn(records);
+      for (const turn of spend.turns) recorded.add(idOf(key, turn));
+      for (const turn of spend.answered) answered.add(idOf(key, turn));
+      // Each request's figure (sessionSpendOf's), but one this booking admitted and has not seen answered: that one is
+      // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
+      let own: number | null = 0;
+      const routes = stepRoutesOf(records);
+      for (const { turn, usd } of spend.figures) {
+        if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
+        own = own === null || usd === null ? null : own + usd;
+        spentSteps.push({ ...routes.get(turn), usd });
+      }
+      spentUsd = spentUsd === null || own === null ? null : spentUsd + own;
+    }
+    if (sessions.beside) {
+      const beside = await sessions.beside();
+      spentUsd = spentUsd === null || beside === null || !Number.isFinite(beside) ? null : spentUsd + beside;
+      spentSteps.push({ usd: beside === null || !Number.isFinite(beside) ? null : beside });
+    }
+    for (const id of [...admitted.keys()]) if (answered.has(id)) admitted.delete(id);
+    const now = Date.now();
+    const settling = new Set<string>();
+    const inFlight: InFlight[] = [];
+    for (const [id, { at, key, ...flight }] of admitted) {
+      if (flight.freeRequest && !recorded.has(id)) freeRequestsMade += 1;
+      if (flight.localRequest && !recorded.has(id)) localRequestsMade += 1;
+      // One that may never settle by itself (a hold-only step, an admission whose record never landed) stays: held, and
+      // never waited on. So does, for a paid call, a request of the session it runs in: it may be the one that asked
+      // for the call, which settles only once the call is done.
+      const stays = flight.stays === true || (!recorded.has(id) && now - at > RECORD_WAIT_MS) || (under !== undefined && key === under);
+      if (!stays) settling.add(id);
+      inFlight.push(stays ? { ...flight, stays: true } : flight);
+    }
+    return { totals: { spentUsd, spentSteps, inFlight, freeRequestsMade, localRequestsMade }, settling };
+  };
+
   /** One admission, in turn with every other: `before`'s verdict on `request` over the run's totals now, and the steps in
    *  flight it was judged beside that settle on their own (what a refusal that waits waits on). */
   const ask = (request: Parameters<BeforeRequest>[0], signal: AbortSignal | undefined) => {
@@ -109,54 +169,15 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       // A step whose client went, or whose run stopped, while it waited its turn here is never admitted: nothing is held,
       // recorded or charged for it, and the next one asks.
       if (signal?.aborted) throw gone(signal);
-      let spentUsd: number | null = 0;
-      // The run's requests on free models so far, each counted once: every one whose runner.request says so, answered, in
-      // flight or cut, in any session and any process, and below, each admitted here not yet recorded.
-      let freeRequestsMade = 0;
-      let localRequestsMade = 0;
-      const recorded = new Set<string>();
-      const answered = new Set<string>();
-      for (const key of await sessions.keys()) {
-        const records = await sessions.read(key);
-        const spend = sessionSpendOf(records);
-        freeRequestsMade += freeRequestsIn(records);
-        localRequestsMade += localRequestsIn(records);
-        for (const turn of spend.turns) recorded.add(idOf(key, turn));
-        for (const turn of spend.answered) answered.add(idOf(key, turn));
-        // Each request's figure (sessionSpendOf's), but one this booking admitted and has not seen answered: that one is
-        // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
-        let own: number | null = 0;
-        for (const { turn, usd } of spend.figures) {
-          if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
-          own = own === null || usd === null ? null : own + usd;
-        }
-        spentUsd = spentUsd === null || own === null ? null : spentUsd + own;
-      }
-      if (sessions.beside) {
-        const beside = await sessions.beside();
-        spentUsd = spentUsd === null || beside === null || !Number.isFinite(beside) ? null : spentUsd + beside;
-      }
-      for (const id of [...admitted.keys()]) if (answered.has(id)) admitted.delete(id);
-      const now = Date.now();
-      const settling = new Set<string>();
-      const inFlight: InFlight[] = [];
-      const under = request.paid?.under;
-      for (const [id, { at, key, ...flight }] of admitted) {
-        if (flight.freeRequest && !recorded.has(id)) freeRequestsMade += 1;
-        if (flight.localRequest && !recorded.has(id)) localRequestsMade += 1;
-        // One that may never settle by itself (a hold-only step, an admission whose record never landed) stays: held, and
-        // never waited on. So does, for a paid call, a request of the session it runs in: it may be the one that asked
-        // for the call, which settles only once the call is done.
-        const stays = flight.stays === true || (!recorded.has(id) && now - at > RECORD_WAIT_MS) || (under !== undefined && key === under);
-        if (!stays) settling.add(id);
-        inFlight.push(stays ? { ...flight, stays: true } : flight);
-      }
-      const verdict = await before({ ...request, spentUsd, inFlight, freeRequestsMade, localRequestsMade });
+      const { totals, settling } = await totalsNow(request.paid?.under);
+      const verdict = await before({ ...request, ...totals });
       if (!(verdict && "refuse" in verdict)) {
         const holdUsd = verdict && "holdUsd" in verdict ? verdict.holdUsd : undefined;
         const freeRequest = !!verdict && "freeRequest" in verdict && verdict.freeRequest === true;
         const localRequest = !!verdict && "localRequest" in verdict && verdict.localRequest === true;
         const outputTokensMax = verdict && "outputTokensMax" in verdict ? verdict.outputTokensMax : request.outputTokensAsked;
+        const chargedBy = request.paid?.charged_by ?? (verdict && "chargedBy" in verdict ? verdict.chargedBy : undefined);
+        const tool = request.paid?.tool;
         admitted.set(idOf(request.key, request.turn), {
           at: Date.now(),
           key: request.key,
@@ -169,6 +190,9 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           ...(request.route === undefined ? {} : { route: request.route }),
           ...(freeRequest ? { freeRequest: true as const } : {}),
           ...(localRequest ? { localRequest: true as const } : {}),
+          // Who charges for it and what it is: the budgets its hold is on.
+          ...(chargedBy === undefined ? {} : { chargedBy }),
+          ...(tool === undefined ? {} : { tool }),
           // A hold-only step, money already owed (a browser session's reserve or release, settled when its session
           // ends, not when a call answers), or a pending step (a fal job its submit left running, settled only by a later
           // call that may itself be waiting here): never waited on.
@@ -226,7 +250,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
     return refusal;
   };
 
-  return async (request) => {
+  const booked: BeforeRequest = async (request) => {
     // What ends its wait: its own client's going (a model request's), or the run's stop (any step's: a paid call's or a
     // decision's has no client of its own here), but for money already owed: nothing starts with it, so the stop never
     // refuses it (a computer's last stretch, a session's release, booked as the run lets go of them after its stop).
@@ -274,4 +298,12 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       leave(place);
     }
   };
+  return Object.assign(booked, {
+    // In the admissions' turn, so it reads the totals the next admission is judged beside.
+    totals: <R>(read: (totals: RunTotalsNow) => R | Promise<R>): Promise<R> => {
+      const reading = queue.then(async () => read((await totalsNow(undefined)).totals));
+      queue = reading.catch(() => undefined);
+      return reading;
+    },
+  });
 }
