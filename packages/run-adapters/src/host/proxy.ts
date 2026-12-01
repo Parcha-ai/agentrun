@@ -640,9 +640,52 @@ export interface ModelProxyHooks {
   cutRequest?(text: string): string;
 }
 
+/** The text block an image whose data holds a value the cut changes is sent as, in its place. */
+export const IMAGE_REMOVED = "[an image was removed here: it held a secret the runner holds]";
+
+/** What cutBody sends for a content block it reads whole (`block` as it came, `walked` each of its strings cut), or
+ *  undefined for any other object, which is sent as walked:
+ *  - an image or a document whose base64 the cut changes (Messages' `source.data`, Responses' `input_image` data URL,
+ *    Chat Completions' `image_url.url`): a text block in its place, IMAGE_REMOVED, since "[redacted]" inside base64 is no
+ *    image and its conversation fails at every later turn;
+ *  - a thinking block (Messages' `thinking` with its `signature`) or a reasoning item (Responses' `reasoning`) whose text
+ *    the cut changes: DROPPED with its signature, since its text may not change under the signature it was signed with.
+ *  A block whose data or text the cut keeps is sent as it came. */
+function blockOf(block: Record<string, unknown>, walked: Record<string, unknown>): unknown {
+  const changed = (path: string[]): boolean => {
+    let a: unknown = block;
+    let b: unknown = walked;
+    for (const key of path) {
+      a = (a as Record<string, unknown> | undefined)?.[key];
+      b = (b as Record<string, unknown> | undefined)?.[key];
+    }
+    return typeof a === "string" && a !== b;
+  };
+  switch (block.type) {
+    case "image":
+    case "document":
+      return changed(["source", "data"]) ? { type: "text", text: IMAGE_REMOVED } : undefined;
+    case "input_image":
+      return changed(["image_url"]) ? { type: "input_text", text: IMAGE_REMOVED } : undefined;
+    case "image_url":
+      return changed(["image_url", "url"]) ? { type: "text", text: IMAGE_REMOVED } : undefined;
+    case "thinking":
+      return typeof block.signature === "string" && changed(["thinking"]) ? DROPPED : undefined;
+    case "reasoning":
+      return JSON.stringify(block.summary) !== JSON.stringify(walked.summary) || JSON.stringify(block.content) !== JSON.stringify(walked.content) ? DROPPED : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** A block cutBody leaves out of the array it stood in (blockOf). */
+const DROPPED = Symbol("dropped");
+
 /** `body` with every string in it given to `cut` and sent as it returns it: each value, and each object's name (two
  *  names cut to one are both kept, the later ones numbered " (2)", " (3)"). A number whose digits `cut` changes is sent
- *  as REDACTED (a held value of digits alone, written as a JSON number). Everything else is as it was. */
+ *  as REDACTED, a string (a held value of digits alone, written as a JSON number). A content block that cannot be sent
+ *  cut (an image's base64, a thinking block's signed text) is sent in another form, or left out (blockOf). Everything
+ *  else is as it was. */
 export function cutBody(body: unknown, cut: (text: string) => string): unknown {
   const walk = (one: unknown): unknown => {
     if (typeof one === "string") return cut(one);
@@ -650,7 +693,7 @@ export function cutBody(body: unknown, cut: (text: string) => string): unknown {
       const digits = String(one);
       return cut(digits) === digits ? one : REDACTED;
     }
-    if (Array.isArray(one)) return one.map(walk);
+    if (Array.isArray(one)) return one.map(walk).filter((item) => item !== DROPPED);
     if (one === null || typeof one !== "object") return one;
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(one)) {
@@ -660,7 +703,8 @@ export function cutBody(body: unknown, cut: (text: string) => string): unknown {
       // Defined, not assigned: a name such as `__proto__` stays a name of the body's.
       Object.defineProperty(out, name, { value: walk((one as Record<string, unknown>)[key]), enumerable: true, writable: true, configurable: true });
     }
-    return out;
+    const block = typeof (one as Record<string, unknown>).type === "string" ? blockOf(one as Record<string, unknown>, out) : undefined;
+    return block === undefined ? out : block;
   };
   return walk(body);
 }
@@ -1411,11 +1455,19 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
     // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.
     if (hooks.cutRequest) {
+      let heldHeader: string | undefined;
       try {
         body = cutBody(body, hooks.cutRequest) as Record<string, unknown>;
+        // A listed header the client sent (a version, an accept) is the client's text too. A header has no place to put
+        // "[redacted]" a provider reads, so one the cut changes refuses the request; its name alone is said.
+        heldHeader = Object.keys(headers).find((name) => name !== "content-type" && hooks.cutRequest!(headers[name]!) !== headers[name]);
       } catch (error) {
         say(`model proxy (${policy.id}): the host could not cut the request's body; it was not sent`, { error: String((error as Error)?.name ?? "Error") });
         return refuse(res, refusedStatus, "refused before it was sent: the runner could not cut its secrets from the request", req);
+      }
+      if (heldHeader !== undefined) {
+        say(`model proxy (${policy.id}): the request's ${heldHeader} header holds a secret the runner holds; it was not sent`);
+        return refuse(res, refusedStatus, `refused before it was sent: the request's ${heldHeader} header holds a secret the runner holds`, req);
       }
     }
     // The model this request is for, as the policy read it from the body it checked: the runner is asked about it, and

@@ -1,7 +1,9 @@
-// A runner that holds secrets its redactor cuts none of (each shorter than the redactor's 8 characters, so left out) runs
-// no claim: the run ends failed in words that say why, before its loop is made or asked, and no secret is in the words.
-// A claim whose spec opens only such secrets (holdClaimed) is refused the same way. A runner that holds no secret at all
-// runs as before, and so does one whose redactor holds one value or more. The values are dummies; no network.
+// A runner whose redactor was handed a secret it can cut (8 characters or more) and does not hold it runs no claim: the
+// run ends failed in words that say why, before its loop is made or asked, and no secret is in the words. A claim whose
+// spec opens such a secret and its redactor does not hold it (holdClaimed) is refused the same way. A value shorter than
+// that is never cut by any redactor (a placeholder such as AGENT_MODEL_API_KEY=none for a gateway that takes no key), so
+// a runner handed only such values runs its claims, as does one that holds no secret at all. The values are dummies; no
+// network.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,25 +53,35 @@ async function runUnder(t, redact) {
   }
 }
 
-test("a runner whose redactor was handed secrets and holds none of them (each shorter than 8) refuses its claim in words, before its loop runs", async (t) => {
-  const { row, started } = await runUnder(t, secretRedactor([SHORT]));
-  assert.equal(started, 0, "the loop was never started");
-  assert.equal(row.state, "failed", JSON.stringify(row));
-  assert.equal(row.summary, UNSEEDED_WORDS);
-  assert.ok(!JSON.stringify(row).includes(SHORT), "the words carry no secret");
+/** A redactor that was handed `LONG` and holds nothing: one that lost a secret on its way in. */
+const lost = () => {
+  const cut = (text) => text;
+  Object.defineProperty(cut, "heldValues", { value: () => [], enumerable: false });
+  Object.defineProperty(cut, "offered", { value: () => [LONG], enumerable: false });
+  return cut;
+};
+
+test("a runner whose redactor was handed a secret of 8 characters or more and does not hold it refuses its claim in words, before its loop runs", async (t) => {
+  for (const redact of [lost(), heldRedactor(lost())]) {
+    const { row, started } = await runUnder(t, redact);
+    assert.equal(started, 0, "the loop was never started");
+    assert.equal(row.state, "failed", JSON.stringify(row));
+    assert.equal(row.summary, UNSEEDED_WORDS);
+    assert.ok(!JSON.stringify(row).includes(LONG), "the words carry no secret");
+  }
 });
 
-test("a runner whose redactor holds a value, or that holds no secret at all, runs its claim", async (t) => {
-  for (const redact of [secretRedactor([SHORT, LONG]), secretRedactor([]), keepText]) {
+test("a runner handed only a value shorter than 8 characters (a key-less gateway's placeholder), one that holds the values it was handed, and one that holds no secret at all each run their claim", async (t) => {
+  for (const redact of [secretRedactor(["none"]), secretRedactor([SHORT]), secretRedactor([SHORT, LONG]), secretRedactor([LONG]), secretRedactor([]), keepText]) {
     const { row, started } = await runUnder(t, redact);
     assert.equal(started, 1, "the loop was started");
     assert.notEqual(row.summary, UNSEEDED_WORDS);
   }
 });
 
-test("a claim that opens only secrets its runner's redactor leaves out is refused (holdClaimed), in the same words; one that opens a secret it holds goes on", () => {
-  const empty = heldRedactor(keepText);
-  assert.throws(() => holdClaimed(empty, { SCRUB_SHORT_TOKEN: SHORT }), (error) => error.name === "ClaimRefused" && error.message === UNSEEDED_WORDS);
+test("a claim whose redactor does not hold a secret it opened is refused (holdClaimed), in the same words; one that opens a short secret, or one it holds, goes on", () => {
+  assert.throws(() => holdClaimed(heldRedactor(lost()), { SCRUB_CANARY_TOKEN: "not-a-secret-canary-scrub-2" }), (error) => error.name === "ClaimRefused" && error.message === UNSEEDED_WORDS);
+  assert.doesNotThrow(() => holdClaimed(heldRedactor(keepText), { SCRUB_SHORT_TOKEN: SHORT }));
   const seeded = heldRedactor(keepText);
   holdClaimed(seeded, { SCRUB_SHORT_TOKEN: SHORT, SCRUB_CANARY_TOKEN: LONG });
   assert.equal(seeded(`the token ${LONG}`), "the token [redacted]");

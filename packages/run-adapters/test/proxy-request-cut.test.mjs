@@ -14,7 +14,7 @@ const CANARY = 'not-a-secret-canary-scrub-1';
 const DIGITS = '424242424242';
 const policy = {
   id: 'test',
-  routes: [{ method: 'POST', path: '/v1/test' }],
+  routes: [{ method: 'POST', path: '/v1/test', headers: ['accept'] }],
   keyOf: (headers) => String(headers.authorization ?? '').replace(/^Bearer /, ''),
   authHeaders: (credential) => ({ authorization: `Bearer ${credential}` }),
   apply: (body) => body,
@@ -25,17 +25,19 @@ const cut = (text) => text.replaceAll(CANARY, '[redacted]').replaceAll(DIGITS, '
 
 /** A proxy under `hooks` whose provider records what it was sent and answers `answer`; the client's status and text, and
  *  every body the provider was sent. */
-async function asked(t, hooks, body, { answer = '{"usage":{}}', contentType = 'application/json' } = {}) {
+async function asked(t, hooks, body, { answer = '{"usage":{}}', contentType = 'application/json', headers = {} } = {}) {
   const sent = [];
+  const sentHeaders = [];
   const fetch = async (_url, init) => {
     sent.push(String(init.body));
+    sentHeaders.push(new Headers(init.headers));
     return new Response(answer, { status: 200, headers: { 'content-type': contentType } });
   };
   const p = await startModelProxy({ policy, model: 'm', origin: 'https://provider.invalid', credential: () => 'dummy-provider-credential', hooks, price: () => 0, log: () => {}, fetch }, KEY);
   t.after(() => p.close());
   const { hostname, port } = new URL(p.url);
   const got = await new Promise((resolve, reject) => {
-    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` } }, (res) => {
+    const req = request({ host: hostname, port, method: 'POST', path: '/v1/test', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, ...headers } }, (res) => {
       let text = '';
       res.setEncoding('utf8');
       res.on('data', (piece) => (text += piece));
@@ -44,7 +46,7 @@ async function asked(t, hooks, body, { answer = '{"usage":{}}', contentType = 'a
     req.on('error', reject);
     req.end(typeof body === 'string' ? body : JSON.stringify(body));
   });
-  return { ...got, sent };
+  return { ...got, sent, sentHeaders };
 }
 
 const BODY = {
@@ -87,4 +89,56 @@ test('with no cut the body goes as its policy shaped it', async (t) => {
   const got = await asked(t, hooks, BODY);
   assert.equal(got.status, 200, got.text);
   assert.deepEqual(JSON.parse(got.sent[0]), BODY);
+});
+
+test('a listed header whose value the cut changes refuses the request unsent, in words that carry none of it; one the cut keeps is forwarded as it came', async (t) => {
+  let admitted = 0;
+  const hooks = { beforeRequest: async () => void (admitted += 1), afterRequest: async () => {}, cutRequest: cut };
+  const held = await asked(t, hooks, { model: 'm' }, { headers: { accept: `text/event-stream; ${CANARY}` } });
+  assert.deepEqual(held.sent, [], 'nothing was sent');
+  assert.equal(held.status, 400, held.text);
+  assert.equal(admitted, 0, 'nothing was admitted');
+  assert.ok(!held.text.includes(CANARY), held.text);
+  const kept = await asked(t, hooks, { model: 'm' }, { headers: { accept: 'text/event-stream' } });
+  assert.equal(kept.status, 200, kept.text);
+  assert.equal(kept.sentHeaders[0].get('accept'), 'text/event-stream');
+});
+
+test('an image whose data holds a held value is sent as a text block in its place, and a thinking or reasoning block whose text holds one is dropped with its signature: no base64 is cut inside, no signed text is changed, and every tool_result keeps its tool_use', async (t) => {
+  const b64 = (text) => Buffer.from(text).toString('base64');
+  const both = (text) => cut(text).replaceAll(b64(CANARY), '[redacted]');
+  const data = b64(`${CANARY}-and-the-rest-of-the-image`);
+  const clean = b64('an image that holds nothing held');
+  const SIG = 'EqQBCkYIBxgCKkBfakeSignatureForTests';
+  const body = {
+    model: 'm',
+    messages: [
+      { role: 'user', content: 'look at the screenshot' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_0', name: 'read', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_0', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: clean } }] }] },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: `The image says ${CANARY}.`, signature: SIG }, { type: 'thinking', thinking: 'Nothing held here.', signature: SIG }, { type: 'tool_use', id: 'toolu_1', name: 'read', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'ok' }] },
+    ],
+    input: [
+      { type: 'reasoning', id: 'rs_0', summary: [{ type: 'summary_text', text: `saw ${CANARY}` }], encrypted_content: 'opaque' },
+      { role: 'user', content: [{ type: 'input_image', image_url: `data:image/png;base64,${data}` }, { type: 'input_text', text: 'what is this?' }] },
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${data}` } }] },
+    ],
+  };
+  const hooks = { beforeRequest: async () => undefined, afterRequest: async () => {}, cutRequest: both };
+  const got = await asked(t, hooks, body);
+  assert.equal(got.status, 200, got.text);
+  const [raw] = got.sent;
+  assert.ok(!raw.includes(CANARY) && !raw.includes(b64(CANARY)), raw);
+  const sent = JSON.parse(raw);
+  const results = sent.messages[2].content[0].content;
+  assert.equal(results[0].type, 'text', 'the image that held a value is a text block');
+  assert.deepEqual(results[1], body.messages[2].content[0].content[1], 'the clean image is sent as it came');
+  assert.deepEqual(sent.messages[3].content.map((block) => block.type), ['thinking', 'tool_use'], 'the thinking block that held a value is dropped');
+  assert.equal(sent.messages[3].content[0].thinking, 'Nothing held here.');
+  assert.deepEqual(sent.messages.map((message) => message.role), ['user', 'assistant', 'user', 'assistant', 'user']);
+  assert.deepEqual(sent.input.map((item) => item.type ?? item.role), ['user', 'user'], 'the reasoning item that held a value is dropped');
+  assert.deepEqual(sent.input[0].content.map((block) => block.type), ['input_text', 'input_text']);
+  assert.equal(sent.input[1].content[0].type, 'text');
+  for (const block of JSON.stringify(sent).match(/"data":"[^"]*"/g) ?? []) assert.match(block, /^"data":"[A-Za-z0-9+/]*={0,2}"$/, 'no base64 is cut inside');
 });
