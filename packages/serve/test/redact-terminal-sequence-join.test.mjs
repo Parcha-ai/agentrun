@@ -23,3 +23,17 @@ test("an ESC at a literal's end and a CSI at the next literal's start read as on
   const callRows = timelineOf([user("Run it."), assistant([call("c1", "read", { path: "notes.txt" })]), result("c1", "read", TEXT)], OPTIONS);
   assert.equal(callRows.find((row) => row.kind === "tool_result")?.tool_result_text, "[redacted]");
 });
+
+test("the space reading main uses stays beside the NUL reading, so a joined held value it withheld is withheld still", () => {
+  const texts = [
+    String.raw`["HEADZ","\b\b","REST"]`,
+    String.raw`{"a":"HEADZ","b":"\b\b","c":"REST"}`,
+    String.raw`'HEADZ' + '\b\b' + 'REST'`,
+    String.raw`'HEAD\x1b' + '[' + 'REST'`,
+    String.raw`['HEADR\x1b',']','EST']`,
+  ];
+  for (const text of texts) {
+    assert.equal(withheldWhole(text, [HELD]), true, text);
+    assert.equal(redacted(text, [HELD]), "[redacted]", text);
+  }
+});
