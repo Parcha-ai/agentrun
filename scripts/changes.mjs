@@ -547,10 +547,10 @@ export const hasVersionSection = (text, version) => text.split('\n').some(line =
 /** The version a pyproject.toml's [project] table names, or undefined. */
 export const pythonVersionOf = text => /^\[project\][\s\S]*?^version\s*=\s*"([^"]*)"/m.exec(text)?.[1];
 /** Each Python project by its directory, and what it publishes, by its path under that directory: its project files and its
- *  package (the connector's sdist carries its in-tree build backend too). */
+ *  package (the connector's sdist carries its in-tree build backend and its tests too). */
 export const PYTHON_PROJECTS = {
   python: path => ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE'].includes(path) || path.startsWith('agentrun/'),
-  connector: path => ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'].includes(path) || path.startsWith('src/') || path.startsWith('build_support/'),
+  connector: path => ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'].includes(path) || path.startsWith('src/') || path.startsWith('build_support/') || path.startsWith('tests/'),
 };
 
 /** The newest release tag (v*) reachable from HEAD, or null when there is none. */

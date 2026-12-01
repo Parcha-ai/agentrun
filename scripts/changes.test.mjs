@@ -893,7 +893,7 @@ test('a pull request that moves the Python client\'s version is refused; one tha
   assert.equal(local().status, 0, local().stderr);
 }));
 
-test('the connector is held to the same two rules on its own line: its package, backend and provenance are published, its tests are not, and its development version starts the line', () => repo(async (root, git) => {
+test('the connector is held to the same two rules on its own line: its package, backend, tests and provenance are published, other files are not, and its development version starts the line', () => repo(async (root, git) => {
   await withVersion(root, git);
   const setConnector = async (version) => writeFile(join(root, 'connector/pyproject.toml'), `[project]\nname = "parcha-agentrun-connector"\nversion = "${version}"\n`);
   await mkdir(join(root, 'connector/src/agentrun_connector'), { recursive: true });
@@ -913,9 +913,10 @@ test('the connector is held to the same two rules on its own line: its package, 
   await commitAll(git, 'release: the connector\'s first version');
   const base = (await git('rev-parse', 'HEAD')).stdout.trim();
   await git('tag', 'v0.1.0-beta.14');
-  await writeFile(join(root, 'connector/tests/test_cli.py'), 'MORE = 2\n');
-  assert.equal(await stalePython(root, base, 'connector'), false, 'its tests are not published');
-  for (const path of ['connector/PROVENANCE.md', 'connector/build_support/backend.py']) {
+  await writeFile(join(root, 'connector/notes.txt'), 'local\n');
+  assert.equal(await stalePython(root, base, 'connector'), false, 'a file its sdist leaves out is not published');
+  await rm(join(root, 'connector/notes.txt'));
+  for (const path of ['connector/PROVENANCE.md', 'connector/build_support/backend.py', 'connector/tests/test_cli.py']) {
     await mkdir(join(root, path, '..'), { recursive: true });
     await writeFile(join(root, path), 'changed\n');
     assert.equal(await stalePython(root, base, 'connector'), true, `${path} is published`);

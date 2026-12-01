@@ -256,6 +256,7 @@ async function connectorTree(t, options) {
   await write('connector/pyproject.toml', connectorProject(options));
   await write('connector/src/agentrun_connector/__init__.py', `__version__ = "${options?.version ?? '0.1.11'}"\n`);
   await write('connector/src/agentrun_connector/cli.py', 'def main(argv=None): return 0\n');
+  await write('connector/build_support/backend.py', 'def build_wheel(*args): return ""\n');
   await write('connector/tests/test_cli.py', 'import unittest\n');
   return { root, write };
 }
@@ -267,14 +268,16 @@ import io, json, os, sys, tarfile, zipfile
 root, version, dist, edit = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
 src = os.path.join(root, "connector")
 package = ["src/agentrun_connector/" + name for name in sorted(os.listdir(os.path.join(src, "src/agentrun_connector")))]
+carried = [tree + "/" + name for tree in ("build_support", "tests") for name in sorted(os.listdir(os.path.join(src, tree))) if name.endswith(".py")]
 def data(name):
     if name in edit: return edit[name].encode()
     with open(os.path.join(src, name), "rb") as handle: return handle.read()
 os.makedirs(dist, exist_ok=True)
 base = f"parcha_agentrun_connector-{version}"
 with tarfile.open(os.path.join(dist, base + ".tar.gz"), "w:gz") as tar:
-    for name in ["pyproject.toml", "README.md", "LICENSE", "NOTICE", "PROVENANCE.md"] + package + ["PKG-INFO"]:
-        body = b"Metadata-Version: 2.4\\n" if name == "PKG-INFO" else data(name)
+    for name in ["pyproject.toml", "README.md", "LICENSE", "NOTICE", "PROVENANCE.md"] + package + carried + ["PKG-INFO"] + list(edit.get("extra", {})):
+        if name in edit and edit[name] is None: continue
+        body = b"Metadata-Version: 2.4\\n" if name == "PKG-INFO" else edit["extra"][name].encode() if name in edit.get("extra", {}) else data(name)
         info = tarfile.TarInfo(f"{base}/{name}"); info.size = len(body); tar.addfile(info, io.BytesIO(body))
 with zipfile.ZipFile(os.path.join(dist, base + "-py3-none-any.whl"), "w") as wheel:
     for name in package: wheel.writestr(name[len("src/"):], data(name))
@@ -312,7 +315,7 @@ test('the connector project is the one to publish: its name, its line, its packa
   await assert.rejects(checkPythonProject(ok.root, connector), /connector\/NOTICE is missing/);
 });
 
-test('the connector\'s sdist and wheel are this tree\'s connector/, its package from src/, its NOTICE its own', { skip: !python && 'no python3 to write the archives with' }, async (t) => {
+test('the connector\'s sdist and wheel are this tree\'s connector/, its package from src/, its build backend and tests in the sdist, its NOTICE its own', { skip: !python && 'no python3 to write the archives with' }, async (t) => {
   const { connector } = PROJECTS;
   const { root } = await connectorTree(t);
   const dist = join(root, 'dist');
@@ -324,6 +327,10 @@ test('the connector\'s sdist and wheel are this tree\'s connector/, its package 
     ['the root NOTICE', { 'licenses/NOTICE': NOTICE }, /dist-info\/licenses\/NOTICE is not connector\/NOTICE/],
     ['another LICENSE', { 'licenses/LICENSE': 'MIT\n' }, /dist-info\/licenses\/LICENSE is not the root LICENSE/],
     ['no PROVENANCE', { 'PROVENANCE.md': 'elsewhere\n' }, /parcha_agentrun_connector-0\.1\.11\.tar\.gz: PROVENANCE\.md is not this tree's connector\/PROVENANCE\.md/],
+    ['an edited build backend', { 'build_support/backend.py': 'def build_wheel(*args): return "other"\n' }, /tar\.gz: build_support\/backend\.py is not this tree's connector\/build_support\/backend\.py/],
+    ['no build backend', { 'build_support/backend.py': null }, /tar\.gz is missing build_support\/backend\.py/],
+    ['an edited test', { 'tests/test_cli.py': 'import sys\n' }, /tar\.gz: tests\/test_cli\.py is not this tree's connector\/tests\/test_cli\.py/],
+    ['a test the tree does not have', { extra: { 'tests/test_gone.py': 'import os\n' } }, /tar\.gz holds tests\/test_gone\.py, which this tree's connector\/tests does not/],
   ]) {
     const edited = join(root, name.replace(/ /g, '-'));
     connectorDistOf(root, '0.1.11', edited, edit);

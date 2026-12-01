@@ -61,13 +61,14 @@ result.update({"script": "agentrun-connector", "help": True})
 `;
 
 /** What the release publishes to PyPI, by --project: each project's directory, its distribution and import names, where its
- *  package sits under the directory (`src`), the files its sdist carries beside the package, the licence files that must be
+ *  package sits under the directory (`src`), the files its sdist carries beside the package and the Python sources of the
+ *  directories it carries whole (`sdistTrees`: the connector's in-tree build backend and its tests), the licence files that must be
  *  the repository root's (the rest are the project's own), the version its line starts above (`floor`, or none), and its
  *  clean-venv smoke. The client depends on nothing and installs with no index; the connector's dependencies come from PyPI,
  *  before its smoke refuses the network. */
 export const PROJECTS = {
-  python: { key: 'python', dir: 'python', name: PYTHON_NAME, module: 'agentrun', src: '', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE'], rootLicences: ['LICENSE', 'NOTICE'], floor: PYPI_FLOOR, dependencies: false, smoke: CLIENT_SMOKE },
-  connector: { key: 'connector', dir: 'connector', name: 'parcha-agentrun-connector', module: 'agentrun_connector', src: 'src', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'], rootLicences: ['LICENSE'], floor: null, dependencies: true, smoke: CONNECTOR_SMOKE },
+  python: { key: 'python', dir: 'python', name: PYTHON_NAME, module: 'agentrun', src: '', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE'], sdistTrees: [], rootLicences: ['LICENSE', 'NOTICE'], floor: PYPI_FLOOR, dependencies: false, smoke: CLIENT_SMOKE },
+  connector: { key: 'connector', dir: 'connector', name: 'parcha-agentrun-connector', module: 'agentrun_connector', src: 'src', files: ['pyproject.toml', 'README.md', 'LICENSE', 'NOTICE', 'PROVENANCE.md'], sdistTrees: ['build_support', 'tests'], rootLicences: ['LICENSE'], floor: null, dependencies: true, smoke: CONNECTOR_SMOKE },
 };
 /** A project's normalized file name stem (PEP 625 and the wheel spec), and where its package sits under its directory. */
 const stem = project => project.name.replace(/-/g, '_');
@@ -159,6 +160,12 @@ export async function checkPythonDist(root, dist, python = 'python3', project = 
   const inWheel = await treeFiles(packageDir, join(root, dir, project.src));
   const inSdist = await treeFiles(packageDir, join(root, dir));
   const files_ = new Map(await Promise.all(project.files.map(async file => [file, sha256(await readFile(join(root, dir, file)).catch(() => Buffer.from('')))])));
+  // The directories the sdist carries whole, by their Python sources (what the connector's backend puts in): every one there,
+  // byte for byte, and none the tree does not have.
+  const trees = new Map();
+  for (const tree of project.sdistTrees) {
+    for (const [path, hash] of await treeFiles(join(root, dir, tree), join(root, dir))) if (path.endsWith('.py')) trees.set(path, hash);
+  }
   const same = (file, members, at, expected, tree, prefix) => {
     for (const [path, hash] of expected) {
       assert.ok(members.has(`${at}${path}`), `${file} is missing ${path}`);
@@ -181,7 +188,14 @@ export async function checkPythonDist(root, dist, python = 'python3', project = 
     assert.ok(members.has(at), `${wheel} is missing ${at}`);
     assert.equal(members.get(at), sha256(expected), `${wheel}: ${at} is not ${fromRoot ? `the root ${file}` : `${dir}/${file}`}`);
   }
-  same(sdist, await archiveMembers(join(dist, sdist), python), `${base}/`, new Map([...inSdist, ...files_]), inSdist, packagePath(project));
+  const sdistMembers = await archiveMembers(join(dist, sdist), python);
+  same(sdist, sdistMembers, `${base}/`, new Map([...inSdist, ...files_, ...trees]), inSdist, packagePath(project));
+  for (const tree of project.sdistTrees) {
+    for (const member of sdistMembers.keys()) {
+      const path = member.slice(`${base}/`.length);
+      if (path.startsWith(`${tree}/`)) assert.ok(trees.has(path), `${sdist} holds ${path}, which this tree's ${dir}/${tree} does not`);
+    }
+  }
   const files = [];
   for (const filename of [wheel, sdist].sort()) files.push({ filename, sha256: sha256(await readFile(join(dist, filename))) });
   return { name, version, files };
