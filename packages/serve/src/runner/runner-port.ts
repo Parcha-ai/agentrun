@@ -8,7 +8,9 @@ import { type Claim, type Command, CommandTaken, Fenced, type ReleasedState, typ
 import { Unanswered } from "../store/postgres/connection.js";
 import type { Agent } from "undici";
 import { fetch as undiciFetch } from "undici";
-import { pinnedAgent } from "../runner-api/tls.js";
+import { PinMismatch, pinnedAgent } from "../runner-api/tls.js";
+import { decodeWire, encodeWire } from "../runner-api/wire.js";
+import type { Journal, Staged } from "../store/store.js";
 import { CLAIM_TOKEN_HEADER, RUNNER_API_PREFIX, RUNNER_NAME_HEADER } from "../runner-api/names.js";
 import { CLAIM_EPOCH_HEADER } from "../runner-api/routes.js";
 
@@ -86,7 +88,17 @@ export interface RemoteRunnerPortOptions {
 }
 
 type Answer = Record<string, unknown>;
-type ClaimAnswer = { claim: Claim; token: string; envelope: Record<string, unknown> };
+type ClaimAnswer = { claim: Claim; token: string; run: { agentId: string; revisionId: string } | null; envelope: Record<string, unknown> };
+
+/** A connection that was never made: nothing of the call reached the server, so it is safe to send again. */
+const NEVER_SENT = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
+const neverSent = (error: unknown): boolean => {
+  for (let at: unknown = error; at instanceof Error; at = (at as Error & { cause?: unknown }).cause) {
+    if (NEVER_SENT.has((at as Error & { code?: string }).code ?? "")) return true;
+    if (at instanceof PinMismatch) return false;
+  }
+  return false;
+};
 
 /** The server's runner API as a RunnerPort. */
 export class RemoteRunnerPort {
@@ -108,8 +120,11 @@ export class RemoteRunnerPort {
     return held?.epoch === claim.epoch ? held.token : undefined;
   }
 
-  /** One call of the API: tried again while the server may be restarting, up to the retry budget, unless `once`. */
-  async #call(method: "GET" | "POST", path: string, body: unknown, options: { readonly claim?: Pick<Claim, "runId" | "epoch">; readonly signal?: AbortSignal; readonly once?: boolean } = {}): Promise<Answer> {
+  /** One call of the API: tried again while the server may be restarting (D2: a redeploy hands the store's owner lock
+   *  over), up to the retry budget, unless `once`. A call that may have reached the server and changed something (a
+   *  `write`: a commit, a take, a release, a store call) is sent again only when its connection was never made; any other
+   *  failure of it is Unanswered, so its caller reads back what landed, as it does a Postgres commit that went unanswered. */
+  async #call(method: "GET" | "POST", path: string, body: unknown, options: { readonly claim?: Pick<Claim, "runId" | "epoch">; readonly signal?: AbortSignal; readonly once?: boolean; readonly write?: boolean } = {}): Promise<Answer> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.#options.key}`, [RUNNER_NAME_HEADER]: this.#options.runner, "content-type": "application/json" };
     if (options.claim) {
       const token = this.tokenOf(options.claim);
@@ -118,7 +133,10 @@ export class RemoteRunnerPort {
       headers[CLAIM_EPOCH_HEADER] = String(options.claim.epoch);
     }
     const url = new URL(`${RUNNER_API_PREFIX}${path}`, this.#options.url);
-    const until = Date.now() + (this.#options.retryMs ?? REMOTE_RETRY_MS);
+    // Tried again up to the retry budget, or for a call of a claim up to the claim's own lease if that is later: a server
+    // back within the lease finds the claim still held (D2), and past it the runner's own deadline has stopped the loop.
+    const leased = options.claim ? (this.#untils.get(options.claim.runId) ?? 0) : 0;
+    const until = Math.max(Date.now() + (this.#options.retryMs ?? REMOTE_RETRY_MS), leased);
     let backoff = BACKOFF_FIRST_MS;
     for (;;) {
       let response: Awaited<ReturnType<typeof undiciFetch>>;
@@ -126,9 +144,10 @@ export class RemoteRunnerPort {
         response = await undiciFetch(url, { method, headers, dispatcher: this.#agent, ...(method === "GET" ? {} : { body: JSON.stringify(body ?? {}) }), ...(options.signal ? { signal: options.signal } : {}) });
       } catch (error) {
         if (options.signal?.aborted) throw error;
-        // No answer: the server may be between two processes. A call that may have landed (anything but a refused
-        // connection) is said as Unanswered once the budget is spent, so its caller reads back what it holds.
-        if (options.once || Date.now() + backoff > until) throw new Unanswered(`${method} ${path} (${(error as Error).message})`, this.#options.retryMs ?? REMOTE_RETRY_MS);
+        if (error instanceof Error && (error.cause instanceof PinMismatch || error instanceof PinMismatch)) throw error.cause instanceof PinMismatch ? error.cause : error;
+        // No answer: the server may be between two processes. A call that may have landed (anything but a connection
+        // never made) is said as Unanswered once the budget is spent, or at once for a write.
+        if (options.once || (options.write && !neverSent(error)) || Date.now() + backoff > until) throw new Unanswered(`${method} ${path} (${(error as Error).message}${(error as Error & { cause?: Error }).cause ? `: ${(error as Error & { cause?: Error }).cause!.message}` : ""})`, this.#options.retryMs ?? REMOTE_RETRY_MS);
         await new Promise((resolve) => setTimeout(resolve, backoff));
         backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
         continue;
@@ -154,12 +173,80 @@ export class RemoteRunnerPort {
       // The store's refusals, as the server's store threw them.
       if (response.status === 409 && error.code === "command_taken") throw new CommandTaken(String(error.runId), Number(error.commandId));
       if (response.status === 409 && error.code === "constraint") throw new StoreConstraint(error.message ?? "the store refused the write");
+      if (response.status === 422 && error.code === "store_error") throw decodeWire((answer.error as { error?: unknown }).error) as Error;
       throw new RunnerApiRefusal(response.status, error.code ?? "refused", `the runner API refused ${method} ${path} (${response.status}): ${error.message ?? text}`);
     }
   }
 
   #forget(claim: Pick<Claim, "runId" | "epoch">): void {
-    if (this.#tokens.get(claim.runId)?.epoch === claim.epoch) this.#tokens.delete(claim.runId);
+    if (this.#tokens.get(claim.runId)?.epoch !== claim.epoch) return;
+    this.#tokens.delete(claim.runId);
+    this.#runs.delete(claim.runId);
+    this.#untils.delete(claim.runId);
+  }
+
+  /** When each claim this runner holds runs out, as the server last stamped it (its claim or its renewal). */
+  readonly #untils = new Map<string, number>();
+
+  /** The run's agent and revision of each claim this runner holds, as the server named them with the claim. */
+  readonly #runs = new Map<string, { readonly agentId: string; readonly revisionId: string }>();
+
+  /** One call of the API for `claim`, with its token: `path` under its run, `body` encoded for the wire and the answer's
+   *  `field` decoded. A write is sent again only when its connection was never made (#call). */
+  async callClaim(claim: Pick<Claim, "runId" | "epoch">, path: string, body: Record<string, unknown>, field: string | null, write: boolean): Promise<unknown> {
+    const answer = await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}${path}`, body, { claim, write });
+    return field === null ? answer : decodeWire(answer[field]);
+  }
+
+  /** The claim this runner holds of `runId`, at its epoch, or undefined. */
+  claimOf(runId: string): Pick<Claim, "runId" | "epoch"> | undefined {
+    const held = this.#tokens.get(runId);
+    return held ? { runId, epoch: held.epoch } : undefined;
+  }
+
+  /** The claim a store call of a run's work is made under, read from its arguments as the server's scope reads them
+   *  (claim-scope.ts): its run (or that run's audit shadow), its claim, its agent, an agent query; a call that names
+   *  none of them (a shared setting, a revision by id) is made under any claim this runner holds. */
+  claimForCall(args: readonly unknown[]): Pick<Claim, "runId" | "epoch"> | undefined {
+    const first = args[0] as unknown;
+    const byRun = (runId: unknown) => (typeof runId === "string" ? this.claimOf(runId) ?? this.claimOf(runId.replace(/^shadow-/, "")) : undefined);
+    const byAgent = (agentId: unknown) => {
+      if (typeof agentId !== "string") return undefined;
+      for (const [runId, run] of this.#runs) if (run.agentId === agentId) return this.claimOf(runId);
+      return undefined;
+    };
+    if (typeof first === "string") return byRun(first) ?? byAgent(first) ?? this.#anyClaim();
+    if (typeof first === "object" && first !== null) {
+      const { runId, agentId } = first as { runId?: unknown; agentId?: unknown };
+      return byRun(runId) ?? byAgent(agentId) ?? this.#anyClaim();
+    }
+    return this.#anyClaim();
+  }
+
+  #anyClaim(): Pick<Claim, "runId" | "epoch"> | undefined {
+    const [first] = this.#tokens;
+    return first ? { runId: first[0], epoch: first[1].epoch } : undefined;
+  }
+
+  /** The store as a run's work reaches it through the API: every method of it (a.b) a call of that name, made under the
+   *  claim its arguments name (claimForCall) and checked by the server against the claim's scope (claim-scope.ts
+   *  RUNNER_CALLS). A call no claim this runner holds can be made under is refused here, unsent. */
+  storeFor(): Store {
+    const call = async (method: string, args: unknown[]): Promise<unknown> => {
+      const claim = this.claimForCall(args);
+      if (!claim) throw new NotServedRemotely(`the store's ${method}: a runner in remote mode reaches the store only for a claim it holds, and it holds none`);
+      return this.callClaim(claim, `/store/${method}`, { args: encodeWire(args) }, "answer", true);
+    };
+    const level = (path: string): unknown => new Proxy(function stub() {}, {
+      get: (_target, prop) => {
+        if (typeof prop !== "string" || prop === "then") return undefined;
+        if (path === "" && prop === "journal") return (claim: Claim) => this.journal(claim);
+        if (path === "" && prop === "readJournal") return undefined;
+        return level(path ? `${path}.${prop}` : prop);
+      },
+      apply: (_target, _this, args: unknown[]) => call(path, args),
+    });
+    return level("") as Store;
   }
 
   /** The runner's start: refused in words when the key, the source or the live cap refuses it. */
@@ -176,6 +263,8 @@ export class RemoteRunnerPort {
   /** Lets go of the connections. */
   async close(): Promise<void> {
     this.stopWaiting();
+    this.#watchStop.abort();
+    await this.#watching;
     await this.#agent.close();
   }
 
@@ -194,7 +283,12 @@ export class RemoteRunnerPort {
         throw error;
       }
       const claims = (answer.claims as ClaimAnswer[] | undefined) ?? [];
-      for (const one of claims) this.#tokens.set(one.claim.runId, { epoch: one.claim.epoch, token: one.token });
+      for (const one of claims) {
+        this.#tokens.set(one.claim.runId, { epoch: one.claim.epoch, token: one.token });
+        this.#untils.set(one.claim.runId, one.claim.until);
+        if (one.run) this.#runs.set(one.claim.runId, one.run);
+      }
+      if (claims.length > 0) this.#watchAgain();
       return claims.map((one) => one.claim);
     },
     claimable: async () => {
@@ -230,18 +324,19 @@ export class RemoteRunnerPort {
         this.#forget(claim);
         return new Fenced(claim.runId, claim.epoch);
       }
+      this.#untils.set(claim.runId, one.until);
       return { ...claim, until: one.until };
     });
   };
 
   release = async (claim: Claim, options: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry" } = {}): Promise<void> => {
-    await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}:release`, options, { claim });
+    await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}:release`, options, { claim, write: true });
     this.#forget(claim);
   };
 
-  journal = (): never => {
-    throw new NotServedRemotely("the runner API in this build serves no journal");
-  };
+  /** The claim's journal through the API: each commit with the stages made since the last one, in one request, so they
+   *  land in that commit's transaction on the server, under its fence. */
+  journal = (claim: Claim): Journal => new RemoteJournal(this, claim) as unknown as Journal;
 
   /** Every write through the API is committed on the server before it answers: nothing is left to flush. */
   flush = async (): Promise<void> => {};
@@ -267,17 +362,47 @@ export class RemoteRunnerPort {
   };
 
   take = async (claim: Claim, commandId: number, outcome?: "taken" | "refused", reason?: string): Promise<void> => {
-    await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}/commands/${commandId}:take`, { ...(outcome ? { outcome } : {}), ...(reason !== undefined ? { reason } : {}) }, { claim });
+    await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}/commands/${commandId}:take`, { ...(outcome ? { outcome } : {}), ...(reason !== undefined ? { reason } : {}) }, { claim, write: true });
   };
 
   retry = async (claim: Claim, commandId: number): Promise<number> => {
-    const answer = await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}/commands/${commandId}:retry`, {}, { claim });
+    const answer = await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}/commands/${commandId}:retry`, {}, { claim, write: true });
     return Number(answer.tries);
   };
 
-  /** No in-process bus reaches a remote runner: a run queued on the server is claimed by the next claims:wait, which the
-   *  server holds open until one is queued. */
-  watchCommands = (): (() => void) => () => {};
+  /** A command row written for a run this runner holds wakes its listeners, as the store's in-process bus does a runner
+   *  beside its server: a long poll of the server (claims:watch) over every claim held, asked again as each answer comes.
+   *  A run queued on the server is claimed by the next claims:wait, which the server holds open until one is. */
+  watchCommands = (listener: (event: { readonly runId: string; readonly what: "written" | "answered" | "queued" }) => void): (() => void) => {
+    this.#listeners.add(listener);
+    this.#watchAgain();
+    return () => void this.#listeners.delete(listener);
+  };
+
+  readonly #listeners = new Set<(event: { readonly runId: string; readonly what: "written" | "answered" | "queued" }) => void>();
+  #watching: Promise<void> | undefined;
+  #watchStop = new AbortController();
+
+  /** Starts the watch's long poll while there are listeners and claims, once. */
+  #watchAgain(): void {
+    if (this.#watching || this.#listeners.size === 0 || this.#tokens.size === 0 || this.#watchStop.signal.aborted) return;
+    this.#watching = (async () => {
+      while (this.#listeners.size > 0 && this.#tokens.size > 0 && !this.#watchStop.signal.aborted) {
+        const claims = [...this.#tokens].map(([runId, held]) => ({ runId, epoch: held.epoch, token: held.token }));
+        try {
+          const answer = await this.#call("POST", "/claims:watch", { claims, waitMs: this.#options.waitMs ?? 0 }, { signal: this.#watchStop.signal, once: true });
+          for (const runId of (answer.woken as string[] | undefined) ?? []) for (const listener of this.#listeners) listener({ runId, what: "written" });
+          if (((answer.woken as string[] | undefined) ?? []).length === 0 && (this.#options.waitMs ?? 0) === 0) await new Promise((resolve) => setTimeout(resolve, 1_000));
+        } catch {
+          if (this.#watchStop.signal.aborted) return;
+          // The runner's own poll reads its commands meanwhile; the watch only hurries it.
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+        }
+      }
+    })().finally(() => {
+      this.#watching = undefined;
+    });
+  }
 
   /** This runner's word that it is there, written by the server on its behalf (presence:put, renew, remove). */
   #knows = 0;
@@ -305,3 +430,46 @@ export class RemoteRunnerPort {
 }
 
 export type { RunnerRow };
+
+/** A claim's journal on the server, through the runner API (RemoteRunnerPort.journal): pi-durable's Storage for the run.
+ *  Stages wait here for the next commit and go with it, so they land in that commit's one transaction on the server, as a
+ *  journal on the store lands them. A commit whose answer was lost is Unanswered (its outcome unknown), never sent again.
+ *  Every read's last argument is its context, which stays here: the server reads with its own. */
+class RemoteJournal {
+  readonly runId: string;
+  readonly #port: RemoteRunnerPort;
+  readonly #claim: Claim;
+  #staged: Staged[] = [];
+  constructor(port: RemoteRunnerPort, claim: Claim) {
+    this.#port = port;
+    this.#claim = claim;
+    this.runId = claim.runId;
+  }
+  stage(staged: Staged): void {
+    this.#staged.push(staged);
+  }
+  async commit(batches: readonly unknown[], receive: (index: number, seq: never) => void): Promise<unknown> {
+    const staged = this.#staged;
+    this.#staged = [];
+    const answer = (await this.#port.callClaim(this.#claim, "/journal:commit", { staged: encodeWire(staged), batches: encodeWire(batches) }, null, true)) as { result: unknown; seqs: unknown };
+    for (const [index, seq] of decodeWire(answer.seqs) as [number, never][]) receive(index, seq);
+    return decodeWire(answer.result);
+  }
+  async mintId(): Promise<never> {
+    return (await this.#port.callClaim(this.#claim, "/journal:mintId", {}, "id", false)) as never;
+  }
+  async close(): Promise<void> {
+    await this.#port.callClaim(this.#claim, "/journal:close", {}, null, false);
+  }
+  /** One of the journal's reads (claim-scope.ts readOf names them), its context left out. */
+  read(method: string, args: readonly unknown[]): Promise<unknown> {
+    return this.#port.callClaim(this.#claim, "/journal:read", { method, args: encodeWire(args.slice(0, -1)) }, "answer", false);
+  }
+}
+for (const read of ["conversation", "scanConversations", "entry", "findLatestHeadMarker", "scanEntries", "task", "scanTasks", "submission", "scanSubmissions", "submissionByRequest", "findDocument", "document", "scanDocuments", "commitsAfter"] as const) {
+  Object.defineProperty(RemoteJournal.prototype, read, {
+    value(this: RemoteJournal, ...args: unknown[]) {
+      return this.read(read, args);
+    },
+  });
+}

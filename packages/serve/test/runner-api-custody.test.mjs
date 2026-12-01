@@ -40,10 +40,16 @@ const PASSES = {
   "POST /v2/runner/claims/{run}/commands": { body: { after: 0 }, ok: (body) => Array.isArray(body.commands) },
   "POST /v2/runner/claims/{run}/commands/{id}:take": { command: true, body: {}, ok: () => true },
   "POST /v2/runner/claims/{run}/commands/{id}:retry": { command: true, body: {}, ok: (body) => body.tries === 1 },
+  "POST /v2/runner/claims:watch": { watch: true, ok: (body) => Array.isArray(body.woken) && body.fenced.length === 0 },
+  "POST /v2/runner/claims/{run}/store/{call}": { call: "runs.get", runArgs: true, ok: (body) => body.answer?.id !== undefined },
+  "POST /v2/runner/claims/{run}/journal:commit": { body: { staged: [], batches: [] }, ok: (body) => body.result !== undefined },
+  "POST /v2/runner/claims/{run}/journal:mintId": { body: {}, ok: (body) => typeof body.id === "number" },
+  "POST /v2/runner/claims/{run}/journal:read": { body: { method: "scanConversations", args: [{}, 1, { $: "u" }] }, ok: (body) => Array.isArray(body.answer?.items) },
+  "POST /v2/runner/claims/{run}/journal:close": { body: {}, ok: () => true },
 };
 
-/** A route's path for `runId`, and for a command route the command row `commandId`. */
-const pathOf = (route, runId, commandId = 1) => route.path.replace("{run}", runId).replace("{id}", String(commandId));
+/** A route's path for `runId`, for a command route the command row `commandId`, and for the store route its row's call. */
+const pathOf = (route, runId, commandId = 1) => route.path.replace("{run}", runId).replace("{id}", String(commandId)).replace("{call}", PASSES[`${route.method} ${route.path}`]?.call ?? "");
 
 /** A steer written for each run, so each run has a command row of its own: the rows a command route takes or retries. */
 const steered = (server, runId) => server.command(runId, { kind: "steer", body: { content: "Go on." } });
@@ -79,6 +85,19 @@ test("every route of the runner API refuses a call with no runner key or one it 
           assert.deepEqual([crossed.body.fenced, crossed.body.commands], [[claim.runId], {}], `claims:commands with another run's token: ${JSON.stringify(crossed.body)}`);
           body = { claims: [{ runId: claim.runId, epoch: claim.epoch, token: claim.token, after: 0 }] };
         }
+        if (row.watch) {
+          const claim = await claimed(server, call);
+          const other = await claimed(server, call);
+          const crossed = await call("POST", route.path, { body: { claims: [{ runId: claim.runId, epoch: claim.epoch, token: other.token }], waitMs: 0 } });
+          assert.deepEqual(crossed.body.fenced, [claim.runId], `claims:watch with another run's token: ${JSON.stringify(crossed.body)}`);
+          // A steer written while the watch waits wakes it with the run.
+          const watching = call("POST", route.path, { body: { claims: [{ runId: claim.runId, epoch: claim.epoch, token: claim.token }], waitMs: 5_000 } });
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          await steered(server, claim.runId);
+          const woke = await watching;
+          assert.deepEqual(woke.body.woken, [claim.runId], JSON.stringify(woke.body));
+          body = { claims: [{ runId: claim.runId, epoch: claim.epoch, token: claim.token }], waitMs: 0 };
+        }
         if (row.renew) {
           const claim = await claimed(server, call);
           // Another run's token in the right run's place is fenced, never renewed.
@@ -96,6 +115,8 @@ test("every route of the runner API refuses a call with no runner key or one it 
       // A route of one run: each wrong proof refused, on a claim of its own each time.
       const target = await claimed(server, call);
       const command = row.command ? await steered(server, target.runId) : undefined;
+      // The store route's call names its own run in its arguments.
+      if (row.runArgs) row.body = { args: [target.runId] };
       for (const key of [null, runnerKey()]) {
         const refused = await call(route.method, pathOf(route, target.runId), { key, token: target.token, epoch: target.epoch, body: row.body });
         assert.equal(refused.status, 401, `${name} with ${key === null ? "no runner key" : "a key the server does not hold"}`);
