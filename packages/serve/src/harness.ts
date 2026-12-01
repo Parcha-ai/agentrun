@@ -48,7 +48,9 @@ export const HARNESS_CATALOG_VENDOR: Readonly<Record<string, string>> = Object.f
 /** `id`: one of the table's (harness-table.ts harnessIds): a built-in one (HARNESSES) or one an owner's harness module adds.
  *  `label`: its name in a sentence. `promises`: what it promises (HarnessPromises), as capabilities show it. */
 /** `card`: what its owner reads before running it (HarnessEntry.card: Cursor's, billed to the owner's plan). */
-export type HarnessOffer = { id: string; label: string; promises: HarnessPromises; available: boolean; steer: boolean; reason?: string; default_model?: string | null; keys?: readonly string[]; installs?: "on_first_use"; card?: string };
+/** `notAllowed` (never served): a harness this server refuses for what it is, not for a setting it lacks (opencode-off.ts:
+ *  OpenCode on a server that serves others), so a save naming it is refused, never saved with a warning. */
+export type HarnessOffer = { id: string; label: string; promises: HarnessPromises; available: boolean; steer: boolean; reason?: string; default_model?: string | null; keys?: readonly string[]; installs?: "on_first_use"; card?: string; notAllowed?: true };
 /** A harness as capabilities list it: an offer with its `default_model` resolved (harnessOffers), never left out, and
  *  the memory a run of it reserves (`run_memory_mib`). */
 export type HarnessCapability = HarnessOffer & { default_model: string | null; models: string[]; ready_models: string[]; free_models: { id: string; context_window: number }[]; run_memory_mib: number; needs?: HarnessNeed[]; noModelRuns?: true };

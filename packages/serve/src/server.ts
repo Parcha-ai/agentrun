@@ -72,6 +72,7 @@ import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
+import { harnessOff, offersOff } from "./opencode-off.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
@@ -679,6 +680,9 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  it is this process's finding, never a store's, so another runner on a shared store never inherits it. A runner in
    *  its own process takes its own operator's opt-in from its own environment (runner/main.ts runnerLoopback). */
   localInstall: boolean;
+  /** Whether this server serves others (the API-only profile, a public URL, or a listener past loopback): the runner
+   *  beside it is told (runner/beside.ts servesOthers), and refuses OpenCode's runs where it does (opencode-off.ts). */
+  servesOthers: boolean;
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
   ollamaHost: string | undefined;
@@ -1190,8 +1194,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     // whether a run of it can start now on some model it offers: one whose every model lacks a key or the sign-in
     // (noModelRuns: pi with neither) is not, though a save and a run read it as a harness that runs here (runnable.ts), so
     // their words name the model it lacks. One whose default lacks a key while another model runs is (its `needs` says
-    // what the default lacks).
-    harnesses: harnesses.map(({ keys: _keys, noModelRuns, ...offer }) => ({ ...offer, available: offer.available && !noModelRuns, max_concurrent_runs: Math.min(maxRuns, runsThatFit(offer.id, memory, env)) })),
+    // what the default lacks). `notAllowed` is a save's and a run's to read: the offer's reason says it.
+    harnesses: harnesses.map(({ keys: _keys, noModelRuns, notAllowed: _notAllowed, ...offer }) => ({ ...offer, available: offer.available && !noModelRuns, max_concurrent_runs: Math.min(maxRuns, runsThatFit(offer.id, memory, env)) })),
     /** The places a revision may name (`definition.place`), this host's default (null where a new agent must name one),
      *  and whether this server has each box. */
     places: placesOf(boxes, boxAllowOf(env), runner),
@@ -1493,6 +1497,11 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
 
 async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[] }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn } = checked;
+  // Whether this server serves others: the API-only profile, a public URL, or a listener past loopback. What native
+  // connections and CLI learning run only without, and what turns OpenCode off (opencode-off.ts), as a server whose runs
+  // run on runners apart does (--no-runner: they can't tell whom it serves). The runner beside this one is told it.
+  const servesOthers = options.apiOnly === true || Boolean(options.publicUrl) || !isLoopback(options.host ?? DEFAULT_HOST);
+  const openCodeOff = servesOthers || options.runnerApart === true;
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
@@ -1893,7 +1902,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const next = await harnessOffers(offersEnvOf(env));
       log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started) }));
       if (mine !== probes) return;
-      [offers, offersFrom] = [next, from];
+      [offers, offersFrom] = [openCodeOff ? offersOff(next) : next, from];
       recompose();
     } finally {
       if (mine === probes) probing = undefined;
@@ -3876,7 +3885,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const execution = nativeExecutionOverrides(revision.body);
       if (execution.length) throw new ApiError("agent_not_runnable", NATIVE_EXECUTION_SETTINGS_UNSUPPORTED, { fields: execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })) });
       if (((revision.body as { maxToolCalls?: number }).maxToolCalls ?? 0) > 0) throw new ApiError("agent_not_runnable", NATIVE_TOOL_BUDGET_UNSUPPORTED, { fields: [{ field: "definition.max_tool_calls", reason: "not_an_option", message: NATIVE_TOOL_BUDGET_UNSUPPORTED }] });
-      if (!native.remote && (options.apiOnly || options.publicUrl || !isLoopback(host))) throw new ApiError("agent_not_runnable", "Native connections run only on an AgentRun server bound to loopback on the source machine, without a public URL.");
+      if (!native.remote && servesOthers) throw new ApiError("agent_not_runnable", "Native connections run only on an AgentRun server bound to loopback on the source machine, without a public URL.");
       if (capped) throw new ApiError("agent_not_runnable", NATIVE_CAP_UNSUPPORTED);
       if(native.remote)await new RemoteConnectors(store).assertReady(native);else await launchNative(native); return;
     }
@@ -4444,6 +4453,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // missing lists them and goes on: a model refused for want of one of them is the same lack, and once they are added
     // the next plan reads the model again.
     const lacking = plan && missing.length > 0;
+    // A harness this server refuses for what it is (opencode-off.ts), the choice's or the package's: refused as a save of
+    // the agent would be, before its model is read, in a plan too.
+    const off = harnessOff(choice ? choice.harness : packageHarness(pkg), openCodeOff);
+    if (off) throw invalid([{ field: "definition.harness", reason: "not_allowed", message: off }]);
     const unrunnable = choice && !lacking && (await choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)));
     if (choice && unrunnable) {
       const message = `The ${pkg.name} template's choice ${choice.label} runs ${choice.model} on ${choice.harness}, which this server can't run: ${unrunnable.replace(/\.$/, "")}. Nothing was created.`;
@@ -5907,7 +5920,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return send(res, 200, found.name === "remoteCommandEvents" ? await broker.events(connectorId, commandId, body) : await broker.complete(connectorId, commandId, body));
     }
     if (found.name === "startCliLearningRun") {
-      if (options.apiOnly || options.publicUrl || !isLoopback(host) || !isLoopback(req.socket.remoteAddress ?? "")) throw new ApiError("forbidden", "CLI learning runs require the enrolled local source server.");
+      if (servesOthers || !isLoopback(req.socket.remoteAddress ?? "")) throw new ApiError("forbidden", "CLI learning runs require the enrolled local source server.");
       const connectionId=decodeURIComponent(found.pattern.exec(path)![1]!);
       const broker=new CliLearningConnections(store,sdkSecret);
       const connection=await broker.authenticate(connectionId,String(req.headers.authorization??"").replace(/^Bearer /,""));
@@ -5951,7 +5964,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
     }
     if (found.capability) throw unsupported(found.capability, UNSUPPORTED[found.capability]!);
-    if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && (options.apiOnly || options.publicUrl || !isLoopback(host))) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
+    if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");
     const [, first, second] = found.pattern.exec(path)!;
     const id = first ? decodeURIComponent(first) : "";
     // A scoped request (workspace-scope.ts) reads another workspace's run or agent as a missing one, before its purge or
@@ -6080,7 +6093,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "verifyNative": {
         const before=await needAgent(id);
-        if(!nativeOf(before.revision?.body)?.remote && (options.apiOnly || options.publicUrl || !isLoopback(host)))throw new ApiError("forbidden","Local native verification must run on the source machine.");
+        if(!nativeOf(before.revision?.body)?.remote && servesOthers)throw new ApiError("forbidden","Local native verification must run on the source machine.");
         const entry=nativeOf(before.revision?.body)?.remote?await verifyRemote(store,before):await verifyConnection(store,before);
         return send(res,200,{native:nativeOf(entry.revision?.body)});
       }
@@ -6214,6 +6227,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (typeof revision !== "string" || !ID.test(revision)) throw invalid([{ field: "revision", reason: revision === undefined ? "missing" : "wrong_type", message: "revision is a revision id of this agent" }]);
           const candidate = await agents.revision(id, revision);
           if (!candidate) throw invalid([{ field: "revision", reason: "not_an_option", message: `${revision} is not a revision of the agent ${id}` }]);
+          // A revision on a harness this server refuses for what it is (opencode-off.ts) is not made current, as its save
+          // would not be.
+          const off = harnessOff(harnessOfBody(candidate.revision.body as { harness?: string }), openCodeOff);
+          if (off) throw invalid([{ field: "definition.harness", reason: "not_allowed", message: off }]);
           if (sourceSyncOf(candidate.revision.body)?.id !== sourceSyncOf(entry.revision?.body)?.id) throw new ApiError("input_invalid", "A revision restore cannot change this agent’s source ownership. Keep a revision from after Move.");
           if (stable(cliLearningOf(candidate.revision.body)) !== stable(cliLearningOf(entry.revision?.body))) throw new ApiError("input_invalid", "A revision restore cannot change the enrolled CLI learning connection.");
           if (stable(nativeOf(candidate.revision.body)) !== stable(nativeOf(entry.revision?.body))) throw new ApiError("input_invalid", "This revision changes the native connection. Reconnect or verify through the native connection controls; ordinary revision restore cannot change its source or connection state.");
@@ -8186,6 +8203,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },
     localInstall,
+    servesOthers,
     ollamaHost,
     own: mcpServers.own,
     ...(fauxGitHub ? { fauxGitHub: { api: fauxGitHub.url, ...(fauxGitHub.web ? { web: fauxGitHub.web } : {}) } } : {}),

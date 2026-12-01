@@ -17,6 +17,7 @@ import { harnessOf, planRecipeOf } from "../harness-table.js";
 import { harnessKeysSaved, RECIPE_SIGN_IN_PERSON_ONLY } from "../harness-keys.js";
 import type { SealedKeys, Settings } from "../store/index.js";
 import { hostMemory, neverFits } from "../host.js";
+import { harnessOff } from "../opencode-off.js";
 import { personStarted, type RunLaunch } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES } from "./adapter-run-spec.js";
@@ -57,6 +58,14 @@ export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.Proce
   if (recipe !== undefined && !(await harnessKeysSaved(deps.store, recipe))) throw new ClaimRefused(RECIPE_SIGN_IN_PERSON_ONLY);
 }
 
+/** Refuses at its claim a run of OpenCode on a runner where it is off (AdapterSpecDeps.openCodeOff, opencode-off.ts), on
+ *  every path a claim takes (run-child-host.ts staysInRunner, and here): first, before anything of the run is read, made
+ *  or started. */
+export function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "openCodeOff">, harness: string): void {
+  const off = harnessOff(harness, deps.openCodeOff === true);
+  if (off) throw new ClaimRefused(off);
+}
+
 /** The dispatch's `resolve`, built from the runner's deps: it reads the run's revision (for a workflow revision) and
  *  returns the loop the run runs on, or undefined when this runner does not run it (the dispatch fails it in words).
  *  `keysCounted`: a run's own process (run-child.ts), whose runner counted its harness's key rows before it made the
@@ -64,6 +73,7 @@ export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.Proce
  *  it never counts them again; its claim's spec opens the claim's own keys and refuses the run if not every one opened. */
 export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean } = {}): (harness: string, launch: RunLaunch, runId: string) => Promise<LoopFactory | undefined> {
   return async (harness, launch, runId) => {
+    refuseHarnessOff(given, harness);
     if (!options.keysCounted) await refuseRecipeTriggerRun(given, harness, launch);
     // The model gateway saved in the console (model-gateway.ts), read from the store at each claim and laid over the run
     // environment as its variables would be, so a gateway saved or removed since reaches the next run with no restart. A

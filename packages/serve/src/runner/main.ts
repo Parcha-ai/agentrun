@@ -232,6 +232,9 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
     ...(loopback ? { mcpLoopback: true, mcpOwn: loopback.own, mcpOwnOf: () => serverOwn(store) } : {}),
+    // OpenCode off (opencode-off.ts): a runner in its own process is told nothing of whom its server serves, so it can't
+    // tell that the server serves its owner alone.
+    openCodeOff: true,
   };
   // `isolation`: each run a process of its own (run-child-host.ts), as the runner subcommand runs them; none, in this one
   // (a test's runner).
