@@ -123,21 +123,6 @@ Open the Console for them if possible. Use the matching Console for a named envi
 Give the same handoff if this client cannot connect to AgentRun's MCP or the needed tools are unavailable. If a write
 may already have succeeded, tell the person to check the Agents list before creating anything again.
 
-1. **Sign in to the Console.** Open [Billing](https://console.agentrun.ai/settings?section=billing) and have the person
-   sign in and select the destination workspace. Reuse an existing signed-in session. For a named environment, use
-   its own Billing page.
-2. **Fund the workspace or claim credits.** If it needs funding, guide the person to
-   [Partner credits](https://console.agentrun.ai/settings?section=billing#partner-credits) to claim $1,000 in
-   free credits subject to the displayed offers and eligibility, or to Billing to add funds. They complete any
-   required verification or payment in the Console. Wait until the Console confirms the funding or credit claim.
-   Reuse existing eligible funding and available credit without another payment. If you cannot observe confirmation,
-   use the question tool to confirm completion and wait for the answer.
-3. **Connect AgentRun MCP.** Reuse the host's connection for that endpoint if available. Otherwise add it using the
-   host's remote MCP setup and have the person finish browser sign-in and consent. Keep credentials in the host.
-   In **Settings → MCP clients** in the Console, confirm the client's workspace matches the one selected and funded
-   above. Resolve a mismatch before sending any content. Call `agent_list` with `include_public: false` to check read
-   access. If the server reports that the workspace still needs funds, return to Billing and wait for confirmation.
-
 Reuse an explicit choice to create or bring an agent. Otherwise:
 
 Question tool, header `Cloud agent`: "Would you like to create a new agent or bring an existing one?"
@@ -147,14 +132,33 @@ Recommendation: Create a new agent because AgentRun MCP can create it directly.
 
 #### Create a new agent
 
-Ask what the agent should do and what result it should produce (free text, one plain message). Draft its name,
-description and instructions for review. Use the hosted MCP tool's advertised fields and confirm any selected
-runtime, model or compute with the person. If a requested setting can't be set or verified through MCP, open the
-Console to continue setup. Start with no added tools, skills, repository access or schedules.
+Use the task and result the person already described. If either is missing, ask for it (free text, one plain message).
+Draft the name, description and instructions as soon as you know the task, even while sign-in or funding is pending.
+Never ask for workspace confirmation before drafting. Start with no added tools, skills, repository access or schedules.
 
-Check the draft with `agent_create` using `validate_only: true`. Include `name`, `description` and `system_prompt`, plus
-any reviewed settings the tool supports. Resolve validation errors with the person and show the final draft and
-destination workspace. After the person approves, call `agent_create` once with the same values and
+Complete the following before using Cloud tools:
+
+1. **Sign in to the Console.** Open [Billing](https://console.agentrun.ai/settings?section=billing) and have the person
+   sign in. Reuse an existing signed-in session and its selected workspace unless the person named another. For a
+   named environment, use its own Billing page.
+2. **Fund the workspace or claim credits.** If it needs funding, guide the person to
+   [Partner credits](https://console.agentrun.ai/settings?section=billing#partner-credits) to claim $1,000 in
+   free credits subject to the displayed offers and eligibility, or to Billing to add funds. They complete any
+   required verification or payment in the Console. Wait until the Console confirms the funding or credit claim.
+   Reuse existing eligible funding and available credit without another payment. If you cannot observe confirmation,
+   use the question tool to confirm completion and wait for the answer.
+3. **Connect AgentRun MCP.** Reuse the host's connection for that endpoint if available. Otherwise add it using the
+   host's remote MCP setup and have the person finish browser sign-in and consent. Keep credentials in the host.
+   Use the workspace bound to the connection. If a workspace mismatch is reported or the connection identifies a
+   different workspace than the person explicitly requested, resolve it in **Settings → MCP clients** before sending
+   the draft. Call `agent_list` with `include_public: false` to check read access. If the server reports that the
+   workspace still needs funds, return to Billing and wait for confirmation.
+
+Use the hosted MCP tool's advertised fields and confirm any selected runtime, model or compute with the person. If a
+requested setting can't be set or verified through MCP, open the Console to continue setup. Check the draft with
+`agent_create` using `validate_only: true`. Include `name`, `description` and `system_prompt`, plus any reviewed settings
+the tool supports. Resolve validation errors with the person and include the destination workspace if known in the
+same review as the final draft. After the person approves, call `agent_create` once with the same values and
 `validate_only: false`. Creation makes the agent available and starts no run. If the write's outcome is uncertain,
 look for it with `agent_list` before doing anything else. If you cannot tell whether it was created, stop and point the
 person to the Console.

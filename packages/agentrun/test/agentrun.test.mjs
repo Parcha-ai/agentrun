@@ -943,13 +943,16 @@ test("the setup skill takes Cloud users through funding before connecting the ho
   assert.match(cloud, /`https:\/\/api\.agentrun\.ai\/mcp`/);
   assert.doesNotMatch(cloud, /agentrun login|agentrun whoami|curl -fsSL|\/v2\//);
   assert.deepEqual(shellBlocks(cloud), [], "Cloud setup uses the host's MCP connection");
-  const [, consoleSignIn, funding, connect] = cloud.split(/^\d+\. \*\*/m);
+  const [draft, consoleSignIn, funding, connect] = cloud.split(/^\d+\. \*\*/m);
+  assert.match(draft, /Draft the name, description and instructions.*even while sign-in or funding is pending/);
+  assert.match(draft, /Never ask for workspace confirmation before drafting/);
   assert.match(consoleSignIn, /https:\/\/console\.agentrun\.ai\/settings\?section=billing\)/);
   assert.match(funding, /billing#partner-credits/);
   assert.match(funding, /Wait until the Console confirms the funding or credit claim/);
   assert.match(funding, /confirm completion and wait for the answer/);
   assert.match(funding, /Reuse existing eligible funding/);
-  assert.match(connect, /client's workspace matches the one selected and funded\s+above/);
+  assert.match(connect, /Use the workspace bound to the connection\. If a workspace mismatch is reported/);
+  assert.doesNotMatch(connect, /confirm the client's workspace|confirm the selected workspace/);
   assert.match(connect, /`agent_list` with `include_public: false`/);
 });
 
