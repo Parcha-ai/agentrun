@@ -6,7 +6,7 @@ import { CLAUDE_LOGIN_PROVIDER } from "../dist/claude-login.js";
 import { PLAN_PROVIDER } from "../dist/chatgpt-plan.js";
 import { MODEL_KEYS } from "../dist/model.js";
 import { budgetProviders, pricesInForce } from "../dist/prices.js";
-import { capOfBody, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
+import { capOfBody, limitsAfterRaisesOf, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
 
 const fields = (issues) => issues.map((issue) => [issue.field, issue.reason]);
 // The providers a server prices, as their charges name them: an allowance names one of them, letter for letter.
@@ -67,6 +67,9 @@ test("each refusal of a run's budgets names its field, in the input_invalid voca
     [{ limits: GOOD, max_cost_usd: 4.999999 }, [["limits", "invalid"]]],
     // Budgets of $0 in all: no cap.
     [{ limits: { time_usd: 0, other_usd: 0 } }, [["limits", "invalid"]]],
+    // Budgets each finite whose sum is not: no cap at all once kept (Infinity is stored as null).
+    [{ limits: { time_usd: 1e308, other_usd: 1e308 } }, [["limits", "invalid"]]],
+    [{ limits: { time_usd: 0, other_usd: 1e308, allowances: [{ provider: "daytona", usd: 1e308 }] } }, [["limits", "invalid"]]],
   ];
   for (const [body, expected] of cases) assert.deepEqual(fields(limitsIssues(body)), expected, JSON.stringify(body));
   // A trigger's target names its own place.
@@ -125,6 +128,8 @@ test("a raise of a run's budgets: every figure may rise and none may fall; one l
     [{ limits: { time_usd: -1 } }, [["limits.time_usd", "invalid"]]],
     [{ limits: { cash_usd: 1 } }, [["limits.cash_usd", "not_allowed"]]],
     [{ limits: "more" }, [["limits", "wrong_type"]]],
+    // Raised past what a number holds: no cap.
+    [{ limits: { time_usd: 1.7e308, other_usd: 1.7e308 } }, [["limits", "invalid"]]],
   ];
   for (const [body, expected] of refused) {
     const answer = raisedLimits(from, body);
@@ -142,6 +147,16 @@ test("the budgets a run stands under: its newest raise its runner took, else its
   assert.deepEqual(limitsNowOf(launched, [raise({ time_usd: 2, other_usd: 1 }, 5), raise({ time_usd: 3, other_usd: 1 }, 6), raise({ time_usd: 4, other_usd: 1 }, null)]), runLimitsOf({ time_usd: 3, other_usd: 1 }));
   assert.deepEqual(limitsNowOf(launched, [raise({ time_usd: 2, other_usd: 1 }, 5), raise({ time_usd: 3, other_usd: 1 }, 6, "ended")]), runLimitsOf({ time_usd: 2, other_usd: 1 }), "a refused row is none");
   assert.deepEqual(limitsNowOf(launched, [{ kind: "steer", body: { limits: { time_usd: 9, other_usd: 9 } }, takenAt: 1, refused: null }]), launched);
+});
+
+test("the budgets a raise starts from: the newest raise written, taken or not, else the run's own; a refused raise is none", () => {
+  const launched = runLimitsOf({ time_usd: 1, other_usd: 1 });
+  const raise = (limits, takenAt, refused = null) => ({ kind: "raise", body: { capUsd: limitsSumUsd(runLimitsOf(limits)), limits }, takenAt, refused });
+  assert.deepEqual(limitsAfterRaisesOf(launched, []), launched);
+  // A raise not taken yet is the one the next raise builds on, so the next keeps what it raised.
+  assert.deepEqual(limitsAfterRaisesOf(launched, [raise({ time_usd: 2, other_usd: 1 }, 5), raise({ time_usd: 3, other_usd: 1 }, null)]), runLimitsOf({ time_usd: 3, other_usd: 1 }));
+  assert.deepEqual(limitsAfterRaisesOf(launched, [raise({ time_usd: 2, other_usd: 1 }, 5), raise({ time_usd: 3, other_usd: 1 }, 6, "ended")]), runLimitsOf({ time_usd: 2, other_usd: 1 }), "a refused row is none");
+  assert.deepEqual(limitsAfterRaisesOf(launched, [{ kind: "steer", body: { limits: { time_usd: 9, other_usd: 9 } }, takenAt: null, refused: null }]), launched);
 });
 
 test("kept budgets that are not budgets read as none", () => {

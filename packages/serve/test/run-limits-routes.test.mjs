@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { launchOf } from "../dist/handed-values.js";
-import { agent, follow, serve } from "./support.mjs";
+import { agent, follow, serve, startInProcessRunner } from "./support.mjs";
 import { fakeClock, firings, made, schedule } from "./trigger-support.mjs";
 
 /** The tests' faux model priced on output only, $100 a million: a request's least (1,024 tokens) is $0.1024. */
@@ -54,6 +54,8 @@ test("a run body's limits are refused, nothing started, when they do not split i
     [{ limits: { ...LIMITS, allowances: [{ provider: "", usd: 1 }] } }, [["limits.allowances[0].provider", "invalid"]]],
     [{ limits: { ...LIMITS, allowances: [{ provider: "daytona", usd: 0 }] } }, [["limits.allowances[0].usd", "invalid"]]],
     [{ limits: { ...LIMITS, time_usd: -1 } }, [["limits.time_usd", "invalid"]]],
+    // Each figure finite, their sum not: no cap.
+    [{ limits: { time_usd: 1e308, other_usd: 1e308 } }, [["limits", "invalid"]]],
     // A provider as its charges name it, letter for letter: "Anthropic" is no provider here.
     [{ limits: { ...LIMITS, allowances: [{ provider: "daytona", usd: 0.25 }, { provider: "Anthropic", usd: 0.25 }] } }, [["limits.allowances[1].provider", "not_an_option"]]],
     [{ limits: { ...LIMITS, allowances: [{ provider: "nobody", usd: 0.5 }] } }, [["limits.allowances[0].provider", "not_an_option"]]],
@@ -125,6 +127,33 @@ test("PATCH raises a run's budgets: a figure left out keeps its own, a new provi
   await follow(api, runId, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
   const run = (await api("GET", `/runs/${runId}`)).body;
   assert.deepEqual([run.status, run.cost.cap_usd, run.cost.limits], ["completed", 1.52, expected], JSON.stringify(run));
+});
+
+test("raises its runner has not taken build on each other: each starts from the newest raise written, and two at once lose neither", { timeout: 120_000 }, async (t) => {
+  // The run pauses under a runner that then stops, so no raise below is taken until a runner starts again.
+  const { api, data } = await serve(t, { faux: OUTPUT_PRICED, runner: false });
+  const stopRunner = await startInProcessRunner(data, { faux: OUTPUT_PRICED });
+  const runId = await pausedWith(api, "stacked");
+  await stopRunner();
+  const patch = (limits) => api("PATCH", `/runs/${runId}`, { limits });
+  const time = await patch({ time_usd: 0.02 });
+  assert.deepEqual([time.status, time.body.max_cost_usd, time.body.limits], [200, 0.06, { time_usd: 0.02, other_usd: 0.04, allowances: [] }], JSON.stringify(time.body));
+  // Before the first is taken: it keeps the time raise, and the cap is both.
+  const other = await patch({ other_usd: 1 });
+  assert.deepEqual([other.status, other.body.max_cost_usd, other.body.limits], [200, 1.02, { time_usd: 0.02, other_usd: 1, allowances: [] }], JSON.stringify(other.body));
+  // Two at once: whichever is written second is written on the first.
+  const both = await Promise.all([patch({ allowances: [{ provider: "daytona", usd: 0.5 }] }), patch({ allowances: [{ provider: "e2b", usd: 0.5 }] })]);
+  assert.deepEqual(both.map((answer) => answer.status), [200, 200], JSON.stringify(both.map((answer) => answer.body)));
+  assert.deepEqual(both.map((answer) => answer.body.max_cost_usd).sort(), [1.52, 2.02], JSON.stringify(both.map((answer) => answer.body)));
+  const stopAgain = await startInProcessRunner(data, { faux: OUTPUT_PRICED });
+  try {
+    await follow(api, runId, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
+  } finally {
+    await stopAgain();
+  }
+  const run = (await api("GET", `/runs/${runId}`)).body;
+  const byProvider = (limits) => ({ ...limits, allowances: [...limits.allowances].sort((a, b) => a.provider.localeCompare(b.provider)) });
+  assert.deepEqual([run.status, run.cost.cap_usd, byProvider(run.cost.limits)], ["completed", 2.02, { time_usd: 0.02, other_usd: 1, allowances: [{ provider: "daytona", usd: 0.5 }, { provider: "e2b", usd: 0.5 }] }], JSON.stringify(run.cost));
 });
 
 test("PATCH refuses a raise that lowers a budget, a cap beside budgets that is not their sum, a cap alone for a run with budgets, and budgets for a run without", { timeout: 120_000 }, async (t) => {
