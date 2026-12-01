@@ -147,9 +147,10 @@ export function stretchAhead(usdPerSecond: number, room: number | undefined): St
   return { fits: "partial", seconds, usd: microUsd(usdPerSecond * seconds) };
 }
 
-/** The ledger's room for a step (RunLedger.paid room): the USD the budgets it draws on can still hold, undefined when
- *  the run has no cap. A ledger without it has no budget the meter can read, so every stretch is a whole one. */
-type Room = { room?(request: { chargedBy?: string; tool?: string }): number | undefined };
+/** The ledger's room for a step (RunLedger.paid room): the USD the budgets it draws on can still hold (NaN: unknown),
+ *  undefined when the run has no cap. A run's process gets it across the run's channel, so it may answer with a promise.
+ *  A ledger without it has no budget the meter can read, so every stretch is a whole one. */
+type Room = { room?(request: { chargedBy?: string; tool?: string }): number | undefined | Promise<number | undefined> };
 
 /** The run's ledger as the meter books on it, the run's pause for a refusal of the next stretch, and whether its cap can
  *  judge a step now (`judges`, RunLedger.judges: false while the run's spec, whose cap it is, is still built). `judged`
@@ -226,8 +227,10 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
   };
   /** The stretch ahead of `priced` of `provider`, within the room its budget has left; `mine`, a hold of this computer's
    *  own the ledger still counts, is room it may take again. */
-  const aheadOf = (provider: string, priced: readonly Priced[], mine = 0): StretchAhead => {
-    const room = (ledger.paid as (PaidBooking & Room) | undefined)?.room?.({ chargedBy: provider, tool: COMPUTE_TOOL });
+  const aheadOf = async (provider: string, priced: readonly Priced[], mine = 0): Promise<StretchAhead> => {
+    const paid = ledger.paid as (PaidBooking & Room) | undefined;
+    // An ask that fails is no room (a stretch the cap's to refuse); an unknown one (NaN) is no room either (stretchAhead).
+    const room = paid?.room ? await Promise.resolve().then(() => paid.room!({ chargedBy: provider, tool: COMPUTE_TOOL })).catch(() => 0) : undefined;
     return stretchAhead(priced.reduce((sum, one) => sum + one.usdPerSecond, 0), room === undefined ? undefined : room + mine);
   };
   /** Whether the run's cap can judge a step now: false while the run's spec, whose cap it is, is built. */
@@ -309,7 +312,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     const last = one.hold;
     one.hold = undefined;
     await last?.drop();
-    const ahead = aheadOf(one.provider, one.priced);
+    const ahead = await aheadOf(one.provider, one.priced);
     const next = await holdOf(one.provider, ahead, basisOf(one.provider, one.priced, ahead.seconds));
     if ("hold" in next) {
       if (one.stopped) await next.hold.drop();
@@ -335,7 +338,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     if (!("hold" in answer)) return pauseFor(one, answer);
     const whole = one.hold;
     if (whole && judging()) {
-      const fit = aheadOf(one.provider, one.priced, whole.usd);
+      const fit = await aheadOf(one.provider, one.priced, whole.usd);
       if (fit.usd < whole.usd) {
         const cut = await holdMade(one, fit);
         if ("hold" in cut) {
@@ -374,7 +377,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // the computer's first stretch is held, owed, once it can (start), before the run's first request is judged.
       if (!ledger.paid || usd === 0 || ledger.judges?.() === false) return undefined;
       // Within its budget's room: a stretch cut to it, or, with no billable second of room, a refusal, and no computer.
-      const ahead = aheadOf(provider, priced);
+      const ahead = await aheadOf(provider, priced);
       const held = await holdOf(provider, ahead, basisOf(provider, priced, ahead.seconds));
       if ("refused" in held) throw new ComputeRefused(held.refused);
       return held.hold;
@@ -398,7 +401,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // built, the hold waits for the spec's cap, at a whole stretch (no room is known yet), and is cut to the room once
       // it lands: nothing waits on it until then (a stop while the spec fails would wait forever), and the hold, once the
       // cap can judge, is let go at once if the computer was stopped.
-      const first = holdMade(one, aheadOf(provider, priced, ahead?.usd ?? 0)).then(async (answer) => {
+      const first = aheadOf(provider, priced, ahead?.usd ?? 0).then((fit) => holdMade(one, fit)).then(async (answer) => {
         if ("hold" in answer) {
           if (one.stopped) void answer.hold.drop();
           else one.hold = answer.hold;

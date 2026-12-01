@@ -79,9 +79,10 @@ type Hold = { usd: number; drop(): Promise<void> | void };
 type LedgerRefusal = Refusal;
 /** Up to the millionth of a dollar, so the cap's words name a figure never below the hold. */
 const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
-/** The ledger's room for a step (RunLedger.paid room): the USD the budgets it draws on can still hold, undefined when
- *  the run has no cap. A ledger without it has no budget a reserve can be judged within. */
-type Room = { room?(request: { chargedBy?: string; tool?: string }): number | undefined };
+/** The ledger's room for a step (RunLedger.paid room): the USD the budgets it draws on can still hold (NaN: unknown),
+ *  undefined when the run has no cap. A run's process gets it across the run's channel, so it may answer with a promise.
+ *  A ledger without it has no budget a reserve can be judged within. */
+type Room = { room?(request: { chargedBy?: string; tool?: string }): number | undefined | Promise<number | undefined> };
 /** A browser charge as its BROWSER_CHARGED record holds it. */
 type Booked = { tool: "browser"; charged_by: string; call: string | null; usd: number | null; seconds: number; tag: string; conversation: number; at: string; final: boolean; overbooked_s?: number };
 /** An open session: its conversation, its reserve, the through of its last charge and its last call. `refused`: the cap
@@ -162,10 +163,16 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     const booking = paid;
     const id = `browser:${name}#${(ledgerSeq += 1)}`;
     let roomUsd: number | undefined;
-    const ask = () => {
-      if (options.room) roomUsd = (booking as PaidBooking & Room).room?.({ chargedBy: provider, tool: BROWSER_TOOL });
-      return booking.admit({ id, name, holdUsd: usd, basis, chargedBy: provider, tool: BROWSER_TOOL, hold: true, ...(options.tag ? { tag: options.tag } : {}), ...(options.owed ? { owed: true as const } : {}) });
-    };
+    const admit = () => booking.admit({ id, name, holdUsd: usd, basis, chargedBy: provider, tool: BROWSER_TOOL, hold: true, ...(options.tag ? { tag: options.tag } : {}), ...(options.owed ? { owed: true as const } : {}) });
+    const room = options.room ? (booking as PaidBooking & Room).room : undefined;
+    // Its room read just before it is asked; an ask of it that fails is no room.
+    const ask = () =>
+      room
+        ? Promise.resolve()
+            .then(() => room.call(booking, { chargedBy: provider, tool: BROWSER_TOOL }))
+            .catch(() => 0)
+            .then((left) => ((roomUsd = left), admit()))
+        : admit();
     const admitted: Promise<{ refused?: string; refusal?: LedgerRefusal; roomUsd?: number }> = (options.after ? options.after.then(ask, ask) : ask()).then(
       () => (roomUsd === undefined ? {} : { roomUsd }),
       (error: unknown) => {
@@ -271,9 +278,11 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
    *  so it parks and its session goes with it, never running on past its budget. With no cap, nothing. */
   const pastRoom = (tag: string, held: ReturnType<typeof holdOf>): Hold => {
     const acted = held.admitted.then(async (answer) => {
+      // An unknown room (NaN) holds nothing: paused as one that does not hold it.
       if (answer.refused !== undefined || answer.roomUsd === undefined || held.hold.usd <= answer.roomUsd + 1e-9) return;
-      const refuse = `${SPEND_CAP_REACHED}: Browser session ${tag} is open, and the room its budget has left (${money(answer.roomUsd)}) does not hold its next stretch (${money(held.hold.usd)}): the run is out of budget.`;
-      log(logLine("browser_reserve_past_room", { said: `the reserve of browser session ${tag} (${money(held.hold.usd)}) is held past its budget's room (${money(answer.roomUsd)}): the run is paused` }));
+      const left = Number.isNaN(answer.roomUsd) ? "unknown" : money(answer.roomUsd);
+      const refuse = `${SPEND_CAP_REACHED}: Browser session ${tag} is open, and the room its budget has left (${left}) does not hold its next stretch (${money(held.hold.usd)}): the run is out of budget.`;
+      log(logLine("browser_reserve_past_room", { said: `the reserve of browser session ${tag} (${money(held.hold.usd)}) is held past its budget's room (${left}): the run is paused` }));
       if (ledger.pause) await ledger.pause({ refuse, code: SPEND_CAP_REACHED, forGood: false });
     }).catch((error: unknown) => void log(logLine("browser_reserve_past_room", { said: `the run could not be paused on the reserve of browser session ${tag} held past its budget's room (${String((error as Error)?.message ?? error).slice(0, 200)})` })));
     pending.add(acted);

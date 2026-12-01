@@ -195,7 +195,7 @@ test("a room answered at once (a ledger in the meter's own process) cuts the fir
 });
 
 for (const answers of ["nan", "throws"]) {
-  test(`a room that is unknown (${answers === "nan" ? "NaN" : "its ask failed"}) counts as none: one billable second is asked, the cap's to refuse, never a whole stretch or one owed`, async () => {
+  test(`a room that is unknown (${answers === "nan" ? "NaN" : "its ask failed"}) counts as none: one billable second is held, never a whole stretch`, async () => {
     const clock = clockOf();
     const cap = capLedger({ capUsd: 5, answers });
     const meter = meterOf(cap.ledger, clock);
@@ -205,7 +205,9 @@ for (const answers of ["nan", "throws"]) {
     await settle();
     const first = cap.holds()[1];
     assert.ok(first && near(first.holdUsd, RATE), `one second held: ${JSON.stringify(first)}`);
-    assert.equal(first.owed, undefined, "never owed on an unknown room");
+    // An unknown room is never owed; a failed ask counts as $0 of room, so only the second the hold before the create
+    // kept is taken again, owed.
+    assert.equal(first.owed, answers === "nan" ? undefined : true, JSON.stringify(first));
     assert.ok(cap.holds().every((one) => one.holdUsd < STRETCH_USD), JSON.stringify(cap.holds().map((one) => one.holdUsd)));
     await clock.pass(1_000);
     assert.ok(near(cap.spent(), RATE), `its second booked at its end: ${cap.spent()}`);
