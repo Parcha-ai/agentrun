@@ -1545,10 +1545,28 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const why = harnessRefusal(await harnessesAllowed(), harness);
     if (why) throw new ApiError(HARNESS_NOT_ALLOWED, why, { details: { harness } });
   };
-  /** Why an agentic `body` (with its revision's skill `files`) is refused here for the skills it carries
+  /** Why an agentic run of `harness` whose `body` (with its revision's skill `files`) carries skills is refused here
    *  (claude-skills-off.ts): claude-agent with skills on a server that serves others, by the same facts as the harnesses
    *  it offers. Undefined where it runs. */
-  const skillsRefusal = (body: { harness?: string; skills?: unknown }, files: unknown) => claudeSkillsRefusal(harnessOfBody(body), skillsCarried(body, files), harnessFacts());
+  const skillsRefusal = (body: { harness?: string; skills?: unknown }, files: unknown, harness: string | undefined = harnessOfBody(body)) => claudeSkillsRefusal(harness, skillsCarried(body, files), harnessFacts());
+  /** Why a message to `run` (a person's, a trigger's) is refused here for the skills its agent carries
+   *  (claude-skills-off.ts): a claude-agent run whose revision carries skills, on a server that serves others, one made
+   *  before the rule or on its owner's server included. Its turn's claim would refuse it and end the run failed; refused
+   *  at the message, the run is left as it is. Undefined where the message goes. */
+  const runSkillsRefusal = async (run: Pick<RunMoment, "id" | "kind" | "harness">): Promise<string | undefined> => {
+    if (run.kind !== "agentic") return undefined;
+    const row = await store.runs.get(run.id);
+    const revision = row ? await store.agents.revision(row.revisionId) : undefined;
+    if (!revision) return undefined;
+    const body = (revision.body ?? {}) as { harness?: string; skills?: unknown };
+    return skillsRefusal(body, (revision as { skills?: unknown }).skills, run.harness ?? harnessOfBody(body));
+  };
+  /** Refuses an act that may open `run` again (a message, a cap's raise, an approval's answer) for the skills its agent
+   *  carries (runSkillsRefusal): 409 agent_not_runnable in the rule's words, before anything is written. */
+  const refuseRunSkills = async (run: Pick<RunMoment, "id" | "kind" | "harness">): Promise<void> => {
+    const skillsOff = await runSkillsRefusal(run);
+    if (skillsOff) throw new ApiError("agent_not_runnable", skillsOff, { fields: [{ field: "definition.skills", reason: "not_allowed", message: skillsOff }] });
+  };
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
@@ -2883,6 +2901,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     planRecipe: (harness: string) => recipeHarness(base, harness) === "plan" && !harnessKeysSavedHere(data, harness),
     // Nor a run on a harness this server does not offer (harness-allow.ts).
     refuseHarness,
+    skillsOff: runSkillsRefusal,
     // Read when a firing's message is sent (declared below, with the delete turn).
     runWrite: (agentId, runId, work) => runWrite(agentId, runId, work),
     cutHeld: (runId, text) => cutHeld(runId, text),
@@ -4152,11 +4171,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A harness this server does not offer (harness-allow.ts), first: an agent's create and save, an inline agent's and a
     // template's agent come through here before anything is written, a CLI-learning or SDK agent's too.
     await refuseHarness(harnessOfBody(body));
-    if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
     // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused, never saved with
-    // its skills left for a run to drop.
+    // its skills left for a run to drop, whatever the body's shape (a CLI-learning or SDK one included).
     const skillsOff = revision.kind === "agentic" ? await skillsRefusal(body, revision.skills) : undefined;
     if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
+    if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -4413,6 +4432,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
       }
+      // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused in the save's
+      // words, as the apply's save would refuse it, before its place is read.
+      const skillsOff = revision.kind === "agentic" ? await skillsRefusal(revision.body as AgenticBody, revision.skills) : undefined;
+      if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
       const refused = await noPlaceOf(revision, p.onto ? false : p.toolsUnnamed, "package");
       if (refused) throw invalid([refused]);
     }
@@ -6428,6 +6451,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
         // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
         await refuseHarness(run.harness ?? DEFAULT_HARNESS);
+        // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): never a turn its claim
+        // would refuse, which would end the run failed. Refused before anything is written, the run left as it is.
+        await refuseRunSkills(run);
         const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
         const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
@@ -6477,6 +6503,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A run started with budgets is raised by them (run-limits.ts raisedLimits): its cap is their new sum.
         if (body.limits !== undefined) {
           const run = await needRun(id);
+          // A raise that resumes a run paused at its cap opens it again: refused for the skills its agent carries, as a
+          // message is (refuseRunSkills).
+          await refuseRunSkills(run);
           const { capUsd, limits, resumed, messageId, note } = await raiseBudgets(store, run, body, knownProviders);
           const { status, state } = await runStatusState(run.id);
           return send(res, 200, { run_id: run.id, max_cost_usd: capUsd, limits: limitsBody(limits), resumed, ...(messageId ? { message_id: messageId } : {}), ...(note ? { note } : {}), status, state });
@@ -6484,6 +6513,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const cap = body.max_cost_usd;
         if (!(typeof cap === "number" && Number.isFinite(cap) && cap > 0)) throw invalid([{ field: "max_cost_usd", reason: cap === undefined ? "missing" : "wrong_type", message: "max_cost_usd is a number above 0" }]);
         const run = await needRun(id);
+        await refuseRunSkills(run);
         const now = run.maxCostUsd;
         if (now === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
         const { resumed, messageId, note } = await raiseCap(store, run, cap);
@@ -6516,6 +6546,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "answerApproval": {
         // The owner's answer to a tool call that waits for approval (tool-gate.ts): the first answer wins.
         const run = await needRun(id);
+        // An answer opens the run's turn again: refused for the skills its agent carries, as a message is (refuseRunSkills).
+        await refuseRunSkills(run);
         const body = await bodyOf(req);
         const issues: InputIssue[] = Object.keys(body).filter((k) => k !== "decision" && k !== "note" && k !== "confirm_destructive").map((k) => ({ field: k, reason: "not_allowed", message: `The body keeps no field ${k}.` }));
         if (body.confirm_destructive !== undefined && body.confirm_destructive !== true) issues.push({ field: "confirm_destructive", reason: "wrong_type", message: "confirm_destructive is true when sent: the second confirm of a destructive call's allow" });

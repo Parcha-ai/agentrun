@@ -174,7 +174,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     ...(init.mcpLoopback ? { mcpLoopback: true, mcpOwn: init.mcpOwn ?? [] } : {}),
     // Whom its server serves, as its runner found (ChildInit.servesOwner): no fact (servesOthers answers false for none)
     // where it serves its owner alone; else a runner apart that knows nothing, serving others.
-    serverFacts: () => (init.servesOwner ? {} : KNOWS_NOTHING),
+    serverFacts: () => (init.servesOwner === true ? {} : KNOWS_NOTHING),
     // The run's trace, posted to the runner, which exports it: never one of this process's own (no OTLP setting reaches
     // it, and nothing here flushes).
     tracing: Promise.resolve(init.traced ? postedTracing((method, args) => channel.post("trace", method, args)) : undefined),

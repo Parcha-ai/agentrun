@@ -30,3 +30,11 @@ test("a run's process takes whom its server serves from its runner: serving its 
   assert.equal(await servesOthers(depsOf({ ...init, servesOwner: true }).serverFacts()), false, "told it serves its owner alone");
   assert.equal(await servesOthers(depsOf(init).serverFacts()), true, "told nothing: serving others");
 });
+
+// Only `true` says it: a garbled value (a string, a number, an object) reads as told nothing, serving others.
+test("a run's process told a garbled servesOwner counts its server as serving others", async () => {
+  const { servesOthers } = await import("../dist/serves-others.js");
+  for (const garbled of ["false", "true", 1, 0, "no", {}, [], null]) {
+    assert.equal(await servesOthers(depsOf({ ...init, servesOwner: garbled }).serverFacts()), true, `servesOwner ${JSON.stringify(garbled)}: serving others`);
+  }
+});

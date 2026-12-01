@@ -4,9 +4,9 @@
 // host's disk into the model's context between tool calls, whatever the run's tools allow. So on such a server the CLI is
 // handed no skill and keeps its Skill tool off (the harness's own rule for a run with no skills), and an agent that
 // carries skills of its own is refused, never run with them dropped: its save, a template's apply and a revision made
-// current (422), its run's start (409), and its run's claim (before the run's skills are laid or its CLI starts). On a
-// server that serves its owner alone, nothing changes. This is the one place that decides it and words it; every entry
-// asks it.
+// current (422), its run's start, a message to its run, a cap's raise and an approval's answer (409; a trigger's message
+// is skipped), and its run's claim (before the run's skills are laid or its CLI starts). On a server that serves its
+// owner alone, nothing changes. This is the one place that decides it and words it; every entry asks it.
 import { servesOthers, type ServesOthersFacts } from "./serves-others.js";
 
 /** The harness this module is about. */

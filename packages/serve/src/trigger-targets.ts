@@ -47,6 +47,9 @@ export interface TriggerTargetDeps {
   /** Refuses a harness this server does not offer (harness-allow.ts): 409 harness_not_allowed, before a firing's message
    *  is queued. Absent: every one is offered. */
   refuseHarness?(harness: string): Promise<void>;
+  /** Why a run may not be messaged here for the skills its agent carries (server.ts runSkillsRefusal,
+   *  claude-skills-off.ts): a trigger never messages one, and none is made its target. Absent: none is refused. */
+  skillsOff?(run: RunMoment): Promise<string | undefined>;
   /** `work`, a write that may open run `runId` of agent `agentId` again, done in the agent's delete turn (server.ts
    *  runWrite): never under a purge of the run, and 410 purged after one. */
   runWrite<T>(agentId: string, runId: string, work: () => Promise<T>): Promise<T>;
@@ -222,6 +225,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         if (!run) return [{ field: "target.run_id", reason: "not_found", message: `no run ${target.run_id}` }];
         if (run.kind === "workflow") return [{ field: "target.run_id", reason: "not_allowed", message: "A workflow run takes no messages here." }];
         if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return [{ field: "target.run_id", reason: "not_allowed", message: RECIPE_MESSAGE_PERSON_ONLY }];
+        const skillsOff = await deps.skillsOff?.(run);
+        if (skillsOff) return [{ field: "target.run_id", reason: "not_allowed", message: skillsOff }];
         return run.maxCostUsd === undefined ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
       }
       const entry = await deps.getAgent(target.agent_id);
@@ -290,6 +295,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // Never a turn on a plan-billed recipe (its owner's own sign-in, a person's alone): checked again at each firing, as
       // the server may since have been started with that recipe; skipped in words, never queued.
       if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return { skipped: RECIPE_MESSAGE_PERSON_ONLY };
+      // Never a turn its claim would refuse for the skills its agent carries (claude-skills-off.ts): skipped in words.
+      const skillsOff = await deps.skillsOff?.(run);
+      if (skillsOff) return { skipped: skillsOff };
       // Never an uncapped turn, nor an answer to a person's question, an approval or a budget pause: a run that waits on its
       // person is told nothing by a trigger (skipped, never queued behind the person).
       if (run.maxCostUsd === undefined) throw new ApiError("not_continuable", NO_CAP);

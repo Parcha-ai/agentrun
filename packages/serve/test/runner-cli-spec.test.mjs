@@ -250,7 +250,25 @@ for (const [where, given, inlined] of [["serves others", { serverFacts: () => ({
   });
 }
 
-for (const [where, given] of [["serves others", { serverFacts: () => ({ publicUrl: "https://agents.example.test" }) }], ["is told nothing of its server", { serverFacts: undefined }]]) {
+// The runners a deployment runs, by what their facts hold (serves-others.ts): a runner in a process of its own proves
+// nothing of its server, whatever its environment says, so each counts as serving others. `runnerFacts` is what a runner
+// process (runner/main.ts) is told; the rows below are the shapes a deployment hands it.
+const SEPARATE = { placement: "separate" };
+const REFUSED_AT_CLAIM = [
+  ["serves others", { serverFacts: () => ({ publicUrl: "https://agents.example.test" }) }],
+  ["is told nothing of its server", { serverFacts: undefined }],
+  // A staging-shaped runner: its environment names a public URL, and no API-only profile.
+  ["is apart from it, with a public URL in its environment and no API-only profile", { serverFacts: () => ({ env: { AGENTRUN_PUBLIC_URL: "https://agents.example.test" }, runner: SEPARATE }) }],
+  // A prod-shaped runner: neither an API-only profile nor a public URL in its environment; a supervisor's runner, on a
+  // store in Postgres.
+  ["is apart from it as a supervisor's runner on a Postgres store, with no API-only profile and no public URL", { serverFacts: () => ({ env: { AGENTRUN_SUPERVISOR_ROLE: "runner" }, storeUrl: "postgres://runner@store.example.test/agentrun", supervisorRole: "runner", runner: SEPARATE }) }],
+  // Apart from its server with an environment that looks like an owner's own machine: still apart, proving nothing.
+  ["is apart from it, with an environment that names no API-only profile and no public URL", { serverFacts: () => ({ env: {}, runner: SEPARATE }) }],
+  // Beside a server whose own facts say it serves others.
+  ["is beside it, and the server is API-only", { serverFacts: () => ({ apiOnly: true, host: "127.0.0.1", runner: { placement: "beside" } }) }],
+  ["is beside it, and the server takes two tokens", { serverFacts: () => ({ host: "127.0.0.1", tokens: 2, runner: { placement: "beside" } }) }],
+];
+for (const [where, given] of REFUSED_AT_CLAIM) {
   test(`a claude-agent run whose agent has skills of its own, on a runner whose server ${where}, is refused at its claim in the rule's words, before its folder is laid`, async (t) => {
     const { CLAUDE_SKILLS_OFF } = await import("../dist/claude-skills-off.js");
     const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
@@ -260,9 +278,25 @@ for (const [where, given] of [["serves others", { serverFacts: () => ({ publicUr
   });
 }
 
-test("a claude-agent run whose agent has skills of its own, on a runner whose server serves its owner alone, claims and lays its skill", async (t) => {
+// The claim reads the run's harness as the run does: its launch's, else its revision's. A pi agent with skills whose run's
+// launch names claude-agent runs claude-agent, so it is refused as one.
+test("a run whose launch names claude-agent, of a pi agent with skills of its own, on a runner whose server serves others, is refused at its claim", async (t) => {
+  const { CLAUDE_SKILLS_OFF } = await import("../dist/claude-skills-off.js");
   const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
-  const { spec: built, cwd } = await specOn(t, "claude-agent", { body: { skills: ["probe"] }, skills, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
+  await assert.rejects(specOn(t, "claude-agent", { body: { harness: "pi", skills: ["probe"] }, skills, deps: { serverFacts: () => ({ apiOnly: true }) }, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) }), (error) => error?.message === CLAUDE_SKILLS_OFF);
+});
+
+// A claim again (a run opened again by a message, a raise or an answer, or a claim that died) is checked as a first one is.
+test("a claude-agent run whose agent has skills of its own, claimed again after a claim that died, on a runner whose server serves others, is refused at that claim", async (t) => {
+  const { CLAUDE_SKILLS_OFF } = await import("../dist/claude-skills-off.js");
+  const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
+  await assert.rejects(specOn(t, "claude-agent", { crashed: true, body: { skills: ["probe"] }, skills, deps: { serverFacts: () => ({ publicUrl: "https://agents.example.test" }) }, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) }), (error) => error?.message === CLAUDE_SKILLS_OFF);
+});
+
+test("a claude-agent run whose agent has skills of its own, on a runner beside a loopback server with one token, no public URL and no API-only profile, claims and lays its skill", async (t) => {
+  const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
+  const selfHost = () => ({ apiOnly: false, host: "127.0.0.1", tokens: 1, apiKeys: 0, storeUrl: "", runner: { placement: "beside" } });
+  const { spec: built, cwd } = await specOn(t, "claude-agent", { body: { skills: ["probe"] }, skills, deps: { serverFacts: selfHost }, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
   assert.ok(!/<skill name="probe">/.test(built.session.system.join("\n")), "the skill is the CLI's own, not inlined");
   void cwd;
 });

@@ -298,6 +298,24 @@ test("a firing's message to a run on a plan-billed harness recipe is skipped in 
   assert.notEqual((await store.triggers.firing("t1", "f1")).status, "sent");
 });
 
+// claude-agent with skills of its own on a server that serves others (claude-skills-off.ts, server.ts runSkillsRefusal):
+// its turn's claim would refuse it and end the run failed, so a trigger never messages it, and it is no message target.
+test("a run its server refuses a message for the skills its agent carries is no message_run target, and a firing's message to it is skipped in those words, nothing written", async () => {
+  const { CLAUDE_SKILLS_OFF } = await import("../dist/claude-skills-off.js");
+  const store = await freshStore();
+  await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });
+  await dueFirings(store, ["f1"]);
+  const skillsOff = async (run) => (run.harness === "claude-agent" ? CLAUDE_SKILLS_OFF : undefined);
+  const t = triggerTargets(store, deps({ momentOf: async () => moment({ harness: "claude-agent" }), skillsOff }));
+  const target = { kind: "message_run", run_id: "run-1", input: { content: "from the schedule" } };
+  assert.deepEqual(await t.targetIssues(target), [{ field: "target.run_id", reason: "not_allowed", message: CLAUDE_SKILLS_OFF }]);
+  assert.deepEqual(await t.message(target, { content: "from the schedule" }, "f1", from, BOUND), { skipped: CLAUDE_SKILLS_OFF });
+  assert.equal((await store.commands("run-1", 0)).length, 0, "no turn queued");
+  assert.notEqual((await store.triggers.firing("t1", "f1")).status, "sent");
+  const pi = triggerTargets(store, deps({ momentOf: async () => moment({ harness: "pi" }), skillsOff }));
+  assert.deepEqual(await pi.targetIssues(target), [], "a run it does not refuse is a target");
+});
+
 test("a firing's message is sent in its run's agent's delete turn (runWrite): refused there, as a purge of the run refuses it, it writes nothing and its firing stays due", async () => {
   const store = await freshStore();
   await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });
