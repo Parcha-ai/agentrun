@@ -223,10 +223,33 @@ test("the runner meters a run's computers on its own ledger whatever the process
     let clock = 1_000_000;
     const meterOn = (on) => computeMeter({ env: PRICES, ledger: on, now: () => clock, every: () => () => {}, log: () => {} });
     const meter = runner ? teeMeter(meterOn(runner), meterOn(run)) : meterOn(run);
-    await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, `${what}: a computer whose first stretch passes the cap is refused before it is made`);
+    if (handed === stalled) {
+      // A cap that never judges: the first stretch is held owed (as the process's own meter would book it), never
+      // refused, and still on the runner's ledger.
+      const ahead = await meter.before("daytona", FIGURES);
+      assert.ok(ahead, `${what}: the first stretch is held`);
+      assert.ok(Math.abs((await ledger.spentUsd()) - 300 * 0.00004) < 1e-6, `${what}: held owed on the runner's ledger: ${await ledger.spentUsd()}`);
+      await ahead.drop();
+    } else await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, `${what}: a computer whose first stretch passes the cap is refused before it is made`);
     meter.start("daytona", "sb-1", FIGURES);
     clock += 60_000;
     await meter.stop("daytona", "sb-1");
     assert.ok(Math.abs((await ledger.spentUsd()) - 60 * 0.00004) < 1e-6, `${what}: its minute is on the runner's ledger: ${await ledger.spentUsd()}`);
   }
+});
+
+test("a computer made while the run's spec is still built is never refused by the runner for room: its first stretch is held owed, and once the run's cap judges, the runner refuses one its ledger has no room for", async () => {
+  let built;
+  const judged = new Promise((resolve) => (built = resolve));
+  const honest = { paid: { admit: async () => ({}), settle: async () => null }, judged: () => judged };
+  const ledger = runnerLedger(storeWith(), { runId: "run-own", epoch: 1 }, 0.01);
+  const { ledger: run, runner } = host.heldComputeLedgers(honest, ledger);
+  const meterOn = (on) => computeMeter({ env: PRICES, ledger: on, now: () => 0, every: () => () => {}, log: () => {} });
+  const meter = teeMeter(meterOn(runner), meterOn(run));
+  const ahead = await meter.before("daytona", FIGURES);
+  assert.ok(ahead, "made while the spec is built, its first stretch held owed past the cap");
+  await ahead.drop();
+  built();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, "once the cap judges, a computer with no room is refused before it is made");
 });

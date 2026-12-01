@@ -129,7 +129,10 @@ const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
  *  judge a step now (`judges`, RunLedger.judges: false while the run's spec, whose cap it is, is still built). `judged`
  *  (RunLedger.judged) settles once `judges` is true: the meter never reads it; a run's own process hands it to its
  *  runner, whose meter can't ask `judges` across the channel at once (run-child-host.ts heldComputeLedger). */
-export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void> };
+/** `owedAhead`: a computer's first stretch is held owed (never refused) while it says so: a runner's own ledger beside a
+ *  run's process whose cap cannot judge yet (its spec still built), where that process's meter holds nothing ahead and
+ *  books the stretch owed once it can, so the computer is made and the run pauses at its cap rather than failing. */
+export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly owedAhead?: () => boolean };
 
 /** A hold-only step on the ledger, given back by `drop` (answered once the ledger has it back). */
 type Hold = { drop(): Promise<void> };
@@ -283,7 +286,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // A cap that can't judge yet (the claim's first computer, made while the run's spec is built) holds nothing ahead:
       // the computer's first stretch is held, owed, once it can (start), before the run's first request is judged.
       if (!ledger.paid || usd === 0 || ledger.judges?.() === false) return undefined;
-      const held = await holdOf(provider, usd, basisOf(provider, priced));
+      const held = await holdOf(provider, usd, basisOf(provider, priced), ledger.owedAhead?.() ? { owed: true } : {});
       if ("refused" in held) throw new ComputeRefused(held.refused);
       return held.hold;
     },

@@ -1354,7 +1354,10 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
  *  before. A refusal of the runner's own pauses the run through the process's pause, when it handed one. */
 export function heldComputeLedgers(given: unknown, own: RunnerLedger): { readonly ledger: ComputeLedger; readonly runner?: ComputeLedger } {
   const run = heldComputeLedger(given);
-  const runner: ComputeLedger = { paid: own.over(undefined), judges: () => true, ...(run?.pause ? { pause: run.pause } : {}) };
+  // While the process's cap cannot judge (its spec still built), a computer's first stretch is held owed on the runner's
+  // ledger, as the process's own meter books it: recorded, never refused, so a computer made then is made as before and
+  // the run pauses at its cap. Past that, the runner refuses a computer its ledger has no room for.
+  const runner: ComputeLedger = { paid: own.over(undefined), judges: () => true, ...(run ? { owedAhead: () => run.judges?.() !== true } : {}), ...(run?.pause ? { pause: run.pause } : {}) };
   return run ? { ledger: run, runner } : { ledger: runner };
 }
 
