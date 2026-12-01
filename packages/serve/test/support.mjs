@@ -4,7 +4,7 @@ import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink,
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import dnsPromises from "node:dns/promises";
 import { syncBuiltinESMExports } from "node:module";
@@ -143,6 +143,9 @@ export const FAUX = new URL("./fixtures/faux-model.mjs", import.meta.url).pathna
  *  that still holds `canary` as text (base64url, which the key's decoding reads), and the hook's URL a start needs beside
  *  it (a port nothing answers; a test that fires no trigger never reaches it). */
 export const launchHookCanary = (canary) => (assert.ok(canary.length <= 43, canary), `whsec_${canary.padEnd(43, "k")}`);
+/** A relay signing key the server takes (an Ed25519 PKCS#8 PEM: it never starts on a bad one) that still holds its
+ *  canary: a PEM reader skips the text before the key's first line, so the canary leads it. */
+export const relaySigningCanary = (canary) => `${canary}\n${generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" })}`;
 export const LAUNCH_HOOK_URL = { AGENTRUN_LAUNCH_HOOK_URL: `${NO_SLACK}/firings` };
 
 // No test reaches a box provider: the boxes the environment running the suite lists are not the tests'. A server here,
