@@ -2,8 +2,9 @@
 // files on a runner (its harness's home and session state) go at its claims' ends (cli-run-spec.ts sweepScratch), and a
 // next claim sweeps what a killed claim left; a run that ends after its runner died has no next claim, so its folders stay
 // until this sweep, at the next start of a runner on the data directory, takes them. It reads each run's row: a folder is
-// swept only for a run the store says is final, and only the claims at or below the row's epoch (a follow-up that reopened
-// the run claims above it, and its folder is never touched). A run that is not final, one the store has no row for, and a
+// swept only for a run the store says is final, and whole unless the store records a claim above the row's epoch by the time
+// it is swept (a follow-up that reopened the run: its folder and working directory are never touched). A folder named for a
+// claim the store does not record keeps nothing. A run that is not final, one the store has no row for, and a
 // folder whose name is no run id stay. Bounded by `limit` run folders swept (or failed): a folder that stays costs one
 // row read and never counts, so retained folders in front of an ended run cannot hide it. Logged.
 import { readdir } from "node:fs/promises";
@@ -47,7 +48,7 @@ export async function sweepEndedScratch(store: Pick<Store, "runs">, dataDir: str
             continue;
           }
           const harnesses = join(agentFolder, run, "harness");
-          await sweepScratch(harnesses, row.epoch, [harnesses, join(agentFolder, run), agentFolder]);
+          await sweepScratch(harnesses, row.epoch, [harnesses, join(agentFolder, run), agentFolder], () => store.runs.get(run).then((now) => now?.epoch));
           swept += 1;
         } catch (error) {
           failed += 1;

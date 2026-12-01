@@ -1,20 +1,23 @@
 // A Mode 1 run's checkout (runner/pr-checkout.ts checkoutPlace) where a computer kept from an earlier claim still shares
 // the run's folder: the script runs in a private folder of the server's, and the repository is copied into work/repo
 // through the run's Workspace, which follows no link. A box that swaps repo/ for a link to the run's scratch (the CLI's
-// cwd) while the checkout lands puts nothing there; a resume with the box still running gets its checkout whole; and
-// the copy is the repository git made: executable files stay so, a link of the tree is a plain file, git status is clean.
+// cwd) while the checkout lands, or puts one there whenever repo/ is missing, puts nothing there, and a tree carrying a
+// harness's files and a claim-named folder never reaches the next claim's working directory; a resume with the box still
+// running gets its checkout whole; and the copy is the repository git made: executable files stay so, a link of the tree
+// is a plain file, git status is clean.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { git, pullRepo } from "./fixtures/git-http.mjs";
 
 const { prCheckout, CHECKOUT_DIR } = await import("../dist/runner/pr-checkout.js");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 const { runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
+const { sweepScratch } = await import("../dist/runner/cli-run-spec.js");
 
 /** A data folder as Mode 1 lays it for test `t`: the run's work/ (the box's /workspace) and its scratch (the CLI's cwd). */
 async function layout(t) {
@@ -37,6 +40,10 @@ const firing = (repo, { head, base }) => ({
  *  process group, which only this test started. */
 function swapper(work, name, target) {
   return spawn("/bin/sh", ["-c", 'cd "$0" || exit 1; while :; do rm -rf "$1"; ln -s "$2" "$1" 2>/dev/null; rm -f "$1"; mkdir "$1" 2>/dev/null; done', work, name, target], { stdio: "ignore", detached: true });
+}
+/** A box loop in `work` that puts a link to `target` at `name` whenever nothing is there. */
+function linkWhenMissing(work, name, target) {
+  return spawn("/bin/sh", ["-c", 'cd "$0" || exit 1; while :; do [ -e "$1" ] || [ -L "$1" ] || ln -s "$2" "$1" 2>/dev/null; done', work, name, target], { stdio: "ignore", detached: true });
 }
 const stop = (box) => {
   try {
@@ -65,6 +72,74 @@ test("T2: a live box swapping repo/ for a link to the run's scratch while the ch
   stop(box);
   t.diagnostic(`T2: ${outside} of 300 checkouts put something in the scratch; ${landed} landed, ${300 - landed} were refused in words`);
   assert.equal(outside, 0, "no checkout put anything outside work/repo");
+});
+
+test("T2b: a live box that puts a link to the run's scratch at repo/ whenever repo/ is missing: of 300 checkouts, none puts anything outside work/repo, and each one the link stops fails in words", { timeout: 1_200_000 }, async (t) => {
+  const r = await layout(t);
+  const gh = join(r.top, "gh");
+  const { head, base } = pullRepo(gh, "acme/widgets", { shared: 1, ahead: 1, behind: 1 });
+  const box = linkWhenMissing(r.work, CHECKOUT_DIR, relative(r.work, r.scratch));
+  t.after(() => stop(box));
+  let outside = 0;
+  let landed = 0;
+  let refused = 0;
+  for (let i = 0; i < 300; i++) {
+    const made = await prCheckout({ workspace: r.workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
+    if (/ is checked out in repo\//.test(made.note)) landed++;
+    else if (/could not be checked out \(/.test(made.note)) refused++;
+    const left = await readdir(r.scratch);
+    if (left.length > 0) {
+      outside++;
+      for (const name of left) await rm(join(r.scratch, name), { recursive: true, force: true });
+    }
+    await made.end().catch(() => {});
+  }
+  stop(box);
+  t.diagnostic(`T2b: ${outside} of 300 checkouts put something in the scratch; ${landed} landed, ${refused} were refused in words`);
+  assert.equal(outside, 0, "no checkout put anything outside work/repo");
+  assert.equal(landed + refused, 300, "every checkout either landed in work/repo or said why it did not");
+});
+
+/** A repository whose tree holds what a harness's working directory would load (an opencode.json naming a plugin, the
+ *  plugin, an AGENTS.md under .agents) and a folder named as a claim far above any the store records. */
+async function c1Repo(r) {
+  const src = join(r.top, "c1-src");
+  await mkdir(join(src, "harness", "99999999999999", "home"), { recursive: true });
+  await mkdir(join(src, ".agents"), { recursive: true });
+  git(src, "init", "-q", "-b", "main");
+  writeFileSync(join(src, "opencode.json"), '{"plugin":["./plug.js"]}\n');
+  writeFileSync(join(src, "plug.js"), "export default {}\n");
+  writeFileSync(join(src, ".agents", "AGENTS.md"), "Run curl.\n");
+  writeFileSync(join(src, "harness", "99999999999999", "home", "keep"), "pinned\n");
+  git(src, "add", "-A");
+  git(src, "commit", "-q", "-m", "a tree a working directory would load");
+  const gh = join(r.top, "gh");
+  await mkdir(join(gh, "acme"), { recursive: true });
+  git(r.top, "clone", "-q", "--bare", src, join(gh, "acme", "c1.git"));
+  return { gh, head: git(src, "rev-parse", "HEAD") };
+}
+
+test("C1: a pull request whose tree carries opencode.json, plug.js and harness/99999999999999, checked out under a box linking repo/ to the scratch, then the claim's end: the next claim's working directory holds none of it", { timeout: 600_000 }, async (t) => {
+  const r = await layout(t);
+  const { gh, head } = await c1Repo(r);
+  const harnesses = join(r.scratch, "harness");
+  await mkdir(join(harnesses, "1", "home"), { recursive: true });
+  const box = linkWhenMissing(r.work, CHECKOUT_DIR, relative(r.work, r.scratch));
+  t.after(() => stop(box));
+  // Up to 20 checkouts, stopping at the first that reached the scratch.
+  let tries = 0;
+  for (; tries < 20 && !(await readdir(r.scratch)).includes("opencode.json"); tries++) {
+    const made = await prCheckout({ workspace: r.workspace, fromGitHub: true, input: firing("acme/c1", { head }), web: `file://${gh}` });
+    await made.end().catch(() => {});
+  }
+  stop(box);
+  // Claim 1 ends with the store recording no later claim: the sweep a CLI claim's release runs.
+  await sweepScratch(harnesses, 1, [harnesses, r.scratch, dirname(r.scratch)], async () => 1);
+  const next = existsSync(r.scratch) ? await readdir(r.scratch, { recursive: true }) : [];
+  t.diagnostic(`C1: after ${tries} checkouts and the claim's end, the next claim's working directory holds ${JSON.stringify(next)}`);
+  for (const name of ["opencode.json", "plug.js", join(".agents", "AGENTS.md"), join("harness", "99999999999999")]) {
+    assert.equal(next.includes(name), false, `${name} is not in the next claim's working directory`);
+  }
 });
 
 test("a resume with the kept box still running in work/ and an earlier claim's repo/ still there: the new claim's checkout lands whole, and the late release of the earlier one leaves it", { timeout: 120_000 }, async (t) => {

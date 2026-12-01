@@ -245,9 +245,12 @@ export async function sweepEarlier(harnesses: string, epoch: number): Promise<vo
  *  left in its working directory beside its private folder. Nothing there is a later claim's to need: each claim lays its
  *  own, its harness's session coming back from the run's journal. Only a later claim's private folder (a follow-up's,
  *  claimed while this one lets go) keeps the rest, which is then that claim's working directory, swept at its own end.
+ *  Which claim is later is the store's word, never a folder's name: `recorded` reads the run's epoch as the store has it
+ *  now, and only `<harnesses>/<that epoch>`, above `epoch` and a folder, keeps the rest. A folder named for any other
+ *  number (one a file of the run's put there) is swept with everything else. A failed read keeps the rest, and is thrown.
  *  Then each of `parents` in order while it is empty. A link is removed, never followed: a `harnesses` that is not a
  *  folder is never listed. Run again over what a cut-off sweep left, it finishes it. */
-export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[]): Promise<void> {
+export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[], recorded: () => Promise<number | undefined>): Promise<void> {
   // An earlier folder that cannot be swept never keeps this claim's own folder: its removal is attempted anyway, and the
   // earlier failure is thrown after it (with this one's, when both fail).
   const failures: unknown[] = [];
@@ -260,7 +263,10 @@ export async function sweepScratch(harnesses: string, epoch: number, parents: re
     await sweepEarlier(harnesses, epoch).catch(failed);
     await rm(join(harnesses, String(epoch)), { recursive: true, force: true }).catch(failed);
   }
-  const later = laid && (await readdir(harnesses).catch(() => [] as string[])).some((name) => /^\d+$/.test(name) && Number(name) > epoch);
+  const later = laid && (await laterClaimLaid(harnesses, epoch, recorded).catch((error: unknown) => {
+    failed(error);
+    return true;
+  }));
   if (!later) {
     const scratch = dirname(harnesses);
     const names = await readdir(scratch).catch((error: unknown) => {
@@ -274,6 +280,16 @@ export async function sweepScratch(harnesses: string, epoch: number, parents: re
   else await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) throw new AggregateError(failures, failures.map((error) => (error as Error)?.message ?? String(error)).join("; "));
+}
+
+/** Whether the run's claim the store records now is above `epoch` and its private folder is laid in `harnesses`. */
+async function laterClaimLaid(harnesses: string, epoch: number, recorded: () => Promise<number | undefined>): Promise<boolean> {
+  const now = await recorded();
+  if (now === undefined || !Number.isSafeInteger(now) || now <= epoch) return false;
+  return lstat(join(harnesses, String(now))).then((at) => at.isDirectory(), (error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  });
 }
 
 async function rmEmptyParents(parents: readonly string[]): Promise<void> {
@@ -357,7 +373,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
   const harnesses = join(scratch, "harness");
   const dir = join(harnesses, String(claim.epoch));
-  holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)]) } });
+  holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], () => deps.store.runs.get(claim.runId).then((row) => row?.epoch)) } });
   // Every secret the server keeps sealed (store-secrets.ts) held by the runner's one redactor (the loop's) and this spec's
   // log cut, before any of the run's text is written: a run's text may quote one it was never handed.
   for (const redact of [run.redact, cut]) await holdStored(redact, deps.store, deps.sealKey, deps.data);

@@ -403,15 +403,16 @@ test("a claim's sweep removes its own private folder, and the scratch folder onl
   const parents = [harnesses, scratch, agent];
   for (const epoch of ["1", "2"]) mkdirSync(join(harnesses, epoch, "codex-home"), { recursive: true });
   mkdirSync(join(agent, "run-2", "harness", "1"), { recursive: true });
-  await spec.sweepScratch(harnesses, 1, parents);
+  // The store records claim 2 when claim 1 lets go late.
+  await spec.sweepScratch(harnesses, 1, parents, async () => 2);
   assert.equal(existsSync(join(harnesses, "1")), false, "the late claim's own folder is gone");
   assert.equal(existsSync(join(harnesses, "2", "codex-home")), true, "the next claim's folder stays, whole");
-  await spec.sweepScratch(harnesses, 2, parents);
+  await spec.sweepScratch(harnesses, 2, parents, async () => 2);
   assert.equal(existsSync(scratch), false, "the last claim's sweep takes the scratch folder with it");
   assert.equal(existsSync(join(agent, "run-2", "harness", "1")), true, "another run's folder stays, and the agent's folder with it");
-  await spec.sweepScratch(harnesses, 3, parents);
+  await spec.sweepScratch(harnesses, 3, parents, async () => 3);
   rmSync(join(agent, "run-2"), { recursive: true });
-  await spec.sweepScratch(join(agent, "run-3", "harness"), 1, [join(agent, "run-3", "harness"), join(agent, "run-3"), agent]);
+  await spec.sweepScratch(join(agent, "run-3", "harness"), 1, [join(agent, "run-3", "harness"), join(agent, "run-3"), agent], async () => 1);
   assert.equal(existsSync(agent), false, "the agent's scratch folder goes once no run's is in it");
 });
 
@@ -436,9 +437,9 @@ test("a sweep cut off partway is finished by the run's next sweep, and an earlie
   assert.deepEqual(readdirSync(harnesses), ["4"], "run again, it does nothing more");
   // Claim 4's end sweep cut off after its own folder went, before its parents did: the next sweep finishes it.
   rmSync(join(harnesses, "4"), { recursive: true });
-  await spec.sweepScratch(harnesses, 4, parents);
+  await spec.sweepScratch(harnesses, 4, parents, async () => 4);
   assert.equal(existsSync(dirname(scratch)), false, "the run's and the agent's scratch folders are gone");
-  await spec.sweepScratch(harnesses, 4, parents);
+  await spec.sweepScratch(harnesses, 4, parents, async () => 4);
   await spec.sweepEarlier(harnesses, 5);
 });
 

@@ -370,13 +370,13 @@ export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>
  *  sweepScratch), with the temporary folder the runner laid for its process (its TMPDIR) gone too. The agent's folder
  *  above it stays: another run's start may be laying it (0711) at this moment, and the start sweep takes it once empty.
  *  Logged, never thrown. */
-async function sweepRunScratch(data: string, agentId: string, claim: Claim, log: (line: string) => void): Promise<void> {
+async function sweepRunScratch(data: string, store: Pick<Store, "runs">, agentId: string, claim: Claim, log: (line: string) => void): Promise<void> {
   const scratch = scratchFolder(data, agentId, claim.runId);
   const harnesses = join(scratch, "harness");
   try {
     await rm(join(scratch, "tmp"), { recursive: true, force: true });
     const { sweepScratch } = await import("./cli-run-spec.js");
-    await sweepScratch(harnesses, claim.epoch, [harnesses, scratch]);
+    await sweepScratch(harnesses, claim.epoch, [harnesses, scratch], () => store.runs.get(claim.runId).then((row) => row?.epoch));
   } catch (error) {
     log(`run ${claim.runId}: its scratch folder could not be swept: ${(error as Error)?.message ?? error}`);
   }
@@ -1549,7 +1549,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           await heldSide.release();
           // The run's scratch folder, which its process may not remove (the folder above it is the server's): swept here
           // once the reap made what is in it the server's, as a run in the runner's own process sweeps it.
-          if (reaped && isolation.kind === "uid" && slot !== undefined) await sweepRunScratch(deps.data, runRow.agentId, claim, log);
+          if (reaped && isolation.kind === "uid" && slot !== undefined) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, log);
           // No kill of this run reaps the slot once it is given back: those still reaping end first.
           await hold?.settle();
           await letGo(slot, reaped, claim.runId);
