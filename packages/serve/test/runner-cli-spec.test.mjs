@@ -420,35 +420,43 @@ test("a CLI claim's start sweeps every earlier claim's folder of its run, never 
   assert.equal(existsSync(other(dir)), true, "another run's folder stays");
 });
 
-test("a claim's sweep removes its own private folder, and the scratch folder only once no other claim's is in it", async (t) => {
+// The store's word on the run (its epoch, the runner holding it), as recorded() reads it.
+const recordedAt = (epoch, runner = null) => async () => ({ epoch, runner });
+
+test("a claim's end sweep keeps the scratch for a later claim the store records holding it, else takes it whole, and the agent's folder once no run's is in it", async (t) => {
   assert.equal(typeof spec.sweepScratch, "function", "runner/cli-run-spec.js exports sweepScratch");
+  const { scratchHold } = await import("../dist/runner/scratch-hold.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-sweep-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hold = scratchHold(dir, "run-1");
   const agent = join(dir, "scratch", "agent-1");
   const scratch = join(agent, "run-1");
   const harnesses = join(scratch, "harness");
   const parents = [harnesses, scratch, agent];
-  for (const epoch of ["1", "2"]) mkdirSync(join(harnesses, epoch, "codex-home"), { recursive: true });
+  for (const epoch of ["1", "3"]) mkdirSync(join(harnesses, epoch, "codex-home"), { recursive: true });
   mkdirSync(join(agent, "run-2", "harness", "1"), { recursive: true });
-  await spec.sweepScratch(harnesses, 1, parents);
-  assert.equal(existsSync(join(harnesses, "1")), false, "the late claim's own folder is gone");
-  assert.equal(existsSync(join(harnesses, "2", "codex-home")), true, "the next claim's folder stays, whole");
-  await spec.sweepScratch(harnesses, 2, parents);
-  assert.equal(existsSync(scratch), false, "the last claim's sweep takes the scratch folder with it");
+  // Claim 1 lets go late: the run ended (epoch 2) and a follow-up's claim 3 holds it, its folder laid.
+  await spec.sweepScratch(harnesses, 1, parents, recordedAt(3, "runner-b"), hold);
+  assert.equal(existsSync(join(harnesses, "3", "codex-home")), true, "the later claim's folder stays, whole");
+  // The same, with the store recording no runner at 3 (released): the folder named 3 keeps nothing.
+  await spec.sweepScratch(harnesses, 1, parents, recordedAt(3), hold);
+  assert.equal(existsSync(scratch), false, "the scratch goes whole");
   assert.equal(existsSync(join(agent, "run-2", "harness", "1")), true, "another run's folder stays, and the agent's folder with it");
-  await spec.sweepScratch(harnesses, 3, parents);
   rmSync(join(agent, "run-2"), { recursive: true });
-  await spec.sweepScratch(join(agent, "run-3", "harness"), 1, [join(agent, "run-3", "harness"), join(agent, "run-3"), agent]);
+  mkdirSync(join(agent, "run-3", "harness", "1"), { recursive: true });
+  await spec.sweepScratch(join(agent, "run-3", "harness"), 1, [join(agent, "run-3", "harness"), join(agent, "run-3"), agent], recordedAt(2), scratchHold(dir, "run-3"));
   assert.equal(existsSync(agent), false, "the agent's scratch folder goes once no run's is in it");
 });
 
-// A killed runner's claim, and a sweep cut off partway (the runner killed while it removed): whatever is left of an
-// earlier claim's folder, a later claim of the run removes at its start (sweepEarlier) or its end (sweepScratch), and a
-// sweep run twice over the same state does nothing more. A later claim's folder is never touched.
+// A killed runner's claim, and a sweep cut off partway (the runner killed while it removed): whatever is left, a later
+// claim of the run removes at its start (sweepAtStart) or its end (sweepScratch), and a sweep run twice over the same
+// state does nothing more.
 test("a sweep cut off partway is finished by the run's next sweep, and an earlier claim's leftovers never outlive the run", async (t) => {
-  assert.equal(typeof spec.sweepEarlier, "function", "runner/cli-run-spec.js exports sweepEarlier");
+  assert.equal(typeof spec.sweepAtStart, "function", "runner/cli-run-spec.js exports sweepAtStart");
+  const { scratchHold } = await import("../dist/runner/scratch-hold.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-sweep-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hold = scratchHold(dir, "run-1");
   const scratch = join(dir, "scratch", "agent-1", "run-1");
   const harnesses = join(scratch, "harness");
   const parents = [harnesses, scratch, dirname(scratch)];
@@ -456,17 +464,15 @@ test("a sweep cut off partway is finished by the run's next sweep, and an earlie
   mkdirSync(join(harnesses, "1", "home", "sessions"), { recursive: true });
   writeFileSync(join(harnesses, "1", "home", "sessions", "a.jsonl"), "{}\n");
   mkdirSync(join(harnesses, "2", "home"), { recursive: true });
-  mkdirSync(join(harnesses, "4", "home"), { recursive: true });
-  await spec.sweepEarlier(harnesses, 3);
-  assert.deepEqual(readdirSync(harnesses), ["4"], "claim 3's start sweeps 1 and 2, never the later claim 4's folder");
-  await spec.sweepEarlier(harnesses, 3);
-  assert.deepEqual(readdirSync(harnesses), ["4"], "run again, it does nothing more");
-  // Claim 4's end sweep cut off after its own folder went, before its parents did: the next sweep finishes it.
-  rmSync(join(harnesses, "4"), { recursive: true });
-  await spec.sweepScratch(harnesses, 4, parents);
+  await spec.sweepAtStart(harnesses, 3, recordedAt(3, "runner-a"), hold);
+  assert.deepEqual(readdirSync(harnesses), ["3"], "claim 3's start sweeps 1 and 2 and lays its own");
+  await spec.sweepAtStart(harnesses, 3, recordedAt(3, "runner-a"), hold);
+  assert.deepEqual(readdirSync(harnesses), ["3"], "run again, it does nothing more");
+  // Claim 3's end sweep cut off after its own folder went, before its parents did: the next sweep finishes it.
+  rmSync(join(harnesses, "3"), { recursive: true });
+  await spec.sweepScratch(harnesses, 3, parents, recordedAt(4), hold);
   assert.equal(existsSync(dirname(scratch)), false, "the run's and the agent's scratch folders are gone");
-  await spec.sweepScratch(harnesses, 4, parents);
-  await spec.sweepEarlier(harnesses, 5);
+  await spec.sweepScratch(harnesses, 3, parents, recordedAt(4), hold);
 });
 
 // A run whose effort is above its harness's highest level (a revision's or the host's "max"; OpenCode's and Codex's
