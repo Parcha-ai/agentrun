@@ -681,6 +681,43 @@ jobs:
           node scripts/stranger.mjs "${{ matrix.spec }}" | tee "$RUNNER_TEMP/stranger.out"
           if grep -q 'no-key path missing' "$RUNNER_TEMP/stranger.out"; then echo "::notice title=${{ matrix.spec }}::$(cat "$RUNNER_TEMP/stranger.out")"; fi
 
+  capabilities-diff:
+    # What two servers offer, as GET /v2/capabilities says it (packages/serve/scripts/capabilities-diff.mjs): each decision
+    # provider, harness and tool's availability, what each web tool resolves to, and the browser vendor. Here two servers
+    # are started on loopback from two files of variable names (placeholders, never a key, on the faux model, every
+    # connection past loopback refused), and the script's test holds that a key on one side alone fails, an allowlist
+    # entry with its why lets one difference through, and an entry that matches none fails as stale. At a deploy, the
+    # capabilities-diff workflow runs the same script against two running servers' URLs. Its test is here alone
+    # (test/capabilities-diff/, outside the test shards' test/*.test.mjs).
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - run: npm install --global npm@11.21.0 --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-24.22.3
+          path: ${{ runner.temp }}/build
+      - name: The build job's output, for this tree and this Node
+        run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
+      - name: The script's test
+        working-directory: packages/serve
+        env:
+          AGENTRUN_TELEMETRY: '0'
+        run: node --test --test-reporter=spec test/capabilities-diff/capabilities-diff.test.mjs
+      - name: Two servers from the same names, with the checked-in allowlist
+        working-directory: packages/serve
+        env:
+          AGENTRUN_TELEMETRY: '0'
+        run: node scripts/capabilities-diff.mjs --a-env test/capabilities-diff/a.names --b-env test/capabilities-diff/b.names
+
   macos-local-run:
     # The server on macOS: a run's folder swapped for a link reaches no host file. The binary job builds and runs the Bun binary on a Mac too.
     runs-on: macos-latest
