@@ -18,6 +18,7 @@ import { CAPACITY_REASON, capacityEndMessage } from "./computer-capacity.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
+import { CODE_NODES_OFF_CODE, codeNodesOffMessage } from "./runner/code-nodes-off.js";
 import { cutAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
@@ -215,6 +216,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
   const refused = refusedEndMessage(summary);
   if (refused !== undefined) return { code: RUNNER_REFUSED_CODE, message: refused, retryable: false };
+  // A workflow run whose runner runs no code nodes reached one (runner/code-nodes-off.ts): code_nodes_off, in its words.
+  const codeOff = codeNodesOffMessage(summary);
+  if (codeOff !== undefined) return { code: CODE_NODES_OFF_CODE, message: codeOff, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
   // An answer cut at the model's output limit, as the run's end kept it (EndData.stop): `details.reason` output_limit.
   return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT ? { details: { reason: OUTPUT_LIMIT } } : {}) };

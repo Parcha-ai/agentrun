@@ -14,6 +14,7 @@ const machinePathRule = await readFile(new URL('./machine-path.mjs', import.meta
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const pnpmLockReader = await readFile(new URL('./pnpm-lock.mjs', import.meta.url));
 const npmCommand = await readFile(new URL('./npm-command.mjs', import.meta.url));
+const publishedText = await Promise.all(['published-text.mjs', 'published-text.denylist', 'published-text.allowlist'].map(async (name) => [name, await readFile(new URL(`./${name}`, import.meta.url))]));
 const WORKSPACES = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
 
 // The fixture's dependencies, written as pnpm writes them (JSON is YAML): `importers` maps a directory to its manifest's
@@ -40,8 +41,8 @@ async function writeDependencies(write, { importers = {}, packages = {} } = {}) 
 
 test('connector source and notices ship without local worker state or Python build output', async t => {
   const f = await fixture(t);
-  const sources = ['connector/pyproject.toml', 'connector/README.md', 'connector/LICENSE', 'connector/NOTICE', 'connector/src/agentrun_cli/remote.py'];
-  const privateFiles = ['connector/.venv/pyvenv.cfg', 'connector/build/lib/agentrun_cli/remote.py', 'connector/.agentrun/remote.json', 'connector/dist/receipt.json', 'connector/src/agentrun_cli/__pycache__/remote.pyc'];
+  const sources = ['connector/pyproject.toml', 'connector/README.md', 'connector/LICENSE', 'connector/NOTICE', 'connector/src/agentrun_connector/remote.py'];
+  const privateFiles = ['connector/.venv/pyvenv.cfg', 'connector/build/lib/agentrun_connector/remote.py', 'connector/.agentrun/remote.json', 'connector/dist/receipt.json', 'connector/src/agentrun_connector/__pycache__/remote.pyc'];
   for (const path of sources) await f.write(path, '# Connector source fixture\n');
   for (const path of privateFiles) await f.write(path, 'PRIVATE_CONNECTOR_STATE\n');
   await f.run();
@@ -74,6 +75,7 @@ async function fixture(t) {
   await write('scripts/machine-path.mjs', machinePathRule);
   await write('scripts/pnpm-lock.mjs', pnpmLockReader);
   await write('scripts/npm-command.mjs', npmCommand);
+  for (const [name, content] of publishedText) await write(`scripts/${name}`, content);
   // The reader's yaml, as the repository's node_modules holds it.
   await symlink(fileURLToPath(new URL('../node_modules', import.meta.url)), join(root, 'node_modules'));
   await write('package.json', JSON.stringify({ name: 'fixture', private: true }));
@@ -564,7 +566,10 @@ test('Northflank\'s public API host, docs and pricing are reviewed in the Northf
     await f.write(path, text);
     await assert.rejects(f.run(), /Source export blocked/, `${path}: ${text}`);
     const blocked = await receipt();
-    assert.deepEqual([...new Set(blocked.findings.map(finding => `${finding.path} ${finding.rule}`))], [`${path} internal_domain`], `${path}: ${text}`);
+    // The published-text denylist names the internal hosting domain too (published_text:internal-domain); this is the
+    // export's own rule and its reviewed citations.
+    const exportFindings = blocked.findings.filter(finding => !finding.rule.startsWith('published_text:'));
+    assert.deepEqual([...new Set(exportFindings.map(finding => `${finding.path} ${finding.rule}`))], [`${path} internal_domain`], `${path}: ${text}`);
     await rm(join(f.root, path));
   }
 });

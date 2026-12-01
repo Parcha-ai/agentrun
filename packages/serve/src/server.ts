@@ -17,7 +17,8 @@ import { CliLearningConnections } from "./cli-learning/connections.js";
 import { ObservationLearning } from "./observation/learning.js";
 import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
-import { isObservationRoute, observationHttp } from './observation/http.js';
+import { observationHttp } from './observation/http.js';
+import { preRouteOf } from './pre-routes.js';
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, type LearningModel } from "./learning-model.js";
 import { answerSkill } from './skill-route.js';
@@ -71,6 +72,8 @@ import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
+import { claudeSkillsRefusal, skillsCarried } from "./claude-skills-off.js";
+import type { ServesOthersFacts } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
@@ -83,7 +86,7 @@ import { askReplay, type ReplayAsk, ReplayRefused, replayView } from "./runner/p
 import { agentLearning, changeWorkflow, correctionsView, correctionsWrite, learningLog, pendingCount, readLearnedFile, sendText, statusesOf, textBody, workflowAtDigest, workflowRevisions } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
 import { purgedRun } from "./purged-workflow.js";
-import { answerLlms, MCP_PATH, mcpEndpoint } from "./mcp.js";
+import { answerLlms, mcpEndpoint } from "./mcp.js";
 import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
@@ -284,6 +287,7 @@ const VERSION: string = JSON.parse(await readFile(new URL("../package.json", imp
 const IDEMPOTENCY_FILE = ".idempotency.json";
 /** A run's live viewer, under the run's path (browser-live.ts): its run id, the family's address (`computer`, one for every
  *  computer kind; `browser`, the browser's own), then its page, files or WebSocket. Both are served by the same code. */
+// A run's live view's address (pre-routes.ts `live`), its run id, family and the path under it.
 const LIVE_PATH = /^\/v2\/runs\/([^/]+)\/(computer|browser)\/live(\/.*)$/;
 const MAX_BODY = 1 << 20;
 /** POST /v2/templates/import's body: an upload's files at the import's own limit, base64 (4/3) with room for the JSON
@@ -638,7 +642,8 @@ const FAUX_SWITCHES = [["fauxBrowser", FAUX_BROWSER_ENV], ["fauxWeb", FAUX_WEB_E
  *  startInProcessRunner). */
 export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
   // The owner's harness modules too (not a test switch): a run's process reads the same table as the server.
-  const env: NodeJS.ProcessEnv = { ...harnessModulesEnv(options.harnessModules ?? [], options.data), ...harnessRecipesEnv(options.harnessRecipes ?? [], options.data, { signIn: options.harnessSignIn === true }), ...(options.harnessTable ? { [HARNESS_TABLE_ENV]: resolve(options.harnessTable) } : {}) };
+  // So is --allow-code-nodes: the runner beside the server checks each code node against its own environment.
+  const env: NodeJS.ProcessEnv = { ...harnessModulesEnv(options.harnessModules ?? [], options.data), ...harnessRecipesEnv(options.harnessRecipes ?? [], options.data, { signIn: options.harnessSignIn === true }), ...(options.harnessTable ? { [HARNESS_TABLE_ENV]: resolve(options.harnessTable) } : {}), ...(options.allowCodeNodes ? { [CODE_NODES_ENV]: "1" } : {}) };
   if (!options.faux) return env;
   env[FAUX_ENV] = resolve(options.faux);
   for (const [option, name] of FAUX_SWITCHES) if (options[option]) env[name] = resolve(options[option]);
@@ -677,6 +682,11 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  it is this process's finding, never a store's, so another runner on a shared store never inherits it. A runner in
    *  its own process takes its own operator's opt-in from its own environment (runner/main.ts runnerLoopback). */
   localInstall: boolean;
+  /** What the runner beside this server, in its process, knows of whom it serves (serves-others.ts): this server's own
+   *  options (API-only, its public URL, the address it listens on), never the environment. The runner beside it is told
+   *  them (runner/beside.ts serverFacts), and hands claude-agent's CLI no skill where they say it serves others
+   *  (claude-skills-off.ts). */
+  serverFacts: ServesOthersFacts;
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
   ollamaHost: string | undefined;
@@ -1491,6 +1501,15 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
 
 async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[] }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn } = checked;
+  // Whom this server serves, from its own options alone (serves-others.ts): the API-only profile, a public URL, or a
+  // listener past loopback. The runner beside it, in this process, is told them (Serve.serverFacts).
+  const serverFacts: ServesOthersFacts = { apiOnly: options.apiOnly === true, ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}), host: options.host ?? DEFAULT_HOST, runner: { placement: "beside" } };
+  // claude-agent's skills here (claude-skills-off.ts): the server's own facts, with its runs' runners where they are. Under
+  // --no-runner they run on runners in processes of their own, which prove nothing of whom it serves.
+  const skillsFacts: ServesOthersFacts = { ...serverFacts, runner: options.runnerApart === true ? { placement: "separate" } : { placement: "beside" } };
+  /** Why an agentic `body` (with its revision's skill `files`) is refused here for the skills it carries
+   *  (claude-skills-off.ts): claude-agent with skills on a server that serves others. Undefined where it runs. */
+  const skillsRefusal = (body: { harness?: string; skills?: unknown }, files: unknown) => claudeSkillsRefusal(harnessOfBody(body), skillsCarried(body, files), skillsFacts);
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
@@ -3878,6 +3897,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (capped) throw new ApiError("agent_not_runnable", NATIVE_CAP_UNSUPPORTED);
       if(native.remote)await new RemoteConnectors(store).assertReady(native);else await launchNative(native); return;
     }
+    // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused before anything
+    // else is read, an agent saved before this rule included.
+    const skillsOff = revision.kind === "agentic" ? await skillsRefusal(revision.body as AgenticBody, (revision as { skills?: unknown }).skills) : undefined;
+    if (skillsOff) throw new ApiError("agent_not_runnable", skillsOff, { fields: [{ field: "definition.skills", reason: "not_allowed", message: skillsOff }] });
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
     const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
@@ -4056,6 +4079,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return { warnings: unlearned, stamp: {} };
     }
     if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
+    // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused, never saved with
+    // its skills left for a run to drop.
+    const skillsOff = revision.kind === "agentic" ? await skillsRefusal(body, revision.skills) : undefined;
+    if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -6221,6 +6248,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             const execution = nativeExecutionOverrides(candidate.revision.body);
             if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
           }
+          // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): never made current here.
+          const skillsOff = candidate.revision.kind === "agentic" ? await skillsRefusal(candidate.revision.body as AgenticBody, (candidate.revision as { skills?: unknown }).skills) : undefined;
+          if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
           return agents.setCurrent(entry, revision);
         });
         reconcileComputer(id);
@@ -7709,17 +7739,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
     // MCP endpoint, the token-less hooks or the token check read anything of the request.
     if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
+    // The addresses answered before the route table, by pre-routes.ts's one list (each documented, or unpublished with why).
     // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
-    if (owner && (raw === "/v2/setup" || raw === "/v2/setup/import" || raw === "/v2/setup/code" || raw.startsWith("/v2/auth/"))) return void ownerRoute(req, res, raw.slice(3), owner).catch(fail);
-    if (raw === MCP_PATH) return void mcp(req, res).catch(fail);
-    if (raw === "/llms.txt") return void answerLlms(req, res).catch(fail);
-    if (raw === "/skills/agentrun-serve/SKILL.md") return void answerSkill(req, res).catch(fail);
+    const pre = preRouteOf(raw);
+    if (owner && pre === "owner") return void ownerRoute(req, res, raw.slice(3), owner).catch(fail);
+    if (pre === "mcp") return void mcp(req, res).catch(fail);
+    if (pre === "llms") return void answerLlms(req, res).catch(fail);
+    if (pre === "skill") return void answerSkill(req, res).catch(fail);
     if (answerPage(req, res, raw, { token, authFailed, console: options.console, takesBytes, ...(owner ? { owner } : {}), ...(consoleSessions ? { sessions: consoleSessions } : {}), ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}) })) return;
-    if (isObservationRoute(raw)) return void observationHttp(req, res, url, new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")), (header) => bearer(header, req)).catch(fail);
+    if (pre === "observations") return void observationHttp(req, res, url, new Observations(store, Date.now, new ObservationLearning(store, new CliLearningConnections(store, sdkSecret), learning !== "off")), (header) => bearer(header, req)).catch(fail);
     if (!raw.startsWith("/v2/")) return fail(new ApiError("not_found", `no route ${raw}; the API is under /v2`));
     // A run's id needs no decoding: one that is not an id as sent (a stray or malformed escape) is no run's, and is never
     // decoded here, where a throw would leave the request listener.
-    const viewing = LIVE_PATH.exec(raw);
+    const viewing = pre === "live" ? LIVE_PATH.exec(raw) : null;
     if (viewing) return ID.test(viewing[1]!) ? void liveRoute(req, res, viewing[1]!, viewing[2] as LiveFamily, viewing[3]!).catch(fail) : fail(new ApiError("not_found", "no run's live view at that address"));
     route(req, res, url, raw.slice(3)).catch(fail);
   };
@@ -8182,6 +8214,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },
     localInstall,
+    serverFacts,
     ollamaHost,
     own: mcpServers.own,
     ...(fauxGitHub ? { fauxGitHub: { api: fauxGitHub.url, ...(fauxGitHub.web ? { web: fauxGitHub.web } : {}) } } : {}),

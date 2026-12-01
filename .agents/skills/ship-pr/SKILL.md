@@ -17,8 +17,9 @@ never submits an approval or grants permission to use an identity.
 `AGENTS.md`, `CONTRIBUTING.md` and `changes/README.md` on `origin/main` are the authority. Where this
 file disagrees with them, they win: fix this file in the same session.
 
-Machine-specific facts (where credentials live, each credential wrapper, the approval command, a shared
-slot for paid runs, a model gateway) live outside the repository: in the file `SHIP_PR_LOCAL` names, else
+Machine-specific facts (where credentials live, each credential wrapper, the approval command and
+approving identities, which owner answers for which App author, a shared slot for paid runs, a model
+gateway) live outside the repository: in the file `SHIP_PR_LOCAL` names, else
 `local.md` beside this file, which is gitignored. Read it first when it exists; it never enters a commit.
 
 ## Repo facts (re-check when a step disagrees)

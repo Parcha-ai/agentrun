@@ -37,6 +37,7 @@ import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV 
 import { readApprovers } from "../server-approvers.js";
 import { ASK_TOOL, askPerson, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
 import type { SaveSlots } from "../web-save.js";
+import type { ServesOthersFacts } from "../serves-others.js";
 import { WEB_SAVE_TOOL } from "../web-save-path.js";
 import type { WebFake } from "../web-fake.js";
 import { type HostToolCtx, hostToolOf, RUNS_ONCE } from "../host-tools.js";
@@ -60,7 +61,7 @@ import { filesToCopy, placeRunInputs } from "../uploads.js";
 import { handedSignInReadsBack, signInReads } from "../sign-ins-store.js";
 import { UNREADABLE_SIGN_IN } from "../run-view.js";
 import { durableWait } from "../workflow/pi-versions.js";
-import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, keyedNow, hostDecisionKeys, learnedDecisionKeys, type PlanHandBack, subagentTierKeys, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
+import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, keyedNow, hostDecisionKeys, layJevRunKey, learnedDecisionKeys, type PlanHandBack, subagentTierKeys, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd } from "../learning-work.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
@@ -241,6 +242,13 @@ export interface AdapterSpecDeps {
    *  the server kept in the store at its last start (mcp-private-hosts.ts serverOwn), so a server on any port stays
    *  refused. Read only when mcpLoopback is set. */
   readonly mcpOwnOf?: () => Promise<readonly string[]>;
+  /** What this runner knows of whom its server serves (serves-others.ts): the server's own options, for a runner beside
+   *  it in its process (runner/beside.ts); its own environment and its place apart, for one in a process of its own
+   *  (runner/main.ts runnerLoop), which proves nothing of its server; its runner's finding, for a run's own process
+   *  (run-child-deps.ts). Absent, it is a runner apart that knows nothing: serving others. Where they say its server
+   *  serves others, claude-agent's CLI is handed no skill, and a claim of a claude-agent run whose agent carries skills is
+   *  refused before any folder of the run is made (claude-skills-off.ts, cli-run-spec.ts). */
+  readonly serverFacts?: ServesOthersFacts;
   /** A template eval's fakes, by the agent a run is of (template-eval.ts, from its case: EvalFakes). Only the eval's own
    *  runner, in the eval's process, is given it (runner/beside.ts); no environment variable, flag, setting or API field
    *  maps onto it. Absent, or undefined for a run: none. */
@@ -784,6 +792,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const keyed = keyedAtClaim(runKey);
   if (keyed) withoutModelKeys(toolEnv);
   if (runKey) holdRunKey(cut, runKey);
+  // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
+  layJevRunKey(toolEnv, runKey);
   // The keys it opened join the run's one redactor before any tool or model request can echo one.
   holdClaimed(cut, toolEnv);
   // The route reads its model's key from the runner's environment, else the one the claim opened from the store: a key

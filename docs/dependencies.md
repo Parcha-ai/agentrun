@@ -498,7 +498,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `react`, `
 | xtend | 4.0.2 | MIT | agentrun, serve | no | 1 |
 | y18n | 5.0.8 | ISC | agentrun, computer, serve | no | 1 |
 | yallist | 5.0.0 | BlueOak-1.0.0 | agentrun, computer, serve | no | 1 |
-| yaml | 2.9.0 | ISC | agentrun, serve | no | 1 |
+| yaml | 2.9.0 | ISC | agentrun, run-adapters-claude-agent, serve | no | 1 |
 | yargs-parser | 21.1.1 | ISC | agentrun, computer, serve | no | 1 |
 | yargs | 17.7.3 | MIT | agentrun, computer, serve | no | 1 |
 | zod-to-json-schema | 3.25.2 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve | no | 1 |

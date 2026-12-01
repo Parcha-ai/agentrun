@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from agentrun_cli import adapters, cli, telemetry, network
-from agentrun_cli.state import State
+from agentrun_connector import adapters, cli, telemetry, network
+from agentrun_connector.state import State
 
 
 def allocate(directory, barrier, results):

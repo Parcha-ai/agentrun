@@ -103,6 +103,8 @@ import { attachedIn, type RunComputer, runTools, type RunTools } from "../worksp
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
+import { servesOthers } from "../serves-others.js";
+import { KNOWS_NOTHING } from "../claude-skills-off.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -1516,6 +1518,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
+            // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
+            // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).
+            ...((await servesOthers(deps.serverFacts ?? KNOWS_NOTHING)) ? {} : { servesOwner: true as const }),
             ...(deps.githubApi ? { githubApi: deps.githubApi } : {}),
             ...(deps.githubWeb ? { githubWeb: deps.githubWeb } : {}),
             ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}),

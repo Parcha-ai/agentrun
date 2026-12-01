@@ -19,6 +19,7 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
 import { LEARN_FLOOR, RUNNER_REFUSED_CODE } from "./runner/presence.js";
+import { CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
@@ -4312,8 +4313,8 @@ const RUN_PLACE: Json = {
 };
 /** inlineagent/1: an agent's reference in the system that owns it, as POST /runs names it. */
 const EXTERNAL_REF = closed({
-  source: { type: "string", pattern: EXTERNAL_NAME.source, description: "The system that owns the agent, such as `grep`. No colon." },
-  kind: { type: "string", pattern: EXTERNAL_NAME.source, description: "What the agent is there, such as `expert`. No colon." },
+  source: { type: "string", pattern: EXTERNAL_NAME.source, description: "The system that owns the agent, such as `acme`. No colon." },
+  kind: { type: "string", pattern: EXTERNAL_NAME.source, description: "What the agent is there, such as `agent` or `playbook`. No colon." },
   id: { type: "string", minLength: 1, maxLength: 255, description: "The agent's id there." },
   version: { oneOf: [{ type: "string", minLength: 1, maxLength: 128 }, { type: "integer", minimum: 0 }], description: "The version there of the definition sent: one revision here per version, kept as text (7 and \"7\" are one version). A version's definition never changes: another under a version already run is 409 external_body_conflict." },
 }, "The agent's reference in the system that owns it: one agent here per source, kind and id; one revision per version.") as Json & { properties: Record<string, Json> };
@@ -4468,7 +4469,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "launchhook/1",
     },
   },
-  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts, GRE-4835).
+  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts).
   TimelinePage: {
     in_flight: {
       type: "array",
@@ -5154,7 +5155,7 @@ export const REQUEST_EXAMPLES: Record<string, Record<string, { summary: string; 
     agentic: {
       summary: "A run, capped at $1, of version 3 of an agent another system owns, given inline",
       value: {
-        external: { source: "grep", kind: "expert", id: "due-diligence", version: 3 },
+        external: { source: "acme", kind: "agent", id: "due-diligence", version: 3 },
         definition: { name: "Due diligence", instructions: "Research the company you are given on the web and write a short brief: what it does, who runs it, red flags, and the sources you read.", tools: ["web_search", "web_fetch"] },
         input: { content: "Research https://stripe.com and write the brief." },
         max_cost_usd: 1,
@@ -5616,9 +5617,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   noted.push("ErrorBody.code");
   // A failed run's own codes beside the contract's (store-view.ts errorOfRow): a run whose sandbox was lost more times than
   // its claim starts new ones (computer-lost.ts), and a run still queued while every runner here refused to claim
-  // (runner/presence.ts).
+  // (runner/presence.ts), and a workflow run that reached a code node on a runner that runs none (runner/code-nodes-off.ts).
   const runErrorCode = schemas.RunErrorCode as Json & { enum?: string[] };
-  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
+  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, CODE_NODES_OFF_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
   if (runOwn.length) {
     runErrorCode.enum = [...runErrorCode.enum!, ...runOwn];
     runErrorCode["x-agentrun-serve"] = "runners/1";

@@ -40,7 +40,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // The newest timeline page's cost: each page carries the run's cost as it stands, so while the run works the header
   // follows it (the first read of the run can be older than every priced request); once it ends, the run's own read has it.
   const [pageCost, setPageCost] = useState<Run["cost"] | null>(null);
-  // What the run waits on now, as the newest page says (its `in_flight`): shown while it is live (GRE-4835).
+  // What the run waits on now, as the newest page says (its `in_flight`): shown while it is live.
   const [inFlight, setInFlight] = useState<InFlightItem[]>([]);
   const [rows, setRows] = useState<TimelineRow[]>([]);
   const [files, setFiles] = useState<RunFile[]>([]);

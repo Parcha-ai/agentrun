@@ -6,11 +6,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agentrun_cli.adapters import candidates
-from agentrun_cli.queue import Queue
-from agentrun_cli.state import State
-from agentrun_cli.network import InvalidResponse, response_payload
-from agentrun_cli import daemon
+from agentrun_connector.adapters import candidates
+from agentrun_connector.queue import Queue
+from agentrun_connector.state import State
+from agentrun_connector.network import InvalidResponse, response_payload
+from agentrun_connector import daemon
 
 
 class SessionLabels(unittest.TestCase):

@@ -8,11 +8,14 @@ const source = value => typeof value === 'string' && value.trim().length > 0;
 const login = value => typeof value === 'string' ? value.replace(/^app\/(.+)$/, '$1[bot]').toLowerCase() : '';
 const revision = pr => ({ number: pr.number, head: pr.head, baseRef: pr.baseRef,
   baseSha: pr.baseSha, mergeBase: pr.mergeBase });
-const ownerByBot = new Map([
-  ['claudio-michel[bot]', 'miguelrios'], ['chris-cache[bot]', 'chrisrodz'],
-  ['sam-franchesko[bot]', 'sriverag'], ['bryan200-b200[bot]', 'bcollazo'],
-  ['q-parcha-agent[bot]', 'ajasver'],
-]);
+// Bot-to-owner mappings come from local configuration through the snapshot's `owners`,
+// never from this public file. A mapping without a source does not count.
+const ownerOf = (facts, author) => {
+  const bot = login(author);
+  const owners = (Array.isArray(facts.owners) ? facts.owners : []).filter(o =>
+    login(o?.bot) === bot && bot.endsWith('[bot]') && source(o.owner) && source(o.source));
+  return owners.length === 1 ? login(owners[0].owner) : undefined;
+};
 
 function ancestors(facts, number, visiting = new Set()) {
   const pr = facts.prs.find(pr => pr.number === number);
@@ -157,7 +160,7 @@ export function planShip(facts, { phase = 'prepare', dryRun = false, prepareOnly
   for (const number of result.closure) {
     const pr = facts.prs.find(p => p.number === number);
     const fail = message => block(`PR ${number}: ${message}`);
-    const owner = ownerByBot.get(login(pr.author));
+    const owner = ownerOf(facts, pr.author);
     const consent = facts.consents?.find(c => c.pr === number);
     if (!owner) fail('No delegated bot-owner mapping');
     if (!consent || !['task', 'standing'].includes(consent.kind) || !source(consent.source) ||
@@ -176,7 +179,7 @@ export function planShip(facts, { phase = 'prepare', dryRun = false, prepareOnly
   if (!result.ownerProbeAllowed) return result;
   for (const number of result.closure) {
     const pr = facts.prs.find(p => p.number === number);
-    const owner = ownerByBot.get(login(pr.author));
+    const owner = ownerOf(facts, pr.author);
     if (!facts.identities?.some(i => login(i.login) === owner && login(i.login) !== login(pr.author) &&
       i.existing === true && i.canReview === true && source(i.source))) block(`PR ${number}: Approving identity unverified`);
   }
@@ -188,7 +191,7 @@ export function planShip(facts, { phase = 'prepare', dryRun = false, prepareOnly
       rules.nativeQueueAction.action !== 'merge_queue')) block('Explicit native queue-only action unsupported or unverified');
     for (const number of result.closure) {
       const pr = facts.prs.find(p => p.number === number);
-      const owner = ownerByBot.get(login(pr.author));
+      const owner = ownerOf(facts, pr.author);
       const reviews = pr.reviews?.filter(r => r.head === pr.head && r.state === 'APPROVED' &&
         r.counts === true && login(r.author) !== login(pr.author) && source(r.source));
       if (!reviews?.some(r => login(r.author) === owner) ||

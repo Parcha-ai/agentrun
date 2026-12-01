@@ -6,7 +6,7 @@ import { elapsed, InFlight, inFlightWords } from "./InFlight";
 import { LiveRun } from "./LiveRun";
 import type { Run, TimelinePage } from "@/lib/v2";
 
-// What a live run waits on (GRE-4835): each model request sent and not answered and each tool call not returned, from the
+// What a live run waits on: each model request sent and not answered and each tool call not returned, from the
 // timeline page's `in_flight`, with how long, under the run's header, while it is live.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
