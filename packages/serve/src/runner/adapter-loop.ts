@@ -2092,6 +2092,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             settle: async (id, usd, options) => (await paidOf()).settle(id, usd, options),
             spentUsd: () => (paidReady ? paidReady.spentUsd() : earlierPaid),
             heldUsd: (flying) => paidReady?.heldUsd(flying) ?? 0,
+            // A step's room under the run's budgets, once the spec's cap can judge (RunTools.room).
+            room: async (request) => (await paidOf()).room?.(request),
           },
           // Lazy, as main's process takes them (portModels(() => sessionPort?.(...))): a spec takes them at its build, and
           // each request reads the session's port then, there once the session is open.
