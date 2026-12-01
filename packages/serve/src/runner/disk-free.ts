@@ -86,8 +86,10 @@ export async function diskFreeRefusal(store: { settings: Pick<Settings, "get"> }
   const serverMode2 = await serverInArchilMode(store).catch(() => undefined);
   if (serverMode2 === undefined) return local;
   if (!serverMode2) return DISK_FREE_MODE_1;
-  if (local === undefined) return undefined;
-  return (await loadArchilSettings(store, env).catch(() => null)) === undefined ? DISK_FREE_NO_ARCHIL : local;
+  // The server is in Mode 2 by its environment: a claim here needs Archil settings of this runner's own, whatever the stamp
+  // says, or the run's folder lands on this runner's disk while the server reads it on Archil.
+  if ((await loadArchilSettings(store, env).catch(() => null)) === undefined) return DISK_FREE_NO_ARCHIL;
+  return local;
 }
 
 /** A disk-free runner's words while the server is in Mode 1: what the runner can't do, why, and the two ways out. */

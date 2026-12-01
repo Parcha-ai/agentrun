@@ -20,7 +20,8 @@ import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 import { agent, FAUX, follow, serve, startRun, startServe, withEnv } from "./support.mjs";
 
 const { ARCHIL_SETTINGS_KEY, ARCHIL_SETTINGS_ENV, loadArchilSettings } = await import("../dist/archil-settings.js");
-const { DATA_ROOT_FILE, DATA_ROOT_KEY, DISK_FREE_MODE_1, diskFreeRefusal } = await import("../dist/runner/disk-free.js");
+const { DATA_ROOT_FILE, DATA_ROOT_KEY, DISK_FREE_MODE_1, DISK_FREE_NO_ARCHIL, diskFreeRefusal } = await import("../dist/runner/disk-free.js");
+const { RUN_ENV_KEY } = await import("../dist/runner/runner-check.js");
 const { TOOLS } = await import("../dist/tools.js");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -215,6 +216,16 @@ test("a runner on a disk of its own, for a server that serves others, is not API
   const servesOthers = storeSaying({ [SERVES_OTHERS]: said(true, false) });
   assert.equal(await diskFreeRefusal(servesOthers, runnerData(t, false), {}, "postgres"), DISK_FREE_MODE_1, "a runner apart from the server's disk is refused");
   assert.equal(await diskFreeRefusal(servesOthers, runnerData(t, true), {}, "postgres"), undefined, "the runner on the server's own disk keeps Mode 1");
+});
+
+test("a runner on a disk of its own, for a server in Mode 2 by its environment, claims nothing without Archil settings of its own, whatever the stamp says", async (t) => {
+  const region = { [ARCHIL_SETTINGS_ENV.region]: "aws-us-east-1" };
+  for (const [servesOthers, apiOnly] of [[false, false], [true, false], [true, true]]) {
+    const mode2 = storeSaying({ [SERVES_OTHERS]: said(servesOthers, apiOnly), [RUN_ENV_KEY]: { names: [ARCHIL_SETTINGS_ENV.region] } });
+    const stamp = JSON.stringify(said(servesOthers, apiOnly));
+    assert.equal(await diskFreeRefusal(mode2, runnerData(t, false), {}, "postgres"), DISK_FREE_NO_ARCHIL, `no settings of its own, stamp ${stamp}: refused`);
+    assert.equal(await diskFreeRefusal(mode2, runnerData(t, false), region, "postgres"), undefined, `its own settings, stamp ${stamp}: it claims`);
+  }
 });
 
 /** A one-page PDF reading `title`. */
