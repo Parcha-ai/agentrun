@@ -134,7 +134,7 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
 
 /** What a test's runner knows of whom its server serves (AdapterSpecDeps.serverFacts): nothing that says it serves
  *  others, as on an owner's own machine. A case about a server that serves others passes its own. */
-const OWN_MACHINE = {};
+const OWN_MACHINE = () => ({});
 
 /** A stored `harness` run's spec, built for its claim as the dispatch builds it (no session opened), with the CLI's
  *  working directory (the run's scratch). OpenCode on its stand-in: building its adapter starts nothing. `archil`: Mode 2
@@ -240,7 +240,7 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
 const CLAUDE_MODEL = { provider: "anthropic", modelId: "claude-haiku-5-5" };
 const CLAUDE_KEY = { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` };
 const DESKTOP = { kind: "desktop", provider: "e2b" };
-for (const [where, given, inlined] of [["serves others", { serverFacts: { apiOnly: true } }, true], ["is told nothing of its server", { serverFacts: undefined }, true], ["serves its owner alone", {}, false]]) {
+for (const [where, given, inlined] of [["serves others", { serverFacts: () => ({ apiOnly: true }) }, true], ["is told nothing of its server", { serverFacts: undefined }, true], ["serves its owner alone", {}, false]]) {
   test(`a claude-agent run of a desktop agent on a runner whose server ${where}: its kind skill is ${inlined ? "in the system prompt, and the CLI is handed no skill" : "the CLI's own skill, not in the system prompt"}`, async (t) => {
     const { spec: built } = await specOn(t, "claude-agent", { body: { computer: DESKTOP }, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
     const prompt = built.session.system.join("\n");
@@ -249,7 +249,7 @@ for (const [where, given, inlined] of [["serves others", { serverFacts: { apiOnl
   });
 }
 
-for (const [where, given] of [["serves others", { serverFacts: { publicUrl: "https://agents.example.test" } }], ["is told nothing of its server", { serverFacts: undefined }]]) {
+for (const [where, given] of [["serves others", { serverFacts: () => ({ publicUrl: "https://agents.example.test" }) }], ["is told nothing of its server", { serverFacts: undefined }]]) {
   test(`a claude-agent run whose agent has skills of its own, on a runner whose server ${where}, is refused at its claim in the rule's words, before its folder is laid`, async (t) => {
     const { CLAUDE_SKILLS_OFF } = await import("../dist/claude-skills-off.js");
     const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };

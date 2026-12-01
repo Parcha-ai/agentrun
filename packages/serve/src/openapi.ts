@@ -19,6 +19,7 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 import { CAP_LIMITS } from "./cap.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
 import { LEARN_FLOOR, RUNNER_REFUSED_CODE } from "./runner/presence.js";
+import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
@@ -5580,8 +5581,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const own = Object.keys(ERROR_STATUS).filter((code) => Array.isArray(errorCode.enum) && !errorCode.enum.includes(code));
   if (own.length) {
     errorCode.enum = [...errorCode.enum!, ...own];
-    // The newest addition that widened it: a client that validates against purge/1 refuses run_exists.
-    errorCode["x-agentrun-serve"] = "runid/1";
+    // The newest addition that widened it: a client that validates against runid/1 refuses harness_not_allowed.
+    errorCode["x-agentrun-serve"] = "harnesses/1";
     fields.push(...own.map((code) => `ErrorCode.${code}`));
   }
   // A start (or a message) while every runner here refused to claim any run: 503 runner_refused, not retryable, in the
@@ -5590,13 +5591,15 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   errorBodyCode["x-agentrun-serve-note"] = `503 \`${RUNNER_REFUSED_CODE}\` (POST /agents/{agent_id}/runs, POST /runs, a learned workflow's replay, POST /agents/{agent_id}/sdk-runs, POST /runs/{run_id}/messages): every runner of this server refused to claim any run (its run isolation refused), so the run would wait queued for good. Not retryable: no try again changes it until a runner that can claim is started. Its message is the runners' own words and their fix (\`set AGENTRUN_RUN_USER=same\`, for one), as \`GET /capabilities\`' \`runner_refused\` says them; a trigger's firing fails with the same code and words.`;
   noted.push("ErrorBody.code");
   // A failed run's own codes beside the contract's (store-view.ts errorOfRow): a run whose sandbox was lost more times than
-  // its claim starts new ones (computer-lost.ts), and a run still queued while every runner here refused to claim
-  // (runner/presence.ts), and a workflow run that reached a code node on a runner that runs none (runner/code-nodes-off.ts).
+  // its claim starts new ones (computer-lost.ts), a run still queued while every runner here refused to claim
+  // (runner/presence.ts), a run whose runner refused its claim for a harness it does not offer (harness-allow.ts), and a
+  // workflow run that reached a code node on a runner that runs none (runner/code-nodes-off.ts).
   const runErrorCode = schemas.RunErrorCode as Json & { enum?: string[] };
-  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, CODE_NODES_OFF_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
+  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, HARNESS_NOT_ALLOWED, CODE_NODES_OFF_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
   if (runOwn.length) {
     runErrorCode.enum = [...runErrorCode.enum!, ...runOwn];
-    runErrorCode["x-agentrun-serve"] = "runners/1";
+    // The newest addition that widened it: a client that validates against runners/1 refuses harness_not_allowed.
+    runErrorCode["x-agentrun-serve"] = "harnesses/1";
     fields.push(...runOwn.map((code) => `RunErrorCode.${code}`));
   }
   const details = ((schemas.ErrorBody as Json).properties as Record<string, Json>).details!;

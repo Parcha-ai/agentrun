@@ -347,7 +347,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // claude-agent on a server that serves others, or on a runner that can't prove it doesn't (claude-skills-off.ts): its CLI
   // is handed no skill, and a run whose agent carries skills of its own is refused here, before anything of the run is
   // laid, an agent saved before the rule and a run queued before it included.
-  const skillsOff = await claudeSkillsOff(launch.harness ?? body.harness, deps.serverFacts ?? KNOWS_NOTHING);
+  const skillsOff = await claudeSkillsOff(launch.harness ?? body.harness, deps.serverFacts?.() ?? KNOWS_NOTHING);
   if (skillsOff && skillsCarried(body, revisionRow.skills) > 0) throw new ClaimRefused(CLAUDE_SKILLS_OFF);
   const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
   const revision = { kind: revisionRow.kind, body } as { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } };
