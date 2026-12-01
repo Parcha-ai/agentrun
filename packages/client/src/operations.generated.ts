@@ -5594,6 +5594,7 @@ export type GetRunUsageResponse = {
     model: string | null;
     provider: string | null;
     charged_by: string | null;
+    charged_by_fallback?: true;
     quantity: number | null;
     unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
     basis: "reported" | "estimate" | "unpriced";

@@ -59,6 +59,10 @@ export interface RunCapOptions {
    *  model request is then booked with its model's provider (`charged_by` on its runner.request). None or empty: the
    *  cap alone, every refusal and record as without this option. */
   allowances?(): readonly Allowance[] | undefined;
+  /** On a run with allowances, the provider of the deployment a model response's gateway said served it, by that
+   *  deployment's host (RunBookingOptions.servedBy): the request is booked to it, though its admission held it against
+   *  the model's own provider, since which deployment serves a request is known only once it answered. */
+  servedBy?(host: string): string | undefined;
 }
 
 /** A run's decisions on its one cap: each admitted before it is sent and settled once it answered. */
@@ -201,7 +205,7 @@ export function runCap(options: RunCapOptions): RunCap {
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances ? { charges } : {}) });
+  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances ? { charges, ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   return {

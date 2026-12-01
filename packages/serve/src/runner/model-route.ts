@@ -19,7 +19,8 @@ import type { ThinkingLevelMap } from "../port-models.js";
 import type { Wire } from "@parcha/agentrun-kernel";
 import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type ProviderHeard, ROUTE_ORIGIN, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
-import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, modelChargerOf, type PinnedModel, runModels, type Tier } from "../model.js";
+import { chooseModel, FAUX_PROVIDER, MODEL_PROVIDER, type PinnedModel, runModels, type Tier } from "../model.js";
+import { primaryModelProvider } from "../model-charger.js";
 import { OLLAMA_PROVIDER, type OllamaAsks } from "../ollama-provider.js";
 import { gatewayHeadersAt, providerFor } from "../provider.js";
 import { HEADERS_GRACE_MS, uncutFetch } from "../uncut-fetch.js";
@@ -83,8 +84,9 @@ export interface ModelRoute {
   /** A model on this machine's own Ollama (ollama-provider.ts): $0, and its requests never count toward the run's
    *  free-model limit (the cap's CapModel.local), which guards a provider's shared quota this model has none of. */
   readonly local?: boolean;
-  /** Who charges for its requests (model.ts modelChargerOf): the cap's CapModel.chargedBy, the provider whose allowance
-   *  pays them first on a run with allowances. Absent for a model no provider bills the run for. */
+  /** Who its requests are held against before they are sent (model-charger.ts primaryModelProvider): the cap's
+   *  CapModel.chargedBy, the provider whose allowance a request draws first on a run with allowances until its answer
+   *  names the deployment that served it. Absent for a model no provider bills the run for. */
   readonly chargedBy?: string;
 }
 
@@ -120,8 +122,8 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   // The settings serve registered for a gateway model, carried on either wire, so pi's session reads the same model whether
   // it speaks Messages or Responses to the gateway.
   const settings = { ...sees, ...(target.reasoning !== undefined ? { reasoning: target.reasoning } : {}), ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), ...(target.maxTokens ? { maxTokens: target.maxTokens } : {}), ...(target.thinkingLevelMap ? { thinkingLevelMap: target.thinkingLevelMap } : {}) };
-  // Who charges for its requests (modelChargerOf): the provider whose allowance pays them first on a run with allowances.
-  const chargedBy = await modelChargerOf(chosen.model, chosen.namedProvider);
+  // Who its requests are held against before they are sent: the model's primary provider (primaryModelProvider).
+  const chargedBy = primaryModelProvider(`${chosen.model.provider}/${chosen.model.modelId}`);
   const route = { model: chosen.model.modelId, named: `${chosen.model.provider}/${chosen.model.modelId}`, price, cost: target.cost, ...(unpriced.has(chosen.model.modelId) ? { unpriced: true } : {}), outputCeiling: target.maxTokens ?? null, ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), like: sees, ...(chargedBy === undefined ? {} : { chargedBy }) };
   // An Anthropic model speaks Messages itself: the network, at its catalog origin, its key read by name per request.
   // Its requests name the claim's run, turn and attempt only where that origin is serve's own gateway (gatewayHeadersAt).

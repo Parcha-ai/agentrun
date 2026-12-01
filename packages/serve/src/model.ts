@@ -594,30 +594,6 @@ export function gatewayWire(catalog: ReadonlyMap<string, readonly Listed[]>, id:
   return anthropic ? "anthropic-messages" : "openai-responses";
 }
 
-/** The vendors a gateway model's charge may name when its id names none: those whose key this server takes and that
- *  make models (MODEL_KEYS, OpenRouter aside: it resells), in the order the catalog's entries are read. */
-const GATEWAY_VENDORS = MODEL_KEYS.map((row) => row.id).filter((id) => id !== "openrouter");
-
-/** Who charges for a request on `model` (a run's chosen ModelRef; `named`, the provider its ref named where ids go bare
- *  to a gateway): the provider whose allowance pays it on a run with allowances (the cap's CapModel.chargedBy). A model
- *  on a key this server takes (MODEL_KEYS: anthropic, openai, particle, openrouter) is charged by that key's provider.
- *  One behind serve's model gateway (MODEL_PROVIDER) by the vendor its id names (`openai/gpt-6.1-sol`), else the one its
- *  ref named, else the vendor pi-ai's catalog lists it under (catalogPrices, either version form: gpt-6.1-sol is
- *  OpenAI's, claude-sonnet-5-5 Anthropic's), as gatewayWire reads its wire. Undefined for a model no provider bills the
- *  run for (a ChatGPT plan's, a Claude login's, a local Ollama model, the faux model) and a gateway id no vendor is
- *  known for: its requests draw the run's pool alone. */
-export async function modelChargerOf(model: ModelRef, named?: string): Promise<string | undefined> {
-  if (MODEL_KEYS.some((row) => row.id === model.provider)) return model.provider;
-  if (model.provider !== MODEL_PROVIDER) return undefined;
-  const segments = model.modelId.split("/");
-  const vendor = segments.length > 1 ? segments.at(-2) : named;
-  if (vendor !== undefined) return vendor;
-  const own = segments.at(-1)!;
-  const catalog = await catalogPrices();
-  const listed = new Set([own, ...flippedForms(own)].flatMap((form) => catalog.get(form) ?? []).map((entry) => entry.provider));
-  return GATEWAY_VENDORS.find((id) => listed.has(id));
-}
-
 /** The gateway's own model (AGENT_MODEL) where it is a Claude model the gateway takes on Anthropic's Messages API
  *  (gatewayWire): claude-agent's default behind serve's gateway when no key of its own names one (provider.ts modelOn),
  *  sent as configured and spent on the gateway's key (a run's own, where the server holds none: run-model-key.ts), as

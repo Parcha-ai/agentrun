@@ -78,6 +78,10 @@ export interface RunBookingOptions {
    *  flight names its provider (InFlight.chargedBy: a paid call's `charged_by`, a model request's admission's). False
    *  or absent: neither, as a run with no allowances is asked. */
   charges?(): boolean;
+  /** The provider whose money a model request drew, by the host of the deployment its gateway's response said served it
+   *  (the runner.turn's `servedHost`): undefined for a host it does not name. A turn it names is booked to that provider,
+   *  whoever its admission held it against (the model's primary); one it does not keeps its runner.request's `charged_by`. */
+  servedBy?(host: string): string | undefined;
 }
 
 /** How soon a waiter reads the run's records again, first and at the slowest (it doubles between them). */
@@ -92,13 +96,23 @@ export const RECORD_WAIT_MS = 30_000;
 
 const idOf = (key: string, turn: number) => `${key}\u0000${turn}`;
 
-/** Who charged each turn of a session, by its runner.request's `charged_by` (numbered as sessionSpendOf numbers them). */
-function chargersOf(records: readonly SessionRecord[]): Map<number, string> {
+/** Who charged each turn of a session, by its runner.request's `charged_by` (numbered as sessionSpendOf numbers them),
+ *  but a turn whose runner.turn names the deployment that served it (`servedHost`, a host `servedBy` knows): that
+ *  deployment's provider. */
+function chargersOf(records: readonly SessionRecord[], servedBy: ((host: string) => string | undefined) | undefined): Map<number, string> {
   const out = new Map<number, string>();
   records.filter((r) => r.kind === RUNNER_RECORDS.request).forEach((r, i) => {
     const data = (r.data ?? {}) as { turn?: unknown; charged_by?: unknown };
     if (typeof data.charged_by === "string" && data.charged_by !== "") out.set(typeof data.turn === "number" ? data.turn : i + 1, data.charged_by);
   });
+  if (servedBy) {
+    for (const r of records) {
+      if (r.kind !== RUNNER_RECORDS.turn) continue;
+      const data = (r.data ?? {}) as { turn?: unknown; servedHost?: unknown };
+      const by = typeof data.turn === "number" && typeof data.servedHost === "string" ? servedBy(data.servedHost) : undefined;
+      if (by !== undefined) out.set(data.turn as number, by);
+    }
+  }
   return out;
 }
 
@@ -147,7 +161,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         // Each request's figure (sessionSpendOf's), but one this booking admitted and has not seen answered: that one is
         // held, in flight below, never spent. A hold-only step still open is no figure there: held below too.
         let own: number | null = 0;
-        const chargers = charging ? chargersOf(records) : undefined;
+        const chargers = charging ? chargersOf(records, options.servedBy) : undefined;
         for (const { turn, usd } of spend.figures) {
           if (!spend.answered.has(turn) && admitted.has(idOf(key, turn))) continue;
           own = own === null || usd === null ? null : own + usd;

@@ -35,7 +35,8 @@ import { secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
-import { modelChargerOf, type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
+import { type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
+import { primaryModelProvider } from "../model-charger.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
@@ -165,13 +166,14 @@ type CapPrice = { input: number; output: number; cacheRead: number; cacheWrite: 
 
 /** The model a CLI run of `entry` on `chosen` (modelsOf) is capped at, on its `wire`: the catalog entry that bills it
  *  (its entry's priceModel), priced by capModelOf. A harness its vendor bills to its owner's plan (no model wire of ours:
- *  modelWire, Cursor's) is the plan rule's, as a ChatGPT plan's model is. Its charge names the provider of the chosen
- *  model's key or gateway vendor (modelChargerOf), whose allowance it draws first; a plan's names none. */
+ *  modelWire, Cursor's) is the plan rule's, as a ChatGPT plan's model is. It is held against the chosen model's primary
+ *  provider (primaryModelProvider), whose allowance it draws first until its answer names the deployment that served it;
+ *  a plan's names none. */
 async function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>, wire: HarnessWire): Promise<CapModel> {
   const priced = entry.priceModel(env, chosen.model);
   const listed = chosen.models.getModel(priced.provider, priced.modelId) as { cost?: Partial<CapPrice>; maxTokens?: number } | undefined;
   const capped = capModelOf(priced.modelId, wire, listed, chosen.unpriced.has(priced.modelId) || listed === undefined, priced.provider === PLAN_PROVIDER || priced.provider === CLAUDE_LOGIN_PROVIDER || !modelWire(wire));
-  const chargedBy = capped.plan ? undefined : await modelChargerOf(chosen.model);
+  const chargedBy = capped.plan ? undefined : primaryModelProvider(`${chosen.model.provider}/${chosen.model.modelId}`);
   const charged = chargedBy === undefined ? capped : { ...capped, chargedBy };
   // A model of this machine's own Ollama (the route's translation, provider.ts routedProvider): its requests never count
   // toward the run's free-model limit, as pi's on the same route do (model-route.ts ModelRoute.local).

@@ -8,6 +8,7 @@
 import type { InputIssue } from "./errors.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { isObject, type Json } from "./validate.js";
+import { servedProviderOfHost } from "./model-charger.js";
 
 /** One provider's allowance: the dollars only that provider's charges draw. */
 export type Allowance = { readonly provider: string; readonly usd: number };
@@ -176,10 +177,12 @@ export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly Rais
 }
 
 /** A launch's allowances as the run's cap reads them (the kernel runCap's `allowances`), spread into its config: none for
- *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf). */
-export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }): { allowances?: () => readonly Allowance[] } => {
+ *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf).
+ *  With them, `servedBy`: on a run with allowances, a model request is booked to the provider of the deployment its
+ *  gateway's answer named (model-charger.ts servedProviderOfHost), though it was held against its model's primary. */
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined } => {
   const allowances = launch.limits?.allowances;
-  return allowances?.length ? { allowances: () => allowances } : {};
+  return { servedBy: servedProviderOfHost, ...(allowances?.length ? { allowances: () => allowances } : {}) };
 };
 
 /** The allowances a raise row's body carries (its `limits`, limitsBody), when it names any: what a raise entry keeps

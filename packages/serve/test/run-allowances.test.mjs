@@ -14,7 +14,7 @@ import { cap, capRun, quiet, rootEntries, SONNET, sleep, STEADY } from "./adapte
 after(closeOpenSessions);
 const { computeMeter } = await import("../dist/compute-cost.js");
 const { capModelOf } = await import("../dist/runner/adapter-run-spec.js");
-const model = await import("../dist/model.js");
+const { primaryModelProvider, servedProviderOfHost } = await import("../dist/model-charger.js");
 
 /** A model priced on output alone, $100 a million: a request's least (1,024 tokens) is $0.1024, all it asks (64,000)
  *  $6.40, so what it is held at is what was left to it. `chargedBy`: the provider its charge names. */
@@ -25,19 +25,20 @@ const ROOM_CODE = "spend_cap_reached (out of budget): ";
 const PAID_CODE = "spend_cap_reached: ";
 
 /** The run's one cap over a fresh run's sessions: `state` (its cap and allowances, read at each check, so a test raises
- *  them in place), what earlier claims spent (`spent`: one booked request each, charged by `by`), and the run's model.
- *  `allowances: "none"` builds it with no allowances option at all, as a run before this rule. */
-async function capOn({ capUsd, allowances, spent = [], chargedBy }) {
+ *  them in place), what earlier claims spent (`spent`: one booked request each, held against `by`, its answer naming the
+ *  deployment `servedHost` served it on when given), and the run's model. `allowances: "none"` builds it with no
+ *  allowances option at all, as a run before this rule. `servedBy`: serve's map from a served host to its provider. */
+async function capOn({ capUsd, allowances, spent = [], chargedBy, servedBy }) {
   const store = memorySessionStore();
   if (spent.length) {
     const earlier = await store.open("earlier");
-    await earlier.append(spent.flatMap(({ usd, by }, i) => [
+    await earlier.append(spent.flatMap(({ usd, by, servedHost }, i) => [
       { kind: "runner.request", data: { turn: i + 1, model: "m", heldUsd: usd, ...(by ? { charged_by: by } : {}) } },
-      { kind: "runner.turn", data: { turn: i + 1, usd, bookedUsd: usd } },
+      { kind: "runner.turn", data: { turn: i + 1, usd, bookedUsd: usd, ...(servedHost ? { servedHost } : {}) } },
     ]));
   }
   const state = { capUsd, allowances };
-  const rc = cap.runCap({ sessions: store, capUsd: () => state.capUsd, modelOf: () => PRICED(chargedBy), ...(allowances === "none" ? {} : { allowances: () => state.allowances }) });
+  const rc = cap.runCap({ sessions: store, capUsd: () => state.capUsd, modelOf: () => PRICED(chargedBy), ...(allowances === "none" ? {} : { allowances: () => state.allowances }), ...(servedBy ? { servedBy } : {}) });
   let turn = 0;
   const ask = () => rc.before({ key: "main", label: "main", model: "m", turn: (turn += 1), maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 64_000 });
   return { rc, store, state, ask, tools: async () => rc.tools(await store.open(cap.TOOL_SESSION)) };
@@ -217,22 +218,46 @@ test("a run with no allowances is the cap alone, word for word: no allowances op
   });
 });
 
-test("a model request's charge names its model's provider: the vendor behind serve's gateway, the key's provider on a direct route, none for a plan, a local or the faux model", async () => {
-  const of = (provider, modelId) => model.modelChargerOf({ provider, modelId });
-  assert.equal(await of("agent-model", "openai/gpt-6.1-sol"), "openai");
-  assert.equal(await of("agent-model", "anthropic/claude-sonnet-5-5"), "anthropic");
-  assert.equal(await of("agent-model", "gpt-6.1-sol"), "openai", "a bare gateway id: the vendor the catalog lists it under");
-  assert.equal(await of("agent-model", "claude-sonnet-5-5"), "anthropic");
-  assert.equal(await of("openai", "gpt-6.1-sol"), "openai");
-  assert.equal(await of("anthropic", "claude-sonnet-5-5"), "anthropic");
-  assert.equal(await of("openrouter", "openai/gpt-6.1-sol"), "openrouter", "OpenRouter invoices it");
-  assert.equal(await of("chatgpt", "gpt-6.1-sol"), undefined, "a plan's model costs the run nothing");
-  assert.equal(await of("ollama", "llama3"), undefined);
-  assert.equal(await of("faux", "faux-1"), undefined);
+test("a model request is held, before it is sent, against its model's primary provider: the vendor behind serve's gateway, the key's provider on a direct route, none for a plan, a local or the faux model", async () => {
+  const of = (provider, modelId) => primaryModelProvider(`${provider}/${modelId}`);
+  assert.equal(of("agent-model", "openai/gpt-6.1-sol"), "openai");
+  assert.equal(of("agent-model", "anthropic/claude-sonnet-5-5"), "anthropic");
+  assert.equal(of("agent-model", "gpt-6.1-sol"), "openai", "a bare gateway id: the vendor its family names");
+  assert.equal(of("agent-model", "claude-sonnet-5-5"), "anthropic");
+  assert.equal(of("openai", "gpt-6.1-sol"), "openai");
+  assert.equal(of("anthropic", "claude-sonnet-5-5"), "anthropic");
+  assert.equal(of("openrouter", "openai/gpt-6.1-sol"), "openrouter", "OpenRouter invoices it");
+  assert.equal(of("chatgpt", "gpt-6.1-sol"), undefined, "a plan's model costs the run nothing");
+  assert.equal(of("ollama", "llama3"), undefined);
+  assert.equal(of("faux", "faux-1"), undefined);
   // The cap's model of a route carries its route's charger, a plan's none.
   const route = { model: "gpt-6.1-sol", named: "agent-model/gpt-6.1-sol", chargedBy: "openai", provider: { api: "openai-responses", origin: "http://gateway.test", credential: () => "" }, cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 1000 };
   assert.equal(capModelOf(route).chargedBy, "openai");
   assert.equal(capModelOf({ ...route, provider: { ...route.provider, plan: true } }).chargedBy, undefined);
+});
+
+test("a request is booked to the deployment that served it: held against openai, its answer from azure draws azure's allowance; one naming openai, or none, draws openai's", async () => {
+  const run = (servedHost) => capOn({ capUsd: 6, allowances: [allowance("openai", 5), allowance("azure", 1)], spent: [{ usd: 0.9, by: "openai", ...(servedHost ? { servedHost } : {}) }], chargedBy: "openai", servedBy: servedProviderOfHost });
+  // Served by azure: its $0.90 is azure's, so openai's whole $5 is left to the next request.
+  const azure = await (await run("res-1.openai.azure.com")).ask();
+  assert.ok(azure && !("refuse" in azure) && azure.holdUsd > 5 - TOL, `azure's answer drew azure's allowance, never openai's: ${JSON.stringify(azure)}`);
+  // Served by openai, or an answer that names no deployment (the primary's, as it was held): openai's $4.10 is left.
+  for (const host of ["api.openai.com", undefined, "gateway.example.test"]) {
+    const answer = await (await run(host)).ask();
+    assert.ok(answer && !("refuse" in answer) && Math.abs(answer.holdUsd - 4.1) < 1e-6, `${host ?? "no header"}: openai's allowance paid it: ${JSON.stringify(answer)}`);
+  }
+});
+
+test("a deployment's spend that neither its allowance nor the pool covers is the run's overspend: the next request is refused before it is sent", async () => {
+  // Held against openai's $5, served by azure, which has no allowance and no pool to draw: the $0.90 overdraws the run, so
+  // openai's next request has $4.10 of room, and one past it is refused.
+  const { ask } = await capOn({ capUsd: 5, allowances: [allowance("openai", 5)], spent: [{ usd: 0.9, by: "openai", servedHost: "res-1.openai.azure.com" }], chargedBy: "openai", servedBy: servedProviderOfHost });
+  const first = await ask();
+  assert.ok(first && !("refuse" in first) && Math.abs(first.holdUsd - 4.1) < 1e-6, `the overspend came out of what openai's request may take: ${JSON.stringify(first)}`);
+  const { ask: again } = await capOn({ capUsd: 0.95, allowances: [allowance("openai", 0.95)], spent: [{ usd: 0.9, by: "openai", servedHost: "res-1.openai.azure.com" }], chargedBy: "openai", servedBy: servedProviderOfHost });
+  const refused = await again();
+  assert.ok(refused && "refuse" in refused && refused.refuse.startsWith(ROOM_CODE), `refused before it is sent: ${JSON.stringify(refused)}`);
+  assert.match(refused.refuse, /openai's allowance and the run's remaining budget can't cover this request/);
 });
 
 /** The run's cap as a loop spec carries it, with the kernel's raise rule: its launch's figure and its park. */
