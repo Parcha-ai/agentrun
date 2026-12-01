@@ -105,7 +105,7 @@ import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import { servesOthers } from "../serves-others.js";
-import { KNOWS_NOTHING } from "../claude-skills-off.js";
+import { KNOWS_NOTHING } from "../claude-skill-args.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";

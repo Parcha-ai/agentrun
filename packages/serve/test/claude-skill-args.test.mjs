@@ -8,10 +8,10 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { CLAUDE_SKILLS_OFF, claudeSkillArgs, KNOWS_NOTHING } from "../dist/claude-skills-off.js";
+import { claudeSkillArgs, KNOWS_NOTHING } from "../dist/claude-skill-args.js";
 import { agent, follow, serve, startInProcessRunner } from "./support.mjs";
 
-// The decision itself (claude-skills-off.ts claudeSkillArgs), on the facts a runner is handed: the arguments are kept only
+// The decision itself (claude-skill-args.ts claudeSkillArgs), on the facts a runner is handed: the arguments are kept only
 // where the server serves its owner alone. A runner apart from its server keeps them only with a verified, fresh answer
 // from it that says it serves no one; told nothing (KNOWS_NOTHING, as a runner started on a store's URL is), it drops them.
 const OWNER_ALONE = { env: { AGENTRUN_API_ONLY: "0" }, host: "127.0.0.1", tokens: 1 };
@@ -92,11 +92,11 @@ for (const [where, options] of [["in the runner beside it", {}], ["in a run's ow
   });
 }
 
-// A runner apart from its server that can't prove what its server serves counts as serving others: its claim of a queued
-// run whose agent carries skills is refused, in the rule's words (claude-skills-off.ts), before the CLI starts, so no Skill
-// call and no argument of one is ever made. The unit rows above pin the arguments' half of the same decision.
-test("a runner apart from its server, told nothing of it: a queued run whose agent has skills is refused at its claim, in the rule's words, and no request reaches the model", { timeout: 180_000, skip: SKIP }, async (t) => {
-  const fake = await probeModel(t, "not-a-secret-skill-arg-3");
+// A runner apart from its server that can't prove what its server serves counts as serving others: it claims a queued run
+// whose agent carries skills and runs it, the skill loaded by its name alone. The model's arguments never reach it.
+test("a runner apart from its server, told nothing of it: a queued run whose agent has skills completes, and the model's Skill arguments never reach the skill", { timeout: 180_000, skip: SKIP }, async (t) => {
+  const arg = "not-a-secret-skill-arg-3";
+  const fake = await probeModel(t, arg);
   claudeEnv(t, fake);
   // On its owner's machine with no runner: the agent saves, and its run waits queued.
   const own = await serve(t, { faux: undefined, runner: false });
@@ -106,15 +106,8 @@ test("a runner apart from its server, told nothing of it: a queued run whose age
   // A runner apart, told nothing of its server (KNOWS_NOTHING, as one started on a store's URL is), claims it.
   const closeRunner = await startInProcessRunner(own.data, { faux: undefined, serverFacts: () => KNOWS_NOTHING });
   t.after(() => closeRunner());
-  const end = Date.now() + 120_000;
-  let body;
-  for (;;) {
-    ({ body } = await own.api("GET", `/runs/${queued.body.run_id}`));
-    if (["failed", "completed", "ended"].includes(body.status)) break;
-    assert.ok(Date.now() < end, `the run ends: ${JSON.stringify(body)}`);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  assert.equal(body.status, "failed", JSON.stringify(body));
-  assert.ok(JSON.stringify(body).includes(CLAUDE_SKILLS_OFF), `the claim's refusal is the rule's: ${JSON.stringify(body)}`);
-  assert.equal(fake.messages().length, 0, "no request reached the model");
+  await follow(own.api, queued.body.run_id, ["completed"], { deadlineMs: 120_000 });
+  const loaded = afterLoad(fake);
+  assert.ok(loaded.some((sent) => sent.includes("Look at:")), "the skill loaded");
+  assert.ok(!loaded.some((sent) => sent.includes(arg)), "the model's argument never reached the skill");
 });

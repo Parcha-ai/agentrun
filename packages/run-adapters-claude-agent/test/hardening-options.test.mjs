@@ -129,7 +129,7 @@ test('the hardening options query() is handed, each pinned', async (t) => {
   assert.deepEqual(next.configDir.entries, []);
 });
 
-// With no skills (a run on a server that serves others is handed none: the server's claude-skills-off.ts), the CLI has no
+// With no skills (an agent that has none), the CLI has no
 // skill to load and no way to load one: Skill is refused with the other built-ins, offered nowhere, and no plugin or skill
 // list reaches it.
 test('with no skills, Skill is refused and no plugin or skill list is handed to the CLI', async (t) => {

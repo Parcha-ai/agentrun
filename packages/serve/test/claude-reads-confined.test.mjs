@@ -1,9 +1,9 @@
 // claude-agent on a runner that counts as serving others (a runner apart from its server, told nothing of it:
 // KNOWS_NOTHING). Its runs never get a host file into the model's context on their own: not an "@path" in the person's
 // text, not through the CLI's Read tool (the model is offered none, and the CLI's own reads are denied: harness.ts
-// CLAUDE_READS_OFF). A run whose agent has skills is refused at the claim there (claude-skill-args.test.mjs), so no
-// skill's "@path" or Skill args reach this runner's CLI either; skills-reads.test.mjs in run-adapters-claude-agent holds
-// those on the pinned CLI. A run with no skills still works under the deny: the host's tools (mcp__hands__*) write and
+// CLAUDE_READS_OFF). A run whose agent has skills runs there too, its Skill args dropped (claude-skill-args.test.mjs);
+// a skill's "@path" is held by the same deny (claude-skills-serves-others.test.mjs here, skills-reads.test.mjs in
+// run-adapters-claude-agent on the pinned CLI). A run with no skills still works under the deny: the host's tools (mcp__hands__*) write and
 // read its files, and its next turn resumes the CLI's session from the files the SDK keeps under the host's temporary
 // folder. claude-box-files.test.mjs holds a run with a box (its bash and its files the box's) on the same runner path.
 //
@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { KNOWS_NOTHING } from "../dist/claude-skills-off.js";
+import { KNOWS_NOTHING } from "../dist/claude-skill-args.js";
 import { agent, follow, serve, startInProcessRunner } from "./support.mjs";
 
 const KEY = `not-a-secret-${"anthropic"}`;

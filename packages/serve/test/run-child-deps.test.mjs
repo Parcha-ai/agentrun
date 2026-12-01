@@ -22,9 +22,9 @@ test("a run's process takes the plane its start hands it as its claimed plane, a
   assert.equal("claimedPlane" in depsOf(init), false, "a start with no plane hands none");
 });
 
-// Whom its server serves, in a run's own process (claude-skills-off.ts): what its runner found, never its own guess. Told
+// Whom its server serves, in a run's own process (claude-skill-args.ts): what its runner found, never its own guess. Told
 // that its server serves its owner alone (ChildInit.servesOwner), no fact says otherwise; told nothing, it is a runner
-// apart that knows nothing, serving others, so claude-agent's CLI is handed no skill.
+// apart that knows nothing, serving others, so claude-agent's CLI is handed no Skill args.
 test("a run's process takes whom its server serves from its runner: serving its owner only when told so", async () => {
   const { servesOthers } = await import("../dist/serves-others.js");
   assert.equal(await servesOthers(depsOf({ ...init, servesOwner: true }).serverFacts()), false, "told it serves its owner alone");

@@ -74,7 +74,6 @@ import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostMod
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses } from "./harness-allow.js";
 import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
-import { claudeSkillsRefusal, skillsCarried } from "./claude-skills-off.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
@@ -691,7 +690,8 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  options (API-only, its public URL, the address it listens on and its resolver, its tokens), what it holds (its
    *  store's URL), what it is bound to once it listens and the API keys made in its console, never the environment. The
    *  runner beside it reads them at each claim (runner/beside.ts serverFacts), for the harnesses it offers
-   *  (harness-allow.ts), and hands claude-agent's CLI no skill where they say it serves others (claude-skills-off.ts). */
+   *  (harness-allow.ts), and drops the arguments a model's Skill call hands claude-agent's skills where they say it serves
+   *  others (claude-skill-args.ts). */
   serverFacts: () => ServesOthersFacts;
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
@@ -1533,7 +1533,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const serverFacts = (): ServesOthersFacts => ({ ...ownFacts, ...(bound ? { bound } : {}), apiKeys: apiKeys.count });
   // Whether it serves others: what native connections and CLI learning run only without. Read again once it listens.
   let servesOthers = await servesOthersOf(ownFacts);
-  /** The facts the harnesses it offers (harness-allow.ts) and claude-agent's skills (claude-skills-off.ts) are decided by:
+  /** The facts the harnesses it offers (harness-allow.ts) are decided by:
    *  the server's own, with its runs' runners where they are. Under --no-runner they run on runners in processes of their
    *  own, which prove nothing of whom it serves. */
   const harnessFacts = (): ServesOthersFacts => ({ ...serverFacts(), runner: options.runnerApart === true ? { placement: "separate" } : { placement: "beside" } });
@@ -1545,10 +1545,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const why = harnessRefusal(await harnessesAllowed(), harness);
     if (why) throw new ApiError(HARNESS_NOT_ALLOWED, why, { details: { harness } });
   };
-  /** Why an agentic `body` (with its revision's skill `files`) is refused here for the skills it carries
-   *  (claude-skills-off.ts): claude-agent with skills on a server that serves others, by the same facts as the harnesses
-   *  it offers. Undefined where it runs. */
-  const skillsRefusal = (body: { harness?: string; skills?: unknown }, files: unknown) => claudeSkillsRefusal(harnessOfBody(body), skillsCarried(body, files), harnessFacts(), base);
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
@@ -3968,10 +3964,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A harness this server does not offer (harness-allow.ts), first: every start (a run's create, an inline run, a
     // trigger's or a schedule's firing) comes through here before anything is queued.
     await refuseHarness(harnessOfBody(revision.body as { harness?: string }));
-    // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused before anything
-    // else is read, an agent saved before this rule included.
-    const skillsOff = revision.kind === "agentic" ? await skillsRefusal(revision.body as AgenticBody, (revision as { skills?: unknown }).skills) : undefined;
-    if (skillsOff) throw new ApiError("agent_not_runnable", skillsOff, { fields: [{ field: "definition.skills", reason: "not_allowed", message: skillsOff }] });
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
     const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
@@ -4153,10 +4145,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // template's agent come through here before anything is written, a CLI-learning or SDK agent's too.
     await refuseHarness(harnessOfBody(body));
     if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
-    // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused, never saved with
-    // its skills left for a run to drop.
-    const skillsOff = revision.kind === "agentic" ? await skillsRefusal(body, revision.skills) : undefined;
-    if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -6330,9 +6318,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             const execution = nativeExecutionOverrides(candidate.revision.body);
             if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
           }
-          // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): never made current here.
-          const skillsOff = candidate.revision.kind === "agentic" ? await skillsRefusal(candidate.revision.body as AgenticBody, (candidate.revision as { skills?: unknown }).skills) : undefined;
-          if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
           return agents.setCurrent(entry, revision);
         });
         reconcileComputer(id);

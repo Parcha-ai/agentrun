@@ -4727,7 +4727,10 @@ request at a bound from its size instead. The same setting routes pi's Anthropic
 `test/gateway-contract.test.mjs` ("claude-agent through ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY").
 
 `claude-agent` loads the revision's skills itself: the model is shown each as `agentrun:<name>`, loads one with the Skill
-tool and reads its other files with `read_skill_file`, and the system prompt holds the instructions alone. A skill the
+tool and reads its other files with `read_skill_file`, and the system prompt holds the instructions alone. It does so on
+every server, one that serves others included, with the CLI's guards on: no settings sources (a `.claude/` folder in the
+workspace loads nothing), every hook off, a skill's shell injection off, the CLI's own reads of absolute paths denied,
+and each `SKILL.md` handed over cut to its name and description, so a hook a skill declares never runs. A skill the
 adapter does not take (a name that is not lowercase letters, digits and dashes, a `SKILL.md` without front matter giving
 its `name` and a `description`, a file path that is not plain or is deeper than five segments) stays inlined in the
 system prompt; so do all of them when together they hold more than 1 MiB. On `pi`, `codex` and `opencode`, a run with the
