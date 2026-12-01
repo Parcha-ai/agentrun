@@ -28,15 +28,62 @@ function v6Groups(ip: string): number[] | null {
 }
 const inV6 = (groups: number[], base: number[], bits: number) =>
   groups.every((group, i) => { const span = Math.max(0, Math.min(16, bits - 16 * i)); const mask = (0xffff << (16 - span)) & 0xffff; return (group & mask) === (base[i]! & mask); });
-/** Any address but a public unicast one, v4 and v6 (see V4_PRIVATE and V6_PRIVATE); what does not parse as one too. */
+/** The environment variable listing the hosting cluster's own internal ranges: comma-separated CIDRs (an address alone is
+ *  one host) that are public address space on paper but internal where the server runs, such as a
+ *  managed Kubernetes cluster's Service range. Its value replaces the default; unset or blank, the default holds. */
+const CLUSTER_INTERNAL_CIDRS_ENV = "CLUSTER_INTERNAL_CIDRS";
+/** GKE's default Service range: Google-owned space that is never routed publicly, where in-cluster names resolve. */
+const DEFAULT_CLUSTER_INTERNAL_CIDRS = "34.118.224.0/20";
+type ClusterRanges = { v4: Array<readonly [number, number]>; v6: Array<readonly [number[], number]> };
+let parsedClusterRanges: { value: string; ranges: ClusterRanges | null } | undefined;
+/** One CIDR (or a lone address) as its base and prefix length; null when it is not one, or when it sets bits past its
+ *  prefix (a typo such as `34.118.236.1/20` is refused, not read as a wider or narrower range). */
+function clusterRange(entry: string): { family: 4; base: number; bits: number } | { family: 6; groups: number[]; bits: number } | null {
+  const [address, prefix, extra] = entry.split("/");
+  if (extra !== undefined || !address) return null;
+  const family = net.isIPv4(address) ? 4 : net.isIPv6(address) ? 6 : 0;
+  if (!family) return null;
+  const width = family === 4 ? 32 : 128;
+  const bits = prefix === undefined ? width : /^\d{1,3}$/.test(prefix) ? Number(prefix) : NaN;
+  if (!(bits >= 0 && bits <= width)) return null;
+  if (family === 4) {
+    const base = v4(address);
+    return base % 2 ** (32 - bits) === 0 ? { family, base, bits } : null;
+  }
+  const groups = v6Groups(address);
+  if (!groups) return null;
+  const hostBits = groups.some((group, i) => { const span = Math.max(0, Math.min(16, bits - 16 * i)); return (group & ~(0xffff << (16 - span)) & 0xffff) !== 0; });
+  return hostBits ? null : { family, groups, bits };
+}
+/** The cluster's internal ranges, read from this process's environment at each use (CLUSTER_INTERNAL_CIDRS_ENV); null when
+ *  the value holds an entry that is not a CIDR, so a bad setting refuses every address instead of opening one. */
+function clusterInternalRanges(): ClusterRanges | null {
+  const value = process.env[CLUSTER_INTERNAL_CIDRS_ENV]?.trim() || DEFAULT_CLUSTER_INTERNAL_CIDRS;
+  if (parsedClusterRanges?.value === value) return parsedClusterRanges.ranges;
+  let ranges: ClusterRanges | null = { v4: [], v6: [] };
+  for (const entry of value.split(",").map((part) => part.trim()).filter(Boolean)) {
+    const range = clusterRange(entry);
+    if (!range) { ranges = null; break; }
+    if (range.family === 4) ranges.v4.push([range.base, range.bits]);
+    else ranges.v6.push([range.groups, range.bits]);
+  }
+  parsedClusterRanges = { value, ranges };
+  return ranges;
+}
+const inV4 = (ip: string, base: number, bits: number) => Math.floor(v4(ip) / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits));
+/** Any address but a public unicast one, v4 and v6 (see V4_PRIVATE and V6_PRIVATE), or one in the hosting cluster's
+ *  internal ranges (CLUSTER_INTERNAL_CIDRS_ENV); what does not parse as one too. The one address judgment every
+ *  outbound guard here uses: web_fetch, web_save, the webhook and the MCP, calendar and feed checks. */
 export function isPrivateAddress(ip: string): boolean {
-  if (net.isIPv4(ip)) return V4_PRIVATE.some(([base, bits]) => Math.floor(v4(ip) / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits)));
+  const cluster = clusterInternalRanges();
+  if (!cluster) return true;
+  if (net.isIPv4(ip)) return V4_PRIVATE.some(([base, bits]) => inV4(ip, base, bits)) || cluster.v4.some(([base, bits]) => inV4(ip, base, bits));
   const groups = net.isIPv6(ip) ? v6Groups(ip) : null;
   if (!groups) return true;
   if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) return isPrivateAddress([groups[6]! >> 8, groups[6]! & 0xff, groups[7]! >> 8, groups[7]! & 0xff].join("."));
   // 6to4 (2002::/16, RFC 3056) carries an IPv4 address in its next 32 bits, which a relay delivers to: judged as that one.
   if (groups[0] === 0x2002) return isPrivateAddress([groups[1]! >> 8, groups[1]! & 0xff, groups[2]! >> 8, groups[2]! & 0xff].join("."));
-  return V6_PRIVATE.some(([base, bits]) => inV6(groups, v6Groups(base)!, bits));
+  return V6_PRIVATE.some(([base, bits]) => inV6(groups, v6Groups(base)!, bits)) || cluster.v6.some(([base, bits]) => inV6(groups, base, bits));
 }
 
 /** Answers `address` for any name: the address a request was checked against is the one it connects to. */

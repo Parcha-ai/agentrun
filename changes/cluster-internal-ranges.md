@@ -1,0 +1,5 @@
+---
+packages: @parcha/pi-browser, @parcha/agentrun-serve
+kind: fix
+---
+`isPrivateAddress` counts the hosting cluster's internal ranges as private: the ranges in `CLUSTER_INTERNAL_CIDRS` (a comma list of CIDRs, an address alone being one host), or GKE's default Service range `34.118.224.0/20` when it is unset or blank. That range is public address space on paper, so a name that resolves into it from inside a cluster (an in-cluster service, the Kubernetes API) passed every outbound guard before. Every guard built on the classifier refuses it now, at the check and at the dial it pins: `publicFetch`, `publicDownload` and `publicCheck` (web_fetch, web_save), the server's outbound webhook at its save and at each try, and the MCP server, calendar and feed checks, where no owner's private-hosts list allows it. A value replaces the default. A value holding an entry that is not a CIDR, or a CIDR with bits set past its prefix, refuses every address until it is fixed. Each process reads it from its own environment at each use.
