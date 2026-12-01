@@ -254,7 +254,10 @@ export function readingSkills(workspace: Workspace, skills: SkillTexts): Pick<Wo
       if (!isFolder(from)) throw missing(dir);
       return [...entries.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     },
-    async grep(pattern, options: GrepOptions = {}) {
+    async grep(pattern, given: GrepOptions = {}) {
+      // A caller's skip is never taken, on any path: the only folder a grep through the claim's skills skips is the
+      // run's own .agents/skills/, below.
+      const { skip: _skip, ...options } = given;
       const from = options.path ?? "";
       const below = inRunSkills(from);
       if (below === undefined && !holdsRunSkills(from)) return workspace.grep(pattern, options);
@@ -264,7 +267,8 @@ export function readingSkills(workspace: Workspace, skills: SkillTexts): Pick<Wo
         .filter(([path]) => under === undefined || under === "" || path === under || path.startsWith(`${under}/`))
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([path, bytes]) => ({ path: `${RUN_SKILLS_DIR}/${path}`, bytes }));
-      const [ours, theirs] = await Promise.all([
+      // Both settled before this returns or throws: a search that failed never leaves the other's worker running.
+      const [oursSettled, theirsSettled] = await Promise.allSettled([
         // The skills' lines, searched in grep's worker as a folder is (local.ts grepTexts): the caller's regex never runs
         // on the run's thread, and the search stops at grep's deadline (truncated "time") and at `max` matches.
         grepTexts(texts, pattern, options),
@@ -272,7 +276,13 @@ export function readingSkills(workspace: Workspace, skills: SkillTexts): Pick<Wo
         // never shown, and never counts toward `max`.
         below !== undefined ? { matches: [], truncated: false as const } : workspace.grep(pattern, { ...options, skip: RUN_SKILLS_DIR }),
       ]);
-      const matches = [...theirs.matches, ...ours.matches].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line));
+      if (oursSettled.status === "rejected") throw oursSettled.reason;
+      if (theirsSettled.status === "rejected") throw theirsSettled.reason;
+      const ours = oursSettled.value, theirs = theirsSettled.value;
+      // A match under .agents/skills/ from the folder is dropped here too, should a Workspace below have searched there
+      // after all (one that did not forward skip): only the claim's texts answer that folder.
+      const folderMatches = theirs.matches.filter((match) => inRunSkills(match.path) === undefined);
+      const matches = [...folderMatches, ...ours.matches].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : a.line - b.line));
       const max = Math.min(options.max ?? GREP_MAX, GREP_MAX);
       if (matches.length > max) return { matches: matches.slice(0, max), truncated: "max" };
       return { matches, truncated: ours.truncated || theirs.truncated };
