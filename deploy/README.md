@@ -530,8 +530,22 @@ one Docker host. To spread runners over machines, use a Postgres store.
 **Live views on a runner apart from the server.** A run's browser, desktop or phone is watched and taken over through
 the server, which reaches the runner's viewer. Each runner names the host the server reaches it at
 (`AGENTRUN_RUNNER_LIVE_HOST`; its viewers listen there, or on `AGENTRUN_RUNNER_LIVE_BIND`), and the server dials only
-the hosts in its `AGENTRUN_RUNNER_HOSTS`. Every request the server makes of a runner's viewer is signed with a key
-derived from the seal key, and a runner takes no other. The hop is plain HTTP: keep the server and its runners on a
+the hosts in its `AGENTRUN_RUNNER_HOSTS`. Every request the server makes of a runner's viewer carries the server's
+proof for that run's viewer, and a runner takes no other. Give the server an Ed25519 key to sign it with and each runner
+the public key alone, so that a runner can make no proof another runner takes:
+
+```sh
+openssl genpkey -algorithm ed25519 -out relay-signing.pem
+openssl pkey -in relay-signing.pem -pubout -out relay-public.pem
+# server:  AGENTRUN_RELAY_SIGNING_KEY="$(cat relay-signing.pem)"   (a secret: the server's alone)
+# runners: AGENTRUN_RELAY_PUBLIC_KEY="$(cat relay-public.pem)"     (not a secret)
+```
+
+A runner with `AGENTRUN_RELAY_PUBLIC_KEY` takes the signed proof alone. A runner without it takes the older proof, an
+HMAC under a key derived from the seal key, which the server always sends too. To move a deployment over, give the
+server its signing key first, then each runner the public key; old and new runners work side by side meanwhile.
+`runner --check` says whether the public key parses, and warns where a runner holds the signing key. The hop is plain
+HTTP: keep the server and its runners on a
 private network of their own, as this stack does. The attach relay's `ws://` hop, from the server to the runner that
 made a dial computer, carries that machine's bearer token over the same private network, so the same rule covers it.
 With neither setting, viewers stay on loopback, which is right when

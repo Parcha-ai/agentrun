@@ -432,8 +432,10 @@ which also says dial for E2B, Daytona or Modal made with `connect: "dial"`) work
 server's public address, `AGENTRUN_PUBLIC_URL` (the image gives both processes the same environment). The machine dials
 the server, and the server relays its socket to the runner that made it: the runner keeps its own attach hub on a
 private listener (loopback; across hosts, its `AGENTRUN_RUNNER_LIVE_HOST`, which the server's `AGENTRUN_RUNNER_HOSTS`
-must list; runners that are replicas with no host name of their own give both an IPv4 block instead, below), and the server reaches it only with a proof under the seal key for that machine's token, that runner and a
-time within 10 seconds, taken once. A dial it cannot relay (its runner gone, not answering, or restarted since) is
+must list; runners that are replicas with no host name of their own give both an IPv4 block instead, below), and the server reaches it only with a proof for that machine's token, that runner and a
+time within 10 seconds, taken once: signed with the server's Ed25519 key (`AGENTRUN_RELAY_SIGNING_KEY`) for a runner
+that holds the public key (`AGENTRUN_RELAY_PUBLIC_KEY`), which takes no other proof, else an HMAC under a key derived from
+the seal key (see [deploy/README.md](../../deploy/README.md), live views on a runner apart). A dial it cannot relay (its runner gone, not answering, or restarted since) is
 answered 503 in words that name the run, `a dial for run <run> (machine <machine>)`, and never the machine's token. The
 runner's create, waiting for that machine, ends at once in the same words and deletes it; the run makes a new machine at
 its next claim. A runner apart with no public address refuses such a create, naming the fix above,
