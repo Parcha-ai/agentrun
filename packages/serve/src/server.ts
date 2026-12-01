@@ -101,7 +101,7 @@ import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, 
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
-import { dialHost, liveReachOf, reachForRun } from "./live-reach.js";
+import { dialHost, liveReachOf, reachForRun, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
@@ -1662,9 +1662,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   await recordRunEnv(store, runFacingNames((name) => startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name], Object.keys(base)));
   // Its runners on other hosts (AGENTRUN_RUNNER_HOSTS): a viewer's row naming one of their hosts is dialled there, with
-  // the proxy's proof under the seal key (live-reach.ts); any other host is never dialled. A hosted machine a runner in a
-  // process of its own made is relayed to that runner's attach listener the same way (dial-relay.ts).
-  const reach = liveReachOf(process.env, seal.key);
+  // the proxy's proofs (live-reach.ts): an HMAC under the seal key, and a signature where the server has its signing key
+  // (AGENTRUN_RELAY_SIGNING_KEY, a secret, so read as the launcher hands it over; a bad one stops the start); any other
+  // host is never dialled. A hosted machine a runner in a process of its own made is relayed to that runner's attach
+  // listener the same way (dial-relay.ts).
+  const reach = liveReachOf({ AGENTRUN_RUNNER_HOSTS: process.env.AGENTRUN_RUNNER_HOSTS, [RELAY_SIGNING_KEY_ENV]: secret(RELAY_SIGNING_KEY_ENV) }, seal.key);
   // A runner in a process of its own that relays its dials (dial-relay.ts): one whose attach listener said it is there
   // within RUNNER_STALE_MS on the store's clock (liveRelays), at a host this server dials.
   const relayedNow = async (): Promise<boolean> => (await liveRelays(store.runners)).some((row) => dialHost(row.host, reach) !== undefined);

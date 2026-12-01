@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { MODEL_KEY_NAMES } from "../dist/runner/claim-secrets.js";
 import { SECRET_NAMES } from "../dist/secrets.js";
-import { client, LAUNCH_HOOK_URL, launchHookCanary, printed } from "./support.mjs";
+import { client, LAUNCH_HOOK_URL, launchHookCanary, printed, relaySigningCanary } from "./support.mjs";
 
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
 const CUSTODY = new URL("./fixtures/faux-custody.mjs", import.meta.url).pathname;
@@ -29,7 +29,7 @@ async function launched(t) {
   const secrets = Object.fromEntries(
     SECRET_NAMES.map((name, i) => [
       name,
-      name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_STORE_URL" ? undefined : `${canary}-${i}`,
+      name === "AGENTRUN_TOKEN" ? `${canary}-token-0123456789abcdef` : name === "AGENTRUN_TOKENS" ? `custody:${canary}-tokens-0123456789abcdef0123456789` : name === "AGENTRUN_SEAL_KEY" ? randomBytes(32).toString("base64") : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : name === "AGENTRUN_STORE_URL" ? undefined : `${canary}-${i}`,
     ]),
   );
   const env = { ...process.env, ...LAUNCH_HOOK_URL, ...secrets, XDG_CONFIG_HOME: join(dir, "config"), TMPDIR: dir };

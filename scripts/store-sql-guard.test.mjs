@@ -66,6 +66,13 @@ const SQL_FORMS = {
   "ALTER TABLE": `const q = "ALTER TABLE runs ADD COLUMN x TEXT";`,
   "DROP TABLE": `const q = "DROP TABLE runs";`,
   "a quote before FROM": `const q = "SELECT json_extract(body, '$.a') FROM runs";`,
+  "a PRAGMA that sets": `const q = "PRAGMA journal_mode = WAL";`,
+  "a PRAGMA that calls": `const q = "PRAGMA table_info(settings)";`,
+  "a PRAGMA on a schema": `const q = "pragma main.user_version = 3";`,
+  "a PRAGMA that reads": `const q = "PRAGMA foreign_keys";`,
+  "a PRAGMA before another statement": `const q = "PRAGMA foreign_keys;\nSELECT 1";`,
+  "a PRAGMA before a line comment": `const q = "PRAGMA foreign_keys -- read the current setting";`,
+  "a PRAGMA before a block comment": `const q = "PRAGMA foreign_keys /* read it */";`,
 };
 for (const [form, source] of Object.entries(SQL_FORMS)) {
   test(`the guard sees SQL written with ${form}`, () => {
@@ -75,6 +82,11 @@ for (const [form, source] of Object.entries(SQL_FORMS)) {
 
 test("the guard reads strings, not comments: prose that says select or update in a comment is no SQL", () => {
   assert.equal(sqlIn("// select a model from the list, then update the run's settings\nconst x = 1;"), false);
+});
+
+test("a string's prose that says pragma is no PRAGMA: a pragma is a name with a value, a call or the statement's end", () => {
+  assert.equal(sqlIn(`const m = "exec pragma must be valid JSON with supported fields";`), false);
+  assert.equal(sqlIn(`const m = "exec pragma field \`yield_time_ms\` must be a non-negative safe integer";`), false);
 });
 
 // Each way a file can take a SQLite driver, which only the store may.

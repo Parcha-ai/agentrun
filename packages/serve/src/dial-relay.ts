@@ -9,7 +9,9 @@
 // live-reach.ts) where it runs on another host, and says where on the runner's row in the store (runners, through its
 // presence: runner/presence.ts), which the presence renews; its incarnation is the presence's, one per runner process.
 // The server's attach upgrade looks a token up, sees another runner owns it, and opens a socket to that
-// runner's listener (computer-attach.ts relayDial) with the proxy's proof under the seal key (live-reach.ts relayProof).
+// runner's listener (computer-attach.ts relayDial) with the proxy's proofs (live-reach.ts relayProofHeaders): signed with
+// the server's Ed25519 key, which a runner with the public key alone checks, and an HMAC under the seal key for a runner
+// without it.
 // The listener answers nothing without a good, fresh proof it has not taken before, for this token, this runner and
 // this incarnation, on loopback too, and its attach routes take only a token whose row names this runner and
 // incarnation. A paired box's token, which never expires, reaches it as its SHA-256 alone (live-reach.ts
@@ -36,7 +38,7 @@ import type { Duplex } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ATTACH_PATH, AttachHub, type HostedDial } from "@parcha/agentrun-computer";
 import { type AttachTiming, bearerOf, createAttachRoutes, sha256Hex } from "./computer-attach.js";
-import { isTokenSha256, LOOPBACK, RELAY_TOKEN_HEADER, relayKeyOf, relayProofs, runnerLiveOf } from "./live-reach.js";
+import { isTokenSha256, LOOPBACK, relayCheckOf, RELAY_TOKEN_HEADER, relayProofs, runnerLiveOf } from "./live-reach.js";
 import { logLine } from "./print.js";
 import { PRESENCE_RENEW_MS, type Presence } from "./runner/presence.js";
 import type { Store } from "./store/index.js";
@@ -68,7 +70,8 @@ export interface RunnerRelayOptions {
   /** The runner's word that it is there (runner/presence.ts): its incarnation is the relay's, and its row says where the
    *  relay answers. */
   readonly presence: Pick<Presence, "incarnation" | "relay">;
-  /** AGENTRUN_PUBLIC_URL (or RENDER_EXTERNAL_URL), AGENTRUN_RUNNER_LIVE_HOST and AGENTRUN_RUNNER_LIVE_BIND. */
+  /** AGENTRUN_PUBLIC_URL (or RENDER_EXTERNAL_URL), AGENTRUN_RUNNER_LIVE_HOST, AGENTRUN_RUNNER_LIVE_BIND and
+   *  AGENTRUN_RELAY_PUBLIC_KEY. */
   readonly env: NodeJS.ProcessEnv;
   /** Told each line worth saying (a machine attached, refused); never a token. */
   readonly log?: (line: string) => void;
@@ -202,7 +205,9 @@ export async function startRunnerRelay(options: RunnerRelayOptions): Promise<Run
     },
     ...(options.timing ? { timing: options.timing } : {}),
   });
-  const proven = relayProofs(relayKeyOf(options.sealKey), now);
+  // The server's public key where this runner has it (AGENTRUN_RELAY_PUBLIC_KEY), and then no HMAC proof: else the HMAC
+  // under the seal key, as a runner older than the signed proofs checks it.
+  const proven = relayProofs(relayCheckOf(options.env, options.sealKey), now);
   const deny = (socket: Duplex, status: string, words = "", headers: Record<string, string> = {}) => {
     const lines = Object.entries({ ...headers, "content-type": "text/plain; charset=utf-8", "content-length": String(Buffer.byteLength(words)) }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
     socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${lines}\r\n${words}`);

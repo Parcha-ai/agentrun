@@ -295,8 +295,18 @@ test('the Breaking block opens the notes, before the root section, and stays who
   const long = Array.from({ length: 5000 }, (_, i) => `- Entry ${i} ${'x'.repeat(40)}`).join('\n');
   const cut = releaseNotes({ breaking, section: long, install, tag: 'v0.1.0-beta.79', repository: 'o/r' });
   assert.ok(cut.length <= MAX_BODY, `${cut.length} characters`);
-  assert.ok(cut.startsWith(`${breaking}\n\n- Entry 0 `), 'the block, then the section');
+  assert.ok(cut.startsWith(`${breaking}\n\n**Changes:**\n\n- Entry 0 `), 'the block, then the section under its label');
   assert.match(cut, /\n- Entry \d+ x+\n\nThe rest of this release's changes are in \[its fragments in changes\/ at v0\.1\.0-beta\.79\]\(https:\/\/github\.com\/o\/r\/tree\/v0\.1\.0-beta\.79\/changes\)\.\n\n## Install\n\n- x\n$/);
+});
+
+test('after the Breaking block, a root section that opens with bare bullets is labelled **Changes:**; one that opens with a block label of its own is left as written', () => {
+  const breaking = packageBreaking({ packages, root: rootChangelog, version: '0.1.0-beta.79', tag: 'v0.1.0-beta.79', repository: 'o/r' });
+  const install = '## Install\n\n- x';
+  const bare = changelogSection('## 0.1.0-beta.80\n\n- A fix. <!-- changes/fix.md -->\n- Another.\n', '0.1.0-beta.80');
+  assert.equal(releaseNotes({ breaking, section: bare, install, tag: 'v0.1.0-beta.80', repository: 'o/r' }), `${breaking}\n\n**Changes:**\n\n${bare}\n\n${install}\n`);
+  const labelled = changelogSection(rootChangelog, '0.1.0-beta.79');
+  assert.equal(releaseNotes({ breaking, section: labelled, install, tag: 'v0.1.0-beta.79', repository: 'o/r' }), `${breaking}\n\n${labelled}\n\n${install}\n`, 'the root section\'s own **Breaking:** and **Changes:** labels stay as they are');
+  assert.equal(releaseNotes({ section: bare, install, tag: 'v0.1.0-beta.80', repository: 'o/r' }), `${bare}\n\n${install}\n`, 'with no Breaking block the section has no label added');
 });
 
 test('the command reads the package changelogs under --changelog-root and opens the notes with their Breaking entries', async (t) => {
