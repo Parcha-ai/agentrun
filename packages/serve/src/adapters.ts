@@ -11,7 +11,7 @@ import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parc
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { CLAUDE_SDK, codexBinaryIn, type HarnessPins, HarnessNotInstalled, installDirOf, installLine, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
+import { CLAUDE_SDK, codexBinaryIn, type HarnessPins, HarnessNotInstalled, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
@@ -400,7 +400,7 @@ export async function codexPins(): Promise<HarnessPins> {
 /** Whether a harness that installs on first use (its entry's `installs`) is installed whole in this server's data; true
  *  for any other harness. */
 export async function harnessInstalled(harness: HarnessEntry, env: NodeJS.ProcessEnv): Promise<boolean> {
-  return !harness.installs || !harness.pins || harness.installs.lacking(installDirOf(dataOf(env), harness.id), await harness.pins()) === undefined;
+  return !harness.installs || !harness.pins || (await installLacking(harness.installs, installDirOf(dataOf(env), harness.id), await harness.pins())) === undefined;
 }
 
 /** An adapter package's own check of the skills its adapter would load (its `skillProblems`), from `load`, the package
@@ -494,9 +494,14 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
     const entry = harnessOf(env, codexFacts.id)!.installs!;
     const dir = installDirOf(dataOf(env), codexFacts.id);
     const pins = await codexPins();
-    const missing = entry.lacking(dir, pins);
-    if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(dir) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
-    binary = codexBinaryIn(dir, pins);
+    // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
+    // data's link, so what was checked is what runs.
+    const root = await installRoot(entry, dir, pins).catch((error: Error) => {
+      throw new HarnessUnavailable(error.message, "install");
+    });
+    const missing = entry.lacking(root, pins);
+    if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
+    binary = codexBinaryIn(root, pins);
     try {
       // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
       // check then answers from what this kept.

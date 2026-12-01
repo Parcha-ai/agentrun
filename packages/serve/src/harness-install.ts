@@ -205,11 +205,21 @@ export type LoadedSdk = { sdk: unknown; sdkVersion: string; cliPath: string; mcp
 /** The SDK in `dir`, its CLI and the MCP library, each loaded from inside `dir`. Throws a HarnessNotInstalled when the
  *  install there is not whole. */
 export async function loadSdk(dir: string, pins: HarnessPins): Promise<LoadedSdk> {
-  const missing = CLAUDE.lacking(dir, pins);
-  if (missing) throw new HarnessNotInstalled(CLAUDE, dir, pins.version, existsSync(dir) ? `Claude Code in ${dir} is not whole: it lacks ${missing}` : undefined);
-  const load = (specifier: string) => import(pathToFileURL(inTree(dir, specifier)!).href) as Promise<unknown>;
+  // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
+  // data's link, so what was checked is what loads.
+  const root = await installRoot(CLAUDE, dir, pins);
+  const missing = CLAUDE.lacking(root, pins);
+  if (missing) throw new HarnessNotInstalled(CLAUDE, dir, pins.version, existsSync(root) ? `Claude Code in ${dir} is not whole: it lacks ${missing}` : undefined);
+  const load = (specifier: string) => import(pathToFileURL(inTree(root, specifier)!).href) as Promise<unknown>;
   const [sdk, server, types] = await Promise.all([load(CLAUDE_SDK), load(MCP_PARTS[0]), load(MCP_PARTS[1])]);
-  return { sdk, sdkVersion: pins.version, cliPath: claudeCliIn(dir, pins.platform)!, mcp: { server, types } };
+  return { sdk, sdkVersion: pins.version, cliPath: claudeCliIn(root, pins.platform)!, mcp: { server, types } };
+}
+
+/** The Claude CLI an install of Claude Code at `pins` holds, found where installRoot says it is loaded from: undefined
+ *  when there is none, or the image's install can't be used. */
+export async function claudeCliOf(dir: string, pins: HarnessPins): Promise<string | undefined> {
+  const root = await installRoot(CLAUDE, dir, pins).catch(() => undefined);
+  return root === undefined ? undefined : claudeCliIn(root, pins.platform);
 }
 
 // ---- Codex --------------------------------------------------------------------------------------------------------------
@@ -493,19 +503,36 @@ export async function bakedInstall(entry: HarnessInstallEntry, pins: HarnessPins
   return look && "at" in look ? look.at : undefined;
 }
 
-/** What `dir` lacks to be `entry` installed whole at `pins`, undefined when nothing: its `lacking`, and, where `dir` is a
- *  link (to the image's install, linkBaked), that the link leads to the image's install at the pin and that install still
- *  holds (bakedLook), looked at again each time, so a change under it since it was linked is caught at the next claim. A
- *  link that fails it is no install: the next install links again, or, where it may fetch, replaces it with one from npm. */
+/** What `dir` lacks to be `entry` installed whole at `pins`, undefined when nothing. Where the image holds an install
+ *  at the pin (bakedLook), that install is the only one: `dir` must be the link to it (linkBaked), and that install must
+ *  still hold, looked at again each time, so a change under it since it was linked is caught at the next claim. A folder
+ *  in the data in its place (laid by anyone who can write the data, a run of the server's own user among them) is no
+ *  install, and the next install puts the link back. Where the image holds none, `dir` is the data's install from npm,
+ *  checked by its `lacking`: that folder is the server user's, and nothing on disk the server user can write would hold
+ *  against that user. */
 export async function installLacking(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
-  const st = await lstat(dir).catch(() => undefined);
-  if (!st?.isSymbolicLink()) return entry.lacking(dir, pins);
   const look = await bakedLook(entry, pins, env);
-  if (!look) return "the image's install it links to (it holds none at the pin)";
-  if ("why" in look) return `the image's install it links to (${look.why})`;
+  if (!look) return entry.lacking(dir, pins);
+  if ("why" in look) return `the image's install at the pin (${look.why})`;
+  const st = await lstat(dir).catch(() => undefined);
+  if (!st?.isSymbolicLink()) return "the link to the image's install at the pin (a folder is in its place)";
   const [real, baked] = await Promise.all([realpath(dir).catch(() => undefined), realpath(look.at).catch(() => undefined)]);
   return real !== undefined && real === baked ? undefined : "the image's install at the pin (it links elsewhere)";
 }
+
+/** The folder a claim loads `entry`'s files from, looked at once: the image's own install at the pin, by its own path and
+ *  never through the data's link, when the image holds one that holds (bakedLook: whole, held alone, as sealed), so what
+ *  a claim checks is what it loads, whatever the data's link says by then; else the data's folder, its real path read
+ *  once. An image's install that doesn't hold is refused: a server whose image holds one uses no other. */
+export async function installRoot(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const look = await bakedLook(entry, pins, env);
+  if (look && "at" in look) return look.at;
+  if (look) throw new HarnessNotInstalled(entry, dir, pins.version, bakeRefused(entry, pins, look.why), entry.lock, false);
+  return realpath(dir).catch(() => dir);
+}
+
+/** The words of a refusal where the image holds an install of `entry` at the pin that can't be used: no path, no command. */
+const bakeRefused = (entry: HarnessInstallEntry, pins: HarnessPins, why: string): string => `${entry.label} (${entry.package}@${pins.version}) can't run here: its image's install of it for ${pins.platform} can't be used (${why}), and a server whose image holds one installs no other`;
 
 /** `dir` made a link to the image's install at `baked`: the link made beside it, then renamed over it, so a look at
  *  `dir` finds an install or nothing. A folder there (an install from npm, or one cut short) goes aside first, then away. */
@@ -542,6 +569,9 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
   // would fetch.
   const image = baked ? `its image's install of it for ${pins.platform} can't be used (${baked.why})` : `its image holds no install of it for ${pins.platform}`;
   if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new HarnessNotInstalled(entry, dir, version, `${entry.label} (${entry.package}@${version}) can't run here: this server is API-only (${API_ONLY_ENV}) and fetches no harness at run time, and ${image} (an image built with AGENTRUN_BAKE_HARNESSES=${entry.id} holds one)`, lock, false);
+  // An image that holds an install at the pin is the only source of it: one that can't be used is refused, never replaced
+  // by an install from npm into the data, which anyone who can write the data could change after.
+  if (baked) throw new HarnessNotInstalled(entry, dir, version, bakeRefused(entry, pins, baked.why), lock, false);
   const manifest = join(dirname(lock), "package.json");
   const root = (JSON.parse(await readFile(lock, "utf8")) as { packages?: Record<string, { dependencies?: Record<string, string> }> }).packages?.[""];
   const named = (JSON.parse(await readFile(manifest, "utf8")) as { dependencies?: Record<string, string> }).dependencies;

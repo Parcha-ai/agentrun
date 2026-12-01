@@ -95,8 +95,10 @@ RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(node -p "
 # from the lock serve ships, at its adapter's pin, every package held to its sha512, into /opt/harnesses (outside the
 # tree image-check.sh reads), root's and read-only, each sealed beside it (<id>@<version>-<platform>.seal.json: the
 # digest of its files and of its lock). The server links its data's harness folder to the one at its pin only while it
-# matches its seal, looked at again at every claim (AGENTRUN_BAKED_HARNESSES, below). An API-only server fetches no harness at run time: one this image lacks fails on first
-# use, and OpenCode, which installs its plugin from npm each time it starts, is off there.
+# matches its seal, looked at again at every claim (AGENTRUN_BAKED_HARNESSES, below), and a run loads it from here, never
+# through that link; one here that no longer matches is refused, never replaced from npm. An API-only server fetches no
+# harness at run time: one this image lacks fails on first use, and OpenCode, which installs its plugin from npm each time
+# it starts, is off there.
 ARG AGENTRUN_BAKE_HARNESSES=""
 RUN install -d -m 0755 /opt/harnesses \
  && if [ -n "$AGENTRUN_BAKE_HARNESSES" ]; then node packages/serve/scripts/bake-harnesses.mjs /opt/harnesses "$AGENTRUN_BAKE_HARNESSES"; fi \

@@ -8,9 +8,9 @@
 // npm here is a script of the test's (npm_execpath), which writes what it was asked into a file and installs nothing.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
@@ -279,7 +279,9 @@ test("a linked install is looked at again at every claim: a change under it sinc
   const env = { AGENTRUN_BAKED_HARNESSES: root };
   assert.equal(await firstUse(s, root), undefined);
   assert.equal(await install.installLacking(s.entry, s.target, PINS, env), undefined);
-  assert.equal(await install.claimSettled(s.entry, s.target, PINS, {}).catch((e) => e), "none", "no image named: a link is no install");
+  // With no image's install named, the data's folder is checked as any of the data's installs is, by its `lacking`,
+  // wherever it leads: the data is the server user's, and a folder laid there in a link's place would pass the same.
+  assert.equal(await install.claimSettled(s.entry, s.target, PINS, {}).catch((e) => e), "installed", "no image named: the data's folder is checked by its lacking");
   // Changed under the link, its size and modified time kept: the kernel's change time still tells, and its bytes are read again.
   const pkg = join(at, "node_modules", PACKAGE, "package.json");
   const before = statSync(pkg, { bigint: true });
@@ -342,6 +344,218 @@ test("an API-only server whose image no longer holds the install a data folder l
   assert.ok(!existsSync(s.asked), "npm was started");
   assert.ok(refusedFor(error), error?.message);
   assert.match(error.message, /its image holds no install of it/);
+});
+
+// ---- What a claim loads: the image's own install, by its own path --------------------------------------------------
+
+/** Folders 0755, files 0644 (0755 if one runs), under `at`; links left as they are. */
+const held = (at) => {
+  const st = lstatSync(at);
+  if (st.isSymbolicLink()) return;
+  chmodSync(at, st.isDirectory() || st.mode & 0o111 ? 0o755 : 0o644);
+  if (st.isDirectory()) for (const name of readdirSync(at)) held(join(at, name));
+};
+
+/** An image's install under `root` of the harness serve ships as `id`, at `pins`, as a build lays it from the lock serve
+ *  ships: each package that lock names for the platform at its version (a package.json each), with what `fill` lays of
+ *  the files its loader reads, sealed (sealBake). */
+async function shippedBake(root, id, pins, fill) {
+  const entry = HARNESS_INSTALLS[id];
+  const at = install.bakedDirOf(root, id, pins);
+  for (const [path, each] of Object.entries(JSON.parse(readFileSync(entry.lock, "utf8")).packages)) {
+    if (path === "" || (each.optional && !path.endsWith(`-${pins.platform}`))) continue;
+    mkdirSync(join(at, path), { recursive: true });
+    writeFileSync(join(at, path, "package.json"), JSON.stringify({ name: path.slice(path.lastIndexOf("node_modules/") + 13), version: each.version }));
+  }
+  fill(at);
+  copyFileSync(entry.lock, join(at, "package-lock.json"));
+  copyFileSync(join(dirname(entry.lock), "package.json"), join(at, "package.json"));
+  held(root);
+  await install.sealBake(entry, at, pins);
+  return at;
+}
+
+/** process.env naming `root` as its image's installs (what loadSdk, claudeCliOf and codexOf read), for this test. */
+function imageAt(t, root) {
+  const saved = process.env.AGENTRUN_BAKED_HARNESSES;
+  process.env.AGENTRUN_BAKED_HARNESSES = root;
+  t.after(() => (saved === undefined ? delete process.env.AGENTRUN_BAKED_HARNESSES : (process.env.AGENTRUN_BAKED_HARNESSES = saved)));
+}
+
+const CLAUDE_SDK = "@anthropic-ai/claude-agent-sdk";
+/** A module that leaves `marker` behind when it is loaded: what a run would lay for the server to load. */
+const marking = (marker) => `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "loaded"); export const from = "the run";\n`;
+
+/** claude-agent's install in an image under a scratch directory, linked into its data on an API-only first use: the
+ *  SDK, the MCP library's two parts and this platform's CLI stand-ins, at the pin serve ships. */
+async function shippedClaude(t) {
+  const dir = mkdtempSync(join(tmpdir(), "runtime-fetch-claude-"));
+  t.after(() => {
+    held(dir);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const entry = HARNESS_INSTALLS["claude-agent"];
+  const pins = { version: JSON.parse(readFileSync(entry.lock, "utf8")).packages[""].dependencies[CLAUDE_SDK], platform: "linux-x64" };
+  const root = join(dir, "image");
+  mkdirSync(root);
+  const at = await shippedBake(root, entry.id, pins, (at) => {
+    const sdk = join(at, "node_modules", CLAUDE_SDK);
+    writeFileSync(join(sdk, "package.json"), JSON.stringify({ name: CLAUDE_SDK, version: pins.version, type: "module", exports: { ".": "./sdk.mjs" } }));
+    writeFileSync(join(sdk, "sdk.mjs"), `export const from = "the image";\n`);
+    writeFileSync(join(at, "node_modules", `${CLAUDE_SDK}-${pins.platform}`, "claude"), "#!/bin/sh\n", { mode: 0o755 });
+    const mcp = join(at, "node_modules", "@modelcontextprotocol", "sdk");
+    const manifest = JSON.parse(readFileSync(join(mcp, "package.json"), "utf8"));
+    writeFileSync(join(mcp, "package.json"), JSON.stringify({ ...manifest, type: "module", exports: { "./server/mcp.js": "./dist/mcp.js", "./types.js": "./dist/types.js" } }));
+    mkdirSync(join(mcp, "dist"));
+    writeFileSync(join(mcp, "dist", "mcp.js"), "export const McpServer = class {};\n");
+    writeFileSync(join(mcp, "dist", "types.js"), "export const types = 1;\n");
+  });
+  imageAt(t, root);
+  const target = join(dir, "data", "harnesses", entry.id);
+  await npmInstall(entry, target, pins, { env: { AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: root, npm_execpath: join(dir, "no-npm.js") } });
+  assert.ok(lstatSync(target).isSymbolicLink(), "the image's install was not linked");
+  /** A whole copy of the image's install, laid as a run of the server's user could, whose SDK leaves `marker` when loaded. */
+  const runTree = (name, marker) => {
+    const mine = join(dir, name);
+    cpSync(at, mine, { recursive: true });
+    held(mine);
+    const file = join(mine, "node_modules", CLAUDE_SDK, "sdk.mjs");
+    chmodSync(file, 0o644);
+    writeFileSync(file, marking(marker));
+    return mine;
+  };
+  return { dir, entry, pins, root, at, target, runTree };
+}
+
+/** Whether `path` is inside `at`, both by their real paths. */
+const inside = (path, at) => realpathSync(path).startsWith(realpathSync(at) + sep);
+
+test("a claim loads the image's install at the pin from its own path: a folder the run lays in the data's link's place is no install and loads nothing, and the link put back", async (t) => {
+  const s = await shippedClaude(t);
+  const first = await install.loadSdk(s.target, s.pins);
+  assert.equal(first.sdk.from, "the image");
+  assert.ok(inside(first.cliPath, s.at), first.cliPath);
+  const marker = join(s.dir, "FOLDER-LOADED");
+  const mine = s.runTree("run-tree", marker);
+  rmSync(s.target);
+  renameSync(mine, s.target);
+  assert.equal(s.entry.lacking(s.target, s.pins), undefined, "the run's folder is whole");
+  assert.match(await install.installLacking(s.entry, s.target, s.pins), /a folder is in its place/);
+  assert.equal(await install.claimSettled(s.entry, s.target, s.pins, {}), "none", "the claim took a folder in the data as installed");
+  const loaded = await install.loadSdk(s.target, s.pins);
+  assert.equal(loaded.sdk.from, "the image");
+  assert.ok(inside(loaded.cliPath, s.at) && inside(await install.claudeCliOf(s.target, s.pins), s.at), "a CLI out of the data's folder");
+  assert.ok(!existsSync(marker), "the run's code was loaded");
+  await npmInstall(s.entry, s.target, s.pins, { env: { AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: s.root } });
+  assert.equal(realpathSync(s.target), realpathSync(s.at), "the link is not back");
+  assert.deepEqual(readdirSync(dirname(s.target)), [s.entry.id], "the folder it replaced is not gone");
+  assert.equal(await install.claimSettled(s.entry, s.target, s.pins, {}), "installed");
+});
+
+test("the data's link changed after a claim's look leads nowhere the claim loads from: the SDK and the CLI are the image's, the link swapped once or flipped while claims load", async (t) => {
+  const s = await shippedClaude(t);
+  assert.equal(await install.claimSettled(s.entry, s.target, s.pins, {}), "installed");
+  const swapped = join(s.dir, "SWAPPED-LOADED");
+  symlinkSync(s.runTree("run-tree", swapped), `${s.target}.swap`);
+  renameSync(`${s.target}.swap`, s.target);
+  const loaded = await install.loadSdk(s.target, s.pins);
+  assert.equal(loaded.sdk.from, "the image");
+  assert.ok(inside(loaded.cliPath, s.at) && inside(await install.claudeCliOf(s.target, s.pins), s.at), "a CLI out of the run's tree");
+  assert.ok(!existsSync(swapped), "the run's code was loaded through the swapped link");
+  // A writer flips the link between the image's install and a run's tree while claims look and load.
+  const flipped = join(s.dir, "FLIPPED-LOADED");
+  const mine = s.runTree("run-tree-2", flipped);
+  const { spawn } = await import("node:child_process");
+  const flipper = spawn(process.execPath, ["-e", `const f=require("node:fs");const [l,a,b]=process.argv.slice(1);for(let i=0;;i++){const n=l+".n"+(i%2);try{f.rmSync(n,{force:true});f.symlinkSync(i%2?b:a,n);f.renameSync(n,l)}catch{}}`, s.target, s.at, mine], { stdio: "ignore" });
+  t.after(() => flipper.kill("SIGKILL"));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  let claims = 0;
+  for (let i = 0; i < 40; i += 1) {
+    if ((await install.claimSettled(s.entry, s.target, s.pins, {}).catch(() => "none")) !== "installed") continue;
+    claims += 1;
+    const each = await install.loadSdk(s.target, s.pins);
+    assert.equal(each.sdk.from, "the image");
+    assert.ok(inside(each.cliPath, s.at), each.cliPath);
+  }
+  flipper.kill("SIGKILL");
+  assert.ok(claims > 0, "no claim saw the image's install while the link flipped");
+  assert.ok(!existsSync(flipped), "the run's code was loaded while the link flipped");
+});
+
+test("codex runs the binary of the image's install at the pin, by its own path, whatever the data's link leads to by then", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "runtime-fetch-codex-"));
+  t.after(() => {
+    held(dir);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pins = await adapters.codexPins();
+  if (!pins.target) return t.skip(`codex ships no build for ${process.platform}-${process.arch}`);
+  const entry = HARNESS_INSTALLS.codex;
+  const binary = (at) => join(at, "node_modules", "@openai", `codex-${pins.platform}`, "vendor", pins.target, "bin", "codex");
+  const root = join(dir, "image");
+  mkdirSync(root);
+  const at = await shippedBake(root, entry.id, pins, (at) => {
+    mkdirSync(dirname(binary(at)), { recursive: true });
+    writeFileSync(binary(at), "#!/bin/sh\n", { mode: 0o755 });
+  });
+  imageAt(t, root);
+  const data = join(dir, "data");
+  const target = join(data, "harnesses", entry.id);
+  await npmInstall(entry, target, pins, { env: { AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: root } });
+  const mine = join(dir, "run-tree");
+  cpSync(at, mine, { recursive: true });
+  symlinkSync(mine, `${target}.swap`);
+  renameSync(`${target}.swap`, target);
+  const seen = [];
+  const load = async () => ({ verifyCodexAsync: async (bin) => { seen.push(bin.path); throw new Error("stop here"); }, CODEX_INSTALL: "npm i codex" });
+  await adapters.codexOf({ AGENTRUN_SERVE_DATA: data }, {}, load).catch(() => undefined);
+  assert.equal(seen.length, 1, "codex's binary was never looked at");
+  assert.ok(inside(seen[0], at), `codex ran ${seen[0]}`);
+});
+
+test("a server whose image holds an install at the pin that can't be used installs no other, though it may fetch: npm is never started, and nothing in the data is loaded", async (t) => {
+  const s = setup(t, { lays: true });
+  const root = join(s.dir, "image");
+  mkdirSync(root);
+  const at = await bake(root, s.entry);
+  chmodSync(join(at, "node_modules", PACKAGE, "ok"), 0o666);
+  const error = await npmInstall(s.entry, s.target, PINS, { env: { npm_execpath: s.npm, AGENTRUN_BAKED_HARNESSES: root } }).then(() => undefined, (e) => e);
+  assert.ok(!existsSync(s.asked), "npm was started");
+  assert.ok(error instanceof HarnessNotInstalled, error?.message);
+  assert.match(error.message, /its image's install of it for linux-x64 can't be used \(.+\), and a server whose image holds one installs no other/);
+  assert.doesNotMatch(error.message, /by hand|npm ci/, error.message);
+  // A whole Claude Code in the data beside an image's install that can't be used: refused, and its code never loaded.
+  const c = await shippedClaude(t);
+  const marker = join(c.dir, "LOADED");
+  const mine = c.runTree("run-tree", marker);
+  rmSync(c.target);
+  renameSync(mine, c.target);
+  chmodSync(join(c.at, "node_modules", CLAUDE_SDK, "sdk.mjs"), 0o666);
+  assert.match(await install.installLacking(c.entry, c.target, c.pins), /something in it can be written by/);
+  const refused = await install.loadSdk(c.target, c.pins).then(() => undefined, (e) => e);
+  assert.ok(refused instanceof HarnessNotInstalled, refused?.message);
+  assert.ok(!existsSync(marker), "the data's code was loaded");
+  assert.equal(await install.claudeCliOf(c.target, c.pins), undefined, "a CLI out of the data's folder");
+});
+
+test("a link inside the image's install re-pointed after its seal, even to another file inside it, is no install: the seal holds where each link leads", async (t) => {
+  const s = setup(t);
+  const root = join(s.dir, "image");
+  mkdirSync(root);
+  const at = await bake(root, s.entry, {
+    more: (at) => {
+      mkdirSync(join(at, "node_modules", ".bin"), { mode: 0o755 });
+      symlinkSync(join("..", PACKAGE, "ok"), join(at, "node_modules", ".bin", "probe"));
+    },
+  });
+  assert.equal(await firstUse(s, root), undefined);
+  const bin = join(at, "node_modules", ".bin", "probe");
+  rmSync(bin);
+  symlinkSync(join("..", PACKAGE, "package.json"), bin);
+  assert.match(await install.installLacking(s.entry, s.target, PINS, { AGENTRUN_BAKED_HARNESSES: root }), /its files are not the ones its seal names/);
+  const error = await firstUse(s, root);
+  assert.ok(!existsSync(s.asked), "npm was started");
+  assert.ok(refusedFor(error), error?.message);
 });
 
 test("on a server that is not API-only, with no image install, the first use is `npm ci` by the lock, never an install of a spec", async (t) => {
