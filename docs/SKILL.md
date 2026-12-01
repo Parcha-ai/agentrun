@@ -1,6 +1,6 @@
 ---
 name: agentrun-setup
-description: Set up AgentRun in Cloud, locally or on a self-hosted server. Copy a selected local agent's instructions and portable text skills to Cloud with the same harness and model, or connect existing local jobs. Reuse the person's choices and guide them to a verified agent and an optional first run. Use when asked to set up, install or try AgentRun.
+description: Set up AgentRun in Cloud, locally or on a self-hosted server. Create a new Cloud agent or deploy a local agent's instructions and portable text skills with the same harness and model, or connect existing local jobs. Reuse the person's choices and guide them to a verified agent and an optional first run. Use when asked to set up, install or try AgentRun.
 ---
 
 # Set up AgentRun
@@ -71,7 +71,7 @@ Skip this question when the person already named a destination; reuse that serve
 
 Question tool, header `Run where`: "Where should AgentRun run?" Recommendation: AgentRun Cloud because it needs no
 server to maintain.
-- AgentRun Cloud (Recommended): use it from any browser, with managed models and usage billing; no server to maintain.
+- AgentRun Cloud (Recommended): choose your harness, model and compute; no keys required. Managed hosting with usage billing.
 - Deploy locally: free software on this computer; model usage follows the model account you connect.
 - Self host: run your own server on an always-on machine or a hosting provider you choose.
 
@@ -113,10 +113,57 @@ a service on a provider the person did not name. For an existing server, check i
 
 ### AgentRun Cloud
 
+First choose whether to create an agent or deploy one. Reuse an explicit choice already made: naming a local agent
+and project selects deployment. Otherwise, before reading any local agent files:
+
+Question tool, header `Cloud agent`: "Would you like to deploy an existing agent or create a new one?"
+Recommendation: Deploy an existing agent because it reuses instructions and skills they already work with.
+- Deploy an existing agent (Recommended): copy selected instructions and portable skills, keeping its harness and model.
+- Create a new agent: describe its task and choose a Cloud harness, model and compute; no local setup needed.
+
+For either path, sign in before preparing the agent. Reuse the installed CLI; if absent, install only the command with
+`curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`. Set `BASE` to the chosen API address ending in `/v2`
+and use it on every request. A named preview or another server stays that destination throughout, never silently
+Cloud production. Run `~/.agentrun/bin/agentrun whoami --base-url "$BASE"` to check an existing login without printing
+its credential. A deployment-only Cloud endpoint may not serve the caller or agent-list route that `whoami` checks.
+If that check returns Not Found, run `~/.agentrun/bin/agentrun server capabilities --base-url "$BASE"` with the saved
+login. Its `source_deployment.workspace_id`, when present, identifies the workspace verified by that authenticated
+request; a bare capabilities response without a workspace does not verify sign-in. If accepted, tell the person
+that a saved login is being reused and name its server and workspace.
+If no working login exists, run `~/.agentrun/bin/agentrun login --to "$BASE"`, open the device sign-in page and wait
+for the person to approve it, then repeat the supported login check above. A successful health check is not a login. If the server does
+not report the workspace, confirm it in the person's signed-in Console before uploading; never infer it from a
+local folder or agent name. Cloud supplies model access; never request a provider key or transfer a local sign-in.
+
+#### Create a new agent
+
+Ask what the agent should do and what result it should produce (free text, one plain message), then draft its name,
+description and instructions for review. Do not scan or copy local instructions, skills or configuration on this path.
+Read `~/.agentrun/bin/agentrun server capabilities --base-url "$BASE"` and
+`~/.agentrun/bin/agentrun local list-computers --base-url "$BASE"`. Use the question tool to choose its harness,
+exact provider/model and compute, one choice at a time. Offer an available harness and its `ready_models`, not the
+broader model catalogue that may need keys. Take compute providers and images from the returned compute catalogue;
+`none` needs no provider. If discovery is refused or a catalogue is missing, finish through the existing signed-in
+Console creation flow and read back that agent below; do not guess, request broader credentials or create a second copy.
+Explain usage costs and
+recommend the available option that fits the task; do not invent model identifiers or silently accept platform defaults.
+Start with no external tools, repository access or skills unless requested.
+
+Prepare `new-agent.json` with the reviewed `definition`: a unique `id`, `name`, `description`, `instructions`, explicit
+`harness`, `model` and `computer`, and `tools: []`. Review the destination workspace and the complete definition with
+the person. After approval, create it once with `~/.agentrun/bin/agentrun agents create --base-url "$BASE" --body @new-agent.json`.
+If the deployment credential cannot create it, use the person's authorized Console session and its existing
+agent-creation flow; do not request broader credentials. On an uncertain response, read the chosen agent ID rather
+than blindly creating it again. Read the saved agent with `~/.agentrun/bin/agentrun agents get "$AGENT_ID" --base-url "$BASE"`
+and compare its instructions, harness, model, compute and empty tools/skills with the review. Stop on a mismatch or
+run blocker. Open its existing Console page and follow the first-run guidance in step 8 below; skip the deployment recipe.
+
+#### Deploy an existing agent
+
 This path creates an ordinary Cloud agent from selected content. Keep the local setup unchanged. It copies the
 instructions and portable text skills with their supporting text files, using the same harness and model. It does
 not copy external tools, MCP connections, repository code, credentials, history, subagent definitions or schedules.
-Cloud supplies model access; never request the local provider key or transfer its sign-in.
+The new-agent choices do not override an existing agent's harness or model.
 
 1. Reuse the selected local agent and project. If none was selected, ask which one to copy (free text, one plain message). Read only its instruction
    files, selected skills and the configuration fields needed to identify its harness and exact model; never read
@@ -148,13 +195,10 @@ Cloud supplies model access; never request the local provider key or transfer it
    in the apply request below. Review the destination workspace, harness/model, instruction text, skill names and a
    manifest of relative paths, byte counts and hashes with the person. Note that the package reader trims whitespace
    around the instruction body; compare the reviewed body after that trim, without changing the local file.
-4. Reuse the installed CLI; if absent, install only the command with
-   `curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`. Reuse a working login for the chosen destination;
-   otherwise run `~/.agentrun/bin/agentrun login --to cloud` (or the already chosen server address). Open the device
-   sign-in page and let the person approve it. Do not print or copy its token. Confirm the signed-in workspace before
-   uploading; a named preview or another server stays that destination throughout, never silently Cloud production.
+4. Confirm that the reviewed destination is the workspace verified at sign-in. If the destination changes, verify its
+   login and workspace before uploading; do not send the package or the old server's credential to a different server.
 5. Encode only the reviewed package as `package.json` with `files: [{path, encoding: "utf8", content}]`, in a private
-   working folder outside the package. Set `BASE` to the chosen API address ending in `/v2`; use it on every request.
+   working folder outside the package. Keep the same verified `BASE` on every request.
    Once copying that content is authorized, store the package and retain its returned `template.id` and `template.sha`:
 
    ```sh
