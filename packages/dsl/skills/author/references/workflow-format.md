@@ -19,7 +19,7 @@ For repository work, an agent can declare `tools: ["read", "grep"]` only if thos
 
 Read [read-file.json](../examples/read-file.json) and its [input](../examples/read-file.input.json). This performs one active built-in `read` call; it needs no model or Jev system one decision. Replace the input path with the file the user asked to read.
 
-A host tool returns the host's own result envelope. The example's `read` built-in (from the Pi host) returns `content`, an array of text/image blocks, and optional `details`. Give `call.out` a schema for that tool return, rather than the final answer or a plain string. A later extraction can transform it into a different output schema. The bundled fictional `search` tool is the exception: its direct effect result is `{sources}`. A `call` needs its host tool name, typed `args`, result `out`, state key `as`, and positive `deadline_s`.
+A host tool returns the host's own result envelope. The example's `read` built-in (from the Pi host) returns `content`, an array of text/image blocks, and optional `details`. Give `call.out` a schema for that tool return, rather than the final answer or a plain string. A later extraction can transform it into a different output schema. The bundled fictional `search` tool is the exception: its direct effect result is `{sources}`. A `call` needs its host tool name, typed `args`, result `out`, state key `as`, and positive `deadline_s`. When the host declares the tool's result schema (`{ name, outputSchema }` in the tools it validates with), leave `out` off: the declared schema is used.
 
 ## Composition and decisions
 

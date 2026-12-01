@@ -28,6 +28,8 @@ Merge these entries with the application's other dependencies and overrides, the
 
 Use `inspectWorkflow` to read structure and required capabilities without running authored code. `validateWorkflow` can execute JavaScript probes. Code nodes run with process privileges, so untrusted authors require isolation supplied by your application.
 
+Pass your tools as `tools` to `validateWorkflow`, `dryRunWorkflow` and `runWorkflow` (in `deps`). A name alone makes a node that names any other tool an error before it runs. A declaration, `{ name, outputSchema }` (the result schema an MCP tool lists), also lets a tool `call` leave off `out`: the declared schema stands in for it, added to the workflow as schema `tool:<name>` (`withToolResults` shows the document as the interpreter sees it). Validation checks the state paths that read the result against it, the dry run synthesizes results from it, and the run holds each effect's result to it. A call that names its own `out` keeps it. A document that relies on declarations runs only in a host that declares the same tools.
+
 Keep approval separate from the candidate document. A workflow cannot grant itself permission to use a tool or change its own acceptance checks. When nodes name SOP sections, supply the complete source text through `deps.sop`. Each decision must receive every section it depends on.
 
 Root input schemas are checked before dispatch. Completed outputs must satisfy the declared output schema. Handle `escalated` results and thrown errors as separate outcomes; an escalation retains its reason and partial state.

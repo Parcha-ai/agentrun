@@ -1,5 +1,5 @@
 import { Compile } from "typebox/compile";
-import { runWorkflow, validateWorkflow, WorkflowInvalidError, WorkflowInputInvalidError, WorkflowOutputInvalidError, type Workflow, type WorkflowDeps } from "./workflow.js";
+import { runWorkflow, validateWorkflow, withToolResults, WorkflowInvalidError, WorkflowInputInvalidError, WorkflowOutputInvalidError, type HostTools, type Workflow, type WorkflowDeps } from "./workflow.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
 import { synthesizeAnswers } from "./system-one.js";
 import type { DecisionCapabilities, DecisionProvider } from "./decision-provider.js";
@@ -177,6 +177,9 @@ function unsupportedConstructs(schema: unknown, path: string, found: string[], d
 
 export type DryRunOptions = {
   sop?: string;
+  /** The host's tools (`validateWorkflow`'s `tools`): names are checked, and a declared `outputSchema` is what the dry
+   *  run synthesizes for a tool call that names no `out`. */
+  tools?: HostTools;
   probeContext?: { references?: Record<string, string>; references_parsed?: Record<string, unknown> };
   input?: Record<string, unknown>;
   /** The host's executor for `code` nodes (WorkflowDeps.runCode). Present, the dry run validates
@@ -205,8 +208,9 @@ export type DryRunOptions = {
 
 
 export async function dryRunWorkflow(workflow: Workflow, opts: DryRunOptions = {}): Promise<DryRunResult> {
-  const valid = validateWorkflow(workflow, { ...(opts.input === undefined ? {} : { input: opts.input }), ...(opts.runCode ? { executeCode: false } : {}) });
+  const valid = validateWorkflow(workflow, { ...(opts.input === undefined ? {} : { input: opts.input }), ...(opts.runCode ? { executeCode: false } : {}), ...(opts.tools ? { tools: opts.tools } : {}) });
   if (!valid.ok) return { ok: false, status: "failed", problems: [new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues).message] };
+  workflow = withToolResults(workflow, opts.tools);
   const skipped: string[] = [];
   const scanSchemas = (plan: Workflow): void => {
     for (const [id, schema] of Object.entries(plan.schemas || {})) unsupportedConstructs(schema, id, skipped);

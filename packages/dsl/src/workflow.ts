@@ -144,6 +144,55 @@ export function artifactNodeIsProse(node: ArtifactNode): boolean {
   return (PROSE_ARTIFACT_TYPES as readonly string[]).includes(node.type);
 }
 
+/** A tool the host offers: its name, and optionally the JSON Schema of its result (MCP's `outputSchema`). */
+export type ToolDeclaration = { name: string; outputSchema?: Record<string, unknown> };
+/** The host's tools, by name or declared. */
+export type HostTools = readonly (string | ToolDeclaration)[];
+
+/** The schema id a declared tool result takes in the workflow: `tool:<name>`. */
+export const toolResultSchemaId = (tool: string): string => `tool:${tool}`;
+
+export function hostToolNames(tools: HostTools): string[] {
+  return tools.map((tool) => (typeof tool === "string" ? tool : tool?.name)).filter((name): name is string => typeof name === "string");
+}
+
+/** The workflow with each `via: tool` call that names no `out` given its tool's declared result schema: the schema is
+ *  added to `schemas` as `tool:<name>` and the call's `out` names it, in this workflow and every child workflow. A call
+ *  that names its own `out` keeps it, and a schema id the workflow already uses is never replaced (the call is left
+ *  without `out`, and validation says why). Returns the same object when nothing changes. */
+export function withToolResults(workflow: Workflow, tools: HostTools | undefined): Workflow {
+  const declared = new Map<string, Record<string, unknown>>();
+  for (const tool of tools || []) if (typeof tool === "object" && tool && typeof tool.name === "string" && isRecord(tool.outputSchema)) declared.set(tool.name, tool.outputSchema);
+  if (!declared.size || !workflow || typeof workflow !== "object" || !workflow.root) return workflow;
+  const resolve = (plan: Workflow): Workflow => {
+    const added: Record<string, Record<string, unknown>> = {};
+    const own = isRecord(plan.schemas) ? plan.schemas : {};
+    const visit = (node: WorkflowNode): WorkflowNode => {
+      if (!node || typeof node !== "object") return node;
+      if (node.node === "call" && node.via === "tool" && !node.out && typeof node.tool === "string" && declared.has(node.tool)) {
+        const id = toolResultSchemaId(node.tool);
+        if (Object.hasOwn(own, id)) return node;
+        added[id] = declared.get(node.tool)!;
+        return { ...node, out: id };
+      }
+      if (node.node === "chain") return { ...node, steps: (node.steps || []).map(visit) };
+      if (node.node === "parallel") return { ...node, branches: (node.branches || []).map(visit) };
+      if (node.node === "map" || node.node === "loop") return { ...node, body: visit(node.body) };
+      if (node.node === "route") return { ...node, branches: Object.fromEntries(Object.entries(node.branches || {}).map(([k, b]) => [k, { ...b, body: visit(b?.body) }])) };
+      if (node.node === "workflow" && node.workflow && typeof node.workflow === "object") {
+        const child = resolve(node.workflow);
+        return child === node.workflow ? node : { ...node, workflow: child };
+      }
+      return node;
+    };
+    const root = visit(plan.root);
+    if (!Object.keys(added).length && root === plan.root) return plan;
+    return { ...plan, schemas: { ...own, ...added }, root };
+  };
+  const resolved = resolve(workflow);
+  return resolved;
+}
+
 export function desugarWorkflow(workflow: Workflow): Workflow {
   const visit = (node: WorkflowNode): WorkflowNode => {
     if (!node || typeof node !== "object") return node;
@@ -275,6 +324,9 @@ export type HostPolicy = {
 };
 
 export type WorkflowDeps = {
+  /** The host's tools (`validateWorkflow`'s `tools`). A declared `outputSchema` stands in for the `out` of a tool call
+   *  that names none; names are checked before any node runs. Absent, nothing changes. */
+  tools?: HostTools;
   maxQuestionsPerRequest?: number;
   /** Most UTF-8 bytes of JSON state one judge request may carry (the Jev adapter's `maxStateBytes`
    *  measure). A `sift` that would exceed it, or `maxQuestionsPerRequest`, is split into several
@@ -728,9 +780,10 @@ export type ValidateWorkflowOptions = {
   input?: Record<string, unknown>;
   inputKeys?: string[];
   probeContext?: { references?: Record<string, string>; references_parsed?: Record<string, { header: string[]; rows: string[][] }> };
-  /** The host's tool names. Given, a node that names a tool outside them (a model or artifact node's `tools`, a call
-   *  node's `tool`) is refused here. Absent, tool names are not checked until a node runs. */
-  tools?: readonly string[];
+  /** The host's tools, by name or as `{ name, outputSchema }`. Given, a node that names a tool outside them (a model or
+   *  artifact node's `tools`, a call node's `tool`) is refused here, and a tool call with no `out` takes its tool's
+   *  declared `outputSchema` (see `withToolResults`). Absent, tool names are not checked until a node runs. */
+  tools?: HostTools;
 };
 
 export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOptions): { ok: true; warnings?: string[] } | { ok: false; errors: string[]; issues: ValidationIssue[]; warnings?: string[] } {
@@ -738,7 +791,9 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   if (bounded) return { ok: false, errors: [bounded], issues: [{ path: "", code: "DOCUMENT_INVALID", message: bounded }] };
   const shapeIssues = workflowShapeIssues(workflow);
   if (shapeIssues.length) return { ok: false, errors: shapeIssues.map(issue => issue.message), issues: shapeIssues.map(issue => ({ path: issue.path, code: "SHAPE_INVALID", message: issue.message })) };
-  workflow = desugarWorkflow(workflow);
+  const authored = workflow;
+  workflow = desugarWorkflow(withToolResults(workflow, opts?.tools));
+  const hostTools = opts?.tools ? new Set(hostToolNames(opts.tools)) : undefined;
   const errors: string[] = [];
   const issues: ValidationIssue[] = [];
   const fail = (code: ValidationCode, path: string, message: string): void => { errors.push(message); issues.push({ path, code, message }); };
@@ -1075,7 +1130,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       if (labelIsKey && typeof (node as any).label === "string" && !(node as any).label.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${(node as any).node}): label must be a non-empty state key when the node writes under it (no "as")`);
       if (opts?.tools) {
         const named = [...(Array.isArray((node as any).tools) ? (node as any).tools : []), ...((node as any).node === "call" && (node as any).via === "tool" ? [(node as any).tool] : [])];
-        for (const tool of named) if (typeof tool === "string" && !opts.tools.includes(tool)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${(node as any).label || (node as any).node}): tool "${tool}" is not one of the host's tools`);
+        for (const tool of named) if (typeof tool === "string" && !hostTools!.has(tool)) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${(node as any).label || (node as any).node}): tool "${tool}" is not one of the host's tools`);
       }
     }
     switch (node.node) {
@@ -1369,7 +1424,11 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
           fail("NODE_KEY_UNKNOWN", ptrOf(path), `${path} (${label}): only a via shell call may declare produces`);
         }
         if (node.via !== "shell") {
-          if (!node.out) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): out schema required for a ${node.via} call`);
+          if (!node.out && node.via === "tool") {
+            const id = toolResultSchemaId(String(node.tool));
+            const taken = (opts?.tools || []).some((tool) => typeof tool === "object" && tool?.name === node.tool && isRecord(tool.outputSchema)) && Object.hasOwn(authored.schemas || {}, id);
+            fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): out schema required for a tool call: name one, or declare tool "${node.tool}" with an outputSchema in the host's tools` + (taken ? ` (declared, but the workflow already has a schema "${id}")` : ""));
+          } else if (!node.out) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): out schema required for a ${node.via} call`);
           else if (!Object.hasOwn(workflow.schemas, node.out)) fail("SCHEMA_UNKNOWN", ptrOf(path), `${path} (${label}): out schema "${node.out}" not in workflow.schemas`);
         }
         if (!node.as?.trim()) fail("NODE_FIELD_INVALID", ptrOf(path), `${path} (${label}): as required`);
@@ -3222,14 +3281,15 @@ export async function runWorkflow(workflow: Workflow, input: Record<string, unkn
   if (!isRecord(input)) throw new WorkflowInputInvalidError(String(workflow?.name), ["input must be a JSON object"]);
   // A host that executes code nodes itself never has them executed here, not even as validation probes.
   const executeCode = deps.runCode ? false : undefined;
-  const valid = validateWorkflow(workflow, { executeCode });
+  const tools = deps.tools ? { tools: deps.tools } : {};
+  const valid = validateWorkflow(workflow, { executeCode, ...tools });
   if (!valid.ok) throw new WorkflowInvalidError(String(workflow?.name), valid.errors, valid.issues);
-  workflow = desugarWorkflow(workflow);
+  workflow = desugarWorkflow(withToolResults(workflow, deps.tools));
   if (workflow.input) {
     const validator = Compile(resolveSchemaForWorkflow(workflow, workflow.schemas[workflow.input.schemaId]) as never);
     if (!validator.Check(input)) throw new WorkflowInputInvalidError(workflow.name, schemaProblems(validator, input));
   }
-  const reachable = validateWorkflow(workflow, { executeCode, inputKeys: Object.keys(input) });
+  const reachable = validateWorkflow(workflow, { executeCode, inputKeys: Object.keys(input), ...tools });
   if (!reachable.ok) throw new WorkflowInvalidError(workflow.name, reachable.errors, reachable.issues);
   assertWorkflowCapabilities(workflow.root, deps, workflow);
   if (needsComposedRecovery(workflow.root)) deps = { ...deps, [SCOPED_EFFECTS]: true } as LocatedDeps;
