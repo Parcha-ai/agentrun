@@ -104,7 +104,9 @@ function quotedIn(line) {
  *  script's output holds them (the stand-in's own output, a JSON list of outcomes, or the recovery's, a line per call
  *  quoting what it came to), and the harness's recovery note (a developer message), each undefined where none is. */
 function scriptSeen(input) {
-  const output = textOf(input.findLast((item) => item.type === "custom_tool_call_output" && item.call_id === "call_exec")?.output);
+  // The stand-in's live output starts with Codex's script status header, as the real one's does: what the script printed
+  // follows it. The recovery's own output has none.
+  const output = textOf(input.findLast((item) => item.type === "custom_tool_call_output" && item.call_id === "call_exec")?.output).replace(/^Script completed\nWall time [^\n]*\nOutput:\n/, "");
   const note = input.filter((item) => item.type === "message" && item.role === "developer").map((item) => textOf(item.content)).find((text) => text.includes("[Recovery]"));
   let read;
   let refusal;
