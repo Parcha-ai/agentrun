@@ -5,15 +5,21 @@
 //
 // - UTF-8 text (a string, or bytes that decode as UTF-8 and hold no NUL) is written with each place a held value stands,
 //   in each form the held rule finds (requestCut), put as "[redacted]", and the rest of the file as it was.
-// - Any other file is written as it is when its bytes hold no held value in those forms; one that does is refused
-//   (REFUSED), in words that name the file: cutting bytes would break the file, and writing it would send the value.
+// - Any other file is written as it is when its bytes hold no held value in those forms, as UTF-16, or in its percent or
+//   base64 runs decoded (bytesHold); one that does is refused (REFUSED): cutting bytes would break the file, and
+//   writing it would send the value.
+// - A refusal names the file by position ("the file being written"), never by its path.
+// - An append is read joined to the last bytes sent to its file (by a write, a create or an append, through this
+//   Workspace): one that completes a held value split across them is refused, so the file never holds it.
 // - Text that still holds a held value after those cuts, in a form no cut in place covers (some of its letters
 //   percent-encoded), is refused as such a file is, never written as "[redacted]" whole.
 // - A path that holds a held value is refused before anything is sent, in words that do not repeat it.
 // - A redactor that does not know its values (a caller's own) cannot cut in place: a file it would change is refused.
 //
 // What the runner never sees is not cut here: a file a command writes on a computer's Archil mount or in Archil's
-// serverless exec goes from there to the disk. A value split across two appends is not found in either.
+// serverless exec goes from there to the disk. A value split across two files, or across two puts of a sync, is found
+// in neither. Reads, stats, lists, greps, removes and exec go as they are: exec must, since a checkout hands a token's
+// header to its command on stdin (pr-checkout.ts).
 import { fail, type FolderMeta, type Result } from "@parcha/agentrun-computer";
 import { bytesHold, HeldLeft, type Redact, requestCut } from "../runner/redact.js";
 import type { FolderStore } from "./synced-folder.js";
@@ -21,12 +27,25 @@ import { type Workspace, WorkspaceError } from "./workspace.js";
 
 /** What a write to a path that holds a held value is refused in. It does not repeat the path. */
 export const HELD_PATH_WORDS = "the path names a value the runner keeps secret, so nothing was written there: name the file without it";
-/** What a write of a file that is not UTF-8 text and holds a held value is refused in, after the file's name. */
+/** How a refusal names the file it refuses: by position, never by its path, which may hold a value in a form no check
+ *  reads. */
+export const REFUSED_FILE = "the file being written";
+/** What a write of a file that is not UTF-8 text and holds a held value is refused in, after REFUSED_FILE. */
 export const HELD_BINARY_WORDS = "is not UTF-8 text and holds a value the runner keeps secret, so it was not written to the run's folder";
-/** What a write of text that holds a held value no cut in place covers is refused in, after the file's name. */
+/** What a write of text that holds a held value no cut in place covers is refused in, after REFUSED_FILE. */
 export const HELD_LEFT_WORDS = "holds a value the runner keeps secret in a form that can't be cut where it stands, so it was not written to the run's folder";
+/** What an append that completes a held value with the bytes before it in its file is refused in, after REFUSED_FILE. */
+export const HELD_JOIN_WORDS = "would hold a value the runner keeps secret, split between this append and what was written before it, so it was not appended";
 
-const show = (path: string): string => JSON.stringify(path === "" ? "." : path);
+/** How many of a file's last bytes an append is read joined to: enough for a held value's longest form (each character
+ *  of it percent-encoded as UTF-8, or JSON-escaped), at most TAIL_MAX. A redactor that does not know its values: TAIL_MAX. */
+const TAIL_MAX = 64 * 1024;
+const tailOf = (redact: Redact): number => {
+  const values = redact.heldValues?.();
+  return values === undefined ? TAIL_MAX : Math.min(TAIL_MAX, Math.max(0, ...values.map((value) => Buffer.byteLength(value) * 9 + 16)));
+};
+/** How many files' last bytes are kept, the oldest let go first. */
+const TAILS_KEPT = 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** `data` as text when it is UTF-8 with no NUL, else undefined. */
@@ -57,9 +76,9 @@ function heldCuts(redact: Redact) {
     /** True when `path` holds a held value. */
     path: (path: string): boolean => !none() && cutOr(text, path) !== path,
     /** `data` cut, or the words it is refused in. */
-    data: (path: string, data: Uint8Array | string): { readonly data: Uint8Array | string } | { readonly refused: string } => {
+    data: (data: Uint8Array | string): { readonly data: Uint8Array | string } | { readonly refused: string } => {
       if (none()) return { data };
-      const left = { refused: `${show(path)} ${HELD_LEFT_WORDS}` };
+      const left = { refused: HELD_LEFT_WORDS };
       if (typeof data === "string") {
         const cut = cutOr(text, data);
         return cut === undefined ? left : { data: cut };
@@ -70,7 +89,7 @@ function heldCuts(redact: Redact) {
         return cut === undefined ? left : { data: cut === asText ? data : Buffer.from(cut, "utf8") };
       }
       const latin1 = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("latin1");
-      return bytes(latin1) ? { refused: `${show(path)} ${HELD_BINARY_WORDS}` } : { data };
+      return bytes(latin1) ? { refused: HELD_BINARY_WORDS } : { data };
     },
   };
 }
@@ -80,22 +99,64 @@ function heldCuts(redact: Redact) {
  *  the store its syncStore hands. Reads, lists, exec and the rest go to `ws` as they are. */
 export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
   const cuts = heldCuts(redact);
+  const refuse = (words: string): never => {
+    throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${words}`, { words });
+  };
   const pathChecked = (path: string): void => {
     if (cuts.path(path)) throw new WorkspaceError("REFUSED", HELD_PATH_WORDS, { words: HELD_PATH_WORDS });
   };
   const cutFor = (path: string, data: Uint8Array | string): Uint8Array | string => {
     pathChecked(path);
-    const got = cuts.data(path, data);
-    if ("refused" in got) throw new WorkspaceError("REFUSED", got.refused, { path, words: got.refused.slice(show(path).length + 1) });
+    const got = cuts.data(data);
+    if ("refused" in got) return refuse(got.refused);
     return got.data;
+  };
+  /** The last bytes sent to each file through this Workspace (tailOf), so an append is read joined to them. */
+  const tails = new Map<string, Buffer>();
+  const bytesOf = (data: Uint8Array | string): Buffer => (typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+  const keepTail = (path: string, sent: Buffer): void => {
+    tails.delete(path);
+    tails.set(path, Buffer.from(sent.subarray(Math.max(0, sent.length - tailOf(redact)))));
+    for (const [old] of tails) {
+      if (tails.size <= TAILS_KEPT) break;
+      tails.delete(old);
+    }
+  };
+  /** `data` cut for an append to `path`, refused when, joined to the last bytes sent to it, it completes a held value. */
+  const appendFor = (path: string, data: Uint8Array | string): Buffer => {
+    const sent = bytesOf(cutFor(path, data));
+    const tail = tails.get(path);
+    if (tail?.length) {
+      const join = Buffer.concat([tail, sent.subarray(0, tailOf(redact))]);
+      const got = cuts.data(join);
+      if ("refused" in got || got.data !== join) refuse(HELD_JOIN_WORDS);
+    }
+    return sent;
   };
   const writeNew = ws.writeNew?.bind(ws);
   const syncStore = ws.syncStore?.bind(ws);
   return {
     read: (path, range) => ws.read(path, range),
-    write: async (path, data) => ws.write(path, cutFor(path, data)),
-    ...(writeNew ? { writeNew: async (path: string, data: Uint8Array | string) => writeNew(path, cutFor(path, data)) } : {}),
-    append: async (path, data) => ws.append(path, cutFor(path, data)),
+    write: async (path, data) => {
+      const sent = cutFor(path, data);
+      await ws.write(path, sent);
+      keepTail(path, bytesOf(sent));
+    },
+    ...(writeNew
+      ? {
+          writeNew: async (path: string, data: Uint8Array | string) => {
+            const sent = cutFor(path, data);
+            const made = await writeNew(path, sent);
+            if (made) keepTail(path, bytesOf(sent));
+            return made;
+          },
+        }
+      : {}),
+    append: async (path, data) => {
+      const sent = appendFor(path, data);
+      await ws.append(path, sent);
+      keepTail(path, Buffer.concat([tails.get(path) ?? Buffer.alloc(0), sent]));
+    },
     stat: (path) => ws.stat(path),
     list: (dir) => ws.list(dir),
     mkdir: async (dir) => {
@@ -103,7 +164,11 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact): Workspace {
       return ws.mkdir(dir);
     },
     grep: (pattern, options) => ws.grep(pattern, options),
-    remove: (path, options) => ws.remove(path, options),
+    remove: async (path, options) => {
+      const removed = await ws.remove(path, options);
+      for (const kept of [...tails.keys()]) if (kept === path || kept.startsWith(`${path}/`)) tails.delete(kept);
+      return removed;
+    },
     exec: (argv, options) => ws.exec(argv, options),
     get process() {
       return ws.process;
@@ -125,8 +190,8 @@ export function heldFolderStore(store: FolderStore, redact: Redact): FolderStore
   return {
     put: async (path, body) => {
       if (cuts.path(path)) return refused();
-      const got = cuts.data(path, body);
-      if ("refused" in got) return fail("refused", got.refused);
+      const got = cuts.data(body);
+      if ("refused" in got) return fail("refused", `${REFUSED_FILE} ${got.refused}`);
       return store.put(path, typeof got.data === "string" ? Buffer.from(got.data, "utf8") : got.data);
     },
     mkdir: async (path) => (cuts.path(path) ? refused() : store.mkdir(path)),

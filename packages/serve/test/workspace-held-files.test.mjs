@@ -1,8 +1,8 @@
 // A Mode 2 run's files leave the runner cut of every value the runner's redactor holds (workspace/held-files.ts): what
 // its Workspace writes to the run's Archil disk, or into the computer that mounts the folder, and what a synced folder's
 // sync lands on the disk. UTF-8 text is written with each held form (as written, base64, JSON-escaped, percent-encoded)
-// put as "[redacted]" and the rest as it was; a file that is not text and holds a held value is refused in words naming
-// the file; a path that holds one is refused in words that do not repeat it. A run's own process writes through its
+// put as "[redacted]" and the rest as it was; a file that is not text and holds a held value is refused, named by its
+// position and never by its path; a path that holds one is refused in words that do not repeat it. A run's own process writes through its
 // runner's Workspace, small writes as one call and big ones in pieces the runner pulls (runner/big-writes.ts), and both
 // land cut. The values are fake canaries; the disk is the Archil fake; no network.
 import assert from "node:assert/strict";
@@ -97,10 +97,10 @@ test("a value the claim's redactor holds later is cut from then on", async () =>
   assert.equal(Buffer.from(file("late.txt")).toString("utf8"), "the key [redacted] here.");
 });
 
-test("a file that is not UTF-8 text and holds a held value is refused in words naming it, and nothing is written; one that holds none is written byte for byte", async () => {
+test("a file that is not UTF-8 text and holds a held value is refused, and nothing is written; one that holds none is written byte for byte", async () => {
   const { ws, file } = await opened();
   const binary = Buffer.concat([Buffer.from([0, 0xff, 0x89, 0x50]), Buffer.from(`key=${CANARY};`), randomBytes(64)]);
-  await assert.rejects(ws.write("media/held.bin", binary), (error) => error.code === "REFUSED" && /"media\/held\.bin" is not UTF-8 text and holds a value the runner keeps secret/.test(error.message));
+  await assert.rejects(ws.write("media/held.bin", binary), (error) => error.code === "REFUSED" && /^the file being written is not UTF-8 text and holds a value the runner keeps secret/.test(error.message));
   assert.equal(file("media/held.bin"), undefined, "nothing was written");
   const base64ed = Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from(FORMS.base64)]);
   await assert.rejects(ws.writeNew("media/b64.bin", base64ed), (error) => error.code === "REFUSED", "its base64 form is found in bytes too");
@@ -111,10 +111,10 @@ test("a file that is not UTF-8 text and holds a held value is refused in words n
   assert.equal(Buffer.compare(Buffer.from(file("media/plain.bin")), plain), 0, "a file that holds no held value is written as it is");
 });
 
-test("text that still holds a held value no cut in place covers (some of its letters percent-encoded) is refused in words naming the file, never written whole as [redacted]", async () => {
+test("text that still holds a held value no cut in place covers (some of its letters percent-encoded) is refused, never written whole as [redacted]", async () => {
   const { ws, file } = await opened();
   const partly = `see https://example.invalid/?key=%6E${CANARY.slice(1)} here.`;
-  await assert.rejects(ws.write("notes/url.md", partly), (error) => error.code === "REFUSED" && /"notes\/url\.md" holds a value the runner keeps secret in a form that can't be cut where it stands/.test(error.message) && !error.message.includes("%6E"));
+  await assert.rejects(ws.write("notes/url.md", partly), (error) => error.code === "REFUSED" && /^the file being written holds a value the runner keeps secret in a form that can't be cut where it stands/.test(error.message) && !error.message.includes("%6E"));
   assert.equal(file("notes/url.md"), undefined, "nothing was written");
   const put = await ws.syncStore().put("synced/url.md", Buffer.from(partly));
   assert.equal(put.ok, false);
@@ -123,7 +123,7 @@ test("text that still holds a held value no cut in place covers (some of its let
 
 test("with a redactor that does not know its values, a file it would change is refused, never written as it cuts it whole; one it leaves alone is written", async () => {
   const { ws, file } = await opened((text) => (text.includes(CANARY) ? "[redacted]" : text));
-  await assert.rejects(ws.write("notes/a.md", `raw ${CANARY} here.`), (error) => error.code === "REFUSED" && /"notes\/a\.md" holds a value the runner keeps secret/.test(error.message));
+  await assert.rejects(ws.write("notes/a.md", `raw ${CANARY} here.`), (error) => error.code === "REFUSED" && /^the file being written holds a value the runner keeps secret/.test(error.message));
   assert.equal(file("notes/a.md"), undefined);
   await ws.write("notes/b.md", "nothing held here.");
   assert.equal(Buffer.from(file("notes/b.md")).toString("utf8"), "nothing held here.");
@@ -153,7 +153,7 @@ test("what a synced folder's sync lands on the disk is cut the same way: text cu
   const binary = await store.put("synced/held.bin", Buffer.concat([Buffer.from([0]), Buffer.from(CANARY)]));
   assert.equal(binary.ok, false);
   assert.equal(binary.error.code, "refused");
-  assert.match(binary.error.message, /"synced\/held\.bin" is not UTF-8 text and holds a value the runner keeps secret/);
+  assert.match(binary.error.message, /^the file being written is not UTF-8 text and holds a value the runner keeps secret/);
   assert.equal(file("synced/held.bin"), undefined);
   for (const answer of [await store.put(`synced/${CANARY}.md`, Buffer.from("fine")), await store.mkdir(`synced/${CANARY}`), await store.meta({ modes: {}, links: { "synced/link": `../${CANARY}` } })]) {
     assert.equal(answer.ok, false);
@@ -257,4 +257,72 @@ test("a file that is not UTF-8 text is refused when it holds a non-ASCII held va
     }
   }
   assert.deepEqual(passed, [], "binary files written with a held value's form in them");
+});
+
+test("a file that is not UTF-8 text is refused when it holds a held value as UTF-16 (little- or big-endian), partly percent-encoded, or percent-encoded twice", async () => {
+  const { ws, file } = await opened();
+  const be = Buffer.from(CANARY, "utf16le").swap16();
+  const forms = {
+    "UTF-16LE": Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`key=${CANARY}`, "utf16le")]),
+    "UTF-16BE": Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from("key=", "utf16le").swap16(), be]),
+    "partly percent-encoded": Buffer.from(`url=https://example.invalid/?k=%6E${CANARY.slice(1)}`),
+    "percent-encoded twice": Buffer.from(`url=https://example.invalid/?k=%256E${CANARY.slice(1)}`),
+  };
+  const passed = [];
+  for (const [name, form] of Object.entries(forms)) {
+    const bytes = Buffer.concat([Buffer.from([0, 0x89]), form, Buffer.from([0, 1, 2, 3])]);
+    try {
+      await ws.write(`media/${name.replaceAll(" ", "-")}.bin`, bytes);
+      passed.push(name);
+    } catch (error) {
+      assert.equal(error.code, "REFUSED", `${name}: ${error.message}`);
+    }
+  }
+  assert.deepEqual(passed, [], "binary files written with a held value in them");
+  assert.deepEqual([...Object.keys(forms)].filter((name) => file(`media/${name.replaceAll(" ", "-")}.bin`) !== undefined), []);
+  const clean = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("plain words, nothing held", "utf16le")]);
+  await ws.write("media/clean-utf16.txt", clean);
+  assert.equal(Buffer.compare(Buffer.from(file("media/clean-utf16.txt")), clean), 0, "a UTF-16 file that holds nothing is written as it is");
+});
+
+test("a refused file is named by position, never by its path: the words carry no part of it", async () => {
+  const { ws } = await opened();
+  const binary = Buffer.concat([Buffer.from([0]), Buffer.from(CANARY)]);
+  const partly = `see https://example.invalid/?key=%6E${CANARY.slice(1)} here.`;
+  for (const [path, data] of [["media/report-q3.bin", binary], ["notes/report-q3.md", partly]]) {
+    await assert.rejects(ws.write(path, data), (error) => error.code === "REFUSED" && /^the file being written /.test(error.message) && !error.message.includes("report-q3") && !JSON.stringify(error).includes("report-q3"));
+  }
+  const put = await ws.syncStore().put("synced/report-q3.bin", binary);
+  assert.equal(put.ok, false);
+  assert.ok(!put.error.message.includes("report-q3"), put.error.message);
+});
+
+test("a value split across appends to one file, or across a write and the append after it, is refused at the append that completes it, and the file never holds it", async () => {
+  const { ws, file } = await opened();
+  await ws.write("s/two.txt", "head\n");
+  await ws.append("s/two.txt", CANARY.slice(0, 14));
+  await assert.rejects(ws.append("s/two.txt", CANARY.slice(14)), (error) => error.code === "REFUSED" && !error.message.includes(CANARY.slice(14)));
+  let refused = 0;
+  for (const char of CANARY) await ws.append("s/each.txt", char).catch((error) => { assert.equal(error.code, "REFUSED"); refused += 1; });
+  assert.ok(refused > 0, "a one-character append completed the value and was refused");
+  await ws.write("s/after-write.txt", `start ${CANARY.slice(0, 10)}`);
+  await assert.rejects(ws.append("s/after-write.txt", `${CANARY.slice(10)} end`), (error) => error.code === "REFUSED");
+  const binary = Buffer.concat([Buffer.from([0, 0xff]), Buffer.from(CANARY.slice(0, 12))]);
+  await ws.write("s/two.bin", binary);
+  await assert.rejects(ws.append("s/two.bin", Buffer.concat([Buffer.from(CANARY.slice(12)), Buffer.from([0])])), (error) => error.code === "REFUSED");
+  for (const path of ["s/two.txt", "s/each.txt", "s/after-write.txt", "s/two.bin"]) assert.ok(!Buffer.from(file(path)).toString("latin1").includes(CANARY), `${path} holds the value`);
+  // Appends that join to no value are written as they come; another file's tail is its own.
+  await ws.append("s/other.txt", CANARY.slice(0, 14));
+  await ws.append("s/log.txt", "line one\n");
+  await ws.append("s/log.txt", "line two\n");
+  assert.equal(Buffer.from(file("s/log.txt")).toString("utf8"), "line one\nline two\n");
+  // A file written anew, or removed, starts over: an append is read joined to what is in it now, not to what was.
+  await ws.write("s/rewritten.txt", CANARY.slice(0, 14));
+  await ws.write("s/rewritten.txt", "");
+  await ws.append("s/rewritten.txt", CANARY.slice(14));
+  assert.equal(Buffer.from(file("s/rewritten.txt")).toString("utf8"), CANARY.slice(14));
+  await ws.write("s/gone.txt", CANARY.slice(0, 14));
+  await ws.remove("s/gone.txt");
+  await ws.append("s/gone.txt", CANARY.slice(14));
+  assert.equal(Buffer.from(file("s/gone.txt")).toString("utf8"), CANARY.slice(14));
 });
