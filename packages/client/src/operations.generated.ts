@@ -541,6 +541,20 @@ export type RunSummary = {
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     said: string;
+    budgets?: Array<{
+      budget: "time" | "other" | {
+        allowance: string;
+      };
+      limit_usd: number;
+      spent_usd: number | null;
+      held_usd: number | null;
+    }>;
+    raise?: {
+      budget: "time" | "other" | {
+        allowance: string;
+      };
+      to_usd: number;
+    };
     at: string;
     node?: string | null;
   } | {
@@ -606,6 +620,13 @@ export type Cost = {
       usd: number;
     }>;
   };
+  budgets?: Array<{
+    budget: "time" | "other" | {
+      allowance: string;
+    };
+    limit_usd: number;
+    used_usd: number | null;
+  }>;
   unknown?: "booking_unread";
   tokens?: {
     input: number;
@@ -896,6 +917,20 @@ export type Run = {
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     said: string;
+    budgets?: Array<{
+      budget: "time" | "other" | {
+        allowance: string;
+      };
+      limit_usd: number;
+      spent_usd: number | null;
+      held_usd: number | null;
+    }>;
+    raise?: {
+      budget: "time" | "other" | {
+        allowance: string;
+      };
+      to_usd: number;
+    };
     at: string;
     node?: string | null;
   } | {

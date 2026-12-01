@@ -121,6 +121,8 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostBudgetsItem",
+    "CostBudgetsItemBudget",
     "CostLimits",
     "CostLimitsAllowancesItem",
     "CostPlan",
@@ -1110,6 +1112,10 @@ __all__ = [
     "RunPending1",
     "RunPending2",
     "RunPending3",
+    "RunPending3BudgetsItem",
+    "RunPending3BudgetsItemBudget",
+    "RunPending3Raise",
+    "RunPending3RaiseBudget",
     "RunPending4",
     "RunPending5",
     "RunPending6",
@@ -1145,6 +1151,10 @@ __all__ = [
     "RunSummaryPending1",
     "RunSummaryPending2",
     "RunSummaryPending3",
+    "RunSummaryPending3BudgetsItem",
+    "RunSummaryPending3BudgetsItemBudget",
+    "RunSummaryPending3Raise",
+    "RunSummaryPending3RaiseBudget",
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
@@ -3594,6 +3604,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
+    budgets: list[CostBudgetsItem]
     unknown: Literal["booking_unread"]
     tokens: CostTokens
     learning_usd: float | None
@@ -3620,6 +3631,16 @@ class CostLimits(_CostLimitsRequired, total=False):
 class CostLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class CostBudgetsItem(TypedDict):
+    budget: Literal["time", "other"] | CostBudgetsItemBudget
+    limit_usd: float
+    used_usd: float | None
+
+
+class CostBudgetsItemBudget(TypedDict):
+    allowance: str
 
 
 class _CostTokensRequired(TypedDict):
@@ -3890,20 +3911,32 @@ class RunSummaryPending2(_RunSummaryPending2Required, total=False):
     destructive: Literal[True]
 
 
-class _RunSummaryPending3Required(TypedDict):
-    kind: Literal["budget"]
-    cap_usd: float
-    said: str
-    at: str
+_RunSummaryPending3Required = TypedDict("_RunSummaryPending3Required", {"kind": "Literal[\"budget\"]", "cap_usd": "float", "said": "str", "at": "str"})
+_RunSummaryPending3Optional = TypedDict("_RunSummaryPending3Optional", {"spent_usd": "float", "held_usd": "float", "needs_usd": "float", "least_cap_usd": "float", "suggested_cap_usd": "float", "budgets": "list[RunSummaryPending3BudgetsItem]", "raise": "RunSummaryPending3Raise", "node": "str | None"}, total=False)
 
 
-class RunSummaryPending3(_RunSummaryPending3Required, total=False):
-    spent_usd: float
-    held_usd: float
-    needs_usd: float
-    least_cap_usd: float
-    suggested_cap_usd: float
-    node: str | None
+class RunSummaryPending3(_RunSummaryPending3Required, _RunSummaryPending3Optional):
+    pass
+
+
+class RunSummaryPending3BudgetsItem(TypedDict):
+    budget: Literal["time", "other"] | RunSummaryPending3BudgetsItemBudget
+    limit_usd: float
+    spent_usd: float | None
+    held_usd: float | None
+
+
+class RunSummaryPending3BudgetsItemBudget(TypedDict):
+    allowance: str
+
+
+class RunSummaryPending3Raise(TypedDict):
+    budget: Literal["time", "other"] | RunSummaryPending3RaiseBudget
+    to_usd: float
+
+
+class RunSummaryPending3RaiseBudget(TypedDict):
+    allowance: str
 
 
 class RunSummaryPending4(TypedDict):
@@ -6296,20 +6329,32 @@ class RunPending2(_RunPending2Required, total=False):
     destructive: Literal[True]
 
 
-class _RunPending3Required(TypedDict):
-    kind: Literal["budget"]
-    cap_usd: float
-    said: str
-    at: str
+_RunPending3Required = TypedDict("_RunPending3Required", {"kind": "Literal[\"budget\"]", "cap_usd": "float", "said": "str", "at": "str"})
+_RunPending3Optional = TypedDict("_RunPending3Optional", {"spent_usd": "float", "held_usd": "float", "needs_usd": "float", "least_cap_usd": "float", "suggested_cap_usd": "float", "budgets": "list[RunPending3BudgetsItem]", "raise": "RunPending3Raise", "node": "str | None"}, total=False)
 
 
-class RunPending3(_RunPending3Required, total=False):
-    spent_usd: float
-    held_usd: float
-    needs_usd: float
-    least_cap_usd: float
-    suggested_cap_usd: float
-    node: str | None
+class RunPending3(_RunPending3Required, _RunPending3Optional):
+    pass
+
+
+class RunPending3BudgetsItem(TypedDict):
+    budget: Literal["time", "other"] | RunPending3BudgetsItemBudget
+    limit_usd: float
+    spent_usd: float | None
+    held_usd: float | None
+
+
+class RunPending3BudgetsItemBudget(TypedDict):
+    allowance: str
+
+
+class RunPending3Raise(TypedDict):
+    budget: Literal["time", "other"] | RunPending3RaiseBudget
+    to_usd: float
+
+
+class RunPending3RaiseBudget(TypedDict):
+    allowance: str
 
 
 class RunPending4(TypedDict):
