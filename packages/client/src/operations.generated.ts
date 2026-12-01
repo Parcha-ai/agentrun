@@ -5799,6 +5799,7 @@ export type GetHealthResponse = {
     runner?: "refused";
   };
   runner_refused?: string;
+  run_folders?: "local";
 };
 
 /** The MCP endpoint: this API's tools, for a coding agent (POST /mcp). */

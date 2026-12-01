@@ -327,7 +327,7 @@ test("web_save is a table tool, a host tool every harness binds by its name, ask
 });
 
 /** A ToolHost on `work`, with the faux web the server's --faux reads (fixtures/faux-web-files.mjs). */
-const hostOn = (work, extra = {}) => ({ where: { root: work, work, ref: { id: "run-1" } }, env: { AGENTRUN_SERVE_FAUX: "1", AGENTRUN_SERVE_FAUX_WEB: FAUX_WEB_FILES }, install() {}, ...extra });
+const hostOn = (work, extra = {}) => ({ where: { root: work, work, ref: { id: "run-1" } }, workspace: localWorkspace(work), env: { AGENTRUN_SERVE_FAUX: "1", AGENTRUN_SERVE_FAUX_WEB: FAUX_WEB_FILES }, install() {}, ...extra });
 
 test("only an agent granted web_save by name gets it: web_fetch alone binds no web_save", async (t) => {
   const { work } = await folders(t);
@@ -353,6 +353,11 @@ test("bound for a run, web_save fetches through the server's faux web and saves 
   assert.equal(second.ok, true, JSON.stringify(second));
   assert.equal(existsSync(join(other.work, "media", "two.png")), true);
   assert.equal(existsSync(join(work, "media", "two.png")), false);
+  // A host that hands no Workspace saves nothing: never the local folder at where.work.
+  const { tools: [none] } = await TOOLS.web_save.bind(hostOn(work, { workspace: undefined }));
+  const refused = await none.execute({ url: "https://cdn.example/files/cat.png", path: "media/three.png" }, {}, undefined).then((answer) => JSON.stringify(answer), (error) => String(error?.message ?? error));
+  assert.match(refused, /no Workspace of its own/);
+  assert.equal(existsSync(join(work, "media", "three.png")), false);
 });
 
 test("a template eval's web fake answers web_save from the case: its bytes saved, its error and unknown URLs failed, the guard still on", async (t) => {

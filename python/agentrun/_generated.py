@@ -9519,6 +9519,7 @@ class _GetHealthResponseRequired(TypedDict):
 
 class GetHealthResponse(_GetHealthResponseRequired, total=False):
     runner_refused: str
+    run_folders: Literal["local"]
 
 
 class _GetHealthResponseChecksRequired(TypedDict):

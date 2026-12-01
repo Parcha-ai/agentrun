@@ -24,8 +24,12 @@ import { completer } from "../llm.js";
 // parity tests hold this cap's figures to.
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
 import { decisionProvidersIn } from "../decisions.js";
-import { imageLoader } from "../pdf-pages.js";
-import { readLaunchBody, type RunLaunch } from "../run-launch.js";
+import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
+import { type LaunchDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
+import { type ArchilClaim, type ArchilClaimOptions, archilWhereHeld } from "../workspace/archil-claim.js";
+import { filesAtUse, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
+import { isWorkspaceError, type Workspace, WorkspaceError } from "../workspace/index.js";
+import { runArchilSettings } from "./local-run-folders.js";
 import { llmTiers, nodeTiers, type Tier, workflowNodes } from "../model.js";
 import { answersCutInside, CALL_TOOLS, type EffectRun, type ToolBinding, type ToolHost, toolOf, workflowTools } from "../tools.js";
 import { forModel } from "../result.js";
@@ -156,9 +160,13 @@ export interface WorkflowSpecDeps {
    *  the claim's own sealed keys (claim-secrets.ts + decisions.ts decisionProvidersIn) when `sealKey` is given, so a workflow
    *  decision runs on the run's stored provider key; a test gives a scripted resolver. */
   readonly decisionProvidersOf?: () => DecisionProviders | undefined | Promise<DecisionProviders | undefined>;
-  /** How a decision's images load. Absent: pdf-pages.ts imageLoader on the run's work folder, when the workflow has a
-   *  decision node; a test gives its own. */
+  /** How a decision's images load. Absent: pdf-pages.ts imageLoader on the run's own Workspace (then the launch's
+   *  documents directory), when the workflow has a decision node; a test gives its own. */
   readonly loadImage?: LoadImage;
+  /** Makes the run's Archil disk (default archilDisk): a test's capture, as the pi and CLI specs take it. */
+  readonly makeArchilDisk?: ArchilClaimOptions["makeDisk"];
+  /** Archil's control plane, where the run's disk is read and made: a test's loopback fake, as the pi spec takes it. */
+  readonly mountControl?: ArchilClaimOptions["control"];
 }
 
 /** The run's decision providers, by id, and the one a node that names none is answered by (decisions.ts). */
@@ -175,7 +183,14 @@ interface Claimed {
   readonly workflow: Workflow;
   readonly input: Record<string, unknown>;
   readonly capUsd: number | undefined;
+  /** The launch's documents directory, else "/tmp": what its model nodes' tools and its gate are rooted at. Never where a
+   *  call node writes: that is the run's own Workspace. */
   readonly workRoot: string;
+  /** The launch's documents directory (the server's --documents), when it has one: where a call node's pdf_pages finds a
+   *  document by its name, read only. */
+  readonly documents: string | undefined;
+  /** The disk the launch names for the run's folder (run-launch.ts archilDisk), when it names one. */
+  readonly launchDisk: LaunchDisk | undefined;
   /** The launch's tool plane (which web tools resolve to Parallel), for scoping the run's decision keys. */
   readonly plane: RunLaunch["plane"];
   /** The launch's hold, which with a --faux runner says whether the run's model nodes send a model key at all
@@ -238,6 +253,23 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       return opened;
     };
     const claimed = await readClaim(deps, claim.runId);
+    // The run's mode, before anything starts: Mode 2 where the server's Archil settings load, else Mode 1 only where the
+    // server serves one owner (local-run-folders.ts runArchilSettings), refused in words otherwise.
+    const archilSettings = await runArchilSettings(deps.store, deps.env);
+    // The run's own Workspace, where its call nodes write (pdf_pages' pages) and its decisions read their images: its
+    // folder on the run's disk in Mode 2, its local folder in Mode 1, as an agentic run's. Opened at its first use, so a
+    // workflow that files nothing opens none (and makes no disk), and let go at the release.
+    let archil: ArchilClaim | undefined;
+    const say = (line: string) => console.warn(`[runner] ${claim.runId}: ${line}`);
+    const runFiles = openedAtUse(async () => {
+      if (archilSettings === undefined) {
+        if (deps.data === undefined) throw new WorkspaceError("UNAVAILABLE", "this runner has no data directory, so a workflow run here has no folder of its own");
+        return openRunWorkspace({ mode: 1, agentId: claimed.agentId, runId: claim.runId, data: deps.data, log: say });
+      }
+      archil ??= await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run?.signal ?? new AbortController().signal, ...(deps.env ? { env: deps.env } : {}), ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: claimed.agentId, ...(claimed.launchDisk ? { launch: claimed.launchDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}), log: say });
+      return openRunWorkspace({ mode: 2, agentId: claimed.agentId, runId: claim.runId, archil, sweep: false, log: say });
+    });
+    const workspace = filesAtUse(runFiles);
     // The model nodes' tools (main's app.ts:301-306): the ones the runner binds for a node, each through the run's ToolHost
     // and the run's gate; a node naming one it does not bind yet refuses the run here, before anything starts, in words
     // naming it.
@@ -340,8 +372,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     const decisions = deps.decisionProvidersOf
       ? (await deps.decisionProvidersOf()) ?? undefined
       : (await decisionProvidersIn(claimedEnv)) ?? undefined;
-    // A decision's images load from the run's work folder, unless a test gives its own loader.
-    const loadImage: LoadImage | undefined = deps.loadImage ?? (decisions ? imageLoader(claimed.workRoot) : undefined);
+    // A decision's images load from the run's own Workspace (the pages its pdf_pages drew), then from the launch's documents
+    // directory, unless a test gives its own loader.
+    const loadImage: LoadImage | undefined = deps.loadImage ?? (decisions ? imageFrom(workspace, claimed.documents) : undefined);
     let decisionCap: RunDecisions | undefined;
     // The run's paid tool calls on its one cap (TOOL_SESSION), wired at harnessReady: a call node's hold and its request.
     let paidTools: RunTools | undefined;
@@ -354,6 +387,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     const installed: Extension[] = [];
     const nodeHost: ToolHost = {
       where: { root: claimed.workRoot, work: claimed.workRoot, ref: { id: claim.runId } },
+      // What a node's tool files (web_save's pages, the browser's evidence) goes in the run's own Workspace.
+      workspace,
       env: callEnv,
       redact,
       install: (extension) => void installed.push(extension),
@@ -408,7 +443,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           // would book beside the run's ledger), and the run's gate over them by name (main's registry.install).
           sharedExtensions: [nodeToolGate(nodeNames, nodePolicy), ...[...nodeTools.values()].flatMap((binding) => binding.extensions)],
           nodeTool: (name) => nodeTools.get(name),
-          runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve()),
+          runEffect: runEffectOf(claimed, workspace, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve()),
           workRoot: claimed.workRoot,
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
@@ -473,6 +508,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       },
       release: async () => {
         for (const proxy of proxies) await proxy.close().catch(() => undefined);
+        await runFiles.end().catch(() => undefined);
+        archil?.release();
       },
     };
     return spec;
@@ -821,7 +858,10 @@ function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Cl
 /** The environment a call node's effect runs with: the runner's run environment (never this process's whole one), with
  *  the run's tool plane (which provider each web tool resolves to), as a non-hand tool's ToolHost.env carries it. */
 function callEnvOf(env: NodeJS.ProcessEnv, claimed: Claimed): NodeJS.ProcessEnv {
-  return claimed.plane === undefined ? env : { ...env, [TOOL_PLANE_ENV]: JSON.stringify(claimed.plane) };
+  // The launch's documents directory is where a call node's pdf_pages finds a document by name (pdf-pages.ts locate): its
+  // pages are drawn into the run's own Workspace, never into the documents directory.
+  const withDocuments = claimed.documents === undefined ? env : { ...env, [DOCUMENTS_ENV]: claimed.documents };
+  return claimed.plane === undefined ? withDocuments : { ...withDocuments, [TOOL_PLANE_ENV]: JSON.stringify(claimed.plane) };
 }
 
 /** `cap` with a call node's recorded tool failure thrown as the node's failure, as main's `failing` (app.ts:417-420):
@@ -843,7 +883,7 @@ export function failingEffects(cap: WorkflowCap): WorkflowCap {
   };
 }
 
-function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
+function runEffectOf(claimed: Claimed, workspace: Workspace, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
   // An `llm` call gives its call's hold back as its own model request is judged (the cap holds that request itself).
   const completeHeld: typeof complete = async (args, signal) => {
     await releaseCallHold();
@@ -868,7 +908,7 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
       const { permission, denyFrom } = await policy(node.tool!);
       if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
       if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
-      const output = await effect(input, { signal, env, work: claimed.workRoot, complete: completeHeld, ...(ledger ? { ledger } : {}) });
+      const output = await effect(input, { signal, env, work: claimed.workRoot, workspace, complete: completeHeld, ...(ledger ? { ledger } : {}) });
       await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
       return output;
     } catch (error) {
@@ -1141,6 +1181,22 @@ function toolsOf(workflow: Workflow): string[] {
 
 const providerId = (tier: Tier): string => `workflow-session-${tier}`;
 
+/** A decision's image by its ref: from the run's own Workspace, else from the launch's documents directory (`documents`)
+ *  when it has one and the Workspace has no such file. */
+function imageFrom(workspace: Workspace, documents: string | undefined): LoadImage {
+  const own = imageLoader(workspace);
+  if (documents === undefined) return own as LoadImage;
+  const given = imageLoader(documents);
+  return (async (ref: string) => {
+    try {
+      return await own(ref);
+    } catch (error) {
+      if (isWorkspaceError(error)) throw error;
+      return given(ref);
+    }
+  }) as LoadImage;
+}
+
 /** The run's revision, launch and work folder, read at the claim. */
 async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed> {
   const run = await deps.store.runs.get(runId);
@@ -1151,10 +1207,11 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const launch = launchRow.body as { input?: unknown; max_cost_usd?: unknown; documents?: unknown; plane?: unknown } | null;
   const input = launch && typeof launch.input === "object" && launch.input !== null ? (launch.input as Record<string, unknown>) : {};
   const capUsd = typeof launch?.max_cost_usd === "number" ? launch.max_cost_usd : undefined;
-  const workRoot = typeof launch?.documents === "string" ? launch.documents : "/tmp";
+  const documents = typeof launch?.documents === "string" ? launch.documents : undefined;
+  const workRoot = documents ?? "/tmp";
   // The hold as every reader of a launch reads it (a hold whose refusal does not read is still a refusal).
   const read = readLaunchBody(launchRow.body);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, workRoot, documents, launchDisk: read?.archilDisk, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
 }
 
 export { BACKGROUND_CONTEXT };

@@ -6,6 +6,7 @@
 // for a person's held minutes; the browser runs on a pi-durable Harness on the faux browser, and the take-over goes
 // through the run's own live viewer (pi-browser's, on its loopback port, as the live proxy reaches it).
 import assert from "node:assert/strict";
+import { localWorkspace } from "../dist/workspace/index.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -52,7 +53,7 @@ async function browse(t, ledger, script) {
   const liveViewers = { put: async (handover) => (handed.push(handover), true), drop: async () => {} };
   const env = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER, [TOOL_PLANE_ENV]: JSON.stringify({ browser: "browserbase" }) };
   // The runner's one redactor, as the run's spec hands its ToolHost (run.redact): held, over the env's secrets.
-  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, env, redact: heldRedactor(secretRedactor(runnerSecrets(env))), install: (extension) => registry.install(extension), ...lifecycle.register, liveViewers, ledger };
+  const host = { where: { root, work: join(root, "work"), ref: { id: "run-1" } }, workspace: localWorkspace(join(root, "work")), env, redact: heldRedactor(secretRedactor(runnerSecrets(env))), install: (extension) => registry.install(extension), ...lifecycle.register, liveViewers, ledger };
   const binding = await TOOLS.browser.bind(host);
   const model = faux.fauxProvider({ models: [{ id: "faux-1" }] });
   const results = [];

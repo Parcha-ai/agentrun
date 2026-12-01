@@ -10,7 +10,7 @@
 // launch may name another (a disk per customer: run-launch.ts archilDisk). A row saved before that still names a
 // `diskId`: it is dropped on read, and no agent uses that disk.
 import { createHash, randomBytes } from "node:crypto";
-import type { InputIssue } from "./errors.js";
+import { ApiError, type InputIssue } from "./errors.js";
 import { envValue, type KeyEnv } from "./key-meta.js";
 import type { Settings } from "./store/index.js";
 import { pinnedImage } from "./workspace/archil-disk.js";
@@ -62,6 +62,18 @@ export class ArchilSettingsEnvInvalid extends Error {
   override readonly name = "ArchilSettingsEnvInvalid";
 }
 
+/** The saved Archil settings row is there but does not read as settings: every reader of the mode says so in these words
+ *  (503 on a route), and no claim reads it as Mode 1. Saving the settings again, or removing them, mends it. */
+export class ArchilSettingsRowInvalid extends ApiError {
+  override readonly name = "ArchilSettingsRowInvalid";
+  /** What is wrong with the row, in words naming its fields, never a value. */
+  readonly what: string;
+  constructor(what: string) {
+    super("unavailable", `This server's saved Archil settings do not read as settings (${what}). Save them again (PUT /v2/workspace/archil) or remove them (DELETE /v2/workspace/archil); until then no run starts, since a broken row is never read as Mode 1 (a local run folder).`);
+    this.what = what;
+  }
+}
+
 const nonEmpty = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 
 /** What is wrong with each settings field given, by the one rule the PUT and the environment share: a region, an https
@@ -98,8 +110,9 @@ export const s3UrlFromOf = (settings: ArchilSettings): "region" | "given" => (se
 
 /** The Archil settings the server's environment sets, or undefined when it sets none of ARCHIL_SETTINGS_ENV. A variable
  *  set without the region, or a value the PUT would refuse (no S3 URL for a region serve doesn't know), is
- *  ArchilSettingsEnvInvalid naming each variable, never a half-configured Mode 2. The environment is passed in:
- *  process.env is never read here. */
+ *  ArchilSettingsEnvInvalid naming each variable, never a half-configured Mode 2. A blank variable is unset: on a server
+ *  that serves others that is no settings, which refuses (runner/local-run-folders.ts), never Mode 1. The environment is
+ *  passed in: process.env is never read here. */
 export function archilSettingsFromEnv(env: KeyEnv): ArchilSettings | undefined {
   const given: Record<string, string> = {};
   for (const [field, name] of Object.entries(ARCHIL_SETTINGS_ENV)) {
@@ -116,16 +129,22 @@ export function archilSettingsFromEnv(env: KeyEnv): ArchilSettings | undefined {
 }
 
 /** The Archil settings in force, or undefined when there are none (Mode 1): the server's environment's (`env`), else the
- *  row the owner saved. A row that is not the expected shape reads as undefined, never a half-configured Mode 2; a field
- *  it no longer keeps (an old row's `diskId`) is dropped. */
+ *  row the owner saved. A row that is there but not the expected shape is ArchilSettingsRowInvalid, never a
+ *  half-configured Mode 2 and never Mode 1; a field it no longer keeps (an old row's `diskId`) is dropped. */
 export async function loadArchilSettings(store: { settings: Pick<Settings, "get"> }, env: KeyEnv = {}): Promise<ArchilSettings | undefined> {
   const fromEnv = archilSettingsFromEnv(env);
   if (fromEnv !== undefined) return fromEnv;
   const read = await store.settings.get(ARCHIL_SETTINGS_KEY);
-  if (typeof read !== "object" || read === null) return undefined;
+  if (read === undefined || read === null) return undefined;
+  if (typeof read !== "object" || Array.isArray(read)) throw new ArchilSettingsRowInvalid(`the row is ${Array.isArray(read) ? "a list" : `a ${typeof read}`}, not an object`);
   const { region, s3Url, image } = read as Record<string, unknown>;
-  if (typeof region !== "string" || typeof s3Url !== "string" || (image !== undefined && typeof image !== "string")) return undefined;
-  return { region, s3Url, ...(image !== undefined ? { image } : {}) };
+  const wrong = [
+    ...(nonEmpty(region) ? [] : ["region is not a non-empty string"]),
+    ...(nonEmpty(s3Url) ? [] : ["s3Url is not a non-empty string"]),
+    ...(image === undefined || typeof image === "string" ? [] : ["image is not a string"]),
+  ];
+  if (wrong.length) throw new ArchilSettingsRowInvalid(wrong.join("; "));
+  return { region: region as string, s3Url: s3Url as string, ...(image !== undefined ? { image: image as string } : {}) };
 }
 
 /** Saves the Archil settings (Mode 2), replacing any kept. */

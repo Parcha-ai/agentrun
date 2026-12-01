@@ -1364,7 +1364,13 @@ passes the binding's conformance cases (below) needs no change here.
 
 - **Mode 1** (the default): on this server's own disk. Only a provider that binds a folder of this machine can hold
   it, so a sandbox runs on Docker only; a Daytona, Modal, E2B or Agent37 sandbox is refused ("Mode 1 runs a sandbox only on
-  Docker").
+  Docker"). An API-only server (`--api-only`, the hosted mode) never keeps a run's files on its disk: it does not start
+  without the Archil settings (`API_ONLY_NO_ARCHIL`: none set, an `AGENTRUN_ARCHIL_*` variable set blank, or a saved
+  row that does not read), and a runner of its store refuses, in words, a claim it can't load them for, before any run
+  folder is made. Any other server keeps Mode 1 as its default; one that serves others (`AGENTRUN_PUBLIC_URL`, or
+  `--listen` past loopback, as the Docker image's `0.0.0.0`) warns at its start that its runs' files are on its own disk,
+  and `GET /v2/health` says `run_folders: "local"` while they are. Saved Archil settings that don't read are an error on
+  any server, never Mode 1.
 - **Mode 2**: on Archil disks. `PUT /v2/workspace/archil` turns it on with the account key, `ARCHIL_API_KEY`, and its
   region (and an exec image pinned by digest, if you want one other than serve's default). For a region serve knows
   (`aws-us-east-1`, `aws-us-west-2`, `aws-eu-west-1` and `gcp-us-central1`, the regions Archil's SDK names; `GET` lists

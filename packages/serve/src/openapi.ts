@@ -201,6 +201,7 @@ const HEALTH = {
       },
     },
     runner_refused: { type: "string", description: "With `checks.runner`: why no runner here can take a run, in the runners' own words and their fix.", "x-agentrun-serve": "runners/1" },
+    run_folders: { enum: ["local"], description: "Present only on a server that serves others (a public URL, or an address past loopback) while its runs' files are on its own disk, with no Archil settings set: its start warned of it. An API-only server never keeps them there.", "x-agentrun-serve": "run-folders/1" },
   },
 };
 
