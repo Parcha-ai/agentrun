@@ -4723,14 +4723,10 @@ tool and reads its other files with `read_skill_file`, and the system prompt hol
 adapter does not take (a name that is not lowercase letters, digits and dashes, a `SKILL.md` without front matter giving
 its `name` and a `description`, a file path that is not plain or is deeper than five segments) stays inlined in the
 system prompt; so do all of them when together they hold more than 1 MiB. On `pi`, `codex` and `opencode`, a run with the
-`read` tool is told each skill's name, what it is for (its `description`) and its `SKILL.md`'s path in the claim's
-skill listing, and reads the file with `read` when the skill fits the step it is on; a run without `read` (one with
-`bash` alone included, whose `cat` runs in the run's computer, which never sees the listing) gets every `SKILL.md`
-inlined in its system prompt. The listing is a folder on the machine that runs the claim, in the claim's own folder of
-the run's scratch (`<data>/scratch/<agent>/<run>/harness/<epoch>/listed-skills/`), outside the run's folder and never
-mounted into its computer: laid afresh from the claim's skills at every claim, its folders `0500` and its files `0400`,
-and removed with the claim's folder at the claim's end. A harness that opens a listed path itself reads the claim's
-bytes there, and the run's `read` answers a listed path from the claim's skills.
+`read` tool is told each skill's name, what it is for (its `description`) and its `SKILL.md`'s path under
+`.agents/skills/`, and reads the file with `read` when the skill fits the step it is on; a run without `read` (one with
+`bash` alone included, whose `cat` would read the folder the run's computer can write) gets every `SKILL.md` inlined in
+its system prompt.
 
 Every claim of a run, a follow-up's included, takes its skills from the revision (a moved project's from its pinned
 snapshot), never from the run's folder. At every claim the server makes `.agents/skills/` the revision's exactly: a file
@@ -4738,8 +4734,8 @@ whose bytes differ is written again, a file or skill folder the revision lacks i
 revision file's path is replaced. During the claim, the run's `read` (and its other reads through the server: `stat`,
 `list`, `grep`) answers every path under `.agents/skills/` from the claim's skills, never from the folder, so a rewrite
 the run's computer makes mid-claim is not what the model reads, and a path the revision lacks reads as not found. The
-same holds for every harness that reads its skills on demand (pi, an ACP harness, a moved project on any harness), each
-of which is told the listing's paths, and for a desktop's or a phone's own skill. A file whose name a disk that folds case reads as `SKILL.md`, but is not exactly
+same holds for every harness that reads its skills on demand (pi, an ACP harness, a moved project on any harness) and
+for a desktop's or a phone's own skill. A file whose name a disk that folds case reads as `SKILL.md`, but is not exactly
 `SKILL.md` (`cite/skill.md`, `cite/SKILL.md.`), is never laid, listed or read. A
 template eval case's `files:` never name a path under `.agents/` or `.claude/`. A run's file tools (`write`, `edit`, and each harness's bridged file tool),
 and what files for it (`web_save`, a browser screenshot's `save_as`, the MCP's filed answers), refuse a path under
@@ -5944,8 +5940,8 @@ step is sent only when the run's spend plus that step's least (its whole input b
 1,024-token answer) fits. So a small cap pauses a run well before it has spent it. Measured on a pi desktop run on Sonnet
 ($3 / $15, cache write $3.75, cache read $0.30 a million) through the dispatch's own system prompt and tools (read,
 write, edit, the desktop's and `codemode`, with the desktop skill named in the system prompt), five requests (four
-screenshots, then the answer), spending about $0.04 in all. Through a gateway the first request's byte bound is about 10,830
-tokens (a few more or fewer with the length of the data directory's path, which the desktop skill's listed path holds), the server's note that the desktop's disk is not the run's files among them, so it needs $0.056; each later request is bounded by the last one's bill and the bytes it adds, so the whole run
+screenshots, then the answer), spending about $0.04 in all. Through a gateway the first request's byte bound is 10,739
+tokens, the server's note that the desktop's disk is not the run's files among them, so it needs $0.056; each later request is bounded by the last one's bill and the bytes it adds, so the whole run
 needs $0.082;
 straight to Anthropic the count is one recorded from a real desktop run on Sonnet (3,146 tokens at first), and the note,
 placed after the count, adds its byte bound (371 tokens), so it needs $0.031 and $0.083:

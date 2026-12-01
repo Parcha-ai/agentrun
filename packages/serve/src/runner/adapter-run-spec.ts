@@ -53,7 +53,6 @@ import { promptOf, readsSkills } from "../skills.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { withoutKindSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
-import { layListedSkills, listedSkillsFolder } from "../workspace/skill-listing.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
@@ -754,17 +753,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const bashPolicy = bashPolicyOf(body.toolSettings);
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
-  // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ and in the claim's
-  // listing from the claim's skills.
-  // The run's scratch, the CLI spec's layout: this claim's private folder in it holds the claim's listing of its skills
-  // (skill-listing.ts), laid fresh from its texts where no computer mounts, and the adapter's own files (sessionsDir,
-  // below); swept at the claim's end with the earlier claims' and any parent left empty.
-  const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
-  const harnesses = join(scratch, "harness");
-  holds.hold({ scratch: { sweep: async () => (await import("./cli-run-spec.js")).sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)]) } });
-  const listed = listedSkillsFolder(deps.data, runRow.agentId, claim.runId, claim.epoch);
-  await layListedSkills(listed, skillTexts);
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, listed, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
   // files, for the same reason.
@@ -842,9 +832,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   }
   // The run's adapter is its runner's (runner/adapters/index.ts RunnerHarness: pi's, or the one a harness module's entry
   // brings), made from the run's launch on its route. Its private files, where it keeps any, go in this claim's folder of
-  // the run's scratch (above). The run's one redactor is the launch's (HarnessLaunch.redact). pi's own options (its
-  // extensions, tools, the model's catalog entry, hosted search, tiers, and the route's whole provider) are the harness's
-  // own (`extra`), passed on as given.
+  // the run's scratch (the CLI spec's layout), swept at the claim's end with the earlier claims' and any parent left empty.
+  // The run's one redactor is the launch's (HarnessLaunch.redact). pi's own options (its extensions, tools, the model's
+  // catalog entry, hosted search, tiers, and the route's whole provider) are the harness's own (`extra`), passed on as given.
+  const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
+  const harnesses = join(scratch, "harness");
+  holds.hold({ scratch: { sweep: async () => (await import("./cli-run-spec.js")).sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)]) } });
   const adapter = await runner.adapter({
     run,
     model: route.model,
@@ -1021,7 +1014,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
-  const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, movedProject || readsSkills(granted) ? { onDemand: listed } : {});
+  const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
   const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;

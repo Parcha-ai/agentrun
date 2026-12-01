@@ -3,7 +3,7 @@
 // as the dispatch builds it for a pi run. A test gives the revision's body, the launch body and the server's stored tool
 // settings; it reads back the spec's tools, its system prompt and its gate. A "runner" place needs no computer, so no
 // Docker is reached.
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -15,7 +15,6 @@ const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { heldRedactor, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
 const { runFolder } = await import("../dist/workspace/paths.js");
-const { rmShut } = await import("../dist/workspace/skill-listing.js");
 const { Uploads } = await import("../dist/uploads.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 
@@ -60,8 +59,7 @@ export async function specFor(t, options = {}) {
     await harness?.close(ctx).catch(() => {});
     await store.close().catch(() => {});
     await server.close().catch(() => {});
-    // A claim's listing of its skills the spec was never released to sweep is shut (skill-listing.ts): rmShut opens it.
-    await rmShut(dir);
+    rmSync(dir, { recursive: true, force: true });
   });
   // `skills`: the revision's skill files (path to text), kept on its row as the store keeps them; the body names each path.
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind, body: { instructions: "Answer.", ...(skills ? { skills: Object.fromEntries(Object.keys(skills).map((path) => [path, "0".repeat(64)])) } : {}), ...body }, ...(skills ? { skills } : {}), ...(monidPin ? { monidPin } : {}) });

@@ -30,7 +30,7 @@ for (const [kind, computer] of [["desktop", DESKTOP], ["phone", PHONE]]) {
     const { spec } = await specFor(t, { skills: CITE, body: { tools: ["read"], computer } });
     const prompt = spec.session.system.join("\n");
     assert.match(prompt, /^- cite: /m, "the revision's own skill is listed");
-    assert.match(prompt, new RegExp(`^- ${name}: .*\\(/\\S*/listed-skills/${name}/SKILL\\.md\\)$`, "m"), `the kind skill is listed with its path in the claim's listing: ${prompt.slice(0, 600)}`);
+    assert.match(prompt, new RegExp(`^- ${name}: .*\\.agents/skills/${name}/SKILL\\.md`, "m"), `the kind skill is listed with its path: ${prompt.slice(0, 600)}`);
   });
 }
 

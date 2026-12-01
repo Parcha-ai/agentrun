@@ -239,14 +239,14 @@ function replyTo(context, faux) {
     return results === 0 ? faux.message(faux.toolCall("monid__faux__person__enrich", { body: { name: "Ada" } }), { stopReason: "toolUse" }) : faux.message(`Ran: ${textOf(context.messages.at(-1))}`);
   }
   // Uses the skill that fits, as a run told of its skills on demand does: reads the SKILL.md whose path its system prompt
-  // names (in the claim's listing, skill-listing.ts), then answers with the skill's FORMAT-LINE as the file has it. A
-  // prompt that already holds the skill's text says BODY-INLINED; one that names no skill's file says so.
+  // names, then answers with the skill's FORMAT-LINE as the file has it. A prompt that already holds the skill's text says
+  // BODY-INLINED; one that names no skill's file says so.
   if (first.startsWith("Use the skill that fits:")) {
     const sectionText = (part) => (typeof part === "string" ? part : Array.isArray(part) ? part.map((p) => (typeof p?.text === "string" ? p.text : "")).join("") : "");
     const system = [context.systemPrompt ?? "", ...context.messages.filter((m) => m.role === "system").flatMap((m) => [textOf(m), ...Object.values(m.sections ?? {}).map(sectionText)])].join("\n");
     if (/^FORMAT-LINE:/m.test(system)) return faux.message("BODY-INLINED");
     if (!answered) {
-      const path = /\((\/[^()\s]+\/listed-skills\/[^()\s]+\/SKILL\.md)\)/.exec(system)?.[1];
+      const path = /\((\.agents\/skills\/[^)\s]+\/SKILL\.md)\)/.exec(system)?.[1];
       return path ? faux.message(faux.toolCall("read", { path }), { stopReason: "toolUse" }) : faux.message("NO SKILL LISTED");
     }
     return faux.message(/^FORMAT-LINE:.*$/m.exec(textOf(context.messages.at(-1)))?.[0] ?? "NO FORMAT IN THE FILE");

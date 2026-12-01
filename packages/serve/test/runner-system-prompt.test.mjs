@@ -34,13 +34,11 @@ test("with no effort the system prompt is the environment line and the instructi
   assert.deepEqual(spec.session.system, [environmentLine(), "Do it."]);
 });
 
-test("the revision's own skills are laid in the run's .agents/skills/ at the claim and named in the prompt at their paths in the claim's listing", async (t) => {
+test("the revision's own skills are laid in the run's .agents/skills/ at the claim and named in the prompt from there", async (t) => {
   const skills = { "cite/SKILL.md": "---\nname: cite\ndescription: Cite every claim to its source.\n---\nCite.\n", "cite/ref.md": "Primary first.\n" };
-  // With read granted, a skill is a line naming its SKILL.md in the claim's listing (skill-listing.ts), laid from the
-  // revision's texts outside the run's folder.
-  const { spec, dir } = await specFor(t, { body: { instructions: "Follow the plan.", tools: ["read"] }, skills });
+  // With read granted, a skill is a line naming its SKILL.md, read from the run's folder: no folder, no prompt.
+  const { spec } = await specFor(t, { body: { instructions: "Follow the plan.", tools: ["read"] }, skills });
   const prompt = spec.session.system.join("\n");
-  const listed = /- cite: Cite every claim to its source\. \((\/\S+\/listed-skills\/cite\/SKILL\.md)\)/.exec(prompt)?.[1];
-  assert.ok(listed?.startsWith(`${dir}/scratch/`), prompt);
+  assert.match(prompt, /- cite: Cite every claim to its source\. \(\.agents\/skills\/cite\/SKILL\.md\)/);
 });
 
