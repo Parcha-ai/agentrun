@@ -10,6 +10,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { test } from "node:test";
 import { FEED_MAX_CHARS, FeedUnreadable, htmlToText, parseFeed } from "../dist/feed/parse.js";
 import { FeedParseUnserved, parseOffLoop } from "../dist/feed/parse-pool.js";
+import { WorkerPool } from "../dist/worker-pool.js";
 import { serve } from "./support.mjs";
 import { fakeClock, made } from "./trigger-support.mjs";
 import { checked } from "./email-support.mjs";
@@ -137,4 +138,26 @@ test("a server whose feed serves HTML shaped against a backtracking pattern answ
   assert.ok(took < 1_500, `the API answered in ${Math.round(took)} ms while the feed was read`);
   const view = await checked(api, id, tick(1));
   assert.equal(view.last_check.ok, true, view.last_check.message);
+});
+
+test("a JSON list item nested thousands deep reads off the loop as it does inline; a reply this thread can't read is refused at once, not at the deadline", async () => {
+  let deep = { leaf: true };
+  for (let i = 0; i < 4_000; i++) deep = { a: deep };
+  const body = JSON.stringify([{ id: 7, title: "Deep", deep }]);
+  const inline = parseFeed(body);
+  const started = performance.now();
+  const off = await parseOffLoop(body, {}, 5_000);
+  assert.ok(performance.now() - started < 4_000, "read, not held to its deadline");
+  // Compared as JSON text: deepEqual recurses past the stack at this depth.
+  assert.equal(JSON.stringify(off), JSON.stringify(inline));
+  assert.equal(off.items[0].key, "7");
+  const pool = new WorkerPool(new URL("./fixtures/deep-reply-worker.mjs", import.meta.url), {
+    noun: "job",
+    unserved: (why) => new Error(why),
+    answer: (reply) => ({ value: reply.text }),
+  });
+  const at = performance.now();
+  await assert.rejects(pool.run({ text: "one" }, 10_000), /its reply could not be read/);
+  assert.ok(performance.now() - at < 5_000, "refused at once");
+  assert.equal(await pool.run({ text: "two" }, 10_000), "TWO", "the worker is kept and answers the next job");
 });

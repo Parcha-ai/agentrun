@@ -24,7 +24,7 @@ const pool = new WorkerPool<Omit<ParseJob, "id">, Parsed>(new URL("./parse-worke
   unserved: (why) => new FeedParseUnserved(why),
   answer: (reply) => {
     const parsed = reply as ParseReply;
-    return "feed" in parsed ? { value: { feed: parsed.feed } } : "unreadable" in parsed ? { value: { unreadable: parsed.unreadable } } : { failed: parsed.failed };
+    return "feed" in parsed ? { value: { feed: JSON.parse(parsed.feed) as ParsedFeed } } : "unreadable" in parsed ? { value: { unreadable: parsed.unreadable } } : { failed: parsed.failed };
   },
   resourceLimits: { maxOldGenerationSizeMb: PARSE_HEAP_MB },
 });

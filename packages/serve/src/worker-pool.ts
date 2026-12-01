@@ -94,7 +94,13 @@ export class WorkerPool<Job extends object, Value> {
     const made = new Worker(this.#url, { execArgv: [], ...(this.#options.resourceLimits ? { resourceLimits: this.#options.resourceLimits } : {}) });
     made.on("message", (reply: { id: number }) => {
       if (made !== this.#worker || this.#running?.job.id !== reply.id) return;
-      const answer = this.#options.answer(reply);
+      // A reply its pool can't read is the job's failure, never thrown out of this listener, where it would end the server.
+      let answer: PoolAnswer<Value>;
+      try {
+        answer = this.#options.answer(reply);
+      } catch (error) {
+        answer = { failed: error instanceof Error ? error.name : "error" };
+      }
       this.#settle("failed" in answer ? { failed: `the ${this.#options.noun} failed (${answer.failed})` } : answer);
     });
     const lost = (why: string) => {
@@ -109,6 +115,11 @@ export class WorkerPool<Job extends object, Value> {
       lost(`its worker failed (${typeof code === "string" ? code : error.name})`);
     });
     made.on("exit", () => lost("its worker stopped"));
+    // A reply this thread can't deserialize (one nested deeper than structured clone reads): the worker runs one job at a
+    // time, so it is the running job's. That job is refused now, never left to its deadline; the worker is kept.
+    made.on("messageerror", (error) => {
+      if (made === this.#worker && this.#running) this.#settle({ failed: `its reply could not be read (${error.name})` });
+    });
     // Unref'd after its listeners: a "message" listener refs the worker again, and one unref'd before it held the process
     // open for good. A job waiting on it is held by its own deadline timer.
     made.unref();
