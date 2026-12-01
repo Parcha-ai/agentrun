@@ -94,6 +94,14 @@ export function relativeSegments(path: string): string[] {
   return segments;
 }
 
+/** The segments of grep's `skip` (GrepOptions skip), checked as every path is (relativeSegments): a folder below the
+ *  root. "" and "." name the root, and a grep that skips the root would answer nothing, so they are REFUSED. */
+export function skipSegments(skip: string): string[] {
+  const segments = relativeSegments(skip);
+  if (segments.length === 0) throw new WorkspaceError("REFUSED", `grep's skip ${JSON.stringify(skip)} names the root: it names a folder below the root, never the root itself`, { path: skip });
+  return segments;
+}
+
 /** `path` checked by relativeSegments and joined again: "" for the root. */
 export const relativePath = (path: string): string => relativeSegments(path).join("/");
 
