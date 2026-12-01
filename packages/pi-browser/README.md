@@ -206,7 +206,7 @@ One session at a time may save to a profile in one process. A second saver is re
 | `run` | Act: code, or a batch of ref actions (`goto` takes a URL instead of an id). An AgentRun browser computer (raw CDP) takes actions only. | Never reruns. The model is told the call may have taken effect and where the page was, and the identical code is refused once (`effect_unknown`). |
 | `browser_release`, `browser_relaunch` | End the session; end it and open another. | Idempotent. A create carries a tag, so a rerun finds its session. |
 | `browser_request_handoff` | Hand the session to a person for a step only a human can do, and wait for the host's handoff port to say how it ended. While the person has it, every other call answers `waiting_for_human`. Listed only when the host gives a `handoff` port. | Reruns and waits on the same request; a request asked again carries the same `request_id`, which the port treats as one. |
-| `browser_upload` | Choose one workspace file in a file input on the page, as a person picking it would. Nothing is submitted; `run` submits the form afterwards. The durable adapter lists it only when the host supplies `files` or `workspace`. | Never reruns. An upload the page does not answer fails at 60 s as possibly applied, and the identical retry is refused until the agent has looked at the page. |
+| `browser_upload` | Choose one workspace file in a file input on the page, as a person picking it would. Nothing is submitted; `run` submits the form afterwards. The durable adapter lists it only when the host supplies `files`. | Never reruns. An upload the page does not answer fails at 60 s as possibly applied, and the identical retry is refused until the agent has looked at the page. |
 
 Session minutes are charged by the session meter (`core/usage.ts`, wired into custody): every session tool's result carries the
 time since the last charge, and each released session's record carries its total. A host that books session time as spend
@@ -349,8 +349,8 @@ await browser.reconcile(harness, () => true, context);   // settles what a dead 
 - `signIns`: `true` when the plane's sessions open on the agent's saved sign-ins (your kept profile or context). `run`'s
   description then tells the model the browser keeps them, for a page behind a sign-in; without it, it says only that the
   browser keeps cookies across pages. Absent, it is whether a `sessionVault` is given.
-- `workspace`: where `browser_downloads` writes, and where `browser_upload` reads when `files` is absent. Absent, `browser_downloads` is not listed, and `browser_upload` is listed only if `files` is given.
-- `files`: a `WorkspaceFiles` that resolves `browser_upload` paths. Given, `browser_upload` is listed without a `workspace`.
+- `workspace`: per conversation, the `DownloadsWorkspace` that `browser_downloads` writes through: the host's own file calls on its workspace (read, stat, mkdir, write, writeNew, remove), each path relative to the workspace and none following a link on the way or at its end, a read refusing anything but a regular file without waiting on it. Absent, `browser_downloads` is not listed.
+- `files`: a `WorkspaceFiles` that resolves `browser_upload` paths (`workspaceFiles(folder)` is one). Absent, `browser_upload` is not listed.
 - `handoff`: a `HandoffPort` that reaches a person (`request`, then `outcome` polled until done, cancelled or expired;
   when a request expires is the port's to decide). Absent, `browser_request_handoff` is not listed.
 - `prices`: your session price (for example from `BROWSERBASE_USD_PER_MINUTE`). It prices the session meter, so each session

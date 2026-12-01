@@ -13,7 +13,7 @@
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
-import { mkdir, readdir, rm, rmdir } from "node:fs/promises";
+import { lstat, mkdir, readdir, rm, rmdir } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -241,14 +241,35 @@ export async function sweepEarlier(harnesses: string, epoch: number): Promise<vo
 }
 
 /** A claim's end: every earlier claim's folder of the run (sweepEarlier) and the claim's own (`<harnesses>/<epoch>`)
- *  removed, then each of `parents` in order while it is empty: one another claim of the run has laid things in since (a
- *  follow-up's) stays, with what is in it. Run again over what a cut-off sweep left, it finishes it. */
+ *  removed, then everything else in the run's scratch folder (the one holding `harnesses`): what the CLI, or any writer,
+ *  left in its working directory beside its private folder. Nothing there is a later claim's to need: each claim lays its
+ *  own, its harness's session coming back from the run's journal. Only a later claim's private folder (a follow-up's,
+ *  claimed while this one lets go) keeps the rest, which is then that claim's working directory, swept at its own end.
+ *  Then each of `parents` in order while it is empty. A link is removed, never followed: a `harnesses` that is not a
+ *  folder is never listed. Run again over what a cut-off sweep left, it finishes it. */
 export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[]): Promise<void> {
   // An earlier folder that cannot be swept never keeps this claim's own folder: its removal is attempted anyway, and the
   // earlier failure is thrown after it (with this one's, when both fail).
   const failures: unknown[] = [];
-  await sweepEarlier(harnesses, epoch).catch((error: unknown) => { failures.push(error); });
-  await rm(join(harnesses, String(epoch)), { recursive: true, force: true }).catch((error: unknown) => { failures.push(error); });
+  const failed = (error: unknown) => { failures.push(error); };
+  const laid = await lstat(harnesses).then((at) => at.isDirectory(), (error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed(error);
+    return false;
+  });
+  if (laid) {
+    await sweepEarlier(harnesses, epoch).catch(failed);
+    await rm(join(harnesses, String(epoch)), { recursive: true, force: true }).catch(failed);
+  }
+  const later = laid && (await readdir(harnesses).catch(() => [] as string[])).some((name) => /^\d+$/.test(name) && Number(name) > epoch);
+  if (!later) {
+    const scratch = dirname(harnesses);
+    const names = await readdir(scratch).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed(error);
+      return [] as string[];
+    });
+    // rm takes a link itself (it lstats each entry), never what it points at.
+    for (const name of names) await rm(join(scratch, name), { recursive: true, force: true }).catch(failed);
+  }
   if (failures.length === 0) await rmEmptyParents(parents);
   else await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
   if (failures.length === 1) throw failures[0];

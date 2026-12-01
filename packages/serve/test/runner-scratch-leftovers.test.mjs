@@ -1,0 +1,60 @@
+// A claim's end leaves nothing in the run's scratch folder (the CLI's working directory) but a later claim's own: a file
+// any writer put there beside the claim's private folder (an opencode.json, a plugin) never reaches the next claim's
+// harness. The sweep removes a link and never follows it, the harness folder's own place included.
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { sweepScratch } from "../dist/runner/cli-run-spec.js";
+
+async function laid(t) {
+  const top = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "scratch-leftovers-"));
+  t.after(() => rm(top, { recursive: true, force: true }));
+  const scratch = join(top, "scratch", "agent-a", "run-x");
+  const harnesses = join(scratch, "harness");
+  return { top, scratch, harnesses, parents: [harnesses, scratch, dirname(scratch)] };
+}
+
+test("a claim's end removes what was left in the run's scratch beside its private folder, and the folder with it", async (t) => {
+  const { scratch, harnesses, parents } = await laid(t);
+  await mkdir(join(harnesses, "1", "home"), { recursive: true });
+  await writeFile(join(scratch, "opencode.json"), '{"plugin":["./plug.js"]}');
+  await writeFile(join(scratch, "plug.js"), "export default {}\n");
+  await mkdir(join(scratch, ".agents", "plugins"), { recursive: true });
+  await writeFile(join(scratch, ".agents", "plugins", "p.js"), "export default {}\n");
+  await sweepScratch(harnesses, 1, parents);
+  assert.equal(existsSync(scratch), false, "nothing of the run's scratch outlives the claim");
+  assert.equal(existsSync(dirname(scratch)), false, "and the agent's scratch folder goes once empty");
+});
+
+test("a link in the scratch is removed, never followed, and so is a harness folder that is a link", async (t) => {
+  const { top, scratch, harnesses, parents } = await laid(t);
+  const outside = join(top, "outside");
+  await mkdir(join(outside, "1"), { recursive: true });
+  await writeFile(join(outside, "keep.txt"), "kept");
+  await writeFile(join(outside, "1", "keep.txt"), "kept too");
+  await mkdir(scratch, { recursive: true });
+  await symlink(outside, join(scratch, "elsewhere"));
+  // Where the claims' private folders go, a link out: a sweep that listed it would remove outside/1, an earlier
+  // claim's name.
+  await symlink(outside, harnesses);
+  await sweepScratch(harnesses, 2, parents);
+  assert.equal(await readFile(join(outside, "keep.txt"), "utf8"), "kept", "what the link points at stays");
+  assert.equal(await readFile(join(outside, "1", "keep.txt"), "utf8"), "kept too", "nothing through the harness link was removed");
+  assert.equal(existsSync(scratch), false, "both links are gone, and the scratch with them");
+});
+
+test("a later claim's private folder keeps the scratch for that claim, whose own end then sweeps it", async (t) => {
+  const { scratch, harnesses, parents } = await laid(t);
+  await mkdir(join(harnesses, "1", "home"), { recursive: true });
+  await mkdir(join(harnesses, "2", "home"), { recursive: true });
+  await writeFile(join(scratch, "opencode.json"), '{"plugin":["./plug.js"]}');
+  await sweepScratch(harnesses, 1, parents);
+  assert.equal(existsSync(join(harnesses, "1")), false, "the late claim's own folder is gone");
+  assert.equal(existsSync(join(harnesses, "2", "home")), true, "the later claim's folder stays");
+  assert.equal(existsSync(join(scratch, "opencode.json")), true, "its working directory is left to it");
+  await sweepScratch(harnesses, 2, parents);
+  assert.equal(existsSync(scratch), false, "the later claim's end sweeps everything left");
+});

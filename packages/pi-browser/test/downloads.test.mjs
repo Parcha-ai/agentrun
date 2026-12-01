@@ -5,10 +5,14 @@ import { cp as fs_cp, mkdir, readFile, readdir, rename, rm, symlink, writeFile }
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { createRedactor, DOWNLOADS_MANIFEST, fetchDownloads, recordingHandle, safeDownloadName } from "../dist/index.js";
+import { createRedactor, DOWNLOADS_MANIFEST, fetchDownloads as fetchInto, recordingHandle, safeDownloadName } from "../dist/index.js";
 import { cdpProvider } from "../dist/providers/cdp.js";
+import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
 import { CHROME, NO_CHROME, skipIncapable } from "./fixtures/local-chrome.mjs";
 import { scratch } from "./fixtures/scratch.mjs";
+
+/** fetchDownloads into the folder `workspace` names, through a workspace that follows no link. */
+const fetchDownloads = (options) => fetchInto({ ...options, workspace: folderWorkspace(options.workspace) });
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 let sessionSeq = 0;
@@ -122,7 +126,7 @@ test("a file over the limit is skipped with its reason and the others still land
     const hostile = await scratch(t, "dl-hostile-");
     const target = await scratch(t, "dl-elsewhere-");
     await symlink(target, path.join(hostile, "downloads"));
-    await assert.rejects(fetchDownloads({ provider, ref, session: ref.id, workspace: hostile }), /not a directory/);
+    await assert.rejects(fetchDownloads({ provider, ref, session: ref.id, workspace: hostile }), /not a directory the browser can copy into \("downloads" is a symbolic link/);
     assert.deepEqual(await readdir(target), [], "nothing was written through the link");
     await rm(hostile, { recursive: true, force: true }); await rm(target, { recursive: true, force: true });
   } finally { await rm(workspace, { recursive: true, force: true }); }
