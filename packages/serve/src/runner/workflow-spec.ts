@@ -414,6 +414,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           // Code nodes run only where this runner's own environment allows them, read at its claim: the run-start check
           // (runnable.ts) is the server's, and this one holds at the step whatever the server checked.
           codeNodes: (deps.env ?? process.env)[CODE_NODES_ENV] === "1",
+          onCodeNodesOff: (error) => loopHooks.codeNodesOff(error.message),
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
           // parks the run through the loop's hook, the same as a model node's. The cap is wired at harnessReady, so the

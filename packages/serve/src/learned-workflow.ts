@@ -399,6 +399,13 @@ export function learnedWorkflowTool(run: LearnedWorkflowRun): ToolRegistration {
  *  fixed (`memo`), so a rerun of the call (after a park, a crash) goes on from what its model, decision and call nodes
  *  answered then, its MCP calls with the arguments they were asked and approved with, each recorded one answered from its
  *  record, never sent twice. `loops`: where each loop's exit is added (LoopRow), never capped. */
+/** A learned workflow's runCode: it runs no code node. Its draft check (draftProblems, executable_node) refuses a workflow
+ *  with one before any node runs; this is the wall behind it, so a code node that got past that check fails at its step,
+ *  its code never compiled or called (with runCode present, the DSL validates with executeCode false). */
+const learnedRunsNoCode = async (node: { readonly label: string }): Promise<never> => {
+  throw new Error(`a learned workflow runs no code node, so its step "${node.label}" did not run`);
+};
+
 export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow, input: unknown, signal?: AbortSignal, ledger?: Ledger, nodes: LearnedNode[] = [], nested?: NestedCalls, loops: LoopRow[] = []): Promise<{ text: string; isError: boolean; nodes: LearnedNode[]; ended: LearnedEnded; refused?: true }> {
   const refuse = (why: string) => ({ text: `The learned workflow ${flow.name} was not run: ${why}`, isError: true, nodes, ended: "failed" as const, refused: true as const });
   if (!input || typeof input !== "object" || Array.isArray(input)) return refuse("its input must be a JSON object");
@@ -557,7 +564,7 @@ export async function runLearned(run: LearnedWorkflowRun, flow: LearnedWorkflow,
   };
   try {
     const judging = runJudge && run.decisions ? { runJudge, decisionProviders: run.decisions.providers } : {};
-    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
+    const result = await dsl.runWorkflow(doc, input as Record<string, unknown>, { runNode: runNode as never, runEffect: runEffect as never, runCode: learnedRunsNoCode, onEvent, ...judging, ...(stopped ? { signal: stopped } : {}) } as never);
     const skipped = skippedWords();
     if (skipped) return skipped;
     if (result.status === "escalated") return { text: learnedText(handedBackText(flow.name, result.escalation, result.state, nodes)), isError: true, nodes, ended: "escalated" };

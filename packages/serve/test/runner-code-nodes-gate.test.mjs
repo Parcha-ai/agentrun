@@ -24,15 +24,29 @@ const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, poll
  *  (the step, or a validation probe) is seen. */
 const CALLS = "__agentrunCodeNodeCalls";
 
-const flow = () => ({
-  v: 2, name: "tally",
-  schemas: { In: { type: "object", additionalProperties: true }, Out: { type: "object", required: ["n"], properties: { n: { type: "integer" } } } },
-  input: { schemaId: "In" },
-  output: { schemaId: "Out", path: "result" },
-  root: { node: "code", label: "count", code: `(s) => { Math.${CALLS} = (Math.${CALLS} || 0) + 1; return { result: { n: 1 } }; }` },
-});
+const OUT = { type: "object", required: ["n"], properties: { n: { type: "integer" } } };
+/** A code node's source that counts each call, returning `ret`. */
+const counted = (ret) => `(s) => { Math.${CALLS} = (Math.${CALLS} || 0) + 1; return ${ret}; }`;
+const flowOf = (root) => ({ v: 2, name: "tally", schemas: { In: { type: "object", additionalProperties: true }, Out: OUT }, input: { schemaId: "In" }, output: { schemaId: "Out", path: "result" }, root });
+/** The shapes a code node reaches the runner in: alone; in a nested workflow, which runs on the deps the DSL scopes to
+ *  the child; and in a map's body, whose items run on the deps the DSL hands each. */
+const SHAPES = {
+  plain: { flow: flowOf({ node: "code", label: "count", code: counted("{ result: { n: 1 } }") }), step: "count" },
+  "nested workflow": {
+    flow: flowOf({ node: "workflow", label: "sub", input: {}, out: "Out", as: "result", workflow: { v: 2, name: "inner", schemas: { In: { type: "object", additionalProperties: true }, Out: OUT }, input: { schemaId: "In" }, output: { schemaId: "Out", path: "r" }, root: { node: "code", label: "inner-count", code: counted("{ r: { n: 1 } }") } } }),
+    step: "sub/inner-count",
+  },
+  "map body": {
+    flow: flowOf({ node: "chain", steps: [
+      { node: "map", label: "each", itemsPath: "items", as: "counted", body: { node: "code", label: "per-item", as: "v", code: counted("1") } },
+      { node: "code", label: "total", code: counted("{ result: { n: 1 } }") },
+    ] }),
+    input: { items: [1, 2] },
+    step: "per-item",
+  },
+};
 
-async function endedRun(t, env) {
+async function endedRun(t, env, shape = SHAPES.plain) {
   delete Math[CALLS];
   t.after(() => { delete Math[CALLS]; });
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-code-nodes-"));
@@ -45,8 +59,8 @@ async function endedRun(t, env) {
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: flow() } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: 1 } });
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: shape.flow } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: shape.input ?? {}, title: "t", place: { mode: "runner" }, max_cost_usd: 1 } });
   // The runner resolves its default tier at the claim; the workflow sends it nothing.
   const fetch = async () => { throw new Error("a workflow with no model node sends no model request"); };
   const providerOf = () => ({
@@ -64,16 +78,19 @@ async function endedRun(t, env) {
   return viewOverStore(server, "run-1", { origin: "http://127.0.0.1:1", serverSecrets: () => [] });
 }
 
-test("a runner without AGENTRUN_SERVE_CODE_NODES fails a code node at its step and never compiles or calls its code", async (t) => {
-  const view = await endedRun(t, {});
-  assert.equal(Math[CALLS], undefined, `the code node's code ran ${Math[CALLS]} time(s) in the run's process`);
-  assert.equal(view.status, "failed", JSON.stringify({ status: view.status, error: view.error, result: view.result }));
-  assert.equal(view.error?.message, "failed before any node completed", JSON.stringify(view.error));
-});
+for (const [name, shape] of Object.entries(SHAPES)) {
+  test(`a runner without AGENTRUN_SERVE_CODE_NODES fails a code node (${name}) at its step, never compiles or calls its code, and says why`, async (t) => {
+    const view = await endedRun(t, {}, shape);
+    assert.equal(Math[CALLS], undefined, `the code node's code ran ${Math[CALLS]} time(s) in the run's process`);
+    assert.equal(view.status, "failed", JSON.stringify({ status: view.status, error: view.error, result: view.result }));
+    // The run's own error says which step did not run and how to turn code nodes on, not only that it failed.
+    assert.deepEqual(view.error, { code: "code_nodes_off", message: `This runner runs no code nodes, so the step "${shape.step}" did not run: start the server and its runner with --allow-code-nodes (or AGENTRUN_SERVE_CODE_NODES=1) to run them.`, retryable: false });
+  });
 
-test("a runner with AGENTRUN_SERVE_CODE_NODES=1 runs the code node as before", async (t) => {
-  const view = await endedRun(t, { AGENTRUN_SERVE_CODE_NODES: "1" });
-  assert.equal(view.status, "completed", JSON.stringify({ status: view.status, error: view.error }));
-  assert.deepEqual(view.result?.output, { n: 1 });
-  assert.ok(Math[CALLS] >= 1, "the code node ran");
-});
+  test(`a runner with AGENTRUN_SERVE_CODE_NODES=1 runs the code node (${name}) as before`, async (t) => {
+    const view = await endedRun(t, { AGENTRUN_SERVE_CODE_NODES: "1" }, shape);
+    assert.equal(view.status, "completed", JSON.stringify({ status: view.status, error: view.error }));
+    assert.deepEqual(view.result?.output, { n: 1 });
+    assert.ok(Math[CALLS] >= 1, "the code node ran");
+  });
+}
