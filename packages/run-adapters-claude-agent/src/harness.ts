@@ -857,6 +857,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           strictMcpConfig: true,
           // No user, project or local settings (and so no CLAUDE.md): a model-planted .claude/ on the Drive is ignored.
           settingSources: [],
+          // A skill's inline !`cmd`, and a command hook a skill or plugin declares, would run in the CLI's own process on the
+          // host, outside the tools: the CLI puts a placeholder for the one and runs none of the other. The `hooks` above are
+          // the SDK's callbacks, which these settings leave on.
+          settings: { disableSkillShellExecution: true, disableAllHooks: true },
           persistSession: true,
           sessionStore: store,
           sessionStoreFlush: 'eager',

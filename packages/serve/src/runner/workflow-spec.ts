@@ -38,7 +38,7 @@ import { parallelExtractFee, parallelSearchFee, searchArgs } from "@parcha/agent
 import { bookedIn, type PaidBooking } from "../paid-calls.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { money, pricingOf, requestPrice, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, layJevRunKey, withoutModelKeys } from "./claim-secrets.js";
 import { type ModelRoute, routeOf } from "./model-route.js";
 import { capModelOf, PI_WIRES, storeSettings } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
@@ -263,6 +263,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env ?? process.env }, claim.runId);
     if (keyedAtClaim(runKey)) withoutModelKeys(claimedEnv);
     if (runKey) holdRunKey(redact, runKey);
+    // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
+    layJevRunKey(claimedEnv, runKey);
     const providerOf = deps.providerOf ?? routeProviderOf(claimModelEnv(deps.env ?? process.env, [claimedEnv], runKey, claim));
 
     // Each tier's provider and cap model, resolved once; the proxies start here (before the Harness opens, since the models

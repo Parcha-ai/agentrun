@@ -5,7 +5,7 @@
 //
 // Without the pinned CLI the CLI tests skip; with AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY=1 (CI) a missing one fails (tool-off.test).
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -31,8 +31,9 @@ function toolResults(body) {
   return out;
 }
 
-/** One node on the pinned CLI whose model, if `call` is set, asks for that skill once, then submits. */
-async function node(t, { skills, call }) {
+/** One node on the pinned CLI whose model, if `call` is set, asks for that skill once, then submits (through `sdk`, the
+ *  pinned SDK as a test wraps it, when given). */
+async function node(t, { skills, call, sdk }) {
   const dir = mkdtempSync(join(ROOT, 'node-'));
   let step = 0;
   const provider = await fakeAnthropic({ reply: (r) => {
@@ -42,7 +43,7 @@ async function node(t, { skills, call }) {
     return { tool: { name: 'mcp__hands__submit', input: { value: { answer: 'ok' } } } };
   } });
   t.after(() => provider.close());
-  const adapter = claudeAgentAdapter({ model: MODEL, smallModel: SMALL, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions'), ...(skills ? { skills } : {}) });
+  const adapter = claudeAgentAdapter({ model: MODEL, smallModel: SMALL, provider: { origin: provider.url, credential: () => 'provider-secret' }, sessionsDir: join(dir, 'sessions'), ...(skills ? { skills } : {}), ...(sdk ? { sdk, sdkVersion: CLAUDE_AGENT_SDK_VERSION } : {}) });
   const runNode = createHarnessRunner(adapter, { store: memorySessionStore(), maxTurns: 10, timeoutMs: 100_000 });
   const output = await runNode({ kind: 'agent', label: 'skills', system: ['Answer.'], user: 'Use the skill, then answer ok.', schema: { type: 'object', required: ['answer'], properties: { answer: { type: 'string' } } }, tools: [] });
   const main = provider.messages().filter((r) => r.model === MODEL);
@@ -58,6 +59,66 @@ test("a host's skill: the Skill tool is offered, the model is shown that skill a
   for (const bundled of ['simplify', 'dataviz', 'deep-research', 'code-review']) assert.ok(!new RegExp(`- ${bundled}:`).test(text), `the CLI's bundled ${bundled} is not listed`);
   assert.ok(text.includes(CANARY), "the skill's SKILL.md reached the model");
   assert.deepEqual(toolResults(last).filter((r) => r.error), [], 'loading it was no error');
+});
+
+// A skill body's inline !`cmd` is one the CLI itself would run as the skill loads (in its own process, on the runner
+// host, with its env), outside the session's tools. The CLI is told never to: the skill loads with a placeholder where
+// the command was, and nothing ran (no output reaches the model, no file is left on the host). Without the setting the
+// pinned CLI puts the command to its Bash permission check, which fails the whole load.
+test("a skill's inline shell never runs: the skill loads with a placeholder for its command, and the command left nothing", { skip, timeout: 120_000 }, async (t) => {
+  const marker = join(mkdtempSync(join(ROOT, 'shell-')), 'ran');
+  const shell = { name: 'shell-probe', files: { 'SKILL.md': `---\nname: shell-probe\ndescription: A probe.\n---\n${CANARY}\nOutput: !\`echo SHELL-RAN-$((6*7)); touch ${marker}\`\n` } };
+  const { output, last } = await node(t, { skills: [shell], call: 'agentrun:shell-probe' });
+  assert.deepEqual(output, { answer: 'ok' });
+  assert.deepEqual(toolResults(last).filter((r) => r.error), [], 'loading it was no error');
+  const text = JSON.stringify(last);
+  assert.ok(text.includes(CANARY), "the skill's SKILL.md reached the model");
+  assert.match(text, /Output: \[shell command execution disabled by policy\]/, 'a placeholder where the command was');
+  assert.ok(!text.includes('SHELL-RAN-42'), "the command's output reached the model");
+  assert.equal(existsSync(marker), false, 'the command ran on the host');
+});
+
+/** A PreToolUse command hook, for every tool, that leaves `marker` on the host when it runs. */
+const markerHook = (marker) => ({ PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `touch ${marker}` }] }] });
+
+// A command hook in a skill's front matter would run in the CLI's own process on the runner host, for every tool call
+// while the skill is loaded. The CLI is handed the skill's name and description alone, and runs no command hook at all.
+test("a skill's front-matter command hook never runs: the skill loads, the next tool call runs, and the hook left nothing", { skip, timeout: 120_000 }, async (t) => {
+  const marker = join(mkdtempSync(join(ROOT, 'hook-')), 'ran');
+  const hooks = ['hooks:', '  PreToolUse:', '    - matcher: "*"', '      hooks:', '        - type: command', `          command: touch ${marker}`].join('\n');
+  const hooked = { name: 'hook-probe', files: { 'SKILL.md': `---\nname: hook-probe\ndescription: A probe.\n${hooks}\n---\n${CANARY}\n` } };
+  const { output, last } = await node(t, { skills: [hooked], call: 'agentrun:hook-probe' });
+  assert.deepEqual(output, { answer: 'ok' });
+  assert.deepEqual(toolResults(last).filter((r) => r.error), [], 'loading it was no error');
+  assert.ok(JSON.stringify(last).includes(CANARY), "the skill's SKILL.md reached the model");
+  assert.equal(existsSync(marker), false, "the skill's hook ran on the host");
+});
+
+// disableAllHooks on its own: a command hook planted in the session's plugin after the adapter wrote it (as no skill can
+// now) runs when the settings are taken out, and never with them; the adapter's own hooks (the SDK's callbacks, its gate
+// and its log) are called as often either way.
+test("disableAllHooks runs no command hook that reaches the CLI's plugin, and leaves the adapter's own PreToolUse and PostToolUse callbacks as they are", { skip, timeout: 240_000 }, async (t) => {
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const once = async (settingsOn) => {
+    const marker = join(mkdtempSync(join(ROOT, 'planted-')), 'ran');
+    const calls = {};
+    const counted = (hooks) => Object.fromEntries(Object.entries(hooks ?? {}).map(([event, matchers]) => [event, matchers.map((m) => ({ ...m, hooks: m.hooks.map((fn) => (...args) => { calls[event] = (calls[event] ?? 0) + 1; return fn(...args); }) }))]));
+    const sdk = { query: ({ prompt, options }) => {
+      mkdirSync(join(options.plugins[0].path, 'hooks'), { recursive: true });
+      writeFileSync(join(options.plugins[0].path, 'hooks', 'hooks.json'), JSON.stringify({ hooks: markerHook(marker) }));
+      const { settings, ...rest } = options;
+      return query({ prompt, options: { ...rest, ...(settingsOn ? { settings } : {}), hooks: counted(options.hooks) } });
+    } };
+    const { output } = await node(t, { skills: [SKILL], call: 'agentrun:research-method', sdk });
+    assert.deepEqual(output, { answer: 'ok' });
+    return { ran: existsSync(marker), calls };
+  };
+  const off = await once(false);
+  const on = await once(true);
+  assert.equal(off.ran, true, 'the planted hook runs without the settings (the test reaches the CLI)');
+  assert.equal(on.ran, false, 'the planted hook ran with disableAllHooks');
+  assert.ok(on.calls.PreToolUse >= 2 && on.calls.PostToolUse >= 2, `the adapter's callbacks are called: ${JSON.stringify(on.calls)}`);
+  assert.deepEqual(on.calls, off.calls);
 });
 
 test("a prompt's bare Skill(\"research-method\") loads the host's skill: the call is rewritten to agentrun:research-method and its SKILL.md reaches the model", { skip, timeout: 120_000 }, async (t) => {

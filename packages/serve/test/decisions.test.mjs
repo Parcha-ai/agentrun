@@ -175,18 +175,25 @@ test("on an OpenRouter gateway alone, Jev runs on AGENT_MODEL_API_KEY: capabilit
   assert.deepEqual(run.sent, [["/api/v1/systemone", true]], "one request, to OpenRouter, with the gateway's key");
 });
 
-test("a gateway whose host is not exactly openrouter.ai, or no gateway key, leaves Jev unavailable: capabilities says why and a judge run is 409", async (t) => {
-  const others = [
-    "https://openrouter.ai.example.com/v1", "https://example.com/openrouter.ai/v1", "https://user@openrouter.ai@example.com/v1", "https://notopenrouter.ai/api/v1",
-    "https://api.openai.com/v1", "http://127.0.0.1:9/openrouter.ai", "openrouter.ai/api/v1", "not a url",
-  ];
-  for (const base of others) {
+test("a gateway whose host is not exactly openrouter.ai never takes Jev's OpenRouter route: a gateway a key may go to is Jev's gateway route, any other or OpenRouter's with no key leaves Jev unavailable, and a judge run is 409", async (t) => {
+  // A gateway a key may go to (provider.ts gatewayBase) runs Jev through its own TypeSafe route on each run's own model
+  // key (decisions-gateway-route.test.mjs), never on the OpenRouter route with the gateway's key.
+  const gateways = {
+    "https://openrouter.ai.example.com/v1": "https://openrouter.ai.example.com/typesafe", "https://example.com/openrouter.ai/v1": "https://example.com/openrouter.ai/typesafe",
+    "https://notopenrouter.ai/api/v1": "https://notopenrouter.ai/api/typesafe", "https://api.openai.com/v1": "https://api.openai.com/typesafe", "http://127.0.0.1:9/openrouter.ai": "http://127.0.0.1:9/openrouter.ai/typesafe",
+  };
+  for (const [base, typesafe] of Object.entries(gateways)) {
+    const env = { AGENT_MODEL_BASE_URL: base, AGENT_MODEL_API_KEY: OTHER_GATEWAY_KEY };
+    assert.equal(jevRoute(env), "gateway", base);
+    assert.equal(decisionsOf(env)[0].note.includes(`(${typesafe})`), true, base);
+  }
+  for (const base of ["https://user@openrouter.ai@example.com/v1", "openrouter.ai/api/v1", "not a url"]) {
     const env = { AGENT_MODEL_BASE_URL: base, AGENT_MODEL_API_KEY: OTHER_GATEWAY_KEY };
     assert.equal(jevRoute(env), undefined, base);
     assert.equal(decisionsOf(env)[0].available, false, base);
   }
   for (const key of [undefined, " "]) assert.equal(jevRoute({ AGENT_MODEL_BASE_URL: OPENROUTER_GATEWAY, AGENT_MODEL_API_KEY: key }), undefined, "OpenRouter's gateway with no key of its own");
-  const jev = await jevOn(t, { AGENT_MODEL_BASE_URL: "https://openrouter.ai.example.com/v1", AGENT_MODEL_API_KEY: CANARY });
+  const jev = await jevOn(t, { AGENT_MODEL_BASE_URL: OPENROUTER_GATEWAY });
   assert.deepEqual([jev.offer.available, jev.offer.note], [false, undefined]);
   assert.match(jev.offer.reason, /AGENT_MODEL_API_KEY/, "the reason names the gateway route too");
   assert.equal(jev.adapters.includes("runJudge"), false);
