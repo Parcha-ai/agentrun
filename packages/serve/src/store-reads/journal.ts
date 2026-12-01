@@ -482,7 +482,7 @@ export function forgetServedAnswers(store: Store, runId: string): string[] {
  *  whole text (a tool output of megabytes, and any held value in it past the cut's window) alive with it.
  *
  *  Bounded in bytes, per store: each kept text costs CUT_ENTRY plus 2 bytes per UTF-16 unit of its slot and of what was
- *  made of it, and once a store's texts cost more than their bound (cutBudget) the least recently used go first (the run and value set
+ *  made of it, each kept run and value set its own entry (setCost), and once a store's texts cost more than their bound (cutBudget) the least recently used go first (the run and value set
  *  read or written longest ago, its text read or written longest ago first). A text that alone costs more than the bound is
  *  not kept. Bounded by bytes alone, never by a count of runs: every reader of a store (a request, the run lister, a
  *  webhook follower) reads its runs in turn, and a bound of n runs would drop each run's cuts before it came round again
@@ -513,6 +513,11 @@ export const cutBudget = { bytes: cutCacheBytesOf(process.env) };
 export const answerBudget = { bytes: Math.floor(cutBudget.bytes / 8) };
 /** What one kept text costs beyond its characters: the Map entry and the boolean or string header, as counted. */
 export const CUT_ENTRY = 64;
+/** What one kept run and value set costs beyond its texts: its Map entry, its own Map of texts and its record, as
+ *  counted, and 2 bytes per UTF-16 unit of its key. Charged while the set is kept, so many sets of few texts are bounded
+ *  too. */
+const CUT_SET_ENTRY = 256;
+const setCost = (set: string): number => CUT_SET_ENTRY + 2 * set.length;
 const cutCost = (slot: string, made: string | boolean): number => CUT_ENTRY + 2 * (slot.length + (typeof made === "string" ? made.length : 0));
 /** A cut as kept: a string copied into one of its own, unit for unit (lone surrogates as written), so it holds no
  *  reference to the text it was sliced from; a boolean as it is. */
@@ -557,18 +562,20 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
     }
     const made = cut();
     const cost = cutCost(slot, made);
-    if (servedSince(store) !== since || cost > cutBudget.bytes) return made;
+    // A set not kept yet costs its own entry too (setCost).
+    const opened = cutsKept.get(origin)?.sets.has(set) ? 0 : setCost(set);
+    if (servedSince(store) !== since || cost + opened > cutBudget.bytes) return made;
     const keep = cutCopy(made);
     let cuts = cutsKept.get(origin);
     if (!cuts) cutsKept.set(origin, (cuts = { sets: new Map(), bytes: 0 }));
-    const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: 0 };
+    const texts = cuts.sets.get(set) ?? { texts: new Map<string, string | boolean>(), bytes: opened };
     cuts.sets.delete(set);
     cuts.sets.set(set, texts);
     texts.texts.set(slot, keep);
     texts.bytes += cost;
-    cuts.bytes += cost;
+    cuts.bytes += cost + opened;
     // The least recently used go first: the set read or written longest ago, its oldest texts (this set is the newest),
-    // and a set left empty with them.
+    // and a set left empty with them, its own entry's cost given back.
     for (const [oldSet, old] of cuts.sets) {
       if (cuts.bytes <= cutBudget.bytes) break;
       for (const [oldSlot, oldMade] of old.texts) {
@@ -578,7 +585,10 @@ export function rowCutsOnce(store: Store, runId: string, cut: RowCut, since: num
         old.bytes -= freed;
         cuts.bytes -= freed;
       }
-      if (old.texts.size === 0) cuts.sets.delete(oldSet);
+      if (old.texts.size === 0) {
+        cuts.sets.delete(oldSet);
+        cuts.bytes -= old.bytes;
+      }
     }
     return made;
   };

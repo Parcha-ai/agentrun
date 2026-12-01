@@ -206,17 +206,22 @@ test("past the bound the least recently used cut goes first: a cut read again is
     rowCutsOnce(store, "run-1", { values }, servedSince(store)).redact(text);
     return cutPasses.count - before;
   };
-  // Every text costs the same: room for four.
+  // Every text costs the same, and each set its own entry beside its texts: room for one set and four texts.
   assert.equal(passesOf([KEY], texts[0]), 1);
-  const each = cutsKeptOf(store).bytes;
-  cutBudget.bytes = 4 * each + Math.floor(each / 2);
-  for (const text of texts.slice(1, 4)) assert.equal(passesOf([KEY], text), 1);
+  const one = cutsKeptOf(store).bytes;
+  assert.equal(passesOf([KEY], texts[1]), 1);
+  const each = cutsKeptOf(store).bytes - one;
+  const set = one - each;
+  assert.ok(set > 0, "a set costs its own entry");
+  cutBudget.bytes = set + 4 * each + Math.floor(each / 2);
+  for (const text of texts.slice(2, 4)) assert.equal(passesOf([KEY], text), 1);
   assert.equal(passesOf([KEY], texts[0]), 0, "row 0 read again, from what was kept");
   assert.equal(passesOf([KEY], texts[4]), 1, "a fifth: one must go");
   assert.equal(passesOf([KEY], texts[0]), 0, "row 0, the first written but read since, stays");
   assert.equal(passesOf([KEY], texts[1]), 1, "row 1, the least recently used, went");
-  // Across sets: a set read again is kept over one written after it.
+  // Across sets: a set read again is kept over one written after it. Room for three sets and four texts.
   forgetServedAnswers(store, "run-1");
+  cutBudget.bytes = 3 * set + 4 * each + Math.floor(each / 2);
   for (const text of texts.slice(0, 2)) assert.equal(passesOf([KEY], text), 1);
   for (const text of texts.slice(2, 4)) assert.equal(passesOf([LATER], text), 1);
   assert.equal(passesOf([KEY], texts[0]), 0, "the first set read again");
@@ -379,4 +384,21 @@ test("the answer memos are bounded in bytes too: past the bound the least recent
   const [a, b] = [await readRun(store, "run-3", [KEY]), await readRun(store, "run-3", [KEY])];
   assert.ok(a.answers > 0 && b.answers > 0, "over the bound: cut each read");
   assert.equal(a.bytes, b.bytes);
+});
+
+test("each kept run and value set is charged against the bound: many runs of one small text each stay within it", (t) => {
+  const store = {};
+  store.origin = store;
+  const budget = cutBudget.bytes;
+  t.after(() => { cutBudget.bytes = budget; });
+  cutBudget.bytes = 64 * 1024;
+  for (let r = 0; r < 2000; r++) rowCutsOnce(store, `run-${r}`, { values: [KEY] }, servedSince(store)).holds("x");
+  const kept = cutsKeptOf(store);
+  assert.ok(kept.bytes <= cutBudget.bytes, `kept ${kept.bytes} bytes, over ${cutBudget.bytes}`);
+  // A set's own entry (its key, its Map of texts) costs at least 256 bytes as counted: no more sets than that allows.
+  assert.ok(kept.sets * 256 <= cutBudget.bytes, `${kept.sets} sets kept under a bound of ${cutBudget.bytes} bytes: their own entries went uncounted`);
+  assert.ok(kept.sets > 0 && kept.sets < 2000, `the newest kept, the oldest gone: ${kept.sets}`);
+  // Every set gone gave its bytes back: forgetting all that is kept leaves none counted.
+  for (let r = 0; r < 2000; r++) forgetServedAnswers(store, `run-${r}`);
+  assert.deepEqual([cutsKeptOf(store).bytes, cutsKeptOf(store).sets], [0, 0]);
 });

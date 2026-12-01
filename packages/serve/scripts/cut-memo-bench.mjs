@@ -15,16 +15,20 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { answerPasses, cutPasses } from "../dist/key-refusal.js";
-import { servedTimelineRows } from "../dist/run-timeline-served.js";
-import { cutBudget, cutsKeptOf } from "../dist/store-reads/journal.js";
-import { openSqliteStore } from "../dist/store/index.js";
-import { runViewOverStore, timelineOverStore } from "../dist/store-view.js";
 
 const { values: args } = parseArgs({ options: { runs: { type: "string", default: "50" }, searches: { type: "string", default: "60" }, rounds: { type: "string", default: "4" }, "bound-mb": { type: "string" }, json: { type: "boolean", default: false } } });
 const RUNS = Number(args.runs);
 const SEARCHES = Number(args.searches);
 const ROUNDS = Number(args.rounds);
+// --bound-mb is handed to the server's modules as a server takes it, through AGENTRUN_CUT_CACHE_MB before they load, so
+// every memo it sizes takes it; cutBudget is set too, for a build that reads no such variable.
+if (args["bound-mb"] !== undefined) process.env.AGENTRUN_CUT_CACHE_MB = args["bound-mb"];
+const { answerPasses, cutPasses } = await import("../dist/key-refusal.js");
+const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
+const journalReads = await import("../dist/store-reads/journal.js");
+const { cutBudget, cutsKeptOf } = journalReads;
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { runViewOverStore, timelineOverStore } = await import("../dist/store-view.js");
 if (args["bound-mb"] !== undefined) cutBudget.bytes = Math.floor(Number(args["bound-mb"]) * 1024 * 1024);
 const T0 = Date.parse("2026-11-08T05:00:00Z");
 // A held value of 24 characters in no secret's shape, joined here so no line reads as one.
@@ -117,6 +121,7 @@ try {
   const report = {
     runs: RUNS, searches: SEARCHES, rounds: ROUNDS,
     bound_mib: mib(cutBudget.bytes),
+    answer_bound_mib: journalReads.answerBudget === undefined ? null : mib(journalReads.answerBudget.bytes),
     first_round: { text_cuts: firstCuts, answer_cuts: firstAnswers, ms_p50: quantile(t1, 0.5), ms_p95: quantile(t1, 0.95) },
     later_rounds: {
       text_cuts: laterCuts, answer_cuts: laterAnswers,
@@ -133,7 +138,7 @@ try {
   if (args.json) console.log(JSON.stringify(report));
   else {
     const pct = (x) => `${(x * 100).toFixed(1)}%`;
-    console.log(`${RUNS} runs of ${SEARCHES} web searches, read in turn ${ROUNDS} times; cut memo bound ${report.bound_mib} MiB`);
+    console.log(`${RUNS} runs of ${SEARCHES} web searches, read in turn ${ROUNDS} times; cut memo bound ${report.bound_mib} MiB${report.answer_bound_mib === null ? " (answer memos bounded by count)" : `, each answer memo ${report.answer_bound_mib} MiB`}`);
     console.log(`round 1:     ${firstCuts} texts and ${firstAnswers} answers cut; ms per read p50 ${report.first_round.ms_p50.toFixed(1)}, p95 ${report.first_round.ms_p95.toFixed(1)}`);
     console.log(`rounds 2-${ROUNDS}: ${laterCuts} texts and ${laterAnswers} answers cut again (hit rate ${pct(report.later_rounds.text_hit_rate)} texts, ${pct(report.later_rounds.answer_hit_rate)} answers); ms per read p50 ${report.later_rounds.ms_p50.toFixed(1)}, p95 ${report.later_rounds.ms_p95.toFixed(1)}`);
     console.log(`(each read also cuts the view's title: ${steady} a read, not counted above)`);
