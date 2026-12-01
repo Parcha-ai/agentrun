@@ -4723,13 +4723,18 @@ tool and reads its other files with `read_skill_file`, and the system prompt hol
 adapter does not take (a name that is not lowercase letters, digits and dashes, a `SKILL.md` without front matter giving
 its `name` and a `description`, a file path that is not plain or is deeper than five segments) stays inlined in the
 system prompt; so do all of them when together they hold more than 1 MiB. On `pi`, `codex` and `opencode`, a run with the
-`read` or `bash` tool is told each skill's name, what it is for (its `description`) and its `SKILL.md`'s path under
-`.agents/skills/`, and reads the file when the skill fits the step it is on; a run with neither gets every `SKILL.md`
-inlined in its system prompt.
+`read` tool is told each skill's name, what it is for (its `description`) and its `SKILL.md`'s path under
+`.agents/skills/`, and reads the file with `read` when the skill fits the step it is on; a run without `read` (one with
+`bash` alone included, whose `cat` would read the folder the run's computer can write) gets every `SKILL.md` inlined in
+its system prompt.
 
 Every claim of a run, a follow-up's included, takes its skills from the revision (a moved project's from its pinned
-snapshot), never from the run's folder: the server lays them there add-only, and what is in `.agents/` at a later claim
-is never handed to the harness as a skill. A run's file tools (`write`, `edit`, and each harness's bridged file tool),
+snapshot), never from the run's folder. At every claim the server makes `.agents/skills/` the revision's exactly: a file
+whose bytes differ is written again, a file or skill folder the revision lacks is removed, and a link or a folder at a
+revision file's path is replaced. During the claim, the run's `read` (and its other reads through the server: `stat`,
+`list`, `grep`) answers every path under `.agents/skills/` from the claim's skills, never from the folder, so a rewrite
+the run's computer makes mid-claim is not what the model reads, and a path the revision lacks reads as not found. A
+template eval case's `files:` never name a path under `.agents/` or `.claude/`. A run's file tools (`write`, `edit`, and each harness's bridged file tool),
 and what files for it (`web_save`, a browser screenshot's `save_as`, the MCP's filed answers), refuse a path under
 `.agents/`, in any case or through `..`, in both modes, and a moved project's checkpoint keeps the baseline's `.agents/`
 and never carries a run's.

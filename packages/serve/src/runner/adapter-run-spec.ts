@@ -49,7 +49,7 @@ import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
 import { type LearnedAction, learnedAskShown, LEARNED_WORKFLOW_TOOL, learnedMcpCalls, learnedWorkflowTool } from "../learned-workflow.js";
 import { PORT_PROVIDER, tieredModels, tierProvider } from "../port-models.js";
-import { promptOf, readsFiles } from "../skills.js";
+import { promptOf, readsSkills } from "../skills.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { withoutKindSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
@@ -674,15 +674,15 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // The run's skills and its learning seed, laid in its folder through the run's Workspace now, before its computer
   // exists: on Archil the computer's mount of the folder takes the disk's write delegation, and from then on every write
   // over the disk's file API is refused (409) while the mount holds it, so a lay after the mount fails the run. The lay
-  // reads nothing of the computer: the kind skill is the revision's computer setting's kind. A later claim lays only what
-  // is not there yet (layOwnSkills keeps every folder an earlier claim laid).
+  // reads nothing of the computer: the kind skill is the revision's computer setting's kind. Every claim makes the folder
+  // the revision's again (layOwnSkills): what an earlier claim's computer rewrote, added or linked there is undone.
   // The launch's learning start (none: the run does not learn), decided once at launch.
   const start = learningStartOf(launch);
   // The revision's own skills are laid in the run's .agents/skills/ (main's server start laid them; on the one store the
-  // claim does), from the revision row's texts (the body keeps only each file's SHA-256): each folder not there yet,
-  // never over an earlier claim's. A desktop or a phone (the revision's computer setting, the one computerForClaim
-  // starts) brings its kind's skill, named in the prompt beside the revision's own. The prompt is made from those texts
-  // (a moved project's from its pinned snapshot), never read back from the run's folder.
+  // claim does), from the revision row's texts (the body keeps only each file's SHA-256), exactly: nothing else stays
+  // there. A desktop or a phone (the revision's computer setting, the one computerForClaim starts) brings its kind's
+  // skill, named in the prompt beside the revision's own. The prompt is made from those texts (a moved project's from its
+  // pinned snapshot), never read back from the run's folder, and the run's read answers a path there from them too.
   const skillTexts = movedProject
     ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind)
     : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind });
@@ -753,8 +753,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const bashPolicy = bashPolicyOf(body.toolSettings);
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
-  // earlier claim's holds its acts to what it showed.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
   // files, for the same reason.
@@ -1014,7 +1014,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
-  const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsFiles(granted) });
+  const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
   const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;

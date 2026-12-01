@@ -49,7 +49,8 @@ test("a later claim hands pi the revision's skill, whatever the run folder's .ag
   assert.ok(system.includes("ORIGINAL-FROM-THE-REVISION"), "the revision's text");
   assert.ok(!system.includes("EDITED-BY-THE-MODEL"), "never the run folder's rewrite");
   assert.ok(!system.includes("EXTRA-FROM-THE-RUN-FOLDER") && !system.includes("A skill the model added"), "nor a skill the run added");
-  assert.equal(readFileSync(join(workFolder, ".agents", "skills", "cite", "SKILL.md"), "utf8"), EDITED, "the folder's copy is left as it was: the lay is add-only");
+  assert.equal(readFileSync(join(workFolder, ".agents", "skills", "cite", "SKILL.md"), "utf8"), ORIGINAL, "the folder's rewrite is replaced: the lay makes the folder the revision's exactly");
+  assert.equal(existsSync(join(workFolder, ".agents", "skills", "extra")), false, "and the skill the run added is gone");
 });
 
 test("a later claim names the revision's skill to a pi that reads its skills on demand", async (t) => {

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { skillProblems } from "@parcha/agentrun-harness-claude";
-import { ON_DEMAND, promptOf, readsFiles, skillsOf, splitSkills, systemOf } from "../dist/skills.js";
+import { ON_DEMAND, promptOf, readsFiles, readsSkills, skillsOf, splitSkills, systemOf } from "../dist/skills.js";
 
 const CANARY = `not-a-secret-canary-${process.pid}`;
 
@@ -140,6 +140,14 @@ test("a run reads its files when it has the read or the bash tool", () => {
   assert.equal(readsFiles(["web_fetch", "bash"]), true);
   assert.equal(readsFiles(["web_fetch", "write"]), false);
   assert.equal(readsFiles([]), false);
+});
+
+test("a run reads its skills on demand only with the read tool, whose answers under .agents/skills/ come from the claim's skills; bash alone would cat the folder", () => {
+  assert.equal(readsSkills(["read"]), true);
+  assert.equal(readsSkills(["bash", "read"]), true);
+  assert.equal(readsSkills(["web_fetch", "bash"]), false);
+  assert.equal(readsSkills([]), false);
+  assert.match(ON_DEMAND, /with the read tool/);
 });
 
 test("on demand: a skill's description is read whole as YAML folds it: a plain one that wraps onto indented lines, and one written entirely on the next indented line", () => {

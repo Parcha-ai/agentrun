@@ -65,6 +65,8 @@ import { ownDiskWords } from "./own-disk.js";
 import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } from "./paths.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
 import { type ClaimBrowser, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
+import { readingSkills } from "./revision-skills.js";
+import type { SkillTexts } from "../skills.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
 /**
@@ -186,25 +188,31 @@ const AGENTS_REFUSED = `refused: ${AGENTS_WORDS}`;
 /** `workspace` with every write, append, make and remove under AGENTS_DIR refused in words: what every writer a run
  *  steers writes through (read, write and edit, the kernel's hands, and the host tools' and the MCP's filing: RunHands'
  *  `workspace` and `filed`), so none of them changes a skill. Its attach is shut the same way. A link on the way is
- *  already refused by the Workspace itself; the run's shell is not held by this. */
-export function agentsShut(workspace: Workspace): Workspace {
+ *  already refused by the Workspace itself; the run's shell is not held by this.
+ *
+ *  With the claim's `skills` (layOwnSkills'), every read under .agents/skills/ (read, stat, list, grep: pi's read and
+ *  edit, the hands) is answered from them, never from the folder, which the run's computer can rewrite mid-claim
+ *  (revision-skills.ts readingSkills). Without them (a project's settlement, which reads no skill), reads are the
+ *  folder's. */
+export function agentsShut(workspace: Workspace, skills?: SkillTexts): Workspace {
   const refused = (path: string): Promise<never> => Promise.reject(new WorkspaceError("REFUSED", AGENTS_REFUSED, { path, words: AGENTS_WORDS }));
   const writeNew = workspace.writeNew?.bind(workspace);
   const syncStore = workspace.syncStore?.bind(workspace);
+  const reads: Pick<Workspace, "read" | "stat" | "list" | "grep"> = skills ? readingSkills(workspace, skills) : workspace;
   return narrowing({
-    read: (path, range) => workspace.read(path, range),
+    read: (path, range) => reads.read(path, range),
     write: (path, data) => (underAgents(path) ? refused(path) : workspace.write(path, data)),
     ...(writeNew ? { writeNew: (path: string, data: Uint8Array | string) => (underAgents(path) ? refused(path) : writeNew(path, data)) } : {}),
     append: (path, data) => (underAgents(path) ? refused(path) : workspace.append(path, data)),
-    stat: (path) => workspace.stat(path),
-    list: (dir) => workspace.list(dir),
+    stat: (path) => reads.stat(path),
+    list: (dir) => reads.list(dir),
     mkdir: (dir) => (underAgents(dir) ? refused(dir) : workspace.mkdir(dir)),
-    grep: (pattern, options) => workspace.grep(pattern, options),
+    grep: (pattern, options) => reads.grep(pattern, options),
     remove: (path, options) => (underAgents(path) ? refused(path) : workspace.remove(path, options)),
     exec: (argv, options) => workspace.exec(argv, options),
     process: workspace.process,
     mountSpec: () => workspace.mountSpec(),
-    attach: async (computer, check) => agentsShut(await workspace.attach(computer, check)),
+    attach: async (computer, check) => agentsShut(await workspace.attach(computer, check), skills),
     ...(syncStore ? { syncStore } : {}),
   }, workspace);
 }
@@ -256,8 +264,10 @@ export type RunHands = {
  *  scratch folder), taken as the folder. `hold`: a person's hold on the computer (its take-over), given a desktop's or a
  *  phone's ports and answering them wrapped, so a call made while the person holds it waits, and an action then is
  *  refused; never the shell's, the files' or a browser's (its take-over is pi-browser's own). `replaced`: the computer
- *  replaced an earlier claim's (ClaimComputer.replaced), so a desktop's or a phone's act is held to what it showed. */
-export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal }): Promise<RunHands> {
+ *  replaced an earlier claim's (ClaimComputer.replaced), so a desktop's or a phone's act is held to what it showed.
+ *  `skills`: the claim's skill files (layOwnSkills'), from which the run's reads under .agents/skills/ are answered
+ *  (agentsShut). */
+export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts }): Promise<RunHands> {
   // The folder's own path on this machine, Mode 1's bind. A Mode 2 folder (Archil) has none, and asking its mount would
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
   const spec = options.mode === 1 ? await workspace.mountSpec() : undefined;
@@ -283,8 +293,8 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const prelude = policyPrelude(options.bashPolicy);
   // And on Archil's serverless exec, no network for the shell's commands.
   const network = options.bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
-  // What the run's tools write through: never under .agents/ (agentsShut).
-  const tooled = agentsShut(attached);
+  // What the run's tools write through: never under .agents/, and read there from the claim's skills (agentsShut).
+  const tooled = agentsShut(attached, options.skills);
   const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const read = mounted === undefined ? tools.read! : readAnywhereInComputer(tools.read!, attached, names, env);
@@ -296,7 +306,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   return {
     workspace: tooled,
     // Mode 1's filing goes to the run's folder here, never through the computer's mount of it.
-    filed: options.mode === 2 ? tooled : agentsShut(workspace),
+    filed: options.mode === 2 ? tooled : agentsShut(workspace, options.skills),
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
     // attached, or the run has no shell. The kind's ports beside them.
     hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
@@ -462,7 +472,7 @@ async function stillSaid(sweep: (() => boolean | Promise<boolean>) | undefined):
  * their executors to the run. A browser computer brings none of the registry's: the run's browser tool (tools.ts,
  * pi-browser's durable extension) drives it.
  */
-export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal }): Promise<RunTools> {
+export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
   const registry = createRegistry({ maxExecS: run.maxExecS, shell: run.shell, kinds: run.kinds, groups: run.groups, executors: run.executors });
   const brought: ReadonlySet<string> = new Set(COMPUTER_TOOLS);

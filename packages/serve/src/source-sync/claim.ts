@@ -4,7 +4,6 @@ import type { SourceSnapshot } from "../native/source-snapshot-types.js";
 import type { RunLaunch } from "../run-launch.js";
 import type { SkillTexts } from "../skills.js";
 import type { RevisionRow, RunRow, Store } from "../store/store.js";
-import { kindSkillOf } from "../workspace/kind-skills.js";
 import { layOwnSkills, RUN_SKILLS_DIR } from "../workspace/revision-skills.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { verifySourceProject } from "./projects.js";
@@ -22,18 +21,17 @@ export async function verifyPlacedProject(store: Store, run: RunRow, revision: R
   return true;
 }
 
-/** A moved project's skills at a claim, by path under .agents/skills/: each SKILL.md its pinned snapshot seeds there,
- * read from the immutable, digest-checked snapshot store, never from the run's folder, which the run's computer can
- * write. A moved run reads its skills on demand, so its prompt names each by its SKILL.md alone. The host's
- * computer-kind guidance is laid add-only beside them and held with them, unless an authored skill took that name. */
+/** A moved project's skills at a claim, by path under .agents/skills/: each file its pinned snapshot seeds there, as its
+ * bytes, read from the immutable, digest-checked snapshot store, never from the run's folder, which the run's computer
+ * can write. They are laid there again exactly at every claim (layOwnSkills), with the host's computer-kind guidance
+ * beside them unless an authored skill took that name, and the run's read answers a path there from them. A moved run
+ * reads its skills on demand, so its prompt names each by its SKILL.md alone. */
 export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, work: Workspace, options: SourceWorkspaceOptions, computer?: string): Promise<SkillTexts> {
   const reader = await sourceSnapshotReader(store, run.agentId, options);
   let snapshot: SourceSnapshot;
   try { snapshot = await readSourceSnapshot(reader.workspace, launch.sourceProject!.digest); } finally { await reader.end(); }
   const root = `${RUN_SKILLS_DIR}/`;
-  const files = seedEntries(snapshot).filter(entry => entry.type === "file" && entry.path.startsWith(root) && entry.path.endsWith("/SKILL.md"))
-    .map(entry => [entry.path.slice(root.length), Buffer.from(snapshot.blobs[entry.sha256!]!, "base64").toString("utf8")] as const);
-  const kind = kindSkillOf(computer), authoredNames = new Set(files.map(([path]) => path.split("/")[0]));
-  const laid = kind && !authoredNames.has(kind.name) ? await layOwnSkills(work, {}, { computer }) : {};
-  return { ...Object.fromEntries(files), ...laid };
+  const files = seedEntries(snapshot).filter(entry => entry.type === "file" && entry.path.startsWith(root))
+    .map(entry => [entry.path.slice(root.length), Buffer.from(snapshot.blobs[entry.sha256!]!, "base64")] as const);
+  return layOwnSkills(work, Object.fromEntries(files), { computer });
 }

@@ -103,9 +103,12 @@ export const AGENTS_DIR = ".agents";
 /** Whether the relative path `path` is AGENTS_DIR or under it, as a filesystem that folds case or Unicode
  *  compatibility forms, or drops trailing dots and spaces (".AGENTS", ".agents."), would resolve it. */
 export function underAgents(path: string): boolean {
-  const first = path.split("/")[0] ?? "";
-  return first.normalize("NFKC").toUpperCase().toLowerCase().replace(/[. ]+$/, "") === AGENTS_DIR;
+  return foldedName(path.split("/")[0] ?? "") === AGENTS_DIR;
 }
+
+/** A path segment as a filesystem that folds case or Unicode compatibility forms, or drops trailing dots and spaces,
+ *  would resolve it: ".AGENTS." and ".agents" are one name. */
+export const foldedName = (segment: string): string => segment.normalize("NFKC").toUpperCase().toLowerCase().replace(/[. ]+$/, "");
 
 /**
  * `text` with the folder's absolute names taken out: `<work>/notes/a.md` reads `notes/a.md`, the folder itself `.`, a
