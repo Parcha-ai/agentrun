@@ -36,7 +36,7 @@ export const SKILL_BYTES = 1024 * 1024;
 
 /** The skills, checked, as every adapter that takes a host's skills checks them when it is made: each a name, a
  *  `SKILL.md` whose front matter has that name and a description, and files at plain relative paths no two of which differ
- *  only in case and none but the top one named SKILL.md in any case, 1 MiB in all; or the problems. What one harness would refuse or rename (the Claude Agent CLI, Codex) is refused here for all of them. */
+ *  only in case, with no name ending in a dot and none but the top one named SKILL.md in any case, 1 MiB in all; or the problems. What one harness would refuse or rename (the Claude Agent CLI, Codex) is refused here for all of them. */
 export function skillProblems(skills: readonly HostSkill[]): string[] {
   const problems: string[] = [];
   const seen = new Set<string>();
@@ -72,6 +72,8 @@ export function skillProblems(skills: readonly HostSkill[]): string[] {
     }
     for (const [path, text] of Object.entries(files)) {
       if (!SKILL_PATH.test(path) || path.split("/").some((part) => part === "." || part === "..")) problems.push(`the skill ${name}'s file ${JSON.stringify(path.slice(0, 80))} is not a plain relative path`);
+      // Windows drops the dots at the end of a name when a path is opened without the \\?\ prefix: SKILL.md. is SKILL.md.
+      else if (path.split("/").some((part) => part.endsWith("."))) problems.push(`the skill ${name}'s file ${JSON.stringify(path.slice(0, 80))} has a file or folder name ending in ".", which Windows drops, so it can name another file there`);
       if (typeof text !== "string") problems.push(`the skill ${name}'s file ${path} is not text`);
       else bytes += Buffer.byteLength(text);
     }
