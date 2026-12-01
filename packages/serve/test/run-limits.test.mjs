@@ -2,9 +2,14 @@
 // raise), its sum against the cap, a raise that only raises, and the budgets a run stands under after its raises.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { capOfBody, limitsBody, limitsIssues, limitsNowOf, limitsSumUsd, raisedLimits, runLimitsOf } from "../dist/run-limits.js";
+import { budgetProviders } from "../dist/prices.js";
+import { capOfBody, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
 
 const fields = (issues) => issues.map((issue) => [issue.field, issue.reason]);
+// The providers a server prices, as their charges name them: an allowance names one of them, letter for letter.
+const KNOWN = () => new Set(["daytona", "e2b", "anthropic"]);
+const limitsIssues = (body, at) => issuesOf(body, KNOWN, at);
+const raisedLimits = (from, body) => raisedOf(from, body, KNOWN);
 const GOOD = { time_usd: 1, other_usd: 2, allowances: [{ provider: "daytona", usd: 0.5 }, { provider: "anthropic", usd: 1.5 }] };
 
 test("budgets that add up to the cap pass, read back as given; without max_cost_usd the cap is their sum", () => {
@@ -67,8 +72,26 @@ test("each refusal of a run's budgets names its field, in the input_invalid voca
   const [sum] = limitsIssues({ limits: GOOD, max_cost_usd: 6 });
   assert.match(sum.message, /\$5 .*\$6:/);
   assert.match(sum.fix, /max_cost_usd 5/);
-  // Any provider's name is taken: a model's provider as a computer's.
-  assert.deepEqual(limitsIssues({ limits: { time_usd: 0, other_usd: 0, allowances: [{ provider: "some-new-provider", usd: 1 }] } }), []);
+});
+
+test("an allowance names a provider this server prices, as its charges name it: another name, or another case, is refused", () => {
+  const wrongCase = limitsIssues({ limits: { time_usd: 0, other_usd: 1, allowances: [{ provider: "anthropic", usd: 1 }, { provider: "Daytona", usd: 1 }] } });
+  assert.deepEqual(fields(wrongCase), [["limits.allowances[1].provider", "not_an_option"]]);
+  assert.match(wrongCase[0].message, /Daytona/);
+  assert.match(wrongCase[0].fix, /"daytona"/, "the fix names the provider as its charges name it");
+  const unknown = limitsIssues({ limits: { time_usd: 0, other_usd: 0, allowances: [{ provider: "some-new-provider", usd: 1 }] } }, "target.limits");
+  assert.deepEqual(fields(unknown), [["target.limits.allowances[0].provider", "not_an_option"]]);
+  assert.match(unknown[0].message, /anthropic, daytona, e2b/, "the message lists the providers it may name");
+  // A raise is held to the same names.
+  assert.deepEqual(fields(raisedLimits(runLimitsOf(GOOD), { limits: { allowances: [{ provider: "E2B", usd: 1 }] } }).issues), [["limits.allowances[0].provider", "not_an_option"]]);
+  // The list is read only when an allowance names a provider.
+  assert.deepEqual(issuesOf({ limits: { time_usd: 1, other_usd: 1 } }, () => assert.fail("read")), []);
+});
+
+test("the providers an allowance may name: each GET /settings/prices lists, and each model provider whose key this server takes", () => {
+  const known = budgetProviders({ AGENTRUN_BROWSER_USD_PER_HOUR_NEWBROWSER: "1" });
+  for (const provider of ["daytona", "e2b", "modal", "browserbase", "kernel", "newbrowser", "anthropic", "openai", "openrouter"]) assert.ok(known.has(provider), provider);
+  for (const provider of ["Daytona", "ANTHROPIC", "chatgpt", "claude-login", ""]) assert.ok(!known.has(provider), provider);
 });
 
 test("a raise of a run's budgets: every figure may rise and none may fall; one left out keeps its own; a new provider is added; the cap is the new sum", () => {

@@ -54,6 +54,9 @@ test("a run body's limits are refused, nothing started, when they do not split i
     [{ limits: { ...LIMITS, allowances: [{ provider: "", usd: 1 }] } }, [["limits.allowances[0].provider", "invalid"]]],
     [{ limits: { ...LIMITS, allowances: [{ provider: "daytona", usd: 0 }] } }, [["limits.allowances[0].usd", "invalid"]]],
     [{ limits: { ...LIMITS, time_usd: -1 } }, [["limits.time_usd", "invalid"]]],
+    // A provider as its charges name it, letter for letter: "Anthropic" is no provider here.
+    [{ limits: { ...LIMITS, allowances: [{ provider: "daytona", usd: 0.25 }, { provider: "Anthropic", usd: 0.25 }] } }, [["limits.allowances[1].provider", "not_an_option"]]],
+    [{ limits: { ...LIMITS, allowances: [{ provider: "nobody", usd: 0.5 }] } }, [["limits.allowances[0].provider", "not_an_option"]]],
   ];
   for (const [extra, expected] of cases) {
     const answer = await api("POST", "/agents/refused/runs", { input: { content: "hi" }, ...extra });
@@ -81,6 +84,8 @@ test("a trigger's target takes limits: its runs start with them, capped at their
   const { max_cost_usd: _, ...target } = schedule("nightly", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }).target;
   const bad = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600 }), target: { ...target, limits: { ...LIMITS, cash_usd: 1 } } });
   assert.deepEqual([bad.status, ...fields(bad)], [422, ["target.limits.cash_usd", "not_allowed"]], JSON.stringify(bad.body));
+  const cased = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600 }), target: { ...target, limits: { ...LIMITS, allowances: [{ provider: "Daytona", usd: 0.5 }] } } });
+  assert.deepEqual([cased.status, ...fields(cased)], [422, ["target.limits.allowances[0].provider", "not_an_option"]], JSON.stringify(cased.body));
   const off = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600 }), target: { ...target, limits: LIMITS, max_cost_usd: 1 } });
   assert.deepEqual([off.status, ...fields(off)], [422, ["target.limits", "invalid"]], JSON.stringify(off.body));
   const created = await api("POST", "/triggers", { ...schedule("nightly", { every_s: 600, start_at: "2026-06-01T00:10:00Z" }), target: { ...target, limits: LIMITS } });
@@ -131,6 +136,7 @@ test("PATCH refuses a raise that lowers a budget, a cap beside budgets that is n
     [{ limits: { other_usd: 1 }, max_cost_usd: 2 }, [["max_cost_usd", "invalid"]]],
     [{ limits: { other_usd: 1, cash_usd: 1 } }, [["limits.cash_usd", "not_allowed"]]],
     [{ limits: { allowances: [{ provider: "e2b", usd: 1 }, { provider: "e2b", usd: 2 }] } }, [["limits.allowances[1].provider", "duplicate"]]],
+    [{ limits: { allowances: [{ provider: "E2B", usd: 1 }] } }, [["limits.allowances[0].provider", "not_an_option"]]],
     [{ max_cost_usd: 2 }, [["max_cost_usd", "not_allowed"]]],
     [{ limits: {} }, [["limits", "invalid"]]],
   ];
