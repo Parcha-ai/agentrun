@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { tmpdir } from "node:os";
@@ -614,8 +614,11 @@ for (const harness of ["codex", "claude-agent"]) test(`a moved ${harness} claim 
 });
 
 // The lay writes a file whose bytes differ afresh, and makes a folder that is not there: each gets the pinned snapshot's
-// mode again, so an authored script the computer rewrote between claims is executable at the next claim, and runs.
-for (const box of ["rewrote the script", "put a file where the script's folder was"]) test(`a moved claim after the computer ${box}: the script is the snapshot's bytes and executable again, its folder the snapshot's mode`, async t => {
+// mode again, so an authored script the computer rewrote between claims is executable at the next claim, and runs. A
+// link the computer left at the script or at its folder, pointing outside the run's folder, is replaced, and the file
+// it pointed at keeps its mode.
+const BOX_CHANGES = ["rewrote the script", "put a file where the script's folder was", "put a link at the script to a file outside the run's folder", "put a link at the script's folder to a folder outside the run's folder"];
+for (const box of BOX_CHANGES) test(`a moved claim after the computer ${box}: the script is the snapshot's bytes and executable again, its folder the snapshot's mode`, async t => {
   const authored = "---\nname: check\ndescription: Run the authored script.\n---\nRun scripts/check.sh.\n";
   const snapshot = await checkSnapshot(authored, [["skills/source/check/scripts", 0o750]]);
   const binding = { id: "a".repeat(64), snapshot: snapshot.digest, project: snapshot.digest, configuration: "c".repeat(64) };
@@ -634,17 +637,43 @@ for (const box of ["rewrote the script", "put a file where the script's folder w
       const skill = join(runFolder(data, "agent-1", RUN), ".agents", "skills", "check");
       mkdirSync(join(skill, "assets"), { recursive: true });
       writeFileSync(join(skill, "SKILL.md"), authored); writeFileSync(join(skill, "assets", "reference.bin"), Buffer.from([0, 255, 128]));
-      if (box === "rewrote the script") {
+      const outside = join(data, "outside"); mkdirSync(outside);
+      writeFileSync(join(outside, "check.sh"), OUTSIDE); chmodSync(join(outside, "check.sh"), 0o600);
+      if (box === BOX_CHANGES[0]) {
         mkdirSync(join(skill, "scripts")); chmodSync(join(skill, "scripts"), 0o750);
         writeFileSync(join(skill, "scripts", "check.sh"), "#!/bin/sh\nprintf EDITED-BY-THE-BOX\n", { mode: 0o755 });
-      } else writeFileSync(join(skill, "scripts"), "not a folder\n");
+      } else if (box === BOX_CHANGES[1]) writeFileSync(join(skill, "scripts"), "not a folder\n");
+      else if (box === BOX_CHANGES[2]) { mkdirSync(join(skill, "scripts")); symlinkSync(join(outside, "check.sh"), join(skill, "scripts", "check.sh")); }
+      else symlinkSync(outside, join(skill, "scripts"));
     } });
   const skill = join(runFolder(dir, "agent-1", RUN), ".agents", "skills", "check");
   const script = join(skill, "scripts", "check.sh");
+  assert.equal(lstatSync(join(skill, "scripts")).isDirectory() && lstatSync(script).isFile(), true, "a folder and a file, no link");
   assert.equal(readFileSync(script, "utf8"), "#!/bin/sh\nprintf checked\n", "the snapshot's bytes");
   assert.equal(statSync(script).mode & 0o777, 0o755, "the snapshot's mode: executable");
   assert.equal(statSync(join(skill, "scripts")).mode & 0o777, 0o750, "its folder the snapshot's mode");
   assert.equal(execFileSync(script, { encoding: "utf8" }), "checked", "and it runs");
+  assert.equal(readFileSync(join(dir, "outside", "check.sh"), "utf8"), OUTSIDE, "the file outside the run's folder is as it was");
+  assert.equal(statSync(join(dir, "outside", "check.sh")).mode & 0o777, 0o600, "and keeps its mode");
+});
+const OUTSIDE = "outside the run's folder\n";
+
+// The window between the lay and the modes: a link the computer swaps in at the script, or at its folder, after the lay
+// wrote them. Each mode is set through a handle opened through no link (beneath.ts openBeneath), never by path, so the
+// set is refused and the file outside the run's folder keeps its mode.
+for (const at of ["scripts/check.sh", "scripts"]) test(`a moved skill's mode set after the computer swapped a link in at ${at} is refused, and what the link points at keeps its mode`, async t => {
+  const { runModes } = await import("../dist/source-sync/workspace.js");
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-modes-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const outside = join(data, "outside"); mkdirSync(outside);
+  writeFileSync(join(outside, "check.sh"), OUTSIDE); chmodSync(join(outside, "check.sh"), 0o600); chmodSync(outside, 0o700);
+  const scripts = join(runFolder(data, "agent-1", RUN), ".agents", "skills", "check", "scripts");
+  if (at === "scripts") { mkdirSync(dirname(scripts), { recursive: true }); symlinkSync(outside, scripts); }
+  else { mkdirSync(scripts, { recursive: true }); symlinkSync(join(outside, "check.sh"), join(scripts, "check.sh")); }
+  const set = runModes("local", { data, sealKey: undefined }, "agent-1", RUN);
+  await assert.rejects(set(undefined, [{ path: ".agents/skills/check/scripts/check.sh", type: "file", mode: 0o755 }, { path: ".agents/skills/check/scripts", type: "directory", mode: 0o750 }]), (error) => error.code === "ELOOP");
+  assert.equal(statSync(join(outside, "check.sh")).mode & 0o777, 0o600, "the file outside keeps its mode");
+  assert.equal(statSync(outside).mode & 0o777, 0o700, "and its folder its own");
 });
 
 // M0 and M1 are the red team's (r2c-moved.test.mjs), kept as they broke d74bdce: a moved claude-agent run on the
