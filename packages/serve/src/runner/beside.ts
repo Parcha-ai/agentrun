@@ -97,7 +97,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // `serverFacts`: what the server beside it knows of whom it serves now (Serve.serverFacts, its own options and what it
   // is bound to); with this runner's own AGENTRUN_SERVE_HARNESSES, they decide the harnesses its claims take, and none
   // given counts as serving others (harness-allow.ts, harness-loops.ts refuseHarnessOff). Where they say it serves
-  // others, and where none were given, claude-agent's CLI is handed no skill (claude-skills-off.ts).
+  // others, and where none were given, claude-agent's skills are handed no Skill arguments (claude-skill-args.ts).
   const { installForClaim } = await import("../harness-install.js");
   const deps = { env: runs, data: dataDir, journal: (claim: Parameters<typeof store.journal>[0]) => store.journal(claim), store, sealKey: seal.key, routeOf, computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps, ...(mcpLoopback ? { mcpLoopback: true } : {}), ...(mcpOwn ? { mcpOwn } : {}), ...(serverFacts ? { serverFacts } : {}), ...(evalFakes ? { evalFakes } : {}), ...(harnessInstall ? { installForClaim: ((entry, dir, pins, given) => installForClaim(entry, dir, pins, { ...given, install: harnessInstall })) satisfies typeof installForClaim } : {}), log: runnerLog };
   // `ownProcesses`: each run a process of its own (run-child-host.ts), as a user of its own where the image's helper can

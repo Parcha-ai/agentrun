@@ -246,9 +246,8 @@ export interface AdapterSpecDeps {
    *  nothing of its server; its runner's finding, for a run's own process (run-child-deps.ts). Absent, it is a runner
    *  apart that knows nothing: serving others. With the runner's own AGENTRUN_SERVE_HARNESSES (harness-allow.ts), they
    *  decide whether its claim of a run's harness is refused, before any process or folder of the run is made
-   *  (harness-loops.ts refuseHarnessOff). Where they say its server serves others, claude-agent's CLI is handed no skill,
-   *  and a claim of a claude-agent run whose agent carries skills is refused before any folder of the run is made
-   *  (claude-skills-off.ts, cli-run-spec.ts). */
+   *  (harness-loops.ts refuseHarnessOff). Where they say its server serves others, claude-agent's skills are handed no
+   *  arguments from the model's Skill call (claude-skill-args.ts, cli-run-spec.ts). */
   readonly serverFacts?: () => ServesOthersFacts;
   /** A template eval's fakes, by the agent a run is of (template-eval.ts, from its case: EvalFakes). Only the eval's own
    *  runner, in the eval's process, is given it (runner/beside.ts); no environment variable, flag, setting or API field

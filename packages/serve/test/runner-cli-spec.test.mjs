@@ -233,39 +233,27 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
   });
 }
 
-// claude-agent on a server that serves others (claude-skills-off.ts): its CLI is handed no skill, so the skills a run has
-// that are not the agent's own (a desktop's kind skill, the host's) stay in its system prompt, where the CLI reads nothing
-// past AgentRun, and the CLI keeps its Skill tool off; an agent with skills of its own is refused at the claim. On its
-// owner's machine the kind skill is the CLI's own skill, out of the prompt until loaded, as before. A runner told nothing of
-// its server (no serverFacts) counts as one that serves others.
+// claude-agent runs its skills on every server, one that serves others included (its adapter's guards hold them: no settings
+// sources, every hook off, the CLI's own reads of absolute paths denied, a SKILL.md cut to its name and description). The
+// skills a run has that are not the agent's own (a desktop's kind skill) are the CLI's own skills too, out of the prompt
+// until loaded. A runner told nothing of its server (no serverFacts) counts as one that serves others, and runs them the same.
 const CLAUDE_MODEL = { provider: "anthropic", modelId: "claude-haiku-5-5" };
 const CLAUDE_KEY = { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` };
 const DESKTOP = { kind: "desktop", provider: "e2b" };
-for (const [where, given, inlined] of [["serves others", { serverFacts: () => ({ apiOnly: true }) }, true], ["is told nothing of its server", { serverFacts: undefined }, true], ["serves its owner alone", {}, false]]) {
-  test(`a claude-agent run of a desktop agent on a runner whose server ${where}: its kind skill is ${inlined ? "in the system prompt, and the CLI is handed no skill" : "the CLI's own skill, not in the system prompt"}`, async (t) => {
+const WHERE = [["serves others", { serverFacts: () => ({ apiOnly: true }) }], ["has a public URL", { serverFacts: () => ({ publicUrl: "https://agents.example.test" }) }], ["is told nothing of its server", { serverFacts: undefined }], ["serves its owner alone", {}]];
+for (const [where, given] of WHERE) {
+  test(`a claude-agent run of a desktop agent on a runner whose server ${where}: its kind skill is the CLI's own skill, not in the system prompt`, async (t) => {
     const { spec: built } = await specOn(t, "claude-agent", { body: { computer: DESKTOP }, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
     const prompt = built.session.system.join("\n");
-    // In the prompt: listed with its path (the run reads files) or inlined, as for a harness that loads no skills itself.
-    assert.equal(/desktop-computer/.test(prompt), inlined, `the kind skill ${inlined ? "is" : "is not"} in the prompt: ${prompt.slice(0, 600)}`);
+    assert.equal(/desktop-computer/.test(prompt), false, `the kind skill is not in the prompt: ${prompt.slice(0, 600)}`);
   });
-}
 
-for (const [where, given] of [["serves others", { serverFacts: () => ({ publicUrl: "https://agents.example.test" }) }], ["is told nothing of its server", { serverFacts: undefined }]]) {
-  test(`a claude-agent run whose agent has skills of its own, on a runner whose server ${where}, is refused at its claim in the rule's words, before its folder is laid`, async (t) => {
-    const { CLAUDE_SKILLS_OFF } = await import("../dist/claude-skills-off.js");
+  test(`a claude-agent run whose agent has skills of its own, on a runner whose server ${where}, claims and lays its skill`, async (t) => {
     const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
-    let data;
-    await assert.rejects(specOn(t, "claude-agent", { body: { skills: ["probe"] }, skills, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: async (dir) => { data = dir; await linkHarnesses(dir); } }), (error) => error?.message === CLAUDE_SKILLS_OFF);
-    assert.ok(!existsSync(scratchFolder(data, "agent-1", RUN)), "no scratch folder of the run was laid");
+    const { spec: built } = await specOn(t, "claude-agent", { body: { skills: ["probe"] }, skills, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
+    assert.ok(!/<skill name="probe">/.test(built.session.system.join("\n")), "the skill is the CLI's own, not inlined");
   });
 }
-
-test("a claude-agent run whose agent has skills of its own, on a runner whose server serves its owner alone, claims and lays its skill", async (t) => {
-  const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
-  const { spec: built, cwd } = await specOn(t, "claude-agent", { body: { skills: ["probe"] }, skills, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
-  assert.ok(!/<skill name="probe">/.test(built.session.system.join("\n")), "the skill is the CLI's own, not inlined");
-  void cwd;
-});
 
 /** An output schema a CLI run's answer meets: `{ok: true}`. */
 const OK_SCHEMA = { type: "object", additionalProperties: false, required: ["ok"], properties: { ok: { const: true } } };

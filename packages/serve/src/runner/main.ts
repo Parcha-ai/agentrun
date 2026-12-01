@@ -77,9 +77,9 @@ import { listedHarnesses } from "../harness-allow.js";
 const SUPERVISOR_ROLE_ENV = "AGENTRUN_SUPERVISOR_ROLE";
 
 /** Whom a runner in its own process counts its server as serving (serves-others.ts), for the harnesses its claims take
- *  (harness-allow.ts) and claude-agent's skills (claude-skills-off.ts): `env`'s own words (API-only, a public URL), and its
- *  position: apart from the server, with no answer from it, the store URL it holds (this process's secret) and its
- *  supervisor role. Told nothing of whom its server serves, it counts as serving others whatever `env` says. */
+ *  (harness-allow.ts) and claude-agent's Skill arguments (claude-skill-args.ts): `env`'s own words (API-only, a public
+ *  URL), and its position: apart from the server, with no answer from it, the store URL it holds (this process's secret)
+ *  and its supervisor role. Told nothing of whom its server serves, it counts as serving others whatever `env` says. */
 export const runnerFacts = (env: NodeJS.ProcessEnv): ServesOthersFacts => ({ env, storeUrl: secret(STORE_URL_ENV), supervisorRole: env[SUPERVISOR_ROLE_ENV], runner: { placement: "separate" } });
 
 export { RUNNER_RENEW_EVERY_MS } from "./runner.js";
