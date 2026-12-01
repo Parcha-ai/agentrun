@@ -7,16 +7,24 @@
 //    value reads as on), or AGENTRUN_PUBLIC_URL or RENDER_EXTERNAL_URL is set to anything but blank.
 //  - options: a server's own options say so, read where a server object exists in place of the environment: apiOnly,
 //    or a publicUrl that is not blank.
-//  - bind: the address the server listens on is not loopback alone. A name is resolved, and it is loopback only when
-//    every address it resolves to is (127.0.0.0/8, ::1, or an IPv4-mapped 127 address): one that resolves to no address,
-//    fails to resolve, or answers any other address serves others, whatever the name looks like ("localhost" or
-//    "127.example" included). An empty host listens on every interface.
-//  - runner: a runner in a process of its own that can't prove what its server serves. It proves it only with an answer
-//    it reached, verified as its server's, from the server's current start, that says it serves no one; anything less
-//    (no facts at all, as a runner started on a store's URL has) serves others. A runner beside its server, in the
-//    server's process, takes the server's own facts.
+//  - bind: the address the server listens on is not loopback alone. Once it listens, the addresses it is bound to
+//    (server.address()) are read: every one must be loopback, and none known is not. The configured host is read too,
+//    and alone before the listen or for a check with no listener: a name is resolved, and it is loopback only when every address it resolves to
+//    is (127.0.0.0/8, ::1, or an IPv4-mapped 127 address). One that resolves to no address, fails to resolve, or answers
+//    any other address serves others, whatever the name looks like ("localhost" or "127.example" included). An empty host
+//    listens on every interface.
+//  - callers: more than one person or app reaches it. It takes more than one API token, or has an API key made in the
+//    console, or keeps its store in Postgres (a held AGENTRUN_STORE_URL: a store other servers and runners share, never
+//    the SQLite one in its own data directory).
+//  - runner: the deciding runner is not in its server's process. A runner started by a supervisor as its runner
+//    (AGENTRUN_SUPERVISOR_ROLE=runner) is not, nor is one in a process of its own, which proves what its server serves
+//    only with an answer it reached, verified as its server's, from the server's current start, that says it serves no
+//    one; anything less (no facts at all, as a runner started on a store's URL has) serves others. A runner beside its
+//    server, in the server's process, takes the server's own facts. Its environment alone never proves it: a hosted
+//    runner's names no API-only and no public URL.
 //
-// This module imports nothing of the server's, so a branch can carry it byte for byte.
+// It is a pure function of what it is given: it reads no store, and writes none. This module imports nothing of the
+// server's, so a branch can carry it byte for byte.
 import { promises as dns } from "node:dns";
 import { BlockList, isIP } from "node:net";
 
@@ -36,6 +44,16 @@ export type ServesOthersFacts = {
   readonly apiOnly?: boolean;
   readonly publicUrl?: string;
   readonly host?: string;
+  /** The addresses a listening server is bound to (server.address()): each must be loopback, beside `host`'s rule. */
+  readonly bound?: readonly string[];
+  /** How many API tokens the server takes. */
+  readonly tokens?: number;
+  /** How many live API keys were made in its console. */
+  readonly apiKeys?: number;
+  /** The store URL the process holds (the AGENTRUN_STORE_URL secret): not blank, its store is shared. */
+  readonly storeUrl?: string;
+  /** The process's AGENTRUN_SUPERVISOR_ROLE: `runner` is a supervisor's runner, apart from its server. */
+  readonly supervisorRole?: string;
   readonly runner?: RunnerFacts;
   /** The resolver for a name `host`: the system's (dns.lookup, all addresses) unless given. */
   readonly lookup?: Lookup;
@@ -90,11 +108,22 @@ export function runnerUnproven(runner: RunnerFacts): boolean {
   return !(server?.reach === "ok" && server.verified === true && server.fresh === true && server.servesOthers === false);
 }
 
+/** The bind leg on a listening server: whether every address it is bound to is loopback (none is not). */
+export const loopbackBound = (bound: readonly string[]): boolean => bound.length > 0 && bound.every(loopbackAddress);
+
+/** The callers leg alone: whether more than one person or app reaches the server (the module's head). */
+export function manyCallers(facts: Pick<ServesOthersFacts, "tokens" | "apiKeys" | "storeUrl">): boolean {
+  return (facts.tokens ?? 0) > 1 || (facts.apiKeys ?? 0) > 0 || (facts.storeUrl?.trim() ?? "") !== "";
+}
+
 /** Whether the server the deciding process belongs to serves others: the union of the legs its facts give (the module's
  *  head). Facts it does not give add nothing; a call with none answers false. */
 export async function servesOthers(facts: ServesOthersFacts): Promise<boolean> {
   if (facts.env !== undefined && servesOthersByEnv(facts.env)) return true;
   if (facts.apiOnly === true || (facts.publicUrl?.trim() ?? "") !== "") return true;
+  if (manyCallers(facts)) return true;
+  if (facts.supervisorRole?.trim().toLowerCase() === "runner") return true;
   if (facts.runner !== undefined && runnerUnproven(facts.runner)) return true;
+  if (facts.bound !== undefined && !loopbackBound(facts.bound)) return true;
   return facts.host !== undefined && !(await loopbackBind(facts.host, facts.lookup));
 }

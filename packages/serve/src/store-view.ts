@@ -18,6 +18,7 @@ import { CAPACITY_REASON, capacityEndMessage } from "./computer-capacity.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
+import { HARNESS_NOT_ALLOWED, notAllowedEndMessage } from "./harness-allow.js";
 import { cutAnswerEnd, OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
@@ -215,6 +216,9 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   // A run still queued when every runner here refused to claim (runner/presence.ts refusedEnd): runner_refused.
   const refused = refusedEndMessage(summary);
   if (refused !== undefined) return { code: RUNNER_REFUSED_CODE, message: refused, retryable: false };
+  // A claim its runner refused for a harness it does not offer (harness-allow.ts notAllowedEnd): harness_not_allowed.
+  const notAllowed = notAllowedEndMessage(summary);
+  if (notAllowed !== undefined) return { code: HARNESS_NOT_ALLOWED, message: notAllowed, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };
   // An answer cut at the model's output limit, as the run's end kept it (EndData.stop): `details.reason` output_limit.
   return { code: "run_failed", message: summary ?? "The run failed.", retryable: false, ...(stop === OUTPUT_LIMIT ? { details: { reason: OUTPUT_LIMIT } } : {}) };

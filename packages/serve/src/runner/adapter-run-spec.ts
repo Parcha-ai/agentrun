@@ -239,12 +239,13 @@ export interface AdapterSpecDeps {
    *  the server kept in the store at its last start (mcp-private-hosts.ts serverOwn), so a server on any port stays
    *  refused. Read only when mcpLoopback is set. */
   readonly mcpOwnOf?: () => Promise<readonly string[]>;
-  /** What this runner knows of whom its server serves (serves-others.ts): the server's own options, for a runner beside
-   *  it in its process (runner/beside.ts); its own environment and its placement apart, for one in a process of its own
-   *  (runner/main.ts runnerLoop), which proves nothing of its server. Absent, it is a runner apart that knows nothing:
-   *  serving others. Where they say its server serves others, its claim of an OpenCode run is refused before any process
-   *  or folder of the run is made (harness-loops.ts refuseHarnessOff, opencode-off.ts openCodeRefusal). */
-  readonly serverFacts?: ServesOthersFacts;
+  /** What this runner knows of whom its server serves (serves-others.ts), read at each claim: the server's own facts as
+   *  they are now, for a runner beside it in its process (runner/beside.ts); its own position apart (a process of its own,
+   *  its held store URL, its supervisor role), for one in a process of its own (runner/main.ts runnerLoop), which proves
+   *  nothing of its server. Absent, it is a runner apart that knows nothing: serving others. With the runner's own
+   *  AGENTRUN_SERVE_HARNESSES (harness-allow.ts), they decide whether its claim of a run's harness is refused, before any
+   *  process or folder of the run is made (harness-loops.ts refuseHarnessOff). */
+  readonly serverFacts?: () => ServesOthersFacts;
   /** A template eval's fakes, by the agent a run is of (template-eval.ts, from its case: EvalFakes). Only the eval's own
    *  runner, in the eval's process, is given it (runner/beside.ts); no environment variable, flag, setting or API field
    *  maps onto it. Absent, or undefined for a run: none. */

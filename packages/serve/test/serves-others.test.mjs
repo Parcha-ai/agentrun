@@ -1,7 +1,9 @@
 // Whether a server serves others is one rule (serves-others.ts), the union of its legs: the environment of the process
 // deciding (API-only on or unreadable, a public URL), a server's own options (API-only, a public URL), a listener that is
 // not loopback alone (decided on the addresses its name resolves to, every one of them loopback, never on how the name
-// looks), and a runner in a process of its own that can't prove what its server serves. Every row of the attack table
+// looks, and on the addresses it is bound to), more callers than its owner (two API tokens, a console API key, a store at
+// a URL), a process started in the runner role, and a runner in a process of its own that can't prove what its server
+// serves. Every row of the attack table
 // (fixtures/serves-others-cases.mjs) answers as it expects. The server's own loopback checks read that rule's bind leg:
 // a listener on a name that resolves past loopback, or on one that only looks like 127.x, gets no open setup and no
 // secret write from the console, as any listener past loopback gets none.
@@ -92,6 +94,42 @@ test("the runner leg: a runner apart serves others unless its server's answer wa
   assert.equal(await mod.servesOthers({ env: { AGENTRUN_API_ONLY: "1" }, runner: { placement: "separate", server: proven } }), true, "its own env wins");
   assert.equal(await mod.servesOthers({ host: "127.0.0.1", runner: { placement: "beside" } }), false, "beside a loopback server"); // key-gate: loopback-rule the loopback server the runner is beside
   assert.equal(await mod.servesOthers({ host: "0.0.0.0", runner: { placement: "beside" } }), true, "beside a server on every interface");
+});
+
+test("the callers leg: more than one API token, any console API key, or a store at a URL (Postgres) is a server used by others", async () => {
+  const mod = await servesOthersModule();
+  assert.ok(mod, "serves-others.js exists");
+  for (const [facts, expect] of [
+    [{ tokens: 0 }, false],
+    [{ tokens: 1 }, false],
+    [{ tokens: 2 }, true],
+    [{ apiKeys: 0 }, false],
+    [{ apiKeys: 1 }, true],
+    [{ storeUrl: "" }, false],
+    [{ storeUrl: "  " }, false],
+    [{ storeUrl: "postgres://db.invalid:5432/agentrun" }, true],
+  ]) {
+    assert.equal(mod.manyCallers(facts), expect, JSON.stringify(facts));
+    assert.equal(await mod.servesOthers({ host: "127.0.0.1", ...facts }), expect, `on loopback: ${JSON.stringify(facts)}`); // key-gate: loopback-rule the loopback server the callers leg overrides
+  }
+});
+
+test("the runner role: a process its supervisor started as a runner serves others, beside a loopback server or not", async () => {
+  const mod = await servesOthersModule();
+  assert.ok(mod, "serves-others.js exists");
+  for (const role of ["runner", " Runner "]) assert.equal(await mod.servesOthers({ host: "127.0.0.1", supervisorRole: role, runner: { placement: "beside" } }), true, JSON.stringify(role)); // key-gate: loopback-rule the loopback server the role overrides
+  for (const role of [undefined, "", "server"]) assert.equal(await mod.servesOthers({ host: "127.0.0.1", supervisorRole: role, runner: { placement: "beside" } }), false, JSON.stringify(role)); // key-gate: loopback-rule the loopback server the role overrides
+});
+
+test("the bound leg: every address the listener is bound to is loopback, else it serves others, whatever its host resolved to", async () => {
+  const mod = await servesOthersModule();
+  assert.ok(mod, "serves-others.js exists");
+  for (const bound of [["127.0.0.1"], ["::1"], ["::ffff:127.0.0.1"], ["127.0.0.1", "::1"]]) assert.equal(mod.loopbackBound(bound), true, JSON.stringify(bound)); // key-gate: loopback-rule the loopback binds the rule admits
+  for (const bound of [[], ["0.0.0.0"], ["::"], ["10.1.2.3"], ["127.0.0.1", "0.0.0.0"]]) assert.equal(mod.loopbackBound(bound), false, JSON.stringify(bound)); // key-gate: loopback-rule a loopback bind beside one past it
+  const loopbackName = answers(["127.0.0.1"]); // key-gate: loopback-rule localhost's usual answer
+  assert.equal(await mod.servesOthers({ host: "localhost", lookup: loopbackName, bound: ["0.0.0.0"] }), true, "localhost, bound to every interface");
+  assert.equal(await mod.servesOthers({ host: "localhost", lookup: loopbackName, bound: ["127.0.0.1"] }), false, "localhost, bound to loopback"); // key-gate: loopback-rule localhost bound to loopback
+  assert.equal(await mod.servesOthers({ host: "localhost", lookup: answers(["10.1.2.3"]), bound: ["127.0.0.1"] }), true, "the host leg still holds beside it"); // key-gate: loopback-rule a loopback bind under a host past it
 });
 
 // The table's own adapter (run-table.mjs toUnified): the row's env, its bind as `host`, a resolver that answers the row's

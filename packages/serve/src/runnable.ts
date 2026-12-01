@@ -135,10 +135,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
   // One the table hides (HarnessEntry.hidden: Goose before its owner installs it) has no offer: its entry says why. One
   // that lacks only a model key (its offer's `keys`: harness.ts harnessOffers keeps them on no other) is its model's
   // blocker, which a held create defers.
-  // One this server refuses for what it is (HarnessOffer.notAllowed: OpenCode on a server that serves others) is no
-  // setting to add: its save is refused, as its run is.
-  if (offer?.notAllowed) out.push({ field: "definition.harness", reason: "not_allowed", message: offer.reason ?? `This server does not run ${harness}.`, host: false, harness });
-  else if (!offer?.available) out.push({ field: "definition.harness", reason: NOT_SET_UP, message: offer?.reason ?? harnessOf(env, harness)?.hidden?.(env) ?? `This server does not run ${harness}.`, host: true, harness, ...(offer?.keys?.length ? { model: true as const } : {}) });
+  if (!offer?.available) out.push({ field: "definition.harness", reason: NOT_SET_UP, message: offer?.reason ?? harnessOf(env, harness)?.hidden?.(env) ?? `This server does not run ${harness}.`, host: true, harness, ...(offer?.keys?.length ? { model: true as const } : {}) });
   const { place } = revision;
   // A workflow's model and call nodes run on the runner here; in a box they do not run yet. Its fix names the runner: an
   // edit that leaves the place out keeps the agent's (agents-store.ts), so removing the field would change nothing.

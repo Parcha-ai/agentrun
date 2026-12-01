@@ -378,8 +378,10 @@ const FAST_MODEL_RETRY = { retry: { enabled: true, maxRetries: 8, baseDelayMs: 1
  *  AdapterSpecDeps.mountControl). `ownData`: a data directory of the runner's own, apart from the server's, for its
  *  scratch and everything a run's claim reads or writes on this machine (the store and the seal key stay the server's).
  *  `serverFacts`: what it knows of whom its server serves (AdapterSpecDeps.serverFacts; serve() passes its server's own,
- *  Serve.serverFacts); none given, a runner beside a test's server on loopback, which serves its owner alone. */
-export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, serverFacts = { runner: { placement: "beside" } }, ...switches } = {}) {
+ *  Serve.serverFacts); none given, a runner beside a test's server on loopback, which serves its owner alone. `envWith`:
+ *  variables laid over the runner's own environment, which is this process's otherwise (a runner's AGENTRUN_SERVE_HARNESSES
+ *  apart from its server's). */
+export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
   const opened = await openStore({ dataDir: data, role: "runner" });
   // A runner commits to this store from this thread as a server does: the store is a live one from here until the runner
   // has closed (fixtures/sqlite-guard.mjs), also when its server closed before it.
@@ -441,7 +443,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // harness's run on a gateway or a vendor's fake runs on the table's harness, never on the real CLI.
   // `fauxVendorApi` (a test's): the module whose default export is the fetch the runner's own sign-in calls to a vendor
   // (a context or profile made at a launch, tools.ts) go through; the check fakes (fauxBrowserbase, fauxKernel) are the server's.
-  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(fauxVendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(fauxVendorApi) } : {}) };
+  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(fauxVendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(fauxVendorApi) } : {}), ...envWith };
   let seal;
   try {
     seal = await bootSealKey(store, data, { role: "runner" });

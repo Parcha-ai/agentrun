@@ -67,10 +67,20 @@ import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspac
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
-import { checkLines, checkRunnerEnv, type CheckRow } from "./runner-check.js";
+import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
+import { listedHarnesses } from "../harness-allow.js";
+
+/** The role a supervisor starts this process in: `runner` for its runners (serves-others.ts). */
+const SUPERVISOR_ROLE_ENV = "AGENTRUN_SUPERVISOR_ROLE";
+
+/** Whom a runner in its own process counts its server as serving (serves-others.ts), for the harnesses its claims take
+ *  (harness-allow.ts): `env`'s own words (API-only, a public URL), and its position: apart from the server, with no answer
+ *  from it, the store URL it holds (this process's secret) and its supervisor role. Told nothing of whom its server
+ *  serves, it counts as serving others whatever `env` says. */
+export const runnerFacts = (env: NodeJS.ProcessEnv): ServesOthersFacts => ({ env, storeUrl: secret(STORE_URL_ENV), supervisorRole: env[SUPERVISOR_ROLE_ENV], runner: { placement: "separate" } });
 
 export { RUNNER_RENEW_EVERY_MS } from "./runner.js";
 
@@ -233,11 +243,10 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
     ...(loopback ? { mcpLoopback: true, mcpOwn: loopback.own, mcpOwnOf: () => serverOwn(store) } : {}),
-    // Whom its server serves (serves-others.ts), for OpenCode's claims (opencode-off.ts): this process's own environment
-    // (API-only, a public URL), and its place apart from the server, with no answer from it. A runner in its own process
-    // is told nothing of whom its server serves, so it counts as serving others whatever its environment says.
-    serverFacts: { env, runner: { placement: "separate" } } satisfies ServesOthersFacts,
+    serverFacts: () => runnerFacts(env),
   };
+  // A list of the harnesses it offers that names none refuses the runner's start, as it refuses its server's.
+  listedHarnesses(env);
   // `isolation`: each run a process of its own (run-child-host.ts), as the runner subcommand runs them; none, in this one
   // (a test's runner).
   const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : createDispatchLoop({ launchOf: reseededLaunchOf({ store, data: deps.data, shown: runnerShown(deps), log: deps.log, waitMs: roundWaitMsOf(deps.env) }), resolve: resolveRunnerLoop(deps) });

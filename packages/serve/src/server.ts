@@ -72,8 +72,8 @@ import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
-import { OPENCODE, offersOff, openCodeRefusal } from "./opencode-off.js";
-import { type Lookup, loopbackAddress, loopbackBind, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
+import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses } from "./harness-allow.js";
+import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
@@ -175,7 +175,7 @@ import { ClaudeSignIns } from "./claude-sign-in.js";
 import { bootSealKey, parametersDigest, withSealKey } from "./seal-key.js";
 import { ServerLockHeldError, takeServerLock } from "./server-lock.js";
 import { recordDataRoot } from "./runner/disk-free.js";
-import { recordRunEnv, runFacingNames } from "./runner/runner-check.js";
+import { recordRunEnv, runFacingNames, STORE_URL_ENV } from "./runner/runner-check.js";
 import { DRAIN_TIMEOUT } from "./runner/beside.js";
 import { runnerName } from "./runner/runner.js";
 import { analyticsFilter, analyticsView, statsView, utcOf } from "./stats.js";
@@ -685,11 +685,12 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  it is this process's finding, never a store's, so another runner on a shared store never inherits it. A runner in
    *  its own process takes its own operator's opt-in from its own environment (runner/main.ts runnerLoopback). */
   localInstall: boolean;
-  /** What the runner beside this server, in its process, knows of whom it serves (serves-others.ts): this server's own
-   *  options (API-only, its public URL, the address it listens on and its resolver), never the environment. The runner
-   *  beside it is told them (runner/beside.ts serverFacts), and refuses OpenCode's runs where they say it serves others
-   *  (opencode-off.ts). */
-  serverFacts: ServesOthersFacts;
+  /** What the runner beside this server, in its process, knows of whom it serves now (serves-others.ts): this server's own
+   *  options (API-only, its public URL, the address it listens on and its resolver, its tokens), what it holds (its
+   *  store's URL), what it is bound to once it listens and the API keys made in its console, never the environment. The
+   *  runner beside it reads them at each claim (runner/beside.ts serverFacts), for the harnesses it offers
+   *  (harness-allow.ts). */
+  serverFacts: () => ServesOthersFacts;
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
   ollamaHost: string | undefined;
@@ -1199,8 +1200,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
     // whether a run of it can start now on some model it offers: one whose every model lacks a key or the sign-in
     // (noModelRuns: pi with neither) is not, though a save and a run read it as a harness that runs here (runnable.ts), so
     // their words name the model it lacks. One whose default lacks a key while another model runs is (its `needs` says
-    // what the default lacks). `notAllowed` is a save's and a run's to read: the offer's reason says it.
-    harnesses: harnesses.map(({ keys: _keys, noModelRuns, notAllowed: _notAllowed, ...offer }) => ({ ...offer, available: offer.available && !noModelRuns, max_concurrent_runs: Math.min(maxRuns, runsThatFit(offer.id, memory, env)) })),
+    // what the default lacks). A harness this server does not offer (harness-allow.ts) has no offer here.
+    harnesses: harnesses.map(({ keys: _keys, noModelRuns, ...offer }) => ({ ...offer, available: offer.available && !noModelRuns, max_concurrent_runs: Math.min(maxRuns, runsThatFit(offer.id, memory, env)) })),
     /** The places a revision may name (`definition.place`), this host's default (null where a new agent must name one),
      *  and whether this server has each box. */
     places: placesOf(boxes, boxAllowOf(env), runner),
@@ -1419,6 +1420,8 @@ function keptLookup(lookup: Lookup): Lookup {
 export async function startServe(options: ServeOptions): Promise<Serve> {
   // API-only: no console, so no owner to sign in to it (and no setup code printed for a page that is refused).
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
+  // A list of the harnesses it offers that names none refuses the start (harness-allow.ts), before anything opens.
+  listedHarnesses(process.env);
   // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
   // every address it resolves to is loopback), decided once here.
   const lookup = keptLookup(options.hostLookup ?? systemLookup);
@@ -1516,15 +1519,29 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
 }
 
 async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
-  const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback } = checked;
-  // Whom this server serves, from its own options alone (serves-others.ts): the API-only profile, a public URL, or a
-  // listener past loopback. The runner beside it, in this process, is told them (Serve.serverFacts).
-  const serverFacts: ServesOthersFacts = { apiOnly: options.apiOnly === true, ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}), host: options.host ?? DEFAULT_HOST, lookup, runner: { placement: "beside" } };
-  // Whether it serves others: what native connections and CLI learning run only without.
-  const servesOthers = await servesOthersOf(serverFacts);
-  // OpenCode's facts here (opencode-off.ts openCodeRefusal): the server's own, with its runs' runners where they are. Under
-  // --no-runner they run on runners in processes of their own, which prove nothing of whom it serves.
-  const openCodeFacts: ServesOthersFacts = { ...serverFacts, runner: options.runnerApart === true ? { placement: "separate" } : { placement: "beside" } };
+  const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
+  // Read again once it listens, from the address it is bound to.
+  let boundLoopback = checked.boundLoopback;
+  // Whom this server serves, from its own options and what it holds (serves-others.ts): the API-only profile, a public
+  // URL, a listener past loopback, more than one token, or a store in Postgres. Once it listens, the address it is bound
+  // to joins them (`bound`, set below), and the API keys made in its console are counted as they are now.
+  const ownFacts: ServesOthersFacts = { apiOnly: options.apiOnly === true, ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}), host: options.host ?? DEFAULT_HOST, lookup, tokens: (options.token === undefined ? 0 : 1) + (options.tokens?.length ?? 0), storeUrl: secret(STORE_URL_ENV) ?? "", runner: { placement: "beside" } };
+  let bound: readonly string[] | undefined;
+  /** The server's facts now: the runner beside it reads them at each claim (Serve.serverFacts). */
+  const serverFacts = (): ServesOthersFacts => ({ ...ownFacts, ...(bound ? { bound } : {}), apiKeys: apiKeys.count });
+  // Whether it serves others: what native connections and CLI learning run only without. Read again once it listens.
+  let servesOthers = await servesOthersOf(ownFacts);
+  /** The facts the harnesses it offers are decided by (harness-allow.ts): the server's own, with its runs' runners where
+   *  they are. Under --no-runner they run on runners in processes of their own, which prove nothing of whom it serves. */
+  const harnessFacts = (): ServesOthersFacts => ({ ...serverFacts(), runner: options.runnerApart === true ? { placement: "separate" } : { placement: "beside" } });
+  /** The harnesses this server offers now (harness-allow.ts): AGENTRUN_SERVE_HARNESSES, else every one, less the ones off
+   *  on a server that serves others. */
+  const harnessesAllowed = async (): Promise<HarnessAllow> => harnessAllow(process.env, await servesOthersOf(harnessFacts()));
+  /** Refuses a harness this server does not offer: 409 harness_not_allowed, in words, before anything is made or queued. */
+  const refuseHarness = async (harness: string): Promise<void> => {
+    const why = harnessRefusal(await harnessesAllowed(), harness);
+    if (why) throw new ApiError(HARNESS_NOT_ALLOWED, why, { details: { harness } });
+  };
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
@@ -1893,7 +1910,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The start-time switches as this server was started: its options, else the CLI's variables. mcpLoopback is the
   // option alone, as everywhere it is read here (localInstall): the CLI sets it from AGENTRUN_MCP_ALLOW_LOOPBACK.
   const switched: SwitchedOn = { mcpLoopback: options.mcpLoopback === true, webhookPrivateTargets: switchedOnBy(process.env, options).webhookPrivateTargets, apiOnlyMcpOrigins, workspaceMcpPublicHttps };
-  const compose = (runner: RunnerShell = false) => askNeeds(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched));
+  // The harnesses offered as the latest probe read them (harness-allow.ts), set with the offers it made.
+  let offeredNow!: HarnessAllow;
+  /** `made` with only the harnesses this server offers in the lists of harness ids it shows: its MCP clients' and the
+   *  recipes' whose keys it keeps (the offers are made of those alone already). */
+  const offeredOnly = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => {
+    const ids = (list: readonly string[]) => allowedOnly(offeredNow, list, (id) => id);
+    return { ...made, features: { ...made.features, mcp_client: { ...made.features.mcp_client, harnesses: ids(made.features.mcp_client.harnesses) }, harness_keys: { ...made.features.harness_keys, harnesses: ids(made.features.harness_keys.harnesses) } } };
+  };
+  const compose = (runner: RunnerShell = false) => askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched)));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.
   let offersFrom: readonly (string | undefined)[] | undefined;
@@ -1924,9 +1949,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const started = performance.now();
       const next = await harnessOffers(offersEnvOf(env));
       log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started) }));
-      const openCodeOff = await openCodeRefusal(OPENCODE, openCodeFacts);
+      // Only the harnesses this server offers (harness-allow.ts): one it does not is in no list it shows.
+      const allowed = await harnessesAllowed();
       if (mine !== probes) return;
-      [offers, offersFrom] = [offersOff(next, openCodeOff), from];
+      [offers, offersFrom, offeredNow] = [allowedOnly(allowed, next, (offer) => offer.id), from, allowed];
       recompose();
     } finally {
       if (mine === probes) probing = undefined;
@@ -2848,6 +2874,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // owner's own sign-in. With them saved, the turn runs on them (harness-keys.ts), and a claim that opens not every one
     // is refused (cli-run-spec.ts).
     planRecipe: (harness: string) => recipeHarness(base, harness) === "plan" && !harnessKeysSavedHere(data, harness),
+    // Nor a run on a harness this server does not offer (harness-allow.ts).
+    refuseHarness,
     // Read when a firing's message is sent (declared below, with the delete turn).
     runWrite: (agentId, runId, work) => runWrite(agentId, runId, work),
     cutHeld: (runId, text) => cutHeld(runId, text),
@@ -3885,6 +3913,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return null;
     } catch (error) {
       if (error instanceof ApiError && error.code === "agent_not_runnable") return { message: error.message, fields: error.extra.fields ?? [] };
+      // A harness this server does not offer (harness-allow.ts): its run is refused, so the page says so.
+      if (error instanceof ApiError && error.code === HARNESS_NOT_ALLOWED) return { message: error.message, fields: [{ field: "definition.harness", reason: "not_allowed", message: error.message }] };
       return null;
     }
   }
@@ -3914,6 +3944,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (capped) throw new ApiError("agent_not_runnable", NATIVE_CAP_UNSUPPORTED);
       if(native.remote)await new RemoteConnectors(store).assertReady(native);else await launchNative(native); return;
     }
+    // A harness this server does not offer (harness-allow.ts), first: every start (a run's create, an inline run, a
+    // trigger's or a schedule's firing) comes through here before anything is queued.
+    await refuseHarness(harnessOfBody(revision.body as { harness?: string }));
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
     const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
@@ -4092,6 +4125,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return { warnings: unlearned, stamp: {} };
     }
     if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
+    // A harness this server does not offer (harness-allow.ts), first: an agent's create and save, an inline agent's and a
+    // template's agent come through here before anything is written.
+    await refuseHarness(harnessOfBody(body));
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -4419,6 +4455,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Claude Code's login as its folders are now, before the choice, the harness and the model are read from env and the
     // offers made with it.
     await loginNow();
+    // A harness this server does not offer (harness-allow.ts), the choice's or the package's (the first of its harnesses
+    // offered here, else its first): refused as a save of the agent would be, before anything else is read, in a plan too.
+    await refuseHarness((choice ? choice.harness : packageHarness(template)) ?? DEFAULT_HARNESS);
     // A model choice's own keys are needed as the package's are: missing, the apply is refused and nothing is made. Under
     // the run-keys setting, a tool key is each run's to carry (run-keys.ts): its agent is made, the warning says so, and a
     // run that does not carry it is refused. A model key is still the server's, and so is monid's: the agent's monid tools
@@ -4478,10 +4517,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // missing lists them and goes on: a model refused for want of one of them is the same lack, and once they are added
     // the next plan reads the model again.
     const lacking = plan && missing.length > 0;
-    // A harness this server refuses for what it is (opencode-off.ts), the choice's or the package's: refused as a save of
-    // the agent would be, before its model is read, in a plan too.
-    const off = await openCodeRefusal(choice ? choice.harness : packageHarness(pkg), openCodeFacts);
-    if (off) throw invalid([{ field: "definition.harness", reason: "not_allowed", message: off }]);
     const unrunnable = choice && !lacking && (await choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)));
     if (choice && unrunnable) {
       const message = `The ${pkg.name} template's choice ${choice.label} runs ${choice.model} on ${choice.harness}, which this server can't run: ${unrunnable.replace(/\.$/, "")}. Nothing was created.`;
@@ -6252,10 +6287,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (typeof revision !== "string" || !ID.test(revision)) throw invalid([{ field: "revision", reason: revision === undefined ? "missing" : "wrong_type", message: "revision is a revision id of this agent" }]);
           const candidate = await agents.revision(id, revision);
           if (!candidate) throw invalid([{ field: "revision", reason: "not_an_option", message: `${revision} is not a revision of the agent ${id}` }]);
-          // A revision on a harness this server refuses for what it is (opencode-off.ts) is not made current, as its save
-          // would not be.
-          const off = await openCodeRefusal(harnessOfBody(candidate.revision.body as { harness?: string }), openCodeFacts);
-          if (off) throw invalid([{ field: "definition.harness", reason: "not_allowed", message: off }]);
+          // A revision on a harness this server does not offer (harness-allow.ts) is not made current, as its save would not
+          // be. It stays listed and readable.
+          const runsHere = !nativeOf(candidate.revision.body) && !cliLearningOf(candidate.revision.body) && !sdkOf(candidate.revision.body);
+          if (runsHere) await refuseHarness(harnessOfBody(candidate.revision.body as { harness?: string }));
           if (sourceSyncOf(candidate.revision.body)?.id !== sourceSyncOf(entry.revision?.body)?.id) throw new ApiError("input_invalid", "A revision restore cannot change this agent’s source ownership. Keep a revision from after Move.");
           if (stable(cliLearningOf(candidate.revision.body)) !== stable(cliLearningOf(entry.revision?.body))) throw new ApiError("input_invalid", "A revision restore cannot change the enrolled CLI learning connection.");
           if (stable(nativeOf(candidate.revision.body)) !== stable(nativeOf(entry.revision?.body))) throw new ApiError("input_invalid", "This revision changes the native connection. Reconnect or verify through the native connection controls; ordinary revision restore cannot change its source or connection state.");
@@ -6358,6 +6393,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "sendMessage": {
         const run = await needRun(id);
         if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
+        // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
+        await refuseHarness(run.harness ?? DEFAULT_HARNESS);
         const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
         const answer = await idempotent(req, `/runs/${id}/messages`, body, async () => {
           // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
@@ -6606,6 +6643,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // A call on a run's computer (the computer call channel) and a held computer's start and release
         // (computer-held-routes.ts), over the store: each a command row the run's runner applies.
         const run = await needRun(id);
+        // A held run's agent on a harness this server does not offer (harness-allow.ts) is not started.
+        if (found.name === "startRun") await refuseHarness(run.harness ?? DEFAULT_HARNESS);
         return send(res, 200, await heldRoute(found.name, run.id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
       }
       case "createPairing":
@@ -7842,6 +7881,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     server.on("request", onRequest);
     server.on("upgrade", onUpgrade);
     await listenOn(server, host, options.port ?? DEFAULT_PORT, options.nextFreePort === true);
+  }
+  // The address it is bound to now (serves-others.ts): a host its start resolved to loopback that it is not bound to on
+  // loopback serves others, and the harnesses it offers are read again.
+  const at = server.address();
+  bound = at !== null && typeof at === "object" ? [at.address] : [];
+  if (boundLoopback && !loopbackBound(bound)) {
+    boundLoopback = false;
+    servesOthers = true;
+    await probe("bound");
   }
   // The tool keys the server is started with, each checked once against its provider, in the background, once it
   // listens: a start that fails sends no check, and the start never waits on one. Capabilities are made again as each

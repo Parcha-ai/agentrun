@@ -17,8 +17,8 @@ import { harnessOf, planRecipeOf } from "../harness-table.js";
 import { harnessKeysSaved, RECIPE_SIGN_IN_PERSON_ONLY } from "../harness-keys.js";
 import type { SealedKeys, Settings } from "../store/index.js";
 import { hostMemory, neverFits } from "../host.js";
-import { openCodeRefusal } from "../opencode-off.js";
-import type { ServesOthersFacts } from "../serves-others.js";
+import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd } from "../harness-allow.js";
+import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { personStarted, type RunLaunch } from "../run-launch.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES } from "./adapter-run-spec.js";
@@ -63,12 +63,19 @@ export async function refuseRecipeTriggerRun(deps: { readonly env?: NodeJS.Proce
  *  answer from it. Serving others (serves-others.ts runnerUnproven). */
 const KNOWS_NOTHING: ServesOthersFacts = { runner: { placement: "separate" } };
 
-/** Refuses at its claim a run of OpenCode on a runner whose server serves others, or that can't prove it doesn't
- *  (AdapterSpecDeps.serverFacts, opencode-off.ts openCodeRefusal), on every path a claim takes in a runner
- *  (run-child-host.ts staysInRunner, and here): first, before anything of the run is read, made or started. */
-export async function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "serverFacts">, harness: string): Promise<void> {
-  const off = await openCodeRefusal(harness, deps.serverFacts ?? KNOWS_NOTHING);
-  if (off) throw new ClaimRefused(off);
+/** Refuses at its claim a run of a harness this runner does not offer (harness-allow.ts): by its own environment's
+ *  AGENTRUN_SERVE_HARNESSES, else, unset, by whether its server serves others or it can't prove it doesn't
+ *  (AdapterSpecDeps.serverFacts), on every path a claim takes in a runner (run-child-host.ts staysInRunner, and here):
+ *  first, before anything of the run is read, made or started. The run fails with harness_not_allowed, for good. */
+export async function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "serverFacts" | "env">, harness: string): Promise<void> {
+  let why: string | undefined;
+  try {
+    why = harnessRefusal(harnessAllow(deps.env ?? {}, await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING)), harness);
+  } catch (error) {
+    if (!(error instanceof HarnessListInvalid)) throw error;
+    why = error.message;
+  }
+  if (why) throw new ClaimRefused(notAllowedEnd(why));
 }
 
 /** The dispatch's `resolve`, built from the runner's deps: it reads the run's revision (for a workflow revision) and
@@ -76,8 +83,8 @@ export async function refuseHarnessOff(deps: Pick<AdapterSpecDeps, "serverFacts"
  *  `keysCounted`: a run's own process (run-child.ts), whose runner counted its harness's key rows before it made the
  *  process (run-child-host.ts staysInRunner). The process's store lists no rows (STORE_CALLS has no sealedKeys.all), so
  *  it never counts them again; its claim's spec opens the claim's own keys and refuses the run if not every one opened.
- *  Nor does it ask again whether its harness is off (refuseHarnessOff): its runner asked first, with its server's facts,
- *  before it made the process. */
+ *  Nor does it ask again whether its harness is offered (refuseHarnessOff): its runner asked first, with its server's
+ *  facts, before it made the process. */
 export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly keysCounted?: boolean } = {}): (harness: string, launch: RunLaunch, runId: string) => Promise<LoopFactory | undefined> {
   return async (harness, launch, runId) => {
     if (!options.keysCounted) {
