@@ -70,6 +70,7 @@ import { CALL_KIND, COMPUTER_CALL, callBudgetMs } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
 import { channelCallOf, type LoopComputer, runChannelCall } from "./computer-channel.js";
 import type { ParkCause } from "../workspace/computer-kept.js";
+import { keepsComputer, parkKeep, type ParkKeep } from "../workspace/park-keep.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { COMPUTER_HANDOVER_KIND, COMPUTER_HOLD_KIND } from "../computer-commands.js";
 import { journalSessions } from "./sessions.js";
@@ -280,10 +281,11 @@ export interface AdapterRunSpec {
    *  Absent, or undefined at the park (the run's gate turned the computer off since the pass began): a park lets the
    *  computer go, and the timeline says nothing of keeping it. */
   readonly keptWords?: () => string | undefined;
-  /** The park's keep written before the loop says it (computer-for-claim.ts ClaimComputer.keepRow), only once
-   *  `keptWords` read at the park say it keeps: true when the park will keep the computer, so `keptWords` are said only
-   *  then. Absent: they are said as the park begins. */
-  readonly keep?: () => Promise<boolean>;
+  /** The park's keep for its cause, decided before the loop says it (computer-for-claim.ts ClaimComputer.keep, its one
+   *  writer; park-keep.ts ParkKeep), only once `keptWords` read at the park say it keeps: `keptWords` are said only where
+   *  it answers a kept value. Absent: the park keeps what it would decide with nothing held (parkKeep: a park for money
+   *  keeps nothing, any other keeps unheld). */
+  readonly keep?: (cause: ParkCause) => Promise<ParkKeep>;
   /** The run waits on no one (an audit's shadow run, runner/audit.ts AUDIT_PARKED): where it would park (an approval, a
    *  raise of its cap, a person's answer) it ends failed at once in these words, saying what it would wait on, every call
    *  still waiting withdrawn in the end's commit (parkClaim). Absent: it parks. */
@@ -1282,7 +1284,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  cancel at once), so an end that cut one keeps an uncertain project checkpoint rather than a snapshot. */
   let liveCalls = 0;
   const projectCall = <T>(call: () => Promise<T>, strict = !!specNow?.projectCheckpoint): Promise<T> => strict ? projectWork.run(call) : call();
-  /** The current pass ended in a park that keeps its computer (keepAtPark), for this cause, until its release reads it. */
+  /** The current pass ended in a park whose keep (keepAtPark, AdapterRunSpec.keep) keeps its computer, for this cause,
+   *  until its release reads it: set only from a kept ParkKeep the run's timeline then said. */
   let parkedNow: ParkCause | undefined;
   /** From the end-of-run step's start (or a claim that found its turn open: lookingBackOpen, from its session's open)
    *  until the claim ends: a steer is left for the end, and every request is learning's, never the job's: the cap's wrap-up note is never told to it,
@@ -4571,16 +4574,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** At a park for `cause`, before its seal: a pass whose spec keeps its computer (AdapterRunSpec.keptWords) has it kept
    *  for the resume at its release (closeSession), once the run's timeline says so, for the person deciding; its owner's
-   *  live view is closed saying the cause. The keep's row is written first (AdapterRunSpec.keep), under the claim's
-   *  fence: a park that keeps nothing (another runner's row still there, a write that failed, a claim that lost the run
-   *  and so writes nothing) says nothing of a keep, and its computer goes as at
-   *  the run's end. A commit that fails (the fence's refusal: a lost claim, whose run a later claim may hold already)
+   *  live view is closed saying the cause. The keep is decided first (AdapterRunSpec.keep: its hold taken and its row
+   *  written under the claim's fence): a park that keeps nothing (a park for money, a keep the run's budgets can't hold,
+   *  another runner's row still there, a write that failed, a claim that lost the run and so writes nothing) says
+   *  nothing of a keep, and its computer goes as at the run's end. A commit that fails (the fence's refusal: a lost claim, whose run a later claim may hold already)
    *  keeps nothing either: the computer goes as at the run's end, and its row with it. */
   async function keepAtPark(on: Harness, cause: ParkCause): Promise<void> {
     const summary = specNow?.keptWords?.();
     if (!summary) return;
     const keep = specNow?.keep;
-    if (keep && !(await keep().catch(() => false))) return;
+    const decided = keep ? await keep(cause).catch((): ParkKeep => "nothing") : await parkKeep(cause, true, async () => "unheld");
+    if (!keepsComputer(decided)) return;
     parkedNow = await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: Date.now() } as unknown as JsonValue }), context).then(() => cause, () => undefined);
   }
 

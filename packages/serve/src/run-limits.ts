@@ -1,0 +1,141 @@
+// A run's budgets: how its cap (`max_cost_usd`) is split between computer and browser time (`time_usd`), everything else
+// (`other_usd`), and what each provider's own allowance pays (`allowances`, one per provider). A run body, a trigger's
+// target and a raise (PATCH /runs/{run_id}) carry them as `limits`; the run's launch keeps them beside its cap
+// (run-launch.ts), and its reads show them as given. This server keeps and reports them, and enforces only the cap they
+// add up to (capabilities `budgets.limits` false says so).
+import type { InputIssue } from "./errors.js";
+import { CAP_TOLERANCE, money } from "./cap.js";
+import { isObject, type Json } from "./validate.js";
+
+/** One provider's allowance: the dollars only that provider's charges draw. */
+export type Allowance = { readonly provider: string; readonly usd: number };
+
+/** A run's budgets in memory. `allowances` is empty when none was given; a provider is in it at most once. */
+export type RunLimits = { readonly timeUsd: number; readonly otherUsd: number; readonly allowances: readonly Allowance[] };
+
+/** The keys `limits` takes, and those of one allowance. */
+const LIMITS_KEYS = ["time_usd", "other_usd", "allowances"] as const;
+const ALLOWANCE_KEYS = ["provider", "usd"] as const;
+
+/** The dollars `limits` add up to: the cap they split. */
+export const limitsSumUsd = (limits: RunLimits): number => limits.allowances.reduce((sum, one) => sum + one.usd, limits.timeUsd + limits.otherUsd);
+
+/** `limits` as the API answers them and a launch keeps them: snake_case, `allowances` always a list. */
+export const limitsBody = (limits: RunLimits): Json => ({ time_usd: limits.timeUsd, other_usd: limits.otherUsd, allowances: limits.allowances.map((one) => ({ provider: one.provider, usd: one.usd })) });
+
+/** Budgets read back from a body `limitsIssues` passed, or from a launch or raise that kept them (limitsBody); undefined
+ *  for anything else, so a kept value that is not one reads as none. */
+export function runLimitsOf(value: unknown): RunLimits | undefined {
+  if (!isObject(value) || !figure(value.time_usd, true) || !figure(value.other_usd, true)) return undefined;
+  const given = value.allowances === undefined ? [] : value.allowances;
+  if (!Array.isArray(given)) return undefined;
+  const allowances: Allowance[] = [];
+  for (const one of given) {
+    if (!isObject(one) || typeof one.provider !== "string" || one.provider === "" || !figure(one.usd, false)) return undefined;
+    allowances.push({ provider: one.provider, usd: one.usd as number });
+  }
+  if (new Set(allowances.map((one) => one.provider)).size !== allowances.length) return undefined;
+  return { timeUsd: value.time_usd as number, otherUsd: value.other_usd as number, allowances };
+}
+
+/** A budget figure: a finite number, at least 0 where `zero` allows it, else above 0. */
+const figure = (value: unknown, zero: boolean): value is number => typeof value === "number" && Number.isFinite(value) && (zero ? value >= 0 : value > 0);
+
+/** Each issue of `value`'s figures, at `at` (`limits`, `target.limits`). `partial`: a raise's, whose figures may each be
+ *  left out (kept as they stand). */
+function shapeIssues(value: unknown, at: string, partial: boolean): InputIssue[] {
+  if (!isObject(value)) return [{ field: at, reason: "wrong_type", message: `${at} is an object: { time_usd, other_usd, allowances?: [{ provider, usd }] }` }];
+  const issues: InputIssue[] = Object.keys(value).filter((key) => !(LIMITS_KEYS as readonly string[]).includes(key)).map((key) => ({ field: `${at}.${key}`, reason: "not_allowed", message: `${at} keeps no field ${key}: it takes time_usd, other_usd and allowances.` }));
+  for (const key of ["time_usd", "other_usd"] as const) {
+    const given = value[key];
+    if (given === undefined) {
+      if (!partial) issues.push({ field: `${at}.${key}`, reason: "missing", message: `${at}.${key} is a number of dollars, 0 or more` });
+    } else if (typeof given !== "number") issues.push({ field: `${at}.${key}`, reason: "wrong_type", message: `${at}.${key} is a number of dollars, 0 or more` });
+    else if (!figure(given, true)) issues.push({ field: `${at}.${key}`, reason: "invalid", message: `${at}.${key} is a finite number of dollars, 0 or more` });
+  }
+  if (value.allowances === undefined) return issues;
+  if (!Array.isArray(value.allowances)) return [...issues, { field: `${at}.allowances`, reason: "wrong_type", message: `${at}.allowances is a list of { provider, usd }` }];
+  const seen = new Set<string>();
+  value.allowances.forEach((one: unknown, index: number) => {
+    const here = `${at}.allowances[${index}]`;
+    if (!isObject(one)) return void issues.push({ field: here, reason: "wrong_type", message: `${here} is an object: { provider, usd }` });
+    issues.push(...Object.keys(one).filter((key) => !(ALLOWANCE_KEYS as readonly string[]).includes(key)).map((key) => ({ field: `${here}.${key}`, reason: "not_allowed", message: `An allowance keeps no field ${key}: it takes provider and usd.` })));
+    if (one.provider === undefined) issues.push({ field: `${here}.provider`, reason: "missing", message: `${here}.provider is the name of the provider whose charges it pays` });
+    else if (typeof one.provider !== "string") issues.push({ field: `${here}.provider`, reason: "wrong_type", message: `${here}.provider is the name of the provider whose charges it pays` });
+    else if (one.provider === "") issues.push({ field: `${here}.provider`, reason: "invalid", message: `${here}.provider is a provider's name, not empty` });
+    else if (seen.has(one.provider)) issues.push({ field: `${here}.provider`, reason: "duplicate", message: `${at}.allowances names ${one.provider} twice: one allowance per provider`, fix: `Give ${one.provider} one allowance of the two figures together.` });
+    else seen.add(one.provider);
+    if (one.usd === undefined) issues.push({ field: `${here}.usd`, reason: "missing", message: `${here}.usd is a number of dollars above 0` });
+    else if (typeof one.usd !== "number") issues.push({ field: `${here}.usd`, reason: "wrong_type", message: `${here}.usd is a number of dollars above 0` });
+    else if (!figure(one.usd, false)) issues.push({ field: `${here}.usd`, reason: "invalid", message: `${here}.usd is a finite number of dollars above 0`, ...(one.usd === 0 ? { fix: `Leave ${typeof one.provider === "string" ? one.provider : "the provider"} out of ${at}.allowances.` } : {}) });
+  });
+  return issues;
+}
+
+/** Each issue of a run body's `limits` (a run create's, or a trigger target's, at `at`): its shape, and its sum against
+ *  the body's `max_cost_usd` when it names one (within CAP_TOLERANCE). None when the body has no `limits`. A provider is
+ *  any name: a model's provider takes an allowance as a computer's does, so no price list is read here. */
+export function limitsIssues(body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }, at = "limits"): InputIssue[] {
+  if (body.limits === undefined) return [];
+  const issues = shapeIssues(body.limits, at, false);
+  if (issues.length) return issues;
+  const limits = runLimitsOf(body.limits)!;
+  const sum = limitsSumUsd(limits);
+  if (!(sum > 0)) return [{ field: at, reason: "invalid", message: `${at} adds up to $0: a run's budgets add up to its cap, above 0` }];
+  const cap = body.max_cost_usd;
+  // A cap that is no cap is refused at its own field, never here as well.
+  if (typeof cap === "number" && cap > 0 && Number.isFinite(cap) && Math.abs(cap - sum) > CAP_TOLERANCE) {
+    return [{ field: at, reason: "invalid", message: `${at} adds up to ${money(sum)} (time_usd + other_usd + each allowance), and max_cost_usd is ${money(cap)}: the budgets split the cap, so the two are equal`, fix: `Send max_cost_usd ${sum}, or leave it out: the cap is then what ${at} adds up to.` }];
+  }
+  return [];
+}
+
+/** The cap a run body names: its `max_cost_usd`, else what its `limits` add up to, else none (the caller's default). */
+export function capOfBody(body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }): number | undefined {
+  if (typeof body.max_cost_usd === "number") return body.max_cost_usd;
+  const limits = runLimitsOf(body.limits);
+  return limits ? limitsSumUsd(limits) : undefined;
+}
+
+/** A raise of a run's budgets (PATCH /runs/{run_id} `limits`), against `from`, the budgets it stands under: each figure
+ *  given replaces its own and none falls; a figure left out, an allowance among them, keeps its own; a new provider's
+ *  allowance is added. The raised cap is their new sum, which a `max_cost_usd` sent beside it equals. Either the raised
+ *  budgets and their cap, or each issue. */
+export function raisedLimits(from: RunLimits, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }): { limits: RunLimits; capUsd: number } | { issues: InputIssue[] } {
+  const issues = shapeIssues(body.limits, "limits", true);
+  if (issues.length) return { issues };
+  const given = body.limits as Json;
+  const lower = (field: string, was: number, now: number): InputIssue => ({ field, reason: "invalid", message: `A budget is only raised: ${field} is ${money(was)}, and ${money(now)} is less.`, fix: `Send ${was} or more, or leave ${field} out to keep it.` });
+  const figureOf = (key: "time_usd" | "other_usd", was: number): number => {
+    const now = given[key];
+    if (typeof now !== "number") return was;
+    if (now < was - CAP_TOLERANCE) issues.push(lower(`limits.${key}`, was, now));
+    return now;
+  };
+  const timeUsd = figureOf("time_usd", from.timeUsd);
+  const otherUsd = figureOf("other_usd", from.otherUsd);
+  const allowances = from.allowances.map((one) => ({ ...one }));
+  ((given.allowances ?? []) as { provider: string; usd: number }[]).forEach((one, index) => {
+    const kept = allowances.find((was) => was.provider === one.provider);
+    if (!kept) return void allowances.push({ provider: one.provider, usd: one.usd });
+    if (one.usd < kept.usd - CAP_TOLERANCE) issues.push(lower(`limits.allowances[${index}].usd`, kept.usd, one.usd));
+    kept.usd = one.usd;
+  });
+  if (issues.length) return { issues };
+  const limits: RunLimits = { timeUsd, otherUsd, allowances };
+  const capUsd = limitsSumUsd(limits);
+  const cap = body.max_cost_usd;
+  if (cap !== undefined && !(typeof cap === "number" && Math.abs(cap - capUsd) <= CAP_TOLERANCE)) {
+    return { issues: [{ field: "max_cost_usd", reason: "invalid", message: `The raised budgets add up to ${money(capUsd)}, and max_cost_usd is ${typeof cap === "number" ? money(cap) : "not a number"}: a run's cap is what its budgets add up to.`, fix: `Send max_cost_usd ${capUsd}, or leave it out.` }] };
+  }
+  return { limits, capUsd };
+}
+
+/** The budgets a run stands under now: those of its newest raise its runner took (a raise row's `limits`), else its
+ *  launch's; none for a run launched without them. Read beside capNowOf (runner/journal-kinds.ts), which reads the cap the
+ *  same raise set. */
+export function limitsNowOf(launched: RunLimits | undefined, commands: readonly { readonly kind: string; readonly body: unknown; readonly takenAt: number | null; readonly refused?: string | null }[]): RunLimits | undefined {
+  if (launched === undefined) return undefined;
+  const raised = commands.findLast((command) => command.kind === "raise" && command.takenAt !== null && !command.refused && runLimitsOf((command.body as { limits?: unknown } | null)?.limits) !== undefined);
+  return raised ? runLimitsOf((raised.body as { limits: unknown }).limits) : launched;
+}
