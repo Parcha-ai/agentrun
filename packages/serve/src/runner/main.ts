@@ -70,6 +70,7 @@ import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
+import type { ServesOthersFacts } from "../serves-others.js";
 
 export { RUNNER_RENEW_EVERY_MS } from "./runner.js";
 
@@ -232,6 +233,10 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
     ...(loopback ? { mcpLoopback: true, mcpOwn: loopback.own, mcpOwnOf: () => serverOwn(store) } : {}),
+    // Whom its server serves (serves-others.ts), for claude-agent's skills (claude-skills-off.ts): this process's own
+    // environment (API-only, a public URL), and its place apart from the server, with no answer from it. A runner in its
+    // own process is told nothing of whom its server serves, so it counts as serving others whatever its environment says.
+    serverFacts: { env, runner: { placement: "separate" } } satisfies ServesOthersFacts,
   };
   // `isolation`: each run a process of its own (run-child-host.ts), as the runner subcommand runs them; none, in this one
   // (a test's runner).
