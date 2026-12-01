@@ -33,7 +33,7 @@ const { putSealedKey } = await import("../dist/server-keys.js");
 const HELD_URL = pathToFileURL(new URL("../dist/runner/held.js", import.meta.url).pathname).href;
 const SEAL_KEY = Buffer.alloc(32, 9);
 /** Fake keys, saved sealed as Settings → Computers saves them: the browser computer's vendor account. */
-const BROWSERBASE_KEYS = { BROWSERBASE_API_KEY: "not-a-secret-canary-bb-key", BROWSERBASE_PROJECT_ID: "not-a-secret-canary-bb-project" };
+const BROWSERBASE_KEYS = { BROWSERBASE_API_KEY: "not-a-secret", BROWSERBASE_PROJECT_ID: "not-a-secret-canary-bb-project" };
 /** Owner A's run's session: its id is what B's code node holds. */
 const A_SESSION = "sess-of-owner-a";
 const A_SIGNED = "signingKey=signed-of-owner-a";
@@ -130,7 +130,7 @@ async function runOfB(t, provider, { before } = {}) {
   t.after(() => (runner.close(), child.close()));
   setHeld(child.remote("held"));
   t.after(() => setHeld(undefined));
-  return { held: child.remote("held"), child };
+  return { held: child.remote("held"), child, side };
 }
 
 test("on a server that allows code nodes, a code node in owner B's run holding owner A's session id is refused through B's claim, and the vendor is never asked about A's id", { timeout: 60_000 }, async (t) => {
@@ -196,4 +196,28 @@ test("through the run's channel, with no sign-in handed: no profile opens, the a
   assert.match(await opened(browser, { pointer: FOREIGN, save: true }), /^REFUSED .*not the sign-in this run was handed/);
   assert.equal(creates.length, 0);
   assert.match(await opened(browser, undefined), /^OPENED /, "a session with no profile opens");
+});
+
+test("a sign-in handed for one vendor opens no profile on a browser computer of another vendor", { timeout: 60_000 }, async (t) => {
+  const { provider, creates } = vendor("local-chrome");
+  const { held } = await runOfB(t, provider, { before: savedThenForgotten });
+  const kept = await held.runSignIn("browserbase");
+  assert.equal(kept?.ref, OWN, `a Browserbase sign-in was handed: ${JSON.stringify(kept)}`);
+  const browser = (await held.computer({ hadComputer: async () => false })).computer.browser;
+  assert.match(await opened(browser, { pointer: OWN, save: kept.save }), /^REFUSED .*not the sign-in this run was handed/, "Browserbase's handed pointer on the local Chrome");
+  assert.equal(creates.length, 0, "no session was made");
+});
+
+// What the run's process asks the runner for (HeldComputerAsk) never says which sign-in was handed: the runner's own record
+// of it is the only one. Through the channel a function the ask carries answers with a promise; the runner's own side is
+// called here with one that answers at once, so no wiring that read it could pass for refusing it.
+test("a sign-in the run's ask names is not the one handed: the runner's own record alone is", { timeout: 60_000 }, async (t) => {
+  const { provider, creates } = vendor("browserbase");
+  const { held, side } = await runOfB(t, provider, { before: savedThenForgotten });
+  const named = (vendorId) => (vendorId === "browserbase" ? { ref: FOREIGN, save: true } : undefined);
+  const direct = (await side.held.computer({ hadComputer: async () => false, signIn: named })).computer.browser;
+  assert.match(await opened(direct, { pointer: FOREIGN, save: true }), /^REFUSED .*not the sign-in this run was handed/, "on the runner's side");
+  const channelled = (await held.computer({ hadComputer: async () => false, signIn: named })).computer.browser;
+  assert.match(await opened(channelled, { pointer: FOREIGN, save: true }), /^REFUSED .*not the sign-in this run was handed/, "through the run's channel");
+  assert.equal(creates.length, 0, "no session was made");
 });
