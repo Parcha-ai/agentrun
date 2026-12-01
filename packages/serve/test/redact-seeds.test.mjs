@@ -6,8 +6,9 @@
 // past loopback, Postgres, no owner) refuses to start while a secret on its launcher's list is shorter than 8 characters,
 // in words naming the variable and never its value. Every value is a dummy; no network.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { scratch, startServe, withEnv } from "./support.mjs";
+import { call, cookieOf, scratch, serve, startServe, withEnv } from "./support.mjs";
 
 const { mustSeed, offeredSecrets, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
 const { hostSecrets } = await import("../dist/secrets.js");
@@ -38,6 +39,16 @@ test("the credentials each URL-shaped variable writes into itself are on the run
   assert.equal(cut("the agentrun database"), "the agentrun database");
 });
 
+test("a URL's credential parameter is held even when the same value stands as its user: the 16-character floor for a user alone never drops it", () => {
+  // Shorter than a key-as-user (16) and past the redactor's floor (8), given twice: as the user and as `api_key=`.
+  const key = "fake-tok-10ab";
+  const env = { SCRUB_GATEWAY_URL: `https://${key}@gateway.invalid/v1?${"api_key"}=${key}` };
+  for (const [name, list] of [["runnerSecrets", runnerSecrets(env)], ["hostSecrets", hostSecrets(env)]]) {
+    assert.deepEqual([key].filter((value) => !list.includes(value)), [], `${name} leaves out the query's credential`);
+  }
+  assert.equal(secretRedactor(offeredSecrets(env))(`the gateway refused ${key}`), "the gateway refused [redacted]");
+});
+
 test("a short user or password in a URL adds nothing the runner's redactor counts: a runner that holds no other secret still runs its claims", () => {
   const env = { SCRUB_GIT_REMOTE: "ssh://git@host.invalid/repo.git", SCRUB_PROXY: `http://u:${"pw"}@proxy.invalid:3128`, SCRUB_DB_URL: "postgres://postgres@localhost/app" };
   const redact = secretRedactor(offeredSecrets(env));
@@ -64,4 +75,46 @@ test("one owner's own server on loopback still starts with a short launcher secr
   process.env.AGENT_MODEL_API_KEY = "not-a-secret-canary-scrub-8";
   const shared = await startServe({ data: await scratch(t), port: 0, token: TOKEN, publicUrl: "https://agentrun.example.invalid" });
   await shared.close();
+});
+
+const SEAL = { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") };
+const PASSWORD = "not-a-secret";
+
+/** One owner's own server on loopback with accounts on and its owner's password set: a request in the owner's session. */
+async function owned(t, options = {}) {
+  const server = await serve(t, { accounts: true, openSetup: true, runner: false, ...options });
+  const origin = `http://127.0.0.1:${server.port}`;
+  const set = await call(server.port, { method: "POST", path: "/v2/setup", headers: { "content-type": "application/json", origin }, body: { password: PASSWORD } });
+  assert.equal(set.status, 201, set.text);
+  const cookie = cookieOf(set);
+  const page = async (method, path, body) => {
+    const res = await call(server.port, { method, path: `/v2${path}`, headers: { cookie, origin, "content-type": "application/json" }, body });
+    return { status: res.status, body: res.json ?? res.text, text: res.text };
+  };
+  return { ...server, page };
+}
+
+test("one owner's server with an API key made for apps refuses to start while a launcher secret is shorter than 8 characters: the key is one more caller", async (t) => {
+  withEnv(t, { ...SEAL, AGENT_MODEL_API_KEY: "not-a-secret-canary-scrub-8", AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" });
+  const first = await owned(t);
+  const made = await first.page("POST", "/settings/api-keys", { name: "billing app" });
+  assert.equal(made.status, 201, made.text);
+  await first.stop();
+
+  process.env.AGENT_MODEL_API_KEY = "short-k";
+  await assert.rejects(
+    serve(t, { data: first.data, accounts: true, runner: false }),
+    (error) => /AGENT_MODEL_API_KEY/.test(error.message) && /shorter than 8/.test(error.message) && /API key/.test(error.message) && !error.message.includes("short-k"),
+  );
+});
+
+test("one owner's server makes no API key for an app while a launcher secret is shorter than 8 characters, naming the variable and never its value", async (t) => {
+  withEnv(t, { ...SEAL, AGENT_MODEL_API_KEY: "short-k", AGENT_MODEL_BASE_URL: "http://127.0.0.1:9/v1" });
+  const server = await owned(t);
+  const made = await server.page("POST", "/settings/api-keys", { name: "billing app" });
+  assert.equal(made.status, 403, made.text);
+  assert.match(made.text, /AGENT_MODEL_API_KEY/);
+  assert.match(made.text, /shorter than 8/);
+  assert.equal(made.text.includes("short-k"), false);
+  assert.deepEqual((await server.page("GET", "/settings/api-keys")).body.keys, [], "no key was made");
 });
