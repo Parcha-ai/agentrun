@@ -347,7 +347,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // claude-agent on a server that serves others, or on a runner that can't prove it doesn't (claude-skills-off.ts): its CLI
   // is handed no skill, and a run whose agent carries skills of its own is refused here, before anything of the run is
   // laid, an agent saved before the rule and a run queued before it included.
-  const skillsOff = await claudeSkillsOff(launch.harness ?? body.harness, deps.serverFacts ?? KNOWS_NOTHING);
+  const skillsOff = await claudeSkillsOff(launch.harness ?? body.harness, deps.serverFacts ?? KNOWS_NOTHING, deps.env);
   // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone (the same facts):
   // a runner apart from its server that can't prove it, and a server that serves others, drop them.
   const skillArgs = await claudeSkillArgs(deps.serverFacts ?? KNOWS_NOTHING);

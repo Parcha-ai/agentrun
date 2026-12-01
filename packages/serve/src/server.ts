@@ -1509,7 +1509,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const skillsFacts: ServesOthersFacts = { ...serverFacts, runner: options.runnerApart === true ? { placement: "separate" } : { placement: "beside" } };
   /** Why an agentic `body` (with its revision's skill `files`) is refused here for the skills it carries
    *  (claude-skills-off.ts): claude-agent with skills on a server that serves others. Undefined where it runs. */
-  const skillsRefusal = (body: { harness?: string; skills?: unknown }, files: unknown) => claudeSkillsRefusal(harnessOfBody(body), skillsCarried(body, files), skillsFacts);
+  const skillsRefusal = (body: { harness?: string; skills?: unknown }, files: unknown) => claudeSkillsRefusal(harnessOfBody(body), skillsCarried(body, files), skillsFacts, base);
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be

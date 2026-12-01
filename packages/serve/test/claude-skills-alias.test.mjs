@@ -32,24 +32,29 @@ export const entries = (builtins) => ({ ${JSON.stringify(ALIAS)}: { ...builtins[
   return path;
 }
 
-/** A test's table adding ALIAS as claude-agent's entry. */
+/** A test's table adding ALIAS as claude-agent's entry, and two half aliases: one on claude-agent's facts with an adapter of
+ *  its own (as the faux table stands in), and one on claude-agent's adapter with facts under its own id. */
 function aliasTable() {
   const path = join(dirOf("claude-alias-table-"), "table.mjs");
-  writeFileSync(path, `export const entries = (builtins) => ({ ${JSON.stringify(ALIAS)}: builtins["claude-agent"] });\n`);
+  writeFileSync(path, `export const entries = (builtins) => ({
+  ${JSON.stringify(ALIAS)}: builtins["claude-agent"],
+  "claude-facts-only": { ...builtins["claude-agent"], adapter: async () => { throw new Error("never made"); } },
+  "claude-adapter-only": { ...builtins["claude-agent"], facts: { ...builtins["claude-agent"].facts, id: "claude-adapter-only" } },
+});\n`);
   return path;
 }
 
 const CLAUDE = builtinHarness("claude-agent");
 /** The ids in `env`'s table whose entry runs on claude-agent's adapter: its facts or its adapter, by identity. */
-const onClaude = (env) => Object.entries(harnessTable(env)).filter(([, entry]) => entry.facts === CLAUDE.facts || entry.adapter === CLAUDE.adapter).map(([id]) => id).sort();
+const onClaude = (env) => Object.entries(harnessTable(env)).filter(([, entry]) => entry.facts === CLAUDE.facts || entry.adapter === CLAUDE.adapter || entry.facts?.id === "claude-agent").map(([id]) => id).sort();
 
-for (const [what, env] of [
-  ["an owner's harness module", () => ({ [HARNESS_MODULES_ENV]: JSON.stringify([aliasModule()]) })],
-  ["a test's table", () => ({ NODE_TEST_CONTEXT: "child-v8", [HARNESS_TABLE_ENV]: aliasTable() })],
+for (const [what, env, ids] of [
+  ["an owner's harness module", () => ({ [HARNESS_MODULES_ENV]: JSON.stringify([aliasModule()]) }), [ALIAS, "claude-agent"]],
+  ["a test's table", () => ({ NODE_TEST_CONTEXT: "child-v8", [HARNESS_TABLE_ENV]: aliasTable() }), [ALIAS, "claude-adapter-only", "claude-agent", "claude-facts-only"]],
 ]) {
   test(`every id that runs on claude-agent's adapter is off on a server that serves others, an alias that ${what} adds included; others are not`, async () => {
     const table = env();
-    assert.deepEqual(onClaude(table), [ALIAS, "claude-agent"].sort(), "the alias is in the table, on claude-agent's adapter");
+    assert.deepEqual(onClaude(table), ids.sort(), "the aliases are in the table, on claude-agent's adapter or facts");
     for (const id of onClaude(table)) {
       assert.equal(await claudeSkillsOff(id, KNOWS_NOTHING, table), true, `${id}: skills off`);
       assert.equal(await claudeSkillsRefusal(id, 1, KNOWS_NOTHING, table), CLAUDE_SKILLS_OFF, `${id}: refused with skills`);
