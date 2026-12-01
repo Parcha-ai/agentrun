@@ -153,6 +153,10 @@ export interface ClaudeAgentAdapterOptions {
    *  others: never the CLI's bundled ones or any in a home directory. Written into each session's private directory.
    *  Default none. */
   skills?: readonly ClaudeAgentSkill[];
+  /** The args the model hands the Skill tool reach the skill (its `$ARGUMENTS`). Default off: a call loads the skill by
+   *  name alone. For a host whose own disk is its owner's alone; either way the CLI reads no file of the host on its own
+   *  (the harness's `confineReads`, always on here). */
+  skillArgs?: boolean;
   /** Claude's own WebSearch, and nothing else of the CLI's: the model may call it, and the CLI runs each call as a request
    *  of its own through the session's model proxy with Anthropic's web search server tool, the one hosted tool that proxy
    *  then admits. Each search the provider reports is booked at `NATIVE_SEARCH_USD` (kernel/host) on top of `price`, into the
@@ -500,7 +504,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         disallowedTools: CLAUDE_AGENT_ALSO_OFF.filter((name) => !(webSearch && name === "WebSearch")),
         ...(webSearch ? { providerTools: ["web_search" as const] } : {}),
         model: modelFor(spec),
-        ...(skills.length ? { skills: { plugin: join(dir, "plugin"), names: writeSkillsPlugin(join(dir, "plugin"), skills) } } : {}),
+        ...(skills.length ? { skills: { plugin: join(dir, "plugin"), names: writeSkillsPlugin(join(dir, "plugin"), skills), ...(options.skillArgs ? { args: true } : {}) } } : {}),
+        // The model reads no file with the CLI's tools here (builtins: false), so the CLI reads none of its host's on its
+        // own: a skill's `@path`, in its text or in the args the model hands it, is never read into the model's context.
+        confineReads: true,
         ...(options.smallModel ? { smallModel: options.smallModel } : {}),
         // A model on the host's own machine (an Ollama model) sends nothing while it loads, reads its prompt or thinks (the
         // route holds its thinking to redact it whole): the host has the CLI wait longer on it (streamIdleMs), never
