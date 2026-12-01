@@ -189,7 +189,7 @@ test("the runner's side of the ledger takes only what reads as one: a process th
 // and for a tool call the run's process makes (its carried ledger) alike.
 /** A room by who charges: Daytona's allowance with $0.50 left, e2b's figures unknown, no cap for the rest. */
 const ROOM = (request) => (request.chargedBy === "daytona" ? 0.5 : request.chargedBy === "e2b" ? Number.NaN : undefined);
-const ASKED = [{ chargedBy: "daytona", tool: "compute" }, { chargedBy: "e2b", tool: "compute" }, { chargedBy: "modal", tool: "compute" }];
+const ASKED = [{ chargedBy: "daytona", tool: "compute" }, { chargedBy: "e2b", tool: "compute" }, { chargedBy: "morph", tool: "compute" }];
 
 test("a run's own process hands its ledger's room to its runner with its computer's ask: asked there, it answers as in the run's process", async (t) => {
   const { handed, runProcess } = await pairOn(t);
