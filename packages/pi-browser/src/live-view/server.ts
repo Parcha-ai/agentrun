@@ -22,7 +22,8 @@ export type LiveViewOptions = {
    *  viewer is reached from another machine (its own proxy, never a person's browser directly). Absent: loopback for
    *  both. A host that listens off loopback gives `admit` too. `fd`, in place of `bind`: a socket already listening that
    *  this process was handed (its parent made it, and knows its address), served as it is; the link names `host` and
-   *  that socket's own port. */
+   *  that socket's own port. The process listens on it once: a later live view given the same `fd` takes it over from
+   *  the one before (whose links then answer 404), and a close leaves it listening, answering 404, for the next. */
   listen?: { readonly bind: string; readonly host: string } | { readonly fd: number; readonly host: string };
   /** Asked of every page request and upgrade before anything else is read of it: false is a 403. The host's own check
    *  that the request comes from its own proxy (a signed header, say). Absent: every request is asked only what it is
@@ -113,6 +114,33 @@ type Shown = { page?: ServerMessage; dialog?: ServerMessage; frame?: { jpeg: Buf
 /** `stream`: the session's one screencast, open while a viewer or a watcher has it. */
 type Entry = { tag: string; id: string; token: string; cdpUrl: string; view: LiveView | null; released: boolean; viewer: Viewer | null; pending: Set<WsConn>; taking?: boolean; stream: Stream | null; watchers: Set<Watcher>; shown: Shown };
 
+/** A live view's requests and upgrades: false is not this view's. */
+type Routes = { handle(req: IncomingMessage, res: ServerResponse): boolean; upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean };
+/** A listening socket this process was handed (`listen.fd`): one server on it for the process's life, since a descriptor
+ *  is listened on once, serving the live view that took it last (`route`; none: every request is a 404). */
+type HandedSocket = { readonly server: Server; readonly port: number; route: Routes | null };
+const handedSockets = new Map<number, Promise<HandedSocket>>();
+
+const handedSocket = (fd: number): Promise<HandedSocket> => {
+  const known = handedSockets.get(fd);
+  if (known) return known;
+  const made = new Promise<HandedSocket>((resolve, reject) => {
+    let at: HandedSocket | undefined;
+    const s = createServer((req, res) => { if (!at?.route?.handle(req, res)) { res.writeHead(404, { "Content-Length": 0 }); res.end(); } });
+    s.on("upgrade", (req, socket, head) => { if (!at?.route?.upgrade(req, socket, head)) socket.destroy(); });
+    s.once("error", reject);
+    s.listen({ fd }, () => {
+      s.unref();
+      at = { server: s, port: (s.address() as AddressInfo).port, route: null };
+      resolve(at);
+    });
+  });
+  handedSockets.set(fd, made);
+  // A socket that could not be listened on is asked again by the next view, not refused from memory.
+  made.catch(() => { if (handedSockets.get(fd) === made) handedSockets.delete(fd); });
+  return made;
+};
+
 export function createLiveView(options: LiveViewOptions): LiveViewHost {
   const takeOver = options.readOnly ? undefined : options.takeOver;
   const helloTimeoutMs = options.helloTimeoutMs ?? 5_000;
@@ -123,6 +151,8 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
   let origin = mounted?.origin ?? null;
   const prefix = mounted ? mounted.pathname.replace(/\/+$/, "") : "";
   let server: Server | null = null;
+  /** The handed socket this view took (`listen.fd`), while it holds it. */
+  let handed: HandedSocket | null = null;
   let starting: Promise<void> | null = null;
   let closed = false;
   /** The opens waiting for the server, by tag: a `release` or a `close` that comes meanwhile marks them cancelled, and each open takes its own mark off when it ends, so
@@ -389,18 +419,29 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
     unused(entry);
   };
 
+  const routes: Routes = { handle: (req, res) => handle(req, res), upgrade: (req, socket, head) => upgrade(req, socket, head) };
+
   const ensureServer = (): Promise<void> => {
     if (mounted || origin) return Promise.resolve();
+    const given = options.listen;
+    if (given && "fd" in given) {
+      starting ??= handedSocket(given.fd).then((socket) => {
+        // A close that came while the socket was being listened on leaves it to the next view.
+        if (closed) return;
+        socket.route = routes;
+        handed = socket;
+        origin = `http://${given.host}:${socket.port}`;
+      });
+      return starting;
+    }
     starting ??= new Promise<void>((resolve, reject) => {
       const s = createServer((req, res) => { if (!handle(req, res)) { res.writeHead(404, { "Content-Length": 0 }); res.end(); } });
       s.on("upgrade", (req, socket, head) => { if (!upgrade(req, socket, head)) socket.destroy(); });
       s.once("error", reject);
       // Loopback unless the host names another address (`listen`, with its `admit`): the host that wants more mounts the
       // handler on its own server.
-      const at = options.listen ?? { bind: LOOPBACK_HOST, host: LOOPBACK_HOST };
-      const listening = () => { s.unref(); server = s; origin = `http://${at.host}:${(s.address() as AddressInfo).port}`; resolve(); };
-      if ("fd" in at) s.listen({ fd: at.fd }, listening);
-      else s.listen(0, at.bind, listening);
+      const at = given ?? { bind: LOOPBACK_HOST, host: LOOPBACK_HOST };
+      s.listen(0, at.bind, () => { s.unref(); server = s; origin = `http://${at.host}:${(s.address() as AddressInfo).port}`; resolve(); });
     });
     return starting;
   };
@@ -469,6 +510,13 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       // An open that is starting the server finishes (and is refused) before the server is looked for: nothing is left listening.
       if (starting) await starting.catch(() => undefined);
       for (const tag of [...byTag.keys()]) await release(tag);
+      // A handed socket stays listening for the process's next view; this view's requests on it go, if it still holds it.
+      const socket = handed;
+      handed = null;
+      if (socket && socket.route === routes) {
+        socket.route = null;
+        socket.server.closeAllConnections();
+      }
       const s = server;
       server = null;
       if (s) await new Promise<void>((resolve) => { s.close(() => resolve()); s.closeAllConnections(); });

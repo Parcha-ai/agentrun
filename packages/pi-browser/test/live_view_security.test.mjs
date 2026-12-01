@@ -598,3 +598,34 @@ process.stdin.resume();`;
   const status = await new Promise((resolve, reject) => http.get({ host: "127.0.0.1", port, path: u.pathname }, (res) => { res.resume(); resolve(res.statusCode); }).on("error", reject));
   assert.equal(status, 200, "the viewer's page answers on the handed socket");
 });
+
+test("a second live view made in the same process on the same handed socket (a run's pass rebuilt after a fault, the first view never closed) takes the socket over: its viewer answers on the same port, and the first view's link answers no more", { skip: process.platform === "win32" ? "a listening socket is handed down by descriptor on POSIX alone" : false }, async (t) => {
+  const { spawn } = await import("node:child_process");
+  const net = await import("node:net");
+  const parent = net.createServer((socket) => socket.destroy());
+  await new Promise((resolve) => parent.listen(0, "127.0.0.1", resolve));
+  const port = parent.address().port;
+  const script = `const { createLiveView } = await import(${JSON.stringify(new URL("../dist/live-view/index.js", import.meta.url).href)});
+const first = createLiveView({ hostOrigin: null, listen: { fd: 3, host: "127.0.0.1" }, viewer: ${JSON.stringify(VIEWER)} });
+const before = await first.open("ar-run-1-1", "ws://127.0.0.1:9/devtools/browser/x");
+const second = createLiveView({ hostOrigin: null, listen: { fd: 3, host: "127.0.0.1" }, viewer: ${JSON.stringify(VIEWER)} });
+let after;
+try { after = await second.open("ar-run-1-1", "ws://127.0.0.1:9/devtools/browser/x"); } catch (error) { after = { error: String(error) }; }
+process.stdout.write(JSON.stringify({ before: before.fullscreen, after }) + "\\n");
+process.stdin.on("end", async () => { await first.close(); await second.close(); process.exit(0); });
+process.stdin.resume();`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["pipe", "pipe", "inherit", parent._handle.fd] });
+  parent.close();
+  t.after(() => child.stdin.end());
+  const said = await new Promise((resolve, reject) => {
+    let out = "";
+    child.stdout.on("data", (chunk) => { out += chunk; if (out.includes("\n")) resolve(JSON.parse(out.trim())); });
+    child.once("exit", (code) => reject(new Error(`the child ended (${code}) before it said its links`)));
+  });
+  assert.equal(typeof said.after?.fullscreen, "string", `the second view opened its viewer: ${JSON.stringify(said.after)}`);
+  const [before, after] = [new URL(said.before), new URL(said.after.fullscreen)];
+  assert.deepEqual([after.hostname, Number(after.port)], ["127.0.0.1", port], "the second view's link names the same handed socket");
+  const status = (path) => new Promise((resolve, reject) => http.get({ host: "127.0.0.1", port, path, agent: false }, (res) => { res.resume(); resolve(res.statusCode); }).on("error", reject));
+  assert.equal(await status(after.pathname), 200, "the second view's page answers on the handed socket");
+  assert.equal(await status(before.pathname), 404, "the first view's link answers no more");
+});
