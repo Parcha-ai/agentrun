@@ -34,6 +34,7 @@ import { HostedProvider, type HostedOptions, mayHaveMade, timeoutsOf } from "./h
 import { allPages, httpsBase, jsonOf, type Rest, type RestInit, rest } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
 import { dateOf, isWhole } from "./hosted/values.js";
+import type { ProviderNote } from "./mount-archil.js";
 import type { CallContext, ComputerSpec, Refusal } from "./provider.js";
 import { failFor, ok, type Result } from "./result.js";
 
@@ -89,8 +90,12 @@ const BUILD_BASE = "base";
 /** The build VM's label, its value the box snapshot's name; and its name's start, never a computer's (NAME_PREFIX). */
 const BUILD_LABEL = "agentrun-box-build";
 const BUILD_PREFIX = "agentrun-box-build-";
-/** A build (boot, the recipe, install.sh, save), all of it; and the build VM's time limit, so a build left by a crash ends. */
+/**
+ * A build (the listings, the boot, the recipe, install.sh, the save), all of it, one deadline; the build VM's delete
+ * after it, on its own bound; and the build VM's time limit, so one a crash or a failed delete left ends.
+ */
 const BUILD_MS = 45 * 60_000;
+const CLEANUP_MS = 60_000;
 const BUILD_TTL_S = 2 * 60 * 60;
 /** One call of the build that answers at once. */
 const BUILD_CALL_MS = 60_000;
@@ -226,12 +231,15 @@ class MaritimeHost implements MachineHost {
 	readonly #api: Rest;
 	readonly #fetch: typeof fetch;
 	readonly #pollMs: number;
+	/** Where a box build says what is no failure of it: a build VM whose delete failed. */
+	readonly #onNote: ProviderNote | undefined;
 	/** agentrun-dial's command in each VM this process made, by the VM's id. */
 	readonly #dials = new Map<string, Dial>();
 
-	constructor(options: { apiKey: string; apiUrl: string; fetch: typeof fetch; pollMs: number }) {
+	constructor(options: { apiKey: string; apiUrl: string; fetch: typeof fetch; pollMs: number; onNote: ProviderNote | undefined }) {
 		this.#fetch = options.fetch;
 		this.#pollMs = options.pollMs;
+		this.#onNote = options.onNote;
 		this.#api = this.#client(options.apiUrl, { Authorization: `Bearer ${options.apiKey}` });
 	}
 
@@ -390,19 +398,23 @@ class MaritimeHost implements MachineHost {
 	 * safe where one that under-returns would let a sweep miss a machine.
 	 */
 	async list(labels: Record<string, string>, ctx: HostCall): Promise<Machine[]> {
+		const asked = Object.entries(labels);
+		return (await this.#named(NAME_PREFIX, () => ctx))
+			.flatMap((sandbox) => machineOf(sandbox) ?? [])
+			.filter((machine) => asked.every(([name, value]) => machine.labels[name] === value));
+	}
+
+	/** GET /v1/sandboxes by namePrefix, every page by cursor, each on call()'s bound: the VMs whose name starts so. */
+	async #named(prefix: string, call: () => HostCall): Promise<Sandbox[]> {
 		const page = async (cursor?: string) => {
-			const query = new URLSearchParams({ namePrefix: NAME_PREFIX, limit: String(PAGE), ...(cursor ? { cursor } : {}) });
-			const { body } = await this.#call(this.#api, "GET", `/v1/sandboxes?${query}`, ctx, { retry: true });
+			const query = new URLSearchParams({ namePrefix: prefix, limit: String(PAGE), ...(cursor ? { cursor } : {}) });
+			const { body } = await this.#call(this.#api, "GET", `/v1/sandboxes?${query}`, call(), { retry: true });
 			const read = body as { data?: unknown; nextCursor?: unknown } | null;
 			if (!Array.isArray(read?.data)) throw new HostError("vendor", "GET /v1/sandboxes answered no list");
 			const items = (read.data as Sandbox[]).filter((one) => typeof one?.id === "string" && typeof one.state === "string");
 			return ok({ items, ...(typeof read.nextCursor === "string" && read.nextCursor !== "" ? { next: read.nextCursor } : {}) });
 		};
-		const asked = Object.entries(labels);
-		return orThrow(await allPages<Sandbox>(page, MAX_PAGES, { vendor: MARITIME.id, what: "GET /v1/sandboxes" }))
-			.filter((sandbox) => (sandbox.name ?? "").startsWith(NAME_PREFIX))
-			.flatMap((sandbox) => machineOf(sandbox) ?? [])
-			.filter((machine) => asked.every(([name, value]) => machine.labels[name] === value));
+		return orThrow(await allPages<Sandbox>(page, MAX_PAGES, { vendor: MARITIME.id, what: "GET /v1/sandboxes" })).filter((sandbox) => (sandbox.name ?? "").startsWith(prefix));
 	}
 
 	/** DELETE /v1/sandboxes/{id}: the VM ends (S: "Safe to repeat"); one Maritime no longer has is done. */
@@ -441,11 +453,14 @@ class MaritimeHost implements MachineHost {
 		dial.command = await this.#run(dial.plane, id, dial.env, ctx);
 	}
 
-	/** GET /v1/snapshots, every page by cursor (S SnapshotsResource.list: the account's snapshots and the stock templates): whether one has this name. */
-	async #saved(name: string, ctx: HostCall): Promise<boolean> {
+	/**
+	 * GET /v1/snapshots, every page by cursor, each on call()'s bound (S SnapshotsResource.list: the account's snapshots
+	 * and the stock templates): whether one has this name.
+	 */
+	async #saved(name: string, call: () => HostCall): Promise<boolean> {
 		const page = async (cursor?: string) => {
 			const query = new URLSearchParams({ limit: String(PAGE), ...(cursor ? { cursor } : {}) });
-			const { body } = await this.#call(this.#api, "GET", `/v1/snapshots?${query}`, ctx, { retry: true });
+			const { body } = await this.#call(this.#api, "GET", `/v1/snapshots?${query}`, call(), { retry: true });
 			const read = body as { data?: unknown; nextCursor?: unknown } | null;
 			if (!Array.isArray(read?.data)) throw new HostError("vendor", "GET /v1/snapshots answered no list");
 			return ok({ items: read.data as ({ name?: unknown } | null)[], ...(typeof read.nextCursor === "string" && read.nextCursor !== "" ? { next: read.nextCursor } : {}) });
@@ -456,37 +471,96 @@ class MaritimeHost implements MachineHost {
 	/**
 	 * The box image as a snapshot of the key's account, its name boxMaritimeSnapshot(): found in GET /v1/snapshots,
 	 * or built once (`building` told first), as Morph's and Freestyle's box snapshots are. A build makes a VM of `base`
-	 * (labelled BUILD_LABEL, awake, its time limit BUILD_TTL_S, so one a crash left ends), writes the recipe's files as the
-	 * data plane's user, runs install.sh as root through `sudo -n` and ROOT_GRANT once it passed, and saves the VM under the name
-	 * (POST /v1/sandboxes/{id}/save: its disk and memory, S). The build VM is deleted on every path, on its own bound. A
-	 * save that finds the name taken (409) is another build's of the same recipe, which every caller answers once the
-	 * account lists it. The VM's create is never signalled, only bounded: a cancel mid-call would lose the id of what
-	 * Maritime made. A cancel is answered once the id is held, so the finally deletes the VM; a create whose answer is lost
-	 * is left to its time limit.
+	 * (named BUILD_PREFIX, labelled BUILD_LABEL, awake, its time limit BUILD_TTL_S), writes the recipe's files as the data
+	 * plane's user, runs install.sh as root through `sudo -n` and ROOT_GRANT once it passed, and saves the VM under the
+	 * name (POST /v1/sandboxes/{id}/save: its disk and memory, S). A save that finds the name taken (409) is another
+	 * build's of the same recipe, which every caller answers once the account lists it.
+	 *
+	 * One deadline, BUILD_MS, bounds all of it: a signal that cuts the call in flight, every listing page, command and
+	 * save included, and the REST client's retries with it; the build then throws timeout (a cancel stays aborted). The
+	 * VM's create alone is never signalled, only bounded (BUILD_CALL_MS a try): a cancel mid-call would lose the id of what
+	 * Maritime made, so a cancel or the deadline is answered once the id is held. The build VM is then deleted on every
+	 * path, on its own bound, CLEANUP_MS. A delete that fails is said: in a failed build's error, or as a note of a saved
+	 * one, with the VM's id. Maritime ends that VM at its time limit, and every prepareImage first deletes the build VMs
+	 * older than a build and its delete (#sweepBuilds), which the janitor never sees (list() is computers' alone). A create
+	 * whose answer is lost leaves a VM that sweep finds too.
 	 */
 	async boxSnapshot(name: string, building: () => void, signal: AbortSignal | undefined): Promise<string> {
 		const end = Date.now() + BUILD_MS;
-		const call = (): HostCall => ({ timeoutMs: Math.max(1, Math.min(BUILD_CALL_MS, end - Date.now())), ...(signal ? { signal } : {}) });
-		if (await this.#saved(name, call())) return name;
-		building();
-		const json = { name: `${BUILD_PREFIX}${randomBytes(6).toString("hex")}`, from: BUILD_BASE, metadata: { [BUILD_LABEL]: name }, network: { egress: "all" }, keepAwake: true, timeLimitSeconds: BUILD_TTL_S };
-		const made = (await this.#call(this.#api, "POST", "/v1/sandboxes", { timeoutMs: BUILD_CALL_MS }, { json, retry: (status) => status === 429 })).body as Sandbox | null;
-		if (typeof made?.id !== "string" || !ID.test(made.id)) throw new HostError("vendor", `POST /v1/sandboxes answered no VM id for the box build: ${show(made?.id)}`);
-		const vm = made.id;
+		const deadline = new AbortController();
+		const timer = setTimeout(() => deadline.abort(), BUILD_MS);
+		const bound = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+		const call = (): HostCall => ({ timeoutMs: Math.max(1, Math.min(BUILD_CALL_MS, end - Date.now())), signal: bound });
+		const made: { vm?: string } = {};
+		let failed: { error: unknown } | undefined;
 		try {
-			if (signal?.aborted) throw new HostError("aborted", `the box build was aborted after its VM ${vm} was made`);
-			const unstarted = "box/install.sh was not started";
-			const running = await this.#untilRunning(made, end, { timeoutMs: Math.max(1, end - Date.now()), ...(signal ? { signal } : {}) }, unstarted);
-			const plane = this.#planeOf(running, unstarted);
-			const files = await Promise.all(RECIPE_FILES.map(async (file) => `printf %s '${(await readFile(new URL(`../box/${file}`, import.meta.url))).toString("base64")}' | base64 -d > ${BUILD_DIR}/${file}`));
-			await this.#ran(plane, vm, ["sh", "-c", ["umask 022", `rm -rf ${BUILD_DIR}`, `mkdir -p ${BUILD_DIR}`, ...files].join(" && ")], "the recipe's upload", end, call, signal);
-			await this.#ran(plane, vm, BUILD_INSTALL, "box/install.sh", end, call, signal);
-			const saved = await this.#call(this.#api, "POST", `/v1/sandboxes/${vm}/save`, { ...call(), timeoutMs: Math.max(1, end - Date.now()) }, { json: { name }, retry: (status) => status === 429, accept: (status) => status === 409 || (status >= 200 && status < 300) });
-			if (saved.status === 409 && !(await this.#saved(name, call()))) throw new HostError("vendor", `POST /v1/sandboxes/${vm}/save answered 409, and the account lists no snapshot ${name}: ${show(saved.body)}`);
+			await this.#sweepBuilds(name, call);
+			if (await this.#saved(name, call)) return name;
+			building();
+			await this.#build(name, made, end, call, bound);
+		} catch (error) {
+			failed = { error: deadline.signal.aborted && !signal?.aborted ? new HostError("timeout", `the box build did not end within ${seconds(BUILD_MS)}`) : error };
 		} finally {
-			await this.delete(vm, { timeoutMs: BUILD_CALL_MS }).catch(() => {});
+			clearTimeout(timer);
 		}
+		const { vm } = made;
+		const why = vm === undefined ? undefined : await this.#letGo(vm);
+		if (vm !== undefined && why !== undefined) {
+			const left = `its build VM ${vm} was not deleted (${why}): Maritime ends it at its ${seconds(BUILD_TTL_S * 1000)} time limit, and a later prepareImage deletes it`;
+			if (failed === undefined) this.#onNote?.({ computer: vm, note: `the box snapshot ${name} was saved, and ${left}` });
+			else failed = { error: new HostError(codeOfError({}, failed.error),`${failed.error instanceof Error ? failed.error.message : String(failed.error)}; ${left}`) };
+		}
+		if (failed !== undefined) throw failed.error;
 		return name;
+	}
+
+	/** The build itself, on the deadline's signal: the VM made (its id kept in `made` at once), booted, built and saved. */
+	async #build(name: string, made: { vm?: string }, end: number, call: () => HostCall, signal: AbortSignal): Promise<void> {
+		if (signal.aborted) throw new HostError("aborted", "the box build was aborted before its VM was made");
+		const json = { name: `${BUILD_PREFIX}${randomBytes(6).toString("hex")}`, from: BUILD_BASE, metadata: { [BUILD_LABEL]: name }, network: { egress: "all" }, keepAwake: true, timeLimitSeconds: BUILD_TTL_S };
+		const posted = (await this.#call(this.#api, "POST", "/v1/sandboxes", { timeoutMs: BUILD_CALL_MS }, { json, retry: (status) => status === 429 })).body as Sandbox | null;
+		if (typeof posted?.id !== "string" || !ID.test(posted.id)) throw new HostError("vendor", `POST /v1/sandboxes answered no VM id for the box build: ${show(posted?.id)}`);
+		const vm = (made.vm = posted.id);
+		if (signal.aborted) throw new HostError("aborted", `the box build was aborted after its VM ${vm} was made`);
+		const unstarted = "box/install.sh was not started";
+		const running = await this.#untilRunning(posted, end, { timeoutMs: Math.max(1, end - Date.now()), signal }, unstarted);
+		const plane = this.#planeOf(running, unstarted);
+		const files = await Promise.all(RECIPE_FILES.map(async (file) => `printf %s '${(await readFile(new URL(`../box/${file}`, import.meta.url))).toString("base64")}' | base64 -d > ${BUILD_DIR}/${file}`));
+		await this.#ran(plane, vm, ["sh", "-c", ["umask 022", `rm -rf ${BUILD_DIR}`, `mkdir -p ${BUILD_DIR}`, ...files].join(" && ")], "the recipe's upload", end, call, signal);
+		await this.#ran(plane, vm, BUILD_INSTALL, "box/install.sh", end, call, signal);
+		const saved = await this.#call(this.#api, "POST", `/v1/sandboxes/${vm}/save`, { timeoutMs: Math.max(1, end - Date.now()), signal }, { json: { name }, retry: (status) => status === 429, accept: (status) => status === 409 || (status >= 200 && status < 300) });
+		if (saved.status === 409 && !(await this.#saved(name, call))) throw new HostError("vendor", `POST /v1/sandboxes/${vm}/save answered 409, and the account lists no snapshot ${name}: ${show(saved.body)}`);
+	}
+
+	/** The build VM deleted on its own bound, CLEANUP_MS, whatever cut the build: undefined once done, else why not. */
+	async #letGo(vm: string): Promise<string | undefined> {
+		const cut = new AbortController();
+		const timer = setTimeout(() => cut.abort(), CLEANUP_MS);
+		try {
+			await this.delete(vm, { timeoutMs: CLEANUP_MS, signal: cut.signal });
+			return undefined;
+		} catch (error) {
+			return cut.signal.aborted ? `DELETE /v1/sandboxes/${vm} did not answer within ${seconds(CLEANUP_MS)}` : error instanceof Error ? error.message : String(error);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/**
+	 * Build VMs a crash, a lost create answer or a failed delete left, deleted: named BUILD_PREFIX, labelled BUILD_LABEL,
+	 * not ended, and made longer ago than a build and its delete take, so never a build still running (on any server). A
+	 * listing or a delete that fails is a note, never the build's failure: Maritime ends each at its time limit either way.
+	 * A cut by the deadline or a cancel is thrown.
+	 */
+	async #sweepBuilds(name: string, call: () => HostCall): Promise<void> {
+		const said = (computer: string, what: string, then: string) => (error: unknown) => {
+			if (call().signal?.aborted) throw error;
+			this.#onNote?.({ computer, note: `${what} (${error instanceof Error ? error.message : String(error)}): ${then}` });
+		};
+		const before = Date.now() - BUILD_MS - CLEANUP_MS;
+		const listed = await this.#named(BUILD_PREFIX, call).catch(said(name, "the box build VMs left before were not listed", "Maritime ends each at its time limit"));
+		const left = (listed ?? []).filter((one) => one.state !== "ended" && typeof one.metadata?.[BUILD_LABEL] === "string" && (dateOf(one.createdAt)?.getTime() ?? Number.POSITIVE_INFINITY) < before);
+		for (const one of left) await this.delete(one.id, call()).catch(said(one.id, `a box build's VM, made ${one.createdAt}, was not deleted`, "Maritime ends it at its time limit"));
 	}
 
 	/**
@@ -534,6 +608,6 @@ export class MaritimeProvider extends HostedProvider {
 		const { apiKey, apiUrl = DEFAULT_API_URL, fetch: fetcher = globalThis.fetch, timeouts = {}, ...rest } = options ?? ({} as MaritimeProviderOptions);
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, a Maritime API key, is required: the provider reads no environment, so the caller passes it");
 		if (typeof fetcher !== "function") throw new Error("options.fetch must be a function, as the global fetch is");
-		super(new MaritimeHost({ apiKey, apiUrl: httpsBase(apiUrl, "the Maritime API URL"), fetch: fetcher, pollMs: timeoutsOf(timeouts).pollMs }), { ...rest, timeouts });
+		super(new MaritimeHost({ apiKey, apiUrl: httpsBase(apiUrl, "the Maritime API URL"), fetch: fetcher, pollMs: timeoutsOf(timeouts).pollMs, onNote: rest.onNote }), { ...rest, timeouts });
 	}
 }

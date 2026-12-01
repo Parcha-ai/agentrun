@@ -645,7 +645,7 @@ test("maritime is in the registry, and its conformance module reads COMPUTER_MAR
 	await assert.rejects(maritimeModule.conformanceImage({ env }), /set AGENTRUN_COMPUTER_LIVE_MARITIME=1/, "the box snapshot is built live");
 	const vendor = fakeMaritime({ saved: [IMAGE] });
 	assert.equal(await maritimeModule.conformanceImage({ env: { ...env, AGENTRUN_COMPUTER_LIVE_MARITIME: "1" }, fetch: vendor.fetch }), IMAGE);
-	assert.deepEqual([...new Set(vendor.calls.map(({ method, path }) => `${method} ${path}`))], ["GET /v1/snapshots"]);
+	assert.deepEqual([...new Set(vendor.calls.map(({ method, path }) => `${method} ${path}`))], ["GET /v1/sandboxes", "GET /v1/snapshots"], "the build VMs a crash left, then the snapshots");
 	assert.equal(await maritimeModule.conformanceImage({ env: { ...env, COMPUTER_MARITIME_IMAGE: "my-box" } }), "my-box");
 	assert.throws(() => maritimeModule.dialKit({ env }), /^Error: Maritime's machines dial the server that minted their tokens, and this run has no public server: run its Core with packages\/serve\/scripts\/dial-conformance\.mjs --provider maritime/);
 });

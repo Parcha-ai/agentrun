@@ -3500,9 +3500,12 @@ OCI reference (`404 snapshot_not_found`, whatever its docs say), so `prepareImag
 `base` (Ubuntu 24.04), the recipe written to it, `box/install.sh` run as root through `sudo -n`, then, once its own
 check passed, `sudo` given back to the data plane's `user` for one command alone, the dial launcher
 `/usr/local/sbin/agentrun-maritime-dial`, with the boot env's names kept ([PROVIDERS.md](PROVIDERS.md#machines-that-dial-in)
-says why and how), the VM saved with `POST /v1/sandboxes/{id}/save` and deleted on every path. The build is bounded at
-45 minutes and its VM's time limit is 2 hours (`BUILD_MS` and `BUILD_TTL_S` in `src/maritime.ts`); a new recipe or
-launcher is a new snapshot. It is a sandbox alone: no desktop and no Archil mount. Maritime runs on the shared machine-host adapter
+says why and how), the VM saved with `POST /v1/sandboxes/{id}/save` and deleted on every path. One deadline of 45
+minutes bounds the whole build, every listing page, command and save with their retries; the build VM's delete has 60 s
+of its own, and its time limit is 2 hours (`BUILD_MS`, `CLEANUP_MS` and `BUILD_TTL_S` in `src/maritime.ts`). A delete
+that fails names the VM in the failed build's error, or in a note (`onNote`) when the snapshot was saved. Build VMs are
+named `agentrun-box-build-` and labelled `agentrun-box-build`, so no computer listing or janitor sees them; each
+`prepareImage()` deletes the ones older than a build and its delete. A new recipe or launcher is a new snapshot. It is a sandbox alone: no desktop and no Archil mount. Maritime runs on the shared machine-host adapter
 ([PROVIDERS.md](PROVIDERS.md)) as a [dial](PROVIDERS.md#machines-that-dial-in) host: a command's stdin is one string
 given at its start, which can't carry the daemon's stdio, so the VM dials the server. `src/maritime.ts` is its
 `MachineHost`, over Maritime's REST API with `fetch` and the shared REST client (no SDK): the control plane
