@@ -678,6 +678,16 @@ export type RunnerCut = HeldRedact;
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
  *  writes (big-writes.ts), let go at the claim's release and, by the caller, when the run's channel ends. */
+/** The run's process's calls on the runner's held side: its own members alone. A name of Object's prototype
+ *  (constructor, toString) is no call of Held. */
+export function heldDispatch(held: Held): (method: string, args: unknown[]) => unknown {
+  return (method, args) => {
+    const fn = Object.hasOwn(held, method) ? (held as unknown as Record<string, (...a: unknown[]) => unknown>)[method] : undefined;
+    if (typeof fn !== "function") throw new ClaimRefused(`the runner holds no ${method} for a run`);
+    return fn(...args);
+  };
+}
+
 export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, reads: ClaimReads, cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites = runBigWrites()): { held: Held; inputs(): Promise<void>; release(): Promise<void>; projectEnd?(): Promise<void> } {
   const { claim, run, launch, revision, claimed } = reads;
   // The plan as the run asks for it: a renewal refused because the runner is closing hands the run back (handingBack).
@@ -1013,6 +1023,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         store,
         {
           ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
+          // The agent's browser computer opens a profile only of the sign-in handed to this run (runSignIn below), as the
+          // plane's browser does.
+          signIn: (vendor: string) => handedSignIns.get(vendor),
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The run's ledger, in its process: the claim's computers' time metered on it, priced by this runner's settings.
@@ -1488,12 +1501,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           channel.expose("journal", journalTarget(loopDeps.journal(claim), cut));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
-          channel.expose("held", (method, args) => {
-            // Its own members alone: a name of Object's prototype (constructor, toString) is no call of Held.
-            const fn = Object.hasOwn(heldSide.held, method) ? (heldSide.held as unknown as Record<string, (...a: unknown[]) => unknown>)[method] : undefined;
-            if (typeof fn !== "function") throw new ClaimRefused(`the runner holds no ${method} for a run`);
-            return fn(...args);
-          });
+          channel.expose("held", heldDispatch(heldSide.held));
           channel.expose("runner", async (method, args) => {
             switch (method) {
               case "flush":

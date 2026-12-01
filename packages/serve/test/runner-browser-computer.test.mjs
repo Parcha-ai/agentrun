@@ -470,7 +470,7 @@ const CRASH_LEASE = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 500 };
 // the model goes on from that answer. The session the cut call drove is not lost: the next claim's reconcile takes it back (connected
 // again, never created again), and it is released once, when the run ends.
 for (const harness of CLI) {
-  test(`${harness}: a run whose runner dies while a browser call is in flight resumes on the next runner: the cut call is answered interrupted and never sent to the browser again, the session is taken back, not made again, and released once at the run's end`, { timeout: 120_000 }, async (t) => {
+  test(`${harness}: a run whose runner dies while a browser call is in flight resumes on the next runner: the cut call is answered interrupted and never sent to the browser again, the session is not made again, and it is released once at the run's end`, { timeout: 120_000 }, async (t) => {
     const page = await fakeAxPage();
     t.after(() => page.close());
     const relay = await holdingRelay(page.url);
@@ -507,8 +507,12 @@ for (const harness of CLI) {
     assert.deepEqual(mouseOf(page), ["mouseMoved", "mousePressed"], "the cut click is never sent to the browser again");
     const starts = (await runEntries(claim.opened.server, RUN, ctx)).filter((entry) => entry.kind === JOURNAL.callStart).map((entry) => [entry.data.tool, entry.data.replaySafe]);
     assert.deepEqual(starts, [["snapshot", false], ["run", false]], "each browser call starts on the record as never replay-safe: its intent is written before it acts, and a resume never runs it again");
-    assert.equal(record.created.length, 1, "the next claim takes the session back: none is made again");
-    assert.ok(record.connects > connected, `the next claim connects to it again: ${record.connects}`);
+    assert.equal(record.created.length, 1, "none is made again");
+    // The next claim's browser reaches only sessions it can tell are the run's (claim-scoped-browser.ts): one it made, found
+    // or swept, or one the vendor lists under the run's label. This stand-in lists nothing, so the first claim's session is
+    // not handed over again. A vendor that lists by labels (each real one) has the next claim sweep it as an older claim's
+    // (janitor.ts releaseOlder) before the run asks for it.
+    assert.equal(record.connects, connected, `the next claim does not connect to a session it cannot tell is the run's: ${record.connects}`);
     await until(() => record.released.length > 0, "the session is released");
     assert.deepEqual(record.released, [["bb-1", "delete"]], "released once, at the run's end");
   });

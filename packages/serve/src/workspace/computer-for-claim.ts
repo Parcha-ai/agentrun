@@ -71,6 +71,7 @@ import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSett
 import { computerDenied } from "../tool-gate.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
+import { claimScoped, type SignIn } from "./claim-scoped-browser.js";
 import type { RunComputer, RunHold } from "./run-tools.js";
 import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, storedFolder } from "./synced-folder.js";
 import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
@@ -142,7 +143,14 @@ export type OpenComputerView = (args: {
   readonly gone?: () => Promise<boolean>;
 }) => Promise<{ readonly ok: true; readonly view: { close(why: ViewEnd): unknown } } | { readonly ok: false; readonly refused: "fenced" | "bad_tag" | "kind" | "failed"; readonly message: string }>;
 
+/** No sign-in handed for any vendor: every profile a session asks for is refused. */
+const NO_SIGN_IN: SignIn = () => undefined;
+
 export interface ComputerForClaimDeps {
+  /** The sign-in the runner handed the run for a browser vendor (run-child-host.ts handedSignIns, the plane browser's
+   *  source too): a session the agent's browser computer opens takes that profile, pointer and save alike, or none.
+   *  Absent, none was handed, and every profile is refused (claim-scoped-browser.ts). */
+  readonly signIn?: SignIn;
   /** The server's folder mode: 1, a folder of this machine; 2, Archil. */
   readonly mode: 1 | 2;
   /** In Mode 2, the server's Archil region where it has no serverless exec (archil-settings.ts noExecRegionOf): a run
@@ -1447,7 +1455,11 @@ export async function computerForClaim(
         const sweptAt = new Date().toISOString();
         const opened = claimBrowser(provider, spec);
         madeBy = entry;
-        const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
+        const withSwept = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
+        // The server's Settings → Computers keys are one account every owner on the server shares: the run's browser tool,
+        // in the run's own process, reaches only this run's sessions through it, as the tool plane's browser does.
+        // A session's profile is the sign-in the runner handed the run for this vendor, or none (NO_SIGN_IN).
+        const browser = claimScoped(withSwept, entry.id, provider, { runId: launch.runId, epoch: launch.epoch }, { known: new Set(), open: new Map() }, deps.signIn ?? NO_SIGN_IN);
         return { id: entry.id, groups: ["cdp"], browser, release: opened.release };
       }
       let launched: Awaited<ReturnType<typeof ownedLaunch>> | ProviderComputer;
