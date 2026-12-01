@@ -14,7 +14,7 @@
 // next run reaches nothing of them.
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, rm } from "node:fs/promises";
+import { chmod, mkdir } from "node:fs/promises";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
@@ -54,6 +54,7 @@ import { childLearningOf } from "./child-learning.js";
 import { noMountCredential, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { scratchHold } from "../store/scratch-hold.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { waitEndedKey } from "../browser-wait-ended.js";
@@ -371,17 +372,25 @@ export async function reapSlot(isolation: Extract<RunIsolation, { kind: "uid" }>
   return reaped.code === 0 && back;
 }
 
-/** After a reap that held: the run's scratch folder as a claim's end in the runner's own process leaves it (cli-run-spec.ts
- *  sweepScratch), with the temporary folder the runner laid for its process (its TMPDIR) gone too. The agent's folder
- *  above it stays: another run's start may be laying it (0711) at this moment, and the start sweep takes it once empty.
- *  Logged, never thrown. */
-async function sweepRunScratch(data: string, agentId: string, claim: Claim, log: (line: string) => void): Promise<void> {
+/** Before the run's process starts: its scratch folder swept whole and its claim's folder laid, as a claim's start in the
+ *  runner's own process does (cli-run-spec.ts sweepAtStart), by the runner, under the scratch's hold: the process never
+ *  takes it (a slot's user may not open it) and sweeps nothing itself. Thrown, in words. */
+async function layRunScratch(data: string, store: Pick<Store, "runs">, agentId: string, claim: Claim): Promise<void> {
+  const harnesses = join(scratchFolder(data, agentId, claim.runId), "harness");
+  const { sweepAtStart } = await import("./cli-run-spec.js");
+  await sweepAtStart(harnesses, claim.epoch, () => store.runs.get(claim.runId), scratchHold(data, claim.runId));
+}
+
+/** After the run's process ended (on a slot, after a reap that held): its scratch folder swept as a claim's end in the
+ *  runner's own process sweeps it (cli-run-spec.ts sweepScratch), the temporary folder the runner laid for its process
+ *  (its TMPDIR) with it. The agent's folder above it stays: another run's start may be laying it (0711) at this moment,
+ *  and the start sweep takes it once empty. Logged, never thrown. */
+async function sweepRunScratch(data: string, store: Pick<Store, "runs">, agentId: string, claim: Claim, log: (line: string) => void): Promise<void> {
   const scratch = scratchFolder(data, agentId, claim.runId);
   const harnesses = join(scratch, "harness");
   try {
-    await rm(join(scratch, "tmp"), { recursive: true, force: true });
     const { sweepScratch } = await import("./cli-run-spec.js");
-    await sweepScratch(harnesses, claim.epoch, [harnesses, scratch]);
+    await sweepScratch(harnesses, claim.epoch, [harnesses, scratch], () => store.runs.get(claim.runId), scratchHold(data, claim.runId));
   } catch (error) {
     log(`run ${claim.runId}: its scratch folder could not be swept: ${(error as Error)?.message ?? error}`);
   }
@@ -1501,6 +1510,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // perhaps shut (a run's own chmod 700): taken back first, so the inputs and folders below are laid as the
           // server's, then given to this slot.
           if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, tops);
+          await layRunScratch(deps.data, deps.store, runRow.agentId, claim);
           // The run's uploads and opening message, placed by the runner before its process starts (their hold is the
           // server's alone), then given to the slot with its folders.
           await heldSide.inputs();
@@ -1610,9 +1620,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             return false;
           });
           await heldSide.release();
-          // The run's scratch folder, which its process may not remove (the folder above it is the server's): swept here
-          // once the reap made what is in it the server's, as a run in the runner's own process sweeps it.
-          if (reaped && isolation.kind === "uid" && slot !== undefined) await sweepRunScratch(deps.data, runRow.agentId, claim, log);
+          // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here once
+          // the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's own
+          // process sweeps it.
+          if (reaped) await sweepRunScratch(deps.data, deps.store, runRow.agentId, claim, log);
           // No kill of this run reaps the slot once it is given back: those still reaping end first.
           await hold?.settle();
           await letGo(slot, reaped, claim.runId);

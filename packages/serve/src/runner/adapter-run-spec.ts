@@ -70,6 +70,7 @@ import { childLearningOf } from "./child-learning.js";
 import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
+import { scratchHold } from "../store/scratch-hold.js";
 import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
 import { DEFAULT_HARNESS } from "../harness.js";
@@ -259,6 +260,9 @@ export interface AdapterSpecDeps {
    *  on purpose does not wait out MODEL_RETRY's two and a half minutes. No environment variable, flag or setting maps onto
    *  it; absent, MODEL_RETRY and MODEL_STREAM. */
   readonly modelRetry?: Pick<AdapterLoopOptions, "retry" | "stream">;
+  /** For tests only: how long a claim waits for its run's scratch hold (scratch-hold.ts), so a test that keeps the hold
+   *  does not wait out the minute. No environment variable, flag or setting maps onto it; absent, SCRATCH_HOLD_WAIT_MS. */
+  readonly scratchHoldWaitMs?: number;
   /** The runs' GenAI tracing (AdapterLoopOptions.tracing): in a run's own process, the one posted to its runner
    *  (run-child.ts); absent, this process's own. */
   readonly tracing?: AdapterLoopOptions["tracing"];
@@ -848,12 +852,20 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   }
   // The run's adapter is its runner's (runner/adapters/index.ts RunnerHarness: pi's, or the one a harness module's entry
   // brings), made from the run's launch on its route. Its private files, where it keeps any, go in this claim's folder of
-  // the run's scratch (the CLI spec's layout), swept at the claim's end with the earlier claims' and any parent left empty.
+  // the run's scratch (the CLI spec's layout): the scratch swept whole and that folder laid at the claim's start, swept
+  // whole again at its end, then any parent left empty, as the CLI spec does (sweepAtStart, sweepScratch). A run in a
+  // process of its own sweeps nothing: its runner does (run-child-host.ts).
   // The run's one redactor is the launch's (HarnessLaunch.redact). pi's own options (its extensions, tools, the model's
   // catalog entry, hosted search, tiers, and the route's whole provider) are the harness's own (`extra`), passed on as given.
   const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
   const harnesses = join(scratch, "harness");
-  holds.hold({ scratch: { sweep: async () => (await import("./cli-run-spec.js")).sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)]) } });
+  if (!(deps.sealKey === undefined && runnerSeam())) {
+    const { sweepAtStart, sweepScratch } = await import("./cli-run-spec.js");
+    const recorded = () => deps.store.runs.get(claim.runId);
+    const hold = scratchHold(deps.data, claim.runId, deps.scratchHoldWaitMs);
+    holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, hold) } });
+    await sweepAtStart(harnesses, claim.epoch, recorded, hold);
+  }
   const adapter = await runner.adapter({
     run,
     model: route.model,

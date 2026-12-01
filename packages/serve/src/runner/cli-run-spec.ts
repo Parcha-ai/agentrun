@@ -13,9 +13,11 @@
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
-import { mkdir, readdir, rm, rmdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmod, type FileHandle, lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
@@ -44,7 +46,7 @@ import { launchAllowancesOf } from "../run-limits.js";
 import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
-import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { withoutKindSkill } from "../workspace/kind-skills.js";
@@ -70,6 +72,7 @@ import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { held as runnerSeam, heldSignInReads } from "./held.js";
+import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
@@ -248,35 +251,212 @@ export function inGrantOrder<T extends { readonly name: string }>(tools: readonl
   return keyed.sort((a, b) => a.key - b.key || a.given - b.given).map(({ tool }) => tool);
 }
 
-/** Every earlier claim's private folder of the run (`<harnesses>/<n>`, n below `epoch`) removed: what a claim whose runner
- *  died left (its release never ran), or a sweep of its own cut off partway. A claim at `epoch` or later (a live one, or a
- *  next claim's while this one lets go late) is never touched. Each removal is whole or is finished by the next sweep. */
-export async function sweepEarlier(harnesses: string, epoch: number): Promise<void> {
-  let names: string[];
+/** What the store records of a run now: the epoch of its claim, and the runner holding that claim (none: the run was
+ *  released, parked or ended). A run's row (RunRow) is one. A run the store has no row for reads undefined. */
+export type RunRecorded = { readonly epoch: number; readonly runner: string | null };
+export type Recorded = () => Promise<RunRecorded | undefined>;
+
+const errno = (error: unknown): string | undefined => (error as NodeJS.ErrnoException)?.code;
+const unlessGone = (error: unknown): Promise<void> => (errno(error) === "ENOENT" ? Promise.resolve() : Promise.reject(error));
+const LINUX = process.platform === "linux";
+/** O_PATH (Linux): a handle on a folder that needs no permission on the folder itself, only on the way to it. */
+const O_PATH = 0o10000000;
+const thrown = (failures: readonly unknown[]): void => {
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, failures.map((error) => (error as Error)?.message ?? String(error)).join("; "));
+};
+
+/** Folder `at` opened to read, never through a link at its own name: a link there is ELOOP or ENOTDIR, a FIFO ENOTDIR, and
+ *  neither blocks. A folder its owner may not read (0000, 0300) is held first by an O_PATH handle (Linux), made the
+ *  owner's to read and change through that handle's /proc/self/fd entry (which names the folder held, never a path a
+ *  link could redirect), then opened through the same entry. */
+async function openFolder(at: string): Promise<FileHandle> {
   try {
-    names = await readdir(harnesses);
+    return await open(at, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
+    if (errno(error) !== "EACCES" || !LINUX) throw error;
   }
-  for (const name of names) {
-    if (/^\d+$/.test(name) && Number(name) < epoch) await rm(join(harnesses, name), { recursive: true, force: true });
+  const path = await open(at, O_PATH | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const self = `/proc/self/fd/${path.fd}`;
+    const { mode } = await path.stat();
+    await chmod(self, (mode & 0o7777) | 0o700);
+    return await open(self, constants.O_RDONLY | constants.O_DIRECTORY);
+  } finally {
+    await path.close();
   }
 }
 
-/** A claim's end: every earlier claim's folder of the run (sweepEarlier) and the claim's own (`<harnesses>/<epoch>`)
- *  removed, then each of `parents` in order while it is empty: one another claim of the run has laid things in since (a
- *  follow-up's) stays, with what is in it. Run again over what a cut-off sweep left, it finishes it. */
-export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[]): Promise<void> {
-  // An earlier folder that cannot be swept never keeps this claim's own folder: its removal is attempted anyway, and the
-  // earlier failure is thrown after it (with this one's, when both fail).
+/** `name` in folder `parent` removed whatever its permissions, never followed. A file, a link, a FIFO or a socket is
+ *  unlinked (a link itself, never what it points at). A folder is opened without following a link (openFolder), made its
+ *  owner's to read and change through that open handle (fchmod u+rwx, never a chmod by path), emptied entry by entry
+ *  through the same handle (its /proc/self/fd entry on Linux), then removed: a read-only (0555) folder a CLI or any writer
+ *  left goes with what is in it. An entry that cannot be removed never keeps the others: each is tried, and what failed
+ *  is thrown after. */
+export async function removeEntry(parent: string, name: string): Promise<void> {
+  return removeAt(parent, name, undefined, 0);
+}
+
+/** How deep removeEntry goes below the folder it was asked to remove, each level one open descriptor, before it moves a
+ *  folder up to that top folder to remove it from there: a folder of any depth costs at most this many at once. */
+const REMOVE_DEPTH = 64;
+
+/** removeEntry at `depth` below `top`, the top folder's handle path (undefined at the top itself). A folder at
+ *  REMOVE_DEPTH, once opened and made its owner's through its handle, is moved up into `top` (one rename: a link put at
+ *  its name since is moved itself, never followed), and the top folder is read again until a pass moves nothing up. */
+async function removeAt(parent: string, name: string, top: string | undefined, depth: number): Promise<void> {
+  const at = join(parent, name);
+  let held: FileHandle;
+  try {
+    held = await openFolder(at);
+  } catch (error) {
+    const code = errno(error);
+    if (code === "ENOENT") return;
+    if (code === "ENOTDIR" || code === "ELOOP") return unlink(at).catch(unlessGone);
+    throw error;
+  }
+  let failures: unknown[] = [];
+  try {
+    const { mode } = await held.stat();
+    if ((mode & 0o700) !== 0o700) await held.chmod((mode & 0o7777) | 0o700);
+    if (top !== undefined && depth >= REMOVE_DEPTH) {
+      await rename(at, join(top, `.deep-${randomBytes(6).toString("hex")}`));
+      return;
+    }
+    const self = LINUX ? `/proc/self/fd/${held.fd}` : at;
+    // Below the top, one pass. At the top, passes until one moves nothing up: what a pass moved up is removed by the
+    // next, and the failures thrown are the last pass's alone.
+    for (;;) {
+      const names = await readdir(self);
+      failures = [];
+      for (const inner of names) await removeAt(self, inner, top ?? self, depth + 1).catch((error: unknown) => { failures.push(error); });
+      if (top !== undefined || names.length === 0 || failures.length >= names.length) break;
+    }
+  } finally {
+    await held.close();
+  }
+  thrown(failures);
+  await rmdir(at).catch(unlessGone);
+}
+
+const isFolder = (at: string): Promise<boolean> => lstat(at).then((stat) => stat.isDirectory(), (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error)));
+
+/** Whether a claim later than `epoch` holds the run's scratch: the store records a runner holding the run at an epoch
+ *  above it, and that claim's own folder (`<harnesses>/<its epoch>`) is laid, a folder in a folder (never a link). An
+ *  epoch above `epoch` alone says nothing: the store moves a run's epoch on by one at its end and at a park with no claim
+ *  made, so its next claim is two above. A `<harnesses>/<n>` no claim holds (one a file of the run's put there) keeps
+ *  nothing. Read under the scratch's hold, where a claim lays its folder: what it says holds until the hold is let go. */
+export async function laterClaimHolds(harnesses: string, epoch: number, recorded: Recorded): Promise<boolean> {
+  const now = await recorded();
+  if (!now?.runner || !Number.isSafeInteger(now.epoch) || now.epoch <= epoch) return false;
+  return (await isFolder(harnesses)) && isFolder(join(harnesses, String(now.epoch)));
+}
+
+/** The folder a run's scratch is set aside in (scratchAsideFolder), for its harnesses folder
+ *  (`<data>/scratch/<agent>/<run>/harness`). */
+const asideOf = (harnesses: string): string => scratchAsideFolder(dirname(dirname(dirname(dirname(harnesses)))));
+
+/** How long a folder set aside stays before a runner's start sweep removes it (sweepAside): a removal still running
+ *  elsewhere, of a scratch of any size, is never raced. */
+export const SCRATCH_ASIDE_GRACE_MS = 3_600_000;
+
+/** The run's whole scratch folder (the one holding `harnesses`) moved aside in one rename, to
+ *  `<data>/scratch-aside/<run>.<epoch>.<ms>.<hex>`: its name, or undefined when there is no scratch. Done under the
+ *  scratch's hold, which it keeps for that one rename whatever the scratch holds; the folder set aside is removed
+ *  (removeEntry) once the hold is let go. A rename moves a link at the scratch's name itself, never what it points at.
+ *  A scratch folder its writer left closed to its owner (0555: a folder moved to another folder needs its own `..`
+ *  changed) is opened without following a link (openFolder) and made its owner's to change through that handle first. */
+async function setAside(harnesses: string, epoch: number): Promise<string | undefined> {
+  const scratch = dirname(harnesses), aside = asideOf(harnesses);
+  await mkdir(aside, { recursive: true, mode: 0o700 });
+  if (!(await lstat(aside)).isDirectory()) throw new Error(`${aside} is not a folder (a link or a file in its place); no scratch is set aside through it`);
+  const name = `${basename(scratch)}.${epoch}.${Date.now()}.${randomBytes(4).toString("hex")}`;
+  const moved = (): Promise<string | undefined> => rename(scratch, join(aside, name)).then(() => name, (error: unknown) => (errno(error) === "ENOENT" ? undefined : Promise.reject(error)));
+  try {
+    return await moved();
+  } catch (error) {
+    if (errno(error) !== "EACCES" && errno(error) !== "EPERM") throw error;
+  }
+  const held = await openFolder(scratch);
+  try {
+    await held.chmod(((await held.stat()).mode & 0o7777) | 0o700);
+  } finally {
+    await held.close();
+  }
+  return moved();
+}
+
+/** A folder `setAside` named, removed whatever it holds (removeEntry), outside the scratch's hold. */
+const removeAside = (harnesses: string, name: string | undefined): Promise<void> => (name === undefined ? Promise.resolve() : removeEntry(asideOf(harnesses), name));
+
+/** At a runner's start: each folder set aside in `<data>/scratch-aside` more than `graceMs` ago (by the time in its name)
+ *  removed, one whose removal was cut off (its runner killed while it removed). A younger one stays: its removal may
+ *  still be running. Returns what was removed and what failed, each failure in words. */
+export async function sweepAside(dataDir: string, graceMs: number = SCRATCH_ASIDE_GRACE_MS, now: number = Date.now()): Promise<{ removed: number; failures: string[] }> {
+  const aside = scratchAsideFolder(dataDir);
+  const names = await readdir(aside).catch((error: unknown) => (errno(error) === "ENOENT" ? [] : Promise.reject(error)));
+  let removed = 0;
+  const failures: string[] = [];
+  for (const name of names) {
+    const at = Number(name.split(".").at(-2));
+    if (Number.isFinite(at) && now - at < graceMs) continue;
+    try {
+      await removeEntry(aside, name);
+      removed += 1;
+    } catch (error) {
+      failures.push(`${name}: ${(error as Error)?.message ?? String(error)}`);
+    }
+  }
+  return { removed, failures };
+}
+
+/** A claim's start, before its harness does, under the scratch's `hold`: the run's whole scratch folder set aside in one
+ *  rename (setAside: what any earlier claim, its CLI or any writer left, a folder already named for this claim's epoch
+ *  among it), then this claim's own folder (`<harnesses>/<epoch>`, 0700) laid; the folder set aside is removed once the
+ *  hold is let go, so the hold lasts one rename whatever the scratch holds. A claim the store records above this one
+ *  that holds the scratch (laterClaimHolds) keeps it all, and this claim is refused: it is superseded. Anything else
+ *  that fails (a hold not had within its wait or refused at a link, the scratch not set aside, this claim's folder not
+ *  laid, what was set aside not removed) refuses the claim for good (ClaimRefused: the run fails in these words, never
+ *  tried again unseen, a parked run's resume included): a harness never starts on what an earlier claim left. */
+export async function sweepAtStart(harnesses: string, epoch: number, recorded: Recorded, hold: ScratchHold): Promise<void> {
+  const refused = (error: unknown): never => {
+    throw new ClaimRefused(`the run's scratch folder could not be swept before its harness started: ${(error as Error)?.message ?? String(error)}`, { cause: error });
+  };
+  let aside: string | undefined;
+  const superseded = new Error("a later claim of the run holds its scratch folder");
+  await hold(async () => {
+    if (await laterClaimHolds(harnesses, epoch, recorded)) throw superseded;
+    aside = await setAside(harnesses, epoch).catch(refused);
+    // Made again if a parent went as it was made (another run's sweep removing the then empty agent folder).
+    for (let tries = 1; ; tries += 1) {
+      try {
+        await mkdir(join(harnesses, String(epoch)), { recursive: true, mode: 0o700 });
+        return;
+      } catch (error) {
+        if (errno(error) !== "ENOENT" || tries === 3) throw error;
+      }
+    }
+  }).catch((error: unknown) => (error === superseded || error instanceof ClaimRefused ? Promise.reject(error) : refused(error)));
+  // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
+  await removeAside(harnesses, aside).catch(refused);
+}
+
+/** A claim's end, under the scratch's `hold`: the run's whole scratch folder set aside in one rename (setAside: this
+ *  claim's own folder, every earlier claim's, and whatever the CLI or any writer left in its working directory), and
+ *  removed once the hold is let go, unless a later claim holds it
+ *  (laterClaimHolds: a follow-up's, claimed while this one let go), whose working directory it then is, swept at that
+ *  claim's own end. Which claim is later is the store's word, read under the hold, never a folder's name. Then each of
+ *  `parents` in order while it is empty. Run again over what a cut-off sweep left, it finishes it. */
+export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[], recorded: Recorded, hold: ScratchHold): Promise<void> {
   const failures: unknown[] = [];
-  await sweepEarlier(harnesses, epoch).catch((error: unknown) => { failures.push(error); });
-  await rm(join(harnesses, String(epoch)), { recursive: true, force: true }).catch((error: unknown) => { failures.push(error); });
-  if (failures.length === 0) await rmEmptyParents(parents);
-  else await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
-  if (failures.length === 1) throw failures[0];
-  if (failures.length > 1) throw new AggregateError(failures, failures.map((error) => (error as Error)?.message ?? String(error)).join("; "));
+  let aside: string | undefined;
+  await hold(async () => {
+    if (!(await laterClaimHolds(harnesses, epoch, recorded))) aside = await setAside(harnesses, epoch).catch((error: unknown) => { failures.push(error); return undefined; });
+    await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
+  }).catch((error: unknown) => { failures.push(error); });
+  // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
+  await removeAside(harnesses, aside).catch((error: unknown) => { failures.push(error); });
+  thrown(failures);
 }
 
 async function rmEmptyParents(parents: readonly string[]): Promise<void> {
@@ -286,9 +466,7 @@ async function rmEmptyParents(parents: readonly string[]): Promise<void> {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOTEMPTY" || code === "EEXIST") return;
-      // A folder this process may not remove ends the climb: a run's own process on a slot (run-child-host.ts) removes
-      // its harness folder, and the run's scratch folder and its agent's are its runner's, which sweeps them after the
-      // slot's reap.
+      // A folder this process may not remove ends the climb.
       if (code === "EACCES" || code === "EPERM") return;
       // Already gone (a sweep cut off after it, or never made): the folder above it may still be left empty.
       if (code !== "ENOENT") throw error;
@@ -349,18 +527,23 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const fakes = deps.evalFakes?.(runRow.agentId);
   const web = fakes?.web;
   if (web) launch = { ...launch, plane: fakedPlane(launch.plane) };
-  // The claim's private folder is swept at the spec's release, the claim's end, then the scratch folder if nothing else is
-  // in it, then the agent's: the next claim, here or on another runner, lays its own, its harness's session coming back from
-  // the run's journal. Its own per claim (by the claim's epoch), so a run reopened while this claim still lets go (its
-  // release follows the run's end commit) never has the next claim's folder swept from under it. A claim whose runner died
-  // never ran its release: every claim sweeps the earlier claims' folders of its run at its start and again at its end, so
-  // a killed CLI's home and session state never outlive the run. Held here, before any step that can fail (the install, the
-  // MCP claim, the computer): a claim that fails in its setup still sweeps what the earlier claims left, as specBuilt lets
-  // go what was held when the build throws.
+  // The run's scratch folder is swept whole at the spec's release, the claim's end (sweepScratch), then the agent's folder
+  // if nothing else is in it: the next claim, here or on another runner, lays its own, its harness's session coming back
+  // from the run's journal. A later claim that holds the scratch (one claimed while this one lets go: its release follows
+  // the run's end commit) keeps it, by the store's word read under the scratch's hold. A claim whose runner died never ran
+  // its release: every claim sweeps the whole scratch at its start too (sweepAtStart), so nothing a killed claim's CLI left
+  // outlives the run or reaches the next claim's working directory. Held here, before any step that can fail (the install,
+  // the MCP claim, the computer): a claim that fails in its setup still sweeps what the earlier claims left, as specBuilt
+  // lets go what was held when the build throws. A run in a process of its own (no seal key) sweeps nothing: its runner
+  // sweeps its scratch before the process starts and after it ends (run-child-host.ts), under the hold its process may
+  // not take.
   const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
   const harnesses = join(scratch, "harness");
   const dir = join(harnesses, String(claim.epoch));
-  holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)]) } });
+  const ownProcess = deps.sealKey === undefined && runnerSeam() !== undefined;
+  const recorded = () => deps.store.runs.get(claim.runId);
+  const scratchHeld = scratchHold(deps.data, claim.runId, deps.scratchHoldWaitMs);
+  if (!ownProcess) holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, scratchHeld) } });
   // Every secret the server keeps sealed (store-secrets.ts) held by the runner's one redactor (the loop's) and this spec's
   // log cut, before any of the run's text is written: a run's text may quote one it was never handed.
   for (const redact of [run.redact, cut]) await holdStored(redact, deps.store, deps.sealKey, deps.data);
@@ -525,16 +708,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // skills laid for it) in this claim's private folder inside it, never on the run's disk. The scratch is an alias of the
   // run's folder for the run's file tools: a path the CLI builds from its working directory lands in the run's folder, and
   // any other absolute path is refused (workspace/paths.ts portPath).
-  // Made again if a parent went as it was made (another claim's sweep removing the then empty scratch or agent folder).
-  for (let tries = 1; ; tries += 1) {
-    try {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || tries === 3) throw error;
-    }
-  }
-  await sweepEarlier(harnesses, claim.epoch).catch((error: unknown) => log(`an earlier claim's scratch folder could not be swept: ${(error as Error)?.message ?? String(error)}`));
+  // Before the CLI starts there: the whole scratch swept and this claim's folder laid (sweepAtStart), refused in words when
+  // the sweep fails. A run in a process of its own finds its folder laid by its runner.
+  if (!ownProcess) await sweepAtStart(harnesses, claim.epoch, recorded, scratchHeld);
+  else await mkdir(dir, { recursive: true, mode: 0o700 });
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv), as the pi spec does.
