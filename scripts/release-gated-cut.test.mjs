@@ -87,6 +87,18 @@ test('the verdict: the same tree passes, the release\'s own files pass, anything
   assert.match(unfolded.say, /1 changes\/ fragment at the tag, unfolded, which the publish job folds into the release: changes\/late\.md/);
 });
 
+test('a release that leaves the connector at its development version is its own files alone: the connector asks nothing of the cut', () => {
+  const base = { cut: A, tag: B, cutTree: 'c'.repeat(40), tagTree: 'd'.repeat(40), fragments: [], commits: [] };
+  const changes = [
+    change('package.json', 'M', pkg('0.1.0-beta.77'), pkg('0.1.0-beta.78')),
+    change('python/pyproject.toml', 'M', '[project]\nversion = "0.4.0"\n', '[project]\nversion = "0.4.1"\n'),
+    change('python/agentrun/__init__.py', 'M', '__version__ = "0.4.0"\n', '__version__ = "0.4.1"\n'),
+    change('CHANGELOG.md', 'M', '# Changelog\n', '# Changelog\n\n## 0.1.0-beta.78\n'),
+  ];
+  assert.deepEqual(versionMoves(changes).map(([from]) => from), ['0.1.0-beta.77', '0.4.0'], 'no connector move: its 0.1.11.dev0 is untouched');
+  assert.equal(verdict({ ...base, changes }).pass, true);
+});
+
 // A throwaway repository: one main, and a release branch cut from it.
 function repository(t) {
   const dir = mkdtempSync(join(tmpdir(), 'gated-cut-'));

@@ -1,15 +1,17 @@
 // The Python projects' release checks (scripts/python-release.mjs): parcha-agentrun is on a version line of its own, a plain x.y.z
 // above the 0.2.1 PyPI already holds (the old hosted SDK), with no Do-Not-Upload classifier and the root's LICENSE and NOTICE; and
 // the sdist and wheel the release uploads are this tree's python/, file for file. parcha-agentrun-connector (connector/) is held
-// to the same rules on its own plain line, with its package under src/, the root's LICENSE and a NOTICE of its own.
+// to the same rules on its own plain line, with its package under src/, the root's LICENSE and a NOTICE of its own; at a
+// development or pre-release version (0.1.11.dev0) it is not released, and the release publishes the client alone.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { checkPythonDist, checkPythonProject, checkPythonVersion, PROJECTS, publishedState, PYPI_FLOOR } from './python-release.mjs';
+import { fileURLToPath } from 'node:url';
+import { checkPythonDist, checkPythonProject, checkPythonVersion, PROJECTS, publishedState, PYPI_FLOOR, unreleased } from './python-release.mjs';
 
 const python = spawnSync('python3', ['--version']).status === 0;
 const LICENSE = 'Apache License\nVersion 2.0, January 2004\n';
@@ -83,7 +85,7 @@ test(`the version is parcha-agentrun's own line: a canonical PEP 440 x.y.z above
 
 test('the project is the one to publish: its name, its own version line, no Do-Not-Upload classifier, and the root LICENSE and NOTICE', async (t) => {
   const ok = await tree(t);
-  assert.deepEqual(await checkPythonProject(ok.root), { name: 'parcha-agentrun', version: '0.3.0' });
+  assert.deepEqual(await checkPythonProject(ok.root), { name: 'parcha-agentrun', version: '0.3.0', released: true });
   const held = await tree(t, { classifiers: ['Typing :: Typed', 'Private :: Do Not Upload'] });
   await assert.rejects(checkPythonProject(held.root), /Private :: Do Not Upload/);
   const old = await tree(t, { version: '0.2.1' });
@@ -93,7 +95,7 @@ test('the project is the one to publish: its name, its own version line, no Do-N
   await ok.write('python/agentrun/__init__.py', '__version__ = "0.2.9"\n');
   await assert.rejects(checkPythonProject(ok.root), /__init__\.py says __version__ 0\.2\.9; python\/pyproject\.toml says 0\.3\.0/);
   await ok.write('python/agentrun/__init__.py', '__version__ = "0.3.0"\n');
-  assert.deepEqual(await checkPythonProject(ok.root), { name: 'parcha-agentrun', version: '0.3.0' });
+  assert.deepEqual(await checkPythonProject(ok.root), { name: 'parcha-agentrun', version: '0.3.0', released: true });
   await ok.write('python/LICENSE', 'MIT\n');
   await assert.rejects(checkPythonProject(ok.root), /python\/LICENSE is not the root LICENSE/);
 });
@@ -300,9 +302,12 @@ test('the connector is on its own plain line, with no floor: a canonical x.y.z, 
 test('the connector project is the one to publish: its name, its line, its package\'s __version__, the root LICENSE and its own NOTICE', async (t) => {
   const { connector } = PROJECTS;
   const ok = await connectorTree(t);
-  assert.deepEqual(await checkPythonProject(ok.root, connector), { name: 'parcha-agentrun-connector', version: '0.1.11' });
+  assert.deepEqual(await checkPythonProject(ok.root, connector), { name: 'parcha-agentrun-connector', version: '0.1.11', released: true });
   const dev = await connectorTree(t, { version: '0.1.11.dev0' });
-  await assert.rejects(checkPythonProject(dev.root, connector), /not a PEP 440 x\.y\.z/);
+  assert.deepEqual(await checkPythonProject(dev.root, connector), { name: 'parcha-agentrun-connector', version: '0.1.11.dev0', released: false }, 'a development version is not released');
+  await assert.rejects(checkPythonDist(dev.root, join(dev.root, 'dist'), 'python3', connector), /parcha-agentrun-connector 0\.1\.11\.dev0 is not released this run/);
+  const garbage = await connectorTree(t, { version: '0.1.11-dev0' });
+  await assert.rejects(checkPythonProject(garbage.root, connector), /not a PEP 440 x\.y\.z/, 'a malformed version still fails');
   const renamed = await connectorTree(t, { name: 'agentrun-cli' });
   await assert.rejects(checkPythonProject(renamed.root, connector), /connector\/pyproject\.toml names agentrun-cli, not parcha-agentrun-connector/);
   await ok.write('connector/src/agentrun_connector/__init__.py', '__version__ = "0.1.10"\n');
@@ -359,4 +364,51 @@ test('the connector\'s version on PyPI is read from its own project and compared
   assert.equal(await publishedState('0.1.11', builtWheel, 'python3', pypi({ status: 404 }), connector), 'absent');
   assert.equal(await publishedState('0.1.11', builtWheel, 'python3', pypi({ published: await readFile(builtWheel) }), connector), 'same');
   await assert.rejects(publishedState('0.1.11', builtWheel, 'python3', pypi({ published: await readFile(join(other, wheel)) }), connector), /parcha-agentrun-connector 0\.1\.11 is on PyPI with different contents: bump connector\/pyproject\.toml's version/);
+});
+
+test('a connector at a development or pre-release version is not released; a malformed version, or the client at one, still fails', () => {
+  const { connector, python: client } = PROJECTS;
+  for (const version of ['0.1.11.dev0', '0.1.11.dev3', '0.2.0a0', '0.2.0b1', '0.2.0rc1', '0.2.0rc1.dev0']) assert.equal(unreleased(version, connector), true, version);
+  for (const version of ['0.1.11', '0.1.11-dev0', '0.1.11dev0', '0.1.11.dev', '0.1.11.dev00', '0.1.11.post1', '0.1.11.dev0+local', '0.1.11c1', 'banana', '', undefined]) {
+    assert.equal(unreleased(version, connector), false, String(version));
+  }
+  for (const version of ['0.1.11-dev0', '0.1.11.post1', 'banana']) assert.throws(() => checkPythonVersion(version, connector), /not a PEP 440 x\.y\.z/, version);
+  assert.equal(unreleased('0.3.0.dev0', client), false, 'the client is always released: its version is checked as before');
+});
+
+/** The script run as the release runs it, against `root`: a copy of it and the modules it imports under root/scripts/. */
+async function cli(root, args) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  await mkdir(join(root, 'scripts'), { recursive: true });
+  for (const file of ['python-release.mjs', 'changes.mjs', 'is-main.mjs']) await copyFile(join(here, file), join(root, 'scripts', file));
+  const output = join(root, 'github-output');
+  await writeFile(output, '');
+  const run = spawnSync(process.execPath, [join(root, 'scripts/python-release.mjs'), ...args], { cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_ACTIONS: 'true' } });
+  return { ...run, output: await readFile(output, 'utf8') };
+}
+
+test('--verify and --on-pypi leave a connector at 0.1.11.dev0 out with a notice and publish=false; 0.1.11 is checked; a malformed version and a development client fail', async (t) => {
+  const dev = await connectorTree(t, { version: '0.1.11.dev0' });
+  for (const step of ['--verify', '--on-pypi']) {
+    const run = await cli(dev.root, ['--project', 'connector', step, join(dev.root, 'no-dist'), '--python', 'python3']);
+    assert.equal(run.status, 0, `${step}: ${run.stderr}`);
+    assert.match(run.stdout, /^::notice title=parcha-agentrun-connector not released::parcha-agentrun-connector 0\.1\.11\.dev0 is a development or pre-release version: it is not released this run/m, step);
+    assert.equal(run.output, 'publish=false\n', `${step} writes publish=false`);
+    assert.deepEqual(await readdir(dev.root).then(names => names.filter(name => name === '.release')), [], `${step} writes no plan`);
+  }
+  // A plain version goes on to its archives: none here, so --verify stops on them, and writes no output.
+  const plain = await connectorTree(t);
+  const checked = await cli(plain.root, ['--project', 'connector', '--verify', join(plain.root, 'no-dist'), '--python', 'python3']);
+  assert.notEqual(checked.status, 0);
+  assert.doesNotMatch(checked.stdout, /not released/);
+  assert.equal(checked.output, '');
+  const garbage = await connectorTree(t, { version: '0.1.11-dev0' });
+  const refused = await cli(garbage.root, ['--project', 'connector', '--on-pypi', join(garbage.root, 'no-dist')]);
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /not a PEP 440 x\.y\.z/);
+  assert.equal(refused.output, '');
+  const client = await tree(t, { version: '0.3.0.dev0' });
+  const held = await cli(client.root, ['--on-pypi', join(client.root, 'no-dist')]);
+  assert.notEqual(held.status, 0, 'the client keeps its plain-version check');
+  assert.match(held.stderr, /parcha-agentrun's version "0\.3\.0\.dev0" is not a PEP 440 x\.y\.z/);
 });

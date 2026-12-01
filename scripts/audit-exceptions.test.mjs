@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseKey, readLock, snapshotDependencies } from './pnpm-lock.mjs';
-import { AUDIT_EXCEPTIONS, auditBlockers } from './audit-exceptions.mjs';
+import { AUDIT_EXCEPTIONS, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
 
 const advisory = (id, severity) => ({ source: 1, title: id, url: `https://github.com/advisories/${id}`, severity, range: '>=4.0.0 <5.0.12' });
 const shrinkwrapped = 'node_modules/@earendil-works/pi-coding-agent/node_modules/brace-expansion';
@@ -20,12 +20,22 @@ test('every real exception names a parent the lockfile holds, with the package u
   // `under` is the path npm gives the parent in a consumer's install (the audit is a consumer's): in this repository's
   // lockfile, a snapshot of that parent that depends on the package.
   const lock = readLock(fileURLToPath(new URL('..', import.meta.url)));
-  for (const exception of AUDIT_EXCEPTIONS) {
+  for (const exception of AUDIT_EXCEPTIONS.filter(exception => !exception.requiredBy)) {
     const held = [exception.under].flat().some(parent => {
       const name = parent.replace(/\/$/, '').split('node_modules/').at(-1);
       return Object.keys(lock.snapshots).some(key => parseKey(key).name === name && Object.hasOwn(snapshotDependencies(lock, key), exception.package));
     });
     assert.ok(held, `${exception.package} under ${exception.under}: no such copy in pnpm-lock.yaml`);
+  }
+});
+
+test('every real requiredBy exception names packages the lockfile holds at those versions, each depending on the package: a bumped one is taken out', () => {
+  const lock = readLock(fileURLToPath(new URL('..', import.meta.url)));
+  for (const exception of AUDIT_EXCEPTIONS.filter(exception => exception.requiredBy)) {
+    for (const [name, version] of Object.entries(exception.requiredBy)) {
+      const held = Object.keys(lock.snapshots).some(key => parseKey(key).name === name && parseKey(key).version === version && Object.hasOwn(snapshotDependencies(lock, key), exception.package));
+      assert.ok(held, `${exception.package} required by ${name}@${version}: no such snapshot in pnpm-lock.yaml`);
+    }
   }
 });
 
@@ -177,4 +187,82 @@ test('if npm rates pi-coding-agent high through undici, the chain carries it too
   const { accepted, blocking } = auditBlockers(audit(vulnerabilities), before, FIXTURES);
   assert.deepEqual(blocking, []);
   assert.deepEqual(accepted.find(entry => entry.package === '@earendil-works/pi-coding-agent'), { package: '@earendil-works/pi-coding-agent', severity: 'high', advisories: undiciIds, expires: '2026-11-13' });
+});
+
+// cross-spawn 7.0.6 as the package check's consumer has it: hoisted to the top level, required at that version only by
+// pi-coding-agent and pi-mcp (npm's effects), with the chain it reaches up to the server. The real list's exception judges it.
+const spawnAdvisory = advisory('GHSA-ghv9-86vm-4v8m', 'critical');
+const pkg = (name, overrides) => ({ name, severity: 'critical', isDirect: false, effects: [], nodes: [`node_modules/${name}`], ...overrides });
+const crossSpawnReport = (overrides = {}) => ({
+  'cross-spawn': pkg('cross-spawn', { via: [spawnAdvisory], effects: ['@earendil-works/pi-coding-agent', '@earendil-works/pi-mcp'] }),
+  '@earendil-works/pi-mcp': pkg('@earendil-works/pi-mcp', { via: ['cross-spawn'], effects: ['@earendil-works/pi-coding-agent'] }),
+  '@earendil-works/pi-coding-agent': pkg('@earendil-works/pi-coding-agent', { isDirect: true, via: ['@earendil-works/pi-mcp', 'cross-spawn'], effects: ['@parcha/agentrun-serve'] }),
+  '@parcha/agentrun-serve': pkg('@parcha/agentrun-serve', { isDirect: true, via: ['@earendil-works/pi-coding-agent', 'fast-xml-parser'], effects: ['@parcha/agentrun'] }),
+  '@parcha/agentrun': pkg('@parcha/agentrun', { severity: 'low', isDirect: true, via: ['@parcha/agentrun-serve'] }),
+  'fast-xml-parser': pkg('fast-xml-parser', { severity: 'low', via: [advisory('GHSA-474x-hrwr-fgx4', 'low')], effects: ['@parcha/agentrun-serve'] }),
+  ...overrides,
+});
+const consumerInstalled = { 'node_modules/cross-spawn': '7.0.6', 'node_modules/@earendil-works/pi-mcp': '1.5.2', 'node_modules/@earendil-works/pi-coding-agent': '1.5.2',
+  'node_modules/@parcha/agentrun-serve': '0.1.0-beta.77', 'node_modules/@parcha/agentrun': '0.4.45', 'node_modules/fast-xml-parser': '5.11.2' };
+const spawnChain = ['cross-spawn', '@earendil-works/pi-mcp', '@earendil-works/pi-coding-agent', '@parcha/agentrun-serve'];
+const beforeSpawnExpiry = Date.parse('2026-12-01T12:00:00Z');
+const spawnBlocked = (vulnerabilities, installed = consumerInstalled, now = beforeSpawnExpiry) => auditBlockers(audit(vulnerabilities), now, AUDIT_EXCEPTIONS, installed).blocking.map(entry => entry.package).sort();
+const acceptsExactCase = () => assert.deepEqual(spawnBlocked(crossSpawnReport()), [], 'the exact case is accepted');
+
+test('cross-spawn GHSA-ghv9-86vm-4v8m, required only by pi-coding-agent and pi-mcp at 1.5.2, is accepted with the chain it reaches until 2026-12-15', () => {
+  const { accepted, blocking } = auditBlockers(audit(crossSpawnReport()), beforeSpawnExpiry, AUDIT_EXCEPTIONS, consumerInstalled);
+  assert.deepEqual(blocking, []);
+  assert.deepEqual(accepted, spawnChain.map(name => ({ package: name, severity: 'critical', advisories: ['GHSA-ghv9-86vm-4v8m'], expires: '2026-12-15' })));
+  assert.deepEqual(spawnBlocked(crossSpawnReport(), consumerInstalled, Date.parse('2026-12-14T23:59:59Z')), [], 'still accepted the second before it expires');
+  assert.deepEqual(expiredExceptions(audit(crossSpawnReport()), beforeSpawnExpiry, AUDIT_EXCEPTIONS, consumerInstalled), []);
+});
+
+test('the same advisory required by any other package, or by pi-coding-agent or pi-mcp at another version, blocks', () => {
+  acceptsExactCase();
+  const report = crossSpawnReport();
+  const otherDependent = crossSpawnReport({
+    'cross-spawn': { ...report['cross-spawn'], effects: [...report['cross-spawn'].effects, '@modelcontextprotocol/client'] },
+    '@modelcontextprotocol/client': pkg('@modelcontextprotocol/client', { via: ['cross-spawn'], effects: ['@parcha/agentrun-serve'] }),
+  });
+  assert.deepEqual(spawnBlocked(otherDependent, { ...consumerInstalled, 'node_modules/@modelcontextprotocol/client': '2.4.0' }), [...spawnChain, '@modelcontextprotocol/client'].sort(), 'another dependent');
+  const unlisted = crossSpawnReport({ 'cross-spawn': { ...report['cross-spawn'], effects: ['@earendil-works/pi-mcp'] }, '@earendil-works/pi-mcp': { ...report['@earendil-works/pi-mcp'], nodes: [] } });
+  assert.ok(spawnBlocked(unlisted).includes('cross-spawn'), 'a dependent the report lists no copy of');
+  for (const [node, version] of [['node_modules/@earendil-works/pi-coding-agent', '1.7.0'], ['node_modules/@earendil-works/pi-mcp', '1.6.0'], ['node_modules/@earendil-works/pi-mcp', undefined]]) {
+    assert.deepEqual(spawnBlocked(crossSpawnReport(), { ...consumerInstalled, [node]: version }), [...spawnChain].sort(), `${node} at ${version}`);
+  }
+  const nested = 'node_modules/@parcha/agentrun-serve/node_modules/@earendil-works/pi-mcp';
+  assert.deepEqual(spawnBlocked(crossSpawnReport({ '@earendil-works/pi-mcp': { ...report['@earendil-works/pi-mcp'], nodes: [report['@earendil-works/pi-mcp'].nodes[0], nested] } }),
+    { ...consumerInstalled, [nested]: '1.6.0' }), [...spawnChain].sort(), 'a second copy of pi-mcp at another version');
+});
+
+test('another critical or high advisory on cross-spawn blocks', () => {
+  acceptsExactCase();
+  const report = crossSpawnReport();
+  for (const severity of ['critical', 'high']) {
+    const vulnerabilities = crossSpawnReport({ 'cross-spawn': { ...report['cross-spawn'], via: [spawnAdvisory, advisory('GHSA-aaaa-bbbb-cccc', severity)] } });
+    assert.deepEqual(spawnBlocked(vulnerabilities), [...spawnChain].sort(), severity);
+  }
+  assert.deepEqual(spawnBlocked(crossSpawnReport({ 'cross-spawn': { ...report['cross-spawn'], via: [advisory('GHSA-aaaa-bbbb-cccc', 'critical')] } })), [...spawnChain].sort(), 'only another advisory');
+});
+
+test('from 2026-12-15 the exception accepts nothing, and the gate names it: id, dependents, expiry, remove or renew with a reason', () => {
+  acceptsExactCase();
+  const expiry = Date.parse('2026-12-15T00:00:00Z');
+  assert.deepEqual(spawnBlocked(crossSpawnReport(), consumerInstalled, expiry), [...spawnChain].sort());
+  assert.deepEqual(expiredExceptions(audit(crossSpawnReport()), expiry, AUDIT_EXCEPTIONS, consumerInstalled), [
+    'The audit exception for cross-spawn GHSA-ghv9-86vm-4v8m, required by @earendil-works/pi-coding-agent@1.5.2 and @earendil-works/pi-mcp@1.5.2, expired on 2026-12-15: remove it from scripts/audit-exceptions.mjs, or renew it with a reason.',
+  ]);
+  assert.deepEqual(expiredExceptions(audit({ 'brace-expansion': braceExpansion() }), expiry, AUDIT_EXCEPTIONS, consumerInstalled), [], 'an expired exception is named only for a report it covers');
+});
+
+test('a cross-spawn the consumer requires itself, or one no named package requires, blocks', () => {
+  acceptsExactCase();
+  const report = crossSpawnReport();
+  const cases = [
+    ['required at the top level beside the two', { ...report['cross-spawn'], isDirect: true }],
+    ['required at the top level only', { ...report['cross-spawn'], isDirect: true, effects: [] }],
+    ['no dependent requires the vulnerable copy', { ...report['cross-spawn'], effects: [] }],
+    ['no dependents listed', (({ effects: _, ...rest }) => rest)(report['cross-spawn'])],
+  ];
+  for (const [label, entry] of cases) assert.ok(spawnBlocked(crossSpawnReport({ 'cross-spawn': entry })).includes('cross-spawn'), label);
 });

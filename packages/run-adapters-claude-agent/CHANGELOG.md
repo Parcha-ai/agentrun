@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.78 (2026-12-01)
+
+- The Claude CLI never runs a skill's own commands on the host. A skill's inline `` !`command` `` and a command hook in its front matter would each run in the CLI's own process, outside the session's tools, and a model that edits its run's skills could write either. <!-- changes/claude-skill-shell-off.md -->
+  - Every session starts the CLI with the `disableSkillShellExecution` and `disableAllHooks` settings. An inline command is replaced with `[shell command execution disabled by policy]` when the skill loads; before, the pinned CLI refused it at its Bash permission check, which failed the whole load. No command hook runs. The adapter's own hooks (its SDK callbacks) run as before.
+  - The CLI is handed each `SKILL.md` with a front matter of its `name` and `description` alone, then its body as written. Every other key (`hooks`, `allowed-tools`, `model`, `context` and the rest) is dropped. The skill's other files are handed over unchanged. The description is read with a strict YAML parse: core schema, no tags, no aliases, no duplicate keys, at most 64 KiB. A front matter that does not parse cleanly, or whose `name` and `description` are not both strings, gives an empty description; the original front matter never reaches the CLI.
+
 ## 0.1.0-beta.75 (2026-11-30)
 
 - A Claude Agent session resumed after a tool call waited for approval no longer tells the model the call's output is missing. The recovery note marks each completed or failed call whose result the resumed transcript already holds, including calls made inside codemode or tools_call, as being in the conversation above. Before, the note said the output of every call "is not shown here", so the model reported running the approved calls again. <!-- changes/claude-recovery-note-shown-results.md -->
