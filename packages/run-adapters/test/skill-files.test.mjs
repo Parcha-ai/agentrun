@@ -120,6 +120,7 @@ const casefoldRefused = [
   ['SKILL.MD, then SKILL.md', { 'SKILL.MD': 'raw', 'SKILL.md': casefoldMd }, /"SKILL\.MD" and "SKILL\.md" differ only in case/],
   ['any two paths, not only SKILL.md', { 'SKILL.md': casefoldMd, 'reference/Notes.md': 'x', 'Reference/notes.md': 'y' }, /"reference\/Notes\.md" and "Reference\/notes\.md" differ only in case/],
   ['a file and a folder that differ only in case', { 'SKILL.md': casefoldMd, Reference: 'x', 'reference/sources.md': 'y' }, /Reference is both a file and a folder/],
+  ['a file and a folder that differ only in case, a folder down', { 'SKILL.md': casefoldMd, 'a/REF': 'x', 'a/ref/y.md': 'y' }, /a\/REF is both a file and a folder/],
 ];
 for (const [why, files, problem] of casefoldRefused) {
   test(`skillProblems refuses two paths that differ only in case: ${why}`, async () => {
@@ -138,4 +139,22 @@ for (const nested of ['sub/SKILL.md', 'sub/skill.md', 'a/b/Skill.md', 'a/b/skill
 test('skillProblems takes SKILL.md alone, and folders that differ only in case holding different files', async () => {
   assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd }), '');
   assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, 'Reference/a.md': 'x', 'reference/b.md': 'y', 'reference/skill-notes.md': 'z' }), '');
+});
+
+test('skillProblems takes two files of one name in different folders', async () => {
+  assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, 'a/x.md': '1', 'b/x.md': '2' }), '');
+});
+
+// Windows drops the dots at the end of a file or folder name when a path is opened without the \\?\ prefix, so
+// SKILL.md. there is SKILL.md, and ref./a.md is ref/a.md: refused, whatever writes the files.
+for (const dotted of ['SKILL.md.', 'skill.md..', 'ref.md.', 'ref./a.md']) {
+  test(`skillProblems refuses ${dotted}, a name that ends in a dot`, async () => {
+    assert.match(await casefoldProblems({ 'SKILL.md': casefoldMd, 'ref.md': 'x', [dotted]: 'raw' }), new RegExp(`"${dotted.replaceAll('.', '\\.')}" has a file or folder name ending in "\\.", which Windows drops`));
+  });
+}
+
+test('skillProblems refuses . and .. parts as not a plain relative path, and as nothing else', async () => {
+  for (const path of ['.', '..', './a.md', 'a/./b.md', 'a/../b.md', '../escape.md']) {
+    assert.equal(await casefoldProblems({ 'SKILL.md': casefoldMd, [path]: 'raw' }), `the skill a's file ${JSON.stringify(path)} is not a plain relative path`);
+  }
 });
