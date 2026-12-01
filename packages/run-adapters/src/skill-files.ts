@@ -36,7 +36,7 @@ export const SKILL_BYTES = 1024 * 1024;
 
 /** The skills, checked, as every adapter that takes a host's skills checks them when it is made: each a name, a
  *  `SKILL.md` whose front matter has that name and a description, and files at plain relative paths no two of which differ
- *  only in case, 1 MiB in all; or the problems. What one harness would refuse or rename (the Claude Agent CLI, Codex) is refused here for all of them. */
+ *  only in case and none but the top one named SKILL.md in any case, 1 MiB in all; or the problems. What one harness would refuse or rename (the Claude Agent CLI, Codex) is refused here for all of them. */
 export function skillProblems(skills: readonly HostSkill[]): string[] {
   const problems: string[] = [];
   const seen = new Set<string>();
@@ -57,8 +57,11 @@ export function skillProblems(skills: readonly HostSkill[]): string[] {
     // A case-insensitive filesystem (macOS, Windows) takes two paths that differ only in case for one file, the later
     // write replacing the earlier (a skill.md over the SKILL.md served); and a path that is another's folder (reference,
     // and reference/sources.md) can't be written as both. Each path is kept by its fold.
+    // A SKILL.md in any case anywhere but the top folder has no use in a skill, and is the shape a loader could take for
+    // a skill of its own.
     const byFold = new Map<string, string>();
     for (const path of Object.keys(files)) {
+      if (path !== "SKILL.md" && fold(path.slice(path.lastIndexOf("/") + 1)) === "skill.md") problems.push(`the skill ${name}'s file ${JSON.stringify(path.slice(0, 80))} is named SKILL.md, which only the skill's top folder holds`);
       const first = byFold.get(fold(path));
       if (first === undefined) byFold.set(fold(path), path);
       else problems.push(`the skill ${name}'s files ${JSON.stringify(first.slice(0, 80))} and ${JSON.stringify(path.slice(0, 80))} differ only in case, so they are one file on macOS and Windows`);
