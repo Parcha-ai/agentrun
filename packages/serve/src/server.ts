@@ -273,7 +273,7 @@ import { browserHoldKey } from "./browser-hold.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, registryHere, runShellOf, serverRunWorkspace, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
-import { BODY_FIELDS, MESSAGE_FIELDS, RUN_FIELDS } from "./body-fields.js";
+import { BODY_FIELDS, HANDED_SECRET_FIELDS, MESSAGE_FIELDS, RUN_FIELDS } from "./body-fields.js";
 
 export const CONTRACT = "agentrun.v2/0";
 
@@ -4770,8 +4770,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  run's workspace (its agent's: null for none), whose servers its claim reads (mcp-workspace.ts runMcp), so each entry
    *  is checked against the server the run calls by that name, whoever starts it; omitted, the request's. */
   function handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed: (workspace?: string | null) => Promise<Handed> } {
-    if (body.mcp_auth === undefined && body.model_key === undefined && body.keys === undefined) return { body, handed: async () => ({}) };
-    const { mcp_auth, model_key, keys: given, ...rest } = body;
+    // What is taken off the body is HANDED_SECRET_FIELDS (body-fields.ts), the list body-fields.test.mjs holds to the
+    // documented bodies: a field read here but not listed there stays on the body, and its field check refuses it.
+    const secret = (field: string) => (HANDED_SECRET_FIELDS as readonly string[]).includes(field);
+    if (HANDED_SECRET_FIELDS.every((field) => body[field] === undefined)) return { body, handed: async () => ({}) };
+    const rest: Json = Object.fromEntries(Object.entries(body).filter(([field]) => !secret(field)));
+    const { mcp_auth, model_key, keys: given } = body;
     const handed = async (workspace?: string | null): Promise<Handed> => {
       const target = workspace === undefined ? workspaceNow() : (workspace ?? undefined);
       if (target !== workspaceNow()) return target === undefined ? outsideWorkspace(() => handed()) : inWorkspace(target, () => handed());
