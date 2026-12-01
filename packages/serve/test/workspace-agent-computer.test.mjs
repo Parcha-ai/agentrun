@@ -32,6 +32,8 @@ function scratch() {
 const PERSISTENT = { kind: "desktop", provider: "orgo", persistent: true };
 /** Each run's row's start (runs.started_at), whose run a claim's computer is with the server's id. */
 const STARTED = 1_764_547_200_000;
+/** The label a run's computer, and the agent's own while a run holds it, carries that run's start in. */
+const START = "agentrun.run.start";
 const KEYS = { ORGO_API_KEY: "fake-test-key", ORGO_WORKSPACE_ID: "ws-fake" };
 const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys"];
 
@@ -97,7 +99,11 @@ function keeperProvider(root, computers, calls) {
       if (!one) return { ok: false, error: { code: "not_found", message: `no computer ${id}` } };
       one.state = "running";
       delete one.detachedAt;
-      if (claim) Object.assign(one.labels, { "agentrun.run": claim.run, "agentrun.epoch": String(claim.epoch) });
+      // Taken under the claim, as Orgo's: its run, its epoch and its run's start (none where the claim names none).
+      if (claim) {
+        delete one.labels["agentrun.run.start"];
+        Object.assign(one.labels, { "agentrun.run": claim.run, "agentrun.epoch": String(claim.epoch), ...(claim.start === undefined ? {} : { "agentrun.run.start": String(claim.start) }) });
+      }
       return { ok: true, value: { id, name: one.name, spec: { image: "linux", user: "2510:2510", network: "none" } } };
     },
     async connect({ id }) {
@@ -107,8 +113,8 @@ function keeperProvider(root, computers, calls) {
     async release(ref, how, { claim } = {}) {
       calls.push(["release", ref.id, how, ...(claim ? [claim] : [])]);
       const one = computers.get(ref.id);
-      // A delete under a claim, as Orgo's: only while the computer carries exactly that claim's run and epoch.
-      if (how === "delete" && claim && one && (one.labels["agentrun.run"] !== claim.run || one.labels["agentrun.epoch"] !== String(claim.epoch))) {
+      // A delete under a claim, as Orgo's: only while the computer carries exactly that claim's run, epoch and start.
+      if (how === "delete" && claim && one && (one.labels["agentrun.run"] !== claim.run || one.labels["agentrun.epoch"] !== String(claim.epoch) || one.labels["agentrun.run.start"] !== (claim.start === undefined ? undefined : String(claim.start)))) {
         return { ok: false, error: { code: "refused", message: `fenced: ${one.name} carries run "${one.labels["agentrun.run"]}" at epoch ${one.labels["agentrun.epoch"]}, not this claim's` } };
       }
       if (how === "delete") {
@@ -137,8 +143,8 @@ async function setup(setting = PERSISTENT, keys = KEYS) {
   const providers = { orgo: () => provider };
   // Whose each run is (computer-for-claim.ts ClaimIdentity): this server's id, and the run row's start.
   const whose = { server: await serverIdOf(store), startedAt: STARTED };
-  const claim = (runId, epoch = 1, extra = {}) =>
-    computerForClaim({ runId, epoch, ...whose, agentId: "agent-1", computer: setting }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch }, onComputerNote: (words) => notes.push(words), ...extra });
+  const claim = (runId, epoch = 1, extra = {}, launch = {}) =>
+    computerForClaim({ runId, epoch, ...whose, agentId: "agent-1", computer: setting, ...launch }, store, { mode: 1, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch }, onComputerNote: (words) => notes.push(words), ...extra });
   return { store, computers, calls, notes, provider, claim };
 }
 
@@ -191,6 +197,24 @@ test("a vendor whose list ignores the owner filter: the agent's claim never atta
   const second = await claim("run-2", 1, { providers: { orgo: () => ignoring } });
   assert.deepEqual(calls.filter(([verb]) => verb === "attach").map(([, id]) => id), [record.id]);
   await second.release();
+});
+
+test("a run made again under a freed id: the old run's hold of the agent's computer at a later epoch (10) never fences the new run's claims, which take that computer under their own start", async () => {
+  const { computers, calls, claim } = await setup();
+  // The old run-1 held the agent's computer at its tenth claim, and its row was removed with the computer still on it.
+  await claim("run-1", 10);
+  assert.deepEqual([computers.get("c-1").labels["agentrun.epoch"], computers.get("c-1").labels[START]], ["10", String(STARTED)]);
+  // Run-1 made again, a minute later: its first claim to reach a computer is its second (its first lost before it).
+  const later = { startedAt: STARTED + 60_000 };
+  const second = await claim("run-1", 2, {}, later);
+  assert.equal(calls.filter(([verb]) => verb === "create").length, 1, "the agent's one computer, never made again");
+  assert.deepEqual(calls.filter(([verb]) => verb === "attach").at(-1), ["attach", "c-1", { run: "run-1", epoch: 2, start: later.startedAt }], "attached under the new run's claim and start");
+  assert.equal(computers.get("c-1").labels[START], String(later.startedAt), "it carries the new run's start now");
+  await second.release();
+  // The new run's next claim takes it again from its own epoch 2.
+  const third = await claim("run-1", 3, {}, later);
+  assert.deepEqual(calls.filter(([verb]) => verb === "attach").at(-1), ["attach", "c-1", { run: "run-1", epoch: 3, start: later.startedAt }]);
+  await third.release();
 });
 
 test("the agent's own computer is not kept by a run's park (computer-kept.ts): its park detaches it as the run's end does, with no kept row", async () => {

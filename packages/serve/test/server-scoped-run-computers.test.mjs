@@ -22,6 +22,8 @@ const { runEndComputers } = await import("../dist/workspace/run-end-computers.js
 const { sweepServerComputers } = await import("../dist/workspace/computer-janitor.js");
 
 const RUN = "run-1";
+/** The label a run's computer carries its run's start in (the run row's started_at). */
+const START = "agentrun.run.start";
 const T0 = 1_800_000_000_000;
 const LIFETIME_MS = 60 * 60_000;
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -74,7 +76,7 @@ function account(clock) {
 }
 
 /** A server: its own store (on the shared `clock`), with an agent whose computer is a Docker sandbox on `vendor`; `run()`
- *  makes run RUN, `claim()` takes it (the next epoch) and `computer(claim)` starts its computer as the runner's claim
+ *  makes run RUN, `claim(leaseMs)` takes it (the next epoch) and `computer(claim)` starts its computer as the runner's claim
  *  does; `end(claim)` ends the run; `runEnd(epoch)` is the run's end for its computers; `sweep()` the computer janitor's
  *  pass over its providers. */
 async function server(t, clock, vendor) {
@@ -95,8 +97,8 @@ async function server(t, clock, vendor) {
     id: await serverIdOf(store),
     said,
     run: () => store.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi" } }),
-    async claim() {
-      const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs: 1_000 });
+    async claim(leaseMs = 1_000) {
+      const [claim] = await store.runs.claimMany("runner-a", 1, { leaseMs });
       assert.ok(claim, "the run is claimed");
       return claim;
     },
@@ -180,7 +182,85 @@ test("a run id freed and made again: the new run's first claim never gets the ol
   const [, madeNew] = vendor.made;
   assert.notEqual(madeNew.id, madeOld.id, "never the old run's computer");
   assert.notEqual(madeNew.name, madeOld.name, "nor made under its name");
-  assert.deepEqual(madeNew.labels, madeOld.labels, "though its labels are the same: the run, its epoch and its server");
+  const { [START]: newStart, ...newLabels } = madeNew.labels;
+  const { [START]: oldStart, ...oldLabels } = madeOld.labels;
+  assert.deepEqual(newLabels, oldLabels, "its run, its epoch and its server are the old one's");
+  assert.equal(oldStart, String(T0), "the old one carries its run's start");
+  assert.equal(newStart, String(T0 + 1_000), "the new one its own");
   await fresh.release();
   assert.deepEqual(vendor.live(), [madeOld.id], "the new run's release lets go of its own");
+});
+
+/** A run made at T0 whose tenth claim's computer outlived it (its delete failed), the run's row removed, then a run of
+ *  the same id made again a second later: the server, the vendor, the clock, and the old computer as the vendor made it. */
+async function remade(t) {
+  const clock = { now: T0 };
+  const vendor = account(clock);
+  const a = await server(t, clock, vendor);
+  await a.run();
+  // Nine claims lost before they got to a computer (each lease runs out), then the tenth makes one.
+  for (let lost = 1; lost <= 9; lost += 1) {
+    await a.claim();
+    clock.now += 2_000;
+  }
+  const tenth = await a.claim();
+  assert.equal(tenth.epoch, 10);
+  const old = await a.computer(tenth);
+  const [madeOld] = vendor.made;
+  assert.equal(madeOld.labels["agentrun.epoch"], "10");
+  vendor.failing.releases = true;
+  await old.release().catch(() => {});
+  vendor.failing.releases = false;
+  await a.end(tenth);
+  await a.store.runs.remove(RUN);
+  clock.now += 1_000;
+  await a.run();
+  assert.equal((await a.store.runs.get(RUN)).startedAt, clock.now, "the new run's start is a later one");
+  return { a, vendor, clock, madeOld };
+}
+
+/** The new run's claims at epochs 1 and 2, each starting a computer: the epoch-2 one, and both as the vendor made them. */
+async function claimsOneAndTwo(a, vendor, clock) {
+  const first = await a.claim();
+  assert.equal(first.epoch, 1);
+  const one = await a.computer(first);
+  clock.now += 2_000;
+  const second = await a.claim();
+  assert.equal(second.epoch, 2);
+  const two = await a.computer(second);
+  const [, madeOne, madeTwo] = vendor.made;
+  return { one, two, madeOne, madeTwo };
+}
+
+test("a run made again under a freed id: the old run's computer left at a later epoch (epoch 10, its delete failed) is never adopted and never fences the new run's claims at epochs 1 and 2, nor its end", async (t) => {
+  const { a, vendor, clock, madeOld } = await remade(t);
+  const { one, two, madeOne, madeTwo } = await claimsOneAndTwo(a, vendor, clock);
+  assert.equal(vendor.made.length, 3, `each claim of the new run made a computer of its own: ${JSON.stringify(vendor.made)}`);
+  assert.ok(![madeOne.id, madeTwo.id].includes(madeOld.id), "never the old run's computer");
+  assert.deepEqual([madeOne.labels[START], madeTwo.labels[START]], [String(clock.now - 2_000), String(clock.now - 2_000)], "both carry the new run's start");
+  assert.deepEqual(vendor.live(), [madeOld.id, madeTwo.id].sort(), "the epoch-2 claim let go of the new run's epoch-1 computer, and left the old run's");
+
+  // The new run ends at its epoch-2 claim: its end lets go of its own computers, and is not fenced by the old one's epoch.
+  clock.now += 2_000;
+  const third = await a.claim();
+  await a.end(third);
+  await a.runEnd(third.epoch);
+  assert.deepEqual(vendor.live(), [madeOld.id], `the run's end let go of its own computers alone: ${JSON.stringify(a.said)}`);
+  assert.deepEqual(a.said.filter((line) => /could not be let go/.test(line)), [], "and said no failure");
+  for (const answer of [one, two]) await answer.release().catch(() => {});
+});
+
+test("a run made again under a freed id: while the new run is claimed, the computer janitor leaves the old run's leftover until its deadline, then ends it, and leaves the new run's", async (t) => {
+  const { a, vendor, clock, madeOld } = await remade(t);
+  const { one, two, madeTwo } = await claimsOneAndTwo(a, vendor, clock);
+  // A claim that holds the run past the old computer's deadline: a claim's own epoch's computer is never swept, and the
+  // old one's epoch (10) is above it.
+  clock.now += 2_000;
+  const held = await a.claim(2 * LIFETIME_MS);
+  assert.equal(held.epoch, 3);
+  assert.deepEqual(await a.sweep(), [{ provider: "docker", swept: { ok: true, value: { deleted: [], kept: 1 } } }], "before its deadline the old one is left (and the new run's epoch-2 one is not past its own)");
+  clock.now = vendor.deadlines().get(madeOld.id) + 1;
+  assert.deepEqual(await a.sweep(), [{ provider: "docker", swept: { ok: true, value: { deleted: [madeOld.name], kept: 1 } } }], "past its deadline the janitor ends the old run's computer, its epoch above the claim's notwithstanding");
+  assert.deepEqual(vendor.live(), [madeTwo.id]);
+  for (const answer of [one, two]) await answer.release().catch(() => {});
 });
