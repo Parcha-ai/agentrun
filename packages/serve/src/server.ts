@@ -168,6 +168,8 @@ import { DOCUMENTS_ENV } from "./pdf-pages.js";
 import { type Blocker, blockersOf, CODE_NODES_ENV, deniedComputer, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
 import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
+import type { RunnerApi } from "./runner-api/routes.js";
+import { runnerApiFromEnv } from "./runner-api/start.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, PlanSignInRefused, RENEWAL_DRAIN_MS, SIGN_OUT_UNCONFIRMED, stopRenewals, withPlan } from "./chatgpt-plan.js";
 import { modelGatewayRoute, readSavedGateway, type SavedGateway, withSavedGateway } from "./model-gateway.js";
@@ -340,6 +342,8 @@ export type ServeOptions = {
   /** On Postgres: told when this server's owner lock is lost for good (another server took the schema, or the lock could
    *  not be taken back): every store call is refused from then. The CLI exits 1 on it, so the platform restarts the server. */
   onStoreLost?: (error: Error) => void;
+  /** For tests: the address the runner API listens at (all interfaces otherwise), when AGENTRUN_RUNNER_API is on. */
+  runnerApiHost?: string;
   /** Told when someone uses a feature the anonymous counts name (telemetry.ts UsageEventName: a suggestions scan, a
    *  discard, a suggested agent created). The CLI hands it the counts' `used`; it hears the event's name and nothing else. */
   onUsage?: (event: UsageEventName) => void;
@@ -670,6 +674,9 @@ export function fauxEnvOf(options: ServeOptions): NodeJS.ProcessEnv {
 /** `token` is the first of `tokenIds` (the console's session stands for it); `tokenIds` are the ids of every token the
  *  server takes, in order (api-token.ts), never their secrets. */
 export type Serve = { url: string; baseUrl: string; port: number; token: string; tokenIds: readonly string[]; tokenFile: string | null; tokenMade: boolean; setupUrl?: string; setupOpen?: boolean; launchCode?: string; boxesLine: string; close(): Promise<void>;
+  /** The runner API, when AGENTRUN_RUNNER_API is on (runner-api/routes.ts): its port, its certificate's pin and its
+   *  refusals so far, by code. */
+  runnerApi?: Pick<RunnerApi, "port" | "pin" | "refusals">;
   /** The live sockets of the computers paired with this server (computer-attach.ts): a runner beside the server in this
    *  process takes it (runner/beside.ts), so its runs can use them. */
   attachHub: AttachHub;
@@ -1669,6 +1676,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // the proxy's proof under the seal key (live-reach.ts); any other host is never dialled. A hosted machine a runner in a
   // process of its own made is relayed to that runner's attach listener the same way (dial-relay.ts).
   const reach = liveReachOf(process.env, seal.key);
+  // The runner API (runner-api/routes.ts), when AGENTRUN_RUNNER_API is on: runners in remote mode reach the store through
+  // it, on its own port, with TLS and their runner key; a setting it lacks refuses this start in words.
+  const runnerApi = await runnerApiFromEnv({ store, storeKind: onSqlite ? "sqlite" : "postgres", env: process.env, secretOf: secret, log: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ...(options.runnerApiHost ? { host: options.runnerApiHost } : {}) });
+  // Closed before the store, on a failed start as on the stop: no runner's call reaches a store that is closing.
+  if (runnerApi) stops.unshift(() => runnerApi.close());
   // A runner in a process of its own that relays its dials (dial-relay.ts): one whose attach listener said it is there
   // within RUNNER_STALE_MS on the store's clock (liveRelays), at a host this server dials.
   const relayedNow = async (): Promise<boolean> => (await liveRelays(store.runners)).some((row) => dialHost(row.host, reach) !== undefined);
@@ -8214,6 +8226,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** The server's stop: once (`close` keeps its promise). */
   let stopped: Promise<void> | undefined;
   async function stop(): Promise<void> {
+    // The runner API first: a remote runner's next call finds no server and tries again inside its lease, never a store
+    // that is closing.
+    await runnerApi?.close();
     // The server writes rows and a runner (its own process) runs every run, so this stop drains no run process and writes
     // no "stopping" mark for a start to wait on: the store's EXCLUSIVE lock is this server's one-server lock, released as
     // the store closes, and the next server takes it. The deliveries, the import, the installs and the listener stop first;
@@ -8305,6 +8320,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(setupUrl ? { setupUrl, setupOpen: openSetup } : {}),
     ...(consoleSessions ? { launchCode: consoleSessions.code } : {}),
     boxesLine: boxesLine(boxOffers, enabledBoxes(env), boxAllow, boxesByDefault(env), await runnerShellNow()),
+    ...(runnerApi ? { runnerApi: { port: runnerApi.port, pin: runnerApi.pin, refusals: runnerApi.refusals } } : {}),
     attachHub,
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },

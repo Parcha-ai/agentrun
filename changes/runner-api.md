@@ -1,0 +1,10 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+The server can serve a runner API, so a shared runner reaches the store through the server instead of holding the store's URL. It is off unless `AGENTRUN_RUNNER_API=on`, and nothing changes for a server or runner that does not set it.
+- The API listens on its own port (`AGENTRUN_RUNNER_API_PORT`, default 8788) and serves TLS only, from a self-signed certificate (`AGENTRUN_RUNNER_TLS_CERT`, and its key `AGENTRUN_RUNNER_TLS_KEY` over the launcher's pipe). It takes requests only from `AGENTRUN_RUNNER_HOSTS`, and only with a runner key whose SHA-256 is in `AGENTRUN_RUNNER_KEY_HASHES`. A setting it lacks refuses the server's start, naming the setting. The start line prints the certificate's pin.
+- Each claim made through the API comes with a claim token. The store keeps only its hash, on `runs.claim_token_hash` (Postgres migration 0037, additive; SQLite adds the column at the server's open). A call for one run is taken only while the token, the run's epoch, its runner and its lease all match. A release, any other claim of the run and the run's end each clear the token.
+- The API serves `hello`, presence, `claims:wait` (a long poll), `claims:renew`, `claims:held`, a run's commands (read, take, retry) and `{run}:release`. A runner holds at most `AGENTRUN_RUNNER_MAX_CLAIMS` claims through it, and a runner key keeps at most `AGENTRUN_RUNNER_MAX_LIVE` live runners. A refusal is logged with its reason and counted.
+- A runner whose environment names `AGENTRUN_RUNNER_SERVER_URL` runs in remote mode, pinning the server's key with `AGENTRUN_RUNNER_SERVER_PIN` and proving itself with `AGENTRUN_RUNNER_KEY`. Given `AGENTRUN_STORE_URL`, `AGENTRUN_SEAL_KEY` or `ARCHIL_API_KEY` too, it refuses to start, naming each, and exits 2. In this release remote mode claims, renews and hands back runs through the API, but the `runner` subcommand does not yet run a run's loop that way: it refuses to start in remote mode, saying so.
+- The launcher holds `AGENTRUN_RUNNER_KEY`, `AGENTRUN_RUNNER_TLS_KEY` and `AGENTRUN_RELAY_SIGNING_KEY` as secrets, and no run is handed any of them.

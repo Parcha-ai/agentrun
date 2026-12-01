@@ -86,7 +86,7 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   // A write that makes the run final is its release, in the same statement: no runner, no lease, the epoch moved on by one
   // as release() moves it. From this commit the run reads ended and released at once, and a later release is a no-op.
   const ending = patch.state !== undefined && FINAL_STATES.includes(patch.state);
-  if (ending) sets.push("runner = NULL", "claimed_until = NULL", "epoch = epoch + 1");
+  if (ending) sets.push("runner = NULL", "claimed_until = NULL", "claim_token_hash = NULL", "epoch = epoch + 1");
   // Nothing to change still proves the claim: the row comes back only under it, its epoch the claim's and its lease not
   // run out (claimed_until on this store's clock, the one that set it).
   const assignments = sets.length ? sets.join(", ") : "epoch = epoch";
