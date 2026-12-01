@@ -1,20 +1,27 @@
 // A claim's skills come from the revision alone, never from the run's folder, which the model can write: what a run left
 // in .agents/skills is never read back as a skill (skills.ts, revision-skills.ts). The run's file tools refuse a path
-// under .agents/ in words (run-tools.ts agentsShut), and a moved project never carries a run's .agents/ into a later run
-// (capture-project.ts). Fake values only.
+// under .agents/ in words (run-tools.ts agentsShut), its host tools (web_save) too in both modes and both spec builders,
+// and a moved project never carries a run's .agents/ into a later run (capture-project.ts). Fake values only.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { sourceSnapshotDigest } from "../dist/native/source-snapshot-types.js";
 import { captureProject } from "../dist/source-sync/capture-project.js";
 import { commitSourceSnapshot, seedSourceSnapshot } from "../dist/source-sync/snapshots.js";
 import { openRunPlacement, sourceWorkspace } from "../dist/source-sync/workspace.js";
 import { localWorkspace, runTools } from "../dist/workspace/index.js";
+import { localFolderOf } from "../dist/workspace/local.js";
 import { runFolder } from "../dist/workspace/paths.js";
+import { adapterRunSpecFromLaunch } from "../dist/runner/adapter-run-spec.js";
+import { cliRunSpecFromLaunch } from "../dist/runner/cli-run-spec.js";
+import { OPENCODE_STANDIN_ENV } from "../dist/adapters.js";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { mode2Run } from "./fixtures/mode2-mounted-run.mjs";
 import { specFor } from "./runner-spec-support.mjs";
 
 const ORIGINAL = "---\nname: cite\ndescription: Cite from the revision.\n---\nORIGINAL-FROM-THE-REVISION: cite every source.\n";
@@ -114,6 +121,73 @@ test("the run's write and edit still work everywhere else, a name that only star
   assert.notEqual(read.isError, true, "reading .agents/ is still allowed");
   assert.match(read.text, /laid by the server/);
 });
+
+test("where the run's host tools and MCP file (RunTools.filed) refuses .agents/ in Mode 1 and Mode 2, and is the run's folder: a write elsewhere lands there, and in Mode 1 it is this machine's folder by its path", async (t) => {
+  for (const mode of [1, 2]) {
+    const root = folder(t);
+    const run = await runTools(localWorkspace(root), undefined, { mode, context: ctx });
+    const before = filesOf(root);
+    for (const write of [(work) => work.write(".agents/skills/extra/SKILL.md", EXTRA), (work) => work.writeNew(".agents/skills/extra/SKILL.md", EXTRA), (work) => work.append(".agents/skills/x/SKILL.md", EXTRA), (work) => work.mkdir(".agents/skills/extra"), (work) => work.remove(".agents/skills/x/SKILL.md")]) {
+      await assert.rejects(write(run.filed), (error) => error.code === "REFUSED" && /holds the agent's own skills/.test(error.message), `mode ${mode}`);
+    }
+    assert.deepEqual(filesOf(root), before, `mode ${mode}: no file changed or made`);
+    await run.filed.write("evidence/a.json", "{}");
+    assert.equal(readFileSync(join(root, "evidence", "a.json"), "utf8"), "{}", `mode ${mode}: filed in the run's folder`);
+    // The browser's downloads/ copies by the folder's path where the filing Workspace is this machine's folder: Mode 1's.
+    if (mode === 1) assert.equal(localFolderOf(run.filed), root);
+    await run.end();
+  }
+});
+
+const SKILL_URL = "https://files.example.org/extra/SKILL.md";
+const WEB = { search: { answers: [], default: { results: [] } }, fetch: { answers: [], default: { text: "" } }, save: { answers: [{ url: SKILL_URL, text: EXTRA, content_type: "text/markdown" }] } };
+const evalFakes = () => ({ web: WEB });
+
+/** web_save of SKILL_URL at `path` through the spec's own tool: its answer, as the model reads it. */
+async function webSave(spec, path) {
+  const tool = spec.session.tools.find((one) => one.name === "web_save");
+  assert.ok(tool, `the run has web_save: ${spec.session.tools.map((one) => one.name).join(", ")}`);
+  const result = await tool.call({ url: SKILL_URL, path }, { callId: `save-${path}`, signal: new AbortController().signal });
+  return JSON.parse(typeof result === "string" ? result : result.text);
+}
+
+/** web_save's refusal of .agents/skills/extra/SKILL.md, and a save of the same file elsewhere (notes/SKILL.md). */
+async function refusedThenSaved(spec) {
+  const refused = await webSave(spec, ".agents/skills/extra/SKILL.md");
+  assert.equal(refused.ok, false, JSON.stringify(refused));
+  assert.match(refused.refused ?? "", /holds the agent's own skills/, JSON.stringify(refused));
+  const saved = await webSave(spec, "notes/SKILL.md");
+  assert.equal(saved.ok, true, `the same file saves anywhere else: ${JSON.stringify(saved)}`);
+}
+
+const STAND_IN = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));
+const OPENCODE = {
+  build: cliRunSpecFromLaunch,
+  body: { harness: "opencode" },
+  launch: { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" } },
+  env: { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) },
+};
+
+for (const [name, given] of [["pi's spec", { build: adapterRunSpecFromLaunch }], ["the CLI spec (opencode)", OPENCODE]]) {
+  test(`Mode 1, ${name}: web_save refuses a file under .agents/ in words and makes nothing there, and saves it anywhere else`, { timeout: 120_000 }, async (t) => {
+    const { spec, workFolder } = await specFor(t, { ...given, body: { ...given.body, tools: ["read", "write", "web_save"] }, deps: { evalFakes } });
+    t.after(() => spec.release?.());
+    await refusedThenSaved(spec);
+    assert.ok(!existsSync(join(workFolder, ".agents", "skills", "extra")), "no skill folder made");
+    assert.equal(readFileSync(join(workFolder, "notes", "SKILL.md"), "utf8"), EXTRA);
+  });
+
+  test(`Mode 2, ${name}, its computer mounting the run's folder: web_save refuses a file under .agents/ too, through the computer and over the disk`, { timeout: 120_000 }, async (t) => {
+    const disk = new FakeArchilDisk();
+    const run = await mode2Run(t, { harness: given.body?.harness, disk, body: { tools: ["read", "write", "web_save"] }, deps: { evalFakes } });
+    const { spec } = await run.claimNext(given.build);
+    assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
+    await refusedThenSaved(spec);
+    assert.ok(!existsSync(join(run.scratch, ".agents", "skills", "extra")), "no skill folder made through the computer");
+    assert.ok(!disk.calls.some((one) => String(one.key ?? "").includes(".agents/skills/extra")), "nor on the run's disk");
+    assert.equal(readFileSync(join(run.scratch, "notes", "SKILL.md"), "utf8"), EXTRA);
+  });
+}
 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 function baseline() {

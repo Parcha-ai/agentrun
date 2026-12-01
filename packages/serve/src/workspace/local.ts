@@ -730,9 +730,20 @@ class LocalWorkspace implements Workspace {
  *  `options` are a test's: the path-resolving branch forced, and a hook where a swap would land. */
 export const localWorkspace = (root: string, options: LocalWorkspaceOptions = {}): Workspace => new LocalWorkspace(root, options);
 
-/** The folder of this machine that `work` is, by its path: a LocalWorkspace's root; undefined for any other Workspace (a
- *  Mode 2 run's folder on its disk, one attached to a computer), whose files no local path reaches. */
-export const localFolderOf = (work: Workspace): string | undefined => LocalWorkspace.folderOf(work);
+/** Each Workspace that is another's files with more refused (run-tools.ts agentsShut), by the one it narrows. */
+const narrowed = new WeakMap<Workspace, Workspace>();
+
+/** `outer`, a Workspace over `inner`'s files that refuses more than `inner` does, known to localFolderOf as `inner`'s
+ *  folder. Its one caller that writes there by path (the browser's downloads, under downloads/) keeps to that folder. */
+export function narrowing(outer: Workspace, inner: Workspace): Workspace {
+  narrowed.set(outer, inner);
+  return outer;
+}
+
+/** The folder of this machine that `work` is, by its path: a LocalWorkspace's root, or the root of the one it narrows
+ *  (narrowing); undefined for any other Workspace (a Mode 2 run's folder on its disk, one attached to a computer), whose
+ *  files no local path reaches. */
+export const localFolderOf = (work: Workspace): string | undefined => LocalWorkspace.folderOf(narrowed.get(work) ?? work);
 
 /** `work` as a Workspace: a folder of this machine, by its path, becomes its LocalWorkspace. For the callers that still
  *  hand a run's folder by its path (the run's start and its process), until they hand the run's Workspace. */

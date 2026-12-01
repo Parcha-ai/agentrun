@@ -60,6 +60,7 @@ import { portOf, type ShellPolicy } from "./computer-ports.js";
 import { answerText, type PiAnswer, piExecutor, type PiExecutor } from "./executors.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
+import { narrowing } from "./local.js";
 import { ownDiskWords } from "./own-disk.js";
 import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } from "./paths.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
@@ -176,17 +177,21 @@ async function portsOf(computer: RunComputer | undefined, mounted: boolean, repl
 /** The run's scratch in its own folder: bash's TMPDIR. */
 export const TMP_DIR = ".agentrun/tmp";
 
-/** What a run's tool is told when it would write under AGENTS_DIR. */
-const AGENTS_REFUSED = `refused: ${AGENTS_DIR}/ holds the agent's own skills, which a run's tools never write; put the file anywhere else in the run's folder`;
+/** Why a run's tool may not write under AGENTS_DIR: the refusal's words after its code, wherever a writer says them
+ *  (workspaceErrorWords: web_save, the MCP's filing). */
+const AGENTS_WORDS = `${AGENTS_DIR}/ holds the agent's own skills, which a run's tools never write; put the file anywhere else in the run's folder`;
+/** What a run's file tool is told when it would write under AGENTS_DIR. */
+const AGENTS_REFUSED = `refused: ${AGENTS_WORDS}`;
 
-/** `workspace` with every write, append, make and remove under AGENTS_DIR refused in words: what the run's tools write
- *  through (read, write and edit, the kernel's hands, and what files a host tool's result), so none of them changes a
- *  skill. A link on the way is already refused by the Workspace itself; the run's shell is not held by this. */
-function agentsShut(workspace: Workspace): Workspace {
-  const refused = (path: string): Promise<never> => Promise.reject(new WorkspaceError("REFUSED", AGENTS_REFUSED, { path }));
+/** `workspace` with every write, append, make and remove under AGENTS_DIR refused in words: what every writer a run
+ *  steers writes through (read, write and edit, the kernel's hands, and the host tools' and the MCP's filing: RunHands'
+ *  `workspace` and `filed`), so none of them changes a skill. Its attach is shut the same way. A link on the way is
+ *  already refused by the Workspace itself; the run's shell is not held by this. */
+export function agentsShut(workspace: Workspace): Workspace {
+  const refused = (path: string): Promise<never> => Promise.reject(new WorkspaceError("REFUSED", AGENTS_REFUSED, { path, words: AGENTS_WORDS }));
   const writeNew = workspace.writeNew?.bind(workspace);
   const syncStore = workspace.syncStore?.bind(workspace);
-  return {
+  return narrowing({
     read: (path, range) => workspace.read(path, range),
     write: (path, data) => (underAgents(path) ? refused(path) : workspace.write(path, data)),
     ...(writeNew ? { writeNew: (path: string, data: Uint8Array | string) => (underAgents(path) ? refused(path) : writeNew(path, data)) } : {}),
@@ -199,15 +204,20 @@ function agentsShut(workspace: Workspace): Workspace {
     exec: (argv, options) => workspace.exec(argv, options),
     process: workspace.process,
     mountSpec: () => workspace.mountSpec(),
-    attach: (computer, check) => workspace.attach(computer, check),
+    attach: async (computer, check) => agentsShut(await workspace.attach(computer, check)),
     ...(syncStore ? { syncStore } : {}),
-  };
+  }, workspace);
 }
 
 /** What runHands binds for a run. */
 export type RunHands = {
   /** The run's Workspace: attached to the computer when there is one, its writes under .agents/ refused (agentsShut). */
   readonly workspace: Workspace;
+  /** Where the run's host tools and its MCP file (web_save, the browser's evidence and save_as, monid's and the MCP's
+   *  filed answers), its writes under .agents/ refused (agentsShut): in Mode 2 `workspace` (through the computer once it
+   *  mounts the folder, which holds the disk's write delegation while it does), in Mode 1 the run's folder on this
+   *  machine itself. */
+  readonly filed: Workspace;
   readonly hands: Hands;
   /** Where the run's shell is: the registry's ShellPlace (shellPlaceOf). "none": no bash family at all. */
   readonly shell: ShellPlace;
@@ -285,6 +295,8 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const { ports, kinds, groups, script } = options.hold !== undefined && own.ports.computer ? { ...own, ports: options.hold(own.ports) } : own;
   return {
     workspace: tooled,
+    // Mode 1's filing goes to the run's folder here, never through the computer's mount of it.
+    filed: options.mode === 2 ? tooled : agentsShut(workspace),
     // The computer's processes, for the five background tools: the attached Workspace's own; none when the folder is not
     // attached, or the run has no shell. The kind's ports beside them.
     hands: { ...handsOf(tooled, { maxExecS, env, ...(prelude ? { prelude } : {}), ...network, ...(mounted === undefined || shell === "none" ? {} : { processes: attached.process }) }), ...ports },
@@ -392,8 +404,10 @@ export function bindTools(run: RunHands, registry: RunRegistry, names: readonly 
 
 /** A run's tools: what E2's harness start calls runTools for. */
 export type RunTools = {
-  /** The run's Workspace: attached to the computer when there is one. */
+  /** The run's Workspace: attached to the computer when there is one, its writes under .agents/ refused (agentsShut). */
   readonly workspace: Workspace;
+  /** Where the run's host tools and its MCP file (RunHands' filed): the one Workspace every spec hands them. */
+  readonly filed: Workspace;
   /** The run's registry: the kernel's definitions, words and limits, over this run's hands and executors. */
   readonly registry: Registry;
   readonly hands: Hands;
@@ -455,6 +469,7 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
   const kindTools = registry.list().map((def) => def.name).filter((name) => brought.has(name));
   return {
     workspace: run.workspace,
+    filed: run.filed,
     registry,
     hands: run.hands,
     shell: run.shell,

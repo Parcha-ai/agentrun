@@ -45,10 +45,12 @@ const stubRoute = async () => ({ model: "faux-1", provider: { api: "anthropic-me
  *   journal  called with the claim's Harness once the run's root is made, before the spec is built: what an earlier claim of
  *            the run left in its journal, written there as that claim wrote it
  *   watch    called with the runner's store just before the spec is built (a test spies on what the claim reads there)
+ *   deps     more of the spec's deps, over these (a template eval's evalFakes, say)
+ *   build    the spec builder: pi's (adapterRunSpecFromLaunch) by default; the CLI's (cliRunSpecFromLaunch) for a CLI harness
  */
 export async function specFor(t, options = {}) {
-  strictOptions("specFor", options, ["body", "kind", "monidPin", "skills", "launch", "settings", "routeOf", "uploads", "env", "keys", "ledger", "redact", "before", "computer", "journal", "watch"]);
-  const { body = {}, kind = "agentic", monidPin, skills, launch = {}, settings, routeOf = stubRoute, uploads = [], env = {}, keys = {}, ledger, redact, before, computer, journal, watch } = options;
+  strictOptions("specFor", options, ["body", "kind", "monidPin", "skills", "launch", "settings", "routeOf", "uploads", "env", "keys", "ledger", "redact", "before", "computer", "journal", "watch", "deps", "build"]);
+  const { body = {}, kind = "agentic", monidPin, skills, launch = {}, settings, routeOf = stubRoute, uploads = [], env = {}, keys = {}, ledger, redact, before, computer, journal, watch, deps: more = {}, build = adapterRunSpecFromLaunch } = options;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-spec-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -95,10 +97,10 @@ export async function specFor(t, options = {}) {
   // The one shared claim-time computer (none for a runner place); a test gives its own, as the runner would.
   const composed = computer?.({ store, sealKey: SEAL_KEY });
   const computerForClaim = composed?.computerForClaim ?? (async () => ({ release: async () => {} }));
-  const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf, computerForClaim, ...(composed ? { computerDeps: composed.computerDeps } : {}) };
+  const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf, computerForClaim, ...(composed ? { computerDeps: composed.computerDeps } : {}), ...more };
   const launchBody = launchOf(fileIds);
   watch?.(store);
-  const spec = await adapterRunSpecFromLaunch(launchBody, run, deps, claim);
+  const spec = await build(launchBody, run, deps, claim);
   return { spec, store, server, claim, dir, run, workFolder };
 }
 

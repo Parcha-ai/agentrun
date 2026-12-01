@@ -37,7 +37,7 @@ test("a follow-up claim hands claude-agent the revision's skill, not the one the
   const saved = { ...process.env };
   t.after(() => { for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k]; Object.assign(process.env, saved); });
   delete process.env.AGENT_MODEL_BASE_URL;
-  Object.assign(process.env, { ANTHROPIC_API_KEY: "not-a-secret-canary-1", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_TELEMETRY: "0" });
+  Object.assign(process.env, { ANTHROPIC_API_KEY: "not-a-secret", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, AGENTRUN_TELEMETRY: "0" });
   const { api, data } = await serve(t, { faux: undefined });
   const created = await api("POST", "/agents", { ...agent("skilled", { harness: "claude-agent", model: `anthropic/${MODEL}`, skills: ["cite"], tools: ["read", "write"] }), skills: { "cite/SKILL.md": ORIGINAL } });
   assert.equal(created.status, 201, JSON.stringify(created.body));
