@@ -12,10 +12,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { sweepAtStart, sweepScratch } from "../dist/runner/cli-run-spec.js";
-import { scratchHold } from "../dist/runner/scratch-hold.js";
+import * as spec from "../dist/runner/cli-run-spec.js";
 import { sweepEndedScratch } from "../dist/runner/scratch-sweep.js";
 import { queued, storeOn } from "./store-helpers.mjs";
+
+// Read by name, so the file loads and each row fails on its own on a build before the hold (the rows' red run on main).
+const { sweepAtStart, sweepScratch } = spec;
+const scratchHold = (await import("../dist/runner/scratch-hold.js").catch(() => ({ scratchHold: () => undefined }))).scratchHold;
 
 async function laid(t) {
   const top = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "scratch-records-"));
