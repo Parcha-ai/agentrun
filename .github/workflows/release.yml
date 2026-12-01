@@ -127,12 +127,15 @@ jobs:
         # in a binary's build info (+dirty), and nothing built reads a changelog. release-preflight checks the tree is the tag plus
         # this fold. The next release pull request's fold moves them into this version's section on main (docs/releasing.md).
         run: node scripts/changes.mjs --fold "${RELEASE_TAG#v}"
-      # The fold's CHANGELOG.md is the GitHub release's notes (the github-release job), so the notes say what the archives say.
+      # The fold's CHANGELOG.md is the GitHub release's notes (the github-release job), so the notes say what the archives say. The
+      # package changelogs give the notes their Breaking entries; the artifact keeps the paths from the workspace root (packages/<dir>/).
       - name: Keep the folded changelog for the release notes
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-changelog
-          path: CHANGELOG.md
+          path: |
+            CHANGELOG.md
+            packages/*/CHANGELOG.md
           if-no-files-found: error
           overwrite: true
       - run: node scripts/generate-author-contract.mjs --check
@@ -694,8 +697,9 @@ jobs:
             || { echo "::error::$CHART/agentrun ${RELEASE_TAG#v} can't be read with no credentials: the package is private. An org admin makes ghcr.io/parcha-ai/charts/agentrun public once, in the package's settings, then re-runs this job." >&2; exit 1; }
 
   # The GitHub release, once everything it names is out: the npm packages (publish), the Python client (pypi), the server
-  # image (image-release), the Helm chart (chart), and the box image and template (box). Its notes are the version's CHANGELOG.md section as the
-  # publish job's fold left it (the release-changelog artifact), then the install lines (scripts/release-notes.mjs).
+  # image (image-release), the Helm chart (chart), and the box image and template (box). Its notes are the package changelogs' Breaking
+  # entries and the version's CHANGELOG.md section as the publish job's fold left them (the release-changelog artifact), then the install
+  # lines (scripts/release-notes.mjs).
   # scripts/release-github.mjs publishes it on the existing tag, a prerelease for a beta: it never creates or moves a tag,
   # and stops, saying so, when the tag has a release already. The one job that writes to the repository.
   github-release:
@@ -724,7 +728,7 @@ jobs:
           name: release-changelog
           path: ${{ runner.temp }}/changelog
       - name: Write the notes
-        run: node scripts/release-notes.mjs --tag "$RELEASE_TAG" --changelog "${{ runner.temp }}/changelog/CHANGELOG.md" --image "$IMAGE:$RELEASE_TAG" --platforms "$PLATFORMS" --chart oci://ghcr.io/parcha-ai/charts/agentrun --out "${{ runner.temp }}/notes.md"
+        run: node scripts/release-notes.mjs --tag "$RELEASE_TAG" --changelog "${{ runner.temp }}/changelog/CHANGELOG.md" --changelog-root "${{ runner.temp }}/changelog" --image "$IMAGE:$RELEASE_TAG" --platforms "$PLATFORMS" --chart oci://ghcr.io/parcha-ai/charts/agentrun --out "${{ runner.temp }}/notes.md"
       - name: Publish the release on its tag
         id: publish-release
         env:

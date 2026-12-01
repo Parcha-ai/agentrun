@@ -10,6 +10,7 @@
 // tools are the kernel registry's hands on the run's Workspace (runTools), and — once built through the ToolHost below —
 // tools.ts's full set (browser, web, MCP, decisions, monid) by their own names. The gate before a call's intent is the
 // run's revision's tool settings, read through runGate (approvals "never" among them), the adapter loop asking it.
+import { createPublicKey } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import { stopRunWith } from "../paid-calls.js";
@@ -66,6 +67,7 @@ import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
 import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld } from "./mcp-run.js";
+import { claimPlaneBrowsers } from "./plane-browser.js";
 import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
@@ -245,9 +247,8 @@ export interface AdapterSpecDeps {
    *  nothing of its server; its runner's finding, for a run's own process (run-child-deps.ts). Absent, it is a runner
    *  apart that knows nothing: serving others. With the runner's own AGENTRUN_SERVE_HARNESSES (harness-allow.ts), they
    *  decide whether its claim of a run's harness is refused, before any process or folder of the run is made
-   *  (harness-loops.ts refuseHarnessOff). Where they say its server serves others, claude-agent's CLI is handed no skill,
-   *  and a claim of a claude-agent run whose agent carries skills is refused before any folder of the run is made
-   *  (claude-skills-off.ts, cli-run-spec.ts). */
+   *  (harness-loops.ts refuseHarnessOff). Where they say its server serves others, claude-agent's skills are handed no
+   *  arguments from the model's Skill call (claude-skill-args.ts, cli-run-spec.ts). */
   readonly serverFacts?: () => ServesOthersFacts;
   /** A template eval's fakes, by the agent a run is of (template-eval.ts, from its case: EvalFakes). Only the eval's own
    *  runner, in the eval's process, is given it (runner/beside.ts); no environment variable, flag, setting or API field
@@ -998,7 +999,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // An agent whose computer is a browser the claim started gets the browser tool on that one session (tools.ts).
   const claimBrowser = computer.computer?.kind === "browser" ? computer.computer.browser : undefined;
   const liveAt = await claimLiveAt(deps, claim.runId);
-  const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : {}) };
+  // The plane's browser, held by the runner: the run is handed no vendor's key (run-secrets.ts SERVER_ONLY), so its
+  // browser tool opens its sessions through the runner's (runner/plane-browser.ts), in a run's own process over its channel.
+  const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, revisionRow as unknown as Parameters<typeof claimPlaneBrowsers>[1], claim, toolEnv) : undefined;
+  const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: cut, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
   gate.askedOn(host);
 
   // The run's tools. The hands (read/write/edit/bash and the background tools) are the kernel registry's over the run's
@@ -1497,15 +1501,19 @@ export function buildToolHost(opts: {
 }
 
 /** Where the claim's viewers answer on a runner on another host than its server (live-reach.ts runnerLiveOf), under the
- *  claim's run's own proof key (liveForRun); none on the server's machine. In a run's own process its runner's
- *  (held.ts liveAt): the process holds its run's key, never the runners' shared one. */
+ *  claim's run's own proof key (liveForRun), or the server's public key for that run's proofs alone; none on the
+ *  server's machine. In a run's own process its runner's (held.ts liveAt): the process holds its run's key or the public
+ *  key, never the runners' shared one. */
 export async function claimLiveAt(deps: Pick<AdapterSpecDeps, "env" | "sealKey">, runId: string): Promise<RunnerLive | undefined> {
   if (deps.sealKey) {
     const live = runnerLiveOf(deps.env ?? {}, deps.sealKey);
     return live && liveForRun(live, runId);
   }
   const given = await runnerSeam()?.liveAt();
-  return given && { host: given.host, bind: given.bind, key: Buffer.from(given.key) };
+  if (!given) return undefined;
+  return "publicKey" in given
+    ? { host: given.host, bind: given.bind, run: runId, publicKey: createPublicKey(given.publicKey) }
+    : { host: given.host, bind: given.bind, run: runId, key: Buffer.from(given.key) };
 }
 
 /** The run's web host tools (tool-list.ts `host` rows: web_fetch, web_search, monid) as HostTool[], each bound through `host` by its
@@ -1528,10 +1536,10 @@ export async function webHostTools(host: ToolHost, granted: readonly string[], c
 }
 
 /** `host` for the browser's binding: its vendor the launch's plane (resolved when the run was created, runs-over-store.ts
- *  planeFor) checked again against the keys this claim read from the store (recheckPlane, which keeps the plane's Jev
- *  off), as both specs bind it. */
+ *  planeFor) checked again against the keys this claim's runner holds (recheckPlane over host.planeBrowsers' `held`: the
+ *  run is handed none, runner/plane-browser.ts; which keeps the plane's Jev off), as both specs bind it. */
 function browserHostOf(host: ToolHost, plane: RunLaunch["plane"]): ToolHost {
-  const checked = plane ? recheckPlane(plane, host.env) : {};
+  const checked = plane ? recheckPlane(plane, host.env, undefined, host.planeBrowsers?.held) : {};
   const env = { ...host.env };
   delete env[TOOL_PLANE_ENV];
   if (Object.keys(checked).length) env[TOOL_PLANE_ENV] = JSON.stringify(checked);

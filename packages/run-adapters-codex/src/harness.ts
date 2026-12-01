@@ -267,10 +267,24 @@ interface TurnOutcome {
   capCut?: CapCut;
 }
 
+/** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn). */
+/** The outcomes hostFailedEnd made: a session turn keeps one across the Codex turns its carried steers run (`turn`). */
+const hostFailures = new WeakSet<TurnOutcome>();
+const hostFailedEnd = (said: string): TurnOutcome => {
+  const outcome: TurnOutcome = { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${said}`.slice(0, 500) };
+  hostFailures.add(outcome);
+  return outcome;
+};
+
 interface ActiveTurn {
   id?: string;
   /** The provider cut the turn's answer at its output limit (the model proxy read it before Codex had it). */
   cut?: { outputTokens?: number; capCut?: CapCut };
+  /** The code-mode host did not run a script of the turn (CodeModeDeps.hostFailed, what is said of it): the turn fails with it. */
+  hostFailed?: string;
+  /** The harness stopped the turn itself (a command past the invocation's deadline): Codex's answer to an exec it stopped
+   *  ("aborted by user ...") is the stop's, not the host's. */
+  stopped?: true;
   /** Completed agent messages since the last transcript entry. */
   said: string[];
   /** Agent messages still streaming (item id to text so far). */
@@ -602,7 +616,20 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         }
         mirror();
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}) });
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+        // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
+        // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
+        // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
+        // writes for the exec it stopped ("aborted by user ...") is the stop's.
+        deadline,
+        hostFailed: (text) => {
+          const t = active;
+          log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });
+          if (!t || t.hostFailed !== undefined || t.cut || t.stopped) return;
+          t.hostFailed = text;
+          if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        },
+      });
       /**
        * The hard barrier before a `never` call (§5.6): its `function_call`
        * line in the log, flushed, before its intent. Codex's rollout writer is
@@ -689,6 +716,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
               }
               log('codex: a command ran out of time in this invocation: stopped', { callId: id });
               timedOut.add(id);
+              t.stopped = true;
               void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => {
                 timedOut.delete(id);
                 log('codex: the turn could not be interrupted', { callId: id, error: String((err as Error)?.message ?? err).slice(0, 200) });
@@ -977,6 +1005,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         const said = takeSaid(t);
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
+        // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
+        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed);
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';
@@ -1004,8 +1034,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
        */
       const turn = async (text: string, clientId: string) => {
         let outcome = await codexTurn(text, clientId);
-        for (let s = carry.shift(); s; s = carry.shift()) outcome = await codexTurn(s.text ?? '', s.id);
-        await endTurn(outcome);
+        // A script the code-mode host did not run fails the whole session turn: a carried steer's Codex turn that completes
+        // after it does not end the turn completed.
+        let hostFailure = hostFailures.has(outcome) ? outcome : undefined;
+        for (let s = carry.shift(); s; s = carry.shift()) {
+          outcome = await codexTurn(s.text ?? '', s.id);
+          if (!hostFailure && hostFailures.has(outcome)) hostFailure = outcome;
+        }
+        await endTurn(hostFailure ?? outcome);
       };
 
       // Steers that arrive while a turn runs go into it (`turn/steer`).
@@ -1076,7 +1112,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
           const last = summary.lastAgentMessage;
           const said = note.turn.entries.some((e) => e.data.type === 'message' && e.data.role === 'assistant' && e.data.text === last);
           if (last && !said) journal.message({ type: 'message', role: 'assistant', text: last });
-          await endTurn({ status: 'completed' });
+          // A script of the turn the code-mode host did not run: Codex ended it completed before the interrupt reached it, and the
+          // crash took the failed end the live turn was given. It ends failed here as it did there.
+          const unrun = await code.unrunInLastTurn(lines);
+          await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun));
         } else {
           let text = note.text;
           if (owed.length) {

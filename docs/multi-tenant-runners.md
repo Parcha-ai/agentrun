@@ -27,6 +27,7 @@ holds: nothing below defends against that.
 | Run ↔ runner's disk | Shell and the coding tools run in the run's box. Claude's own built-in tools are off; Claude's file tools are the host's (`mcp__hands__read`, `write`, `edit`, `bash`), which act on the box. | `run-adapters-claude-agent/test/tool-off.test.mjs`, `serve/test/claude-box-files.test.mjs` |
 | Run ↔ operator's network, by URL | `web_fetch` and `web_save` refuse loopback, private ranges, carrier-grade NAT (100.64/10), link-local (169.254/16, cloud metadata), unique-local and multicast addresses, by name (`localhost`, `*.local`, `*.internal`) and by every address a name resolves to; each redirect hop is checked again and the connection is dialled at the address checked, so a second DNS answer is never used. Ports 80 and 443 only. | `pi-browser/src/core/public-fetch.ts`; `pi-browser/test/public_fetch.test.mjs`; `serve/test/runner-web-guard.test.mjs` (on a runner apart from its server) |
 | Run ↔ operator's network, by MCP server or calendar | Same address check, https only. An owner may allow named private-network hosts (Settings → MCP servers). **On a shared runner set `AGENTRUN_PRIVATE_HOSTS=none`**: no owner's list is then read or saved, so an owner cannot point an MCP server or a calendar at the operator's private network. A range list (`10.20.0.0/16`) narrows the allowance instead. Loopback, link-local and the machine's own addresses stay refused either way. | `serve/src/mcp-private-hosts.ts`, `serve/test/mcp-private-hosts.test.mjs` |
+| Session's model key ↔ another process of the same user | The model proxy checks who holds the client's socket, read from `/proc`: only the exact process the session's machine spawned (its pid and start time), never its children or the host. By default it only logs what it would refuse (`would_refuse`, with the session and the reason, never a key); `AGENTRUN_MODEL_PROXY_PEER_CHECK=enforce` refuses it with a 403. | `run-adapters/src/host/peer.ts`, `run-adapters/test/proxy-peer.test.mjs` |
 | Box ↔ operator's network | The box's own egress policy: Daytona's network policy, or `AGENTRUN_BOX_ALLOW` for a Docker box. The URL guard above does not apply to code in a box. | The box provider; the operator's network policy |
 
 ## What is not covered
@@ -44,6 +45,16 @@ holds: nothing below defends against that.
 - **Skills are read on the runner.** Claude's `Skill` tool and `read_skill_file` read the run's own copy of its agent's
   skills on the runner, read-only and by the names the skill lists.
 - **SysV IPC objects** a run leaves are not removed at its end.
+- **A same-user process can drive the session's own process.** The model proxy's peer check refuses a key used from
+  any other process, but a process of the same user can trace a dumpable session process (when Yama's
+  `ptrace_scope` is 0) or write into a pipe it reads (`/proc/<pid>/fd`), and make it ask. Only a session process that is
+  not dumpable (an unreadable binary) closes that. A socket of the user the host names as the session's run user
+  (`peers.runUid`, when that is another user) is admitted on the key alone; any other user's is refused.
+- **Session processes that hide their open files.** Exec-only harness binaries hide their open files, so the check can't
+  see which of them holds a socket. Codex's code-mode host, and a second such session in the same host, then make
+  `enforce` refuse the session's own requests. Making session processes not dumpable and the peer check don't add up:
+  with two runs of one user, each run's hidden process makes the other's proxy refuse every request. Keep `enforce` off
+  once session processes are not dumpable.
 - **Noisy neighbours.** CPU, memory and disk are shared; `AGENTRUN_MAX_RUNS` bounds the count, not the size.
 
 ## What to set on a shared runner

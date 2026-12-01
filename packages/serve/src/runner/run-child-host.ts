@@ -32,15 +32,15 @@ import { installDirOf, installForClaim, shareInstall } from "../harness-install.
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
-import { vendorsOver } from "../sign-ins.js";
-import { decisionProvidersIn, fauxFetch } from "../decisions.js";
+import { planeBrowserKeys, type PlaneBrowsers, planeBrowsersOn } from "./plane-browser.js";
+import type { Revision } from "../agent-rows.js";
+import { decisionProvidersIn } from "../decisions.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { learningEndOfRun } from "./learning-end.js";
 import { cutDeep, type HeldRedact, mustHold, runnerSecrets } from "./redact.js";
 import { storeSecrets } from "./store-secrets.js";
-import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
+import { GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
-import { FAUX_VENDOR_API_ENV } from "../tools.js";
 import { type PaidBooking, withinCarried } from "../paid-calls.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
@@ -105,7 +105,7 @@ import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import { servesOthers } from "../serves-others.js";
-import { KNOWS_NOTHING } from "../claude-skills-off.js";
+import { KNOWS_NOTHING } from "../claude-skill-args.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -431,10 +431,6 @@ const ownClaim: Check = (args, bound) => {
   const claim = args[0] as Partial<Claim> | undefined;
   return claim?.runId === bound.claim.runId && claim.epoch === bound.claim.epoch;
 };
-const agentQuery: Check = (args, bound) => {
-  const query = args[0] as { agentId?: unknown } | undefined;
-  return typeof query === "object" && query !== null && query.agentId === bound.agentId;
-};
 const always: Check = () => true;
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
@@ -499,15 +495,14 @@ const writableSetting: Check = ([key, value], bound) => {
 /** The store's methods a run's loop calls, each with what binds it to the claim. A method not here is refused, and the
  *  refusal is said on the runner's log. Reads of the claim's run, its launch, its commands and its agent's revisions;
  *  of what was spent beside it (its learning grades, its own audit's shadow run's row and launch, which its cap gates
- *  read; the replays it started on its own key are summed by its runner, Held.keyedBeside); of the agent's own runs (its
- *  learning reads its past runs); the server's settings its tools read and the claim's own rows (settingReadable).
- *  Writes only under the claim. */
+ *  read; the replays it started on its own key are summed by its runner, Held.keyedBeside); the server's settings its
+ *  tools read and the claim's own rows (settingReadable). Writes only under the claim. No list of runs: runs that
+ *  different callers started on one agent are not each other's to read, and what reads an agent's past runs (learning's
+ *  end-of-run step, the learned-workflow choice) runs in the runner (Held.endOfRun, Held.learnedFirst). */
 const STORE_CALLS: ReadonlyMap<string, Check> = new Map<string, Check>([
   ["flush", always],
   ["runs.get", ownRunOrShadow],
   ["runs.launch", ownRunOrShadow],
-  ["runs.list", agentQuery],
-  ["runs.ofAgent", ownAgent],
   ["runs.update", ownClaim],
   ["runs.metrics", ownRun],
   ["runs.children", ownRun],
@@ -691,7 +686,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
   // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
   const keys = { store, sealKey, env: deps.env, handBack: undefined, signal: undefined };
-  const releases: (() => Promise<void> | void)[] = [() => bigs.close()];
+  // The plane's browser for the claim (plane-browser.ts): its vendors' keys read here, once, and never handed to the run.
+  // A session the run's process opens on it has the profile of the sign-in this runner handed it (runSignIn, below), or
+  // none; its sessions still open at the claim's release end there.
+  const handedSignIns = new Map<string, { readonly ref: string; readonly save: boolean }>();
+  let planes: Promise<PlaneBrowsers> | undefined;
+  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim, { redact: cut, signIn: (vendor) => handedSignIns.get(vendor) })));
+  const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.()];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
   const moved = !!source && !!placed && source.id === placed.sourceId && source.project === placed.digest && placed.baselineRevision === run.revisionId;
   const projectGate = moved ? new ProjectHostGate() : undefined;
@@ -861,9 +862,16 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       };
     },
     signInReadsBack: () => handedSignInReadsBack(store, sealKey, run),
-    runSignIn: (resolution) => {
-      const vendorFetch = async () => (claimed[FAUX_ENV] ? fauxFetch(claimed, FAUX_VENDOR_API_ENV) : fetch);
-      return runSignIn(store, sealKey, claim, String(resolution), { vendors: vendorsOver(() => claimed, vendorFetch), log });
+    planeBrowsers: async () => {
+      const planes = await claimPlanes();
+      // Its keys stay here: the run's process gets which vendors are held, and the browsers the runner opens.
+      return { held: planes.held, open: (vendor: string) => planes.open(String(vendor)) };
+    },
+    runSignIn: async (resolution) => {
+      // A sign-in made at the vendor is made on the keys the runner holds for the claim (claimPlanes), never on the run's.
+      const kept = await runSignIn(store, sealKey, claim, String(resolution), { vendors: (await claimPlanes()).vendors!, log });
+      if (kept) handedSignIns.set(kept.provider, { ref: kept.ref, save: kept.save });
+      return kept;
     },
     verifySignIn: (kept, at) => verifyRunSignIn(store, sealKey, claim, kept, Number(at)),
     // None for a held run its model kept from running: nothing can call it, so no credential of it is opened.
@@ -1123,7 +1131,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const live = runnerLiveOf(deps.env ?? {}, sealKey);
       if (!live) return undefined;
       const own = liveForRun(live, claim.runId);
-      return { host: own.host, bind: own.bind, key: new Uint8Array(own.key) };
+      return own.publicKey
+        ? { host: own.host, bind: own.bind, publicKey: own.publicKey.export({ type: "spki", format: "pem" }).toString() }
+        : { host: own.host, bind: own.bind, key: new Uint8Array(own.key) };
     },
   };
   return {

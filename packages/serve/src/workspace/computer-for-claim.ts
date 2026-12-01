@@ -474,8 +474,9 @@ const failed = providerError;
 /** A browser computer's provider as the run's browser tool opens its sessions through it (ClaimBrowser): nothing is made
  *  at the claim. A session's computer is made at the tool's call, under the run's labels (`spec`'s) and the tool's tag,
  *  with the session's own options (spec.browser) where the provider declares them (capabilities().browser); its release
- *  lets go of every one the tool left open. The claim's browser (the agent's computer) and the tool plane's vendor's
- *  (browser-computer.ts planeBrowser) are each one of these. */
+ *  lets go of every one the tool left open. A session of a provider whose sessions end on idle time alone is deleted at
+ *  its hard end (open's `endS`, the browser's session timeout), never at the idle time the vendor is asked. The claim's
+ *  browser (the agent's computer) and the tool plane's vendor's (browser-computer.ts planeBrowser) are each one of these. */
 export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { readonly browser: ClaimBrowser; release(): Promise<void> } {
   // A run's browser: the claim's spec always carries its lifetime (computerSpecOf); an agent's computer (owner) has none.
   const lifetime = spec.lifetimeMs;
@@ -485,10 +486,20 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
   const features = provider.capabilities().browser ?? { timeout: "wall-clock" as const };
   const kept = isBrowserProvider(provider) ? provider.downloads : undefined;
   const open = new Set<string>();
+  // A provider whose sessions end on idle time alone (features.timeout "inactivity": Kernel's) sets them no wall clock: a
+  // holder of a session's CDP URL that keeps connecting keeps it, and its bill, alive past any lifetime. Each one the
+  // claim makes is deleted here at its hard end (the browser's session timeout, open's `endS`), as a wall-clock vendor
+  // ends its own at that lifetime; the timer holds no process open.
+  const ends = new Map<string, ReturnType<typeof setTimeout>>();
+  const ended = (id: string) => {
+    clearTimeout(ends.get(id));
+    ends.delete(id);
+  };
   const release = async (id: string) => {
     const released = await provider.release({ id, name: id }, "delete");
     if (!released.ok) throw failed(released.error);
     open.delete(id);
+    ended(id);
   };
   const valueOf = async <T>(result: Promise<Result<T>>): Promise<T> => {
     const answered = await result;
@@ -533,7 +544,10 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
               },
             ),
           );
-          for (const one of swept.released) open.delete(one.ref.id);
+          for (const one of swept.released) {
+            open.delete(one.ref.id);
+            ended(one.ref.id);
+          }
           return {
             released: swept.released.map(session),
             failed: swept.failed.map((one) => `${one.ref.id}: ${one.problem}`),
@@ -548,8 +562,10 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
       provider: provider.id,
       maxLifetimeS: Math.floor(lifetime / 1000),
       features: structuredClone(features),
-      async open(tag, lifetimeS, browser?: BrowserSpec, signal?: AbortSignal) {
+      async open(tag, lifetimeS, browser?: BrowserSpec, signal?: AbortSignal, endS?: number) {
         const lifetimeMs = Math.min(lifetime, Math.max(1, Math.round(lifetimeS)) * 1000);
+        // An idle-ended session's hard end: the one asked (the session timeout), never past the claim's longest.
+        const endMs = endS === undefined || !Number.isFinite(endS) ? lifetimeMs : Math.min(lifetime, Math.max(1, Math.round(endS)) * 1000);
         const label = labelValue(tag);
         creating.set(label, (creating.get(label) ?? 0) + 1);
         // Each open is its own request: a session closed and opened again under one tag is a new one.
@@ -561,8 +577,14 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
             else creating.delete(label);
           });
         if (!created.ok) throw failed(created.error);
-        open.add(created.value.id);
-        return created.value.id;
+        const id = created.value.id;
+        open.add(id);
+        if (features.timeout === "inactivity" && !ends.has(id)) {
+          const end = setTimeout(() => void release(id).catch(() => undefined), endMs);
+          end.unref?.();
+          ends.set(id, end);
+        }
+        return id;
       },
       async find(tag) {
         const listed = await provider.list({ ...spec.labels, [SESSION_TAG]: labelValue(tag) });
@@ -593,6 +615,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
     },
     async release() {
       for (const id of [...open]) await release(id).catch(() => undefined);
+      for (const id of [...ends.keys()]) ended(id);
     },
   };
 }

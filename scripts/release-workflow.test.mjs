@@ -158,12 +158,12 @@ test('the Helm chart is packaged from Chart.yaml as it stands and pushed once it
 const raw = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
 const stepAt = (job, pattern) => jobs[job].steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
 
-test('the publish job keeps the changelog its fold wrote, right after the fold, for the release notes', () => {
+test('the publish job keeps the changelogs its fold wrote, the root\'s and the packages\', right after the fold, for the release notes', () => {
   const fold = stepAt('publish', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
   const kept = jobs.publish.steps[fold + 1];
   assert.match(kept.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'the next step; pinned by commit');
   assert.equal(kept.with.name, 'release-changelog');
-  assert.equal(kept.with.path, 'CHANGELOG.md');
+  assert.equal(kept.with.path, 'CHANGELOG.md\npackages/*/CHANGELOG.md\n', 'the root changelog and each package\'s, under their paths from the workspace root (the least common ancestor)');
   assert.equal(kept.with['if-no-files-found'], 'error');
   assert.equal(kept.with.overwrite, true, 'a re-run of publish keeps its own fold');
 });
@@ -192,7 +192,7 @@ test('the GitHub release is published once every publish job passed, from the fo
   const fetched = release.steps[stepAt('github-release', /^actions\/download-artifact@/)];
   assert.equal(fetched.with.name, 'release-changelog', 'the fold\'s own output, not a second fold');
   const notes = release.steps[stepAt('github-release', /^node scripts\/release-notes\.mjs /)];
-  assert.match(notes.run, /--tag "\$RELEASE_TAG" --changelog "\$\{\{ runner\.temp \}\}\/changelog\/CHANGELOG\.md" --image "\$IMAGE:\$RELEASE_TAG" --platforms "\$PLATFORMS" --chart oci:\/\/ghcr\.io\/parcha-ai\/charts\/agentrun --out "\$\{\{ runner\.temp \}\}\/notes\.md"/);
+  assert.match(notes.run, /--tag "\$RELEASE_TAG" --changelog "\$\{\{ runner\.temp \}\}\/changelog\/CHANGELOG\.md" --changelog-root "\$\{\{ runner\.temp \}\}\/changelog" --image "\$IMAGE:\$RELEASE_TAG" --platforms "\$PLATFORMS" --chart oci:\/\/ghcr\.io\/parcha-ai\/charts\/agentrun --out "\$\{\{ runner\.temp \}\}\/notes\.md"/);
   assert.match(notes.run, new RegExp(`--chart ${jobs.chart.env.CHART.replace(/[./]/g, '\\$&')}/agentrun `), 'the chart the chart job pushed');
   assert.equal(fetched.with.path, '${{ runner.temp }}/changelog');
   assert.equal(release.env.IMAGE, jobs.image.env.IMAGE, 'the image the image job built');

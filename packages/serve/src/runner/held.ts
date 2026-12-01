@@ -8,6 +8,7 @@
 import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
+import type { PlaneBrowsers } from "./plane-browser.js";
 import type { LiveHandover } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
@@ -99,6 +100,10 @@ export interface Held {
   signInReadsBack(): Promise<boolean>;
   /** The run's browser sign-in for vendor `resolution` (sign-ins-store.ts runSignIn). */
   runSignIn(resolution: string): Promise<RunSignIn | undefined>;
+  /** The plane's browser for the claim (plane-browser.ts PlaneBrowsers): which vendors' keys the runner holds for it, and
+   *  each vendor's browser the runner opens on them. The run's process is handed no vendor key (run-secrets.ts
+   *  SERVER_ONLY); a session's CDP URL, bytes and usage are what it gets, through the runner's calls. */
+  planeBrowsers(): Promise<PlaneBrowsers>;
   /** The run's kept sign-in marked verified at `at` (sign-ins-store.ts verifyRunSignIn). */
   verifySignIn(kept: RunSignIn, at: number): Promise<boolean>;
   /** The claim's MCP (mcp-run.ts mcpForClaim); none when its revision grants no MCP tool. */
@@ -169,9 +174,10 @@ export interface Held {
    *  claim's seed: `laid` says only whether the process's seed lay laid any (false: none is laid). Its audits, promotion
    *  and replay reads are the runner's. */
   learnedFirst(ask: { readonly laid: boolean }): Promise<LearnedFirst>;
-  /** The runner's live address (live-reach.ts runnerLiveOf) with the claim's own proof key (liveForRun): what proves a
-   *  request for this run's viewers alone. None on a runner on its server's machine. */
-  liveAt(): Promise<{ readonly host: string; readonly bind: string; readonly key: Uint8Array } | undefined>;
+  /** The runner's live address (live-reach.ts runnerLiveOf) with what checks a request for this run's viewers alone
+   *  (liveForRun): the claim's own HMAC proof key, or the server's public key (SPKI PEM) where the runner has it, and
+   *  then no HMAC key. None on a runner on its server's machine. */
+  liveAt(): Promise<({ readonly host: string; readonly bind: string } & ({ readonly key: Uint8Array } | { readonly publicKey: string })) | undefined>;
 }
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the

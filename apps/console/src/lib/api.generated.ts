@@ -3902,6 +3902,8 @@ export interface operations {
       credits_charged?: number;
       credits_held?: number;
       charge_state?: "held" | "settled" | "released" | null;
+      purged?: true;
+      purged_at?: string;
     };
   };
   getSdkRun: {

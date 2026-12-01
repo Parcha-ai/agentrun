@@ -5658,6 +5658,8 @@ export type GetRunUsageResponse = {
   credits_charged?: number;
   credits_held?: number;
   charge_state?: "held" | "settled" | "released" | null;
+  purged?: true;
+  purged_at?: string;
 };
 
 /** Complete a backend SDK task (POST /sdk-runs/{run_id}/complete). */

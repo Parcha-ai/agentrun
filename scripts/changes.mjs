@@ -56,6 +56,14 @@ export function parseFragment(raw, name, known) {
   return { packages: [...new Set(packages)], kind: fields.kind, body };
 }
 
+/**
+ * The fragments whose text states a breaking change but whose kind is not `breaking`: a line that opens, after its indentation, with
+ * exactly "Breaking:" or "- Breaking:". Only a breaking fragment goes under a changelog's **Breaking:** list, which the release notes
+ * carry. This is the one exact prefix on purpose: a phrasing it misses is for review to catch, not for another pattern here.
+ */
+export const breakingStatedNotKind = fragments => fragments.filter(({ kind, body }) => kind !== 'breaking'
+  && body.split('\n').some(line => { const text = line.trimStart(); return text.startsWith('Breaking:') || text.startsWith('- Breaking:'); }));
+
 /** Every fragment under changes/, sorted by name. The directory's README is not one. */
 export async function loadFragments(root = defaultRoot) {
   const known = new Set((await workspacePackages(root)).values());
@@ -198,8 +206,8 @@ const sectionEnd = (lines, heading) => {
 };
 
 /** A block's heading inside a section, as a release pull request writes them: "**Breaking:**", "**Changes:**" (release-notes.mjs reads them alike). */
-const blockLabel = /^\*\*([^*]+?):?\*\*:?\s*$/;
-const isBreakingLabel = line => /^breaking$/i.test(blockLabel.exec(line)?.[1]?.trim() ?? '');
+export const blockLabel = /^\*\*([^*]+?):?\*\*:?\s*$/;
+export const isBreakingLabel = line => /^breaking$/i.test(blockLabel.exec(line)?.[1]?.trim() ?? '');
 
 /**
  * Puts the bullets of `fragments` (in the fold's order) into the section headed at `lines[heading]`, in place: the one place every fold
@@ -622,6 +630,8 @@ async function main() {
   const root = defaultRoot;
   if (args[0] === '--check') {
     const fragments = await loadFragments(root);
+    const misKinded = breakingStatedNotKind(fragments);
+    if (misKinded.length) throw new Error(misKinded.map(({ file, kind }) => `changes/${file}: its text states a breaking change (a line opening with "Breaking:"), but its kind is ${kind}; set kind: breaking so the changelogs and the release notes list it as breaking`).join('\n'));
     const released = await releasedFragments(root, fragments);
     if (released.length) throw new Error(released.map(({ file, changelog, version, by }) => `changes/${file}: ${changelog} has it in its ${version} section (its ${by}); this fragment was released in ${version}; delete it (git rm changes/${file})`).join('\n'));
     const given = option('--base');

@@ -115,8 +115,12 @@ export type ClaimBrowser = {
   readonly maxLifetimeS: number;
   /** What its sessions offer beyond the protocol (the provider's capabilities().browser), which `open` may ask for. */
   readonly features: BrowserFeatures;
-  /** Makes a session for `tag`, to live at most `lifetimeS`, with its own options (spec.browser): its computer's id. */
-  open(tag: string, lifetimeS: number, browser?: BrowserSpec, signal?: AbortSignal): Promise<string>;
+  /** Makes a session for `tag`, to live at most `lifetimeS`, with its own options (spec.browser): its computer's id.
+   *  `lifetimeS` is what the provider is asked: a wall-clock vendor ends the session that long after its create, one that
+   *  ends sessions on idle time alone (features.timeout "inactivity") after that long with no client. `endS`: for the
+   *  latter, when the claim deletes the session whatever its use (the browser's session timeout), at most `maxLifetimeS`;
+   *  absent, at `lifetimeS`. */
+  open(tag: string, lifetimeS: number, browser?: BrowserSpec, signal?: AbortSignal, endS?: number): Promise<string>;
   /** The sessions made for `tag`, by id. */
   find(tag: string, signal?: AbortSignal): Promise<string[]>;
   /** Whether the session runs: false once it has ended or its provider no longer knows it. */
