@@ -5233,6 +5233,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const fields: string[] = [];
   // composioperrun/1 again: capabilities' mcp_client.composio_per_run says this server takes that binding (Features).
   fields.push("Features.mcp_client.composio_per_run");
+  // workspaces/2: every answer served in a workspace names it (Features.workspaces.echoed).
+  fields.push("Features.workspaces.echoed");
   for (const [where, added] of Object.entries(FIELD_EXTENSIONS)) {
     const [name, ...down] = where.split("/");
     let object = schemas[name!] as Json & { properties: Record<string, Json> };
