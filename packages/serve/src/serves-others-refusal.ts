@@ -2,7 +2,7 @@
 // source's capture) must refuse: the shared rule (serves-others.ts) on what the process knows of its server, never its
 // environment alone, worded for the refusal. Told nothing of its server, it knows only that it is apart: serving others
 // (KNOWS_NOTHING). Facts that throw, or a rule that throws on them, refuse too.
-import { KNOWS_NOTHING } from "./claude-skills-off.js";
+import { KNOWS_NOTHING } from "./claude-skill-args.js";
 import { servesOthersWhy } from "./env-switch.js";
 import { runnerUnproven, servesOthers, servesOthersByEnv, type ServesOthersFacts } from "./serves-others.js";
 
