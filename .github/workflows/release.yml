@@ -137,6 +137,9 @@ jobs:
           overwrite: true
       - run: node scripts/generate-author-contract.mjs --check
       - run: node scripts/check-typescript-floor.mjs
+      # The Codex pins for every platform, not only this runner's (a wrong one refuses every Codex start on its platform):
+      # each platform package at its pinned integrity, its binary and code-mode host hashed against the pins.
+      - run: node scripts/check-codex-pins.mjs
       - run: node scripts/generate-schema.mjs --check
       - run: pnpm run export:source
       - run: node scripts/check-generated.mjs
