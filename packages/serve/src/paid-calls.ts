@@ -196,8 +196,9 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
  *  LEFT_OPEN, for a step admitted `pending`: not settled here, its id answered as `open` for its caller to settle). One refused
  *  for room pauses the run through `pause`, else through the ledger of the call it runs in (bookedIn's), as main's
  *  paidCall pauses: a step outside any host tool call (a pi-native tool's, the browser's) passes the run's own. A settle
- *  that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"]): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
+ *  that could not be written leaves the step at its hold, and its result says so (`unsettled`); a step whose ref was
+ *  booked already opens nothing, and its result says so (`booked`). */
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"]): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string; booked?: true }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
@@ -206,8 +207,9 @@ export async function paidStep<T>(paid: PaidBooking, call: string | undefined, f
     await pauseOn(error, pause);
     return { refused: (error as { code?: unknown })?.code === "spend_cap_reached" ? String((error as Error).message) : holdRefusal(fee.name, error) };
   }
-  // Its ref booked already (by this claim or an earlier one): no step was opened, so nothing is settled.
-  if ((admitted as { booked?: unknown } | undefined)?.booked === true) return { result: await run(fee.holdUsd) };
+  // Its ref booked already (by this claim or an earlier one): no step was opened, so nothing is settled, and its result
+  // says so (`booked`): what moves with the step's money (an interval's booked time) moved with its first booking.
+  if ((admitted as { booked?: unknown } | undefined)?.booked === true) return { result: await run(fee.holdUsd), booked: true as const };
   // What it may be sent for: the price, or what the cap held below it for a step with a `least` (the admission's fitUsd).
   // A run with no cap holds nothing and says no fit: sent at its price.
   const fit = (admitted as { fitUsd?: unknown } | undefined)?.fitUsd;

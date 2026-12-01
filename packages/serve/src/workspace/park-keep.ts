@@ -88,8 +88,9 @@ export async function keepFit(ledger: ComputeLedger | undefined, env: NodeJS.Pro
 /**
  * What the held keep `kept` ran, booked on this claim's `ledger`: from its stamp (`until` less KEEP_MS, on the store's
  * clock) to `to` (the delete that ended it, the run's end, else now) or the keep's `until`, whichever is earlier, at `figures`' priced resources, one owed step per resource named
- * by the keep (its ref), so the keep is booked once whichever claim books it first. Answers the ms booked: 0 for a keep
- * not held, nothing priced, or a step the ledger refused (said on `log`; its time stays the run's unheld time).
+ * by the keep (its ref), so the keep is booked once whichever claim books it first. Answers the ms booked now: 0 for a
+ * keep not held, nothing priced, a keep an earlier call booked already, or a step the ledger refused (said on `log`; its
+ * time stays the run's unheld time).
  */
 export async function bookKept(ledger: ComputeLedger | undefined, env: NodeJS.ProcessEnv, kept: Kept, figures: ComputeFigures, to: number, log: (line: string) => void): Promise<number> {
   const paid = ledger?.paid;
@@ -102,11 +103,13 @@ export async function bookKept(ledger: ComputeLedger | undefined, env: NodeJS.Pr
     const usd = resource.usdPerSecond * (ms / 1000);
     const tag = computeTag(resource);
     const stepped = await paidStep(paid, undefined, { name: `${kept.provider}'s computer time kept (${tag})`, holdUsd: usd, basis: `${ms / 1000} s kept of ${resource.perSecond} ${COMPUTE_UNITS[resource.resource]} at $${resource.rate}`, by: kept.provider, tool: COMPUTE_TOOL, tag, ...OWED.keptTime, ref: `compute:${kept.provider}:${kept.id}:${tag}@kept-${kept.until}` }, async () => undefined, () => usd).catch((error: unknown) => ({ refused: String((error as Error)?.message ?? error) }));
-    if (!("refused" in stepped)) return true;
+    if (!("refused" in stepped)) return "booked" in stepped ? "before" : "now";
     log(`${ms / 1000} s of ${kept.provider} ${kept.id}'s ${tag} time kept at the run's park was not booked on the run's ledger (${stepped.refused.slice(0, 200)})`);
-    return false;
+    return "refused";
   }));
-  return landed.includes(false) ? 0 : ms;
+  // Its time moves the interval's booked time once: with the booking that landed its money (a resource booked by an
+  // earlier call under the same once-only ref moved it then), and never past a refusal.
+  return landed.includes("refused") || !landed.includes("now") ? 0 : ms;
 }
 
 /** What keptAtEnd reads and writes: the run's kept row, its computers' intervals, and the store's clock. */
