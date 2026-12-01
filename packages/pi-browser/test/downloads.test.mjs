@@ -5,10 +5,14 @@ import { cp as fs_cp, mkdir, readFile, readdir, rename, rm, symlink, writeFile }
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { createRedactor, DOWNLOADS_MANIFEST, fetchDownloads, recordingHandle, safeDownloadName } from "../dist/index.js";
+import { createRedactor, DOWNLOADS_MANIFEST, fetchDownloads as fetchInto, recordingHandle, safeDownloadName } from "../dist/index.js";
 import { cdpProvider } from "../dist/providers/cdp.js";
+import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
 import { CHROME, NO_CHROME, skipIncapable } from "./fixtures/local-chrome.mjs";
 import { scratch } from "./fixtures/scratch.mjs";
+
+/** fetchDownloads into the folder `workspace` names, through a workspace that follows no link. */
+const fetchDownloads = (options) => fetchInto({ ...options, workspace: folderWorkspace(options.workspace) });
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 let sessionSeq = 0;
@@ -111,6 +115,38 @@ test("a deleted file is fetched again; a name taken by different bytes keeps bot
   } finally { await rm(workspace, { recursive: true, force: true }); }
 });
 
+test("a file whose read is longer or shorter than its listed size lands whole with its own SHA-256, and one that reads past the limit is skipped", async (t) => {
+  const workspace = await scratch(t, "dl-sized-");
+  const long = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 251));
+  const short = Buffer.from("twenty bytes, no more");
+  const past = Buffer.alloc(80, 7);
+  const files = [["long.bin", long, 3], ["short.txt", short, 10_000], ["past.bin", past, 10]];
+  const provider = {
+    name: "sized",
+    caps: { profiles: false },
+    downloads: {
+      list: async () => files.map(([name, , listed]) => ({ name, sizeBytes: listed, modifiedAt: "2026-12-01T00:00:00.000Z" })),
+      read: async (_ref, name) => (async function* () {
+        const bytes = files.find(([one]) => one === name)[1];
+        for (let i = 0; i < bytes.length; i += 7) yield bytes.subarray(i, i + 7);
+      })(),
+    },
+  };
+  try {
+    const ref = { id: "sess_sized", tag: "ar-dl-1-1" };
+    const out = await fetchDownloads({ provider, ref, session: ref.id, workspace, maxBytes: 10_000 });
+    assert.deepEqual(out.fetched.map((f) => [f.name, f.sizeBytes, f.sha256]), [["long.bin", 1000, sha(long)], ["short.txt", short.length, sha(short)], ["past.bin", 80, sha(past)]]);
+    assert.deepEqual(await readFile(path.join(workspace, "downloads", "long.bin")), long);
+    assert.deepEqual(await readFile(path.join(workspace, "downloads", "short.txt")), short);
+    // Under a 50-byte limit: long.bin and past.bin, listed under it, read past it; short.txt is listed past it.
+    const capped = await scratch(t, "dl-sized-capped-");
+    const cut = await fetchDownloads({ provider, ref, session: ref.id, workspace: capped, maxBytes: 50 });
+    assert.deepEqual(cut.skipped.map((s) => [s.name, s.reason]), ["long.bin", "short.txt", "past.bin"].map((name) => [name, "larger than the 50-byte limit"]));
+    assert.deepEqual(cut.fetched, []);
+    await rm(capped, { recursive: true, force: true });
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
 test("a file over the limit is skipped with its reason and the others still land; a symlinked downloads/ is refused", async (t) => {
   const { fake, provider, ref, workspace } = await remoteRig(t);
   try {
@@ -122,7 +158,7 @@ test("a file over the limit is skipped with its reason and the others still land
     const hostile = await scratch(t, "dl-hostile-");
     const target = await scratch(t, "dl-elsewhere-");
     await symlink(target, path.join(hostile, "downloads"));
-    await assert.rejects(fetchDownloads({ provider, ref, session: ref.id, workspace: hostile }), /not a directory/);
+    await assert.rejects(fetchDownloads({ provider, ref, session: ref.id, workspace: hostile }), /not a directory the browser can copy into \("downloads" is a symbolic link/);
     assert.deepEqual(await readdir(target), [], "nothing was written through the link");
     await rm(hostile, { recursive: true, force: true }); await rm(target, { recursive: true, force: true });
   } finally { await rm(workspace, { recursive: true, force: true }); }
