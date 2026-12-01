@@ -1232,6 +1232,12 @@ async function ranBefore(server, agent, disk, id) {
   await server.store.runs.create({ id, agentId: agent, revisionId: (await server.store.agents.get(agent)).currentRevision }, { body });
 }
 
+/** An agent in no workspace, made in the store (an API-only server serves no unscoped agent create). */
+async function agentInNone(server, id = "agent-in-none") {
+  await server.store.agents.create({ id, name: "Operator agent" }, makeRevision({ version: 1, name: "Operator agent", instructions: "Answer.", skills: [], tools: [] }, {}, undefined));
+  return id;
+}
+
 test("a request with no workspace names a launch disk no workspace has named, and binds none; a disk a run of a workspace's agent used is that workspace's, and one a run in no workspace used is no workspace's", { timeout: 120_000 }, async (t) => {
   const OPEN = "dsk-0000000000000e01";
   const LONE = "dsk-0000000000000e02";
@@ -1245,12 +1251,12 @@ test("a request with no workspace names a launch disk no workspace has named, an
   assert.deepEqual(await server.store.settings.get(`archil.launch.${OPEN}`), { workspace: W1 }, "bound to the workspace of the run that used it");
   assert.equal((await start(inW1, a1, OPEN)).status, 202, "W1 names it");
   // An agent in no workspace: its run is in none, and no workspace's run names its disk after.
-  const made = await unscoped(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "Operator agent", instructions: "Answer.", skills: [], tools: [] } } });
-  assert.equal(made.status, 201, made.text);
-  assert.equal((await start(unscoped, made.body.agent_id, LONE)).status, 202);
+  const none = await agentInNone(server);
+  const lone = await start(unscoped, none, LONE);
+  assert.equal(lone.status, 202, lone.text);
   for (const [request, agent] of [[inW1, a1], [inW2, a2]]) assert.equal((await start(request, agent, LONE)).status, 422, "a run in no workspace used it");
   assert.equal(await server.store.settings.get(`archil.launch.${LONE}`), undefined, "still no workspace's");
-  assert.equal((await start(unscoped, made.body.agent_id, LONE)).status, 202, "a request with no workspace names it again");
+  assert.equal((await start(unscoped, none, LONE)).status, 202, "a request with no workspace names it again");
 });
 
 test("a launch disk W1's run used before the server kept launch disks' workspaces is W1's: W2 naming it is refused, and W1 still starts", { timeout: 120_000 }, async (t) => {
@@ -1289,10 +1295,10 @@ test("a launch disk runs of W1 and W2 both used before the server kept launch di
   assert.deepEqual(await Promise.all([inW1, inW2].map(runs)), before, "no run made");
   assert.deepEqual(await server.store.settings.get(`archil.launch.${SHARED}`), { shared: true }, "kept as shared: no later start binds it");
   // A run of a workspace's agent and one of an agent in no workspace: shared the same way.
-  const made = await unscoped(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "Operator agent", instructions: "Answer.", skills: [], tools: [] } } });
+  const none = await agentInNone(server);
   await ranBefore(server, a1, MIXED, "run-w1-mixed");
-  await ranBefore(server, made.body.agent_id, MIXED, "run-none-mixed");
-  for (const [request, agent] of [[inW1, a1], [unscoped, made.body.agent_id]]) {
+  await ranBefore(server, none, MIXED, "run-none-mixed");
+  for (const [request, agent] of [[inW1, a1], [unscoped, none]]) {
     const refused = await start(request, agent, MIXED);
     assert.equal(refused.status, 422, refused.text);
     assert.equal(refused.body.error.fields[0].reason, "disk_shared", refused.text);
