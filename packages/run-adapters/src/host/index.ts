@@ -12,3 +12,4 @@ export type { LaunchCommand, ParentWatch, ParentWatchOptions } from "./parent-de
 export { BoxError } from "./box.js";
 export type { BoxErrorCode, BoxRecord } from "./box.js";
 export { type BinaryCheck, type BinaryProbe, checkedOnce, checkedOnceAsync, sha256OfFile, sha256OfFileAsync } from "./pinned-binary.js";
+export { BAKED_ROOT_FILE, bakedRoot, type SealedExecOnly, sealedExecOnly, sealPathOf } from "./sealed-exec.js";

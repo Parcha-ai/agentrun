@@ -11,7 +11,7 @@ import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parc
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { CLAUDE_SDK, codexBinaryIn, type HarnessPins, HarnessNotInstalled, installDirOf, installLine, loadSdk, type LoadedSdk, shellWord } from "./harness-install.js";
+import { CLAUDE_SDK, codexBinaryIn, type HarnessPins, HarnessNotInstalled, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
@@ -403,7 +403,7 @@ export async function codexPins(): Promise<HarnessPins> {
 /** Whether a harness that installs on first use (its entry's `installs`) is installed whole in this server's data; true
  *  for any other harness. */
 export async function harnessInstalled(harness: HarnessEntry, env: NodeJS.ProcessEnv): Promise<boolean> {
-  return !harness.installs || !harness.pins || harness.installs.lacking(installDirOf(dataOf(env), harness.id), await harness.pins()) === undefined;
+  return !harness.installs || !harness.pins || (await installLacking(harness.installs, installDirOf(dataOf(env), harness.id), await harness.pins())) === undefined;
 }
 
 /** An adapter package's own check of the skills its adapter would load (its `skillProblems`), from `load`, the package
@@ -497,9 +497,14 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
     const entry = harnessOf(env, codexFacts.id)!.installs!;
     const dir = installDirOf(dataOf(env), codexFacts.id);
     const pins = await codexPins();
-    const missing = entry.lacking(dir, pins);
-    if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(dir) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
-    binary = codexBinaryIn(dir, pins);
+    // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
+    // data's link, so what was checked is what runs.
+    const root = await installRoot(entry, dir, pins).catch((error: Error) => {
+      throw new HarnessUnavailable(error.message, "install");
+    });
+    const missing = entry.lacking(root, pins);
+    if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
+    binary = codexBinaryIn(root, pins);
     try {
       // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
       // check then answers from what this kept.
@@ -522,10 +527,15 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   return codex.codexAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn } : binary ? { binary } : {}) });
 }
 
+/** Why an API-only server runs no OpenCode: each session's OpenCode installs its plugin package from npm when it starts,
+ *  and that install's dependencies are not locked, so it would fetch code at run time that no pin holds. */
+export const OPENCODE_FETCHES = "OpenCode is off on an API-only server (AGENTRUN_API_ONLY): it installs its plugin package from npm each time it starts, with no lock for that package's dependencies, and this server fetches nothing at run time. Choose another harness for this agent.";
+
 /** opencode's adapter, from `load` (this server's own, src/harness-opencode; a test gives its own). Its model goes where
  *  its wire's do (providerFor): serve's gateway (AGENT_MODEL_BASE_URL), OpenAI or OpenRouter, on the Responses API,
  *  through the adapter's proxy. */
 export async function opencodeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("./harness-opencode/index.js")> = () => import("./harness-opencode/index.js"), npx = startedByNpx()): Promise<AgentAdapter> {
+  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new Error(OPENCODE_FETCHES);
   const opencode = await load();
   const standIn = env[OPENCODE_STANDIN_ENV] ? (JSON.parse(env[OPENCODE_STANDIN_ENV]) as { command: string; args?: string[]; env?: Record<string, string> }) : undefined;
   if (!standIn) {
