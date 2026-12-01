@@ -88,7 +88,8 @@ test('owner skill saves keep nested authored paths discoverable by the moved har
   const { movedSkills } = await import('../dist/source-sync/claim.js');
   const { localWorkspace } = await import('../dist/workspace/local.js');
   const texts = await movedSkills(f.store, { agentId: 'skill-edits' }, { sourceProject: { digest: current.body.sourceSync.project } }, localWorkspace(started.folder), { data: f.data, sealKey: undefined, env: {} });
-  assert.deepEqual(Object.keys(texts).sort(), ['continuity/SKILL.md', 'group/added/SKILL.md'], 'the pinned project names both');
+  assert.deepEqual(Object.keys(texts).sort(), ['continuity/SKILL.md', 'continuity/asset.bin', 'continuity/script.sh', 'group/added/SKILL.md'], 'the pinned project names both, with every file under its skills: the run\'s read answers each from them');
+  assert.deepEqual(Buffer.from(texts['continuity/asset.bin']), binary, 'an asset as its bytes');
   assert.equal(texts['group/added/SKILL.md'], 'Nested owner guidance.');
   assert.equal(await readFile(join(started.folder, '.agents/skills/group/added/SKILL.md'), 'utf8'), 'Nested owner guidance.');
 });

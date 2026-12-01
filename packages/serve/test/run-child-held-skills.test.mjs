@@ -1,7 +1,7 @@
 // A revision's skills laid by a run's own process (run-child.ts) on its Mode 2 folder, through the Workspace its runner
 // holds and hands over the run's channel (run-child-host.ts `held.archil`): a Workspace's error crosses the channel as a
-// WorkspaceError with its code, so layOwnSkills reads a fresh folder's missing .agents/skills/ as NOT_FOUND and lays
-// every file. Both sides register the run's errors as run-child.ts and run-child-host.ts do. No key, no network: a fake
+// WorkspaceError with its code; layOwnSkills asks what is there with stat, lays every file on a fresh folder, and at a
+// later claim writes back only a file whose bytes differ. Both sides register the run's errors as run-child.ts and run-child-host.ts do. No key, no network: a fake
 // Archil disk.
 import assert from "node:assert/strict";
 import { duplexPair } from "node:stream";
@@ -68,16 +68,19 @@ test("a run with no skill of its own but a desktop computer (a general-expert on
   assert.ok(disk.files.has(`${ROOT}/.agents/skills/desktop-computer/SKILL.md`), "the kind's skill is in the new run's folder");
 });
 
-test("a second claim of the run lays nothing again, and keeps what the first laid", async (t) => {
+test("a second claim of the run writes back only the file the run changed, and a third, with nothing changed, puts nothing", async (t) => {
   const disk = new FakeArchilDisk();
   const held = runOver(t, disk);
   const { workspace } = await held.archil();
-  await layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n" });
+  const putsNow = () => disk.calls.filter((call) => call.op === "putObject").length;
+  await layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n", "cite/ref.md": "Primary first.\n" });
   disk.files.set(`${ROOT}/.agents/skills/cite/SKILL.md`, new TextEncoder().encode("# Cite, edited by the run\n"));
-  const puts = disk.calls.filter((call) => call.op === "putObject").length;
-  assert.deepEqual(await layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n" }), { "cite/SKILL.md": "# Cite\n" }, "the claim's skills are the revision's text, never the folder's");
-  assert.equal(disk.calls.filter((call) => call.op === "putObject").length, puts, "nothing was put");
-  assert.equal(new TextDecoder().decode(disk.files.get(`${ROOT}/.agents/skills/cite/SKILL.md`)), "# Cite, edited by the run\n");
+  const puts = putsNow();
+  assert.deepEqual(await layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n", "cite/ref.md": "Primary first.\n" }), { "cite/SKILL.md": "# Cite\n", "cite/ref.md": "Primary first.\n" }, "the claim's skills are the revision's text, never the folder's");
+  assert.equal(putsNow(), puts + 1, "the changed file alone was put");
+  assert.equal(new TextDecoder().decode(disk.files.get(`${ROOT}/.agents/skills/cite/SKILL.md`)), "# Cite\n");
+  await layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n", "cite/ref.md": "Primary first.\n" });
+  assert.equal(putsNow(), puts + 1, "nothing was put");
 });
 
 test("the lay reads no error's class: a Workspace whose errors lost it on the way (beta.50's channel) still lays a fresh folder's skills", async () => {
@@ -113,7 +116,7 @@ test("a lay that fails says it was the lay of the run's skills, with the path, t
   await assert.rejects(layOwnSkills(workspace, { "cite/SKILL.md": "# Cite\n" }), (error) => {
     assert.ok(error instanceof WorkspaceError, `a ${error?.constructor?.name}: ${error?.message}`);
     assert.equal(error.code, "UNAVAILABLE");
-    assert.equal(error.message, `laying the run's skills in .agents/skills/: mkdir ".agents/skills": Archil couldn't be reached. Try again, or pick another place in Settings.`);
+    assert.equal(error.message, `laying the run's skills in .agents/skills/: write ".agents/skills/cite/SKILL.md": Archil couldn't be reached. Try again, or pick another place in Settings.`);
     return true;
   });
 });

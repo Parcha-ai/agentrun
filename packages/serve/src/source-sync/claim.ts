@@ -32,6 +32,15 @@ export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, 
   try { snapshot = await readSourceSnapshot(reader.workspace, launch.sourceProject!.digest); } finally { await reader.end(); }
   const root = `${RUN_SKILLS_DIR}/`;
   const files = seedEntries(snapshot).filter(entry => entry.type === "file" && entry.path.startsWith(root))
-    .map(entry => [entry.path.slice(root.length), Buffer.from(snapshot.blobs[entry.sha256!]!, "base64")] as const);
+    .map(entry => [entry.path.slice(root.length), textOrBytes(Buffer.from(snapshot.blobs[entry.sha256!]!, "base64"))] as const);
   return layOwnSkills(work, Object.fromEntries(files), { computer });
+}
+
+/** A skill file as its text when its bytes are UTF-8, and as its bytes when they are not (an image, a binary asset). */
+function textOrBytes(bytes: Buffer): string | Uint8Array {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return bytes;
+  }
 }
