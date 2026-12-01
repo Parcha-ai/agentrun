@@ -209,6 +209,33 @@ test("the claim cap: a runner holding AGENTRUN_RUNNER_MAX_CLAIMS claims is hande
   assert.equal(won.length, 2, `at most the cap between two waits at once: ${JSON.stringify(both.map((one) => one.status))}`);
 });
 
+test("the claim cap holds a revival too: a runner that let a claim lapse, claimed another in its place and then revives the first is answered fenced for it; with room again, the revival renews it", async (t) => {
+  const { server, clock } = await stores({ runners: 0 });
+  const leaseMs = 30_000;
+  const { call } = await apiOver(t, server, { caps: { maxClaims: 1, maxLive: 1 }, leaseMs });
+  await queue(server, "revive-a");
+  await queue(server, "revive-b");
+  const first = await call("POST", "/v2/runner/claims:wait", { body: { free: 1 } });
+  assert.equal(first.body.claims.length, 1, JSON.stringify(first.body));
+  const a = first.body.claims[0];
+  // A's lease lapses on the store's clock: it no longer counts against the cap, so the runner may claim another.
+  clock.skewMs += leaseMs + 1_000;
+  t.after(() => void (clock.skewMs -= leaseMs + 1_000));
+  const second = await call("POST", "/v2/runner/claims:wait", { body: { free: 1, except: [a.claim.runId] } });
+  assert.equal(second.body.claims.length, 1, JSON.stringify(second.body));
+  const b = second.body.claims[0];
+  const revive = () => call("POST", "/v2/runner/claims:renew", { body: { revive: true, claims: [{ runId: a.claim.runId, epoch: a.claim.epoch, token: a.token }] } });
+  const past = await revive();
+  assert.equal(past.status, 200, JSON.stringify(past.body));
+  assert.deepEqual(past.body.claims, [{ runId: a.claim.runId, epoch: a.claim.epoch, fenced: true }], "the revival would hold two claims under a cap of one");
+  assert.deepEqual((await call("POST", "/v2/runner/claims:held")).body.claims.map((one) => one.runId), [b.claim.runId]);
+  // B given back: the cap has room, and the same revival renews A.
+  assert.equal((await call("POST", `/v2/runner/claims/${b.claim.runId}:release`, { token: b.token, epoch: b.claim.epoch, body: { state: "parked" } })).status, 200);
+  const within = await revive();
+  assert.equal(within.body.claims[0].fenced, undefined, JSON.stringify(within.body));
+  assert.ok(within.body.claims[0].until > 0);
+});
+
 test("a runner that pins another key than the server's sends nothing: the connection is refused at its handshake", async (t) => {
   const { server } = await stores({ runners: 0 });
   const { url, api, keys } = await apiOver(t, server);

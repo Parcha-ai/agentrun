@@ -224,7 +224,18 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
         return { ...claim, held: await store.runs.claimTokenHeld(claim, sha256Hex(token), revive ? { revive } : undefined) };
       }));
       const renewable = checked.filter((one) => one.held).map(({ runId, epoch }) => ({ runId, epoch, runner: request.runner, until: 0, from: "running" as const }));
-      const renewed = new Map((await store.renewMany(renewable, { leaseMs, revive })).map((one) => [`${one.runId}:${one.epoch}`, one]));
+      // A revival brings lapsed claims back, which claimsOf no longer counts: it holds the claim cap as claims:wait does,
+      // in the same one step per runner, so a runner cannot claim others in a lapsed claim's place and then revive it.
+      // Claims still live are renewed whatever the count; lapsed ones only while the cap has room, the rest fenced.
+      const renewed = new Map((await (revive
+        ? oneAtATime(request.runner, async () => {
+            const live = new Set((await store.runs.claimsOf(request.runner)).map((one) => `${one.runId}:${one.epoch}`));
+            let room = caps.maxClaims - live.size;
+            const within = renewable.filter((one) => live.has(`${one.runId}:${one.epoch}`) || room-- > 0);
+            if (within.length < renewable.length) count(deps, "claim_cap", `runner ${request.runner}: claims:renew would revive ${renewable.length - within.length} claim(s) past AGENTRUN_RUNNER_MAX_CLAIMS ${caps.maxClaims}`);
+            return store.renewMany(within, { leaseMs, revive });
+          })
+        : store.renewMany(renewable, { leaseMs, revive }))).map((one) => [`${one.runId}:${one.epoch}`, one]));
       if (checked.some((one) => !one.held)) count(deps, "claim_token", `runner ${request.runner}: claims:renew named ${checked.filter((one) => !one.held).length} claim(s) whose token it does not hold`);
       return {
         claims: checked.map((one) => {
