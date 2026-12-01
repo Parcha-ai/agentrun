@@ -20,6 +20,8 @@ import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets } from "../secrets.js";
+import { forRun } from "./run-env.js";
+import { helperEnv } from "../helper-env.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { putLiveViewer, dropLiveViewer } from "../browser-live.js";
@@ -142,11 +144,12 @@ export class RunIsolationRefused extends Error {
 
 /** The helper run once: its exit code and output, never a rejection. A spawn error Node throws from execFile itself
  *  (EPERM, say, where a platform forbids the helper's file capabilities; only EACCES, EAGAIN, EMFILE, ENFILE and ENOENT
- *  come to the callback) is `code` -1 with the error's words as `stderr`, so every caller reads it as the failure it is. */
+ *  come to the callback) is `code` -1 with the error's words as `stderr`, so every caller reads it as the failure it is.
+ *  It reads no variable, so it is given a helper's (helper-env.ts): never the runner's whole environment. */
 const execText = (file: string, args: readonly string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> =>
   new Promise((resolve) => {
     try {
-      execFile(file, args, { timeout: timeoutMs, encoding: "utf8" }, (error, stdout, stderr) => {
+      execFile(file, args, { timeout: timeoutMs, encoding: "utf8", env: helperEnv() }, (error, stdout, stderr) => {
         const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 1) : 0;
         resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : "")) });
       });
@@ -1287,11 +1290,12 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
   return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges };
 }
 
-/** The environment a run's process starts with: the runner's run environment's plain values (runEnv: its secrets are
- *  not enumerable, so none is here), no key-shaped name, and where its keys come from. */
+/** The environment a run's process starts with: of the runner's run environment's plain values (runEnv: its secrets are
+ *  not enumerable, so none is here), the ones run-env.ts allows (agentrun's own settings and what it starts reads, never
+ *  the platform's or the operator's other variables), no key-shaped name, and where its keys come from. */
 function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>): NodeJS.ProcessEnv {
   const plain: NodeJS.ProcessEnv = {};
-  for (const name of Object.keys(base)) if (typeof base[name] === "string") plain[name] = base[name];
+  for (const name of Object.keys(base)) if (typeof base[name] === "string" && forRun(name, base[name])) plain[name] = base[name];
   const env = withoutSecrets(plain);
   for (const name of SECRET_NAMES) delete env[name];
   return { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
