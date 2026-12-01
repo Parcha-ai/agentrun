@@ -261,12 +261,14 @@ RUN [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && node /opt/agentrun/pac
 # descriptors, maps or memory, at any ptrace_scope: neither a run's own tool (the run's process holds the run's keys) nor
 # a program of the server's user (the server holds them all). Every other program is readable, so neither the launcher
 # nor docker/start.sh runs one holding a secret or its pipe. This is the last change to the three files, and the build
-# fails unless docker/dumpable-check.mjs, run as node, finds each one refused, and docker/exec-window-check.mjs, run as
-# node, reads no canary from the launcher's chain (launcher, tini, node) through any fork or exec of it.
+# fails unless docker/dumpable-check.mjs, run as node, finds each one refused, docker/exec-only-probe.mjs, run as node,
+# is refused the environment of a node it starts, and docker/exec-window-check.mjs, run as node, reads no canary from the
+# launcher's chain (launcher, tini, node) through any fork or exec of it.
 RUN chown root:root /usr/local/bin/node /usr/bin/dash /usr/bin/tini \
  && chmod 0711 /usr/local/bin/node /usr/bin/dash /usr/bin/tini \
  && [ "$(readlink -f /bin/sh)" = /usr/bin/dash ] \
  && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/dumpable-check.mjs \
+ && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/exec-only-probe.mjs \
  && setpriv --reuid=node --regid=node --init-groups node /opt/agentrun/packages/serve/docker/exec-window-check.mjs
 WORKDIR /opt/agentrun
 USER node

@@ -281,7 +281,7 @@ test("where its sh is one its user can't read, the launcher refuses to start unl
   assert.ok(source.includes("\ndumpable_setting=/proc/sys/fs/suid_dumpable\nthis_sh=/bin/sh\n"), "the launcher reads the kernel's setting and its own sh");
   const setting = join(at.dir, "suid_dumpable");
   const sh = join(at.dir, "sh");
-  await writeFile(sh, "");
+  await copyFile("/bin/sh", sh);
   const copy = join(at.pkg, "launcher", "agentrun-serve");
   await writeFile(copy, source.replace("\ndumpable_setting=/proc/sys/fs/suid_dumpable\nthis_sh=/bin/sh\n", `\ndumpable_setting=${setting}\nthis_sh=${sh}\n`), { mode: 0o755 });
   const refusal = (value) => `agentrun-serve: fs.suid_dumpable is ${value}, not 0 or 2, so another process of this user could read the server's environment, descriptors and memory, secrets and all: the launcher refuses to start (set it to 2 on the host: sysctl -w fs.suid_dumpable=2)\n`;
@@ -362,7 +362,7 @@ test("where its sh is one its user can't read, the launcher refuses a PATH with 
   const source = readFileSync(LAUNCHER, "utf8");
   const setting = join(at.dir, "suid_dumpable");
   const sh = join(at.dir, "sh");
-  await writeFile(sh, "", { mode: 0o311 });
+  await copyFile("/bin/sh", sh);
   await chmod(sh, 0o311);
   await writeFile(setting, "2\n");
   await writeFile(join(at.pkg, "launcher", "agentrun-serve"), source.replace("\ndumpable_setting=/proc/sys/fs/suid_dumpable\nthis_sh=/bin/sh\n", `\ndumpable_setting=${setting}\nthis_sh=${sh}\n`), { mode: 0o755 });
@@ -389,6 +389,34 @@ test("where its sh is one its user can't read, the launcher refuses a PATH with 
       assert.equal(run.stubs.length, 0, `PATH ${path}: nothing started`);
     }
   }
+});
+
+// Where its sh is unreadable, the launcher tries the kernel's word before it takes a secret: it starts its sh again and,
+// once that child has execed, opens its /proc/<pid>/environ and fd/0, each of which must refuse it. A copy whose child
+// is a readable sh stands for a kernel or container that lets them open: it refuses to start. The copy as it is starts.
+const PROBE = `"$this_sh" -c 'echo; read -r _' <&6 >&9 6<&- 7>&- 8<&- 9>&- &`;
+test("where its sh is one its user can't read, the launcher refuses to start unless a process of that sh refuses its environment and descriptors to another process of this user", { skip: (process.platform !== "linux" && "a Linux /proc") || (process.getuid?.() === 0 && "root reads anywhere"), timeout: 60_000 }, async (t) => {
+  const at = await scratch(t);
+  const source = readFileSync(LAUNCHER, "utf8");
+  assert.ok(source.includes(`\n  ${PROBE}\n`), "the launcher starts its own sh again, to try it");
+  const setting = join(at.dir, "suid_dumpable");
+  await writeFile(setting, "2\n");
+  const sh = join(at.dir, "sh");
+  await copyFile("/bin/sh", sh);
+  await chmod(sh, 0o311);
+  const copy = join(at.pkg, "launcher", "agentrun-serve");
+  const unreadable = source.replace("\ndumpable_setting=/proc/sys/fs/suid_dumpable\nthis_sh=/bin/sh\n", `\ndumpable_setting=${setting}\nthis_sh=${sh}\n`);
+  const args = ["--", process.execPath, join(at.pkg, "dist", "cli.js"), "--data", join(at.dir, "data"), "--port", "0"];
+  await writeFile(copy, unreadable.replace(PROBE, PROBE.replace('"$this_sh"', "/bin/sh")), { mode: 0o755 });
+  const open = await launch(at, args, { path: ROOTS });
+  assert.equal(open.said, `agentrun-serve: another process of this user opened /proc/<pid>/environ of a process of ${sh}, a program it can't read, so the server's environment, descriptors and memory would be open to every process of this user, secrets and all (this kernel or container does not keep them from it): the launcher refuses to start\n`);
+  assert.equal(open.code, 1);
+  assert.equal(open.stubs.length, 0, "nothing started");
+  await rm(at.stub, { force: true });
+  await writeFile(copy, unreadable, { mode: 0o755 });
+  const kept = await launch(at, args, { path: ROOTS });
+  assert.equal(kept.code, 0, kept.said);
+  assert.equal(kept.stubs.length, 1, "the server started");
 });
 
 // Each program but node and sh that the two scripts run goes through bare, which closes every descriptor from 3 to 9:
@@ -509,7 +537,7 @@ test("with no /proc/self/fd, the launcher hands the secrets over a FIFO where it
   assert.equal(source.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n").split("/proc/self/fd/3").length, 3, "the launcher looks for its pipe's other end in /proc/self/fd, twice");
   const setting = join(at.dir, "suid_dumpable");
   const sh = join(at.dir, "sh");
-  await writeFile(sh, "");
+  await copyFile("/bin/sh", sh);
   await writeFile(setting, "2\n");
   const copy = join(at.pkg, "launcher", "agentrun-serve");
   await writeFile(copy, source.replaceAll("/proc/self/fd/3", join(at.dir, "no-proc", "3")).replace("\ndumpable_setting=/proc/sys/fs/suid_dumpable\nthis_sh=/bin/sh\n", `\ndumpable_setting=${setting}\nthis_sh=${sh}\n`), { mode: 0o755 });

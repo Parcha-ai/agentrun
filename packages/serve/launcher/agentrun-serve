@@ -103,6 +103,25 @@ for name in $SECRETS; do
   eval "agentrun_secret_$name=\${$name}"
   unset "$name"
 done
+# Where its sh is one its user can't read, the kernel's word on it, tried rather than taken: a process of a program this
+# user can't read (this sh, started again: its child says so once it has execed) must refuse its environment to another
+# process of this user (EACCES), as node, 0711 in the image, must; its descriptors, maps and memory are behind the same
+# check. A kernel or container that lets it open would show the server's secrets to every process of its user.
+if [ ! -r "$this_sh" ]; then
+  exec 6<<EOF
+EOF
+  exec 8<<EOF
+EOF
+  [ -p /proc/self/fd/6 ] && [ -p /proc/self/fd/8 ] || refuse "this sh made its here-document no pipe, or this host has no /proc/self/fd, so it can't try whether a process of a program this user can't read keeps its environment from another process of this user"
+  exec 7>/proc/self/fd/6 9>/proc/self/fd/8
+  "$this_sh" -c 'echo; read -r _' <&6 >&9 6<&- 7>&- 8<&- 9>&- &
+  probe=$!
+  exec 9>&-
+  read -r _ <&8 || refuse "$this_sh did not start, so it can't try whether a process of a program this user can't read keeps its environment from another process of this user"
+  ! { true <"/proc/$probe/environ"; } 2>/dev/null || refuse "another process of this user opened /proc/<pid>/environ of a process of $this_sh, a program it can't read, so the server's environment, descriptors and memory would be open to every process of this user, secrets and all (this kernel or container does not keep them from it)"
+  exec 6<&- 7>&- 8<&-
+  wait "$probe" || :
+fi
 # Written only by this shell's own printf, never a program that would take a secret on its command line.
 case $(command -V printf 2>/dev/null) in
   *builtin*) ;;

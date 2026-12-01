@@ -1,5 +1,6 @@
-// The launcher's check, at start, that a program the run's user may execute and not read (root:root 0711, as node is in
-// the image) really starts non-dumpable here: it starts one as a child and, as the same uid, opens its environment.
+// The image build's check (the Dockerfile runs it as node) that a program its user may execute and not read (root:root
+// 0711, as node is in the image) really starts non-dumpable: it starts one as a child and, as the same uid, opens its
+// environment. The launcher tries the same at each start, with its own sh, before it takes a secret.
 // Only EACCES is the answer a non-dumpable process gives. Anything else exits 1 with a line that names what was readable
 // (never its content): a host whose kernel, container or fs.suid_dumpable lets the uid read an exec-only program's
 // process would otherwise run every secret-holding step in the open.
