@@ -138,13 +138,15 @@ export const carriedLedger = (): Ledger | undefined => {
 };
 
 /** A runner's side of carriedLedger: `run` inside the ledger a run's process carried with its call (bookedIn), so a
- *  paid step the runner makes for it (an MCP tool's call, a computer's) books on the run's one ledger and a lost sandbox
- *  is started again only inside a tool call (inToolCall). What does not read as one runs outside any ledger, where a paid
- *  request is refused. */
-export const withinCarried = (carried: unknown, run: () => unknown): unknown => {
+ *  paid step the runner makes for it (an MCP tool's call) books on the run's one ledger and a lost sandbox is started
+ *  again only inside a tool call (inToolCall). The booking it carried is the process's own code, so it is used only
+ *  behind `own`, the runner's ledger of the claim (runner/runner-ledger.ts), which admits each step first against the
+ *  run's cap and what the runner itself has spent for the run; with no `own`, it is not used, and a paid request is
+ *  refused unsent. What does not read as a carried ledger runs outside any ledger, where a paid request is refused. */
+export const withinCarried = (carried: unknown, run: () => unknown, own?: { over(child: PaidBooking): PaidBooking }): unknown => {
   const given = carried as { call?: unknown; paid?: { admit?: unknown; settle?: unknown }; pause?: unknown } | null;
   if (!given || typeof given !== "object" || typeof given.call !== "string") return run();
-  const paid = given.paid && typeof given.paid.admit === "function" && typeof given.paid.settle === "function" ? (given.paid as PaidBooking) : undefined;
+  const paid = own && given.paid && typeof given.paid.admit === "function" && typeof given.paid.settle === "function" ? own.over(given.paid as PaidBooking) : undefined;
   const pause = typeof given.pause === "function" ? (given.pause as Ledger["pause"]) : undefined;
   return ledgers.run({ call: given.call, ...(paid ? { paid } : {}), ...(pause ? { pause } : {}) }, run);
 };

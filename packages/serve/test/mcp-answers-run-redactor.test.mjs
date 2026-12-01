@@ -34,7 +34,8 @@ const TOOLS = {
 };
 const GRANTS = Object.keys(TOOLS).map((tool) => `mcp:acme/${tool}`);
 const PIN = (url) => ({ acme: { url, tools: Object.entries(TOOLS).map(([name, { description }]) => ({ name, description, inputSchema: SCHEMA })) } });
-const SETTINGS = { "mcp:acme/echo_filed": { file: { folder: "acme-out", show: ["id"] } } };
+// Each set to allow: a run's own process calls them with no person asked, and its runner holds each call to its setting.
+const SETTINGS = { ...Object.fromEntries(GRANTS.map((name) => [name, { permission: "allow" }])), "mcp:acme/echo_filed": { permission: "allow", file: { folder: "acme-out", show: ["id"] } } };
 
 /** The run's redactor, holding HELD. */
 const runRedactor = () => heldRedactor(secretRedactor([HELD]));

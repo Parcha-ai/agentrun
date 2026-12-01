@@ -1,0 +1,225 @@
+// The runner's own ledger of the paid steps it makes for a claimed run's process: an MCP tool's priced call (mcp-gateway.ts)
+// and the claim's computers' time (compute-cost.ts). The run's one ledger (the kernel cap's RunTools) lives in the run's
+// process, which hands it across the channel with each call (paid-calls.ts carriedLedger) and with its ask for a computer
+// (held.ts HeldComputeAsk.compute). What the process hands is its own code's: a booking that admits whatever it is asked
+// and records nothing would let the runner spend past the run's cap on credentials only the runner holds. So the runner
+// admits each of its steps here first, against what it knows itself:
+// - the run's cap, read from the store: its launch's max_cost_usd, raised by the newest raise command the run took;
+// - what its own steps for the run have cost and still hold, kept in a store row of its own (runnerLedgerKey) that the
+//   run's process can neither read nor write (run-child-host.ts settingReadable), written under the claim's fence, so a
+//   later claim of the run counts what an earlier one spent.
+// A step that does not fit is refused unsent in the cap's words, as the run's own cap refuses one; one that fits is then
+// booked on the run's ledger too, which keeps the run's records, its timeline and its pause, and may refuse it as well.
+// The run's ledger only ever adds a refusal: it never lets through what the runner refuses. An honest run's cap counts
+// everything the runner counts and more (its model requests, what was spent beside it), so it refuses first and what
+// it books is unchanged.
+import { FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import type { PaidBooking } from "../paid-calls.js";
+import type { Command, Store } from "../store/store.js";
+import type { Claim } from "./loop-contract.js";
+
+/** The store row of the runner's ledger of run `runId`. */
+export const runnerLedgerKey = (runId: string): string => `runner-ledger.${runId}`;
+
+/** The row: the claim that wrote it, what the run's steps cost (micro-USD), and each step still open with its hold. A
+ *  hold-only step (`hold`: a computer's next stretch) is given back on a lost claim; any other open step is counted at its
+ *  hold, as the run's own cap counts a step a crash cut. */
+type Row = { readonly epoch: number; readonly settled: number; readonly open: Readonly<Record<string, { readonly usd: number; readonly hold?: true }>> };
+
+/** A claim's ledger of the runner's paid steps for its run. */
+export interface RunnerLedger {
+  /** `child`, a booking the run's process handed (or none), behind the runner's own admission: each step admitted here
+   *  first, then on `child`; each settle recorded here, then on `child`. */
+  over(child: PaidBooking | undefined): PaidBooking;
+  /** What the runner's steps for the run have cost and still hold, in USD. */
+  spentUsd(): Promise<number>;
+}
+
+const micro = (usd: number): number => Math.round(usd * 1e6);
+
+/** A refusal shaped as the run's cap refuses a step for room (paid-calls.ts reads `code`, `forGood` and `figures`). */
+class CapRefusal extends Error {
+  readonly code = SPEND_CAP_REACHED;
+  readonly forGood = false;
+  constructor(message: string, readonly figures?: ReturnType<typeof paidRefusal>["figures"]) {
+    super(message);
+    this.name = "CapRefusal";
+  }
+}
+
+/** The run's cap now: the newest raise command it took (not refused), else its launch's; none for a run with no cap. */
+export function capOf(launchCapUsd: number | undefined, commands: readonly Command[]): number | undefined {
+  if (launchCapUsd === undefined) return undefined;
+  let cap = launchCapUsd;
+  for (const command of commands) {
+    if (command.kind !== "raise" || command.takenAt === null || command.refused !== null) continue;
+    const raised = (command.body as { capUsd?: unknown } | null)?.capUsd;
+    if (typeof raised === "number" && Number.isFinite(raised) && raised > 0) cap = raised;
+  }
+  return cap;
+}
+
+export function runnerLedger(store: Pick<Store, "settings" | "commands">, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}): RunnerLedger {
+  const key = runnerLedgerKey(claim.runId);
+  /** The row as this claim holds it, and what the store held when it last read or wrote it (the compare of each write). */
+  let row: Row | undefined;
+  let stored: unknown;
+  let loading: Promise<Row> | undefined;
+  /** The refs the runner booked on this claim: a second step of one books nothing new. */
+  const refs = new Set<string>();
+  /** Every change runs in turn, so a check and the hold it takes have nothing between them. */
+  let queue: Promise<unknown> = Promise.resolve();
+  const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = queue.then(work, work);
+    queue = next.catch(() => undefined);
+    return next;
+  };
+
+  /** Writes go one at a time, each the whole row as it stood when it was asked for, in the order asked. */
+  let writes: Promise<unknown> = Promise.resolve();
+  const persist = (next: Row): Promise<void> => {
+    const turn = writes.then(() => write(next));
+    writes = turn.catch(() => undefined);
+    return turn;
+  };
+  const write = async (next: Row): Promise<void> => {
+    const value = { ...next };
+    const landed = stored === undefined ? JSON.stringify(await store.settings.putIfAbsent(key, value, undefined, claim)) === JSON.stringify(value) : await store.settings.replaceIf(key, stored, value, claim);
+    if (!landed) {
+      // Changed since this claim read it: a write of this claim's that landed though its answer was lost is this claim's
+      // to write over; a later claim's is not.
+      const now = (await store.settings.get(key)) as Row | undefined;
+      if (now === undefined || typeof now.epoch !== "number" || now.epoch !== claim.epoch || !(await store.settings.replaceIf(key, now, value, claim))) throw new Error("the runner's ledger of this run was written by another claim");
+    }
+    stored = value;
+  };
+
+  /** The row at this claim's first step: an earlier claim's open steps closed (counted at their holds, a hold-only one
+   *  given back), written under this claim. */
+  const load = (): Promise<Row> => (loading ??= (async () => {
+    const was = (await store.settings.get(key)) as Row | undefined;
+    if (was !== undefined && (typeof was !== "object" || was === null || typeof was.epoch !== "number" || typeof was.settled !== "number" || typeof was.open !== "object" || was.open === null)) throw new Error("the runner's ledger of this run does not read");
+    if (was !== undefined && was.epoch > claim.epoch) throw new Error("a later claim of this run holds its ledger");
+    stored = was;
+    let settled = was?.settled ?? 0;
+    for (const step of Object.values(was?.open ?? {})) if (!step.hold) settled += step.usd;
+    const fresh: Row = { epoch: claim.epoch, settled, open: {} };
+    if (was === undefined || was.epoch !== claim.epoch || Object.keys(was.open).length > 0) await persist(fresh);
+    return (row = fresh);
+  })().catch((error: unknown) => {
+    loading = undefined;
+    throw error;
+  }));
+
+  const spentOf = (at: Row): number => at.settled + Object.values(at.open).reduce((sum, step) => sum + step.usd, 0);
+  const capNow = async (): Promise<number | undefined> => capOf(launchCapUsd, launchCapUsd === undefined ? [] : await store.commands(claim.runId, 0));
+
+  /** Admits step `request` at `askedUsd` (what the run's ledger held, at most its price): its hold taken here and written,
+   *  or a refusal thrown. Answers what it may be sent for (below `askedUsd` only for a step with a `least` the cap holds
+   *  part of). An owed step (time a provider is already owed) is never refused: it is taken, its write tried. */
+  const take = (request: Parameters<PaidBooking["admit"]>[0], askedUsd: number, settledNow: boolean): Promise<number> => inTurn(async () => {
+    const owed = request.owed === true;
+    let at: Row;
+    try {
+      at = row ?? (await load());
+    } catch (error) {
+      if (!owed) throw new Error(`its booking could not be kept: ${String((error as Error)?.message ?? error)}`);
+      at = row ?? { epoch: claim.epoch, settled: 0, open: {} };
+      row = at;
+    }
+    let held = askedUsd;
+    if (!owed) {
+      const cap = await capNow();
+      if (cap !== undefined) {
+        if (!Number.isFinite(askedUsd) || askedUsd < 0) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the next step, ${request.name}, has no price here, so the run's cap cannot be kept.`);
+        const spent = spentOf(at);
+        const room = micro(cap) + micro(FIT_TOLERANCE) - spent;
+        if (micro(askedUsd) > room) {
+          const least = request.least?.usd;
+          if (typeof least === "number" && Number.isFinite(least) && least >= 0 && micro(least) <= room) held = Math.max(least, room / 1e6);
+          else {
+            const { text, figures } = paidRefusal(cap, at.settled / 1e6, (spent - at.settled) / 1e6, request.name, request.holdUsd, request.basis);
+            throw new CapRefusal(text, figures);
+          }
+        }
+      }
+    }
+    const usd = micro(Number.isFinite(held) && held >= 0 ? held : 0);
+    const next: Row = settledNow ? { ...at, settled: at.settled + usd } : { ...at, open: { ...at.open, [request.id]: { usd, ...(request.hold ? { hold: true as const } : {}) } } };
+    row = next;
+    if (owed) {
+      // Owed time is never refused, so its booking waits for no write: the write goes in its turn, and one that fails
+      // leaves the step in memory, carried by this claim's next write.
+      void persist(next).catch((error: unknown) => log(`run ${claim.runId}: the runner's ledger kept an owed step in memory alone (${String((error as Error)?.message ?? error).slice(0, 200)})`));
+    } else {
+      // A step that is sent only once its hold is kept: written before it is let through.
+      try {
+        await persist(next);
+      } catch (error) {
+        // Nothing else ran meanwhile (this turn holds the ledger): the row goes back to what it was.
+        row = at;
+        throw new Error(`its booking could not be kept: ${String((error as Error)?.message ?? error)}`);
+      }
+    }
+    if (request.ref !== undefined) refs.add(request.ref);
+    return held;
+  });
+
+  /** Closes step `id` in memory at once; its write goes in its turn, never waited for by the settle. */
+  const close = (id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<void> => inTurn(async () => {
+    const at = row;
+    const step = at?.open[id];
+    if (!at || !step) return;
+    const charge = options?.givenBack ? 0 : typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? micro(usd) : step.usd;
+    const { [id]: _closed, ...open } = at.open;
+    const next: Row = { ...at, settled: at.settled + charge, open };
+    row = next;
+    // A settle that can't be written leaves the step open in the store at its hold: never less than it cost, unless it
+    // cost more than it held, which the next write of this claim carries.
+    void persist(next).catch((error: unknown) => log(`run ${claim.runId}: the runner's ledger could not write a settle (${String((error as Error)?.message ?? error).slice(0, 200)})`));
+  });
+
+  return {
+    over(child) {
+      return {
+        async admit(request) {
+          // A ref this claim's runner booked already books nothing new here, whatever the run's ledger answers.
+          if (request.ref !== undefined && refs.has(request.ref)) return child ? await child.admit(request) : { booked: true };
+          const answer = child ? await child.admit(request) : undefined;
+          const given = answer as { booked?: unknown; fitUsd?: unknown } | undefined;
+          // A ref the run's ledger says it booked (on an earlier claim) is taken here as settled at its price, once.
+          const booked = given?.booked === true && request.ref !== undefined;
+          const fit = given?.fitUsd;
+          const asked = typeof fit === "number" && Number.isFinite(fit) && fit >= 0 ? Math.min(fit, request.holdUsd) : request.holdUsd;
+          let held: number;
+          try {
+            held = await take(request, asked, booked);
+          } catch (error) {
+            // The run's ledger let it through and the runner did not: its hold there is given back, nothing sent.
+            if (child && !booked) await child.settle(request.id, 0, { givenBack: true }).catch(() => undefined);
+            throw error;
+          }
+          if (booked) return answer;
+          // A `booked` the run's ledger said of a step with no ref names nothing: the step is the runner's, and settled.
+          const { booked: _booked, ...rest } = (given ?? {}) as Record<string, unknown>;
+          return held < asked || (given && "fitUsd" in given) ? { ...rest, fitUsd: held } : rest;
+        },
+        async settle(id, usd, options) {
+          // The run's ledger hears the settle at once; the runner's tally closes the step beside it.
+          const closing = close(id, usd, options);
+          try {
+            return child ? await child.settle(id, usd, options) : usd;
+          } finally {
+            await closing;
+          }
+        },
+      };
+    },
+    async spentUsd() {
+      await queue;
+      await writes;
+      const at = row ?? (await load());
+      return spentOf(at) / 1e6;
+    },
+  };
+}
