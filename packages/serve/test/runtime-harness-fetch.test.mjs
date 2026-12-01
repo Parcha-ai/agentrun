@@ -7,7 +7,7 @@
 //   - no ACP recipe serve ships names a package runner, and no source of a runner-side package spawns one.
 // npm here is a script of the test's (npm_execpath), which writes what it was asked into a file and installs nothing.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -67,6 +67,9 @@ test("an API-only server's first use never starts npm: with no install of the pi
   assert.ok(!existsSync(asked), `npm was started on an API-only server, asked ${existsSync(asked) ? readFileSync(asked, "utf8") : ""}`);
   assert.ok(refusedFor(error), `the first use failed for another reason: ${error?.message}`);
   assert.match(error.message, /AGENTRUN_BAKE_HARNESSES=probe/);
+  // Its caller (the backend in front) has no shell here: no command to run by hand, which would fetch, and no path of the server's.
+  assert.doesNotMatch(error.message, /by hand|npm ci/, error.message);
+  assert.ok(!error.message.includes(dirname(target)), `the refusal names the server's path: ${error.message}`);
 });
 
 test("a value of AGENTRUN_API_ONLY that is neither on nor off refuses the fetch too", async (t) => {
@@ -115,6 +118,26 @@ test("an image's install others can write to, one at another pin, or one not who
     },
     "not whole": (root, entry) => mkdirSync(install.bakedDirOf(root, entry.id, PINS), { recursive: true }),
     "a relative root": () => undefined,
+    "a file deep inside others can write to": (root, entry) => {
+      const at = bake(root, entry);
+      chmodSync(join(at, "node_modules", PACKAGE, "ok"), 0o666);
+    },
+    "a folder deep inside others can write to": (root, entry) => {
+      const at = bake(root, entry);
+      chmodSync(join(at, "node_modules", PACKAGE), 0o777);
+    },
+    "a link inside that leads out of the install": (root, entry) => {
+      const at = bake(root, entry);
+      const elsewhere = join(dirname(root), "elsewhere");
+      mkdirSync(elsewhere, { mode: 0o755 });
+      writeFileSync(join(elsewhere, "ok"), "");
+      rmSync(join(at, "node_modules", PACKAGE), { recursive: true });
+      symlinkSync(elsewhere, join(at, "node_modules", PACKAGE));
+    },
+    "a link inside that resolves nowhere": (root, entry) => {
+      const at = bake(root, entry);
+      symlinkSync(join(root, "gone"), join(at, "node_modules", "dangling"));
+    },
   };
   for (const [name, lay] of Object.entries(cases)) {
     const { dir, asked, npm, entry, target } = setup(t);
@@ -128,6 +151,18 @@ test("an image's install others can write to, one at another pin, or one not who
     assert.ok(refusedFor(error), `${name}: ${error?.message ?? "the image's install was used"}`);
     assert.ok(!existsSync(target) || !lstatSync(target).isSymbolicLink(), `${name}: linked`);
   }
+});
+
+test("a link inside the image's install that stays inside it (npm's bin links) is no reason to pass it over", async (t) => {
+  const { dir, asked, npm, entry, target } = setup(t);
+  const root = join(dir, "image");
+  mkdirSync(root);
+  const at = bake(root, entry);
+  mkdirSync(join(at, "node_modules", ".bin"), { mode: 0o755 });
+  symlinkSync(join("..", PACKAGE, "ok"), join(at, "node_modules", ".bin", "probe"));
+  await npmInstall(entry, target, PINS, { env: { npm_execpath: npm, AGENTRUN_API_ONLY: "1", AGENTRUN_BAKED_HARNESSES: root } });
+  assert.ok(!existsSync(asked));
+  assert.equal(readlinkSync(target), at);
 });
 
 test("on a server that is not API-only, with no image install, the first use is `npm ci` by the lock, never an install of a spec", async (t) => {

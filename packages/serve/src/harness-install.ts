@@ -26,7 +26,7 @@
 // time: with no install of the pin in its image, a first use fails, and says how the image is built with one.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -246,8 +246,11 @@ export const HARNESS_INSTALLS: Readonly<Record<string, HarnessInstallEntry>> = O
 /** A harness is not installed in `dir` (or not whole): its message names the command that installs it by hand. */
 export class HarnessNotInstalled extends Error {
   readonly code = "HARNESS_NOT_INSTALLED";
-  constructor(entry: HarnessInstallEntry, readonly dir: string, readonly version: string, why?: string, lock: string = entry.lock) {
-    super(`${why ?? `${entry.label} (${entry.package}@${version}) is not installed in ${dir}`}. Install it by hand with: ${installLine(dir, lock)}; then run the agent again.`);
+  /** `byHand` false: the message names no command to install it by hand (an API-only server's refusal, whose caller has
+   *  no shell on it, and whose command would fetch). */
+  constructor(entry: HarnessInstallEntry, readonly dir: string, readonly version: string, why?: string, lock: string = entry.lock, byHand = true) {
+    const said = why ?? `${entry.label} (${entry.package}@${version}) is not installed in ${dir}`;
+    super(byHand ? `${said}. Install it by hand with: ${installLine(dir, lock)}; then run the agent again.` : `${said}.`);
   }
 }
 
@@ -291,13 +294,51 @@ function heldAlone(path: string): boolean {
   }
 }
 
+/** `at` and everything under it held alone: each entry root's or this user's, no file or folder writable by group or
+ *  others, and every link resolving inside `at` (npm's own bin links do). A link out of the tree, a link that resolves
+ *  nowhere, or anything someone else could change fails it. `at` itself is checked by heldAlone. */
+function treeHeldAlone(at: string): boolean {
+  const uid = process.getuid?.();
+  let top: string;
+  try {
+    top = realpathSync(at);
+  } catch {
+    return false;
+  }
+  const walk = (path: string): boolean => {
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch {
+      return false;
+    }
+    if (uid !== undefined && st.uid !== 0 && st.uid !== uid) return false;
+    if (st.isSymbolicLink()) {
+      try {
+        const real = realpathSync(path);
+        return real === top || real.startsWith(top + sep);
+      } catch {
+        return false;
+      }
+    }
+    if ((st.mode & 0o022) !== 0) return false;
+    if (!st.isDirectory()) return true;
+    try {
+      return readdirSync(path).every((name) => walk(join(path, name)));
+    } catch {
+      return false;
+    }
+  };
+  return walk(at);
+}
+
 /** The image's own install of `entry` at `pins` (BAKED_HARNESSES_ENV), when there is one whole in folders no one else
- *  can write to: undefined otherwise. */
+ *  can write to, with no link out of it: undefined otherwise. */
 export function bakedInstall(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv): string | undefined {
   const root = env[BAKED_HARNESSES_ENV];
   if (!root || !isAbsolute(root)) return undefined;
   const at = bakedDirOf(root, entry.id, pins);
-  return heldAlone(root) && heldAlone(at) && entry.lacking(at, pins) === undefined ? at : undefined;
+  return heldAlone(root) && heldAlone(at) && treeHeldAlone(at) && entry.lacking(at, pins) === undefined ? at : undefined;
 }
 
 /** `dir` made a link to the image's install at `baked`: the link made beside it, then renamed over it, so a look at
@@ -331,7 +372,9 @@ export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: 
   // here: it fetches no harness at run time (runtimeFetchRefused).
   const baked = bakedInstall(entry, pins, env);
   if (baked) return linkBaked(baked, dir);
-  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw fail(`this server is API-only (${API_ONLY_ENV}), and fetches no harness at run time; its image holds no install of ${entry.package}@${version} for ${pins.platform} (built with AGENTRUN_BAKE_HARNESSES=${entry.id}, it would)`);
+  // Its words name no path of this server and no command to run by hand: its caller has no shell here, and that command
+  // would fetch.
+  if (runtimeFetchRefused(env) || runtimeFetchRefused(process.env)) throw new HarnessNotInstalled(entry, dir, version, `${entry.label} (${entry.package}@${version}) can't run here: this server is API-only (${API_ONLY_ENV}) and fetches no harness at run time, and its image holds no install of it for ${pins.platform} (an image built with AGENTRUN_BAKE_HARNESSES=${entry.id} holds one)`, lock, false);
   const manifest = join(dirname(lock), "package.json");
   const root = (JSON.parse(await readFile(lock, "utf8")) as { packages?: Record<string, { dependencies?: Record<string, string> }> }).packages?.[""];
   const named = (JSON.parse(await readFile(manifest, "utf8")) as { dependencies?: Record<string, string> }).dependencies;
