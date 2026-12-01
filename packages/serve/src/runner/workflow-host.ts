@@ -15,6 +15,7 @@ import { type WorkflowTaskHost } from "../workflow/task.js";
 import { decisionRecovery } from "../workflow/decision-recovery.js";
 import { nodeRunner } from "../workflow/node-runner.js";
 import { taskScope } from "../workflow/node.js";
+import { CODE_NODES_ENV } from "../runnable.js";
 import { judgeFromProviders } from "@parcha/agentrun-dsl";
 import { withRecovery, workspaceFiles } from "@parcha/agentrun-dsl/recovery";
 
@@ -92,6 +93,10 @@ export interface WorkflowHostDeps {
   readonly loadImage?: unknown;
   /** The run's work folder (the DSL's file reads are rooted here: workspaceFiles). */
   readonly workRoot: string;
+  /** This runner runs workflows' `code` nodes (CODE_NODES_ENV set to 1, `--allow-code-nodes`): the DSL compiles and runs
+   *  each in this process. Absent or false, a code node fails at its step with CodeNodesOff, and the interpreter's own
+   *  checks never compile or call one (runCode present: validateWorkflow runs with executeCode false). */
+  readonly codeNodes?: boolean;
   /** A workflow effect's admission made durable before it is dispatched (the loop's flush over A's journal). */
   readonly flush: () => Promise<void>;
   /** The node log's node.start/node.end lines; absent: no log. */
@@ -106,6 +111,18 @@ export interface WorkflowHostDeps {
 }
 
 const identityCap: WorkflowCap = { node: (fn) => fn, effect: (fn) => fn, judge: (fn) => fn };
+
+/** A `code` node reached on a runner that runs none: the run-start check refuses such a run, and this refuses the step
+ *  itself, so a run that got past that check (a server and a runner set differently) never runs the code. */
+export class CodeNodesOff extends Error {
+  readonly code = "code_nodes_off";
+  constructor(readonly label: string) {
+    super(`This runner runs no code nodes, so the step "${label}" did not run: start the server and its runner with --allow-code-nodes (or ${CODE_NODES_ENV}=1) to run them.`);
+    this.name = "CodeNodesOff";
+  }
+}
+/** WorkflowDeps.runCode for a runner that runs no code nodes: every code node fails, its code never compiled. */
+const refusedCode = async (node: { readonly label: string }): Promise<never> => { throw new CodeNodesOff(node.label); };
 
 /** `runNode` that tells `told` of each model node's execution (its path and tier) before it runs it. */
 function withModelNode<P extends { executionPath?: string; tier?: unknown }, R>(runNode: (params: P) => Promise<R>, told: WorkflowHostDeps["onModelNode"]): (params: P) => Promise<R> {
@@ -179,6 +196,8 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
         ...(recovered.runJudge ? { runJudge: cap.judge(recovered.runJudge, driver as DecisionDriver) } : {}),
         onEvent,
         ...(cap.held ? { held: (path: string) => cap.held!(path) } : {}),
+        // Code nodes off: the host's executor refuses each, and its presence keeps the DSL from compiling or probing one.
+        ...(deps.codeNodes === true ? {} : { runCode: refusedCode }),
         recovery: { ...recovery, decision: decisions.decision },
       } };
     },
