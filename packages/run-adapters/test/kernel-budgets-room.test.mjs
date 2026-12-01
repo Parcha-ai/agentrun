@@ -2,7 +2,8 @@
 // its tool can still hold, beside what the run spent and holds now, read from the same book its admission is judged on
 // (port.ts budgetRoom). So a step held at its room is admitted and one past it refused. With limits, its budgets' rooms
 // added, none below $0 (a budget over its limit adds none); with none, the cap less what the run spent and holds. No cap:
-// undefined. A figure it reads that is unknown: NaN.
+// undefined. A figure it reads that is unknown: NaN. A paid call refused for room is judged again from the same book
+// (tools.refusalNow, port.ts stepRefusal), on the budgets its route draws on.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { modelPortFor } from "@parcha/agentrun-kernel";
@@ -123,4 +124,27 @@ test("a time step's hold that fits only once a streaming model request books is 
   const waiting = tools.admit(search("s1", usd));
   await booking.models.afterRequest({ input: 10_000, output: 0, cacheRead: 0, usd: 0 }, ticket);
   near((await waiting).heldUsd, usd, "admitted once the request booked");
+});
+
+test("refusalNow judges a refused paid call again as its admission would now, on the budgets its route draws on: its refusal with their figures and raise, or none once it fits", async () => {
+  const { tools } = await runUnder({ timeUsd: 1, otherUsd: 0, allowances: [{ provider: "parallel", usd: 0.5 }] }, 1.5);
+  assert.equal(typeof tools.refusalNow, "function", "the run's paid steps judge a refused step again");
+  const searchOf = (id, holdUsd) => ({ ...search(id, holdUsd), tool: "web_search" });
+  // A step left open by its call holds $0.40 of Parallel's $0.50: a $0.30 search fits neither the allowance nor other ($0).
+  await tools.admit({ ...searchOf("p1", 0.4), pending: true });
+  const refusal = await refused(tools.admit(searchOf("s1", 0.3)));
+  const { step } = refusal.figures;
+  assert.deepEqual(step, { name: "web_search", holdUsd: 0.3, basis: "a search", chargedBy: "parallel", tool: "web_search" }, "the refused step names its route");
+  const again = await tools.refusalNow(step);
+  assert.equal(again?.code, "spend_cap_reached", JSON.stringify(again));
+  assert.equal(again.forGood, false);
+  assert.deepEqual(again.figures.budgets.map((line) => [line.budget, line.limitUsd]), [[{ allowance: "parallel" }, 0.5], ["other", 0]], "the budgets it draws on");
+  assert.equal(again.figures.raise.budget, "other");
+  assert.deepEqual(again.figures.step, step, "its step, route and all, for a later landing");
+  // Settled for $0.10: Parallel has $0.40 left, and the search fits it. On other alone (no route) it still would not.
+  await tools.settle("p1", 0.1);
+  assert.equal(await tools.refusalNow(step), undefined, "fits its own budgets now");
+  assert.equal((await tools.refusalNow({ name: step.name, holdUsd: step.holdUsd, basis: step.basis }))?.code, "spend_cap_reached", "a step with no route draws on other alone");
+  const free = await runUnder({ timeUsd: 1, otherUsd: 0 }, undefined);
+  assert.equal(await free.tools.refusalNow(step), undefined, "no cap: nothing refused");
 });
