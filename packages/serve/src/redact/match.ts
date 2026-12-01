@@ -1067,6 +1067,10 @@ type Part = { from: number; to: number; name: boolean; joins?: boolean };
  *  with none), and the two together as Python takes them, "+" then "\" before a line break ("\+" is no code). */
 const OPERATORS: ReadonlySet<string> = new Set(["+", "\\", "+\\"]);
 
+/** What joinOf and passOf write after each part: a control no view shows, which stops an escape decoder from reading
+ *  across two parts, and which a terminal passes over inside a sequence so a sequence may continue across them. */
+const PART_SEPARATOR = "\u0000";
+
 /** A letter or a digit, of any script: an apostrophe with one on each side ("Here's", "I've", "l'eau") is prose. */
 const WORDY = /^[\p{L}\p{N}]$/u;
 
@@ -1212,8 +1216,9 @@ function partsOf(text: string, from: number, to: number, level: 0 | 1, out: Part
   return differs;
 }
 
-/** `text`'s join of `kind` (JoinKind): its parts (partsOf) read three times over, each time joined, each part followed by a space (gone
- *  from the view, and no escape reads past it): the values and the runs outside strings; the property names; then all
+/** `text`'s join of `kind` (JoinKind): its parts (partsOf) read three times over, each time joined, each part followed by
+ *  PART_SEPARATOR (gone from the view, no escape reads past it, and a terminal sequence reads across it): the values and
+ *  the runs outside strings; the property names; then all
  *  of them. Each pass is closed by SEPARATOR, which a view of a join keeps and no needle holds, so no value reads across
  *  two passes (holds reads a U+FFFF the text brought as a NUL first, so it is the only one). A held value split across two values with a name between them ({"title":"see <H>","snippet":"<R> more"}),
  *  across two names, across a name and its value, across a quote of JSON written in a string, or across a string and
@@ -1258,7 +1263,7 @@ function joinOf(text: string, kind: Exclude<JoinKind, "both">, cuts?: readonly S
           if (start < end) moved.push([length + start - part.from, length + end - part.from]);
         }
       }
-      pieces.push(text.slice(part.from, part.to), " ");
+      pieces.push(text.slice(part.from, part.to), PART_SEPARATOR);
       length += part.to - part.from + 1;
     }
     pieces.push(SEPARATOR);
@@ -1661,15 +1666,15 @@ function partsFor(text: string, kind: Exclude<JoinKind, "both">, main = false): 
   return { parts, differs };
 }
 
-/** One pass of the join of `parts` of `text`, written as joinOf writes each (each part followed by a space, SEPARATOR
- *  last): of each part `keep` keeps; and the place in `text` after what each of its characters comes from (a part's
- *  space: the part's end). */
+/** One pass of the join of `parts` of `text`, written as joinOf writes each (each part followed by PART_SEPARATOR,
+ *  SEPARATOR last): of each part `keep` keeps; and the place in `text` after what each of its characters comes from (a
+ *  part separator: the part's end). */
 function passOf(text: string, parts: readonly Part[], keep: (part: Part) => boolean): { text: string; ends: number[] } {
   const pieces: string[] = [];
   const ends: number[] = [];
   for (const part of parts) {
     if (!keep(part)) continue;
-    pieces.push(text.slice(part.from, part.to), " ");
+    pieces.push(text.slice(part.from, part.to), PART_SEPARATOR);
     for (let k = part.from + 1; k <= part.to; k++) ends.push(k);
     ends.push(part.to);
   }
@@ -1879,9 +1884,9 @@ const PLACELESS_SPACES = /[\t-\r\ufeff]/g;
 export type Marks = { readonly openAt: (at: number) => number; readonly backspacesFrom: (at: number) => number };
 
 /** JSON's punctuation, whitespace and a line's ending backslash (OPERATORS): a join drops it between strings (and
- *  writes a space), so a sequence a join reads may run on over it, where one that reads the text as it stands ends
- *  there. The other operator, "+", is an intermediate byte: it ends no sequence, and after an ESC it opens the escape
- *  the join's space opens. */
+ *  writes a PART_SEPARATOR a terminal passes over), so a sequence a join reads may run on over it, where one that reads
+ *  the text as it stands ends there. The other operator, "+", is an intermediate byte: it ends no sequence, and after
+ *  an ESC it opens the escape the join's PART_SEPARATOR follows without ending. */
 const DROPPED = new Set(['"', "'", ",", ":", "{", "}", "[", "]", "\\"]);
 const dropped = (unit: string): boolean => DROPPED.has(unit) || isSpace(unit.charCodeAt(0));
 /** The decoders a view reads a character of a terminal sequence through, each read alone (marksOf). JSON_ESCAPE is
