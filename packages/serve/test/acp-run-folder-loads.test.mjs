@@ -149,7 +149,10 @@ async function agyStart(t, { data, runId, epoch, store }) {
   const session = await adapter.open({ key: "s1", label: "root", system: [], tools: [], context: "fresh" }, io);
   try {
     await session.send("SAY hi");
-    return await session.turnEnd();
+    const end = await session.turnEnd();
+    // agy started and its turn reached its model: a start refused for what its folder holds would fire nothing too.
+    assert.doesNotMatch(end.error ?? "", /ACP_CWD_LOADS/, "agy was started, not refused");
+    return end;
   } finally {
     await session.close();
   }
