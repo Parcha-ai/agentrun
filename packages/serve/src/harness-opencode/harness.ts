@@ -4,7 +4,8 @@
 //
 // A drive:
 //  1. makes the session's private directories fresh (HOME, XDG config, data, cache and state, tmp): what OpenCode starts
-//     with is never an earlier drive's, only what the session's records hold;
+//     with is never an earlier drive's, only what the session's records hold; and lays an empty repository at its working
+//     directory, OpenCode's project root for the drive, so it reads config from no folder above it (./project-root.ts);
 //  2. starts the session's model proxy (the OpenCode policy) and its MCP server (the host's tools), then OpenCode, whose
 //     config (a 0600 file OPENCODE_CONFIG names) points its one provider at the proxy and its one MCP server at the adapter's, turns
 //     every one of its own tools, agents and side requests off, and gives it the session's instructions as its agent's
@@ -25,7 +26,8 @@ import { openCodeConfig } from "./config.js";
 import { danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
-import { startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
+import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
+import { checkProjectRoot, clearProjectRoot, layProjectRoot } from "./project-root.js";
 
 /** The journal stream that holds OpenCode's own events for the session, as `/sync/history` gives them. */
 export const SYNC_STREAM = "opencode.sync";
@@ -422,6 +424,28 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // 128 KiB on Linux (a longer one fails the spawn with E2BIG), and a process's environment is readable in
       // /proc/<pid>/environ.
       writeFileSync(configFile, JSON.stringify(config), { mode: 0o600, flag: "wx" });
+      const env = {
+        ...(options.command.env ?? {}),
+        HOME: dirs.home,
+        XDG_CONFIG_HOME: dirs.config,
+        XDG_DATA_HOME: dirs.data,
+        XDG_CACHE_HOME: dirs.cache,
+        XDG_STATE_HOME: dirs.state,
+        TMPDIR: dirs.tmp,
+        GIT_CEILING_DIRECTORIES: base,
+        OPENCODE_SERVER_PASSWORD: password,
+        OPENCODE_CONFIG: configFile,
+        OPENCODE_DISABLE_AUTOUPDATE: "1",
+        OPENCODE_DISABLE_MODELS_FETCH: "1",
+        OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
+        OPENCODE_DISABLE_CLAUDE_CODE: "1",
+        OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
+        OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+      };
+      // OpenCode's project is its working directory (./project-root.ts): it reads config from no folder above it.
+      layProjectRoot(root);
+      await checkProjectRoot(root, childEnv(options.env ?? process.env, env), options.confine);
       server = await startOpenCodeServer({
         command: options.command.command,
         args: options.command.args,
@@ -432,25 +456,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
-        env: {
-          ...(options.command.env ?? {}),
-          HOME: dirs.home,
-          XDG_CONFIG_HOME: dirs.config,
-          XDG_DATA_HOME: dirs.data,
-          XDG_CACHE_HOME: dirs.cache,
-          XDG_STATE_HOME: dirs.state,
-          TMPDIR: dirs.tmp,
-          GIT_CEILING_DIRECTORIES: base,
-          OPENCODE_SERVER_PASSWORD: password,
-          OPENCODE_CONFIG: configFile,
-          OPENCODE_DISABLE_AUTOUPDATE: "1",
-          OPENCODE_DISABLE_MODELS_FETCH: "1",
-          OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
-          OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
-          OPENCODE_DISABLE_CLAUDE_CODE: "1",
-          OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
-          OPENCODE_DISABLE_PROJECT_CONFIG: "1",
-        },
+        env,
       });
       const live = server;
       log("opencode: OpenCode listens", { url: live.url, mcp: mcp.url });
@@ -668,6 +674,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       await proxy.close().catch(() => {});
       // The config held the drive's keys: it goes with the drive.
       rmSync(configFile, { force: true });
+      clearProjectRoot(root);
     }
   }
 }

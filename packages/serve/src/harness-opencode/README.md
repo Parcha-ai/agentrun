@@ -31,6 +31,12 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
   environment is an allowlist: `PATH`, `LANG`, `TZ`, its own directories, its config and OpenCode's own switches (no
   autoupdate, no model list fetch, no language server download, no default plugins, no `~/.claude`, no external skills,
   no project config). Nothing else of the host's reaches it, and its process group ends with the drive.
+- **No config from above its working directory.** The pinned build reads `.opencode/` and `opencode.json` from every
+  folder between its working directory and its project's root, and imports the plugins they name, whatever its
+  project-config switch says; with no git repository that root is `/`. Each drive lays an empty repository at the
+  working directory (its `.git`, taken away when the drive ends) and checks with git that the folder is that repository's
+  top, so OpenCode's project is the working directory and no folder above it is read. A drive needs git on `PATH`, and
+  refuses to start in a folder whose `.git` is not one a drive laid.
 - **The host's tools only.** Every OpenCode tool is denied, and the host's tools reach it as one MCP server of the
   adapter's own on the loopback interface, behind a key of the session's. OpenCode names them `hands_<tool>` to the
   model; every event the adapter reports uses the host's own names. Each call is a kernel effect, whose intent is
