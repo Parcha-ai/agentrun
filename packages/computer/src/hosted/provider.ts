@@ -43,6 +43,7 @@ import {
 	recordedMount,
 	SYNC_LABELS,
 	syncingClient,
+	type VendorMounts,
 } from "../mount-archil.js";
 import {
 	type AttachedComputer,
@@ -476,7 +477,9 @@ export class HostedProvider implements ComputerProvider {
 		const label = this.#label;
 		// An Archil mount's own rules hold only where the provider takes one; elsewhere checkMount's refusal says why alone.
 		const archil = (mount as { kind?: unknown } | undefined)?.kind === "archil" && (capabilities.mount ?? []).includes("archil");
-		refusals.push(...checkMount(mount, capabilities.mount ?? [], this.#mounts.unmounted), ...(archil ? archilRefusals(given as unknown as ComputerSpec) : []));
+		// A disk mount holds to the Archil rule of the run's labels and folder too, with no token.
+		const disk = (mount as { kind?: unknown } | undefined)?.kind === "disk" && (capabilities.mount ?? []).includes("disk");
+		refusals.push(...checkMount(mount, capabilities.mount ?? [], this.#mounts.unmounted), ...(archil || disk ? archilRefusals(given as unknown as ComputerSpec) : []));
 		// A synced folder reads back under the run's claim epoch, as an Archil mount does: nothing in the computer holds one.
 		if ((mount as { kind?: unknown } | undefined)?.kind === "sync" && (capabilities.mount ?? []).includes("sync")) {
 			const epoch = epochOf(typeof labels === "object" && labels !== null ? (labels as Record<string, string>) : undefined);
@@ -875,7 +878,7 @@ export class HostedProvider implements ComputerProvider {
 			[IMAGE_LABEL]: spec.image,
 			...(this.host.extend ? { [MAX_LABEL]: maxDeadline } : {}),
 			...(network === "" ? {} : { [NETWORK_LABEL]: network }),
-			...(spec.mount?.kind === "archil" ? archilLabels(spec.mount) : spec.mount?.kind === "sync" ? SYNC_LABELS : {}),
+			...(spec.mount?.kind === "archil" || spec.mount?.kind === "disk" ? archilLabels(spec.mount) : spec.mount?.kind === "sync" ? SYNC_LABELS : {}),
 			...(typeof spec.gpu?.type === "string" && typeof spec.gpu.count === "number" ? { [GPU_LABEL]: `${spec.gpu.type}:${spec.gpu.count}` } : {}),
 		};
 	}
@@ -941,6 +944,8 @@ export class HostedProvider implements ComputerProvider {
 			...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
 			...(spec.memoryMb === undefined ? {} : { memoryMb: spec.memoryMb }),
 			...(this.#takesUser && spec.user !== undefined ? { user } : {}),
+			// The vendor mounts the run's folder itself, from the machine's first boot: no helper, no token, no egress for it.
+			...(spec.mount?.kind === "disk" ? { disk: { disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } } : {}),
 		};
 		const { createMs } = this.#timeouts;
 		// Never signalled, only raced: an aborted call could leave a machine made whose id never came back. One that lands
@@ -1164,9 +1169,13 @@ export class HostedProvider implements ComputerProvider {
 		}
 		let notes: string[];
 		try {
-			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
+			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" || spec.mount?.kind === "disk" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
-			const inside = await this.#checkInside(opened.value, ref.name, networkOfForm(formOf(spec.network)), true, want, signal, expected);
+			// A disk mount is the vendor's: what it says it mounted is read beside the mount table inside.
+			const machine = mount?.kind === "disk" ? await this.#get(ref.id) : undefined;
+			if (machine !== undefined && !machine.ok) return machine;
+			const vendor = machine === undefined ? undefined : this.#vendorMounts(machine.value);
+			const inside = await this.#checkInside(opened.value, ref.name, networkOfForm(formOf(spec.network)), true, want, signal, expected, vendor);
 			if (!inside.ok) return inside;
 			notes = inside.value;
 		} finally {
@@ -1204,6 +1213,7 @@ export class HostedProvider implements ComputerProvider {
 		want: Expected,
 		signal?: AbortSignal,
 		folder?: RecordedFolder,
+		vendor?: VendorMounts,
 	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string }> {
 		let current = connection;
 		if (starting && this.#desktop) {
@@ -1231,11 +1241,16 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const said = user === undefined ? {} : { user };
 		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
-		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
+		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}), ...(vendor === undefined ? {} : { vendor }) });
 		if (!mount.ok) return mount;
 		drift.push(...mountDrift(folder.expected, mount.value));
 		const read = mount.value === undefined ? {} : { mount: mount.value };
 		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
+	}
+
+	/** The disks the vendor says it mounted in a machine, as it read: none for a machine it no longer has. */
+	#vendorMounts(machine: Machine | undefined): VendorMounts {
+		return { label: this.#label, mounts: machine?.mounts ?? [] };
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
@@ -1598,7 +1613,8 @@ export class HostedProvider implements ComputerProvider {
 				// A host that takes a spec's user made this computer's daemon run as the one its spec named: read back, never root
 				// (an Archil computer's is the tool user); every other runs as the provider's daemon user.
 				const want = this.#takesUser ? (folder?.mount?.kind !== "archil" ? {} : { user: ARCHIL_USER }) : { user: `${this.#uid}:${this.#gid}` };
-				const inside = await this.#checkInside(opened.value, name, network, false, want, signal, folder);
+				const vendor = folder?.mount?.kind === "disk" ? this.#vendorMounts(machine) : undefined;
+				const inside = await this.#checkInside(opened.value, name, network, false, want, signal, folder, vendor);
 				if (!inside.ok && inside.error.code !== "refused") return inside;
 				if (!inside.ok) found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
 				else {
@@ -1810,12 +1826,13 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #letGo where machine, as read, is a running Archil computer: a stopped one holds no folder, and a synced folder's
-	 * final delta is its runner's, before it releases.
+	 * #letGo where machine, as read, is a running Archil computer: a stopped one holds no folder, a synced folder's final
+	 * delta is its runner's, before it releases, and a disk mount is the vendor's, let go with its machine.
 	 */
 	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<Result<void>> {
 		const folder = machine === undefined ? undefined : recordedFolder(machine.labels);
-		return folder !== undefined && folder.mount?.kind !== "sync" && machine?.state === "running" ? this.#letGo(ref, signal) : Promise.resolve(ok(undefined));
+		const kind = folder?.mount?.kind;
+		return folder !== undefined && kind !== "sync" && kind !== "disk" && machine?.state === "running" ? this.#letGo(ref, signal) : Promise.resolve(ok(undefined));
 	}
 
 	/** A running Archil computer's folder let go: the final sync through a connection when it answers, then checkin as root. */

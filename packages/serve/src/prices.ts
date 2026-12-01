@@ -3,12 +3,13 @@
 // caller can show estimates and turn a budget of its own into the server's figures. Each price is a decimal string, as
 // its setting says it (never a float's rounding), with where it comes from:
 //   - `setting`: the operator's setting (AGENTRUN_COMPUTE_USD_PER_*, AGENTRUN_BROWSER_USD_PER_HOUR_*);
-//   - `list`: no setting, a price built in (a browser provider's list price, $0 for a provider that bills nothing);
+//   - `list`: no setting, a price built in (a browser provider's list price, Archil's compute list price, $0 for a
+//     provider that bills nothing);
 //   - `unpriced`: none, a setting that can't be read, or a provider whose create never says a computer's size: its time
 //     runs outside the cap, as the meters say.
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { BROWSER_PRICE_ENV, BROWSER_PRICES, browserPrice, priceEnvOf } from "./browser-cost.js";
-import { COMPUTE_PRICE_ENV, COMPUTE_UNITS, type ComputeResource, computePriceEnvOf, unmetered, unsized } from "./compute-cost.js";
+import { COMPUTE_PRICE_ENV, COMPUTE_UNITS, type ComputeResource, computeListRate, computePriceEnvOf, unmetered, unsized } from "./compute-cost.js";
 import { MODEL_KEYS } from "./model.js";
 
 export type PriceSource = "setting" | "list" | "unpriced";
@@ -36,13 +37,16 @@ export function decimalOf(usd: number): string {
 const named = (text: string) => text.toUpperCase().replace(/[^A-Z0-9]/g, "_");
 
 /** One compute resource's price for `provider`: $0 (list) for a provider that bills nothing, unpriced for one that never
- *  says a computer's size, else its setting, else unpriced. */
+ *  says a computer's size, else its setting, else its list price when no setting is given, else unpriced. */
 function computePrice(provider: string, resource: ComputeResource, gpuType: string | null, env: NodeJS.ProcessEnv): ComputePrice {
   const base = { provider, resource, gpu_type: gpuType, unit: COMPUTE_UNITS[resource] };
   if (unmetered(provider)) return { ...base, usd: "0", source: "list" };
   if (unsized(provider)) return { ...base, usd: null, source: "unpriced" };
-  const set = readable(env[computePriceEnvOf(resource, provider, gpuType)]);
-  return set === undefined ? { ...base, usd: null, source: "unpriced" } : { ...base, usd: set, source: "setting" };
+  const text = env[computePriceEnvOf(resource, provider, gpuType)];
+  const set = readable(text);
+  if (set !== undefined) return { ...base, usd: set, source: "setting" };
+  const listed = text?.trim() ? undefined : computeListRate(provider, resource);
+  return listed === undefined ? { ...base, usd: null, source: "unpriced" } : { ...base, usd: decimalOf(listed), source: "list" };
 }
 
 /** The GPU types a setting names for `provider` (AGENTRUN_COMPUTE_USD_PER_GPU_SECOND_<PROVIDER>_<GPU_TYPE>), as the setting

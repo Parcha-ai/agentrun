@@ -36,6 +36,7 @@ export type Capability =
 	| "mount:bind"
 	| "mount:archil"
 	| "mount:sync"
+	| "mount:disk"
 	| "extend"
 	| "stream"
 	| "vendor-agent"

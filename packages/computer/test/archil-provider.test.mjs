@@ -69,7 +69,7 @@ async function finish(proc) {
 
 test("the archil descriptor: one key, the region from settings, metered and sized, the disk mount, three network forms, a sandbox, and the box image prepared", async () => {
 	const { ARCHIL, DESCRIPTORS } = await descriptors();
-	const { descriptorProblems, providerFor } = await import("../dist/index.js");
+	const { descriptorOf, descriptorProblems, isProviderId } = await import("../dist/index.js");
 	assert.ok(DESCRIPTORS.includes(ARCHIL), "registered with the built-in descriptors");
 	assert.deepEqual(descriptorProblems(ARCHIL), []);
 	assert.deepEqual(
@@ -87,7 +87,8 @@ test("the archil descriptor: one key, the region from settings, metered and size
 			prepareImage: true,
 		},
 	);
-	assert.equal(providerFor("archil")?.id, "archil", "the registry has it");
+	assert.ok(isProviderId("archil"), "the registry has it");
+	assert.equal(descriptorOf("archil"), ARCHIL);
 	const { provider } = await setup();
 	const prepared = await provider.prepareImage();
 	assert.equal(prepared.ok, true);
@@ -114,11 +115,10 @@ test("create with a disk mount gives Archil its native mount of the folder at /w
 	const [[, request, options]] = vendor.named("create");
 	assert.deepEqual(request.mounts, [{ disk: DISK, subdirectory: FOLDER, path: "/workspace" }], "the exact mounts create sends: the disk's folder at /workspace, neither read-only nor conditional");
 	assert.equal(options.wait, false, "create answers the id; the adapter waits for running");
-	assert.equal(request.name, computer.ref.name, "the sandbox's name is the computer's");
+	assert.equal(request.name, computer.name, "the sandbox's name is the computer's");
 	assert.equal(request.baseImage, IMAGE);
 	assert.deepEqual(vendor.fake.rootRuns, [], "no Archil helper verb (mount, revoke, serve, checkin) ran: Archil mounts the disk itself");
 	assert.equal(vendor.fake.syncs.length, 0, "no archil sync through computerd");
-	assert.deepEqual(computer.spec.mount, { kind: "disk", disk: DISK, region: REGION, folder: FOLDER, exclusive: true, epoch: 1 }, "create's read-back of the mount");
 	// Every exec went through the process API with its argv in env, never quoted into the command.
 	for (const [, , command, opts] of vendor.named("run")) {
 		assert.ok(!/computerd|base64|sh -c/.test(command), `the command carries no argv: ${command}`);
@@ -127,20 +127,20 @@ test("create with a disk mount gives Archil its native mount of the folder at /w
 		assert.equal(opts.terminal, undefined, "no PTY: stdout and stderr apart, stdin as bytes");
 	}
 	// Files through computerd.
-	const connection = made(await provider.connect(computer.ref));
+	const connection = made(await provider.connect(computer));
 	const body = Buffer.from("written through computerd\n");
 	made(await connection.client.call("files.write", { path: "/workspace/hello.txt", data: body.toString("base64") }));
-	assert.deepEqual(vendor.machineOf(computer.ref.id).files.get("/workspace/hello.txt"), body, "the file is in the sandbox");
+	assert.deepEqual(vendor.machineOf(computer.id).files.get("/workspace/hello.txt"), body, "the file is in the sandbox");
 	const read = made(await connection.client.call("files.read", { path: "/workspace/hello.txt" }));
 	assert.equal(Buffer.from(read.data, "base64").toString("utf8"), body.toString("utf8"), "files.read gives it back");
 	await connection.close();
 	// attach reads the same mount back.
-	const attached = made(await provider.attach({ id: computer.ref.id }));
+	const attached = made(await provider.attach({ id: computer.id }));
 	assert.deepEqual(attached.spec.mount, { kind: "disk", disk: DISK, region: REGION, folder: FOLDER, exclusive: true, epoch: 1 });
-	made(await provider.release(computer.ref, "delete"));
-	const order = vendor.calls.filter(([name, id]) => (name === "stop" || name === "delete") && id === computer.ref.id).map(([name]) => name);
+	made(await provider.release(computer, "delete"));
+	const order = vendor.calls.filter(([name, id]) => (name === "stop" || name === "delete") && id === computer.id).map(([name]) => name);
 	assert.deepEqual(order, ["stop", "delete"], "stop, then delete");
-	assert.equal(vendor.records.get(computer.ref.id).status, "deleted");
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
 });
 
 test("the wire: the real SDK sends a disk mount as Archil's disk_id, subdirectory and path, exclusive, and egress deny for network none", async (t) => {
@@ -266,7 +266,7 @@ test("kill ends the process in the sandbox, and its streams end", async () => {
 test("pause, then resume: the sandbox reads stopped while paused, its processes are kept, and exec works again", async () => {
 	const { vendor, provider } = await setup();
 	const computer = made(await create(provider, { ...SPEC }));
-	const ref = computer.ref;
+	const ref = computer;
 	const first = made(await provider.connect(ref));
 	const started = made(await first.client.call("process.start", { argv: ["sleep", "600"] }));
 	await first.close();
@@ -292,7 +292,7 @@ test("pause, then resume: the sandbox reads stopped while paused, its processes 
 test("stop, then start: the sandbox's files are kept, its processes are gone, and start keeps its mounts", async () => {
 	const { vendor, provider } = await setup();
 	const computer = made(await create(provider, diskSpec()));
-	const ref = computer.ref;
+	const ref = computer;
 	const connection = made(await provider.connect(ref));
 	made(await connection.client.call("files.write", { path: "/workspace/kept.txt", data: Buffer.from("kept").toString("base64") }));
 	await connection.close();
@@ -332,16 +332,16 @@ test("the leftover sweep lists every sandbox and keeps only ours, by name prefix
 	];
 	const { vendor, provider } = await setup({}, { others });
 	const ours = made(await create(provider, { ...SPEC, labels: run }));
-	const theirs = [...vendor.records.values()].filter((rec) => rec.id !== ours.ref.id).map((rec) => rec.id);
+	const theirs = [...vendor.records.values()].filter((rec) => rec.id !== ours.id).map((rec) => rec.id);
 	const listed = await provider.host.list({ ...run, "agentrun.computer": "1" }, CTX);
-	assert.deepEqual(listed.map((machine) => machine.id), [ours.ref.id], "ours alone");
+	assert.deepEqual(listed.map((machine) => machine.id), [ours.id], "ours alone");
 	for (const [, options] of vendor.named("list")) assert.deepEqual(options, {}, "the listing asks Archil for every sandbox: no filter of Archil's is relied on");
 	const { leftovers, sweepLeftovers } = await sandboxModule();
-	assert.deepEqual((await leftovers(provider.host, run, CTX)).map(({ id }) => id), [ours.ref.id]);
+	assert.deepEqual((await leftovers(provider.host, run, CTX)).map(({ id }) => id), [ours.id]);
 	const swept = await sweepLeftovers(provider.host, run, CTX);
-	assert.deepEqual(swept, [ours.ref.id]);
+	assert.deepEqual(swept, [ours.id]);
 	assert.deepEqual(
-		vendor.calls.filter(([name, id]) => ["stop", "delete"].includes(name) && id === ours.ref.id).map(([name]) => name),
+		vendor.calls.filter(([name, id]) => ["stop", "delete"].includes(name) && id === ours.id).map(([name]) => name),
 		["stop", "delete"],
 	);
 	for (const id of theirs) {
@@ -354,7 +354,7 @@ test("network none sets Archil's egress deny at create, a second layer under ini
 	for (const [network, want] of [
 		["none", { egress: { default: "deny" } }],
 		["open", undefined],
-		[{ allow: ["example.com:443"] }, undefined],
+		[{ allow: ["example.com"] }, undefined],
 	]) {
 		const { vendor, provider } = await setup();
 		made(await create(provider, { ...SPEC, network }));
@@ -425,8 +425,8 @@ test("the disk mount reads back from inside and from Archil: nothing at /workspa
 	]) {
 		const { vendor, provider } = await setup();
 		const computer = made(await create(provider, diskSpec()));
-		change(vendor.machineOf(computer.ref.id), vendor.records.get(computer.ref.id));
-		const attached = await provider.attach({ id: computer.ref.id });
+		change(vendor.machineOf(computer.id), vendor.records.get(computer.id));
+		const attached = await provider.attach({ id: computer.id });
 		assert.equal(attached.ok, false, what);
 		assert.match(attached.error.message, words, what);
 	}

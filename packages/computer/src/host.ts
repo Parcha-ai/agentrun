@@ -1,7 +1,8 @@
 // The machine host: what a vendor writes to put computers on its machines. A host has eleven members: its descriptor
 // and its facts, five calls about its own machines (create, get, list, delete, exec), and four optional hooks (upload,
 // errorCode, extend, check). An exec host whose exec output is slow may also have download, a file's way out. A host
-// whose machines dial the server (facts.connect "dial") has no exec, no upload and no download.
+// whose machines dial the server (facts.connect "dial") has no exec, no upload and no download. A host whose machines
+// park (facts.parks) has pause, resume and start too; nothing in the adapter calls them yet.
 // HostedProvider (./hosted/provider.ts) owns everything else a ComputerProvider does: the spec's check, the daemon's
 // upload, install and start, the stdio bridge, the read-back and the probe, labels (packed where the host declares it),
 // list and attach, the deadline and extend, the wait after a delete, the sweep of a lost create, the Archil mount, and
@@ -141,6 +142,19 @@ export interface MachineHost {
 	 * spec is an object, as the caller gave it: its fields are not checked yet (an image may be a number).
 	 */
 	check?(spec: Partial<ComputerSpec>): Refusal[];
+	/**
+	 * With facts.parks "pause": parks a running machine with its memory, so its processes are there at resume. The
+	 * vendor's attached connections close (the stdio bridge with them), and get reads it stopped until resume. A machine
+	 * not running throws in the vendor's words.
+	 */
+	pause?(id: string, ctx: HostCall): Promise<void>;
+	/** With facts.parks "pause": runs a paused machine again, its processes as they were; one running already is ok. */
+	resume?(id: string, ctx: HostCall): Promise<void>;
+	/**
+	 * With facts.parks: boots a stopped machine again from its disk, with the mounts it was made with. Its files are there
+	 * and its processes are not: init and the daemon start again by the adapter's hand, as at create.
+	 */
+	start?(id: string, ctx: HostCall): Promise<void>;
 }
 
 /**
@@ -205,6 +219,22 @@ export interface MachineRequest {
 	 * AGENTRUN_INIT_ARGS.
 	 */
 	boot?: { env: Record<string, string> };
+	/**
+	 * A host whose descriptor mounts "disk" alone: the run's folder, a subdirectory of the vendor's disk in its region,
+	 * which the vendor mounts at /workspace itself, exclusive (no other client writes it), from the machine's first boot.
+	 * No token: the vendor's own account reaches the disk.
+	 */
+	disk?: { disk: string; region: string; folder: string };
+}
+
+/** A disk the vendor reads back as mounted in a machine: its folder at path, and whether no other client writes it. */
+export interface VendorMount {
+	disk: string;
+	region: string;
+	path: string;
+	/** The disk's subdirectory mounted there; "" for its root. */
+	folder: string;
+	exclusive: boolean;
 }
 
 /**
@@ -233,6 +263,8 @@ export interface Machine {
 	 *  limits its create set where the vendor reads none back and bills by use up to them (ComputerResources): a create
 	 *  returns these as its computer's resources. Absent where neither says any. */
 	resources?: ComputerResources;
+	/** A host whose descriptor mounts "disk": the disks the vendor says it mounted in the machine, read as get reads it. */
+	mounts?: readonly VendorMount[];
 }
 
 /** A process exec started: its output as it comes, its stdin, and its end. */
@@ -308,4 +340,9 @@ export interface HostFacts {
 	 * exec.
 	 */
 	connect?: "dial";
+	/**
+	 * pause: the host's machines park by pause, which keeps their memory and processes, and come back by resume; a stopped
+	 * one comes back by start, its files kept and its processes gone. The host has pause, resume and start. Absent: none.
+	 */
+	parks?: "pause";
 }

@@ -15,6 +15,7 @@ import { WORK } from "./drift.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, WORKSPACE } from "./mount.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
+import type { VendorMount } from "./host.js";
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
 
@@ -42,8 +43,14 @@ export const MOUNT_LABEL = "agentrun.mount";
 /** A synced folder's labels: its kind alone, since the computer holds nothing else of it. */
 export const SYNC_LABELS: Readonly<Record<string, string>> = Object.freeze({ [MOUNT_LABEL]: JSON.stringify({ kind: "sync" }) });
 
-/** A mount as a computer's label records it (MOUNT_LABEL): an Archil mount's source, never the token, or a synced folder. */
-export type RecordedSource = Omit<ArchilMount, "token"> | { kind: "sync" };
+/** A disk mount, as a spec gives it: the run's folder, which the vendor mounts itself (an Archil sandbox's native mount). */
+export type DiskMount = Extract<MountSpec, { kind: "disk" }>;
+
+/**
+ * A mount as a computer's label records it (MOUNT_LABEL): an Archil mount's source, never the token, a synced folder, or
+ * a disk mount's source.
+ */
+export type RecordedSource = Omit<ArchilMount, "token"> | { kind: "sync" } | DiskMount;
 
 /**
  * A provider's own root channel into one of its computers: Daytona's toolbox exec, Modal's exec, E2B's commands as
@@ -64,6 +71,8 @@ export type ProviderNote = (note: { computer: string; note: string }) => void;
 
 // The shapes the helper itself checks (box/agentrun-archil), so a spec it would refuse is refused before any vendor call.
 const DISK = /^(?:dsk-[0-9a-f]{16}|[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
+/** A disk by its id alone, as a vendor's own mount (kind disk) names it. */
+export const DISK_ID = /^dsk-[0-9a-f]{16}$/;
 /**
  * The region's one rule: a provider, a dash and its region, lowercase letters, digits and dashes. A pattern string, so the
  * helper's `grep -Ex` (box/agentrun-archil, where it is written out the same) and this RegExp read the same text.
@@ -78,11 +87,12 @@ const TOKEN = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
  * agentrun.epoch labels (the claim the mount is made under), a disk, region and folder of the helper's shapes, the folder
  * of the labelled run, and a token of a disk token's shape. No word holds a value of the mount but the folder's run, and
  * only once the folder has the folder's shape. The tools' network is the provider's descriptor's to take (none, or open
- * and a list through init's egress proxy): the mount is root's, outside their network either way.
+ * and a list through init's egress proxy): the mount is root's, outside their network either way. A disk mount (the
+ * vendor's own) holds to the same rule with no token, and its disk is an id, which the vendor's mount names.
  */
 export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	const mount = spec.mount as Record<string, unknown> | undefined;
-	if (mount?.kind !== "archil") return [];
+	if (mount?.kind !== "archil" && mount?.kind !== "disk") return [];
 	const found: Refusal[] = [];
 	const refuse = (field: string, message: string) => found.push({ field, message });
 	const labels = spec.labels ?? {};
@@ -92,12 +102,14 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	const epoch = epochOf(labels);
 	if (!epoch.ok) refuse("labels", `an Archil mount is made under the run's claim epoch: the label ${EPOCH_LABEL} is required (${epoch.error.message})`);
 	const text = (value: unknown) => (typeof value === "string" ? value : "");
-	if (!DISK.test(text(mount.disk))) refuse("mount", "mount.disk is a disk id (dsk- and 16 hex digits) or owner/name");
+	if (mount.kind === "disk") {
+		if (!DISK_ID.test(text(mount.disk))) refuse("mount", "mount.disk is a disk id, dsk- and 16 hex digits: the vendor's mount names a disk by its id");
+	} else if (!DISK.test(text(mount.disk))) refuse("mount", "mount.disk is a disk id (dsk- and 16 hex digits) or owner/name");
 	if (!REGION.test(text(mount.region))) refuse("mount", "mount.region is a provider, a dash and its region, such as aws-us-east-1");
 	const folder = FOLDER.exec(text(mount.folder));
 	if (folder === null) refuse("mount", "mount.folder is agents/<agent>/runs/<run>/work, nothing else");
 	else if (runWrong === undefined && folder[2] !== run) refuse("mount", `mount.folder is run ${folder[2]}'s folder, not the run this computer is labelled for (${RUN_LABEL})`);
-	if (!TOKEN.test(text(mount.token))) refuse("mount", "mount.token is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
+	if (mount.kind === "archil" && !TOKEN.test(text(mount.token))) refuse("mount", "mount.token is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
 	return found;
 }
 
@@ -414,8 +426,8 @@ export function syncingClient(client: ComputerClient, once: () => Promise<Result
  * The label an Archil computer carries its mount in: kind, disk, region and the folder's agent as JSON, never the token.
  * The folder's run is the computer's agentrun.run label (check holds them equal), so the label does not repeat it.
  */
-export function archilLabels(mount: ArchilMount): Record<string, string> {
-	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: FOLDER.exec(mount.folder)?.[1] ?? "" }) };
+export function archilLabels(mount: ArchilMount | DiskMount): Record<string, string> {
+	return { [MOUNT_LABEL]: JSON.stringify({ kind: mount.kind, disk: mount.disk, region: mount.region, agent: FOLDER.exec(mount.folder)?.[1] ?? "" }) };
 }
 
 /**
@@ -430,7 +442,7 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
 		if (kind === "sync") return disk === undefined && region === undefined && agent === undefined && Object.keys(rest).length === 0 ? { kind } : undefined;
 		const run = labels?.[RUN_LABEL];
 		const folder = `agents/${String(agent)}/runs/${String(run)}/work`;
-		if (kind !== "archil" || typeof disk !== "string" || typeof region !== "string" || typeof agent !== "string" || typeof run !== "string" || Object.keys(rest).length > 0 || !FOLDER.test(folder)) return undefined;
+		if ((kind !== "archil" && kind !== "disk") || typeof disk !== "string" || typeof region !== "string" || typeof agent !== "string" || typeof run !== "string" || Object.keys(rest).length > 0 || !FOLDER.test(folder)) return undefined;
 		return { kind, disk, region, folder };
 	} catch {
 		return undefined;
@@ -444,14 +456,9 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
  * else at /workspace in words; undefined when nothing is mounted there.
  */
 export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: string; epoch: number | undefined; served: boolean; recorded?: Omit<ArchilMount, "token"> }): MountReadBack | undefined {
-	const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
-	const at = mounts
-		.split("\n")
-		.map((line) => line.split(" ").map(unescape))
-		.filter(([, mountpoint]) => mountpoint === WORKSPACE)
-		.at(-1);
+	const at = workspaceEntry(mounts);
 	if (at === undefined) return undefined;
-	const [source = "", , type = ""] = at;
+	const { source, type } = at;
 	if (type !== "fuse.archil") return { other: `a ${type} mount of ${source} at ${WORKSPACE}, not an Archil mount` };
 	const parsed = /^(.+?):\/(.+?)(?:\[([a-z0-9-]+)\])?$/.exec(source);
 	if (parsed === null) return { other: `an Archil mount at ${WORKSPACE} whose source ${source} is not <disk>:/<folder>` };
@@ -460,6 +467,43 @@ export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: st
 	if (region === undefined) return { other: `an Archil mount of ${disk}:/${folder} whose region neither the mount table nor a label shows` };
 	const read = readBackOf({ kind: "archil", disk, region, folder, token: "" }, epoch);
 	return "kind" in read && read.kind === "archil" ? { ...read, exclusive: served } : read;
+}
+
+/** The disks a vendor says it mounted in a machine (Machine.mounts), and the vendor in words. */
+export interface VendorMounts {
+	label: string;
+	mounts: readonly VendorMount[];
+}
+
+/** The last mount at /workspace in a mount table: its source and type, each unescaped; undefined for none. */
+function workspaceEntry(mounts: string): { source: string; type: string } | undefined {
+	const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+	const at = mounts
+		.split("\n")
+		.map((line) => line.split(" ").map(unescape))
+		.filter(([, mountpoint]) => mountpoint === WORKSPACE)
+		.at(-1);
+	return at === undefined ? undefined : { source: at[0] ?? "", type: at[2] ?? "" };
+}
+
+/**
+ * A disk mount read back: something mounted at /workspace inside (the computer's mount table, `mounts`), and the
+ * vendor's own record of the machine's mounts naming /workspace, whose disk, folder and region it is, and whether it is
+ * exclusive (neither read-only nor conditional), under `epoch`. A source in the table of the shape <disk>:/<folder> must
+ * be the vendor's. Nothing at /workspace is undefined; a mount there the vendor does not list, or another than it
+ * lists, is one in words.
+ */
+export function diskReadBack({ mounts, epoch, vendor }: { mounts: string; epoch: number | undefined; vendor: VendorMounts }): MountReadBack | undefined {
+	const inside = workspaceEntry(mounts);
+	if (inside === undefined) return undefined;
+	const listed = vendor.mounts.filter((one) => one.path === WORKSPACE).at(-1);
+	if (listed === undefined) return { other: `a ${inside.type} mount of ${inside.source} at ${WORKSPACE} that ${vendor.label} does not list among the machine's mounts` };
+	const shown = /^(.+?):\/(.*?)(?:\[[a-z0-9-]+\])?$/.exec(inside.source);
+	if (shown !== null && (shown[1] !== listed.disk || shown[2] !== listed.folder)) {
+		return { other: `a mount of ${inside.source} at ${WORKSPACE}, where ${vendor.label} lists ${listed.disk}:/${listed.folder}` };
+	}
+	const read = readBackOf({ kind: "disk", disk: listed.disk, region: listed.region, folder: listed.folder }, epoch);
+	return "kind" in read && read.kind === "disk" ? { ...read, exclusive: listed.exclusive } : read;
 }
 
 /** What Archil answers a checkin by a client that holds no delegation there: EROFS (30), measured on 0.10.1. */
@@ -510,7 +554,7 @@ export function recordedFolder(labels: Record<string, string> | undefined, recor
 	const epoch = read.ok ? { epoch: read.value } : {};
 	const mount = recorded.mount === undefined ? {} : { mount: recorded.mount };
 	if (recorded.other !== undefined || recorded.mount === undefined) return { ...mount, ...epoch, expected: { other: recorded.other ?? "a mount this provider never makes" } };
-	return { mount: recorded.mount, ...epoch, expected: readBackOf(recorded.mount.kind === "sync" ? recorded.mount : { ...recorded.mount, token: "" }, epoch.epoch) };
+	return { mount: recorded.mount, ...epoch, expected: readBackOf(recorded.mount.kind === "archil" ? { ...recorded.mount, token: "" } : recorded.mount, epoch.epoch) };
 }
 
 /** A mount read-back in words. */
@@ -518,7 +562,7 @@ export function mountWords(mount: MountReadBack): string {
 	if ("other" in mount) return mount.other;
 	if (mount.kind === "bind") return `a bind of ${mount.path}`;
 	if (mount.kind === "sync") return `a synced folder, epoch ${mount.epoch}`;
-	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${mount.exclusive ? "exclusive" : "not exclusive"}, epoch ${mount.epoch}`;
+	return `${mount.kind} ${mount.disk}:/${mount.folder} in ${mount.region}, ${mount.exclusive ? "exclusive" : "not exclusive"}, epoch ${mount.epoch}`;
 }
 
 /** Whether two read-backs of a mount are the same mount. */
@@ -527,7 +571,7 @@ function sameMount(read: MountReadBack, expected: MountReadBack): boolean {
 	if (read.kind === "bind") return expected.kind === "bind" && read.path === expected.path;
 	if (read.kind === "sync") return expected.kind === "sync" && read.epoch === expected.epoch;
 	return (
-		expected.kind === "archil" &&
+		(expected.kind === "archil" || expected.kind === "disk") &&
 		read.disk === expected.disk &&
 		read.region === expected.region &&
 		read.folder === expected.folder &&
@@ -552,7 +596,7 @@ export function mountDrift(expected: MountReadBack, read: MountReadBack | undefi
 export async function readMount(
 	client: ComputerClient,
 	{ mount, epoch }: Pick<RecordedFolder, "mount" | "epoch">,
-	{ name, timeoutMs, signal }: { name: string; timeoutMs: number; signal?: AbortSignal },
+	{ name, timeoutMs, signal, vendor }: { name: string; timeoutMs: number; signal?: AbortSignal; vendor?: VendorMounts },
 ): Promise<Result<MountReadBack | undefined>> {
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
 	const table = await client.call("files.read", { path: "/proc/self/mounts" }, { signal: bounded() });
@@ -561,6 +605,7 @@ export async function readMount(
 		return fail(table.error.code === "aborted" ? "timeout" : table.error.code, `reading the mount table in ${name}: ${table.error.message}`);
 	}
 	const mounts = Buffer.from(table.value.data, "base64").toString("utf8");
+	if (mount?.kind === "disk") return ok(diskReadBack({ mounts, epoch, vendor: vendor ?? { label: "the vendor", mounts: [] } }));
 	if (mount?.kind === "sync") {
 		const mounted = archilReadBack({ mounts, epoch, served: false });
 		if (mounted !== undefined) return ok({ other: `${mountWords(mounted)}, where a synced folder has nothing mounted` });

@@ -63,7 +63,7 @@ it by them alone:
 | A WebSocket per process whose binary frames carry stdin, stdout, stderr and the exit, with its kill a call apart | the socket's frames as `framedExec`'s pieces, the kill by the session id the socket names | Fly Sprites, [`src/sprites.ts`](src/sprites.ts): its exec socket, its session's kill call, and its `max_run_after_disconnect` set short, since a process whose socket is gone has no reader left |
 | A WebSocket per process whose JSON text messages carry stdin, stdout, stderr and the exit, with no kill | the messages as `framedExec`'s pieces, bytes as latin1 strings, and the shared pid wrapper for `kill` | Northflank, [`src/northflank.ts`](src/northflank.ts): its command-exec socket, the token in the first message, never the URL. Output may trail the exit message (unverified until the live run), so the exit is read once the socket closes, or 30 s after the last output |
 | SSH to an sshd in the machine | opens one SSH channel per process, as the user and with the auth your vendor gives | Agent37, [`src/hosted/ssh-exec.ts`](src/hosted/ssh-exec.ts): root with a private key (the caller's, else one the provider makes, keeps in the store its descriptor's `secrets` names, and registers on the workspace before its first machine; a login refused while the vendor is still handing the key out is tried again, `deniedUntil`), over a WebSocket tunnel to the instance's sshd, and the shared pid wrapper for `kill`. Morph, [`src/morph.ts`](src/morph.ts): the same SshExec over plain TCP to the vendor's gateway, as the instance id with the instance's own key, read over REST; never an account key in the username, since an unpinned gateway would read it. InstaBox, [`src/instabox.ts`](src/instabox.ts): the same over plain TCP to the vendor's gateway, as a per-machine token its REST API mints (the username, no key), with the gateway's host key pinned by the sha256 the token's answer names (`SshLogin.hostKey`), and the pin required (`SshExecOptions.pinned`: a login with none opens no connection): a login that carries a credential pins the host it goes to |
-| An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports |
+| An exec only inside its SDK | calls the SDK, loaded lazily and pinned exactly ([Wire it up](#wire-it-up)) | Modal's `sandbox.exec(argv, { mode: "binary" })`, [`src/modal.ts`](src/modal.ts). Modal has no kill for an exec, so its `kill` kills by the pid the shared wrapper reports. Archil's `sandbox.run(command, { env, collectOutput: false })`, [`src/archil.ts`](src/archil.ts): a shell command, so the argv goes in as environment variables and the command execs them; stdout and stderr come apart, with stdin, its end and a kill of the SDK's own |
 | Any binary two-way stream into the machine (a WebSocket, an open port) | runs a relay of yours in the image that starts the process and carries its three streams and its kill | none yet |
 | No exec, only screen and input calls | none: this isn't a `MachineHost`. Write a `ComputerProvider` with daemon `none` that answers the methods itself | Orgo's Windows and macOS desktops, [`src/orgo-desktop.ts`](src/orgo-desktop.ts); the phone harness, [`src/phone-harness.ts`](src/phone-harness.ts) |
 
@@ -407,6 +407,13 @@ extended: leave it out when what it moves (your timer, or with `"janitor"` your 
 `check(spec)` adds your own rules for a spec, such as image names; the spec it gets is an object whose fields aren't
 checked yet. Leave out what you don't need. Settings' test of your keys is one `list` by AgentRun's label, so a
 `list` must never create anything.
+
+**Parking: `pause`, `resume` and `start`.** Where your vendor parks a machine with its memory and brings it back with
+its processes as they were, declare `parks: "pause"` in `facts` and give all three. `pause(id, ctx)` parks a running
+machine: your vendor's attached connections close, the stdio bridge with them, and `get` reads it `stopped` until
+`resume(id, ctx)` runs it again. `start(id, ctx)` boots a stopped machine again from its disk, with the mounts it was
+made with: its files are there and its processes are not. Nothing in the adapter calls them yet; the provider's
+conformance module checks them (Archil's `archil.pause-resume` and `archil.stop-start`, `src/conformance/archil-sandbox.ts`).
 
 **A vendor limit: boxd's reads.** On boxd, reads (`files.read`, and a process's output through `exec`) run near
 0.3 MB/s at boxd's exec round trip of about 95 ms, while uploads run near 3 MB/s (sandbox bench probes, 2026-11-24 and
@@ -891,6 +898,14 @@ loading your module. On a `MachineHost`, give the host that descriptor (`{ ...DE
 so `capabilities()` and `check()` read it. Daytona declares `unmounted: { archil: "Archil mounts don't work on
 Daytona's hosted cloud, ..." }` and `mountsWith: { archil: "DAYTONA_ARCHIL_EGRESS" }`: a self-hosted Daytona target
 whose sandboxes reach Archil through an Archil egress relay takes the mount.
+
+A provider whose vendor mounts an Archil disk in its machines itself declares the `disk` kind,
+`{ kind: "disk", disk, region, folder }`, with no token: the vendor's own account reaches the disk. Your create gets it
+as `req.disk` and asks your vendor to mount that folder at `/workspace`, exclusive, from the machine's first boot;
+AgentRun runs no helper and no Archil client in the machine. `get` reads back what your vendor says it mounted, as
+`Machine.mounts`, and AgentRun checks it beside the mount table inside. Refuse a disk in another region than your
+machines' in `check()`, in words, before any call to your vendor. Archil's own sandboxes are the one provider that
+takes it ([`src/archil.ts`](src/archil.ts)).
 
 A provider whose computers run computerd with files and exec takes the synced folder (`sync`) with no work of yours:
 the computer holds a plain /workspace, and the server pushes the run's folder in at the claim and syncs each change
