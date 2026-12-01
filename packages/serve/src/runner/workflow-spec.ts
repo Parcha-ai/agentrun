@@ -20,6 +20,7 @@ import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type 
 import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeCeilingMessage, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer } from "../llm.js";
+import { CODE_NODES_ENV } from "../runnable.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
@@ -412,6 +413,10 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           nodeTool: (name) => nodeTools.get(name),
           runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve()),
           workRoot: claimed.workRoot,
+          // Code nodes run only where this runner's own environment allows them, read at its claim: the run-start check
+          // (runnable.ts) is the server's, and this one holds at the step whatever the server checked.
+          codeNodes: (deps.env ?? process.env)[CODE_NODES_ENV] === "1",
+          onCodeNodesOff: (error) => loopHooks.codeNodesOff(error.message),
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
           // parks the run through the loop's hook, the same as a model node's. The cap is wired at harnessReady, so the

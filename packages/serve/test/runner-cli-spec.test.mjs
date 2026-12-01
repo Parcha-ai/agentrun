@@ -113,7 +113,7 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
   await server.flush?.();
   const dead = crashed ? await deadClaim(store, dir) : undefined;
   const computers = noComputer();
-  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: computers.forClaim };
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: computers.forClaim, serverFacts: OWN_MACHINE };
   runner = startRunner({
     store,
     name: "runner-a",
@@ -132,6 +132,10 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
   const { entries } = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
   return { row, messages: messagesOf(entries), dir, computers, server, dead };
 }
+
+/** What a test's runner knows of whom its server serves (AdapterSpecDeps.serverFacts): nothing that says it serves
+ *  others, as on an owner's own machine. A case about a server that serves others passes its own. */
+const OWN_MACHINE = () => ({});
 
 /** A stored `harness` run's spec, built for its claim as the dispatch builds it (no session opened), with the CLI's
  *  working directory (the run's scratch). OpenCode on its stand-in: building its adapter starts nothing. `archil`: Mode 2
@@ -185,7 +189,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   let models = createModels();
   harnessRun = await Harness.open(store.journal(claim), { models: () => models, registry, onReport: () => {} }, ctx);
   const env = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }), ...more };
-  const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, ...(archil ? { makeArchilDisk: () => archil, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } : {}), ...given };
+  const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, ...(archil ? { makeArchilDisk: () => archil, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } : {}), serverFacts: OWN_MACHINE, ...given };
   built = await spec.cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given) }, deps, claim);
   return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead };
 }
@@ -228,6 +232,40 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
     assert.ok(Number.isInteger(built.session.contextWindow) && built.session.contextWindow > 0, `a window: ${built.session.contextWindow}`);
   });
 }
+
+// claude-agent on a server that serves others (claude-skills-off.ts): its CLI is handed no skill, so the skills a run has
+// that are not the agent's own (a desktop's kind skill, the host's) stay in its system prompt, where the CLI reads nothing
+// past AgentRun, and the CLI keeps its Skill tool off; an agent with skills of its own is refused at the claim. On its
+// owner's machine the kind skill is the CLI's own skill, out of the prompt until loaded, as before. A runner told nothing of
+// its server (no serverFacts) counts as one that serves others.
+const CLAUDE_MODEL = { provider: "anthropic", modelId: "claude-haiku-5-5" };
+const CLAUDE_KEY = { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` };
+const DESKTOP = { kind: "desktop", provider: "e2b" };
+for (const [where, given, inlined] of [["serves others", { serverFacts: () => ({ apiOnly: true }) }, true], ["is told nothing of its server", { serverFacts: undefined }, true], ["serves its owner alone", {}, false]]) {
+  test(`a claude-agent run of a desktop agent on a runner whose server ${where}: its kind skill is ${inlined ? "in the system prompt, and the CLI is handed no skill" : "the CLI's own skill, not in the system prompt"}`, async (t) => {
+    const { spec: built } = await specOn(t, "claude-agent", { body: { computer: DESKTOP }, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
+    const prompt = built.session.system.join("\n");
+    // In the prompt: listed with its path (the run reads files) or inlined, as for a harness that loads no skills itself.
+    assert.equal(/desktop-computer/.test(prompt), inlined, `the kind skill ${inlined ? "is" : "is not"} in the prompt: ${prompt.slice(0, 600)}`);
+  });
+}
+
+for (const [where, given] of [["serves others", { serverFacts: () => ({ publicUrl: "https://agents.example.test" }) }], ["is told nothing of its server", { serverFacts: undefined }]]) {
+  test(`a claude-agent run whose agent has skills of its own, on a runner whose server ${where}, is refused at its claim in the rule's words, before its folder is laid`, async (t) => {
+    const { CLAUDE_SKILLS_OFF } = await import("../dist/claude-skills-off.js");
+    const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
+    let data;
+    await assert.rejects(specOn(t, "claude-agent", { body: { skills: ["probe"] }, skills, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: async (dir) => { data = dir; await linkHarnesses(dir); } }), (error) => error?.message === CLAUDE_SKILLS_OFF);
+    assert.ok(!existsSync(scratchFolder(data, "agent-1", RUN)), "no scratch folder of the run was laid");
+  });
+}
+
+test("a claude-agent run whose agent has skills of its own, on a runner whose server serves its owner alone, claims and lays its skill", async (t) => {
+  const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
+  const { spec: built, cwd } = await specOn(t, "claude-agent", { body: { skills: ["probe"] }, skills, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
+  assert.ok(!/<skill name="probe">/.test(built.session.system.join("\n")), "the skill is the CLI's own, not inlined");
+  void cwd;
+});
 
 /** An output schema a CLI run's answer meets: `{ok: true}`. */
 const OK_SCHEMA = { type: "object", additionalProperties: false, required: ["ok"], properties: { ok: { const: true } } };
