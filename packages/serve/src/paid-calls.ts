@@ -65,6 +65,23 @@ export type PaidBooking = {
 };
 const ledgers = new AsyncLocalStorage<Ledger>();
 
+/** A step as the run's budgets route it: who charges for it and the tool it is (kernel/cap budgets.ts StepRoute). */
+type RoomAsk = { readonly chargedBy?: string; readonly tool?: string };
+/** The run's ledger's room for a step, asked where the ledger lives and awaited: the USD the budgets it draws on can still
+ *  hold (NaN: unknown), undefined when the run has no cap. A run's process's ledger answers it across the run's channel,
+ *  so it is always a promise here, whatever the ledger's own answers. */
+export type PaidRoom = (request: RoomAsk) => Promise<number | undefined>;
+/** The room `paid` answers (PaidRoom), where its ledger has one; none for a ledger that asks the hold alone. */
+export const paidRoomOf = (paid: PaidBooking | undefined): PaidRoom | undefined => {
+  const room = (paid as { room?: unknown } | undefined)?.room;
+  return typeof room === "function" ? async (request) => (await (room as (request: RoomAsk) => unknown).call(paid, request)) as number | undefined : undefined;
+};
+/** `paid`'s room as a member, to forward with its admit and settle (`{ room }`), or nothing. */
+export const roomPart = (paid: PaidBooking | undefined): { readonly room?: PaidRoom } => {
+  const room = paidRoomOf(paid);
+  return room ? { room } : {};
+};
+
 /** What a paid call whose hold the run's ledger could not keep tells the model: `name` was not sent, and why. */
 const holdRefusal = (name: string, error: unknown): string => `${name} was not sent: its mark could not be written (${String((error as Error)?.message ?? error).slice(0, 200)})`;
 
@@ -134,7 +151,7 @@ export const inToolCall = (): boolean => ledgers.getStore() !== undefined;
 export const carriedLedger = (): Ledger | undefined => {
   const ledger = ledgers.getStore();
   if (!ledger) return undefined;
-  return { call: ledger.call, ...(ledger.paid ? { paid: { admit: (request) => ledger.paid!.admit(request), settle: (id, usd, options) => ledger.paid!.settle(id, usd, options) } } : {}), ...(ledger.pause ? { pause: ledger.pause } : {}) };
+  return { call: ledger.call, ...(ledger.paid ? { paid: { admit: (request) => ledger.paid!.admit(request), settle: (id, usd, options) => ledger.paid!.settle(id, usd, options), ...roomPart(ledger.paid) } } : {}), ...(ledger.pause ? { pause: ledger.pause } : {}) };
 };
 
 /** A runner's side of carriedLedger: `run` inside the ledger a run's process carried with its call (bookedIn), so a

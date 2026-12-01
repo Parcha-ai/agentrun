@@ -41,7 +41,7 @@ import { storeSecrets } from "./store-secrets.js";
 import { FAUX_ENV, GATEWAY_KEY_ENV } from "../model.js";
 import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { FAUX_VENDOR_API_ENV } from "../tools.js";
-import { type PaidBooking, withinCarried } from "../paid-calls.js";
+import { type PaidBooking, roomPart, withinCarried } from "../paid-calls.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { sealHandedLaunch } from "../store/seal.js";
@@ -1268,7 +1268,8 @@ function withGatewayKey(claimed: NodeJS.ProcessEnv, key: string): NodeJS.Process
 }
 
 /** The run's ledger a run's process handed with its ask for its computer (HeldComputerAsk.compute), as the runner's meter
- *  books on it (compute-cost.ts ComputeLedger): its admit, settle and pause called across the channel, and `judges` read
+ *  books on it (compute-cost.ts ComputeLedger): its admit, settle, room (where it has one: paid-calls.ts PaidRoom, awaited)
+ *  and pause called across the channel, and `judges` read
  *  here at once, false until the process says its cap can judge (`judged`), and false for good when its spec's build
  *  failed, as the process's own reads it. None when the process handed none, or what it handed is not one. */
 export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
@@ -1280,7 +1281,7 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
   void Promise.resolve()
     .then(() => (handed.judged as () => Promise<void>)())
     .then(() => (judges = true), () => undefined);
-  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges };
+  return { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options), ...roomPart(paid) }, ...(pause ? { pause: (refusal: Refusal) => pause(refusal) } : {}), judges: () => judges };
 }
 
 /** The environment a run's process starts with: the runner's run environment's plain values (runEnv: its secrets are

@@ -5,6 +5,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { recordedClient } from "../computer-calls.js";
 import { heldInstall, type HeldComputerAsk, type Held } from "./held.js";
 import type { ComputeLedger } from "../compute-cost.js";
+import { roomPart } from "../paid-calls.js";
 import type { Claim, Journal } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
 import type { Channel } from "./run-channel.js";
@@ -132,12 +133,12 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
   const computerForClaim = (async (_launch: unknown, _store: unknown, given: Record<string, unknown>) => {
     const recordings = given.recordings as { say?: (words: string) => void } | undefined;
     // The run's ledger is this process's: handed to the runner, whose meter books the claim's computers' time on it. Its
-    // admit and settle alone, never its sums.
+    // admit, settle and room (awaited there: paid-calls.ts PaidRoom), never its sums.
     const ledger = (given.compute as { ledger?: ComputeLedger } | undefined)?.ledger;
     const paid = ledger?.paid;
     const ask: HeldComputerAsk = {
       hadComputer: given.hadComputer as () => Promise<boolean>,
-      ...(paid ? { compute: { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options) }, ...(ledger.pause ? { pause: ledger.pause } : {}), judged: () => ledger.judged?.() ?? Promise.resolve() } } : {}),
+      ...(paid ? { compute: { paid: { admit: (request) => paid.admit(request), settle: (id, usd, options) => paid.settle(id, usd, options), ...roomPart(paid) }, ...(ledger.pause ? { pause: ledger.pause } : {}), judged: () => ledger.judged?.() ?? Promise.resolve() } } : {}),
       ...(typeof given.stopRun === "function" ? { stopRun: given.stopRun as HeldComputerAsk["stopRun"] } : {}),
       ...(typeof given.turnedOff === "string" ? { turnedOff: given.turnedOff } : {}),
       ...(given.signal instanceof AbortSignal ? { signal: given.signal } : {}),

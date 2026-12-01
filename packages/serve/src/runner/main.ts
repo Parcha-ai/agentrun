@@ -53,6 +53,7 @@ import { type ComputerDeps, computerDepsFrom, type ComputerDepsOptions } from ".
 import { startJanitor } from "../workspace/computer-janitor.js";
 import { projectRunEnded } from "../source-sync/checkpoints.js";
 import { runEndComputers } from "../workspace/run-end-computers.js";
+import { keptAtEnd } from "../workspace/park-keep.js";
 import { sayLoginRunner } from "../claude-login-token.js";
 import { stopLine } from "../stop-signals.js";
 import { createDispatchLoop } from "./dispatch.js";
@@ -361,6 +362,8 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       memory,
       ...(options.onEvent ? { onEvent: options.onEvent } : {}),
       runEnded,
+      // A parked run a claim ends with no loop books its held keep first, at the claims' prices (park-keep.ts).
+      keptAtEnd: keptAtEnd({ store, env: typeof parts !== "function" ? parts.env : env, log: warn }),
       // A runner on a disk of its own claims nothing while the server keeps runs' folders on the server's disk (Mode 1),
       // and says why on its presence row (disk-free.ts): those runs wait for a runner on the server's disk.
       claimGate: diskFreeGate(store, options.dataDir, env, kind),

@@ -1114,11 +1114,14 @@ export async function computerForClaim(
     (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === provider && one.providerId === providerId);
   // What an earlier park's held keep ran (Kept.heldUsd), booked on this claim's ledger, once (its ref names the keep):
   // up to the delete that ended it (its interval's end: its runner's timer, the janitor, a launch's release of older
-  // claims' computers), else up to now, as this claim takes it back or finds it still running. Never waited for here: the
-  // run's cap judges only once its spec, which this claim builds, is built (compute-cost.ts ComputeLedger.judges).
+  // claims' computers), else up to now, or the keep's end if that is earlier, as this claim takes it back or finds it
+  // still running. Never waited for here: the run's cap judges only once its spec, which this claim builds, is built
+  // (compute-cost.ts ComputeLedger.judges). The claim's settle waits for it, so a run this claim ends (a stop that woke
+  // it at its park, its end write) holds the kept time in its end's cost.
+  let keptBooking: Promise<void> | undefined;
   if (kept?.heldUsd !== undefined && deps.compute) {
     const [record, compute] = [kept, deps.compute];
-    void (async () => {
+    keptBooking = (async () => {
       const interval = await intervalOf(record.provider, record.id);
       if (!interval) return;
       const ms = await bookKept(compute.ledger, compute.env, record, interval, interval.endedAt ?? (await storeClock()), deps.log ?? stderrLog);
@@ -1715,7 +1718,7 @@ export async function computerForClaim(
     ...(outlives ? { outlives: true as const } : {}),
     ...(reach && runComputer && runComputer.kind !== "browser" ? { reach } : {}),
     ...(keeps ? { keeps: keeps.kind } : {}),
-    ...(meter ? { settle: () => meter.stopAll() } : {}),
+    ...(meter || keptBooking ? { settle: async () => { await keptBooking; await meter?.stopAll(); } } : {}),
     release,
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
