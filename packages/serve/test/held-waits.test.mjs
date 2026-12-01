@@ -22,8 +22,9 @@ const rowOf = (id, over = {}) => ({ id, agentId: "a", state: "running", epoch: 1
 
 /** A follower's waits on a fake clock over `rows` (a function, so a case can move them), each run waiting on its question
  *  `asks[id]` (a timeline row id, the ask's marker). Counts each render of a view and of a timeline, each list of the
- *  running runs, and each notice told (`told`: [run, marker]). `heard` says whether someone hears now. */
-function follower({ rows, heard, rereadMs = HELD_WAIT_REREAD_MS, asks = {}, tell }) {
+ *  running runs, and each notice told (`told`: [run, marker]). `heard` says whether its one subscriber hears now, and
+ *  `tell` is what it does with a notice; `subscribers`, when given, are the subscribers instead. */
+function follower({ rows, heard, rereadMs = HELD_WAIT_REREAD_MS, asks = {}, tell, subscribers }) {
   const clock = { now: 0 };
   const renders = { view: new Map(), timeline: new Map(), lists: 0 };
   const told = [];
@@ -32,8 +33,11 @@ function follower({ rows, heard, rereadMs = HELD_WAIT_REREAD_MS, asks = {}, tell
     view: async (id) => (bump(renders.view, id), { status: "input_required", state: "waiting", pending: { kind: "question" }, title: `run ${id}` }),
     timeline: async (id) => (bump(renders.timeline, id), [{ id: `${id}:start`, kind: "message" }, { id: asks[id] ?? `${id}:ask-1`, kind: "waiting" }]),
     agentName: async (agentId) => agentId,
-    tell: async (id, notice, wait, marker) => (told.push([id, marker]), tell ? tell(notice, marker) : true),
-    heard,
+    subscribers: subscribers ?? [{ hears: heard, tell: async (notice, _wait, marker) => (told.push([notice.run_id, marker]), tell?.(notice, marker)) }],
+    toldAll: async (_id, calls) => {
+      for (const call of calls) await call();
+      return true;
+    },
     shadow: () => false,
     unread: (id, error) => assert.fail(`${id} unread: ${error}`),
     rereadMs,
@@ -166,7 +170,7 @@ test("an ask is told once: the outbound webhook queues one run.needs_input for i
   const emitted = [];
   const f = follower({
     rows: () => [rowOf("r1")], heard: () => webhooks.hears("run.needs_input"), asks,
-    tell: async (notice, marker) => (emitted.push(await webhooks.emit("run.needs_input", notice, marker)), true),
+    tell: async (notice, marker) => emitted.push(await webhooks.emit("run.needs_input", notice, marker)),
   });
   await f.passFor(6 * HELD_WAIT_REREAD_MS);
   assert.equal(f.count(f.renders.view, "r1"), 6, "read again each interval");
@@ -177,6 +181,33 @@ test("an ask is told once: the outbound webhook queues one run.needs_input for i
   await f.passFor(3 * HELD_WAIT_REREAD_MS);
   assert.equal(needs().length, 2, "one more for the next ask");
   assert.deepEqual(emitted, Array(9).fill("queued"));
+});
+
+test("a wait is told only to the subscribers that hear it: a webhook set while Slack already hears a held wait queues it within one interval", async (t) => {
+  const dir = await scratch(t);
+  const on = await webhookOn(t, dir);
+  await on.runs("r1");
+  const hook = await receiver(t);
+  const webhooks = await on.open();
+  const slack = new SlackPosts(on.store, randomBytes(32), () => {}, { sendTo: "http://127.0.0.1:9" });
+  t.after(() => slack.close());
+  await slack.load();
+  await slack.saveSlack({ url: "https://hooks.slack.com/services/T000/B000/x000" });
+  const as = (posts) => ({ hears: () => posts.hears("run.needs_input"), tell: async (notice, _wait, marker) => {
+    if ((await posts.emit("run.needs_input", notice, marker)) === "unsaved") throw new Error("unsaved");
+  } });
+  const f = follower({ rows: () => [rowOf("r1")], subscribers: [as(webhooks), as(slack)] });
+  const webhookNeeds = () => outboxOf(dir).messages.filter((m) => JSON.parse(m.body).type === "run.needs_input");
+  await f.passFor(2 * HELD_WAIT_REREAD_MS);
+  assert.equal(f.count(f.renders.view, "r1"), 2, "Slack hears: the held wait is read each interval");
+  assert.equal(webhookNeeds().length, 0, "no webhook is set: nothing queued for one");
+  await webhooks.save({ url: hook.url });
+  const setAt = f.clock.now;
+  while (webhookNeeds().length === 0 && f.clock.now - setAt <= HELD_WAIT_REREAD_MS) await f.pass();
+  assert.equal(webhookNeeds().length, 1, "the webhook set later queues the ask Slack heard");
+  assert.ok(f.clock.now - setAt <= HELD_WAIT_REREAD_MS, `within one interval of the set: ${f.clock.now - setAt} ms`);
+  await f.passFor(3 * HELD_WAIT_REREAD_MS);
+  assert.equal(webhookNeeds().length, 1, "and once");
 });
 
 test("whether the webhook hears a wait follows it as it changes: unset, set, turned off by a 410, set again, removed", async (t) => {

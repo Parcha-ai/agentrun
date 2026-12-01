@@ -117,7 +117,7 @@ import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
 import { createLister, listerTimesOf } from "./run-listing.js";
-import { heldWait, heldWaitRereadMsOf, Waits } from "./held-waits.js";
+import { heldWait, heldWaitRereadMsOf, type WaitSubscriber, Waits } from "./held-waits.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
@@ -8080,27 +8080,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return !end.endedAt || toldEnds.get(id) === end.endedAt ? end : endNotice(id);
   };
   const toldEnds = new Map<string, string>();
-  /** The waits the follower tells (held-waits.ts), each once per ask to every wait subscriber that hears one now. A held
-   *  wait is read again every AGENTRUN_HELD_WAIT_REREAD_MS (read at start), and not at all while no subscriber hears. */
-  const waits = new Waits({
-    view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf())),
-    timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf())),
-    agentName: agentNameOf,
-    tell: (id, notice, wait, marker) => toldAll(id, waitSubscribers.map(({ tell }) => () => tell(notice, wait, marker))),
-    heard: () => waitSubscribers.some(({ hears }) => hears()),
-    shadow: isShadowRun,
-    unread: (id, error) => sayUnread(id, error),
-    rereadMs: heldWaitRereadMsOf(process.env),
-  });
-  const tellWait = (row: RunRow) => waits.tell(row);
   /** Who hears of each run's end and each wait the follower reads (runNotices): the outbound webhook first. Each is called
    *  once a run reads final (onEnded) or is let go waiting on a person (onWaits), and again on a later read while any of
    *  them threw (said once, run_notice_unread): so at least once, and the same moment always comes with the same `marker`
    *  (an end's time, a wait's ask), on which each dedupes in a ledger of its own. An end from while no server was up
    *  reaches the webhook alone, through its own catch-up (webhooks.ts catchUp). */
   const endedSubscribers: Array<(run: RunNotice, marker: string) => unknown> = [];
-  /** Each wait subscriber with whether it hears a wait now (`hears`): while none does, held waits are not read (Waits). */
-  const waitSubscribers: Array<{ tell: (run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown; hears: () => boolean }> = [];
+  /** Each wait subscriber with whether it hears a wait now (`hears`): a wait is told to those that do, and while none does,
+   *  no wait is read (Waits). */
+  const waitSubscribers: WaitSubscriber[] = [];
   const runNotices = {
     onEnded: (tell: (run: RunNotice, marker: string) => unknown) => void endedSubscribers.push(tell),
     onWaits: (tell: (run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown, hears: () => boolean) => void waitSubscribers.push({ tell, hears }),
@@ -8118,6 +8106,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   runNotices.onWaits(async (run, _wait, marker) => {
     if ((await slack.emit("run.needs_input", run, marker)) === "unsaved") throw new Error("its Slack run.needs_input is not saved yet");
   }, () => slack.hears("run.needs_input"));
+  /** The waits the follower tells (held-waits.ts), each once per ask to every wait subscriber that hears one now. A held
+   *  wait is read again every AGENTRUN_HELD_WAIT_REREAD_MS (read at start), and not at all while no subscriber hears. */
+  const waits = new Waits({
+    view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf())),
+    timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf())),
+    agentName: agentNameOf,
+    subscribers: waitSubscribers,
+    toldAll: (id, calls) => toldAll(id, calls),
+    shadow: isShadowRun,
+    unread: (id, error) => sayUnread(id, error),
+    rereadMs: heldWaitRereadMsOf(process.env),
+  });
+  const tellWait = (row: RunRow) => waits.tell(row);
   /** Every call of `calls` made: false when one threw (said once for the run), so the run is told again. */
   const toldAll = async (id: string, calls: ReadonlyArray<() => unknown>): Promise<boolean> => {
     let done = true;

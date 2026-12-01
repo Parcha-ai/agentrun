@@ -28,6 +28,12 @@ export function heldWaitRereadMsOf(env: NodeJS.ProcessEnv): number {
  *  the feed has no change for it. */
 export const heldWait = (row: RunRow): boolean => row.state === "running" && row.runner !== null && row.summary !== null && HELD_WAITS.has(row.summary);
 
+/** A subscriber to the waits the follower reads (server.ts runNotices.onWaits). */
+export type WaitSubscriber = {
+  readonly tell: (run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown;
+  readonly hears: () => boolean;
+};
+
 export type WaitsDeps = {
   /** The run's view as GET /v2/runs/{id} serves it (store-view.ts viewOverStore). */
   view: (runId: string) => Promise<Record<string, unknown> | undefined>;
@@ -35,11 +41,12 @@ export type WaitsDeps = {
   timeline: (runId: string) => Promise<readonly { id: string; kind: string; agent_label?: string | null }[] | undefined>;
   /** The agent's name for a notice: its id when it has none. */
   agentName: (agentId: string) => Promise<string>;
-  /** Tells each subscriber the wait: false when one threw (said by the caller), so the run is told again. */
-  tell: (runId: string, notice: RunNotice, wait: RunNotice["pending"], marker: string) => Promise<boolean>;
-  /** Whether anyone would hear a run.needs_input now: a webhook set and on, or Slack with the event on. Read at each pass,
-   *  so one set while the server runs is heard from the next pass. */
-  heard: () => boolean;
+  /** Who hears of a wait (the outbound webhook, Slack), each with whether it would hear one now (`hears`: set and on, and
+   *  for Slack its run.needs_input event on). Read at each wait, so one set while the server runs is heard from the next
+   *  pass; a wait is told only to those that hear it then. */
+  subscribers: readonly WaitSubscriber[];
+  /** Makes each call (one per subscriber that hears): false when one threw (said by the caller), so the run is told again. */
+  toldAll: (runId: string, calls: ReadonlyArray<() => unknown>) => Promise<boolean>;
   /** An audit's shadow run (learn/audit.ts), which waits on no one. */
   shadow: (runId: string) => boolean;
   /** Says why a run's wait is not told yet (server.ts sayUnread). */
@@ -65,20 +72,21 @@ export class Waits {
     this.now = deps.now ?? Date.now;
   }
 
-  /** Whether anyone would hear a wait now (WaitsDeps.heard). */
-  heard(): boolean {
-    return this.deps.heard();
+  /** The subscribers that would hear a wait now. */
+  private hearing(): WaitSubscriber[] {
+    return this.deps.subscribers.filter((subscriber) => subscriber.hears());
   }
 
   /** The wait of a run its runner left parked (or let go of), or holds in its claim, told once per ask: its marker the
    *  ask's own (webhooks.ts waitMarkerOf), its kind the pending card's (none when the run waits on no card). False when it
-   *  is not done (a read that failed, or its notice not saved): it is read again. While no one would hear it, it is done
-   *  with nothing read and nothing noted: a run held in its claim then is told once someone hears (readHeld), and one let
-   *  go is told at the next start, as before. */
+   *  is not done (a read that failed, or its notice not saved): it is read again. It is told only to the subscribers that
+   *  hear it now: one that does not (unset, off) is never shown it, so it notes nothing it would later skip. While none
+   *  hears, it is done with nothing read: a run held in its claim is told once one hears (readHeld, within an interval),
+   *  and one let go is told at the next start, as before. */
   async tell(row: RunRow): Promise<boolean> {
     const seen = `${row.state}\n${row.epoch}\n${row.runner ?? ""}\n${row.summary ?? ""}`;
     // An audit's shadow run waits on no one (runner/audit.ts AUDIT_PARKED): the park it ends at once is no one's to answer.
-    if (this.read.get(row.id) === seen || this.deps.shadow(row.id) || !this.deps.heard()) return true;
+    if (this.read.get(row.id) === seen || this.deps.shadow(row.id) || this.hearing().length === 0) return true;
     const view = await this.deps.view(row.id);
     if (view?.status !== "input_required") return (this.read.set(row.id, seen), true);
     const rows = (await this.deps.timeline(row.id)) ?? [];
@@ -95,7 +103,7 @@ export class Waits {
     const kind = typeof card === "string" && WAIT_KINDS.has(card) ? card : view.state === "waiting" ? "question" : undefined;
     const wait = kind === undefined ? undefined : ({ kind } as NonNullable<RunNotice["pending"]>);
     const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
-    if (!(await this.deps.tell(row.id, notice, wait, marker))) return false;
+    if (!(await this.deps.toldAll(row.id, this.hearing().map((subscriber) => () => subscriber.tell(notice, wait, marker))))) return false;
     this.read.set(row.id, seen);
     return true;
   }
@@ -108,7 +116,7 @@ export class Waits {
    *  is rendered, and the first pass after someone is heard reads each held wait whose last read is `rereadMs` old.
    *  Calls `left` with each run whose wait is not told yet. */
   async readHeld(running: () => Promise<readonly RunRow[]>, closing: () => boolean, left: (runId: string) => void): Promise<void> {
-    if (!this.deps.heard()) return;
+    if (this.hearing().length === 0) return;
     for (const row of await running()) {
       if (closing()) return;
       if (!heldWait(row)) continue;
