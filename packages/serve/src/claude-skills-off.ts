@@ -32,6 +32,14 @@ export async function claudeSkillsOff(harness: string | undefined, facts: Serves
   return harness === CLAUDE_AGENT && (await servesOthers(facts));
 }
 
+/** Whether claude-agent hands a skill the arguments the model's Skill call gives it (its `$ARGUMENTS`) on the server `facts`
+ *  describe: only on one that serves its owner alone. The CLI reads any `@path` in those arguments from the host's disk, so
+ *  elsewhere (a server that serves others, a runner apart from its server that can't prove what its server serves) the
+ *  model's arguments are dropped and a skill loads by its name alone. */
+export async function claudeSkillArgs(facts: ServesOthersFacts): Promise<boolean> {
+  return !(await servesOthers(facts));
+}
+
 /** Why a `harness` agent carrying `carried` skills does not run on the server `facts` describe, in words: CLAUDE_SKILLS_OFF
  *  for claude-agent with skills on a server that serves others; undefined otherwise. */
 export async function claudeSkillsRefusal(harness: string | undefined, carried: number, facts: ServesOthersFacts): Promise<string | undefined> {
