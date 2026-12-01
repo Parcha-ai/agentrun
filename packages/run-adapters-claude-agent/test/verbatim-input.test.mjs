@@ -212,7 +212,7 @@ for (const shape of ['a string', 'a text block']) {
       t.after(() => provider.close());
       const content = shape === 'a string' ? text : [{ type: 'text', text }];
       const prompt = (async function* () { yield { type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, ...(composed ? { client_composed: true } : {}) }; })();
-      for await (const _ of query({ prompt, options: { cwd, tools: [], settingSources: [], permissionMode: 'dontAsk', strictMcpConfig: true, maxTurns: 2, env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, ANTHROPIC_BASE_URL: provider.url, ANTHROPIC_AUTH_TOKEN: 'not-a-secret-canary-verbatim-3', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } } })) void _;
+      for await (const _ of query({ prompt, options: { cwd, tools: [], settingSources: [], permissionMode: 'dontAsk', strictMcpConfig: true, maxTurns: 2, env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config, ANTHROPIC_BASE_URL: provider.url, ANTHROPIC_AUTH_TOKEN: 'not-a-secret', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } } })) void _;
       const bodies = provider.messages().filter((r) => r.model === MODEL || !/haiku/.test(r.model ?? '')).map((r) => JSON.stringify(r.body.messages));
       return { wrote: filesUnder(join(cwd, '.claude')).length > 0, expanded: bodies.some((b) => b.includes(CANARY)) };
     };

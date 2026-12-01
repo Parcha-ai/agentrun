@@ -50,7 +50,7 @@ const ENV_NAMES = [
 ].sort();
 
 /** One drive of one turn, with what query() was handed and the config dir as the CLI would find it when handed it. */
-async function drive(t, store, provider) {
+async function drive(t, store, provider, skills = [SKILL]) {
   const seen = [];
   const adapter = claudeAgentAdapter({
     model: 'claude-test',
@@ -58,7 +58,7 @@ async function drive(t, store, provider) {
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir: join(ROOT, 'sessions'),
     standIn: { command: process.execPath },
-    skills: [SKILL],
+    ...(skills.length ? { skills } : {}),
     sdk: fakeSdk({
       remoteModel: true,
       onQuery: (options) => {
@@ -127,6 +127,20 @@ test('the hardening options query() is handed, each pinned', async (t) => {
   assert.notEqual(next.configDir.path, first.configDir.path, 'each drive has its own config dir');
   assert.equal(next.configDir.mode, 0o700);
   assert.deepEqual(next.configDir.entries, []);
+});
+
+// With no skills (a run on a server that serves others is handed none: the server's claude-skills-off.ts), the CLI has no
+// skill to load and no way to load one: Skill is refused with the other built-ins, offered nowhere, and no plugin or skill
+// list reaches it.
+test('with no skills, Skill is refused and no plugin or skill list is handed to the CLI', async (t) => {
+  const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
+  t.after(() => provider.close());
+  const { options } = await drive(t, memorySessionStore(), provider, []);
+  assert.ok(options.disallowedTools.includes('Skill'), `Skill is disallowed: ${options.disallowedTools}`);
+  assert.deepEqual(options.tools, [], 'tools: none, Skill included');
+  assert.equal(options.plugins, undefined, 'no plugin dir');
+  assert.equal(options.skills, undefined, 'no skill list');
+  assert.deepEqual(options.allowedTools, ['mcp__hands__lookup'], 'no read_skill_file either');
 });
 
 test("every user message on the CLI's input is client-composed: a run's prompt, a follow-up, a steer and a recovery's turn", async (t) => {

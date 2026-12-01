@@ -72,6 +72,8 @@ import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
+import { claudeSkillsRefusal, skillsCarried } from "./claude-skills-off.js";
+import type { ServesOthersFacts } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
@@ -679,6 +681,11 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  it is this process's finding, never a store's, so another runner on a shared store never inherits it. A runner in
    *  its own process takes its own operator's opt-in from its own environment (runner/main.ts runnerLoopback). */
   localInstall: boolean;
+  /** What the runner beside this server, in its process, knows of whom it serves (serves-others.ts): this server's own
+   *  options (API-only, its public URL, the address it listens on), never the environment. The runner beside it is told
+   *  them (runner/beside.ts serverFacts), and hands claude-agent's CLI no skill where they say it serves others
+   *  (claude-skills-off.ts). */
+  serverFacts: ServesOthersFacts;
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
   ollamaHost: string | undefined;
@@ -1493,6 +1500,15 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
 
 async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[] }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn } = checked;
+  // Whom this server serves, from its own options alone (serves-others.ts): the API-only profile, a public URL, or a
+  // listener past loopback. The runner beside it, in this process, is told them (Serve.serverFacts).
+  const serverFacts: ServesOthersFacts = { apiOnly: options.apiOnly === true, ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}), host: options.host ?? DEFAULT_HOST, runner: { placement: "beside" } };
+  // claude-agent's skills here (claude-skills-off.ts): the server's own facts, with its runs' runners where they are. Under
+  // --no-runner they run on runners in processes of their own, which prove nothing of whom it serves.
+  const skillsFacts: ServesOthersFacts = { ...serverFacts, runner: options.runnerApart === true ? { placement: "separate" } : { placement: "beside" } };
+  /** Why an agentic `body` (with its revision's skill `files`) is refused here for the skills it carries
+   *  (claude-skills-off.ts): claude-agent with skills on a server that serves others. Undefined where it runs. */
+  const skillsRefusal = (body: { harness?: string; skills?: unknown }, files: unknown) => claudeSkillsRefusal(harnessOfBody(body), skillsCarried(body, files), skillsFacts);
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
@@ -3880,6 +3896,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (capped) throw new ApiError("agent_not_runnable", NATIVE_CAP_UNSUPPORTED);
       if(native.remote)await new RemoteConnectors(store).assertReady(native);else await launchNative(native); return;
     }
+    // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused before anything
+    // else is read, an agent saved before this rule included.
+    const skillsOff = revision.kind === "agentic" ? await skillsRefusal(revision.body as AgenticBody, (revision as { skills?: unknown }).skills) : undefined;
+    if (skillsOff) throw new ApiError("agent_not_runnable", skillsOff, { fields: [{ field: "definition.skills", reason: "not_allowed", message: skillsOff }] });
     // Claude Code's login as its folders are now, before the checks read env and the offers made with it.
     await loginNow();
     const shape = { ...shapeOf(revision), place, ...(revision.body.place ? {} : { unnamed: true as const }) };
@@ -4058,6 +4078,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return { warnings: unlearned, stamp: {} };
     }
     if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
+    // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): refused, never saved with
+    // its skills left for a run to drop.
+    const skillsOff = revision.kind === "agentic" ? await skillsRefusal(body, revision.skills) : undefined;
+    if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -6223,6 +6247,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
             const execution = nativeExecutionOverrides(candidate.revision.body);
             if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
           }
+          // claude-agent with skills of its own on a server that serves others (claude-skills-off.ts): never made current here.
+          const skillsOff = candidate.revision.kind === "agentic" ? await skillsRefusal(candidate.revision.body as AgenticBody, (candidate.revision as { skills?: unknown }).skills) : undefined;
+          if (skillsOff) throw invalid([{ field: "definition.skills", reason: "not_allowed", message: skillsOff }]);
           return agents.setCurrent(entry, revision);
         });
         reconcileComputer(id);
@@ -8186,6 +8213,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },
     localInstall,
+    serverFacts,
     ollamaHost,
     own: mcpServers.own,
     ...(fauxGitHub ? { fauxGitHub: { api: fauxGitHub.url, ...(fauxGitHub.web ? { web: fauxGitHub.web } : {}) } } : {}),

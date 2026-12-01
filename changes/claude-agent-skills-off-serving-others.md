@@ -1,0 +1,10 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A server that serves others no longer runs claude-agent with skills. The Claude CLI reads a skill's text on its own: an "@" mention of a file in a SKILL.md, or in the arguments the model passes to the Skill tool, is read from the server's host disk into the model's context between tool calls, whatever tools the run has. On such a server the CLI is now handed no skill and keeps its Skill tool off. An agent that carries skills of its own is refused in plain words, never run with its skills silently dropped. A server bound to loopback on its owner's own machine, without a public URL or the API-only profile, with its runner beside it, runs claude-agent skills as before.
+- Whether a server serves others is decided by one rule (`serves-others.ts`): the API-only profile is on (or its value can't be read), a public URL is set, or the listen address is not loopback alone. A runner in its own process, or one started under a server with `--no-runner`, counts as serving others, because it can't prove whom its server serves.
+- On such a server, saving a claude-agent agent with skills, applying a template that makes one, and making such a revision current each answer 422 `input_invalid` at `definition.skills`, reason `not_allowed`. Starting a run of such an agent saved earlier answers 409 `agent_not_runnable` with the same field. The message reads: "This server runs claude-agent without skills: a skill's text can make the CLI read files on the server's host. Remove the agent's skills, or run it on an AgentRun server of your own."
+- A runner refuses the claim of such a run, one queued before the upgrade included, before the CLI starts, with the same words.
+- Skills a run has that are not the agent's own (a desktop or phone computer's kind skill) stay in the run's system prompt on such a server, as they do for harnesses that load no skills themselves.
+- Breaking: a claude-agent agent with skills on a server that serves others stops running. Remove its skills, or run it on a loopback server on your own machine.
