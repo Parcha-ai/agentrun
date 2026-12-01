@@ -16,8 +16,8 @@
 //  5. mirrors OpenCode's events into the session's records (`/sync/history`) before every paid model request, before every
 //     `never` tool call, and at each turn's end: no paid request and no call that may not run twice runs ahead of the log.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, normalize } from "node:path";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
 import type { DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
@@ -432,7 +432,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         XDG_CACHE_HOME: dirs.cache,
         XDG_STATE_HOME: dirs.state,
         TMPDIR: dirs.tmp,
-        GIT_CEILING_DIRECTORIES: base,
+        // git never looks for a repository above the working directory: the one it finds there is the drive's own.
+        GIT_CEILING_DIRECTORIES: dirname(realpathSync(root)),
         OPENCODE_SERVER_PASSWORD: password,
         OPENCODE_CONFIG: configFile,
         OPENCODE_DISABLE_AUTOUPDATE: "1",
