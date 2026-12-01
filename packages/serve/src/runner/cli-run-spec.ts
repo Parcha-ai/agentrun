@@ -13,7 +13,7 @@
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
-import { providerOfNamed } from "../run-limits.js";
+import { billedByOf } from "../run-limits.js";
 import { mkdir, readdir, rm, rmdir } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
 import { dirname, join } from "node:path";
@@ -123,6 +123,10 @@ async function modelsOf(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string
   if (!chosen.model) throw new Error(`${entry.id} has no model here.`);
   return { model: chosen.model, models: chosen.models as unknown as AdapterNeeds["models"], unpriced: chosen.unpriced };
 }
+
+/** `model`'s route as a run names it (`provider/model-id`, ModelRoute.named): the CLI's billing model, whose provider
+ *  bills its requests (run-limits.ts billedByOf). */
+const namedOf = (model: ModelRef): { named: string } => ({ named: `${model.provider}/${model.modelId}` });
 
 /** A held run's model, its model refused at its create (hold.refused): named as its revision names it (heldModelOf),
  *  chosen by nothing, in no catalog, unpriced. */
@@ -687,7 +691,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // The run's budgets, when its launch split its cap (run-limits.ts), as the pi spec's: a model request on the
     // allowance of the provider that bills it first (the chosen model's billing provider, whose key it is sent on, or a
     // tier route's named one), then other. A plan sign-in's provider names no allowance, and its requests cost nothing.
-    ...(launch.limits ? { budgets: { limits: () => launch.limits, chargedByOf: (_id: string, by?: string) => (by === undefined ? entry.priceModel(env, chosen.model).provider : providerOfNamed(tierRoutes.get(by as Tier)?.named)) } } : {}),
+    ...(launch.limits ? { budgets: { limits: () => launch.limits, chargedByOf: (_id: string, by?: string) => billedByOf(by === undefined ? namedOf(entry.priceModel(env, chosen.model)) : tierRoutes.get(by as Tier)) } } : {}),
   };
   const cap = capUsd === undefined
     ? undefined

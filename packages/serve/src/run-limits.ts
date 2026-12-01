@@ -30,6 +30,12 @@ export const providerOfNamed = (named: string | undefined): string | undefined =
   return named !== undefined && at > 0 ? named.slice(0, at) : undefined;
 };
 
+/** THE answer to who charges for a model request, for its allowance: the provider of the route it is sent on, as the
+ *  route names it (`named`: the provider whose key or plan bills it, never the model's maker). pi's, a CLI harness's, a
+ *  workflow's and an SDK ask's model steps all read it here, so they never differ. None for a route with no name: the
+ *  request draws on no allowance. A plan sign-in's provider is no allowance's (prices.ts budgetProviders). */
+export const billedByOf = (route: { readonly named?: string } | undefined): string | undefined => providerOfNamed(route?.named);
+
 /** The dollars `limits` add up to: the cap they split. */
 export const limitsSumUsd = (limits: RunLimits): number => limits.allowances.reduce((sum, one) => sum + one.usd, limits.timeUsd + limits.otherUsd);
 

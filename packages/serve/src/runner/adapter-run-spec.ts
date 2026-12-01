@@ -13,7 +13,7 @@
 import type { KeepHold } from "../compute-cost.js";
 import { dirname, join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import { providerOfNamed } from "../run-limits.js";
+import { billedByOf } from "../run-limits.js";
 import { stopRunWith } from "../paid-calls.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -898,7 +898,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     // The run's budgets, when its launch split its cap (run-limits.ts): each step judged on those it draws on, a model
     // request on its provider's allowance first (its route's named provider, else the launch's), then other. The loop
     // reads a raise's over these (adapter-loop.ts raisedLimits).
-    ...(launch.limits ? { budgets: { limits: () => launch.limits, chargedByOf: (_id: string, by?: string) => (by === undefined ? providerOfNamed(route.named) ?? launch.model?.provider : providerOfNamed(tierRoutes.get(by)?.named)) } } : {}),
+    ...(launch.limits ? { budgets: { limits: () => launch.limits, chargedByOf: (_id: string, by?: string) => billedByOf(by === undefined ? route : tierRoutes.get(by)) } } : {}),
   };
   // The run's cap figure and what a refusal does to it (parkOf, with the kernel's raise rule): present only when the run
   // has a cap. A park names the cap the loop holds the run to then (a raise's, else this one).

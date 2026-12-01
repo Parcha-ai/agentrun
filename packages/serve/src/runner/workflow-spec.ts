@@ -8,7 +8,7 @@
 // Two tier rules, binding and the same as pi's: the cap prices a model at the catalog's cost as given, tiers included
 // (CapModel.price = model.cost), and the proxy books an answered request at pi-ai's calculateCost, tiered (the provider's
 // `price`). So a hold and a booking past a model's tier threshold are never under what the provider bills.
-import { providerOfNamed, runLimitsOf, type RunLimits } from "../run-limits.js";
+import { billedByOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { randomBytes } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -346,7 +346,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     // Who charges for a model node's request, for its allowance: its tier's named provider (the default tier's for a
     // request read with no route).
     const chargedByOf = (_id: string, route?: string): string | undefined =>
-      providerOfNamed(route === undefined ? providers.get("default")?.named : [...providers].find(([tier]) => providerId(tier) === route)?.[1].named);
+      billedByOf(route === undefined ? providers.get("default") : [...providers].find(([tier]) => providerId(tier) === route)?.[1]);
 
     // The run's decision providers, when its workflow has a decision node: the scripted resolver a test gives, else built
     // on the run's own keys (decisionProvidersIn). The decisions book on the run's ONE cap (runCap), created with the model

@@ -378,7 +378,7 @@ export function createSdkLoop(
                         // audit's shadow. The ask's own sessions are the cap's to sum (bookedAsk).
                         const cap = {
                           capUsd: capNowOf(launch.maxCostUsd, recorded),
-                          ...(launch.limits ? { limits: limitsNowOfEntries(launch.limits, recorded), ...(launch.model ? { chargedBy: launch.model.provider } : {}) } : {}),
+                          ...(launch.limits ? { limits: limitsNowOfEntries(launch.limits, recorded) } : {}),
                           beside: async () => capSpendOf(host.store, claim.runId, (await journalEntries(journal, ctx)).filter((entry) => Number(entry.conversationId) === Number(ROOT)).map(({ kind, conversationId, data }) => ({ kind, conversationId, data }))),
                           freeRequests: freeRequestLimitOf(host.env ?? process.env, ((await host.store.agents.revision(source.revisionId))?.body as { maxRequests?: unknown } | undefined)?.maxRequests),
                         };
