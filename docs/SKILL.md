@@ -267,7 +267,11 @@ The new-agent choices do not override an existing agent's harness or model.
    MCP, checkout or triggers added. Any mismatch, missing size/hash or run blocker stops the flow. Share a clickable
    link to the agent's existing Console page immediately after verification, before offering a first run, and say
    "Deployed to AgentRun; no runs started." Use the verified public Console URL, never an internal server address
-   or a template's URL in place of the agent link. External tools can be connected there later if requested.
+   or a template's URL in place of the agent link. For requested external tools, open **Settings → Tools** on this
+   same agent and use its connector and tool-selection controls. Configuration belongs in the agent's existing
+   Settings; do not add a separate **Finish setup** or activation step, repeat the upload, or create another copy.
+   When a later run is requested, verify that it can use the saved tools; a successful settings save alone does not
+   prove tool access. Report an unavailable connection or tool as a setup issue instead of claiming it is ready.
 8. Offer a first task using only the copied content. Run it only when requested, on the verified harness and model,
    with no invented spend cap. The Cloud CLI sign-in grants deployment access, not run access: use the person's
    authorized Console session, or open the agent page and give them the task to submit with **Run agent**. Follow
