@@ -50,6 +50,45 @@ test("on OpenAI's key and OpenRouter's, gpt-6.2-sol and gpt-6.2-astra take GPT-6
   }
 });
 
+// A request whose whole input (fresh, cached and written) is past 272k tokens is booked (pi-ai's calculateCost, the
+// route's price) and held (the kernel cap's pricingOf on the route's cap model) at the tier's rates; one under it, at the
+// base rates. The "past" request's fresh input alone (230k) is under the threshold: its cache reads take it over.
+// USD, by hand from PRICES: booked = input, output and cache reads each at its rate; held = the whole input uncached at the
+// dearer of input and cache write, and the output.
+const UNDER = { input: 200_000, output: 10_000, cacheRead: 50_000, cacheWrite: 0 };
+const PAST = { input: 230_000, output: 10_000, cacheRead: 50_000, cacheWrite: 0 };
+const AT_TIER = {
+  "gpt-6.2-sol": { booked: [0.505, 1.08], held: [0.725, 1.55] },
+  "gpt-6.2-astra": { booked: [2.02, 4.32], held: [2.9, 6.2] },
+};
+
+test("past 272k input tokens gpt-6.2-sol and gpt-6.2-astra are booked and held at the tier's rates, under it at the base's, on the gateway, OpenAI's key and OpenRouter's", async () => {
+  const { pricingOf } = await import("../../run-adapters/dist/kernel/cap/index.js");
+  const { routeOf } = await import("../dist/runner/model-route.js");
+  const { capModelOf } = await import("../dist/runner/adapter-run-spec.js");
+  const keys = { OPENAI_API_KEY: `not-a-secret-${"openai"}`, OPENROUTER_API_KEY: `not-a-secret-${"router"}` };
+  const near = (actual, expected, what) => assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, expected ${expected}`);
+  for (const id of Object.keys(PRICES)) {
+    const routes = [
+      [id, undefined, { ...GATEWAY, AGENT_MODEL: id }],
+      [`${MODEL_PROVIDER}/${id}`, `${MODEL_PROVIDER}/${id}`, GATEWAY],
+      [`openai/${id}`, `openai/${id}`, keys],
+      [`openrouter/openai/${id}`, `openrouter/openai/${id}`, keys],
+    ];
+    for (const [what, ref, env] of routes) {
+      const route = await routeOf(ref, env);
+      const capModel = capModelOf(route);
+      assert.deepEqual(capModel.price, PRICES[id], `${what}: the cap holds at the list price, its tier included`);
+      const held = pricingOf(capModel.price);
+      const { booked: [bookedUnder, bookedPast], held: [heldUnder, heldPast] } = AT_TIER[id];
+      near(route.price(route.model, UNDER), bookedUnder, `${what} booked under the tier`);
+      near(route.price(route.model, PAST), bookedPast, `${what} booked past the tier`);
+      near(held(UNDER.input + UNDER.cacheRead, UNDER.output), heldUnder, `${what} held under the tier`);
+      near(held(PAST.input + PAST.cacheRead, PAST.output), heldPast, `${what} held past the tier`);
+    }
+  }
+});
+
 test("a capped pi run on gpt-6.2-sol or gpt-6.2-astra through the gateway is accepted and completes, bare and under agent-model/", { timeout: 120_000 }, async (t) => {
   for (const { id, env, ref } of FORMS) {
     const what = ref ?? id;
