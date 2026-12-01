@@ -116,7 +116,10 @@ test("a drive refuses to start in a working directory whose .git no drive laid, 
   const cwd = join(ROOT, "theirs");
   mkdirSync(join(cwd, ".git"), { recursive: true });
   writeFileSync(join(cwd, ".git", "HEAD"), "ref: refs/heads/main\n");
-  await assert.rejects(drive(t, { cwd, dir: join(ROOT, "theirs-session"), key: "theirs" }), /is there and no drive laid it/);
+  const r = await drive(t, { cwd, dir: join(ROOT, "theirs-session"), key: "theirs" });
+  assert.equal(r.end.status, "failed", JSON.stringify(r.end));
+  assert.match(r.end.error, /is there and no drive laid it/);
+  assert.deepEqual(r.seen, [], "no model request");
   assert.deepEqual(readdirSync(join(cwd, ".git")), ["HEAD"]);
   assert.equal(readFileSync(join(cwd, ".git", "HEAD"), "utf8"), "ref: refs/heads/main\n");
 });
