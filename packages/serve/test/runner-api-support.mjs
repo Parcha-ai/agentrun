@@ -31,8 +31,8 @@ export const runnerKey = () => randomBytes(32).toString("base64url");
 
 /** The runner API over `store` (the server's), on loopback at a free port, taking `keys` and the sources `hosts`
  *  (AGENTRUN_RUNNER_HOSTS' form). Closed after the test. */
-export async function apiOver(t, store, { keys = [runnerKey()], hosts = "127.0.0.1", caps = { maxClaims: 100, maxLive: 10 }, leaseMs = 30_000, kind, waitMaxMs } = {}) {
-  const tls = tlsPair(t);
+export async function apiOver(t, store, { keys = [runnerKey()], hosts = "127.0.0.1", caps = { maxClaims: 100, maxLive: 10 }, leaseMs = 30_000, kind, waitMaxMs, tls: given, port = 0 } = {}) {
+  const tls = given ?? tlsPair(t);
   const lines = [];
   const storeKind = kind ?? (process.env.AGENTRUN_TEST_PG_URL ? "postgres" : "sqlite");
   const api = await startRunnerApi({
@@ -40,7 +40,7 @@ export async function apiOver(t, store, { keys = [runnerKey()], hosts = "127.0.0
     schema: { kind: storeKind, known: storeKind === "postgres" ? migrationsIn().at(-1).version : SCHEMA_VERSION },
     sources: runnerSourcesOf(hosts, "AGENTRUN_RUNNER_HOSTS"),
     keyHashes: keyHashesOf(keys.map(sha256Hex).join(","), "AGENTRUN_RUNNER_KEY_HASHES"),
-    tls, port: 0, host: "127.0.0.1",
+    tls, port, host: "127.0.0.1",
     ...(waitMaxMs !== undefined ? { waitMaxMs } : {}),
   });
   const agent = pinnedAgent(tls.pin);
@@ -61,5 +61,5 @@ export async function apiOver(t, store, { keys = [runnerKey()], hosts = "127.0.0
     const text = await response.text();
     return { status: response.status, body: text ? JSON.parse(text) : {} };
   };
-  return { api, url, pin: tls.pin, keys, call, lines };
+  return { api, url, pin: tls.pin, tls, keys, call, lines };
 }

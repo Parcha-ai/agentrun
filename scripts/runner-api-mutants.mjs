@@ -21,10 +21,17 @@ const serve = path.join(root, "packages/serve");
  *  that run against it, and the test (by a piece of its name) that must fail. */
 export const MUTANTS = [
   {
+    id: "M1", name: "a claim's store call of runs.get reads any run, its run no longer checked",
+    file: "runner-api/claim-scope.js",
+    edits: [['["runs.get", ownRunOrShadow],', '["runs.get", always],']],
+    tests: ["runner-api-scope.test.mjs"],
+    killedBy: "a claim's store call reaches its own run, claim and agent",
+  },
+  {
     id: "M2", name: "a claim token is taken at the run's current epoch, whatever epoch the call names",
     file: "runner-api/routes.js",
     edits: [["if (!(await deps.store.runs.claimTokenHeld(claim, sha256Hex(token))))", "if (!(await deps.store.runs.claimTokenHeld({ ...claim, epoch: (await deps.store.runs.get(runId)).epoch }, sha256Hex(token))))"]],
-    tests: ["runner-api-custody.test.mjs"],
+    tests: ["runner-api-custody.test.mjs", "runner-remote-lease.test.mjs"],
     killedBy: "a claim route refuses the runner key alone, another run's token, a stale epoch",
   },
   {
