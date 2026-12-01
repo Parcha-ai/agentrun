@@ -684,9 +684,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // The agent's own limit alone, which a local model's requests count toward too (run-cap.ts maxRequests).
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
 
-    // The run's budgets, when its launch split its cap (run-limits.ts), as the pi spec's: a model request on its
-    // provider's allowance first (the launch's provider, or a tier route's named one), then other.
-    ...(launch.limits ? { budgets: { limits: () => launch.limits, chargedByOf: (_id: string, by?: string) => (by === undefined ? launch.model?.provider : providerOfNamed(tierRoutes.get(by as Tier)?.named)) } } : {}),
+    // The run's budgets, when its launch split its cap (run-limits.ts), as the pi spec's: a model request on the
+    // allowance of the provider that bills it first (the chosen model's billing provider, whose key it is sent on, or a
+    // tier route's named one), then other. A plan sign-in's provider names no allowance, and its requests cost nothing.
+    ...(launch.limits ? { budgets: { limits: () => launch.limits, chargedByOf: (_id: string, by?: string) => (by === undefined ? entry.priceModel(env, chosen.model).provider : providerOfNamed(tierRoutes.get(by as Tier)?.named)) } } : {}),
   };
   const cap = capUsd === undefined
     ? undefined
