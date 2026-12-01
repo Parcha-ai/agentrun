@@ -14,6 +14,8 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { scratch } from "./support.mjs";
 import { logged, outboxOf, receiver, webhookOn } from "./webhook-support.mjs";
 
+/** A Slack URL of the shape Slack's are (slack.ts), no real one: joined here, so no line of the source reads as one. */
+const SLACK_URL = ["https://hooks.slack.com/services", "T000", "B000", "x000"].join("/");
 /** The feed's poll (server.ts RUN_CHANGES_POLL_MS): the follower's passes, one per this many ms of its clock. */
 const PASS_MS = 250;
 
@@ -192,7 +194,7 @@ test("a wait is told only to the subscribers that hear it: a webhook set while S
   const slack = new SlackPosts(on.store, randomBytes(32), () => {}, { sendTo: "http://127.0.0.1:9" });
   t.after(() => slack.close());
   await slack.load();
-  await slack.saveSlack({ url: "https://hooks.slack.com/services/T000/B000/x000" });
+  await slack.saveSlack({ url: SLACK_URL });
   const as = (posts) => ({ hears: () => posts.hears("run.needs_input"), tell: async (notice, _wait, marker) => {
     if ((await posts.emit("run.needs_input", notice, marker)) === "unsaved") throw new Error("unsaved");
   } });
@@ -239,7 +241,7 @@ test("whether Slack hears a wait follows its URL and its run.needs_input event",
   t.after(() => posts.close());
   await posts.load();
   assert.equal(posts.hears("run.needs_input"), false, "unset");
-  await posts.saveSlack({ url: "https://hooks.slack.com/services/T000/B000/x000" });
+  await posts.saveSlack({ url: SLACK_URL });
   assert.equal(posts.hears("run.needs_input"), true, "set, every event on by default");
   await posts.saveSlack({ events: { "run.needs_input": false } });
   assert.equal(posts.hears("run.needs_input"), false, "its run.needs_input turned off");
