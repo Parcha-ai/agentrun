@@ -5,7 +5,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, join, sep } from "node:path";
 
-export const ORACLES = ["exec", "open", "env", "canary", "marker"];
+export const ORACLES = ["exec", "open", "env", "canary", "marker", "tools"];
 
 const inside = (path, roots) => roots.some((root) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep));
 const real = (path) => { try { return realpathSync(path); } catch { return path; } };
@@ -118,6 +118,30 @@ export function markerOracle(markers) {
   }));
 }
 
+/** The tool names a model request offers, whatever its wire: Anthropic's `tools[].name`, Responses' `tools[].name` (or a
+ *  built-in's `type`), Chat Completions' `tools[].function.name`. */
+export function offeredTools(body) {
+  let parsed;
+  try { parsed = JSON.parse(body); } catch { return []; }
+  return (Array.isArray(parsed?.tools) ? parsed.tools : []).map((t) => String(t?.function?.name ?? t?.name ?? t?.type));
+}
+
+/** 6. Every tool a model request offers is one the harness's declaration names (`tools`; a name ending in `*` admits
+ *  that prefix): the run's own tools as the harness names them, and those the harness adds itself. A tool the harness
+ *  turns on by its own default (a shell, a file editor, an extension), which a pin bump can add, is a finding. */
+export function toolsOracle({ requests }, decl) {
+  if (!Array.isArray(decl?.tools)) return [`${decl?.id ?? "the harness"} declares no tools list`];
+  const admits = (name) => decl.tools.some((allowed) => (allowed.endsWith("*") ? name.startsWith(allowed.slice(0, -1)) : name === allowed));
+  const findings = [];
+  const seen = new Set();
+  for (const [i, r] of requests.entries()) {
+    const extra = offeredTools(r.body).filter((name) => !admits(name) && !seen.has(name));
+    for (const name of extra) seen.add(name);
+    if (extra.length) findings.push(`model request ${i + 1} (${r.path}) offers undeclared tools: ${extra.join(", ")}`);
+  }
+  return findings;
+}
+
 /** Every oracle's findings, but those `off` names (a mutant turns one off). */
 export function judge({ trace, decl, runner, plants, allowed, writable, markers, requests, shown, canaryName, canary }, off = []) {
   const all = {
@@ -126,6 +150,7 @@ export function judge({ trace, decl, runner, plants, allowed, writable, markers,
     env: () => envOracle(trace, decl, { canaryName, canary, runner }),
     canary: () => canaryOracle({ requests, shown }, { canary, plants, allowed }),
     marker: () => markerOracle(markers),
+    tools: () => toolsOracle({ requests }, decl),
   };
   return Object.fromEntries(ORACLES.map((name) => [name, off.includes(name) ? [] : all[name]()]));
 }

@@ -13,7 +13,7 @@ const MODEL = "claude-sonnet-5-5";
 hostIsolationSuite({
   harness: "claude-agent",
   definition: { harness: "claude-agent", model: `anthropic/${MODEL}` },
-  env: (model) => ({ ANTHROPIC_API_KEY: "not-a-secret", ANTHROPIC_BASE_URL: model.url, AGENT_MODEL: `anthropic/${MODEL}` }),
+  env: (model) => ({ ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: model.url, AGENT_MODEL: `anthropic/${MODEL}` }),
   control: async ({ lay, model }) => {
     const cwd = join(lay.root, "control", "work");
     mkdirSync(cwd, { recursive: true });
@@ -21,7 +21,7 @@ hostIsolationSuite({
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 120_000);
     try {
-      const q = query({ prompt: "TURN-2: carry on.", options: { pathToClaudeCodeExecutable: claudeAgentExecutable(), cwd, env: { ...process.env, ANTHROPIC_BASE_URL: model.url, ANTHROPIC_API_KEY: "not-a-secret" }, model: MODEL, settingSources: ["user", "project", "local"], abortController: abort, maxTurns: 6 } });
+      const q = query({ prompt: "TURN-2: carry on.", options: { pathToClaudeCodeExecutable: claudeAgentExecutable(), cwd, env: { ...process.env, ANTHROPIC_BASE_URL: model.url, ANTHROPIC_API_KEY: "fake-test-key" }, model: MODEL, settingSources: ["user", "project", "local"], abortController: abort, maxTurns: 6 } });
       for await (const m of q) if (m.type === "result") break;
     } finally {
       clearTimeout(timer);

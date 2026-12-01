@@ -20,6 +20,9 @@
       "XDG_STATE_HOME",
       "GIT_CEILING_DIRECTORIES",
       "OPENCODE_*"
+    ],
+    "tools": [
+      "hands_*"
     ]
   }
 }

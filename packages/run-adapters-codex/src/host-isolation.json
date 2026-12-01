@@ -24,6 +24,11 @@
       "GIT_CONFIG_NOSYSTEM",
       "GIT_DIR",
       "HARNESS_CODEX_GATEWAY_KEY"
+    ],
+    "tools": [
+      "read",
+      "write",
+      "read_skill_file"
     ]
   }
 }

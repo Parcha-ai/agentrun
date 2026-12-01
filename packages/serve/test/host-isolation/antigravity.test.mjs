@@ -1,13 +1,8 @@
-// antigravity at its pinned release, over ACP: registered so the registry holds every harness to a suite, and skipped, saying
-// why. Its model is its vendor's own service, reached on the owner's key with the vendor's own protocol, so no loopback
-// model can drive a run of it, and a run with no model never reaches a claim's tools, hooks or follow-ups. What it may
-// start and see is still declared beside its pin (run-adapters-acp/src/host-isolation.json).
-import { hostIsolationSuite } from "./engine.mjs";
+// antigravity at its pinned release, over ACP. Its agent runs shell and file tools of its own on the server's host, and its model is
+// its vendor's own service, so no loopback model drives a run of it. Its suite is a refusal suite (refusal.mjs): on a
+// server that serves others (API-only, a public URL) its agent process never starts, and the save, the run's start and
+// each claim are refused in the refusal's words; on a loopback server of one's own it runs (the control). What it may
+// start and see is declared beside its pin (run-adapters-acp/src/host-isolation.json).
+import { refusalSuite } from "./refusal.mjs";
 
-hostIsolationSuite({
-  harness: "antigravity",
-  skip: "its model is its vendor's own service: no loopback model can drive a run of it",
-  definition: { harness: "antigravity" },
-  env: () => ({}),
-  control: async () => {},
-});
+refusalSuite({ harness: "antigravity" });

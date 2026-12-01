@@ -1,7 +1,8 @@
 // The host-isolation suite's registry (test/host-isolation/): every harness serve can run, and every pin a harness is run
 // at, has its conformance entry, so a new harness or a pin bump cannot land without one. For each harness id (the
 // built-in table's and each bundled recipe's): one declaration beside its pin (declaration.mjs), a suite
-// (test/host-isolation/<id>.test.mjs), and a leg of CI's host-isolation job, or a suite that is skipped saying why.
+// (test/host-isolation/<id>.test.mjs), and a leg of CI's host-isolation job (host-isolation-refused for a harness the
+// server refuses where it serves others), or a suite that is skipped saying why.
 // Each declaration's pins equal the code's; every pin in the code is some declaration's. Fast and untraced: it runs in
 // the ordinary test shards.
 import assert from "node:assert/strict";
@@ -16,10 +17,10 @@ import { declarations, pinValue, REPO, RUNNER } from "./host-isolation/declarati
 const SUITES = join(REPO, "packages", "serve", "test", "host-isolation");
 const ids = [...BUILTIN_HARNESS_IDS, ...BUNDLED_RECIPES].sort();
 
-/** The harness legs of CI's host-isolation job. */
+/** The harness legs of CI's host-isolation jobs: the runs (host-isolation) and the refusals (host-isolation-refused). */
 function ciLegs() {
   const ci = parse(readFileSync(join(REPO, ".github", "workflows", "ci.yml"), "utf8"));
-  return ci.jobs?.["host-isolation"]?.strategy?.matrix?.harness ?? [];
+  return ["host-isolation", "host-isolation-refused"].flatMap((job) => ci.jobs?.[job]?.strategy?.matrix?.harness ?? []);
 }
 
 /** Every pin in the code a harness runs at, as the pointer a declaration names it by (declaration.mjs). */
@@ -50,7 +51,7 @@ test("every harness serve runs has one host-isolation declaration, a suite, and 
     if (found.length !== 1) missing.push(`${id}: ${found.length} declarations (packages/*/src/**/host-isolation.json)`);
     const suite = join(SUITES, `${id}.test.mjs`);
     if (!existsSync(suite)) missing.push(`${id}: no suite (${relative(REPO, suite)})`);
-    else if (!legs.includes(id) && !/\bskip: "[^"]+"/.test(readFileSync(suite, "utf8"))) missing.push(`${id}: no leg in ci.yml's host-isolation job, and its suite is not skipped with a reason`);
+    else if (!legs.includes(id) && !/\bskip: "[^"]+"/.test(readFileSync(suite, "utf8"))) missing.push(`${id}: no leg in ci.yml's host-isolation or host-isolation-refused job, and its suite is not skipped with a reason`);
   }
   assert.deepEqual(missing, []);
 });
@@ -61,6 +62,7 @@ test("no declaration or CI leg names a harness serve does not run", () => {
   assert.deepEqual(ciLegs().filter((id) => !ids.includes(id)), []);
   for (const d of declarations()) {
     assert.ok(Array.isArray(d.exec) && Array.isArray(d.env), `${d.id} (${d.file}) declares exec and env lists`);
+    if (d.id !== RUNNER) assert.ok(Array.isArray(d.tools), `${d.id} (${d.file}) declares the tools its model may be offered`);
     assert.ok(typeof d.why === "string" && d.why.length > 0, `${d.id} (${d.file}) says why it starts what it does`);
   }
 });

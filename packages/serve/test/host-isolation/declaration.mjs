@@ -8,6 +8,8 @@
 // registry.test.mjs holds each equal to the code's value, so a bump without a new check fails.
 // `exec`: the binaries it may start, by name ("claude"), or by name and exact arguments ("opencode --version").
 // `env`: the variable names any of them may be given (a name ending in `*` admits the prefix).
+// `tools`: the tool names its model may be offered (a name ending in `*` admits the prefix): the run's own tools as the
+// harness names them, and any the harness adds itself. A tool the harness turns on by its own default is a finding.
 // The id "runner" declares what serve's runner itself starts whatever the harness (its probes of each pinned binary).
 import { globSync, readFileSync } from "node:fs";
 import { join } from "node:path";

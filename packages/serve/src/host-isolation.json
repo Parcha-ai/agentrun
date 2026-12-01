@@ -32,6 +32,11 @@
     },
     "why": "pi runs in the runner's own process: a run's tools are serve's, and pi starts nothing of its own.",
     "exec": [],
-    "env": []
+    "env": [],
+    "tools": [
+      "codemode",
+      "read",
+      "write"
+    ]
   }
 }

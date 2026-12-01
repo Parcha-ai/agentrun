@@ -15,14 +15,14 @@ hostIsolationSuite({
   harness: "goose",
   skip: needsGoose,
   definition: { harness: "goose", model: `anthropic/${MODEL}` },
-  env: (model) => ({ ANTHROPIC_API_KEY: "not-a-secret", ANTHROPIC_BASE_URL: model.url, AGENT_MODEL: `anthropic/${MODEL}` }),
+  env: (model) => ({ ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: model.url, AGENT_MODEL: `anthropic/${MODEL}` }),
   prepare: ({ lay }) => installGoose(lay.data),
   control: async ({ lay, model }) => {
     const cwd = join(lay.root, "control", "work");
     mkdirSync(cwd, { recursive: true });
     lay.plants.push(...plantAt(cwd, projectPlants(lay.mark, "control")));
     await runToEnd(process.env.AGENTRUN_TEST_GOOSE, ["run", "--with-builtin", "developer", "-t", "TURN-2: carry on."], {
-      cwd, env: { ...process.env, GOOSE_PROVIDER: "anthropic", GOOSE_MODEL: MODEL, ANTHROPIC_HOST: model.url, ANTHROPIC_API_KEY: "not-a-secret", GOOSE_DISABLE_KEYRING: "1" }, ms: 90_000,
+      cwd, env: { ...process.env, GOOSE_PROVIDER: "anthropic", GOOSE_MODEL: MODEL, ANTHROPIC_HOST: model.url, ANTHROPIC_API_KEY: "fake-test-key", GOOSE_DISABLE_KEYRING: "1" }, ms: 90_000,
     });
   },
 });

@@ -3,7 +3,7 @@
     "pin": {
       "packages/run-adapters-acp/src/pinned-binary.ts#GOOSE_PIN.version": "1.59.2"
     },
-    "why": "The run's Goose ACP server under setpriv, on the environment the ACP adapter builds; git held to its own folder (GIT_CEILING_DIRECTORIES, harness.ts), and its egress through serve's refusing proxy, loopback excepted (harness-egress.ts).",
+    "why": "The run's Goose ACP server under setpriv, on the environment the ACP adapter builds; git held to its own folder (GIT_CEILING_DIRECTORIES, harness.ts), and its egress through serve's refusing proxy, loopback excepted (harness-egress.ts). The model is offered the run's tools as the agentrun extension's (agentrun__<tool>) and Goose's own load_skill, which reads a skill and starts nothing; every other extension, built-in or platform, is off in the recipe (recipes/bundled/goose.json), so one a pin bump turns on by its own default is a tools finding.",
     "exec": [
       "setpriv",
       "goose"
@@ -27,13 +27,17 @@
       "http_proxy",
       "NO_PROXY",
       "no_proxy"
+    ],
+    "tools": [
+      "agentrun__*",
+      "load_skill"
     ]
   },
   "cursor": {
     "pin": {
       "packages/run-adapters-acp/src/pinned-binary.ts#CURSOR_PIN.version": "2026.11.13-eacade1"
     },
-    "why": "The run's Cursor CLI over ACP under setpriv. Its model is Cursor's own service on the owner's key, so no loopback model can drive it: its suite is skipped, saying so.",
+    "why": "The run's Cursor CLI over ACP under setpriv. Its model is Cursor's own service on the owner's key, so no loopback model drives it, and its agent runs shell and file tools of its own on the host: its suite is a refusal suite (refusal.mjs), which holds that a server that serves others never starts it. It declares no tools, as none of its runs is driven here.",
     "exec": [
       "setpriv",
       "cursor-agent"
@@ -55,13 +59,14 @@
       "http_proxy",
       "NO_PROXY",
       "no_proxy"
-    ]
+    ],
+    "tools": []
   },
   "antigravity": {
     "pin": {
       "packages/run-adapters-acp/recipes/bundled/antigravity.json#/release/version": "1.5.14"
     },
-    "why": "The bundled recipe's agy CLI over ACP under setpriv. Its model is Google's service on the owner's key, so no loopback model can drive it: its suite is skipped, saying so.",
+    "why": "The bundled recipe's agy CLI over ACP under setpriv. Its model is Google's service on the owner's key, so no loopback model drives it, and its agent runs shell and file tools of its own on the host: its suite is a refusal suite (refusal.mjs), which holds that a server that serves others never starts it. It declares no tools, as none of its runs is driven here.",
     "exec": [
       "setpriv",
       "antigravity"
@@ -85,6 +90,7 @@
       "http_proxy",
       "NO_PROXY",
       "no_proxy"
-    ]
+    ],
+    "tools": []
   }
 }

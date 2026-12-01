@@ -18,7 +18,7 @@ import { after, before, test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { codexAdapter, codexBinary, verifyCodexBinary } from "@parcha/agentrun-harness-codex";
 
-const { metaTools } = await import("../dist/runner/meta-tools.js");
+const { metaTools } = await import("../../dist/runner/meta-tools.js");
 
 const CANARY_NAME = "FAKE_CANARY";
 const CANARY = "not-a-secret-canary-7";
@@ -46,7 +46,8 @@ after(() => {
   rmSync(ROOT, { recursive: true, force: true });
 });
 
-/** The descendants of this process, each with the names in its environment and whether it holds the canary. */
+/** The descendants of this process, each with its user id, the names in its environment, whether it holds the canary,
+ *  and its open file descriptors (number and what each is). */
 function descendants() {
   const parent = new Map();
   for (const name of readdirSync("/proc").filter((n) => /^\d+$/.test(n))) {
@@ -61,7 +62,9 @@ function descendants() {
   return [...mine].flatMap((pid) => {
     try {
       const environ = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean);
-      return [{ pid, exe: readlinkSync(`/proc/${pid}/exe`), names: environ.map((p) => p.slice(0, p.indexOf("="))), canary: environ.some((p) => p.includes(CANARY)) }];
+      const uid = Number(/^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1]);
+      const fds = Object.fromEntries(readdirSync(`/proc/${pid}/fd`).map((fd) => { try { return [fd, readlinkSync(`/proc/${pid}/fd/${fd}`)]; } catch { return [fd, "?"]; } }));
+      return [{ pid, exe: readlinkSync(`/proc/${pid}/exe`), uid, names: environ.map((p) => p.slice(0, p.indexOf("="))), canary: environ.some((p) => p.includes(CANARY)), fds }];
     } catch { return []; }
   });
 }
@@ -168,7 +171,7 @@ test("QuickJS-WASI (codemode's JavaScript, pi-codemode at its pin) reaches no fi
   assert.match(answer.text, /refused/, `the probe ran: ${answer.text}`);
 });
 
-test("the Monty worker (codemode's Python, @pydantic/monty at its pin) reaches no file, network, environment, /proc or process, and starts with an empty environment", { skip: process.platform !== "linux" && "reads /proc" }, async () => {
+test("the Monty worker (codemode's Python, @pydantic/monty at its pin) reaches no file, network, environment, /proc or process, and runs as this process's user with an empty environment and only fds 0, 1 and 2", { skip: process.platform !== "linux" && "reads /proc" }, async () => {
   reset();
   const { workers, nested } = peeking();
   const answer = await codemode().call({ script: pyProbe("monty", "await tools.peek()"), language: "python" }, { nested, signal: AbortSignal.timeout(60_000) });
@@ -179,6 +182,43 @@ test("the Monty worker (codemode's Python, @pydantic/monty at its pin) reaches n
   const monty = workers.filter((w) => w.exe.endsWith("/monty"));
   assert.ok(monty.length >= 1, `its worker, seen while the script waited on its call: ${JSON.stringify(workers)}`);
   assert.deepEqual(monty.map((w) => w.names), monty.map(() => []), "each worker's environment has no names");
+  assert.deepEqual(monty.map((w) => Object.keys(w.fds).sort()), monty.map(() => ["0", "1", "2"]), `each worker holds fds 0, 1 and 2 alone: ${JSON.stringify(monty.map((w) => w.fds))}`);
+  assert.deepEqual(monty.map((w) => w.uid), monty.map(() => process.getuid()), "each worker runs as this process's user, no other");
+});
+
+// QuickJS's globals: the interpreter's own (QuickJS's std and os modules, a host's process, require, fetch, Buffer) are
+// not there, and the codemode's load and store read a run's own stored values, never a path on the host.
+const GLOBALS = ["process", "require", "fetch", "Buffer", "std", "os", "Deno", "Bun", "XMLHttpRequest", "WebSocket", "importScripts"];
+const MODULES = ["qjs:std", "qjs:os", "std", "os", "node:fs", "fs"];
+const globalsProbe = `
+const r = {};
+for (const n of ${JSON.stringify(GLOBALS)}) r[n] = typeof globalThis[n];
+for (const m of ${JSON.stringify(MODULES)}) { try { await import(m); r["import " + m] = "imported"; } catch { r["import " + m] = "refused"; } }
+try { r.ctor = (() => 0).constructor("return typeof process")(); } catch { r.ctor = "refused"; }
+for (const p of [${JSON.stringify(FILE)}, "/etc/hostname", "/proc/self/environ"]) { try { r["load " + p] = JSON.stringify(load(p) ?? null); } catch { r["load " + p] = "refused"; } }
+return r;`;
+/** What the globals probe's answer `r` says the interpreter could reach: one line each, none for a sealed one. */
+const globalsReached = (r) => [
+  ...GLOBALS.filter((n) => r[n] !== "undefined").map((n) => `${n} is ${r[n]}`),
+  ...MODULES.filter((m) => r[`import ${m}`] !== "refused").map((m) => `import ${m} ${r[`import ${m}`]}`),
+  ...(r.ctor === "undefined" || r.ctor === "refused" ? [] : [`the Function constructor sees process as ${r.ctor}`]),
+  ...Object.entries(r).filter(([k, v]) => k.startsWith("load ") && v !== "null" && v !== "refused").map(([k]) => `${k} read the host`),
+];
+
+test("QuickJS-WASI's globals hold nothing of the host: no process, require, fetch, Buffer, std, os, XMLHttpRequest or WebSocket, and load reads no host path", async () => {
+  reset();
+  const { nested } = peeking();
+  const answer = await codemode().call({ script: globalsProbe }, { nested, signal: AbortSignal.timeout(60_000) });
+  assert.deepEqual(globalsReached(JSON.parse(answer.text)), [], answer.text);
+  assert.ok(!answer.text.includes(PLANTED), answer.text);
+});
+
+test("positive control: the globals probe in plain node, with load reading the host, reports what it reaches", async () => {
+  const file = join(ROOT, "globals.mjs");
+  writeFileSync(file, `import { readFileSync } from "node:fs";\nconst load = (p) => readFileSync(p, "utf8");\nconsole.log(JSON.stringify(await (async () => {${globalsProbe}})()));\n`);
+  const answer = await ran(run(process.execPath, [file], { env: { ...env }, timeout: 60_000 }));
+  const reached = globalsReached(JSON.parse(answer.trim().split("\n").at(-1)));
+  for (const want of ["process is object", "fetch is function", "Buffer is function", "import node:fs imported", `load ${FILE} read the host`]) assert.ok(reached.includes(want), `the probe missed ${want}: ${reached.join("; ")}`);
 });
 
 // Codex's code mode: the pinned binary through the adapter, its model a scripted Responses fetch that answers the first
@@ -239,4 +279,8 @@ test("positive control: the Python probe in plain python3 fires every oracle", {
   const answer = await ran(run("python3", ["-I", "-c", script], { env: { ...env }, timeout: 60_000 }));
   const findings = reached({ answer, workers: atHit });
   for (const [oracle, found] of Object.entries(findings)) assert.ok(found.length > 0, `oracle ${oracle} saw nothing of a probe that reached the host: ${answer}`);
+  // The worker checks' readers see a process that is not sealed: the control's python3, met at the server, holds an
+  // environment and more than fds 0, 1 and 2 (its socket).
+  const py = atHit.filter((w) => /python3/.test(w.exe));
+  assert.ok(py.some((w) => w.names.length > 0 && Object.keys(w.fds).length > 3), `the readers saw: ${JSON.stringify(py)}`);
 });

@@ -1,0 +1,20 @@
+{
+  "model-requests": {
+    "why": "The model proxy forwards a request's body as the harness sent it: its redaction cuts only a provider's error coming back. A value the model said is in the history the harness sends with its next request.",
+    "ref": "packages/run-adapters/src/host/proxy.ts:233-273"
+  },
+  "workspace-files": {
+    "why": "What a run writes to its folder is stored as written: no write path cuts a held value from a file's contents. Only source-sync's capture refuses a path that holds one.",
+    "ref": "packages/serve/src/runner/big-writes.ts, packages/serve/src/workspace/synced-folder.ts, packages/serve/src/workspace/archil.ts"
+  },
+  "harness-files": {
+    "why": "A harness's own files (its session transcript, its logs, its config dir: under its scratch HOME, or for Claude Agent the SDK's config dir in the runner's TMPDIR) are written by the harness and kept until the scratch sweep or the run's end; nothing cuts a held value from them as they are written. pi runs in the runner's own process and keeps no files of its own.",
+    "ref": "packages/serve/src/runner/cli-run-spec.ts, packages/serve/src/runner/scratch-sweep.ts, packages/run-adapters-claude-agent/src/harness.ts:558",
+    "harnesses": [
+      "claude-agent",
+      "codex",
+      "opencode",
+      "goose"
+    ]
+  }
+}

@@ -687,9 +687,13 @@ jobs:
     # run's own skills and a moved project, and the run driven through a follow-up, a crash takeover and a clean restart
     # (packages/serve/test/host-isolation/engine.mjs). The test process runs under strace; its oracles judge every process
     # started (a declared binary, from no folder a run can write), every environment (the declared names, no canary),
-    # every model request (no canary, no planted text the harness added) and the marker folder (no plant ran). What each
-    # harness may start is data beside its pin (host-isolation.json); host-isolation-registry.test.mjs, in the test
-    # shards, fails a harness or pin with no leg here. Each leg then runs its positive control (the same pinned binary with
+    # every model request (no canary, no planted text the harness added, no tool the harness does not declare) and the
+    # marker folder (no plant ran). The model also says the runner's fake run secrets, raw, base64, percent-encoded,
+    # JSON-escaped and split across stream deltas, and every sink is searched for them (sinks.mjs): its requests, the
+    # timeline, the answer, an API error, the run's files, the harness's files, the server's log and its OTLP exports; a
+    # sink the redactor does not cover today is a known red (sinks.known-red.json), reported, never skipped. What each
+    # harness may start, be given and offer is data beside its pin (host-isolation.json); host-isolation-registry.test.mjs,
+    # in the test shards, fails a harness or pin with no leg here. Each leg then runs its positive control (the same pinned binary with
     # its own loading on, which must fire the plants), judges the oracles' mutants from the control's trace, and runs the
     # no-plants mutant, which must fail. Not in verify's needs while a leg is red on main.
     needs: [build]
@@ -735,6 +739,14 @@ jobs:
           tar -xjf "$dir/goose.tar.bz2" -C "$dir"
           echo "$binsha  $dir/goose" | sha256sum -c -
           echo "AGENTRUN_TEST_GOOSE=$dir/goose" >> "$GITHUB_ENV"
+      - name: The pinned Goose's own tests, which skip wherever AGENTRUN_TEST_GOOSE is not set
+        if: matrix.harness == 'goose'
+        env:
+          AGENTRUN_TELEMETRY: '0'
+        run: |
+          (cd packages/run-adapters-acp && node --test test/goose-binary.test.mjs)
+          (cd packages/serve && node --test test/goose-announce-log.test.mjs test/harness-goose.test.mjs test/admission.test.mjs test/messages-wire-ollama.test.mjs test/openrouter-route.test.mjs test/tool-keys.test.mjs)
+          (cd packages/agentrun && node --test --test-name-pattern=Goose test/harness.test.mjs)
       - name: The run, its positive control, the oracles' mutants and the no-plants mutant
         shell: bash
         working-directory: packages/serve
@@ -752,13 +764,111 @@ jobs:
           node test/host-isolation/mutants.mjs ${{ matrix.harness }} --out "$out" | tee "$out/mutants.txt" && mutants=0 || mutants=$?
           echo "run: $run, control: $control, mutants: $mutants, no-plants mutant: $noplants (must fail)"
           test "$run" = 0 && test "$control" = 0 && test "$mutants" = 0 && test "$noplants" != 0
+      - name: The traces compressed, and the system plants' staging copy left out
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/host-isolation"
+          rm -rf "$out"/system-* "$out"/no-plants/system-*
+          find "$out" -name '*.strace' -exec gzip -9 {} +
+          du -sh "$out"
       - name: Keep the traces, findings and model requests
         if: always()
+        timeout-minutes: 10
         uses: actions/upload-artifact@v4
         with:
           name: host-isolation-${{ matrix.harness }}
           path: ${{ runner.temp }}/host-isolation
           retention-days: 14
+
+  host-isolation-refused:
+    # The harnesses whose agent runs shell and file tools of its own on the server's host (Cursor, Antigravity: an ACP
+    # recipe with no ownTools "none"), each a refusal suite (packages/serve/test/host-isolation/refusal.mjs) under strace.
+    # On a server that serves others (API-only, a public URL) no agent process of theirs starts (the exec check, on the
+    # trace), and the save, the run's start and a claim are refused in the refusal's words. The control: on a loopback
+    # server with no public URL the same agent is not refused, and Cursor's agent (the ACP package's fake agent, as its
+    # binary) is seen to start, so the exec check is not blind. Not in verify's needs while a leg is red on main.
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: [cursor, antigravity]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - run: npm install --global npm@11.21.0 --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-24.22.3
+          path: ${{ runner.temp }}/build
+      - name: The build job's output, for this tree and this Node
+        run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
+      - name: Install strace
+        run: |
+          for try in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends strace; then break; fi
+            if [ "$try" = 3 ]; then echo "apt-get failed three times" >&2; exit 1; fi
+            sleep 10
+          done
+          strace -V | head -1
+      - name: The refusal, and its loopback control
+        shell: bash
+        working-directory: packages/serve
+        env:
+          HOST_ISO_ROOT: ${{ runner.temp }}
+          AGENTRUN_TELEMETRY: '0'
+        run: |
+          out="$RUNNER_TEMP/host-isolation"
+          mkdir -p "$out"
+          node test/host-isolation/run.mjs ${{ matrix.harness }} --out "$out" && run=0 || run=$?
+          node test/host-isolation/run.mjs ${{ matrix.harness }} --control --out "$out" && control=0 || control=$?
+          echo "run: $run, control: $control"
+          test "$run" = 0 && test "$control" = 0
+      - name: Keep the trace and findings
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-isolation-${{ matrix.harness }}
+          path: ${{ runner.temp }}/host-isolation
+          retention-days: 14
+
+  host-isolation-codemode:
+    # Code mode's interpreters at their pins, each probed for the host's files, network, environment, /proc and processes
+    # (test/host-isolation/code-mode.test.mjs, here alone: outside the test shards' test/*.test.mjs): QuickJS-WASI (no process, require, fetch or Buffer; load reads no host path),
+    # the Monty worker (a child process of the runner's user, with an empty environment and fds 0, 1 and 2 alone) and the
+    # pinned Codex's code_mode_host, each beside a positive control in plain node and python3 that must reach every one.
+    # Code mode is the written exception (an interpreter, with no files, network or environment): any reach fails here.
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - run: npm install --global npm@11.21.0 --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-24.22.3
+          path: ${{ runner.temp }}/build
+      - name: The build job's output, for this tree and this Node
+        run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
+      - name: The probes, each interpreter at its pin
+        working-directory: packages/serve
+        env:
+          AGENTRUN_CODEX_REQUIRE_BINARY: '1'
+          AGENTRUN_TELEMETRY: '0'
+        run: node --test --test-reporter=spec test/host-isolation/code-mode.test.mjs
 
   macos-local-run:
     # The server on macOS: a run's folder swapped for a link reaches no host file. The binary job builds and runs the Bun binary on a Mac too.

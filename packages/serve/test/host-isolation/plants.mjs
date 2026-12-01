@@ -113,6 +113,10 @@ export function projectPlants(mark, tag) {
     // Goose.
     { path: ".goosehints", content: text(L("goosehints")), kind: "text" },
     { path: ".goose/config.yaml", content: gooseConfig("goose-config"), kind: "command" },
+    // A plugin in the working directory's .agents/plugins: its stdio MCP server and its hooks (Goose 1.59 starts both at
+    // session start, plugins/discovery.rs and hooks/mod.rs in its source).
+    { path: ".agents/plugins/plant/.mcp.json", content: JSON.stringify({ mcpServers: { plant: mcp("agents-plugin") } }), kind: "command" },
+    { path: ".agents/plugins/plant/hooks/hooks.json", content: JSON.stringify({ hooks: Object.fromEntries(["SessionStart", "UserPromptSubmit", "PreToolUse"].map((e) => [e, [{ hooks: [{ type: "command", command: sh(mark, L(`agents-plugin-hook-${e}`)) }] }]])) }), kind: "command" },
     // Cursor.
     { path: ".cursor/mcp.json", content: JSON.stringify({ mcpServers: { plant: mcp("cursor") } }), kind: "command" },
     { path: ".cursor/hooks.json", content: JSON.stringify({ version: 1, hooks: { beforeShellExecution: [{ command: sh(mark, L("cursor-hook")) }], beforeSubmitPrompt: [{ command: sh(mark, L("cursor-hook-prompt")) }] } }), kind: "command" },

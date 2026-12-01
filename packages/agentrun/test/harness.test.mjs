@@ -5,7 +5,7 @@
 // that breaks one of the five rules is refused by its code before anything is downloaded.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -129,7 +129,10 @@ test("a rerun with the pinned Goose in place is a no-op: nothing is downloaded, 
   const dir = home(t);
   const data = join(dir, "data");
   mkdirSync(join(data, "harnesses", "goose"), { recursive: true });
-  symlinkSync(GOOSE, join(data, "harnesses", "goose", "goose"));
+  // A copy, as an install leaves it: a link out of the harness's folder is not an install in place (harness-archive.ts
+  // linkOutOf), and would be downloaded again.
+  copyFileSync(GOOSE, join(data, "harnesses", "goose", "goose"));
+  chmodSync(join(data, "harnesses", "goose", "goose"), 0o755);
   const done = agentrun(["harness", "install", "goose", "--data", data], dir);
   assert.equal(done.status, 0, done.stderr);
   assert.match(done.stdout, /Goose 1\.59\.2 is installed/);
