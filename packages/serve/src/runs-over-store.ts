@@ -19,7 +19,7 @@ import type { Revision } from "./agent-rows.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
-import { capOfBody, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { capOfBody, type KnownProviders, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { heldRefused, holdOf } from "./computer-held.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
@@ -342,12 +342,12 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
 
 /** Raises the budgets of a run started with them (PATCH /runs/{run_id} `limits`, raisedLimits): each figure only rises,
  *  and the cap rises to their new sum, as raiseCap raises it, the budgets on its raise row. A run started without budgets
- *  gains none. */
-export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
+ *  gains none. `known`: the providers an allowance may name. */
+export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }, known: KnownProviders): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   if (moment.limits === undefined) throw invalid([{ field: "limits", reason: "not_allowed", message: "This run was started without budgets: a raise names none.", fix: moment.maxCostUsd === undefined ? "Remove limits." : "Send max_cost_usd alone, the cap to raise." }]);
-  const raised = raisedLimits(moment.limits, body);
+  const raised = raisedLimits(moment.limits, body, known);
   if ("issues" in raised) throw invalid(raised.issues);
   return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits)), capUsd: raised.capUsd, limits: raised.limits };
 }

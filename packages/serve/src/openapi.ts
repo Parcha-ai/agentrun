@@ -1556,7 +1556,7 @@ const RUN_LIMITS_FIGURES = {
 const RUN_LIMITS_ALLOWANCE = {
   type: "object", additionalProperties: false, required: ["provider", "usd"],
   properties: {
-    provider: { type: "string", minLength: 1, description: "The provider whose charges it pays, as this server names it (a computer's provider, a model's provider, a paid tool's charger). Any name: none is checked against the price list." },
+    provider: { type: "string", minLength: 1, description: "The provider whose charges it pays, named letter for letter as its charges name it: a computer or browser provider GET /v2/settings/prices lists, or a model provider whose key this server takes (anthropic, openai, particle, openrouter). Any other name, another case among them, is `422 not_an_option`." },
     usd: { type: "number", exclusiveMinimum: 0, description: "Its dollars, above 0." },
   },
 };
