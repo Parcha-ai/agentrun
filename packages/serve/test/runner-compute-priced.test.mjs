@@ -274,10 +274,8 @@ async function stretchRun(t, { where, capUsd }) {
         return;
       }
       // Under a cap, a second at a time: each stretch is cut to its budget's room and ticks where it ends, so the clock
-      // never runs past a tick before its booking and next hold land. The request answers once the cap paused the run,
-      // or once a stretch past the first is booked: the next hold then fits only beside this request's, and waits for it
-      // in the run's line.
-      await within(async () => (await interval())?.bookedMs > STRETCH_MS || paused.length > 0 || (clock.pass(1_000), false), 15_000);
+      // never runs past a tick before its booking and next hold land. The request answers once the cap paused the run.
+      await within(async () => paused.length > 0 || (clock.pass(1_000), false), 15_000);
     },
   });
   let runner;
@@ -327,22 +325,24 @@ for (const where of ["runner", "process"]) {
 
   // A stretch is $7.20 (300 s of 2 vCPUs at $0.01 and 4 GiB at $0.001): the first is held and booked under $10.
   if (where === "runner") {
-    test(`${on}: under a $10 cap the stretch after a whole one is cut to the room the cap has left and booked where it ends, the run within its cap`, { timeout: 120_000 }, async (t) => {
+    test(`${on}: under a $10 cap the stretch after a whole one is cut to the room the cap has left and booked where it ends, the next refused at once beside the request in flight, the run within its cap`, { timeout: 120_000 }, async (t) => {
       const { server, row, paused, interval } = await stretchRun(t, { where, capUsd: 10 });
-      // Its next second fits beside the model request in flight only once that request is booked: it waits for it in
-      // the run's line, then is held, and the run ends before it is out.
-      assert.equal(row.state, "ended", `the run ran: ${JSON.stringify(row)}`);
-      assert.deepEqual(paused, [], "nothing past the room was asked");
-      assert.ok(interval?.bookedMs > STRETCH_MS && interval.bookedMs < 2 * STRETCH_MS, `a whole stretch and one cut to the room booked: ${interval?.bookedMs} ms`);
+      // Its next second fits only once the model request in flight books: a computer's time never waits for it, so it is
+      // refused at once and the run paused. That request booked for less than it held, so at the next request the pause
+      // lands as none (the refused second would fit now), and the run ends.
+      assert.equal(paused.length, 1, `the cap paused the run once: ${JSON.stringify(paused)}`);
+      assert.equal(paused[0].code, "spend_cap_reached");
+      assert.equal(paused[0].forGood, false, "a raise lets it go on");
+      assert.equal(row.state, "ended", `the run ended once the request booked: ${JSON.stringify(row)}`);
       assert.ok(row.costUsd <= 10 + 1e-9, `within the cap: ${row.costUsd}`);
+      assert.ok(interval?.bookedMs > STRETCH_MS && interval.bookedMs < 2 * STRETCH_MS, `a whole stretch and one cut to the room booked: ${interval?.bookedMs} ms`);
       const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
       const holds = records.entries.filter((entry) => entry.kind === "runner.request" && entry.data?.tool === "compute" && entry.data.hold === true);
-      // Held at a whole stretch, then at one cut to whole seconds under the room ($0.024 a second), then within what the
-      // model request's booking left (a second, or the seconds its hold gave back, as the booking and the tick fall).
+      // Held at a whole stretch, then at one cut to whole seconds under the room ($0.024 a second), and no more.
       const held = holds.map((entry) => entry.data.heldUsd);
+      assert.equal(held.length, 2, JSON.stringify(held));
       assert.equal(held[0], 7.2, JSON.stringify(held));
-      assert.ok(held[1] > 0.024 && held[1] < 7.2 && Number.isInteger(Math.round(held[1] / 0.024 * 1e6) / 1e6), `the next cut to the room: ${JSON.stringify(held)}`);
-      assert.ok(held.slice(2).every((usd) => usd > 0 && usd < held[1]), `then within what is left: ${JSON.stringify(held)}`);
+      assert.ok(held[1] > 0.024 && held[1] < 7.2 && Number.isInteger(Math.round((held[1] / 0.024) * 1e6) / 1e6), `the next cut to the room: ${JSON.stringify(held)}`);
     });
     continue;
   }
