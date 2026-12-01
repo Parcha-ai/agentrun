@@ -1246,7 +1246,7 @@ nothing. A desktop, a phone, a paired computer and an agent's own computer are n
 
 **A phone's apps.** A phone has its stock apps. To give every phone more, the operator names APK files on the machine
 that drives the phones (the server's, or its runner's) in that machine's environment, each pinned by its sha256:
-`PHONE_HARNESS_APKS=/srv/apks/wikipedia.apk@sha256:<64 hex digits>`, a comma list. Only the operator sets it: no agent
+`PHONE_HARNESS_APKS=/opt/apks/wikipedia.apk@sha256:<64 hex digits>`, a comma list. Only the operator sets it: no agent
 setting, API or Settings page names an APK, and the server downloads nothing. Each phone installs them
 (`pm install -r`) before the agent starts on it. A file that is not there, or whose bytes are not its pin, refuses the
 claim in words before a phone is rented; a value that is not such a list refuses every phone, naming the entry.

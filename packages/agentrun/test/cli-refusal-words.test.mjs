@@ -137,13 +137,13 @@ async function forbidding(t, details) {
 }
 
 test("login with a key the server takes but that lacks the scopes its check needs (403): names those scopes from the server's answer, never the secret-store words; the key is never shown and nothing is written; exit 4", async (t) => {
-  const base = await forbidding(t, { reason: "scope_denied", required_scope: "experts:read or agentrun:deploy" });
+  const base = await forbidding(t, { reason: "scope_denied", required_scope: "runs:read or agentrun:deploy" });
   const key = keyOf();
   const { env } = scratch();
   const r = await login(env, base, key);
   assert.equal(r.code, 4, r.err);
   assert.match(r.err, /lacks the scope/, r.err);
-  assert.match(r.err, /experts:read/, r.err);
+  assert.match(r.err, /runs:read/, r.err);
   assert.match(r.err, /agentrun:deploy/, r.err);
   assert.doesNotMatch(r.err, /secret is saved|signed-in session in the console|can't write one/, r.err);
   assert.match(r.err, /nothing was written/, r.err);
@@ -153,7 +153,7 @@ test("login with a key the server takes but that lacks the scopes its check need
 
 test("login refused 403 with no scope named, or a scope that quotes the key: says the key is not allowed the check, names no scope it can't trust, never the secret-store words or the key; exit 4", async (t) => {
   const key = keyOf();
-  for (const details of [undefined, { reason: "workspace_denied" }, { reason: "scope_denied", required_scope: key }, { reason: "scope_denied", required_scope: `experts:read or ${key}` }, { reason: "scope_denied", required_scope: `experts:read, ${key.slice(4, 16)}` }, { reason: "scope_denied", required_scope: "experts:read\nThe key is fine" }]) {
+  for (const details of [undefined, { reason: "workspace_denied" }, { reason: "scope_denied", required_scope: key }, { reason: "scope_denied", required_scope: `runs:read or ${key}` }, { reason: "scope_denied", required_scope: `runs:read, ${key.slice(4, 16)}` }, { reason: "scope_denied", required_scope: "runs:read\nThe key is fine" }]) {
     const base = await forbidding(t, details);
     const { env } = scratch();
     const r = await login(env, base, key);
@@ -161,7 +161,7 @@ test("login refused 403 with no scope named, or a scope that quotes the key: say
     assert.equal(r.code, 4, `${what}: ${r.err}`);
     assert.match(r.err, /403 forbidden/, what);
     assert.match(r.err, /not allowed/, `${what}: ${r.err}`);
-    assert.doesNotMatch(r.err, /experts:read|The key is fine/, `${what}: ${r.err}`);
+    assert.doesNotMatch(r.err, /runs:read|The key is fine/, `${what}: ${r.err}`);
     assert.doesNotMatch(r.err, /secret is saved|signed-in session in the console|can't write one/, `${what}: ${r.err}`);
     assert.deepEqual(pieces(r.err, key), [], `${what}: no piece of the key`);
   }

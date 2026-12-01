@@ -4442,7 +4442,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "launchhook/1",
     },
   },
-  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts, GRE-4835).
+  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts).
   TimelinePage: {
     in_flight: {
       type: "array",

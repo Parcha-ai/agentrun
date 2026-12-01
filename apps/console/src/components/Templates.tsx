@@ -97,7 +97,7 @@ export function TemplateProvenance({ t }: { t: Pick<TemplateView, "source" | "sh
 const templateMatches = (query: string, t: TemplateView, line?: string) => matchesFilter(query, titleOf(t), t.name, t.id, t.description, line, t.publisher, t.category, t.tags.join(" "));
 
 /** The list, with the "Add from URL" box: a package on GitHub is read and shown whole (the install page) before it is
- *  stored. Its own page lists this server's templates, then the marketplace's others (GRE-4834), under one search; the
+ *  stored. Its own page lists this server's templates, then the marketplace's others, under one search; the
  *  API playground's lists this server's alone, the ones an apply takes. */
 function TemplateList({ v2, templates, failed, onRetry, go, playground, onRemoved }: { v2: Client; templates: TemplateView[]; failed?: Problem; onRetry?: () => void; go: (hash: string) => void; playground: boolean; onRemoved: () => void }) {
   const Heading = playground ? "h2" : "h1";

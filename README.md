@@ -682,7 +682,7 @@ The server counts itself anonymously (a random id, its version, its platform): n
 
 ## License and thanks
 
-Apache-2.0. Copyright 2026 Parcha Labs, Inc. Built by [Grep.ai](https://grep.ai).
+Apache-2.0. Copyright 2026 Parcha Labs, Inc. Built by the AgentRun team.
 
 AgentRun builds on [pi](https://github.com/earendil-works/pi) by Earendil Works (MIT), the agent loop and durable
 runtime under it; [Stagehand](https://github.com/browserbase/stagehand) and the

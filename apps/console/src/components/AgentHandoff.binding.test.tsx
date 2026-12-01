@@ -134,7 +134,7 @@ describe("rendered handoffs follow the loaded agent's execution binding", () => 
       else expect(prompt).toContain("flushLearning()");
     });
   }
-  it("AgentPage runs a managed agent from its run box: the bar has no Run hand-off, the box hands it over on its second line (GRE-4832)", async () => {
+  it("AgentPage runs a managed agent from its run box: the bar has no Run hand-off, the box hands it over on its second line", async () => {
     await mount(createElement(AgentPage, { v2: client(managed), agentId: managed.agent_id, go: write }));
     expect(host.querySelector('[aria-label="Run agent options"]')).toBeNull();
     const box = host.querySelector("[data-run-here]")!;

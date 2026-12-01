@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { MACHINE_PATH } from './machine-path.mjs';
 import { npmExecFile } from './npm-command.mjs';
 import { npmTree } from './pnpm-lock.mjs';
+import { publishedTextChecker } from './published-text.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const arguments_ = process.argv.slice(2);
@@ -202,7 +203,13 @@ const vendorCitations = [
     .map(file => ({ path: `packages/computer/${file}`, url: northflankPublic })),
 ];
 const findings = [], reviewed = [], files = [];
+// What published text never says (published-text.denylist), every exported file checked, its reviewed exceptions
+// (published-text.allowlist) recorded with their reasons.
+const publishedText = publishedTextChecker();
 function scan(path, content) {
+  const { blocked, allowed } = publishedText.check(path, content);
+  for (const finding of blocked) findings.push({ path, line: finding.line, rule: `published_text:${finding.rule}`, lineSha256: sha256(finding.text) });
+  for (const finding of allowed) reviewed.push({ path, line: finding.line, rule: `published_text:${finding.rule}`, lineSha256: sha256(finding.text), reason: finding.reason });
   const lines = content.split('\n');
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
@@ -233,7 +240,7 @@ async function collect(relative = '') {
     if (entry.isDirectory()) { await collect(path); continue; }
     if (!entry.isFile()) throw new Error(`Source export refuses special file: ${path}`);
     const ext = extension(path);
-    const isText = entry.name === '.gitignore' || textExtensions.has(ext) || allowedRootFiles.has(path) || /^packages\/(?:dsl|jev|pi-browser|import|web|serve|decisions|computer|client|run-adapters|run-adapters-claude-agent|run-adapters-codex|run-adapters-acp|agentrun|eve)\/(?:LICENSE|NOTICE)$/.test(path) || /^packages\/run-adapters\/vendor\/o200k\/(?:LICENSE|o200k_base\.tiktoken)$/.test(path) || path === 'packages/computer/daemon/go.mod' || path === 'packages/serve/runas/go.mod' || path === 'packages/computer/daemon-macos/NOTICE' || path === 'packages/serve/launcher/agentrun-serve' || path === 'packages/serve/docker/Dockerfile' || path === 'packages/computer/relays/cloudflare/Dockerfile' || /^packages\/computer\/test\/fixtures\/desktop(?:-xfwm4)?\/Dockerfile$/.test(path) || /^packages\/computer\/box\/(?:agentrun-archil|Dockerfile|build-daytona\.py|build-modal\.py)$/.test(path) || path === 'packages/computer/media/Dockerfile' || path === 'packages/computer/documents/Dockerfile' || path === '.dockerignore' || path === 'spec/lean/lean-toolchain' || path === '.github/CODEOWNERS' || path === 'python/agentrun/py.typed' || /^(?:python|connector)\/(?:LICENSE|NOTICE)$/.test(path);
+    const isText = entry.name === '.gitignore' || textExtensions.has(ext) || allowedRootFiles.has(path) || /^packages\/(?:dsl|jev|pi-browser|import|web|serve|decisions|computer|client|run-adapters|run-adapters-claude-agent|run-adapters-codex|run-adapters-acp|agentrun|eve)\/(?:LICENSE|NOTICE)$/.test(path) || /^packages\/run-adapters\/vendor\/o200k\/(?:LICENSE|o200k_base\.tiktoken)$/.test(path) || path === 'packages/computer/daemon/go.mod' || path === 'packages/serve/runas/go.mod' || path === 'packages/computer/daemon-macos/NOTICE' || path === 'packages/serve/launcher/agentrun-serve' || path === 'packages/serve/docker/Dockerfile' || path === 'packages/computer/relays/cloudflare/Dockerfile' || /^packages\/computer\/test\/fixtures\/desktop(?:-xfwm4)?\/Dockerfile$/.test(path) || /^packages\/computer\/box\/(?:agentrun-archil|Dockerfile|build-daytona\.py|build-modal\.py)$/.test(path) || path === 'packages/computer/media/Dockerfile' || path === 'packages/computer/documents/Dockerfile' || path === '.dockerignore' || path === 'spec/lean/lean-toolchain' || path === '.github/CODEOWNERS' || path === 'python/agentrun/py.typed' || /^(?:python|connector)\/(?:LICENSE|NOTICE)$/.test(path) || /^scripts\/published-text\.(?:deny|allow)list$/.test(path);
     if (!isText && !binaryExtensions.has(ext)) throw new Error(`Unreviewed source-export file type: ${path}`);
     const bytes = await readFile(join(root, path));
     if (ext === '.pdf' && !assetsLines.some(line => line.includes(`\`${path.split('/').at(-1)}\``) && line.includes(sha256(bytes)))) throw new Error(`Unreviewed PDF: ${path} is not in ASSETS.md with its SHA-256 ${sha256(bytes)} on its line`);

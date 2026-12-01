@@ -24,6 +24,8 @@ import pyte
 from websockets.sync.server import unix_serve
 
 ROOT = Path(__file__).resolve().parents[1]
+# The device login scopes servers granted before the runs:* rename, which the connector still takes.
+LEGACY_DEVICE_SCOPE = "research:read research:write"
 
 
 class TerminalProcess:
@@ -325,7 +327,7 @@ class DevicePeer(Peer):
             return 200, self.device_metadata if self.device_metadata is not None else {
                 "issuer": self.origin + "/project", "client_id": "device-test-client",
                 "device_authorization_endpoint": self.origin + "/oauth/device",
-                "token_endpoint": self.origin + "/oauth/token", "scope": "research:read research:write", "resource": "agentrun",
+                "token_endpoint": self.origin + "/oauth/token", "scope": "runs:read runs:write", "resource": "agentrun",
             }
         if path == "/oauth/device":
             return 200, self.device_response if self.device_response is not None else {
@@ -907,7 +909,7 @@ class CliProcessTests(unittest.TestCase):
         self.assertEqual(lines[0]["user_code"], "ABCD-EFGH")
         self.assertEqual(lines[-1]["status"], "connected")
         self.assertEqual(peer.requests[0][1:], ("/api/v2/control/auth/device", None, None))
-        self.assertEqual(peer.requests[1][2:], (None, {"client_id": "device-test-client", "scope": "research:read research:write", "audience": "agentrun"}))
+        self.assertEqual(peer.requests[1][2:], (None, {"client_id": "device-test-client", "scope": "runs:read runs:write", "audience": "agentrun"}))
         self.assertTrue(peer.request_headers[0]["User-Agent"].startswith("agentrun-cli/"))
         self.assertEqual(peer.requests[2][2:], (None, {"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                                                      "device_code": "SECRET-device-code", "client_id": "device-test-client", "audience": "agentrun"}))
@@ -918,6 +920,17 @@ class CliProcessTests(unittest.TestCase):
                 if file.is_file():
                     self.assertNotIn(value.encode(), file.read_bytes())
         self.assertEqual(json.loads((self.state_dir / "config.json").read_text())["credential"], "narrow-connector-test")
+
+    def test_device_auth_takes_the_scopes_servers_granted_before_the_rename(self):
+        # A server before the runs:* rename grants the legacy set: the login goes on, asking for the scopes it was given.
+        peer = self.device_peer()
+        peer.device_metadata = {**peer.respond("GET", "/api/v2/control/auth/device", None)[1], "scope": LEGACY_DEVICE_SCOPE}
+        selected = json.loads(self.cli("discover").stdout)["sessions"][0]
+        result = self.cli("connect", "--origin", peer.origin, "--workspace-id", "personal:test",
+                          "--device-auth", "--select", selected["id"], "--yes", "--no-start")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1])["status"], "connected")
+        self.assertEqual(peer.requests[1][2:], (None, {"client_id": "device-test-client", "scope": LEGACY_DEVICE_SCOPE, "audience": "agentrun"}))
 
     def test_device_auth_flushes_code_then_waits_through_pending_and_slow_down(self):
         # Same process/HTTP boundary; the provider gate catches instructions buffered until login has finished.
@@ -961,7 +974,12 @@ class CliProcessTests(unittest.TestCase):
                  {**metadata, "device_authorization_endpoint": peer.origin + "/oauth/device#fragment"},
                  {**metadata, "token_endpoint": peer.origin.replace("//", "//user:password@") + "/oauth/token"},
                  {**metadata, "issuer": peer.origin + "/project\n"},
-                 {**metadata, "scope": "research:read research:write offline_access"},
+                 {**metadata, "scope": "runs:read runs:write offline_access"},
+                 {**metadata, "scope": "runs:read"},
+                 {**metadata, "scope": "runs:read " + LEGACY_DEVICE_SCOPE.split()[1]},
+                 {**metadata, "scope": LEGACY_DEVICE_SCOPE + " runs:read runs:write"},
+                 {**metadata, "scope": "agentrun:deploy"},
+                 {**metadata, "scope": ""},
                  {**metadata, "verification_uri": "http://console.example.test/device"},
                  {**metadata, "verification_uri": "https://" + "user:secret@" + "console.example.test/device"},
                  {**metadata, "verification_uri": "https://console.example.test/device?redirect=evil"}]

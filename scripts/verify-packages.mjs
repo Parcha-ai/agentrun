@@ -10,6 +10,7 @@ import { constants, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { auditBlockers } from './audit-exceptions.mjs';
 import { MACHINE_PATH } from './machine-path.mjs';
+import { publishedTextChecker } from './published-text.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
 import { checkPiFamily, developedVersions, laggingWorkspaces, listCopies } from './consumer-pi.mjs';
 import { importsOf } from './package-imports.mjs';
@@ -44,6 +45,8 @@ async function run(command, args, cwd = root, allowFailure = false, commandEnv =
   }
 }
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
+// What published text never says, read once (published-text.mjs).
+const publishedText = publishedTextChecker();
 const forbid = [
   // The one machine-path rule, shared with export-source.mjs (machine-path.mjs says what it takes and what it leaves).
   ['machine-specific path', MACHINE_PATH],
@@ -260,6 +263,10 @@ try {
       const scanned = (allowedEndpoints[directory] ?? []).reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
       const scannedDecoded = scanned.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
       for (const [kind, pattern] of forbid) assert.ok(!pattern.test(scanned) && !pattern.test(scannedDecoded), `${kind} found in ${manifest.name}/${name}; content omitted`);
+      // What published text never says (published-text.denylist): a packed file is checked under its repository path, where
+      // its reviewed exceptions (published-text.allowlist) are named; a built file has none.
+      const blocked = publishedText.check(`packages/${directory}/${name.slice('package/'.length)}`, content).blocked;
+      assert.deepEqual(blocked.map(finding => `${finding.rule} at line ${finding.line}`), [], `published-text rule found in ${manifest.name}/${name} (scripts/published-text.denylist); content omitted`);
       if (name.endsWith('.js') || name.endsWith('.mjs') || name.endsWith('.d.ts')) {
         const imports = importsOf(content);
         for (const dependency of imports) {
