@@ -633,6 +633,105 @@ export interface ModelProxyHooks {
   note?(model: string, request?: NoteRequest): string | undefined;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
+  /** The host's cut of what a request carries (ModelPort.cutRequest): every string of the body its policy shaped (each
+   *  value, each object's name, and a number's digits) passes through it before anything reads the body (cutBody), so
+   *  the provider is sent, and the request is measured, counted and booked on, the cut body alone. A cut that throws
+   *  refuses the request unsent: a body is never sent uncut. Absent: the body goes as its policy shaped it. */
+  cutRequest?(text: string): string;
+}
+
+/** The text block an image whose data holds a value the cut changes is sent as, in its place; a document's, a file's
+ *  and an audio clip's, each named for what it was; and the one a turn whose every block was dropped keeps (blockOf). */
+export const IMAGE_REMOVED = "[an image was removed here: it held a secret the runner holds]";
+export const DOCUMENT_REMOVED = "[a document was removed here: it held a secret the runner holds]";
+export const FILE_REMOVED = "[a file was removed here: it held a secret the runner holds]";
+export const AUDIO_REMOVED = "[an audio clip was removed here: it held a secret the runner holds]";
+export const THINKING_REMOVED = "[a thinking block was removed here: it held a secret the runner holds]";
+
+/** What cutBody sends for a content block it reads whole (`block` as it came, `walked` each of its strings cut), or
+ *  undefined for any other object, which is sent as walked:
+ *  - an image, a document, a file or an audio clip whose base64 the cut changes (Messages' `source.data`; Responses'
+ *    `input_image` data URL and `input_file` `file_data`; Chat Completions' `image_url.url`, `file.file_data` and
+ *    `input_audio.data`): a text block in its place, named for what it was, since "[redacted]" inside base64 is no
+ *    image or file and its conversation fails at every later turn;
+ *  - a thinking block (Messages' `thinking` with its `signature`) whose text or signature the cut changes, a
+ *    `redacted_thinking` block whose data it changes, or a reasoning item (Responses' `reasoning`) whose summary,
+ *    content or encrypted content it changes: DROPPED whole, since none may change under the signature it was signed
+ *    with. A turn left with no block keeps THINKING_REMOVED (cutBody), as no API takes an empty content array.
+ *  A block whose data or text the cut keeps is sent as it came. */
+function blockOf(block: Record<string, unknown>, walked: Record<string, unknown>): unknown {
+  const changed = (path: string[]): boolean => {
+    let a: unknown = block;
+    let b: unknown = walked;
+    for (const key of path) {
+      a = (a as Record<string, unknown> | undefined)?.[key];
+      b = (b as Record<string, unknown> | undefined)?.[key];
+    }
+    return typeof a === "string" && a !== b;
+  };
+  switch (block.type) {
+    case "image":
+      return changed(["source", "data"]) ? { type: "text", text: IMAGE_REMOVED } : undefined;
+    case "document":
+      return changed(["source", "data"]) ? { type: "text", text: DOCUMENT_REMOVED } : undefined;
+    case "input_image":
+      return changed(["image_url"]) ? { type: "input_text", text: IMAGE_REMOVED } : undefined;
+    case "input_file":
+      return changed(["file_data"]) ? { type: "input_text", text: FILE_REMOVED } : undefined;
+    case "image_url":
+      return changed(["image_url", "url"]) ? { type: "text", text: IMAGE_REMOVED } : undefined;
+    case "file":
+      return changed(["file", "file_data"]) ? { type: "text", text: FILE_REMOVED } : undefined;
+    case "input_audio":
+      return changed(["input_audio", "data"]) ? { type: "text", text: AUDIO_REMOVED } : undefined;
+    case "thinking":
+      return typeof block.signature === "string" && (changed(["thinking"]) || changed(["signature"])) ? DROPPED : undefined;
+    case "redacted_thinking":
+      return changed(["data"]) ? DROPPED : undefined;
+    case "reasoning":
+      return JSON.stringify(block.summary) !== JSON.stringify(walked.summary) || JSON.stringify(block.content) !== JSON.stringify(walked.content) || changed(["encrypted_content"]) ? DROPPED : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** A block cutBody leaves out of the array it stood in (blockOf). */
+const DROPPED = Symbol("dropped");
+
+/** `body` with every string in it given to `cut` and sent as it returns it: each value, and each object's name (two
+ *  names cut to one are both kept, the later ones numbered " (2)", " (3)"). A number whose digits `cut` changes is sent
+ *  as REDACTED, a string (a held value of digits alone, written as a JSON number). A content block that cannot be sent
+ *  cut (an image's base64, a thinking block's signed text) is sent in another form, or left out (blockOf); a `content`
+ *  array left with no block that had some keeps one text block, THINKING_REMOVED. A tool call's arguments (`tool_use`,
+ *  `server_tool_use` and `mcp_tool_use` blocks' `input`) are never read as blocks. Everything else is as it was. */
+export function cutBody(body: unknown, cut: (text: string) => string): unknown {
+  // `args`: inside a tool call's arguments (a `tool_use` block's `input`), which are the model's own data, not content
+  // blocks: an argument shaped like one keeps its shape, and only its strings are cut.
+  const walk = (one: unknown, args: boolean): unknown => {
+    if (typeof one === "string") return cut(one);
+    if (typeof one === "number") {
+      const digits = String(one);
+      return cut(digits) === digits ? one : REDACTED;
+    }
+    if (Array.isArray(one)) return one.map((item) => walk(item, args)).filter((item) => item !== DROPPED);
+    if (one === null || typeof one !== "object") return one;
+    const type = (one as Record<string, unknown>).type;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(one)) {
+      const once = cut(key);
+      let name = once;
+      for (let n = 2; Object.hasOwn(out, name); n++) name = `${once} (${n})`;
+      const value = (one as Record<string, unknown>)[key];
+      let walked = walk(value, args || (key === "input" && typeof type === "string" && type.endsWith("tool_use")));
+      // Every block of a turn dropped (a thinking block alone): one text block, as no API takes an empty content array.
+      if (!args && key === "content" && Array.isArray(value) && value.length > 0 && Array.isArray(walked) && walked.length === 0) walked = [{ type: "text", text: THINKING_REMOVED }];
+      // Defined, not assigned: a name such as `__proto__` stays a name of the body's.
+      Object.defineProperty(out, name, { value: walked, enumerable: true, writable: true, configurable: true });
+    }
+    const block = !args && typeof type === "string" ? blockOf(one as Record<string, unknown>, out) : undefined;
+    return block === undefined ? out : block;
+  };
+  return walk(body, false);
 }
 
 export interface ModelProxyOptions {
@@ -1377,6 +1476,24 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     } catch (error) {
       const e = error as ProxyRefusal;
       return refuse(res, e instanceof ProxyRefusal ? e.status : 400, e instanceof ProxyRefusal ? e.message : "the body was refused", req);
+    }
+    // The body cut by the host (ModelProxyHooks.cutRequest) before anything reads it: what it is measured, counted, noted
+    // and booked on below is what is sent. A cut that fails refuses the request unsent, in words that carry none of it.
+    if (hooks.cutRequest) {
+      let heldHeader: string | undefined;
+      try {
+        body = cutBody(body, hooks.cutRequest) as Record<string, unknown>;
+        // A listed header the client sent (a version, an accept) is the client's text too. A header has no place to put
+        // "[redacted]" a provider reads, so one the cut changes refuses the request; its name alone is said.
+        heldHeader = Object.keys(headers).find((name) => name !== "content-type" && hooks.cutRequest!(headers[name]!) !== headers[name]);
+      } catch (error) {
+        say(`model proxy (${policy.id}): the host could not cut the request's body; it was not sent`, { error: String((error as Error)?.name ?? "Error") });
+        return refuse(res, refusedStatus, "refused before it was sent: the runner could not cut its secrets from the request", req);
+      }
+      if (heldHeader !== undefined) {
+        say(`model proxy (${policy.id}): the request's ${heldHeader} header holds a secret the runner holds; it was not sent`);
+        return refuse(res, refusedStatus, `refused before it was sent: the request's ${heldHeader} header holds a secret the runner holds`, req);
+      }
     }
     // The model this request is for, as the policy read it from the body it checked: the runner is asked about it, and
     // it is priced at its rate.

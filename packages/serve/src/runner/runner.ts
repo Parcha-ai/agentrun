@@ -31,7 +31,7 @@ import { Unanswered } from "../store/postgres/connection.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
 import { keptBy, readKept } from "../workspace/computer-kept.js";
-import { cutDeep, heldRedactor, processSecretRedactor, type Redact } from "./redact.js";
+import { cutDeep, heldRedactor, mustSeed, processSecretRedactor, type Redact } from "./redact.js";
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
@@ -1261,6 +1261,9 @@ export function startRunner(options: RunnerOptions): Runner {
       try {
         // A claim lost, or stopped by the runner's close, while it waited starts nothing: its process would take the run's
         // folders back from under whoever holds the run now. Its end is a stopped loop's, with nothing written.
+        // A runner that holds secrets its redactor cuts none of (each shorter than MIN_SECRET) runs no claim: refused for
+        // good, in words (redact.ts mustSeed). A claim's spec checks again once it has opened the claim's own (holdClaimed).
+        if (!(settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed))) mustSeed(redact);
         end = settled && (held.fence.lost || held.stopping || held.abort.signal.aborted || killed) ? { state: "interrupted" } : await loop.start(claim);
       } catch (error) {
         threw = true;
