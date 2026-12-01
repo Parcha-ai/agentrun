@@ -20,7 +20,7 @@ const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: 
 
 const host = await import("../dist/runner/run-child-host.js");
 const { Channel } = await import("../dist/runner/run-channel.js");
-const { heldRedactor } = await import("../dist/runner/redact.js");
+const { heldRedactor, keepText } = await import("../dist/runner/redact.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { runKey } = await import("../dist/workspace/paths.js");
@@ -84,7 +84,8 @@ async function heldRun(t) {
   let pieced = 0;
   const gate = { get size() { return slots.size; }, get busy() { return slots.busy; }, get waiting() { return slots.waiting; }, take: (signal) => { pieced += 1; return slots.take(signal); } };
   const bigs = runBigWrites({ gate, piece: PIECE });
-  const side = host.heldFor(deps, reads, heldRedactor((text) => text), () => {}, bigs);
+  // The runner's redactor knows its values, as a runner's always does: the claim holds the Archil keys it opens and mints.
+  const side = host.heldFor(deps, reads, heldRedactor(keepText), () => {}, bigs);
   const [runnerEnd, childEnd] = duplexPair();
   const runner = host.runChannel(runnerEnd, () => {}, saveSlots(4), { bigs, maxFrame: FRAME });
   runner.expose("held", (method, args) => side.held[method](...args));
