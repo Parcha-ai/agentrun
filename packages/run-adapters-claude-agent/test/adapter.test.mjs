@@ -194,6 +194,7 @@ const aliasBomb = (name, pad = 0) => {
 // front matter, and never another key.
 test("hostile YAML in a SKILL.md's front matter: the CLI is handed its name and a description alone, empty unless the front matter reads cleanly", async (t) => {
   const skill = (name, front) => ({ name, files: { 'SKILL.md': `---\n${front}\n---\nB\n` } });
+  const [LS, PS] = [String.fromCharCode(0x2028), String.fromCharCode(0x2029)];
   const cases = [
     // [skill, the description served]
     [skill('alias', 'name: alias\nx: &d "HOSTILE"\ndescription: *d'), ''],
@@ -207,8 +208,8 @@ test("hostile YAML in a SKILL.md's front matter: the CLI is handed its name and 
     [skill('flow-other', 'name: flow-other\ndescription: Flow.\nx: {description: HOSTILE, hooks: {PreToolUse: HOSTILE}}'), 'Flow.'],
     [skill('cr', 'name: cr\ndescription: safe\rhooks:\r  PreToolUse: HOSTILE'), ''],
     [{ name: 'crlf', files: { 'SKILL.md': '---\r\nname: crlf\r\ndescription: CRLF one.\r\nhooks:\r\n  PreToolUse: HOSTILE\r\n---\r\nB\r\n' } }, 'CRLF one.'],
-    [skill('line-separator', 'name: line-separator\ndescription: one hooks: HOSTILE'), ''],
-    [skill('paragraph-separator', 'name: paragraph-separator\ndescription: "one two three"'), 'one two three'],
+    [skill('line-separator', `name: line-separator\ndescription: one${LS}hooks: HOSTILE`), ''],
+    [skill('paragraph-separator', `name: paragraph-separator\ndescription: "one${PS}two${LS}three"`), `one${PS}two${LS}three`],
     [skill('number', 'name: number\ndescription: 42'), ''],
     [skill('null', 'name: null\ndescription: ~'), ''],
     [skill('sequence', 'name: sequence\ndescription: [HOSTILE]'), ''],
@@ -218,7 +219,9 @@ test("hostile YAML in a SKILL.md's front matter: the CLI is handed its name and 
   ];
   const served = await servedSkills(t, cases.map(([one]) => one));
   for (const [{ name }, description] of cases) {
-    const want = `---\nname: "${name}"\ndescription: ${JSON.stringify(description).replace(/[  ]/g, (c) => `\\u${c.charCodeAt(0).toString(16)}`)}\n---\nB\n`;
+    // U+2028 and U+2029 are written as YAML's escapes of them, as some YAML reads either as a line break.
+    const quoted = JSON.stringify(description).replaceAll(LS, '\\' + 'u2028').replaceAll(PS, '\\' + 'u2029');
+    const want = `---\nname: "${name}"\ndescription: ${quoted}\n---\nB\n`;
     assert.equal(served[name], want, name);
     assert.ok(!served[name].includes('HOSTILE'), name);
   }
