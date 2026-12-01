@@ -893,7 +893,7 @@ test('a pull request that moves the Python client\'s version is refused; one tha
   assert.equal(local().status, 0, local().stderr);
 }));
 
-test('the connector is held to the same two rules on its own line: its package, backend, tests and provenance are published, other files are not, and its development version starts the line', () => repo(async (root, git) => {
+test('the connector is held to the same two rules on its own line: its package, backend, tests and provenance are published, other files are not, its development version is never stale, and it starts the line', () => repo(async (root, git) => {
   await withVersion(root, git);
   const setConnector = async (version) => writeFile(join(root, 'connector/pyproject.toml'), `[project]\nname = "parcha-agentrun-connector"\nversion = "${version}"\n`);
   await mkdir(join(root, 'connector/src/agentrun_connector'), { recursive: true });
@@ -905,14 +905,26 @@ test('the connector is held to the same two rules on its own line: its package, 
   const started = (await git('rev-parse', 'HEAD')).stdout.trim();
   await git('tag', 'v0.1.0-beta.13');
   await writeFile(join(root, 'connector/src/agentrun_connector/cli.py'), 'START = 2\n');
-  assert.equal(await stalePython(root, started, 'connector'), true, 'its package changed since the release and its version did not');
+  assert.equal(await stalePython(root, started, 'connector'), false, 'its package changed since the release, but nothing at its development version is published');
   assert.equal(await stalePython(root, started), false, 'the client is another project');
+  // A release that leaves it at its development version passes --check: the release publishes the client alone.
+  await mkdir(join(root, 'scripts'));
+  await copyScript(root);
+  await bump(root, '0.1.0-beta.14');
+  const held = spawnSync(process.execPath, [join(root, 'scripts/changes.mjs'), '--check', '--base', started], { cwd: root, encoding: 'utf8' });
+  assert.equal(held.status, 0, held.stderr);
+  await setConnector('0.1.11rc1');
+  assert.equal(await stalePython(root, started, 'connector'), false, 'nor at a pre-release');
+  await setConnector('0.1.11.dev0');
+  await commitAll(git, 'release: the connector stays at its development version');
+  await git('tag', 'v0.1.0-beta.14');
+  await writeFile(join(root, 'connector/src/agentrun_connector/cli.py'), 'START = 3\n');
   await setConnector('0.1.11');
   assert.equal(await stalePython(root, started, 'connector'), false, 'the release bumped it');
   assert.equal(await movedPython(root, started, 'connector'), null, 'a base on its development version had no line yet');
   await commitAll(git, 'release: the connector\'s first version');
   const base = (await git('rev-parse', 'HEAD')).stdout.trim();
-  await git('tag', 'v0.1.0-beta.14');
+  await git('tag', 'v0.1.0-beta.15');
   await writeFile(join(root, 'connector/notes.txt'), 'local\n');
   assert.equal(await stalePython(root, base, 'connector'), false, 'a file its sdist leaves out is not published');
   await rm(join(root, 'connector/notes.txt'));

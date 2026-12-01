@@ -127,6 +127,8 @@ test('the install lines name the npm version, the launcher\'s, the Python client
     '- Server image: `docker pull ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.44` (linux/amd64, linux/arm64)',
     '- Helm chart: `helm install agentrun oci://ghcr.io/parcha-ai/charts/agentrun --version 0.1.0-beta.44`',
   ].join('\n'));
+  const held = installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', connector: '0.1.11.dev0', image: 'ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.44', platforms: ['linux/amd64', 'linux/arm64'], chart: 'oci://ghcr.io/parcha-ai/charts/agentrun' });
+  assert.equal(held, lines.split('\n').filter(line => !line.startsWith('- Source connector:')).join('\n'), 'a connector at its development version is not released, so the notes name no version of it to install');
   assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', connector: '0.1.11', image: 'i:t', platforms: ['linux/amd64'] }), /chart/);
   assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: '0.3.12', image: 'i:t', platforms: ['linux/amd64'], chart: 'oci://c' }), /connector/);
   assert.throws(() => installLines({ version: '0.1.0-beta.44', launcher: '0.4.12', python: undefined, image: 'i:t', platforms: ['linux/amd64'] }), /python/);
