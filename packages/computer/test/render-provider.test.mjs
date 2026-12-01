@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { AttachHub, MemoryMachineTokens, releaseOlder, runHash } from "../dist/index.js";
+import { AttachHub, MemoryMachineTokens, releaseOlder, runHash, runHashOf } from "../dist/index.js";
 import { boxImageRef, boxRecipeHash } from "../dist/box-image.js";
 import { codeOfError } from "../dist/hosted/process.js";
 import { dialLaunch } from "../dist/hosted/scripts.js";
@@ -625,6 +625,68 @@ test("a run made again under a freed id: its releaseOlder, listing by the run, i
 	assert.equal(released.ok, true, released.ok ? "" : released.error.message);
 	assert.deepEqual([released.value.released.map(({ name }) => name), released.value.kept.map(({ name }) => name)], [["computer-000000000002"], ["computer-000000000003"]]);
 	assert.deepEqual([old, one, two].map((id) => render.sandboxes.get(id).record.status), ["running", "terminated", "running"], "the earlier run's sandbox is left for its lifetime");
+});
+
+// ---- The server label is in the name: a run's sandbox name carries the hash of its run with its server and its run's
+// start (runHashOf), as Orgo's do, so another server's sandbox of the same run id is left out by its name before its
+// labels file (its guest root's to rewrite) is read. The first two tests are the red team's (rt4440-render.test.mjs). ----
+const [SA, SB] = ["0123456789ab", "ba9876543210"];
+/** create's request for computer-<n> of run-1 at `epoch`, as `server`'s claim makes it (serve labels it with its server). */
+const ofServer = (n, server, epoch) => {
+	const request = runRequest(n, "run-1", epoch);
+	return { ...request, labels: { ...request.labels, "agentrun.server": server } };
+};
+
+test("rt4440 Render: a guest root that rewrites its labels file's server (its run and epoch as its name says) is listed as the other server's, and fences that server's takeover", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	const { id: aSbx } = await maker.create(ofServer(1, SA, 5), CTX); // A's run-1 reached epoch 5
+	const { id: bSbx } = await maker.create(ofServer(2, SB, 1), CTX); // B's run-1, epoch 1
+	// Unmodified: B's takeover at epoch 2 releases B's epoch-1 sandbox and is not fenced by A's epoch 5.
+	const clean = await releaseOlder(provider(restarted(render)), "run-1", 2, { labels: { "agentrun.server": SB } });
+	assert.equal(clean.ok, true, clean.ok ? "" : clean.error.message);
+	assert.deepEqual(clean.value.released.map(({ id }) => id), [bSbx]);
+	// A's guest root rewrites its labels file: the name's run and epoch kept (so misnamed() passes), the server B's.
+	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
+	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.server": SB }));
+	const { id: b3 } = await maker.create(ofServer(3, SB, 3), CTX); // B's run-1 at epoch 3 now
+	const fenced = await releaseOlder(provider(restarted(render)), "run-1", 3, { labels: { "agentrun.server": SB } });
+	assert.equal(fenced.ok, true, `B's takeover is fenced by A's sandbox: ${fenced.ok ? "" : fenced.error.message}`);
+	assert.equal(render.sandboxes.get(b3).record.status, "running");
+});
+
+test("rt4440 Render: a guest root that rewrites its file with another epoch makes every same-run-id listing fail closed, on any server", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	const { id: aSbx } = await maker.create(ofServer(1, SA, 1), CTX);
+	await maker.create(ofServer(2, SB, 1), CTX);
+	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
+	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.epoch": "9" }));
+	const listed = await releaseOlder(provider(restarted(render)), "run-1", 2, { labels: { "agentrun.server": SB } });
+	assert.equal(listed.ok, true, `B's takeover fails on A's sandbox: ${listed.ok ? "" : listed.error.message}`);
+});
+
+test("a run's sandbox is named with the hash of its run with its server and its run's start, so a listing by the run and another server reads no file of it; a labels file whose server is not its name's is unread, and a listing that reads it fails closed rather than list it as the other server's", async () => {
+	const render = fakeRender();
+	const maker = provider(render).host;
+	const START = "1764547200000";
+	const started = ofServer(1, SA, 1);
+	const { id: aSbx } = await maker.create({ ...started, labels: { ...started.labels, "agentrun.run.start": START } }, CTX);
+	const { id: bSbx } = await maker.create(ofServer(2, SB, 1), CTX);
+	assert.equal(render.sandboxes.get(aSbx).record.name, `computer-000000000001-r${runHashOf("run-1", SA, START)}-e1`, "the name carries the run's hash with its server and its start");
+	assert.equal(render.sandboxes.get(bSbx).record.name, `computer-000000000002-r${runHashOf("run-1", SB)}-e1`, "and with its server alone where it carries no start");
+	// A listing by the run and B's server: A's sandbox is left out by its name, its guest never asked.
+	const before = render.runs().length;
+	const listed = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.run": "run-1", "agentrun.server": SB }, CTX);
+	assert.deepEqual(listed.map(({ id }) => id), [bSbx]);
+	assert.equal(render.runs().slice(before).some(({ url }) => url.hostname.startsWith(`${aSbx}.`)), false, "A's guest is never read");
+	// A's guest root rewrites its file's server to B's: a listing that reads it (by B's server alone, no run) can't tell
+	// whose it is, so it fails closed, naming it, rather than list it as B's.
+	const file = JSON.parse(render.sandboxes.get(aSbx).files.get(LABELS_FILE));
+	render.sandboxes.get(aSbx).files.set(LABELS_FILE, JSON.stringify({ ...file, "agentrun.server": SB }));
+	const error = await provider(restarted(render)).host.list({ "agentrun.computer": "1", "agentrun.server": SB }, CTX).then((answer) => answer, (caught) => caught);
+	assert.equal(error instanceof Error, true, `A's sandbox is listed as B's: ${JSON.stringify(error)}`);
+	assert.equal(error.message.includes(`the labels file of ${aSbx} does not match its name`), true, error.message);
 });
 
 test("prepareImage shares an import only between providers of one key: a wrong key's refusal is its own", async () => {

@@ -22,8 +22,11 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
-/** Whose run each claim here is (computer-for-claim.ts ClaimIdentity). A browser session keeps the run's labels alone. */
+/** Whose run each claim here is (computer-for-claim.ts ClaimIdentity). A browser session carries its server and its run's
+ *  start beside the run's labels, as every computer of the claim does. */
 const WHOSE = { server: "0123456789ab", startedAt: 1_764_547_200_000 };
+/** The labels a session of the run `runId` at `epoch` carries, of `whose` server and start. */
+const sessionLabels = (runId, epoch, whose = WHOSE) => ({ "agentrun.run": runId, "agentrun.epoch": String(epoch), "agentrun.server": whose.server, "agentrun.run.start": String(whose.startedAt) });
 
 /** A browser provider in the computer module's shape: each create a session under its labels, its connect handing over
  *  `url` as its CDP target (as Browserbase's, Kernel's and the local Chrome's do) or `gone` once it has ended. */
@@ -93,7 +96,7 @@ for (const [provider, keys, url] of [
     const session = (tag, maxLifetimeS) => ({ tag, maxLifetimeS, idleTimeoutS: 60, proxies: false, verified: false, captcha: false, viewport: { width: 1288, height: 711 }, metadata: {} });
     const first = await sessions.create(session("ar-run-1-1", 120), new AbortController().signal);
     assert.deepEqual(first, { id: `${provider}-1`, tag: "ar-run-1-1" });
-    assert.deepEqual(record.created, [{ id: `${provider}-1`, labels: { "agentrun.run": "run-1", "agentrun.epoch": "2", "agentrun.session": "ar-run-1-1" }, lifetimeMs: 120_000, browser: { viewport: { width: 1288, height: 711 } } }]);
+    assert.deepEqual(record.created, [{ id: `${provider}-1`, labels: { ...sessionLabels("run-1", 2), "agentrun.session": "ar-run-1-1" }, lifetimeMs: 120_000, browser: { viewport: { width: 1288, height: 711 } } }]);
     assert.deepEqual(await sessions.findByTag("ar-run-1-1"), [first], "a create whose answer was lost is found by its tag");
     const atStart = record.connects;
     const target = await sessions.attach(first);
@@ -152,7 +155,7 @@ test("a browser computer's live view rides the session the browser tool opened: 
   assert.deepEqual(record.released, [["local-chrome-1", "delete"]], "and that one session is let go once");
 });
 
-test("a browser computer's claim releases the run's sessions of a lower epoch first and hands each one it released, with when its sweep answered, to the browser tool (sweptOlder), so an owed one is charged to then", async () => {
+test("a browser computer's claim releases this server's run's sessions of a lower epoch first and hands each one it released, with when its sweep answered, to the browser tool (sweptOlder), so an owed one is charged to then; another server's session of the run id, and one of this server's earlier run of the id, are left", async () => {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-claim-browser-swept-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -162,8 +165,19 @@ test("a browser computer's claim releases the run's sessions of a lower epoch fi
     sealedKeys: { get: async () => undefined, put: async () => {}, remove: async () => {}, all: async () => [] },
     computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },
   };
-  // An earlier claim's session (epoch 1) its runner never let go, and another run's, which is never touched.
-  const record = { created: [{ id: "left-1", labels: { "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.session": "ar-run-1-1" } }, { id: "other-1", labels: { "agentrun.run": "run-2", "agentrun.epoch": "1" } }], released: [], connects: 0 };
+  // An earlier claim's session (epoch 1) its runner never let go, and another run's, which is never touched; and of the
+  // same run id at epoch 1, another server's run's session and this server's earlier run's (removed and made again),
+  // which are not this claim's to end either.
+  const record = {
+    created: [
+      { id: "left-1", labels: { ...sessionLabels("run-1", 1), "agentrun.session": "ar-run-1-1" } },
+      { id: "other-1", labels: sessionLabels("run-2", 1) },
+      { id: "foreign-1", labels: { ...sessionLabels("run-1", 1, { ...WHOSE, server: "ba9876543210" }), "agentrun.session": "ar-run-1-1" } },
+      { id: "earlier-1", labels: { ...sessionLabels("run-1", 1, { ...WHOSE, startedAt: WHOSE.startedAt - 3_600_000 }), "agentrun.session": "ar-run-1-1" } },
+    ],
+    released: [],
+    connects: 0,
+  };
   const claim = (epoch) => computerForClaim({ runId: "run-1", epoch, ...WHOSE, computer: { kind: "browser", provider: "local-chrome" } }, store, {
     mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: { "local-chrome": () => browserProvider("local-chrome", "ws://127.0.0.1:9222/devtools/browser/abc", record) },
     spec: () => ({ image: "browser", lifetimeMs: 600_000, network: "open" }), workspace: localWorkspace(root), check: { readBackOf, epoch },

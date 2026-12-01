@@ -179,6 +179,32 @@ test("hosted and Orgo: a run made again under a freed id: the earlier run's comp
 	assert.deepEqual(made(await provider.list({ "agentrun.run": RUN, [SERVER]: A })), [], "a listing that asks no start finds neither: their names hash the start in");
 });
 
+test("hosted and Orgo: a run made again under a freed id: the earlier run's computer at the new claim's own epoch (2) is never kept as that claim's, nor released or counted by the next claim's releaseOlder at epoch 3", async () => {
+	const fake = fakeHost();
+	const api = fakeOrgoApi();
+	const channel = fakeOrgoChannel();
+	const providers = {
+		hosted: { provider: new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: HOSTED_TIMEOUTS }), spec: HOSTED_SPEC, live: () => fake.live().map((m) => m.id).sort() },
+		orgo: {
+			provider: orgo.create({ apiKey: ORGO_KEY, workspaceId: WORKSPACE, apiUrl: API, fetch: api.fetch, channel, daemonPath: DAEMON_PATH, timeouts: ORGO_TIMEOUTS }),
+			spec: ORGO_SPEC,
+			live: () => [...api.computers.values()].filter((record) => !record.deleted).map((record) => record.id).sort(),
+		},
+	};
+	for (const [name, { provider, spec, live }] of Object.entries(providers)) {
+		const old = made(await provider.create({ ...spec, labels: startedLabels(EARLIER, 2) }, { requestId: startedRequest(EARLIER, 2) }));
+		const two = made(await provider.create({ ...spec, labels: startedLabels(LATER, 2) }, { requestId: startedRequest(LATER, 2) }));
+		const own = await releaseOlder(provider, RUN, 2, ofStart(LATER));
+		assert.equal(own.ok, true, `${name}: ${own.ok ? "" : own.error.message}`);
+		assert.deepEqual([ids(own.value.released), ids(own.value.kept)], [[], [two.id]], `${name}: the claim's own computer alone is kept as its own`);
+		const three = made(await provider.create({ ...spec, labels: startedLabels(LATER, 3) }, { requestId: startedRequest(LATER, 3) }));
+		const next = await releaseOlder(provider, RUN, 3, ofStart(LATER));
+		assert.equal(next.ok, true, `${name}: ${next.ok ? "" : next.error.message}`);
+		assert.deepEqual([ids(next.value.released), ids(next.value.kept)], [[two.id], [three.id]], `${name}: the new run's epoch 2 alone is released`);
+		assert.deepEqual(live(), [old.id, three.id].sort(), `${name}: the earlier run's computer is left for its deadline`);
+	}
+});
+
 test("Agent37: a run made again under a freed id: the earlier run's machine at epoch 10 neither fences nor is released by the new run's releaseOlder at epoch 2", async () => {
 	const rest = fakeRest();
 	const provider = new Agent37Provider({ apiKey: AGENT37_KEY, sshKey: keyPair().private, ssh2: { Client: class {} }, fetch: rest.fetch, apiUrl: API_URL, proxyDomain: PROXY });

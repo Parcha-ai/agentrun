@@ -24,6 +24,11 @@ import { memoryIntervals } from "./memory-intervals.mjs";
 
 const NOW = 1_800_000_000_000;
 const PAST = new Date(NOW - 60_000);
+/** How far past its deadline another server's computer, or one with no server label, is left (computer-janitor.ts
+ *  DEADLINE_SKEW_MS): its deadline is on its maker's clock, which may be behind this one. */
+const SKEW_MS = 15 * 60_000;
+/** A deadline that passed longer ago than that. */
+const SKEWED_PAST = new Date(NOW - SKEW_MS);
 /** A deadline a day ahead: a computer some run may still use. */
 const AHEAD = new Date(NOW + 23 * 60 * 60_000);
 /** This server's id (its settings' server_id, serverIdOf), and another's on the same vendor account. */
@@ -157,25 +162,36 @@ test("a provider that keeps only the run's hash (Orgo's names) is swept by it: t
 });
 
 // Two servers on one vendor account, each with a run of the same id: each server's sweep holds to its own computer, and
-// the one exception is a deadline passed, which any server's sweep ends (no run uses that computer any more).
-test("another server's computer, or one with no server label, is ended by this server's sweep only once its deadline has passed: by its run label or its hash", async () => {
+// the one exception is a deadline passed by more than the clocks' skew, which any server's sweep ends (no run uses that
+// computer any more). Within the skew it is left: its deadline was set on its maker's clock, which may be behind this one,
+// so a claim of its own server may hold it still.
+test("another server's computer, or one with no server label, is ended by this server's sweep only once its deadline has passed by more than the clocks' skew: by its run label or its hash", async () => {
   const docker = provider("docker", [
-    { name: "other-late", labels: labels("run-live", 3, ANOTHER_SERVER), deadline: PAST },
+    { name: "other-late", labels: labels("run-live", 3, ANOTHER_SERVER), deadline: SKEWED_PAST },
     { name: "other-ahead", labels: labels("run-mine", 1, ANOTHER_SERVER), deadline: AHEAD },
-    { name: "unlabelled-late", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: PAST },
+    { name: "other-just-late", labels: labels("run-mine", 1, ANOTHER_SERVER), deadline: PAST },
+    { name: "unlabelled-late", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: SKEWED_PAST },
     { name: "unlabelled-ahead", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: AHEAD },
-    { name: "other-hash-late", labels: { "agentrun.run.hash": hashOf("run-live", ANOTHER_SERVER), "agentrun.epoch": "3" }, deadline: PAST },
+    { name: "unlabelled-just-late", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: PAST },
+    { name: "other-hash-late", labels: { "agentrun.run.hash": hashOf("run-live", ANOTHER_SERVER), "agentrun.epoch": "3" }, deadline: SKEWED_PAST },
+    { name: "other-hash-just-late", labels: { "agentrun.run.hash": hashOf("run-live", ANOTHER_SERVER), "agentrun.epoch": "3" }, deadline: PAST },
     { name: "no-deadline", labels: labels("run-mine", 1, ANOTHER_SERVER), deadline: undefined },
     { name: "live-held", labels: labels("run-live", 3), deadline: PAST },
     // An earlier run of this server's under a held run's id (removed, then made again): its claims never hold it, at any
-    // epoch, so it goes at its deadline; and one of an ended run's id is not ended early for that run's end.
-    { name: "earlier-late", labels: labels("run-live", 3, SERVER, EARLIER), deadline: PAST },
+    // epoch, so it goes at its deadline and the skew; and one of an ended run's id is not ended early for that run's end.
+    { name: "earlier-late", labels: labels("run-live", 3, SERVER, EARLIER), deadline: SKEWED_PAST },
     { name: "earlier-ahead", labels: labels("run-mine", 1, SERVER, EARLIER), deadline: AHEAD },
+    { name: "earlier-just-late", labels: labels("run-live", 3, SERVER, EARLIER), deadline: PAST },
     { name: "no-start-ahead", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1", "agentrun.server": SERVER }, deadline: AHEAD },
   ]);
   const swept = await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW });
   assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: ["other-late", "unlabelled-late", "other-hash-late", "earlier-late"], kept: 0 } } }]);
-  assert.deepEqual(docker.computers.map((one) => one.name), ["other-ahead", "unlabelled-ahead", "no-deadline", "live-held", "earlier-ahead", "no-start-ahead"]);
+  assert.deepEqual(docker.computers.map((one) => one.name), ["other-ahead", "other-just-late", "unlabelled-ahead", "unlabelled-just-late", "other-hash-just-late", "no-deadline", "live-held", "earlier-ahead", "earlier-just-late", "no-start-ahead"]);
+});
+
+test("the margin past a deadline before another server's computer is ended is 15 minutes (DEADLINE_SKEW_MS)", async () => {
+  const { DEADLINE_SKEW_MS } = await import("../dist/workspace/computer-janitor.js");
+  assert.equal(DEADLINE_SKEW_MS, SKEW_MS);
 });
 
 test("a key that can't be read fails that provider alone: the others are swept (review)", async () => {

@@ -273,25 +273,29 @@ test("at the run's park (its claim's release), the session nobody held is releas
   assertLetGo("the park", letGo(run, made, await run.records(row.epoch, row.state)), made);
 });
 
-test("the let-go holds a session its custody still holds by its id, and every session of a tag whose create's answer was lost; it releases the rest of its own run's and claim's, never another run's or a later epoch's", async (t) => {
+test("the let-go holds a session its custody still holds by its id, and every session of a tag whose create's answer was lost; it releases the rest of its own run's and claim's, never another run's, a later epoch's, another server's of the run id, or one of this server's earlier run of the id", async (t) => {
   withEnv(t, { FAUX_BROWSER_LOG: "", FAUX_BROWSER_UNHELD: "" });
   const { computer: provider } = fauxBrowser({}, "browserbase");
-  const run = { runId: "run-held", epoch: 3 };
+  const whose = { server: "0123456789ab", startedAt: 1_764_547_200_000 };
+  const run = { runId: "run-held", epoch: 3, ...whose };
   const browser = browserComputer.planeBrowser(provider, run);
   const held = await browser.open("held-tag", 60);
   const unheld = await browser.open("other-tag", 60);
   // A create whose answer was lost: its session exists under its tag, and the row has no id.
-  const lost = await provider.create({ image: "chromium", lifetimeMs: 60_000, network: "open", labels: { "agentrun.run": "run-held", "agentrun.epoch": "3", "agentrun.session": "lost-tag" } }, { requestId: "lost" });
+  const lost = await provider.create({ image: "chromium", lifetimeMs: 60_000, network: "open", labels: { "agentrun.run": "run-held", "agentrun.epoch": "3", "agentrun.server": whose.server, "agentrun.run.start": String(whose.startedAt), "agentrun.session": "lost-tag" } }, { requestId: "lost" });
   // Another run's, at this epoch, and this run's at a later epoch.
-  const another = await browserComputer.planeBrowser(provider, { runId: "run-other", epoch: 3 }).open("held-tag", 60);
-  const later = await browserComputer.planeBrowser(provider, { runId: "run-held", epoch: 4 }).open("later-tag", 60);
+  const another = await browserComputer.planeBrowser(provider, { ...run, runId: "run-other" }).open("held-tag", 60);
+  const later = await browserComputer.planeBrowser(provider, { ...run, epoch: 4 }).open("later-tag", 60);
+  // Of the run id at this epoch: another server's run's session, and this server's earlier run's (removed and made again).
+  const foreign = await browserComputer.planeBrowser(provider, { ...run, server: "ba9876543210" }).open("foreign-tag", 60);
+  const earlier = await browserComputer.planeBrowser(provider, { ...run, startedAt: whose.startedAt - 3_600_000 }).open("earlier-tag", 60);
   const swept = await browserComputer.releaseUnheldBrowsers(browser, async () => [{ tag: "held-tag", resourceId: held }, { tag: "lost-tag", resourceId: null }]);
   assert.deepEqual(swept.released.map((one) => one.id), [unheld], "only the session nothing held is released");
   assert.equal(swept.released[0].tag, "other-tag");
   assert.match(String(swept.released[0].createdAt), /^\d{4}-\d\d-\d\dT/, "with when the vendor made it");
   assert.deepEqual(swept.failed, []);
   assert.deepEqual(swept.creating, []);
-  for (const [id, what] of [[held, "the held session"], [lost.value.id, "the lost create's session"], [another, "another run's"], [later, "a later epoch's"]]) {
+  for (const [id, what] of [[held, "the held session"], [lost.value.id, "the lost create's session"], [another, "another run's"], [later, "a later epoch's"], [foreign, "another server's of the run id"], [earlier, "this server's earlier run's of the id"]]) {
     assert.equal((await provider.attach({ id })).ok, true, `${what} still runs`);
   }
   assert.equal((await provider.attach({ id: unheld })).ok, false, "the unheld one has ended");
@@ -308,7 +312,7 @@ test("the let-go leaves a session whose create this process still has in flight,
   // The vendor has made the session; its answer has not reached the run yet.
   let madeId;
   const provider = { ...faux, async create(spec, context) { const made = await faux.create(spec, context); madeId = made.ok ? made.value.id : undefined; await gate; return made; } };
-  const browser = browserComputer.planeBrowser(provider, { runId: "run-inflight", epoch: 1 });
+  const browser = browserComputer.planeBrowser(provider, { runId: "run-inflight", epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000 });
   const opening = browser.open("inflight-tag", 60);
   await until(() => madeId, "the vendor made the session");
   // The run's custody holds nothing yet: its row has no id and the let-go's rows are read empty.

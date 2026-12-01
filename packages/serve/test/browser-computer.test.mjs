@@ -11,7 +11,10 @@ const { claimBrowserProvider, openPlaneBrowser, planeBrowser, raceReleasedSessio
 
 /** The label a session's custody tag rides on (workspace/computer-for-claim.ts). */
 const TAG_LABEL = "agentrun.session";
-const RUN = { runId: "run-1", epoch: 3 };
+/** The claim's run: its id and epoch, the server that made it and when that run started. */
+const RUN = { runId: "run-1", epoch: 3, server: "0123456789ab", startedAt: 1_764_547_200_000 };
+/** Another server on the vendor account, with a run of the same id. */
+const OTHER_SERVER = "ba9876543210";
 const SPEC = { tag: "ar-run-1-1", maxLifetimeS: 1800, idleTimeoutS: 180, proxies: false, verified: false, captcha: false, viewport: { width: 1288, height: 711 }, metadata: { run: "run-1", label: "run" } };
 const signal = () => new AbortController().signal;
 
@@ -76,7 +79,7 @@ test("a session is a computer labelled with the run's labels and custody's tag, 
   assert.equal(made.spec.image, "chromium");
   assert.equal(made.spec.network, "open");
   assert.equal(made.spec.lifetimeMs, 1_800_000, "a wall-clock vendor gets the session timeout");
-  assert.deepEqual(made.spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", [TAG_LABEL]: SPEC.tag }, "the run's labels, so a sweep finds what a run left, and the tag");
+  assert.deepEqual(made.spec.labels, { "agentrun.run": "run-1", "agentrun.epoch": "3", "agentrun.server": RUN.server, "agentrun.run.start": String(RUN.startedAt), [TAG_LABEL]: SPEC.tag }, "the run's labels with its server and its start, so a sweep finds what this server's run left and no other's, and the tag");
   assert.deepEqual(made.spec.browser, { viewport: SPEC.viewport, stealth: true, headless: true, profile: { pointer: "ctx-7", save: true } }, "no extension: the driver is raw CDP");
   assert.deepEqual(Object.keys(made.context).sort(), ["requestId", "signal"], "create's context is its request id and its signal alone: the options ride the spec");
   assert.match(made.context.requestId, /^[0-9a-f-]{36}$/, "each session opened is its own request");
@@ -224,7 +227,7 @@ test("a saver's create that failed and left no browser is settled before custody
 test("a session a dead claim left (a lower epoch's labels) is released when the next claim starts the plane's browser", async (t) => {
   t.after(resetBrowserComputerHoldings);
   const s = stand(ALL);
-  const lost = await claimBrowserProvider(planeBrowser(s.provider, { runId: "run-1", epoch: 2 })).create(SPEC, signal());
+  const lost = await claimBrowserProvider(planeBrowser(s.provider, { ...RUN, epoch: 2 })).create(SPEC, signal());
   const slept = [];
   const before = Date.now();
   const swept = await releaseOlderBrowsers(s.provider, RUN, { sleep: async (ms) => void slept.push(ms) });
@@ -237,7 +240,7 @@ test("a session a dead claim left (a lower epoch's labels) is released when the 
 test("the plane's browser a claim opens carries the older sessions its sweep released, by id with when the sweep answered (sweptOlder), so an owed one is charged to then; one with nothing released, or not swept, carries none", async (t) => {
   t.after(resetBrowserComputerHoldings);
   const s = stand(ALL);
-  const lost = await claimBrowserProvider(planeBrowser(s.provider, { runId: "run-1", epoch: 2 })).create(SPEC, signal());
+  const lost = await claimBrowserProvider(planeBrowser(s.provider, { ...RUN, epoch: 2 })).create(SPEC, signal());
   const before = Date.now();
   const browser = await openPlaneBrowser(s.provider, RUN, { sleep: async () => {} });
   assert.deepEqual(s.calls.filter((call) => call.op === "release").map((call) => call.id), [lost.id]);
@@ -246,7 +249,7 @@ test("the plane's browser a claim opens carries the older sessions its sweep rel
   assert.ok(at >= before && at <= Date.now());
   assert.equal(browser.provider, planeBrowser(s.provider, RUN).provider, "it is the plane's browser");
   assert.equal((await openPlaneBrowser(s.provider, RUN, { sleep: async () => {} })).sweptOlder, undefined, "a sweep that released none hands nothing over");
-  await claimBrowserProvider(planeBrowser(s.provider, { runId: "run-1", epoch: 2 })).create({ ...SPEC, tag: "ar-run-1-2" }, signal());
+  await claimBrowserProvider(planeBrowser(s.provider, { ...RUN, epoch: 2 })).create({ ...SPEC, tag: "ar-run-1-2" }, signal());
   const released = s.calls.filter((call) => call.op === "release").length;
   assert.equal((await openPlaneBrowser(s.provider, RUN, { sweep: false })).sweptOlder, undefined, "not swept: nothing released, nothing handed over");
   assert.equal(s.calls.filter((call) => call.op === "release").length, released);
@@ -258,9 +261,29 @@ test("after it ends a dead claim's session, the plane waits out the provider's s
   const slept = [];
   await releaseOlderBrowsers(s.provider, RUN, { sleep: async (ms) => void slept.push(ms) });
   assert.deepEqual(slept, [], "nothing ended, nothing waited");
-  await claimBrowserProvider(planeBrowser(s.provider, { runId: "run-1", epoch: 2 })).create(SPEC, signal());
+  await claimBrowserProvider(planeBrowser(s.provider, { ...RUN, epoch: 2 })).create(SPEC, signal());
   await releaseOlderBrowsers(s.provider, RUN, { sleep: async (ms) => void slept.push(ms) });
   assert.deepEqual(slept, [5_000]);
+});
+
+// Two servers on one vendor account, each with a run of the same id, and a run made again under a freed id: a claim's
+// sweep (releaseOlderBrowsers, openPlaneBrowser) ends this server's run's dead sessions alone. Another server's session of
+// the same run id at a lower epoch, and one of this server's earlier run of the id, are not this claim's to end; theirs
+// end at their own server's claim or run end, or at the vendor's lifetime.
+test("a claim's sweep releases this server's run's older sessions alone: never another server's of the same run id, nor one of this server's earlier run of the id, at any epoch", async (t) => {
+  t.after(resetBrowserComputerHoldings);
+  const s = stand(ALL);
+  const lost = await claimBrowserProvider(planeBrowser(s.provider, { ...RUN, epoch: 2 })).create(SPEC, signal());
+  const foreign = await claimBrowserProvider(planeBrowser(s.provider, { ...RUN, epoch: 1, server: OTHER_SERVER })).create({ ...SPEC, tag: "ar-run-1-f" }, signal());
+  const earlier = await claimBrowserProvider(planeBrowser(s.provider, { ...RUN, epoch: 2, startedAt: RUN.startedAt - 3_600_000 })).create({ ...SPEC, tag: "ar-run-1-e" }, signal());
+  assert.equal(s.browsers.get(foreign.id).labels["agentrun.server"], OTHER_SERVER);
+  assert.equal(s.browsers.get(earlier.id).labels["agentrun.run.start"], String(RUN.startedAt - 3_600_000));
+  const browser = await openPlaneBrowser(s.provider, RUN, { sleep: async () => {} });
+  assert.deepEqual(s.calls.filter((call) => call.op === "release").map((call) => call.id), [lost.id]);
+  assert.deepEqual([...browser.sweptOlder.keys()], [lost.id]);
+  assert.equal(s.browsers.get(foreign.id).running, true, "another server's session runs on");
+  assert.equal(s.browsers.get(earlier.id).running, true, "this server's earlier run's session runs on");
+  assert.deepEqual(s.calls.filter((call) => call.op === "list").at(-1).labels, { "agentrun.run": "run-1", "agentrun.server": RUN.server, "agentrun.run.start": String(RUN.startedAt) }, "listed by the run, its server and its start");
 });
 
 test("a provider that is no browser, or a browser that declares no features, is refused in browser_unavailable's words", () => {

@@ -346,3 +346,23 @@ test("releaseUnheld() ends with the error of a record after a release that throw
 	await assert.rejects(releaseUnheld(provider, "run-1", 1, () => false, { released: async () => { throw new Error("the ledger is gone"); } }), /the ledger is gone/);
 	assert.deepEqual(calls.filter(([op]) => op === "release").map(([, name]) => name), ["a"]);
 });
+
+test("releaseUnheld() with labels lists by the run and them, and holds each computer to every one, whatever the list gives: another server's computer of the run and epoch, or one of the run's earlier start, is never released", async () => {
+	const of = (server, start) => ({ "agentrun.run": "run-1", "agentrun.epoch": "1", "agentrun.server": server, "agentrun.run.start": start });
+	// A list that ignores its filter, as a vendor whose filter a lane drops.
+	const { provider, calls } = fakeProvider(
+		[
+			{ name: "mine", deadline: at(60_000), labels: of("ba9876543210", "2") },
+			{ name: "theirs", deadline: at(60_000), labels: of("0123456789ab", "2") },
+			{ name: "earlier", deadline: at(60_000), labels: of("ba9876543210", "1") },
+			{ name: "unlabelled", deadline: at(60_000), labels: { "agentrun.run": "run-1", "agentrun.epoch": "1" } },
+		],
+		{ lifetime: "vendor" },
+	);
+	const labels = { "agentrun.server": "ba9876543210", "agentrun.run.start": "2" };
+	const swept = await releaseUnheld(provider, "run-1", 1, () => false, { labels });
+	assert.equal(swept.ok, true, JSON.stringify(swept));
+	assert.deepEqual(swept.value.released.map(({ ref }) => ref.name), ["mine"]);
+	assert.deepEqual(calls[0], ["list", { "agentrun.run": "run-1", ...labels }, false], "listed by the run and the labels");
+	assert.equal(Object.keys(calls[0][1])[0], "agentrun.run", "the run first: a vendor asked by its first label (Browserbase's query) is asked by the run");
+});
