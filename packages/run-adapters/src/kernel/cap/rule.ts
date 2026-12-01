@@ -6,13 +6,15 @@
 import { CapRefused } from "./errors.js";
 import { FIT_TOLERANCE, inputBound, mostOutput, outputAsked, outputLeast, pricingOf, requestPrice, STOP_ALLOWANCE_TOKENS, thinkingWithin } from "./price.js";
 import { typicalCost, WRAP_UP_STEP0_ANSWER_TOKENS, wrapUpDue, wrapUpWords } from "./wrap-up.js";
-import { noCeiling, noPrice, noToolPrice, paidRefusal, roomRefusal, unknownHeld, unknownSpend, unmeasured } from "./words.js";
-import type { ModelCapRequest, ToolCapRequest } from "./types.js";
+import { allowanceRefusal, noCeiling, noPrice, noToolPrice, paidRefusal, roomLeftUsd, roomRefusal, unknownHeld, unknownSpend, unmeasured } from "./words.js";
+import type { AllowanceRoom, ModelCapRequest, ToolCapRequest } from "./types.js";
 
 /** What a judgement reads: the cap (read before this check), the run's spend (null: unknown) and its holds (null:
  *  unknown). `keepUsd`: what the host keeps back beside a model request for the steps it may still ask for while it
- *  streams (serve's wrap-up reserve: one typical step and one least answer); judgeModel says how it limits the output. */
-export type JudgeState = { capUsd: number; spentUsd: number | null; heldUsd: number | null; keepUsd?: number };
+ *  streams (serve's wrap-up reserve: one typical step and one least answer); judgeModel says how it limits the output.
+ *  `room`: on a run with allowances, what the step may draw (its provider's allowance left, then the pool left): what is
+ *  left to it in place of the cap less the run's spend and holds, and refused in allowanceRefusal's words. */
+export type JudgeState = { capUsd: number; spentUsd: number | null; heldUsd: number | null; keepUsd?: number; room?: AllowanceRoom };
 /** The state once both figures are known. */
 type Known = JudgeState & { spentUsd: number; heldUsd: number };
 
@@ -40,7 +42,7 @@ export function priced(request: ModelCapRequest) {
   return { asked, cost, least: asked === undefined ? 0 : outputLeast(request, asked) };
 }
 
-function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd: held, keepUsd }: Known): Judged {
+function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd: held, keepUsd, room }: Known): Judged {
   // A request on a person's subscription plan (CapModel.plan) is billed to the plan, never in dollars: held at $0, its
   // output never limited (the plan's own limits apply), and admitted at any known spend, even one at the cap. Whatever else the run pays for (a
   // paid tool, a model on a key) is judged as ever, so the cap still holds every dollar.
@@ -50,7 +52,9 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
   if (price === null) throw new CapRefused(noPrice(capUsd), { forGood: true, spentUsd: spent });
   if (request.model.outputCeiling === null && price.output > 0) throw new CapRefused(noCeiling(capUsd), { forGood: true, spentUsd: spent });
   const p = priced(request)!;
-  const left = capUsd - spent - held;
+  // On a run with allowances, what its provider's allowance and the pool leave it (never another provider's allowance),
+  // which is never more than the cap leaves.
+  const left = room ? roomLeftUsd(room) : capUsd - spent - held;
   // The output it is sent with, clamped so its worst case fits: its whole input bound uncached and that output. With a
   // keep-back from its host, first the most that leaves `keepUsd` free: a tool call the request makes while it streams
   // then finds room for the steps after it (serve's wrap-up, which counts the request at its hold until it is booked).
@@ -65,7 +69,7 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
   const kept = keepBack === undefined ? undefined : mostOutput(p.cost, p.least, p.asked ?? 0, left - keepBack);
   const output = kept ?? mostOutput(p.cost, p.least, p.asked ?? 0, left);
   if (output === undefined) {
-    const { text, figures } = roomRefusal(capUsd, spent, held, p.cost(p.least));
+    const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, p.cost(p.least)) : roomRefusal(capUsd, spent, held, p.cost(p.least));
     throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
   }
   const heldUsd = p.cost(output);
@@ -80,24 +84,26 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
   };
 }
 
-function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: held }: Known): Judged {
+function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: held, room }: Known): Judged {
   // A hold that is not a finite figure of 0 or more cannot be kept within a cap (a NaN would fail every check open; a
   // negative one would free room): refused for good.
   if (typeof request.holdUsd !== "number" || !Number.isFinite(request.holdUsd) || request.holdUsd < 0) throw new CapRefused(noToolPrice(capUsd, request.name), { forGood: true, spentUsd: spent });
+  // What is left to it: the cap less the run's spend and holds, or on a run with allowances what its provider's
+  // allowance and the pool leave it.
+  const left = room ? roomLeftUsd(room) : capUsd - spent - held;
   // Written so that a figure that is not a number refuses.
-  if (spent + held + request.holdUsd <= capUsd + FIT_TOLERANCE) return { heldUsd: request.holdUsd, stoppedUsd: () => request.holdUsd };
+  if (room ? request.holdUsd <= left + FIT_TOLERANCE : spent + held + request.holdUsd <= capUsd + FIT_TOLERANCE) return { heldUsd: request.holdUsd, stoppedUsd: () => request.holdUsd };
   // A call that may be sent for less (`least`: a scrape with fewer pages asked) is held at what is left, when that holds
   // its least: its sender then asks no more than that buys. Never above its price, never below its least.
   const least = request.least;
   const fits = least !== undefined && isFigure(least.usd) && least.usd < request.holdUsd;
-  const left = capUsd - spent - held;
   if (fits && least.usd <= left + FIT_TOLERANCE) {
     const heldUsd = Math.min(request.holdUsd, Math.max(least.usd, left));
     return { heldUsd, stoppedUsd: () => heldUsd };
   }
   // Refused: in the words of what it needs at the least, so the cap its words name sends it.
   const [needs, basis] = fits ? [least.usd, least.basis] : [request.holdUsd, request.basis];
-  const { text, figures } = paidRefusal(capUsd, spent, held, request.name, needs, basis);
+  const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, needs, { name: request.name, holdUsd: needs, basis }) : paidRefusal(capUsd, spent, held, request.name, needs, basis);
   throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
 }
 

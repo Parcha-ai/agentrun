@@ -345,15 +345,21 @@ export const fauxFetch = async (env: NodeJS.ProcessEnv, name: string) =>
 /** In the runner (one process for many runs): a claim's decision providers, built from the decision keys in its own
  *  environment (claim-secrets.ts read them from the store into it), never from a shared pipe or a process-wide cache. On
  *  the gateway route, Jev runs on the run's own model key the claim laid on that environment (jevRunKeyOf), or refuses. */
-export async function decisionProvidersIn(env: NodeJS.ProcessEnv): Promise<{ providers: Record<string, DecisionProvider>; default: string } | undefined> {
+export async function decisionProvidersIn(env: NodeJS.ProcessEnv): Promise<DecisionRegistry | undefined> {
   return decisionProvidersFrom(decisionKeysOf(env), env);
 }
+
+/** A run's decision providers by id, the one a node that names none is asked, and who each one's requests are charged to
+ *  (`chargedBy`, by provider id): the account whose key its route sends them on, the name a run's allowance for it is kept
+ *  under, so a decision draws that allowance before the pool. */
+export type DecisionRegistry = { providers: Record<string, DecisionProvider>; default: string; chargedBy: Record<string, string> };
 
 /** The decision providers on the keys `handed` (by name), with each provider's faux fetch read from `env` under --faux: Jev
  *  (TypeSafe's or OpenRouter's route), Parallel (its own API or OpenRouter), and OpenRouter's Decisions models. Undefined
  *  when `handed` names no provider key. */
-async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS.ProcessEnv): Promise<{ providers: Record<string, DecisionProvider>; default: string } | undefined> {
+async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS.ProcessEnv): Promise<DecisionRegistry | undefined> {
   const providers: Record<string, DecisionProvider> = {};
+  const chargedBy: Record<string, string> = {};
   // TypeSafe's SDK reads TYPESAFE_BASE_URL from the process's environment when given no base, and sends the key there:
   // on TypeSafe's route the base is always given, read from `env` by the rule a saved key's check takes it by
   // (typesafeBase), so the key goes where it was checked.
@@ -361,22 +367,28 @@ async function decisionProvidersFrom(handed: Record<string, string>, env: NodeJS
   if (jev) {
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = jevProvider({ ...jev, ...(faux ? { fetch: faux } : {}) });
+    chargedBy.jev = "provider" in jev ? "openrouter" : "typesafe";
   } else if (jevGatewayBase(env) !== undefined) {
     // No Jev key handed, and a model gateway: Jev through its TypeSafe route, on the run's own model key alone.
     const [{ jevProvider }, faux] = await Promise.all([import("@parcha/agentrun-jev"), fauxFetch(env, FAUX_JEV_ENV)]);
     providers.jev = gatewayJevProvider(jevProvider, jevGatewayBase(env)!, jevRunKeyOf(env), faux);
+    // The vendor behind the gateway's route, as a gateway model's request is held against its vendor.
+    chargedBy.jev = "typesafe";
   }
   if (handed[PARALLEL_KEY_ENV] !== undefined) {
     const [{ parallelProvider }, faux] = await Promise.all([import("@parcha/agentrun-decisions"), fauxFetch(env, FAUX_PARALLEL_ENV)]);
     providers.parallel = parallelProvider({ apiKey: handed[PARALLEL_KEY_ENV], ...(faux ? { fetch: faux } : {}) });
+    chargedBy.parallel = "parallel";
   } else if (handed[JEV_OPENROUTER_KEY_ENV] !== undefined) {
     // No Parallel key handed: Parallel's model through OpenRouter, on the OpenRouter key (parallelRoute chose it).
     const [{ parallelProvider }, faux] = await Promise.all([import("@parcha/agentrun-decisions"), fauxFetch(env, FAUX_OPENROUTER_ENV)]);
     providers.parallel = parallelProvider({ openrouter: { apiKey: handed[JEV_OPENROUTER_KEY_ENV], ...appOf(env) }, ...(faux ? { fetch: faux } : {}) });
+    chargedBy.parallel = "openrouter";
   }
   if (handed[JEV_OPENROUTER_KEY_ENV] !== undefined) {
     const [{ openrouterProvider }, faux] = await Promise.all([import("@parcha/agentrun-decisions"), fauxFetch(env, FAUX_OPENROUTER_ENV)]);
     providers.openrouter = openrouterProvider({ apiKey: handed[JEV_OPENROUTER_KEY_ENV], ...(faux ? { fetch: faux } : {}), ...appOf(env) });
+    chargedBy.openrouter = "openrouter";
   }
-  return Object.keys(providers).length ? { providers, default: DEFAULT_DECISION_PROVIDER } : undefined;
+  return Object.keys(providers).length ? { providers, default: DEFAULT_DECISION_PROVIDER, chargedBy } : undefined;
 }

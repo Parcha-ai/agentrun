@@ -41,7 +41,7 @@ import type { MountSpec } from "@parcha/agentrun-computer";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { openBeneath } from "./beneath.js";
 import type { GrepJob, GrepRules, GrepText } from "./grep-worker.js";
-import { relativeSegments } from "./paths.js";
+import { relativeSegments, skipSegments } from "./paths.js";
 import {
   abortError, EXEC_OUTPUT_MAX, type Entry, type ExecOptions, type ExecResult, GREP_FILE_MAX, GREP_LINE_MAX, GREP_MAX,
   GREP_TIME_MS, type GrepMatch, type GrepOptions, type GrepResult, READ_MAX, type Stat, type Workspace, WorkspaceError,
@@ -747,7 +747,7 @@ function grepRules(pattern: string, options: GrepOptions): { rules: GrepRules; t
   if (!Number.isFinite(timeMs) || timeMs <= 0) throw new WorkspaceError("REFUSED", "grep's timeMs is a number above 0");
   const rules = {
     pattern, glob: options.glob, limit: Math.min(max, GREP_MAX), fileMax: GREP_FILE_MAX, lineMax: GREP_LINE_MAX, probe: BINARY_PROBE,
-    ...(options.skip === undefined ? {} : { skip: relativeSegments(options.skip) }),
+    ...(options.skip === undefined ? {} : { skip: skipSegments(options.skip) }),
   };
   return { rules, timeMs: Math.min(timeMs, GREP_TIME_MS) };
 }

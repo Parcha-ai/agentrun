@@ -19,7 +19,9 @@ import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets } from "../secrets.js";
+import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets } from "../secrets.js";
+import { MONID_KEY_ENV } from "../monid.js";
+import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { putLiveViewer, dropLiveViewer } from "../browser-live.js";
@@ -82,7 +84,7 @@ import { loginForRun } from "../claude-login.js";
 import { harnessOfBody } from "../harness.js";
 import { agentRunLogin, LOGIN_CHANGED_SINCE_CLAIM, loginRunnerInProcess, loginTokensFor } from "../claude-login-token.js";
 import { logLine } from "../print.js";
-import type { Held, HeldComputerAsk } from "./held.js";
+import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused } from "./loop-contract.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
@@ -779,6 +781,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let chosen: Promise<LearnedFirst> | undefined;
   /** What the claim's learned first choice queued for its run's end (a check on its own key), run by its end-of-run step. */
   const atEnd = atRunEnd(log);
+  /** The claim's monid calls (monid-run.ts monidCaller), made at the first the run's process asks for. */
+  let monid: Promise<MonidCall | undefined> | undefined;
   const held: Held = {
     projectCheckpoint: (...args: [AbortSignal?]) => {
       if (args.length > 1 || args[0] !== undefined && !(args[0] instanceof AbortSignal)) throw new ClaimRefused("A project checkpoint accepts only its cancellation signal.");
@@ -909,6 +913,30 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const exposed = heldMcpOf(made, cut);
       return projectGate ? projectGate.capability(exposed) : exposed;
     }),
+    monidCall: async (name, input, context) => {
+      // The pin and the key are the runner's own reads of the claim (its revision's row, its claimed keys): the run's
+      // process names an endpoint and its input, and nothing else it says is trusted. No key crosses: only the answer,
+      // cut by the runner's redactor. A held run its model kept from running calls no tool.
+      if (modelRefused) throw refusedSpend();
+      const call = await (monid ??= (async () => monidCaller((await store.agents.revision(run.revisionId))?.monidPin ?? undefined, claimed, claim.runId, () => launch.maxCostUsd !== undefined, deps.evalFakes?.(run.agentId)?.monid))());
+      if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
+      const ask = isObject(context) ? context : {};
+      const answer = await call(String(name), dataOnly(input), { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}) });
+      // As JSON text, in pieces when it is long: a paid answer bigger than one channel message still reaches the run, which
+      // files it whole (monid.ts monidText). The text is let go once its last piece is read.
+      let text: string | undefined = JSON.stringify(cutDeep(dataOnly(answer), cut));
+      if (text.length <= MONID_PART_CHARS) return { json: text };
+      const parts = Math.ceil(text.length / MONID_PART_CHARS);
+      return {
+        parts,
+        part: async (index: number) => {
+          if (text === undefined || !Number.isInteger(index) || index < 0 || index >= parts) throw new ClaimRefused("a monid answer's pieces are read once, in order");
+          const piece = text.slice(index * MONID_PART_CHARS, (index + 1) * MONID_PART_CHARS);
+          if (index === parts - 1) text = undefined;
+          return piece;
+        },
+      };
+    },
     githubAppAccess: async () => {
       // A run's process mints for one thing alone: its revision's pull-request checkout (pr-checkout.ts), of the pull
       // request its launch's payload names, contents read. Its MCP mints on the runner (mcp above). So the mint handed
@@ -1311,6 +1339,17 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
 
 /** The environment a run's process starts with: the runner's run environment's plain values (runEnv: its secrets are
  *  not enumerable, so none is here), no key-shaped name, and where its keys come from. */
+/** The tool keys a claim reads that its runner keeps (an account's key that its runner makes the calls on for the run):
+ *  never on a run's process's pipe. monid's: held.ts monidCall. */
+export const RUNNER_HELD_KEYS: readonly string[] = [MONID_KEY_ENV];
+
+/** `env`, its every property's descriptor kept (a model key is not enumerable), less RUNNER_HELD_KEYS. */
+function withoutRunnerHeld(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = copyEnv(env);
+  for (const name of RUNNER_HELD_KEYS) delete out[name];
+  return out;
+}
+
 function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>): NodeJS.ProcessEnv {
   const plain: NodeJS.ProcessEnv = {};
   for (const name of Object.keys(base)) if (typeof base[name] === "string") plain[name] = base[name];
@@ -1418,7 +1457,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // over the claim's environment, so a run on a --faux runner, or held, never has that key read for it.
         // Copies: the runner's own reads (heldFor's `claimed`: what the run's learning must never keep) stay whole.
         const keyed = (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId)) !== undefined;
-        const toProcess = keyed ? withoutModelKeys({ ...claimed }) : claimed;
+        // The monid key stays here too: the runner makes the run's monid calls for it (held.monidCall), so no code the run
+        // runs can spend the server's monid account outside the run's grants and cap.
+        const toProcess = withoutRunnerHeld(keyed ? withoutModelKeys({ ...claimed }) : claimed);
         // The saved gateway's key, kept off the claim's tool keys (claimSecrets), is handed for the run's model routes alone,
         // read as the server's model keys are (savedModelKeys, over the claim's environment the gateway was laid over), as a
         // run in this process reads it from its environment by name; none to a run that brings its own key, and none to a

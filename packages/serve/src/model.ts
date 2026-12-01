@@ -14,7 +14,7 @@ import type { InputIssue } from "./errors.js";
 import { DEFAULT_HARNESS, HARNESS_CATALOG_VENDOR, HARNESS_MODEL_ENV, PLAN_HARNESSES } from "./harness.js";
 import { builtinHarness, factsOf, HARNESS_MODULES_ENV, HARNESS_RECIPES_ENV, HARNESS_TABLE_ENV, type HarnessEntry, harnessIds, harnessOf } from "./harness-table.js";
 import type { Revision } from "./agent-rows.js";
-import { gatewayBase, modelGatewayBase } from "./provider.js";
+import { gatewayBase, modelGatewayBase, priceModelFor } from "./provider.js";
 import { modelFormWhy } from "./model-form.js";
 // Leaves, which the key rows below read as this module loads, in any import order (wires.ts, adapter-facts.ts).
 import { ADAPTER_FACTS } from "./adapter-facts.js";
@@ -680,8 +680,8 @@ export async function runModelRef(env: NodeJS.ProcessEnv, revision: Revision): P
  *  has no price for here: a gateway's (AGENT_MODEL_BASE_URL) id with no price set and none in the catalog in any form
  *  (gatewayPrices), and OpenRouter's routers anywhere (their $0 is no price: routersOf). None else: pi-ai's providers
  *  price their own models, a $0 entry included, and a harness on a wire the gateway does not serve
- *  (Anthropic's Messages: provider.ts WIRES) prices
- *  by its catalog entry, and a ChatGPT plan's model costs no dollars. One a cap cannot be kept on: capabilities' `models.priced`, and blockersOf's refusal of a capped
+ *  (Anthropic's Messages: provider.ts WIRES) prices by its catalog entry unless its own base sends it to the gateway
+ *  (ANTHROPIC_BASE_URL naming it: a hosted server's `agent-model/<id>`), and a ChatGPT plan's model costs no dollars. One a cap cannot be kept on: capabilities' `models.priced`, and blockersOf's refusal of a capped
  *  run. A model chooseModel cannot give is not this one's to say (its own blocker says why). */
 export async function unpricedModels(env: NodeJS.ProcessEnv, ref: string | undefined, tiers: readonly Tier[] = ["default"], harness: string = DEFAULT_HARNESS): Promise<string[]> {
   const facts = harnessOf(env, harness)?.facts;
@@ -697,9 +697,14 @@ export async function unpricedModels(env: NodeJS.ProcessEnv, ref: string | undef
   }
   // OpenRouter's routers on any wire: their catalog zeros are no price (routersOf).
   const routers = [...routersOf(byTier.values())];
-  if (!env.AGENT_MODEL_BASE_URL || (facts && !wireOf(facts.wire)?.gateway)) return routers;
-  const priced = await gatewayPrices(env, byTier, namedBy);
-  return [...new Set([...routers, ...[...byTier.values()].map((model) => model.modelId).filter((id) => !priced.has(id))])];
+  if (!env.AGENT_MODEL_BASE_URL) return routers;
+  // The models sent to the gateway, each priced as the gateway's (gatewayPrices): every one on a wire the gateway serves,
+  // and on another wire one its harness's base sends there too (claude-agent's Messages where ANTHROPIC_BASE_URL names
+  // the gateway: providerFor's priceModel is the gateway's), as the claimed run prices it (runModels).
+  const sent = facts && !wireOf(facts.wire)?.gateway ? new Map([...byTier].filter(([, model]) => priceModelFor(facts.wire, env, model, harness).provider === MODEL_PROVIDER)) : byTier;
+  if (!sent.size) return routers;
+  const priced = await gatewayPrices(env, sent, namedBy);
+  return [...new Set([...routers, ...[...sent.values()].map((model) => model.modelId).filter((id) => !priced.has(id))])];
 }
 
 /** The requests a Models object sends, each with its options third. */
