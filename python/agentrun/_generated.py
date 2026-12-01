@@ -462,6 +462,8 @@ __all__ = [
     "GetLearningLoopResponse",
     "GetLearningLoopResponseCompilesItem",
     "GetLearningLoopResponseCompilesItemAttemptsItem",
+    "GetLiveResponse",
+    "GetLiveResponseChecks",
     "GetLocalModelResponse",
     "GetLocalModelResponseMachine",
     "GetLocalModelResponseMachineGpu1",
@@ -4129,6 +4131,15 @@ class GetCapacityResponseRunnersItem(TypedDict):
 class GetCapacityResponseHandBacks(TypedDict):
     window_minutes: int
     count: int
+
+
+class GetLiveResponse(TypedDict):
+    status: Literal["ok", "failing"]
+    checks: GetLiveResponseChecks
+
+
+class GetLiveResponseChecks(TypedDict):
+    event_loop: Literal["ok", "stalled"]
 
 
 class _CompleteCliLearningRunBodyRequired(TypedDict):
@@ -12704,6 +12715,7 @@ OPERATIONS: dict[str, Operation] = {
     "verifyNative": Operation(method="POST", path="/agents/{agent_id}/native/verify", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listApiKeys": Operation(method="GET", path="/settings/api-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getCapacity": Operation(method="GET", path="/capacity", path_params=(), multi_segment=(), query=("window",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getLive": Operation(method="GET", path="/live", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "completeCliLearningRun": Operation(method="POST", path="/cli-learning/runs/{run_id}/complete", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "enrollCliLearning": Operation(method="POST", path="/cli-learning/connections", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "cliLearningEvents": Operation(method="POST", path="/cli-learning/runs/{run_id}/events", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13015,6 +13027,10 @@ class CapabilitiesResource(Group):
     def get_capacity(self, *, window: int | None = None, timeout: float | None = None) -> GetCapacityResponse:
         """The runs waiting and held, the live runners and the recent hand-backs (GET /capacity)."""
         return self._call("getCapacity", (), None, {"window": window}, timeout=timeout)
+
+    def get_live(self, *, timeout: float | None = None) -> GetLiveResponse:
+        """Whether this server's process is up and its event loop turns (GET /live)."""
+        return self._call("getLive", (), None, None, timeout=timeout)
 
 
 class CliLearningResource(Group):
