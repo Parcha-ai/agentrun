@@ -515,6 +515,9 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(options.now ? { now: options.now } : {}),
         ...(options.zone ? { zone: options.zone } : {}),
         ...(options.barrierTimers ? { barrierTimers: options.barrierTimers } : {}),
+        // The transcript mirrored into the session's records is cut as its model requests are (the host's cut), on a
+        // person's login too, whose requests the proxy never sees.
+        ...(io.models.cutRequest ? { cut: (text: string) => io.models.cutRequest!(text) } : {}),
         // The host's gate, asked about each host-tool call and each WebSearch before it is written or run.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
       });

@@ -15,6 +15,8 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 const { ARCHIL_API_KEY_ROW: SETTINGS_API_ROW, DEFAULT_ARCHIL_EXEC_IMAGE, loadArchilSettings, saveArchilSettings } = archilSettings;
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
 import { storeOn } from "./store-helpers.mjs";
+/** A redactor that holds no value: what the Mode 2 Workspace writes goes as it is (held-files.ts). */
+const KEEP_FILES = Object.defineProperty((text) => text, "heldValues", { value: () => [] });
 
 const KEY = randomBytes(32);
 const API = "fake-test-key-api-0001";
@@ -100,7 +102,7 @@ test("archil claim: with no image saved, a run's exec runs in serve's default im
   const execImages = async (settings) => {
     const disk = new FakeArchilDisk();
     const { claim } = await claimOf({ settings, disk });
-    const { workspace, end } = await openRunWorkspace({ mode: 2, agentId: "acme-0123456789abcdef", runId: "r1", log: () => {}, archil: claim });
+    const { workspace, end } = await openRunWorkspace({ mode: 2, redact: KEEP_FILES, agentId: "acme-0123456789abcdef", runId: "r1", log: () => {}, archil: claim });
     await workspace.exec(["true"], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, timeoutMs: 10_000 });
     await end();
     return disk.calls.filter((call) => call.op === "exec").map((call) => call.image);
