@@ -194,9 +194,19 @@ test("the claim cap: a runner holding AGENTRUN_RUNNER_MAX_CLAIMS claims is hande
   assert.equal(second.status, 429, JSON.stringify(second.body));
   assert.equal(second.body.error.code, "live_cap");
   assert.equal(api.refusals.get("live_cap"), 1);
-  // Once the first runner says it stopped, the key has room again.
+  // A runner that says it left while it still holds runs keeps its slot: no room for another beside it.
+  assert.equal((await call("POST", "/v2/runner/presence:remove", { body: { incarnation: "gone" } })).status, 200);
+  assert.equal((await call("POST", "/v2/runner/hello", { runner: "runner-2" })).status, 429, "its claims still held");
+  // Once its runs are given back, its leaving makes room.
+  for (const one of first.body.claims) assert.equal((await call("POST", `/v2/runner/claims/${one.claim.runId}:release`, { token: one.token, epoch: one.claim.epoch, body: { state: "parked" } })).status, 200);
   assert.equal((await call("POST", "/v2/runner/presence:remove", { body: { incarnation: "gone" } })).status, 200);
   assert.equal((await call("POST", "/v2/runner/hello", { runner: "runner-2" })).status, 200);
+  // Two waits at once for one runner never claim past its cap between them.
+  await queue(server, "capped-3");
+  await queue(server, "capped-4");
+  const both = await Promise.all([call("POST", "/v2/runner/claims:wait", { runner: "runner-2", body: { free: 2 } }), call("POST", "/v2/runner/claims:wait", { runner: "runner-2", body: { free: 2 } })]);
+  const won = both.flatMap((one) => (one.status === 200 ? one.body.claims : []));
+  assert.equal(won.length, 2, `at most the cap between two waits at once: ${JSON.stringify(both.map((one) => one.status))}`);
 });
 
 test("a runner that pins another key than the server's sends nothing: the connection is refused at its handshake", async (t) => {

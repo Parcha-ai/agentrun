@@ -377,6 +377,8 @@ export const SQLITE_RUNNER_NEEDS: readonly { readonly table: string; readonly co
   { table: "settings", columns: ["connector_id"], why: "add native command ownership metadata" },
   { table: "runs", columns: ["cost_upper_bound"], why: "add the bound beside each run's cost" },
   { table: "runs", columns: ["labels"], why: "add each run's labels" },
+  // Every claim and release writes it (claimSet, release).
+  { table: "runs", columns: ["claim_token_hash"], why: "add each run's claim token" },
   { table: "run_launch", columns: ["census"], why: "add each run's census" },
   { table: "triggers", columns: ["template_id"], why: "add each trigger's package mark" },
   { table: "runners", columns: ["host"], why: "keep each runner's word that it is there and its relay in one table (runners)" },

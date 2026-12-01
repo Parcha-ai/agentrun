@@ -88,6 +88,16 @@ export interface RemoteRunnerPortOptions {
 type Answer = Record<string, unknown>;
 type ClaimAnswer = { claim: Claim; token: string; envelope: Record<string, unknown> };
 
+/** A connection that was never made: nothing of the call reached the server, so it is safe to send again. */
+const NEVER_SENT = new Set(["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
+const neverSent = (error: unknown): boolean => {
+  for (let at: unknown = error; at instanceof Error; at = (at as Error & { cause?: unknown }).cause) if (NEVER_SENT.has((at as Error & { code?: string }).code ?? "")) return true;
+  return false;
+};
+/** The longest one attempt of a call may take before it is given up (ms): a server that holds a connection open and
+ *  answers nothing never holds a renewal past its lease. A claims:wait gets its own wait on top. */
+const ATTEMPT_MS = 5_000;
+
 /** The server's runner API as a RunnerPort. */
 export class RemoteRunnerPort {
   readonly #options: RemoteRunnerPortOptions;
@@ -108,8 +118,11 @@ export class RemoteRunnerPort {
     return held?.epoch === claim.epoch ? held.token : undefined;
   }
 
-  /** One call of the API: tried again while the server may be restarting, up to the retry budget, unless `once`. */
-  async #call(method: "GET" | "POST", path: string, body: unknown, options: { readonly claim?: Pick<Claim, "runId" | "epoch">; readonly signal?: AbortSignal; readonly once?: boolean } = {}): Promise<Answer> {
+  /** One call of the API: tried again while the server may be restarting, up to the retry budget, unless `once`; each
+   *  attempt bounded by ATTEMPT_MS (plus `waitMs`). A `write` (a release, a take, a retry: not safe to repeat) is sent
+   *  again only when its connection was never made; any other failure of it is Unanswered, so its caller reads back
+   *  what landed. */
+  async #call(method: "GET" | "POST", path: string, body: unknown, options: { readonly claim?: Pick<Claim, "runId" | "epoch">; readonly signal?: AbortSignal; readonly once?: boolean; readonly write?: boolean; readonly waitMs?: number } = {}): Promise<Answer> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.#options.key}`, [RUNNER_NAME_HEADER]: this.#options.runner, "content-type": "application/json" };
     if (options.claim) {
       const token = this.tokenOf(options.claim);
@@ -123,12 +136,13 @@ export class RemoteRunnerPort {
     for (;;) {
       let response: Awaited<ReturnType<typeof undiciFetch>>;
       try {
-        response = await undiciFetch(url, { method, headers, dispatcher: this.#agent, ...(method === "GET" ? {} : { body: JSON.stringify(body ?? {}) }), ...(options.signal ? { signal: options.signal } : {}) });
+        const attempt = AbortSignal.timeout(ATTEMPT_MS + (options.waitMs ?? 0));
+        response = await undiciFetch(url, { method, headers, dispatcher: this.#agent, ...(method === "GET" ? {} : { body: JSON.stringify(body ?? {}) }), signal: options.signal ? AbortSignal.any([options.signal, attempt]) : attempt });
       } catch (error) {
         if (options.signal?.aborted) throw error;
         // No answer: the server may be between two processes. A call that may have landed (anything but a refused
         // connection) is said as Unanswered once the budget is spent, so its caller reads back what it holds.
-        if (options.once || Date.now() + backoff > until) throw new Unanswered(`${method} ${path} (${(error as Error).message})`, this.#options.retryMs ?? REMOTE_RETRY_MS);
+        if (options.once || (options.write && !neverSent(error)) || Date.now() + backoff > until) throw new Unanswered(`${method} ${path} (${(error as Error).message})`, this.#options.retryMs ?? REMOTE_RETRY_MS);
         await new Promise((resolve) => setTimeout(resolve, backoff));
         backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
         continue;
@@ -188,7 +202,7 @@ export class RemoteRunnerPort {
       const signal = this.#waits.signal;
       let answer: Answer;
       try {
-        answer = await this.#call("POST", "/claims:wait", { free: k, except: options.except ?? [], waitMs: this.#options.waitMs ?? 0 }, { signal, once: true });
+        answer = await this.#call("POST", "/claims:wait", { free: k, except: options.except ?? [], waitMs: this.#options.waitMs ?? 0 }, { signal, once: true, waitMs: this.#options.waitMs ?? 0 });
       } catch (error) {
         if (signal.aborted) return [];
         throw error;
@@ -235,7 +249,7 @@ export class RemoteRunnerPort {
   };
 
   release = async (claim: Claim, options: { state?: ReleasedState; wakeAt?: number | null; backoffUntil?: number | null; cut?: "drain" | "retry" } = {}): Promise<void> => {
-    await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}:release`, options, { claim });
+    await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}:release`, options, { claim, write: true });
     this.#forget(claim);
   };
 
@@ -267,11 +281,11 @@ export class RemoteRunnerPort {
   };
 
   take = async (claim: Claim, commandId: number, outcome?: "taken" | "refused", reason?: string): Promise<void> => {
-    await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}/commands/${commandId}:take`, { ...(outcome ? { outcome } : {}), ...(reason !== undefined ? { reason } : {}) }, { claim });
+    await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}/commands/${commandId}:take`, { ...(outcome ? { outcome } : {}), ...(reason !== undefined ? { reason } : {}) }, { claim, write: true });
   };
 
   retry = async (claim: Claim, commandId: number): Promise<number> => {
-    const answer = await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}/commands/${commandId}:retry`, {}, { claim });
+    const answer = await this.#call("POST", `/claims/${encodeURIComponent(claim.runId)}/commands/${commandId}:retry`, {}, { claim, write: true });
     return Number(answer.tries);
   };
 

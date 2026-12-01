@@ -126,6 +126,18 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     for (const wake of waiting) wake();
     waiting.clear();
   });
+  /** Each runner's claims:wait in flight, so two at once never both read the same held count past the cap. */
+  const claiming = new Map<string, Promise<unknown>>();
+  const oneAtATime = <T>(runner: string, work: () => Promise<T>): Promise<T> => {
+    const before = claiming.get(runner) ?? Promise.resolve();
+    const mine = before.catch(() => undefined).then(work);
+    const tail = mine.catch(() => undefined);
+    claiming.set(runner, tail);
+    void tail.then(() => {
+      if (claiming.get(runner) === tail) claiming.delete(runner);
+    });
+    return mine;
+  };
   const heard = (request: RouteRequest) => {
     if (!live.touch(request.key, request.runner)) throw new RunnerApiError(429, "live_cap", `this runner key already keeps ${caps.maxLive} runners live (AGENTRUN_RUNNER_MAX_LIVE): runner ${request.runner} is refused until one of them stops`);
   };
@@ -165,7 +177,9 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     route("POST", "/presence:remove", "runner", async (request) => {
       if (typeof request.body.incarnation !== "string") throw new RunnerApiError(400, "bad_request", "presence:remove takes { incarnation }");
       await store.runners.remove(request.runner, request.body.incarnation);
-      live.forget(request.key, request.runner);
+      // Its live slot goes only once it holds no claim: a runner that says it left while it still holds runs keeps its
+      // slot until they are given back or lapse, so a remove never makes room for another runner beside it.
+      if ((await store.runs.claimsOf(request.runner)).length === 0) live.forget(request.key, request.runner);
       return {};
     }),
     // Up to `free` runs claimed for the runner, each with its claim token, held open up to `waitMs` while there is none.
@@ -179,12 +193,15 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       for (;;) {
         // A runner that stopped waiting (its close) is handed nothing: a claim made now would reach no one.
         if (request.signal.aborted) return { claims: [] };
-        // The claim cap: what the runner already holds counts against it, whatever it says it has room for.
-        const held = (await store.runs.claimsOf(request.runner)).length;
-        const k = Math.min(free, caps.maxClaims - held);
-        if (k <= 0) throw new RunnerApiError(429, "claim_cap", `runner ${request.runner} holds ${held} claims, the most one runner holds through the runner API (AGENTRUN_RUNNER_MAX_CLAIMS ${caps.maxClaims})`);
-        const tokens = Array.from({ length: k }, () => mintClaimToken());
-        const claims = await store.runs.claimMany(request.runner, k, { leaseMs, except, tokenHashes: tokens.map((one) => one.hash) });
+        // The claim cap: what the runner already holds counts against it, whatever it says it has room for. The count and
+        // the claim are one step per runner (oneAtATime), so two waits at once never both claim up to the cap.
+        const { claims, tokens } = await oneAtATime(request.runner, async () => {
+          const held = (await store.runs.claimsOf(request.runner)).length;
+          const k = Math.min(free, caps.maxClaims - held);
+          if (k <= 0) throw new RunnerApiError(429, "claim_cap", `runner ${request.runner} holds ${held} claims, the most one runner holds through the runner API (AGENTRUN_RUNNER_MAX_CLAIMS ${caps.maxClaims})`);
+          const minted = Array.from({ length: k }, () => mintClaimToken());
+          return { claims: await store.runs.claimMany(request.runner, k, { leaseMs, except, tokenHashes: minted.map((one) => one.hash) }), tokens: minted };
+        });
         // claimMany answers its claims in the order the runs were picked, the order the tokens were written in.
         if (claims.length > 0) return { claims: claims.map((claim, i) => claimAnswer(claim, tokens[i]!.token)) };
         const left = until - Date.now();
@@ -323,6 +340,9 @@ export function runnerApiHandler(routes: readonly RunnerRoute[], deps: { readonl
       if (!found) throw new RunnerApiError(404, "no_route", `${req.method} ${url.pathname}, which the runner API does not serve`);
       const runner = req.headers[RUNNER_NAME_HEADER];
       if (typeof runner !== "string" || !RUNNER_NAME.test(runner)) throw new RunnerApiError(400, "bad_request", `a runner API request names its runner in ${RUNNER_NAME_HEADER}`);
+      // The body is read before a claim's token is checked, so the check is as late as the handler's own work: a body held
+      // back until after the lease never reaches a handler under a claim that ran out meanwhile.
+      const body = req.method === "GET" ? {} : await bodyOf(req);
       let claim: RouteRequest["claim"];
       if (found.route.scope === "claim") {
         const runId = found.params.run;
@@ -333,7 +353,6 @@ export function runnerApiHandler(routes: readonly RunnerRoute[], deps: { readonl
         claim = { runId, epoch, runner };
         if (!(await deps.store.runs.claimTokenHeld(claim, sha256Hex(token)))) throw new RunnerApiError(409, "fenced", `runner ${runner} called ${found.route.path} for run ${runId} at epoch ${epoch} with a claim token that does not hold the run`);
       }
-      const body = req.method === "GET" ? {} : await bodyOf(req);
       const closed = new AbortController();
       res.once("close", () => closed.abort());
       answer(res, 200, await found.route.handle({ runner, key, body, params: found.params, signal: closed.signal, ...(claim ? { claim } : {}) }));
