@@ -35,7 +35,7 @@ import { isMedia, latest, NO_ANSWER, pendingQuestion, viewKind } from "@/lib/vie
 import type { ComputerHoldAnswer, Computers, GradeAnswer, GradeBody, HandBackOutcome, Run, RunComputer, RunFile, RunLearningRead, RunTrace as RunTraceData, RunUsage, TimelineRow } from "@/lib/v2";
 
 export type RunDetailProps = {
-  /** What the run waits on now (the timeline page's `in_flight`), shown under its header while it is live (GRE-4835). */
+  /** What the run waits on now (the timeline page's `in_flight`), shown under its header while it is live. */
   inFlight?: readonly InFlightItem[];
   run: Run;
   agentName: string;
@@ -299,7 +299,7 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
     // keep their own heights and the tab body takes what it needs, instead of what is left of 390 px (nothing).
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       <RunHeader run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
-      {/* What it waits on now, each with how long: under the header, whatever tab is open (GRE-4835). */}
+      {/* What it waits on now, each with how long: under the header, whatever tab is open. */}
       <InFlight items={inFlight} />
       <Tabs id="run-views" label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />
       {tab === "graph" ? <div {...tabPanelProps("run-views", tab)} className="min-h-0 flex-1 short:min-h-96">{graphView}</div>

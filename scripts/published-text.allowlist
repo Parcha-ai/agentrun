@@ -1,0 +1,9 @@
+# Reviewed exceptions to published-text.denylist. One per line, tab-separated:
+#   path<TAB>rule<TAB>text the matching line holds<TAB>why it stays
+# An entry matches a finding of that rule in that file on a line holding that text. An entry that matches nothing fails
+# scripts/published-text.test.mjs, so the list cannot go stale.
+README.md	grep-brand	Built by [Grep.ai](https://grep.ai)	the attribution line the maintainers keep
+packages/serve/test/fixtures/scrub-negatives/README.md	machine-path	`/home/settings`	the scrubber fixture names a web route it must leave alone
+packages/serve/test/fixtures/scrub-negatives/addresses.txt	machine-path	/srv/data/uploads	the scrubber fixture lists a server path that is no secret
+connector/src/agentrun_connector/device_auth.py	hosted-scope	{"research:read", "research:write"}	the scopes the hosted control plane grants a device login today; changes with that server
+connector/tests/test_cli_process.py	hosted-scope	"research:read research:write	mirrors the device login check in device_auth.py
