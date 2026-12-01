@@ -74,7 +74,7 @@ import { workflowsAt } from "./learning-seed.js";
 import { claimMetering, heldMcpOf, mcpForClaim } from "./mcp-run.js";
 import { learnedTiers, learnsWorkflows, mcpReachOf, type AdapterSpecDeps } from "./adapter-run-spec.js";
 import { createDispatchLoop } from "./dispatch.js";
-import { refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
+import { refuseHarnessOff, refuseRecipeTriggerRun, resolveRunnerLoop, underServerCeilings, withSavedGatewayDeps } from "./harness-loops.js";
 import { isWorkflowRevision } from "./workflow-loop.js";
 import type { ClaudeAgentLogin } from "@parcha/agentrun-harness-claude";
 import { loginForRun } from "../claude-login.js";
@@ -99,7 +99,8 @@ import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { beginSourceIO, type SourceIOReceipt } from "../source-sync/io.js";
 import type { ProjectCheckpoint, ProjectUncertain } from "../source-sync/checkpoints.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
-import { attachedIn, type RunComputer, runTools, type RunTools } from "../workspace/run-tools.js";
+import { agentsShut, attachedIn, type RunComputer, runTools, type RunTools } from "../workspace/run-tools.js";
+import { localWorkspace } from "../workspace/local.js";
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -880,10 +881,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // Opened once, and let go at the claim's release; an open that failed is tried again at the next answer. Its release is
       // registered here, before any open, so an open still running at the release is ended too, and a filing after it opens
       // nothing (openedAtUse). work() is read only when a call's answer files something (mcp-gateway.ts textOf, fileResults).
+      // Never under .agents/, as a spec's filing is (run-tools.ts agentsShut).
       const disk = await archilOf();
       const overTheDisk = disk === undefined ? undefined : openedAtUse(() => openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: disk, sweep: false, log }));
       if (overTheDisk) releases.push(() => overTheDisk.end());
-      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: () => (overTheDisk === undefined ? runFolder(deps.data, run.agentId, claim.runId) : mountedFolder ?? overTheDisk.workspace()), launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...claimMetering(deps, undefined, launch) });
+      const filed = async () => agentsShut(overTheDisk === undefined ? localWorkspace(runFolder(deps.data, run.agentId, claim.runId)) : mountedFolder ?? await overTheDisk.workspace());
+      const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...claimMetering(deps, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
       const exposed = heldMcpOf(made, cut);
@@ -1210,7 +1213,9 @@ export { RECIPE_SIGN_IN_PERSON_ONLY } from "./harness-loops.js";
  *  (heldFor claudeLogin), and is refused there, in fixed words, when that read names none or another folder. A run that
  *  sends no model key (sendsNoModelKey) reads no login at its claim: it is never handed one, so never refused for one. */
 export type ClaimPlace = { readonly stays: true } | { readonly stays: false; readonly login: ClaudeAgentLogin | undefined };
-export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
+export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey" | "serverFacts">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
+  // A harness this runner does not offer (harness-allow.ts): refused before its process or folder is made.
+  await refuseHarnessOff(deps, harness);
   // A recipe's harness reads its install, its check's note and its owner's sign-in, each the server user's alone: never
   // opened to a slot's user (the sign-in least of all), so where each run is a user of its own it is refused here. And a
   // plan-billed one's run that no person started (a schedule's, a trigger's) never runs on its owner's sign-in: only on
@@ -1519,7 +1524,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).
-            ...((await servesOthers(deps.serverFacts ?? KNOWS_NOTHING)) ? {} : { servesOwner: true as const }),
+            ...((await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING)) ? {} : { servesOwner: true as const }),
             ...(deps.githubApi ? { githubApi: deps.githubApi } : {}),
             ...(deps.githubWeb ? { githubWeb: deps.githubWeb } : {}),
             ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}),

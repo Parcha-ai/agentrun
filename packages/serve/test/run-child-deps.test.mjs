@@ -27,6 +27,6 @@ test("a run's process takes the plane its start hands it as its claimed plane, a
 // apart that knows nothing, serving others, so claude-agent's CLI is handed no skill.
 test("a run's process takes whom its server serves from its runner: serving its owner only when told so", async () => {
   const { servesOthers } = await import("../dist/serves-others.js");
-  assert.equal(await servesOthers(depsOf({ ...init, servesOwner: true }).serverFacts), false, "told it serves its owner alone");
-  assert.equal(await servesOthers(depsOf(init).serverFacts), true, "told nothing: serving others");
+  assert.equal(await servesOthers(depsOf({ ...init, servesOwner: true }).serverFacts()), false, "told it serves its owner alone");
+  assert.equal(await servesOthers(depsOf(init).serverFacts()), true, "told nothing: serving others");
 });

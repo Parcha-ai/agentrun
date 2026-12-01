@@ -9,12 +9,13 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
-import { pageTools } from "@parcha/pi-browser";
+import { pageTools, workspaceFiles } from "@parcha/pi-browser";
 import { createBrowserExtension } from "@parcha/pi-browser/durable";
 import { FakeBackend, fakeDriver, fixturePage } from "@parcha/pi-browser/testing";
 import { sessionSpec } from "../dist/core/custody.js";
 import { pageDriver } from "../dist/driver/page-driver.js";
 import { fakeStagehand, nameOf, png, unanswered } from "./fixtures/fake-stagehand.mjs";
+import { folderWorkspace } from "./fixtures/folder-workspace.mjs";
 import { BrowserFailureError, browserFailure, pageTools as pageToolsOf } from "@parcha/pi-browser";
 
 const START = "https://example.test/start";
@@ -33,7 +34,7 @@ async function session(t, calls, { backend = new FakeBackend({ start: START, pag
     ...(onSession ? { onSession } : {}),
     ...(crossing ? { crossing } : {}),
     ...(gates ? { gates } : {}),
-    ...(workspace ? { workspace: () => workspace } : {}),
+    ...(workspace ? { workspace: () => folderWorkspace(workspace), files: workspaceFiles(workspace) } : {}),
     ...(handoff ? { handoff } : {}),
   });
   const model = fauxProvider({ models: [{ id: "faux-1" }] });

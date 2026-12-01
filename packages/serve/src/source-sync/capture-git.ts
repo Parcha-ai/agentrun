@@ -94,8 +94,8 @@ export async function captureGit(work: Workspace, scratch: Workspace, options: P
     index.set(pathOf(match[3]!), { mode: match[1]!, oid: match[2]! });
   }
   // Evaluate each directory's rules in the isolated database before descending. Neither the ignored tree's
-  // contents nor its links/nested repositories consume the durable project's limits. Tracked descendants and
-  // authored skills remain selected even under an ignored parent.
+  // contents nor its links/nested repositories consume the durable project's limits. Tracked descendants remain
+  // selected even under an ignored parent. Authored skills are the baseline's, never read here (capture-project.ts).
   const trackedParents = new Set<string>();
   for (const path of index.keys()) {
     const parts = path.split("/");
@@ -124,8 +124,7 @@ export async function captureGit(work: Workspace, scratch: Workspace, options: P
       const requested = new Set(names);
       for (const name of found) { if (!requested.has(name)) refuse(); ignored.add(name); }
     }
-    return new Set(rows.filter(row => row.path === "" || row.path === ".git" || !ignored.has(row.path) || trackedParents.has(row.path)
-      || options.retain.some(path => row.path === path || row.path.startsWith(`${path}/`) || path.startsWith(`${row.path}/`))).map(row => row.path));
+    return new Set(rows.filter(row => row.path === "" || row.path === ".git" || !ignored.has(row.path) || trackedParents.has(row.path)).map(row => row.path));
   };
   const inventory = await options.inventory(select);
   // Only selected placeholders and ignore rules enter the private work tree; no project program is executed.

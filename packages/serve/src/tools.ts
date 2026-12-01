@@ -26,6 +26,7 @@ import { fetchOptions } from "./web-run.js";
 import { harnessIds, onAdapter } from "./harness-table.js";
 import { META_TOOLS } from "./meta-tool-names.js";
 import { localFolderOf } from "./workspace/local.js";
+import type { DownloadsWorkspace } from "@parcha/pi-browser";
 import { type Complete, LLM_TOOL } from "./llm.js";
 import { DOCUMENTS_ENV, PDF_PAGES_TOOL, pdfPages } from "./pdf-pages.js";
 import { FAUX_ENV, workflowNodes } from "./model.js";
@@ -329,6 +330,24 @@ export const evidenceIn = (work: Workspace) => {
   };
 };
 
+/** The run's Workspace as browser_downloads writes into it (pi-browser's DownloadsWorkspace): its own calls, which follow
+ *  no link on the way to a path or at its end (workspace/local.ts walks each by handles opened O_NOFOLLOW, and its read
+ *  opens a file O_NONBLOCK and refuses anything but a regular one), so a folder of the run's that a computer sharing it
+ *  swaps for a link leads no write outside the run's folder. Undefined for a Workspace that cannot make a file without
+ *  the chance of replacing one (no writeNew). */
+export const downloadsInto = (work: Workspace): DownloadsWorkspace | undefined => {
+  const writeNew = work.writeNew?.bind(work);
+  if (writeNew === undefined) return undefined;
+  return {
+    read: (path, range) => work.read(path, range),
+    stat: (path) => work.stat(path),
+    mkdir: (path) => work.mkdir(path),
+    write: (path, data) => work.write(path, data),
+    writeNew,
+    remove: (path, options) => work.remove(path, options),
+  };
+};
+
 /** What browser_upload may choose: a file of the run's Workspace, the one its read opens, by a path relative to it. The
  *  Workspace refuses a path that would leave it (absolute, "..", a link anywhere on the way), so nothing outside the run's
  *  folder is ever read; a file must be a regular one of at most `maxBytes`. `mime` names its media type by its name.
@@ -492,7 +511,7 @@ const browserTool: ToolEntry = {
   // (its reconcile, its release and drain, its live view hang off that run's lifecycle). A node naming it is refused when
   // its definition is saved (runnable.ts), never accepted and then failed at its run.
   nodes: false,
-  // Its downloads go into work/ by path (pi-browser), which a box's command could turn through a link.
+  // It saves files into work/ from this server (its downloads, its evidence), outside any box.
   runnerOnly: true,
   bind: async (host) => {
     const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
@@ -641,12 +660,12 @@ const browserTool: ToolEntry = {
     // The run's own Workspace, the one its read opens (on the runner: Mode 1's local folder, Mode 2's folder on the run's
     // disk): the browser files its evidence there, and browser_upload chooses from it.
     const work = host.workspace ?? localWorkspace(host.where.work);
-    // browser_downloads copies into a folder by its local path (pi-browser fetchDownloads), so it is listed only where the
-    // run's Workspace is a folder of this machine (never on Mode 2's disk, where the run's read would not find what it
-    // copied), and only for a provider that keeps a session's downloads (Browserbase's; Kernel's keeps none).
-    const folder = localFolderOf(work);
+    // browser_downloads copies through that Workspace's own calls (downloadsInto), never by a path of this machine. It is
+    // listed only where the run's Workspace is a folder of this machine (Mode 1), and only for a provider that keeps a
+    // session's downloads (Browserbase's; Kernel's keeps none).
+    const into = localFolderOf(work) === undefined ? undefined : downloadsInto(work);
     const keepsDownloads = typeof (parts.provider as { downloads?: unknown } | undefined)?.downloads === "object";
-    const files = { files: uploadsFrom(work, MAX_UPLOAD_BYTES, uploadMime), ...(folder !== undefined && keepsDownloads ? { workspace: () => folder } : {}) };
+    const files = { files: uploadsFrom(work, MAX_UPLOAD_BYTES, uploadMime), ...(into !== undefined && keepsDownloads ? { workspace: () => into } : {}) };
     // A session that saved to the sign-in, let go: its time, for the sign-in's verified_at when the run's lease ends.
     // On the runner, the store's verified_at under the run's claim (runSignInSaved), never a mark in the run's directory.
     const verify = kept?.save && host.claim && host.store && (host.sealKey || held()) ? runSignInSaved(host.store, host.sealKey, host.claim, kept as RunSignIn) : undefined;

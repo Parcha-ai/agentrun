@@ -658,7 +658,8 @@ async function handedNames(t, { env = {}, hold, before, harness = "pi", body = {
   const script = join(dir, "names-of-keys.mjs");
   const out = join(dir, "names.json");
   await writeFile(script, NAMES_OF_KEYS);
-  const deps = { store, data: dir, sealKey: SEAL_KEY, env, computerForClaim: async () => assert.fail("the run names no computer") };
+  // A runner beside a server that serves its owner alone (harness-allow.ts): a runner told nothing refuses a Cursor claim.
+  const deps = { store, data: dir, sealKey: SEAL_KEY, env, serverFacts: () => ({ runner: { placement: "beside" } }), computerForClaim: async () => assert.fail("the run names no computer") };
   const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv: [process.execPath, script, out] })({
     signal: new AbortController().signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });

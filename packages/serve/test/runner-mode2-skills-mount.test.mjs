@@ -7,7 +7,7 @@
 // `delegate` stands in for the mount's delegation, taken by the run's computerForClaim and let go at its release:
 //   - the claim lays the revision's skills, and the build writes nothing the delegation refuses;
 //   - a second claim (epoch 2) of the same run, its folder already holding the skills (one edited by the run since),
-//     mounts the folder again, writes no skill again and keeps the first claim's files as they are.
+//     writes back the edited file alone, before the new mount takes the delegation, and the folder is the revision's.
 //   - a learning run reads its seed from the store's learning rows and writes nothing of it to the disk: no write is
 //     refused, nothing goes under .learning/, the disk sees no learning call, and the spec says what it handed the run
 //     (learningLaid).
@@ -33,7 +33,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     assert.ok(skillPut >= 0 && skillPut < run.mounts[0].at, `the skill was put before the mount (put at call ${skillPut}, the mount after call ${run.mounts[0].at})`);
   });
 
-  test(`${name} in Mode 2: a second claim of the run (epoch 2) lays no skill again under the new mount, and keeps the first claim's`, async (t) => {
+  test(`${name} in Mode 2: a second claim of the run (epoch 2) writes back the skill the run edited, alone and before the new mount`, async (t) => {
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk });
     // The first claim's lease lapses at once, and the first claim lets its computer go (its mount's delegation with it),
@@ -42,7 +42,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     assert.equal(first.claim.epoch, 1);
     const firstPuts = putsOf(disk, `${KEY}/.agents/skills`).length;
     assert.ok(firstPuts > 0, "the first claim laid the skill");
-    // The run's own edit of its skill, which a later claim must never write over.
+    // The run's computer's edit of its skill, which the next claim writes back to the revision's.
     disk.files.set(SKILL_KEY, Buffer.from(`${SKILL}Edited by the run.\n`));
     await first.spec.release();
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -50,8 +50,10 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     assert.equal(second.claim.epoch, 2, "the run is claimed again, at epoch 2");
     assert.equal(run.mounts.length, 2, "each claim's computer mounted the run's folder");
     assert.deepEqual(disk.refusedByDelegation, [], "no write to the run's folder was refused by a mount's delegation");
-    assert.equal(putsOf(disk, `${KEY}/.agents/skills`).length, firstPuts, "the second claim put nothing under .agents/skills");
-    assert.equal(Buffer.from(disk.files.get(SKILL_KEY)).toString("utf8"), `${SKILL}Edited by the run.\n`, "the first claim's skill, as the run left it");
+    const puts = putsOf(disk, `${KEY}/.agents/skills`);
+    assert.deepEqual(puts.slice(firstPuts).map((call) => call.key), [SKILL_KEY], "the second claim put the edited skill back, and nothing else");
+    assert.ok(disk.calls.indexOf(puts.at(-1)) < run.mounts[1].at, "before the second claim's mount took the delegation");
+    assert.equal(Buffer.from(disk.files.get(SKILL_KEY)).toString("utf8"), SKILL, "the revision's skill again");
   });
 
   test(`${name} in Mode 2: a learning run reads its seed from the store and writes none of it to the disk`, async (t) => {

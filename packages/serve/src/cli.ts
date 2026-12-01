@@ -109,7 +109,9 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
                     memory holds; the rest wait queued) and on SIGTERM lets each busy run finish its turn for up to
                     --drain-timeout D (default AGENTRUN_DRAIN_TIMEOUT, else 6s), then hands the rest back to resume.
                     A paired computer (Settings → Computers → Pair a computer) dials the server's process, so only the
-                    runner beside it can use one: separate runners refuse a run whose agent names one
+                    runner beside it can use one: separate runners refuse a run whose agent names one. OpenCode
+                    (harness opencode) is off on such a server and on separate runners, as it is on a server that
+                    serves others (API-only, a public URL, or a listener past loopback)
 
 Without --faux, a revision's model ("provider/model-id", or AGENT_MODEL when it names none; a workflow node's tier maps
 to AGENT_MODEL_FAST or AGENT_MODEL_STRONG, each falling back to AGENT_MODEL; a codex agent's to AGENT_MODEL_CODEX, when
