@@ -369,7 +369,7 @@ const runPublishStep = async (preflightModule) => {
 test('the release workflow reads the publish set into a variable, so a failed read fails the step instead of publishing nothing', async () => {
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
   assert.match(workflow, /packages="\$\(node --input-type=module -e "import \{ releasePackages \} from '\.\/scripts\/release-preflight\.mjs'; console\.log\(releasePackages\.join\(' '\)\)"\)"\n\s+\[ -n "\$packages" \] \|\| \{ echo 'empty publish set' >&2; exit 1; \}\n/);
-  assert.match(workflow, /layers="\$\(node --input-type=module -e "import \{ releaseLayers \} from[^\n]*"\$packages"\)"\n\s+\[ -n "\$layers" \] \|\| \{ echo 'empty layer set' >&2; exit 1; \}\n\s+while read -r layer; do/);
+  assert.match(workflow, /layers="\$\(node --input-type=module -e "import \{ releaseLayers \} from[^\n]*"\$packages"\)"\n\s+\[ -n "\$layers" \] \|\| \{ echo 'empty layer set' >&2; exit 1; \}\n\s+last_layer="\$\(printf '%s\\n' "\$layers" \| tail -n 1\)"\n\s+while read -r layer; do/);
   assert.doesNotMatch(workflow, /for package in \$\(/, 'errexit does not apply to a command substitution in a for-list');
   for (const name of listedPackages) assert.doesNotMatch(workflow, new RegExp(`for package in [^\\n]*\\b${name}\\b`), `${name} is not hard-coded in the publish loop`);
   // Run for real: the repository's own module prints the publish set; a module that throws, or prints nothing, stops the step before the loop.

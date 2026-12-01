@@ -58,7 +58,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-version.mjs --tag "$RELEASE_TAG"
-      # The push run on main of this exact commit: every check main's ruleset requires concluded success.
+      # ci.yml's merge queue run of this exact commit, which is on main (else its push run on main): every check main's
+      # ruleset requires concluded success.
       - name: The tagged commit passed CI on main
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,16 +73,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-gated-cut.mjs --tag "$RELEASE_TAG"
 
-  publish:
+  # The archives the release publishes: built, checked and packed with no approval and no npm token. publish (environment
+  # npm-release) needs only the gate, so GitHub asks for the approval while this job builds; once approved, publish waits for
+  # this job (scripts/release-wait-job.mjs) and publishes exactly what it packed. Before beta.82 one job did both, and the
+  # approval (9 minutes for beta.80) came before the build (about 9 minutes more).
+  prepare:
     needs: gate
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    environment: npm-release
+    timeout-minutes: 60
     permissions:
       contents: read
-      id-token: write
-      actions: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
@@ -100,21 +102,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
-      # pnpm at package.json's packageManager, installed from the registry by npm, never by a third-party action: this
-      # job holds the npm OIDC token.
+      # pnpm at package.json's packageManager, installed from the registry by npm, as publish installs it.
       - name: Install OIDC-capable npm and the repository's pnpm
         run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
-      - name: The tagged commit passed CI on main
-        # The merge queue ran every suite on this tree and ci.yml ran again on the commit when it reached main. The release
-        # trusts that run's verify gate instead of running the suites a third time; scripts/release-ci-gate.mjs stops the release
-        # unless it passed. The checks below build the archives the release publishes, and still run.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/release-ci-gate.mjs
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
       # @parcha/agentrun-computer publishes the daemon, dist/computerd-linux-amd64 and -arm64, which Go builds;
-      # verify:packages stops the release without them. Pinned by commit: this job holds the npm OIDC token.
+      # verify:packages stops the release without them. Pinned by commit: what it builds is published.
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: packages/computer/daemon/go.mod
@@ -150,6 +144,68 @@ jobs:
       - run: pnpm run verify:packages --console
       - run: pnpm run verify:source
       - run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"
+      # The plan, the archives and the evidence preflight wrote, for the publish job of this run. A re-run of a failed publish
+      # reads the same artifact: prepare passed, so it is not run again.
+      - name: Hand the verified archives to publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-prepared
+          path: .release/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: gate
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate requested tag
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Match the checkout to the provenance commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      # pnpm at package.json's packageManager, installed from the registry by npm, never by a third-party action: this
+      # job holds the npm OIDC token.
+      - name: Install OIDC-capable npm and the repository's pnpm
+        run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      - name: The tagged commit passed CI on main
+        # The merge queue ran every suite on this commit before main moved to it, and ci.yml runs again on its push to main. The
+        # release trusts the queue's run (or the push run, when the queue's cannot be read) instead of running the suites a
+        # third time; scripts/release-ci-gate.mjs stops the release unless it passed. prepare's checks build the archives the
+        # release publishes, and still run.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-ci-gate.mjs
+      # The publish-time scripts' own dependencies; nothing is built here.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Wait for prepare to build, check and pack the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-wait-job.mjs prepare
+      - name: Download the archives prepare verified
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-prepared
+          path: .release
       - name: Publish exact verified archives in dependency order
         shell: bash
         # Hosted's capabilities, read with no token: its server.version is the serve hosted runs (scripts/hosted-serve-floor.mjs).
@@ -162,11 +218,13 @@ jobs:
           # does not apply to a command substitution in a for-list, so a failed import there would run the loop zero times and pass.
           packages="$(node --input-type=module -e "import { releasePackages } from './scripts/release-preflight.mjs'; console.log(releasePackages.join(' '))")"
           [ -n "$packages" ] || { echo 'empty publish set' >&2; exit 1; }
-          # Every layer is published in dependency order (release-preflight.mjs's `releaseLayers`, one layer per line), and each
-          # package only once the registry lists every release package it pins: npm accepts a package whose dependencies it does
-          # not list yet, and lists a version minutes after it accepts it, a large archive later than a small one. In beta.67 and
-          # beta.68 the launcher, which pins serve exactly, was listed minutes before serve, and `npm i @parcha/agentrun` failed
-          # with ETARGET until serve was. Then every package published waits for the registry and is verified at once.
+          # Every layer is published in dependency order (release-preflight.mjs's `releaseLayers`, one layer per line). The layers
+          # before the last go out back to back: npm accepts a package whose dependencies it does not list yet. The last layer, the
+          # launcher users install, goes out only once the registry lists every release package under it, directly or through
+          # another (verify-published.mjs --pins): npm lists a version minutes after it accepts it, a large archive later than a
+          # small one, and in beta.67 and beta.68 the launcher, which pins serve exactly, was listed minutes before serve, and
+          # `npm i @parcha/agentrun` failed with ETARGET until serve was. Waiting before every layer, as releases to beta.81 did,
+          # spent about 19 minutes on those waits. Then every package published waits for the registry and is verified at once.
           # A probe that is not an authoritative 404, pins the registry never lists, or a failed publish, stops publishing there;
           # what was published before it is still verified, so its receipts say what the registry holds, and the step fails.
           # A package whose manifest names the oldest hosted serve it needs (the launcher's agentrun.hostedServeFloor) goes out at
@@ -185,6 +243,7 @@ jobs:
           stopped=''
           layers="$(node --input-type=module -e "import { releaseLayers } from './scripts/release-preflight.mjs'; for (const layer of releaseLayers(process.argv[1].split(' '))) console.log(layer.join(' '))" "$packages")"
           [ -n "$layers" ] || { echo 'empty layer set' >&2; exit 1; }
+          last_layer="$(printf '%s\n' "$layers" | tail -n 1)"
           while read -r layer; do
             for package in $layer; do
               if node scripts/verify-published.mjs --package "$package" --allow-absent; then
@@ -199,7 +258,7 @@ jobs:
               fi
               # Exit 3 means an authoritative registry 404. Unknown failures and
               # mismatched published bytes stop the release; they never publish.
-              if ! node scripts/verify-published.mjs --package "$package" --pins; then
+              if [ "$layer" = "$last_layer" ] && ! node scripts/verify-published.mjs --package "$package" --pins; then
                 status=1
                 stopped="the registry never listed the packages $package pins"
                 break 2
@@ -395,7 +454,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           NPM_JOBS: publish
-          OTHER_JOBS: gate publish box image image-release chart chart-public
+          OTHER_JOBS: gate prepare publish box image image-release chart chart-public
           POLL_SECONDS: 30
           QUEUED_LIMIT_SECONDS: 900
           WATCH_SECONDS: 1380

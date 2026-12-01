@@ -62,7 +62,7 @@ test('every other job starts after the gate, and the jobs npm-release holds all 
 // move `latest` afterwards anyway, since a trusted publisher can't run `npm dist-tag`.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', () => {
   const { publish } = jobs;
-  assert.deepEqual(Object.keys(jobs), ['gate', 'publish', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
+  assert.deepEqual(Object.keys(jobs), ['gate', 'prepare', 'publish', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
   assert.deepEqual(writesNpm, ['publish'], 'publish alone writes to npm');
   assert.equal(publish.outputs, undefined, 'publish hands nothing on: nothing is left for a later job');
@@ -78,7 +78,38 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.doesNotMatch(run, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
-  assert.equal(env.OTHER_JOBS, 'gate publish box image image-release chart chart-public');
+  assert.equal(env.OTHER_JOBS, 'gate prepare publish box image image-release chart chart-public');
+});
+
+// The approval (9 minutes for beta.80) used to come before the build: one job built, checked and published. Now prepare builds,
+// checks and packs with no approval and no token, while GitHub asks for the approval of publish, which needs only the gate.
+test('prepare builds, checks and packs with no approval and no token while publish is waiting for its approval, and publish publishes only what prepare packed', () => {
+  const { prepare, publish } = jobs;
+  assert.deepEqual(needs('prepare'), ['gate']);
+  assert.equal(prepare.environment, undefined, 'no approval');
+  assert.deepEqual(prepare.permissions, { contents: 'read' }, 'no npm OIDC token, and nothing to write');
+  assert.equal(prepare.if, publish.if);
+  const at = (job, pattern) => jobs[job].steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
+  for (const pattern of [/^pnpm run build$/, /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/, /^pnpm run verify:packages --console$/, /^node scripts\/release-preflight\.mjs --tag "\$RELEASE_TAG"$/]) {
+    assert.ok(at('prepare', pattern) >= 0, `prepare runs ${pattern}`);
+    assert.equal(at('publish', pattern), -1, `publish does not run ${pattern}`);
+  }
+  const handed = prepare.steps.at(-1);
+  assert.match(handed.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'last, pinned by commit');
+  assert.deepEqual(handed.with, { name: 'release-prepared', path: '.release/', 'include-hidden-files': true, 'if-no-files-found': 'error', overwrite: true });
+  assert.ok(at('prepare', /^node scripts\/release-preflight\.mjs/) < prepare.steps.length - 1, 'after the preflight wrote the plan');
+
+  assert.deepEqual(needs('publish'), ['gate'], 'not prepare: the approval is asked while prepare builds');
+  const waits = at('publish', /^node scripts\/release-wait-job\.mjs prepare$/);
+  assert.ok(waits >= 0, 'publish waits for prepare');
+  assert.equal(publish.steps[waits].env.GH_TOKEN, '${{ github.token }}');
+  assert.equal(publish.permissions.actions, 'read', 'to read this run\'s jobs');
+  const fetched = publish.steps.findIndex(step => /^actions\/download-artifact@[0-9a-f]{40}$/.test(step.uses ?? ''));
+  assert.deepEqual(publish.steps[fetched].with, { name: 'release-prepared', path: '.release' });
+  const published = publish.steps.findIndex(step => step.name === 'Publish exact verified archives in dependency order');
+  assert.ok(waits < fetched && fetched < published, 'wait, then download, then publish');
+  assert.ok(at('publish', /^node scripts\/release-ci-gate\.mjs$/) < published, 'and the CI verdict is read again right before');
+  pinned(prepare.steps.filter(step => !/^actions\/(checkout|setup-node)@v4$/.test(step.uses ?? '')));
 });
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {
@@ -158,21 +189,21 @@ test('the Helm chart is packaged from Chart.yaml as it stands and pushed once it
 const raw = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
 const stepAt = (job, pattern) => jobs[job].steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
 
-test('the publish job keeps the changelogs its fold wrote, the root\'s and the packages\', right after the fold, for the release notes', () => {
-  const fold = stepAt('publish', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
-  const kept = jobs.publish.steps[fold + 1];
+test('the prepare job keeps the changelogs its fold wrote, the root\'s and the packages\', right after the fold, for the release notes', () => {
+  const fold = stepAt('prepare', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
+  const kept = jobs.prepare.steps[fold + 1];
   assert.match(kept.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'the next step; pinned by commit');
   assert.equal(kept.with.name, 'release-changelog');
   assert.equal(kept.with.path, 'CHANGELOG.md\npackages/*/CHANGELOG.md\n', 'the root changelog and each package\'s, under their paths from the workspace root (the least common ancestor)');
   assert.equal(kept.with['if-no-files-found'], 'error');
-  assert.equal(kept.with.overwrite, true, 'a re-run of publish keeps its own fold');
+  assert.equal(kept.with.overwrite, true, 'a re-run of prepare keeps its own fold');
 });
 
-test('the publish job folds the changelog fragments the tag carries only after computerd is built, and the fold is there', () => {
-  const built = stepAt('publish', /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/);
-  const fold = stepAt('publish', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
-  assert.ok(built >= 0, 'publish builds the daemon');
-  assert.ok(fold >= 0, 'publish folds the fragments');
+test('the prepare job folds the changelog fragments the tag carries only after computerd is built, and the fold is there', () => {
+  const built = stepAt('prepare', /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/);
+  const fold = stepAt('prepare', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
+  assert.ok(built >= 0, 'prepare builds the daemon');
+  assert.ok(fold >= 0, 'prepare folds the fragments');
   assert.ok(built < fold, 'the daemon is built from the tag as it is, before the fold edits the tree');
 });
 

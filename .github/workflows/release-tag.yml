@@ -1,0 +1,72 @@
+name: Tag and dispatch a merged release
+
+# A release pull request's merge starts its release. When a push to main moves the root package.json to a beta version no
+# tag names yet (scripts/release-autotag.mjs), this job checks the commit as Publish verified beta's gate will (the version
+# is newer than what is out and is every manifest's; the commit is the code the release gate ran on, its pull request's
+# "Gated cut:" line), and only then creates the tag at that commit and dispatches Publish verified beta at it. A v* tag can't
+# be moved or deleted (ruleset release-tags), so a check that fails tags nothing: the job fails naming why, and a person
+# tags and dispatches by hand as docs/releasing.md says. Every other push to main tags nothing. The npm-release approval is
+# still asked, by the release run; this job publishes nothing. A run started by this job's token is one GitHub runs:
+# workflow_dispatch is the event a workflow's own token may start.
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # The tag ref, the release run, and the release pull request's "Gated cut:" line.
+      contents: write
+      actions: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          # Every tag, to tell a version a tag already names, and the history under the commit, for the gated cut.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - name: Is this a release pull request's merge
+        id: release
+        run: node scripts/release-autotag.mjs "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      # The gate's checks, at a tag that exists only in this checkout until they pass.
+      - name: Tag the commit here, not yet on GitHub
+        if: steps.release.outputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: git tag "$RELEASE_TAG" "$GITHUB_SHA"
+      - name: The version is newer than what is out, and is the version at the commit
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: node scripts/release-version.mjs --tag "$RELEASE_TAG"
+      - name: The commit is the code the release gate ran on
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: node scripts/release-gated-cut.mjs --tag "$RELEASE_TAG"
+      - name: Create the tag and dispatch Publish verified beta at it
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$RELEASE_TAG" -f "sha=$GITHUB_SHA" --silent
+          gh workflow run release.yml --ref "$RELEASE_TAG" -f "tag=$RELEASE_TAG"
+          echo "Tagged $GITHUB_SHA as $RELEASE_TAG and dispatched Publish verified beta at it; its npm-release approval is next." >> "$GITHUB_STEP_SUMMARY"

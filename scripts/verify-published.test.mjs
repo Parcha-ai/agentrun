@@ -385,6 +385,7 @@ const serve = packages.find(pkg => pkg.directory === 'serve');
 
 test('--pins waits until both packuments list every release package the package pins, and only those', () => fixture(async root => {
   await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version, '@earendil-works/pi-ai': '1.5.2' } });
+  await manifest(root, 'serve', { dependencies: { yaml: '2.8.0' } });
   let waited = 0;
   const asked = new Set();
   const listed = await waitForPins(root, 'agentrun', {
@@ -408,6 +409,7 @@ test('--pins asks the registry nothing for a package that pins no release packag
 
 test('--pins fails, naming the pin, when the registry never lists it within the budget', () => fixture(async root => {
   await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
   let waited = 0;
   await assert.rejects(waitForPins(root, 'agentrun', { now: () => waited, wait: async ms => { waited += ms; }, fetchImpl: async () => new Response(null, { status: 404 }) }),
     /never listed @parcha\/agentrun-serve@0\.1\.0-beta\.1 \(full: HTTP 404\)/);
@@ -418,8 +420,36 @@ test('--pins fails, naming the pin, when the registry never lists it within the 
 test('--pins counts a release package named as a peer or an optional dependency, as releaseLayers does', () => fixture(async root => {
   const kernel = packages.find(pkg => pkg.directory === 'run-adapters');
   await manifest(root, 'run-adapters-codex', { peerDependencies: { [kernel.name]: kernel.version }, optionalDependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'run-adapters', {});
+  await manifest(root, 'serve', {});
   const asked = new Set();
   const listed = await waitForPins(root, 'run-adapters-codex', { wait, fetchImpl: async url => { asked.add(String(url)); return packument(packages.find(pkg => String(url).endsWith(encodeURIComponent(pkg.name))), true); } });
   assert.deepEqual(listed.sort(), [`${kernel.name}@${kernel.version}`, `${serve.name}@${serve.version}`].sort());
   assert.equal(asked.size, 2);
+}));
+
+// The earlier layers go out back to back, so a package the launcher pins only through serve can be listed after serve is: the
+// launcher waits for every release package under it, not only the ones its own manifest names.
+test('--pins waits for the release packages a package pins through another, once each, and never for itself', () => fixture(async root => {
+  const kernel = packages.find(pkg => pkg.directory === 'run-adapters');
+  const dsl = packages.find(pkg => pkg.directory === 'dsl');
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', { dependencies: { [kernel.name]: kernel.version, [dsl.name]: dsl.version, yaml: '2.8.0' } });
+  await manifest(root, 'run-adapters', { dependencies: { [dsl.name]: dsl.version }, peerDependencies: { [releasePackageNames.agentrun]: '*' } });
+  await manifest(root, 'dsl', {});
+  let waited = 0;
+  const asked = new Set();
+  const listed = await waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    fetchImpl: async url => {
+      asked.add(String(url));
+      const pkg = packages.find(entry => String(url).endsWith(encodeURIComponent(entry.name)));
+      // dsl, two layers under the launcher, is listed three minutes after the others.
+      return packument(pkg, pkg !== dsl || waited >= 180_000);
+    },
+  });
+  assert.deepEqual(listed.sort(), [serve, kernel, dsl].map(pkg => `${pkg.name}@${pkg.version}`).sort());
+  assert.equal(asked.size, 3, 'each once; the launcher itself, named back by a peer, is not waited for');
+  assert.ok(waited >= 180_000, `waited ${waited} ms for dsl`);
 }));

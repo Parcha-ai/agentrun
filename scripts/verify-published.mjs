@@ -79,18 +79,38 @@ export async function waitForRegistryVersions(registry, packages, { fetchImpl = 
   throw new Error(`Registry packuments never listed ${missing.join(', ')}`);
 }
 
-/** Waits until the registry lists, in both packuments, every release package that `selected`'s manifest names in its dependencies,
- *  peers or optional dependencies (the edges `releaseLayers` orders by), at the plan's version. The publish step runs it before each
- *  publish: npm accepts a package whose pins it does not list yet, and an install of it then fails with ETARGET. A package that pins
- *  no release package asks the registry nothing. Returns the packages it waited for. */
+/** The release packages `selected` pins, directly or through another release package it pins: every edge its manifest's
+ *  dependencies, peers or optional dependencies name (the edges `releaseLayers` orders by), followed through each pinned
+ *  package's own manifest. Packages are the plan's entries; `selected` itself is never one. */
+export async function pinClosure(root, plan, selected) {
+  const byName = new Map(plan.packages.map(pkg => [pkg.name, pkg]));
+  const found = new Map();
+  const queue = [selected];
+  while (queue.length) {
+    const directory = queue.shift();
+    const { dependencies, peerDependencies, optionalDependencies } = JSON.parse(await readFile(join(root, 'packages', directory, 'package.json'), 'utf8'));
+    for (const name of Object.keys({ ...dependencies, ...peerDependencies, ...optionalDependencies })) {
+      const pkg = byName.get(name);
+      if (!pkg || pkg.directory === selected || found.has(pkg.directory)) continue;
+      found.set(pkg.directory, pkg);
+      queue.push(pkg.directory);
+    }
+  }
+  return plan.packages.filter(pkg => found.has(pkg.directory));
+}
+
+/** Waits until the registry lists, in both packuments, every release package `selected` pins, directly or through another
+ *  release package (`pinClosure`), at the plan's version. The publish step runs it before each package of its last layer
+ *  (the launcher): the earlier layers go out back to back without waiting, and npm accepts a package whose pins it does not
+ *  list yet and lists a version minutes after it accepts it, so an install of the launcher meets ETARGET until every
+ *  package under it is listed. A package that pins no release package asks the registry nothing. Returns the packages it
+ *  waited for. */
 export async function waitForPins(root, selected, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
   assert.ok(releasePackages.includes(selected), `--pins selects one release package, not ${selected}`);
   const plan = JSON.parse(await readFile(join(root, '.release/release-plan.json'), 'utf8'));
   assert.equal(plan.status, 'passed');
   assert.equal(plan.registry, 'https://registry.npmjs.org/');
-  const { dependencies, peerDependencies, optionalDependencies } = JSON.parse(await readFile(join(root, 'packages', selected, 'package.json'), 'utf8'));
-  const named = new Set(Object.keys({ ...dependencies, ...peerDependencies, ...optionalDependencies }));
-  const pins = plan.packages.filter(pkg => pkg.directory !== selected && named.has(pkg.name));
+  const pins = await pinClosure(root, plan, selected);
   if (pins.length) await waitForRegistryVersions(plan.registry, pins, { fetchImpl, wait, now, budgetMs });
   return pins.map(pkg => `${pkg.name}@${pkg.version}`);
 }
@@ -197,7 +217,7 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
 
 /** The command's arguments (`argv` as process.argv): `--package <directory|all>`, then `--allow-absent` and `--canary` in any
  *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` alone (wait for the release
- *  packages one package pins; see waitForPins). Anything else throws the usage line. */
+ *  packages one package pins, directly or not; see waitForPins). Anything else throws the usage line. */
 export function commandArgs(argv) {
   const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins';
   const flags = argv.slice(4);

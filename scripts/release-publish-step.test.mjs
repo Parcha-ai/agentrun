@@ -181,9 +181,12 @@ test('every layer is published in dependency order, then every published package
 
 // beta.67 and beta.68: npm accepted @parcha/agentrun, which pins @parcha/agentrun-serve exactly, and listed it minutes before it
 // listed serve (beta.68: the launcher at 17:12:08Z, serve at 17:16:07Z), so `npm i @parcha/agentrun` failed with ETARGET between.
-test('a package goes out only once the registry lists every package it pins, so its install never meets ETARGET', async () => {
+// Only the last layer, the launcher, waits: the layers before it go out back to back.
+test('the launcher goes out only once the registry lists every package it pins, and the layers before it never wait', async () => {
   const { status, stderr, events } = await publish({});
   assert.equal(status, 0, stderr);
+  assert.deepEqual(events.filter(event => /^pins/.test(event)), ['pins c'], 'a and b, in the first layer, ask the registry nothing before going out');
+  assert.ok(events.indexOf('publish a') < events.indexOf('publish b'), 'the first layer goes out back to back');
   assert.ok(events.includes('pins c'), 'c, which pins a and b, asks the registry for them');
   assert.ok(events.indexOf('publish b') < events.indexOf('pins c') && events.indexOf('pins c') < events.indexOf('publish c'), 'after its pins went out, before it goes out');
   assert.ok(!events.includes('pins-unlisted c'));
