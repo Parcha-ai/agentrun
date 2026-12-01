@@ -5,7 +5,9 @@
 // refuse, and the Dockerfile is read for the change and the check's place.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -23,6 +25,56 @@ test("the dumpable check fails a program its user can read, naming each entry an
   }
   assert.ok(!run.stderr.includes("the control"), `the control, a readable program, is read: ${run.stderr}`);
 });
+
+// What a non-dumpable process refuses its uid (probed on a process that called prctl(PR_SET_DUMPABLE, 0): each answers
+// EACCES to its own uid, as under a 0711 binary). The check must name each one, and its /proc/<pid>/task/<tid> twin;
+// map_files has none (the kernel makes no task/<tid>/map_files).
+const NEW_CLASSES = ["auxv", "syscall", "smaps", "smaps_rollup", "map_files", "pagemap", "ns/cgroup", "ns/ipc", "ns/mnt", "ns/net", "ns/pid", "ns/time", "ns/user", "ns/uts", "numa_maps", "personality"];
+const OLD_CLASSES = ["environ", "fd", "fd/1", "fdinfo", "maps", "mem", "cwd", "root", "exe", "io"];
+const wanted = (classes) => classes.flatMap((name) => (name === "map_files" ? [name] : [name, `task/<tid>/${name}`]));
+const failLine = (program, entry) => `dumpable check: FAIL ${program}'s process gives its ${entry} to another process of its uid (read)`;
+/** The entries the check did not name for the readable program. */
+const unnamed = (source, entries) => {
+  const lines = new Set(source.trim().split("\n"));
+  return entries.filter((entry) => !lines.has(failLine(process.execPath, entry)));
+};
+const runCheck = (check) => spawnSync(process.execPath, [check, process.execPath], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
+
+test("the dumpable check names every gated entry of a readable program, auxv, syscall, smaps, smaps_rollup, map_files, pagemap, ns/*, numa_maps and personality included, each with its task/<tid> twin", { skip: process.platform !== "linux" && "/proc is Linux's", timeout: 60_000 }, () => {
+  const run = runCheck(CHECK);
+  assert.equal(run.status, 1, `${run.stdout}${run.stderr}`);
+  assert.deepEqual(unnamed(run.stderr, wanted([...OLD_CLASSES, ...NEW_CLASSES])), []);
+  assert.ok(!run.stderr.includes("the control"), `the control, a readable program, is read: ${run.stderr}`);
+});
+
+// A mutant drops one class from the check: its /proc/<pid> entry, or only its task/<tid> twin. The check above must then
+// miss it, so that dropping a class is a failing test and not a quiet gap in the image's check.
+for (const [how, change] of [
+  ["its /proc/<pid> entry", (name, line) => ""],
+  ["its task/<tid> twin", (name, line) => line.replace(/\]\),?$|\],$/, ", { twin: false }],")],
+]) {
+  test(`dropping a class from the dumpable check, ${how}, is caught`, { skip: process.platform !== "linux" && "/proc is Linux's", timeout: 120_000 }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dumpable-mutant-"));
+    try {
+      const source = await readFile(CHECK, "utf8");
+      for (const name of NEW_CLASSES) {
+        const twinless = how.startsWith("its task") && name === "map_files";
+        const line = source.split("\n").find((candidate) => candidate.startsWith(`  ["${name}", `));
+        assert.ok(line, `${name} is one line of the check's list`);
+        const mutated = source.replace(line, change(name, line));
+        assert.notEqual(mutated, source, `${name}: the mutant changes the check`);
+        const path = join(dir, "check.mjs");
+        await writeFile(path, mutated);
+        const run = runCheck(path);
+        const entry = how.startsWith("its task") ? `task/<tid>/${name}` : name;
+        if (twinless) continue; // map_files has no twin to drop
+        assert.deepEqual(unnamed(run.stderr, [entry]), [entry], `${how} of ${name} dropped: the check still names it\n${run.stderr.slice(0, 400)}`);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("the image makes node, sh and tini root's and 0711 after its last change to them, and its build runs the dumpable check on those three as node", async () => {
   const dockerfile = await readFile(DOCKERFILE, "utf8");

@@ -18,7 +18,7 @@
 //
 //   node dumpable-check.mjs [program...]   (default: /usr/local/bin/node /usr/bin/dash /usr/bin/tini)
 import { spawn } from "node:child_process";
-import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, openSync, readdirSync, readlinkSync, readSync, statSync } from "node:fs";
 import { basename } from "node:path";
 
 const PROGRAMS = process.argv.length > 2 ? process.argv.slice(2) : ["/usr/local/bin/node", "/usr/bin/dash", "/usr/bin/tini"];
@@ -38,29 +38,71 @@ const argsOf = (program) => {
 const failed = [];
 const fail = (why) => void failed.push(why);
 
+/** What a non-dumpable process refuses its uid, one line each. [name, how it is tried]: "file" opens it and reads a few
+ * bytes, "dir" lists it, "link" reads the link, "fd" opens /proc/<pid>/fd/1. Each is tried under /proc/<pid> and under
+ * /proc/<pid>/task/<tid> (a thread's twin, named "task/<tid>/<name>"), as the kernel gates both the same way. map_files
+ * has no task twin: the kernel does not make one. */
+const GATED = [
+  ["environ", "file"],
+  ["auxv", "file"],
+  ["syscall", "file"],
+  ["smaps", "file"],
+  ["smaps_rollup", "file"],
+  ["map_files", "dir", { twin: false }],
+  ["pagemap", "file"],
+  ["ns/cgroup", "link"],
+  ["ns/ipc", "link"],
+  ["ns/mnt", "link"],
+  ["ns/net", "link"],
+  ["ns/pid", "link"],
+  ["ns/time", "link"],
+  ["ns/user", "link"],
+  ["ns/uts", "link"],
+  ["numa_maps", "file"],
+  ["personality", "file"],
+  ["fd", "dir"],
+  ["fd/1", "fd"],
+  ["fdinfo", "file", { path: "fdinfo/0" }],
+  ["maps", "file"],
+  ["mem", "fd", { path: "mem" }],
+  ["cwd", "dir"],
+  ["root", "link"],
+  ["exe", "link"],
+  ["io", "file"],
+];
+const TASK_TWINS = true;
+
+const tried = (act) => {
+  try {
+    act();
+    return "read";
+  } catch (error) {
+    return error.code;
+  }
+};
+const HOW = {
+  file: (path) => {
+    const fd = openSync(path, "r");
+    try {
+      readSync(fd, Buffer.alloc(16), 0, 16, null);
+    } finally {
+      closeSync(fd);
+    }
+  },
+  fd: (path) => closeSync(openSync(path, "r")),
+  dir: (path) => readdirSync(path),
+  link: (path) => readlinkSync(path),
+};
+
 /** Each of the process's /proc entries: "read", or the error's code. */
 const reach = (pid) => {
-  const tried = (act) => {
-    try {
-      act();
-      return "read";
-    } catch (error) {
-      return error.code;
-    }
-  };
-  return {
-    environ: tried(() => readFileSync(`/proc/${pid}/environ`)),
-    "task/<tid>/environ": tried(() => readFileSync(`/proc/${pid}/task/${pid}/environ`)),
-    fd: tried(() => readdirSync(`/proc/${pid}/fd`)),
-    "fd/1": tried(() => closeSync(openSync(`/proc/${pid}/fd/1`, "r"))),
-    fdinfo: tried(() => readFileSync(`/proc/${pid}/fdinfo/0`)),
-    maps: tried(() => readFileSync(`/proc/${pid}/maps`)),
-    mem: tried(() => closeSync(openSync(`/proc/${pid}/mem`, "r"))),
-    cwd: tried(() => readdirSync(`/proc/${pid}/cwd`)),
-    root: tried(() => readlinkSync(`/proc/${pid}/root`)),
-    exe: tried(() => readlinkSync(`/proc/${pid}/exe`)),
-    io: tried(() => readFileSync(`/proc/${pid}/io`)),
-  };
+  const seen = {};
+  for (const [name, how, options = {}] of GATED) {
+    const under = options.path ?? name;
+    seen[name] = tried(() => HOW[how](`/proc/${pid}/${under}`));
+    if (TASK_TWINS && options.twin !== false) seen[`task/<tid>/${name}`] = tried(() => HOW[how](`/proc/${pid}/task/${pid}/${under}`));
+  }
+  return seen;
 };
 
 /** Start the program, read it while it runs, end it. */
@@ -76,7 +118,8 @@ const readWhileRunning = async (program) => {
 
 const control = await readWhileRunning(CONTROL);
 // mem aside: opening it is ptrace's attach, which a ptrace_scope above 1 refuses even a parent.
-for (const what of Object.keys(control).filter((what) => what !== "mem")) {
+// A kernel without an entry (numa_maps without CONFIG_NUMA) answers ENOENT to the control: that entry is not there to refuse.
+for (const what of Object.keys(control).filter((what) => !/(^|\/)mem$/.test(what) && control[what] !== "ENOENT")) {
   if (control[what] !== "read") fail(`the control, ${CONTROL} (readable), refuses its ${what} to its parent (${control[what]}): this reader reads no process of its uid, so the refusals below prove nothing`);
 }
 for (const program of PROGRAMS) {
@@ -88,7 +131,7 @@ for (const program of PROGRAMS) {
   } catch {}
   const seen = await readWhileRunning(program);
   for (const [what, how] of Object.entries(seen)) {
-    if (how !== "EACCES") fail(`${program}'s process gives its ${what} to another process of its uid (${how})`);
+    if (how !== "EACCES" && !(how === "ENOENT" && control[what] === "ENOENT")) fail(`${program}'s process gives its ${what} to another process of its uid (${how})`);
   }
 }
 for (const why of failed) console.error(`dumpable check: FAIL ${why}`);
