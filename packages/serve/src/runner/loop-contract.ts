@@ -7,6 +7,7 @@ import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
 import type { AlsoRow, Claim, Command, Journal } from "../store/store.js";
 import type { HeldRedact } from "./redact.js";
+import type { PaidBooking } from "../paid-calls.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
@@ -232,6 +233,11 @@ export interface LoopDeps {
    *  runner stops the loop for a shutdown and aborts `signal`, as the drain's end does; else it does nothing. Absent:
    *  the request fails as it would. */
   handBack?: () => Promise<void>;
+  /** For a claim of a parked run: the booking of what its park's held keep ran (runner.ts keptAtEnd, workspace/park-keep.ts),
+   *  or undefined when it kept nothing held. An end this claim writes when its spec failed (a stop that cut its computer's
+   *  start) runs it on the run's paid tools first, so that end's cost holds the keep, as a stop with no loop books it.
+   *  Absent: not a parked run's claim. */
+  keptAtEnd?: () => Promise<((paid: PaidBooking) => Promise<unknown>) | undefined>;
   /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
    *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts
    *  pinnedOf), so the claim rule gives the run back to this runner while it is there. Absent: nothing is pinned. */

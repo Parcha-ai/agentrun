@@ -1192,6 +1192,7 @@ export function startRunner(options: RunnerOptions): Runner {
     // only this runner can reach again pins it to this runner and this incarnation (computer-kept.ts pinnedOf).
     const loop = loopsOf({
       ...(incarnation ? { incarnation } : {}),
+      ...(claim.from === "parked" && keptAtEnd ? { keptAtEnd: () => keptAtEnd(claim.runId) } : {}),
       journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim.runId, () => ending()),
       flush: () => store.flush(),
       signal: abort.signal,

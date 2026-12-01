@@ -29,6 +29,8 @@ const { computerForClaim } = await import("../dist/workspace/index.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { KEEP_MS, keptKeyOf } = await import("../dist/workspace/computer-kept.js");
 const { viewOverStore } = await import("../dist/store-view.js");
+const { keptAtEnd } = await import("../dist/workspace/park-keep.js");
+const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -119,8 +121,12 @@ async function parkedRun(t) {
   const vendor = fauxVendor();
   const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open", cpus: 2 }), check: { readBackOf }, now };
   const deps = { env: { ...PRICES }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps, log: () => {} };
+  // As the runner's main composes it: a parked run's held keep booked at an end with no loop (keptAtEnd), and the run's
+  // end deleting what its earlier claims' computers left (runEndComputers).
   runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    keptAtEnd: keptAtEnd({ store, env: PRICES, log: () => {} }),
+    runEnded: runEndComputers({ store, computers: { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider } }, env: PRICES, sealKey: SEAL_KEY, log: () => {} }),
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
   const row = await until(async () => {
@@ -201,5 +207,36 @@ test("a parked run cancelled three minutes into its keep: the end's cost holds t
   one.clock.offset = KEEP_MS + 600_000;
   const later = await one.read();
   assert.equal(later.cost.usd, view.cost.usd, "nothing booked after the end");
+  assert.equal((await bookedMs(one.server)) - ranMs, keptMs);
+});
+
+test("a parked run whose keep's 10 minutes ran out before its end (no janitor came) books the keep up to its end, never past it, before its end is written; the desktop is deleted at that end, and nothing is booked after", { timeout: 120_000 }, async (t) => {
+  const one = await parkedRun(t);
+  const atPark = (await one.read()).cost.usd ?? 0;
+  const ranMs = await bookedMs(one.server);
+  one.clock.offset = KEEP_MS + 300_000;
+  // Still parked past its keep: never ended, and nothing of the keep booked yet.
+  const lapsed = await one.read();
+  assert.deepEqual([lapsed.status, lapsed.state, lapsed.ended_at], ["input_required", "waiting", null]);
+  assert.equal(lapsed.cost.usd ?? 0, atPark, "nothing booked while parked");
+  await one.server.command(RUN, { kind: "cancel" });
+  await until(async () => {
+    const row = await one.server.runs.get(RUN);
+    return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null && row;
+  }, "the run ends");
+  await until(async () => deletes(one.vendor).length > 0, "the desktop deleted", 10_000).catch(() => undefined);
+  assert.deepEqual(deletes(one.vendor), ["d1"], `deleted at that end: ${JSON.stringify(one.vendor.calls)}`);
+  assert.equal(one.vendor.computers.size, 0, "nothing left up");
+  assert.equal(await one.server.settings.get(keptKeyOf(RUN)), undefined, "the keep taken");
+  const view = await one.read();
+  assert.equal(view.status, "cancelled");
+  assert.notEqual(view.ended_at, null, "ended");
+  // The keep's own 10 minutes, at the desktop's $0.0002 a second ($0.12), and none of the 5 minutes past it.
+  const keptMs = (await bookedMs(one.server)) - ranMs;
+  assert.ok(keptMs >= KEEP_MS - 1_000 && keptMs <= KEEP_MS + 30_000, `the keep booked up to its end: ${keptMs} ms`);
+  const keptUsd = (view.cost.usd ?? 0) - atPark;
+  assert.ok(Math.abs(keptUsd - (keptMs / 1000) * RATE) < 4e-6, `the end's cost holds the kept time: ${keptUsd} (${JSON.stringify(view.cost)})`);
+  one.clock.offset = KEEP_MS + 1_200_000;
+  assert.equal((await one.read()).cost.usd, view.cost.usd, "nothing booked after the end");
   assert.equal((await bookedMs(one.server)) - ranMs, keptMs);
 });
