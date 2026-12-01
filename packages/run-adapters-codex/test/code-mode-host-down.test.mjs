@@ -240,6 +240,56 @@ async function turn({ model, script, run, waitOn }) {
   }
 }
 
+/** One turn of `turn`'s, in a first process that dies once Codex's task_complete is in the log (synced from the rollout),
+ *  before the turn's end is written; then a second process on the same session and box recovers it. The second process's
+ *  state on open, how its recovery ended the turn, and its events. */
+async function crashAfterCodexEnded({ model, script, run }) {
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => ({ text: `found ${args.q}` }) };
+  let n = 0;
+  const fetch = async () => {
+    n += 1;
+    const items = n === 1 ? [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: 'call_exec_1' }] : [say(n)];
+    return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, ...run });
+  const spec = { key: 'step:host-down-crash', label: 'boot', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const first = new AbortController();
+  const writer = await store.open(spec.key);
+  let dead = false;
+  // The journal step that carries Codex's task_complete: once its end is written, its lines are the log's, and the process dies.
+  let carrying;
+  const dying = {
+    ...writer,
+    async append(records) {
+      if (dead) throw new Error('the process died');
+      await writer.append(records);
+      for (const r of records) {
+        if (r.kind === 'kernel.start' && r.data?.name === 'journal' && JSON.stringify(r.data.input).includes('task_complete')) carrying = r.data.stepId;
+        else if (r.kind === 'kernel.end' && carrying !== undefined && r.data?.stepId === carrying) {
+          dead = true;
+          first.abort(new Error('the process died'));
+        }
+      }
+    },
+  };
+  const a = await adapter.open(spec, { writer: dying, models: MODELS, signal: first.signal, onEvent: () => {} });
+  await a.send('Look one thing up, then say done.');
+  await a.turnEnd().catch(() => undefined);
+  await a.close().catch(() => undefined);
+  assert.ok(dead, "setup: Codex's task_complete reached the log");
+  const events = [];
+  const b = await adapter.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  const state = b.state;
+  try {
+    if (state === 'open_turn') await b.recover();
+    const end = state === 'open_turn' ? await b.turnEnd() : {};
+    return { ...end, state, events };
+  } finally {
+    await b.close();
+  }
+}
+
 /** A turn whose script the host did not run to its end: the tool ran `ran` times (none, unless the host died after a nested
  *  call), and the turn, on the timeline too, failed naming the host and why. */
 function failedForTheHost(r, why, ran = []) {
@@ -394,6 +444,25 @@ describe('live', { concurrency: true }, () => {
 
     test('an answer with no script status to an exec whose nested call ran: the script lost its host part way, and the turn fails', { timeout: 60_000 }, async () => {
       failedForTheHost(await turn({ model: 'luna-test', script: JSON.stringify([{ tool: 'lookup', args: { q: 'ran' } }, { answer: 'code-mode host closed its stdout' }]), run: STAND_IN }), /code-mode host closed its stdout/, ['ran']);
+    });
+
+    // Codex can end its turn completed before the harness's interrupt reaches it (the stand-in app-server does: it calls the
+    // model again under an interrupt). The rollout then holds the unrun exec and Codex's task_complete, synced to the log
+    // before the turn's failed end is written. A crash between the two leaves the next process a turn Codex finished, whose
+    // end only is missing: its recovery must end it failed, as the live turn would have, never completed.
+    test("a crash after Codex ended the turn of an unrun script, before its failed end was written: the recovery ends it failed", { timeout: 60_000 }, async () => {
+      const r = await crashAfterCodexEnded({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: STAND_IN });
+      assert.equal(r.state, 'open_turn', 'setup: the crash left the turn open in the log');
+      assert.equal(r.status, 'failed', `the recovery ended the turn "${r.status}" though the code-mode host ran no script of it`);
+      assert.match(String(r.error ?? ''), /^codex-code-mode-host did not run the model's script: Codex answered it with no script status: code-mode host is disabled/, String(r.error));
+      assert.equal(r.events.filter((e) => e.type === 'turn_end').at(-1)?.status, 'failed', 'the timeline ends the turn failed');
+    });
+
+    // The control: a script the host ran, and the same crash. Codex's end is the turn's.
+    test("the same crash after a script the host ran: the recovery ends the turn completed", { timeout: 60_000 }, async () => {
+      const r = await crashAfterCodexEnded({ model: 'luna-test', script: JSON.stringify([{ tool: 'lookup', args: { q: 'x' } }]), run: STAND_IN });
+      assert.equal(r.state, 'open_turn', 'setup: the crash left the turn open in the log');
+      completed(r);
     });
 
     test("a nested call that runs past the host's allowed silence is the script at work, not the host gone quiet: the turn completes", { timeout: 60_000 + SLOW_MS }, async () => {
