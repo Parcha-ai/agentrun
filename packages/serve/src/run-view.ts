@@ -10,6 +10,7 @@ import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, chargedTool, isMessageRow,
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, money, type RefusalFigures, roomRefusal } from "./cap.js";
 import type { Turns } from "./turns.js";
+import type { RunLimits } from "./run-limits.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
 import { ASK_TOOL, toolOf } from "./tools.js";
@@ -372,6 +373,8 @@ export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "m
  *  run.meta and the store-backed view a value built from the run's row. */
 export type RunViewMeta = {
   max_cost_usd?: number;
+  /** The budgets `max_cost_usd` is split into, as they stand (run-limits.ts limitsNowOf); absent for a run without. */
+  limits?: RunLimits;
   cap_raised?: { from: number; to: number; at: string; pause?: string }[];
   cap_continue?: { pause: string; message_id: string; sent: boolean; tries: number; error?: string; paused?: string };
   approvals?: Record<string, ApprovalAnswer>;
@@ -677,6 +680,8 @@ export interface RunMoment {
   readonly steers: boolean;
   /** The run's cap as it stands now (its launch cap folded with any raise rows), or undefined when it is uncapped. */
   readonly maxCostUsd?: number;
+  /** The budgets that cap is split into, as they stand (RunViewMeta.limits), or undefined for a run started without. */
+  readonly limits?: RunLimits;
   /** The run is paused at its cap: a message is refused for the same room (raise the cap first). The pause's words, which
    *  the refusal carries, or undefined when it is not paused. */
   readonly pausedWords?: string;
@@ -731,6 +736,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // steers (pi).
     steers: run.kind !== "agentic" || (builtinHarness(run.harness)?.steer ?? false),
     ...(run.meta.max_cost_usd !== undefined ? { maxCostUsd: run.meta.max_cost_usd } : {}),
+    ...(run.meta.limits !== undefined ? { limits: run.meta.limits } : {}),
     ...(pausedWords !== undefined ? { pausedWords } : {}),
     paused: pausedWords !== undefined,
     ...(pausedWords !== undefined && run.pause !== undefined ? { pause: run.pause } : {}),
