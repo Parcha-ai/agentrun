@@ -2684,11 +2684,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // not there or not in the key's region is a 422 here, and Mode 1 is too. An agent whose disk is being removed
     // (archil-routes.ts removeAgentDisk) starts no run on it: 409 until the removal is done. A scoped request (workspace-
     // scope.ts) names no disk that is an agent's own outside its workspace: it reads as a disk Archil does not have. A disk
-    // no agent owns is the backend's to give its tenants.
+    // no agent owns belongs to the first workspace whose run names it (archil-settings.ts bindLaunchDisk), and reads the
+    // same way to every other: its mount credential is minted disk-wide. An unscoped request keeps its reach: it names
+    // any disk and binds none, as it reads every workspace's rows.
     launchDiskOf: async (agentId, named) => {
       if (named !== undefined) {
-        const unseen = workspaceNow() !== undefined && (await Promise.all((await agentsOnDisk(store, named)).map((owner) => agentOutOfScope(owner)))).some(Boolean);
-        await archil.checkLaunchDisk(named, undefined, unseen);
+        const workspace = workspaceNow();
+        const owners = workspace === undefined ? [] : await agentsOnDisk(store, named);
+        const unseen = (await Promise.all(owners.map((owner) => agentOutOfScope(owner)))).some(Boolean);
+        await archil.checkLaunchDisk(named, { unseen, ...(workspace !== undefined && owners.length === 0 ? { workspace } : {}) });
         return { diskId: named, kind: "launch" };
       }
       if (!(await inArchilMode(store, process.env))) return undefined;

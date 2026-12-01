@@ -7,7 +7,8 @@
 // written to the store: unset again, the saved row (or Mode 1) is back.
 //
 // There is no server-wide disk: every agent has its own (agentDiskOf), made on its first run that needs it, and a run's
-// launch may name another (a disk per customer: run-launch.ts archilDisk). A row saved before that still names a
+// launch may name another (a disk per customer: run-launch.ts archilDisk), which belongs to the first workspace whose
+// run names it (bindLaunchDisk). A row saved before that still names a
 // `diskId`: it is dropped on read, and no agent uses that disk.
 import { createHash, randomBytes } from "node:crypto";
 import type { InputIssue } from "./errors.js";
@@ -207,6 +208,19 @@ export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, ru
 /** Keeps disk `diskId` as the one run `runId` mounts. */
 export async function keepRunDisk(store: { settings: Pick<Settings, "put"> }, runId: string, diskId: string): Promise<void> {
   await store.settings.put(runDiskKey(runId), { diskId });
+}
+
+/** The settings key of the workspace launch disk `diskId` belongs to (bindLaunchDisk). */
+export const launchDiskKey = (diskId: string): string => `${ARCHIL_SETTINGS_KEY}.launch.${diskId}`;
+
+/** Binds launch disk `diskId` to `workspace`, the workspace of the run that names it, unless a workspace has it already,
+ *  in one write (the first writer wins a race): true when the disk is `workspace`'s after, false when it is another's.
+ *  The row is `{ workspace }` under launchDiskKey. A disk once bound stays bound: a run's
+ *  mount credential is minted disk-wide, so a second workspace on it would reach the first's folders, and the first's
+ *  delete of the disk would take the second's. */
+export async function bindLaunchDisk(store: { settings: Pick<Settings, "putIfAbsent"> }, diskId: string, workspace: string): Promise<boolean> {
+  const kept = await store.settings.putIfAbsent(launchDiskKey(diskId), { workspace });
+  return (kept as { workspace?: unknown } | null)?.workspace === workspace;
 }
 
 /** Forgets agent `agentId`'s disk `diskId`, only while the agent's stored disk is still that one: its next run that uses
