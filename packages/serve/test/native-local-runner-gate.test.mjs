@@ -50,12 +50,18 @@ async function endedRun(t, runnerEnv) {
   }
 }
 
-for (const [why, runnerEnv] of [['API-only', { AGENTRUN_API_ONLY: '1' }], ['with a public URL', { AGENTRUN_PUBLIC_URL: 'https://agents.example.test' }], ['on Render', { RENDER_EXTERNAL_URL: 'https://agents.example.test' }], ['with an unreadable API-only value', { AGENTRUN_API_ONLY: 'yes please' }]]) {
+// Each refusal names the variable that says the server serves others, so an operator knows which setting refused it.
+for (const [why, runnerEnv, said] of [
+  ['API-only', { AGENTRUN_API_ONLY: '1' }, 'AGENTRUN_API_ONLY is on'],
+  ['with a public URL', { AGENTRUN_PUBLIC_URL: 'https://agents.example.test' }, 'AGENTRUN_PUBLIC_URL is set'],
+  ['on Render', { RENDER_EXTERNAL_URL: 'https://agents.example.test' }, 'RENDER_EXTERNAL_URL is set'],
+  ['with an unreadable API-only value', { AGENTRUN_API_ONLY: 'yes please' }, 'AGENTRUN_API_ONLY is set to a value that is neither on nor off'],
+]) {
   test(`a runner ${why} fails a local native run at its claim and never launches the CLI`, { timeout: 60_000 }, async t => {
     const { row, run, launched } = await endedRun(t, runnerEnv);
     assert.deepEqual(launched.map(call => `${call.runtime} ${call.args.join(' ')}`), [], 'the runner launched the local CLI');
     assert.equal(row.state, 'failed', JSON.stringify({ state: row.state, outcome: row.outcome, summary: row.summary }));
-    assert.equal(row.summary, 'Native connections run only on an AgentRun server bound to loopback on the source machine, without a public URL.');
+    assert.equal(row.summary, `Native connections run only on an AgentRun server bound to loopback on the source machine, without a public URL. This runner's environment says its server serves others: ${said}.`);
     assert.equal(run.status, 'failed', JSON.stringify(run));
   });
 }

@@ -150,11 +150,12 @@ test("a temporary project-root replacement cannot export bytes outside the appro
 // the server's own environment says it serves no one else, as a local native run does at its claim (native-loop.ts). The
 // routes that grant one already check the server's options; this holds every capture to it, the grant's and the
 // background sweep's, read from the server process's environment.
-for (const [why, serverEnv] of [["API-only", { AGENTRUN_API_ONLY: "1" }], ["with a public URL", { AGENTRUN_PUBLIC_URL: "https://agents.example.test" }]]) {
+for (const [why, serverEnv, said] of [["API-only", { AGENTRUN_API_ONLY: "1" }, "AGENTRUN_API_ONLY is on"], ["with a public URL", { AGENTRUN_PUBLIC_URL: "https://agents.example.test" }, "AGENTRUN_PUBLIC_URL is set"]]) {
   test(`a server ${why} grants no local source, and its sweep refuses a grant made before, scanning and exporting nothing`, async t => {
     const p = await fixture(t);
     p.setServerEnv(serverEnv);
-    await assert.rejects(p.local.grant(p.id, p.consent), /Local source sync runs only on an AgentRun server on the source machine/);
+    // The refusal names the variable that says the server serves others.
+    await assert.rejects(p.local.grant(p.id, p.consent), { message: `Local source sync runs only on an AgentRun server on the source machine, bound to loopback without a public URL. This server's environment says it serves others: ${said}.` });
     assert.equal(await p.store.settings.get(sourceLocalKey(p.id)), undefined);
     assert.deepEqual(p.counts(), { exports: 0, selected: 0 }, "the local source was scanned or exported");
     p.setServerEnv({}); await p.grant(); const before = p.counts();

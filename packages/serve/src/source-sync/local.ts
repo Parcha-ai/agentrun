@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { getAgent } from "../agents-store.js";
 import type { CliConnection } from "../cli-learning/connections.js";
-import { servesOthersByEnv } from "../env-switch.js";
+import { servesOthersWhy } from "../env-switch.js";
 import { ApiError } from "../errors.js";
 import { nativeOf } from "../native/binding.js";
 import { selectedNative } from "../native/connection.js";
@@ -69,7 +69,7 @@ export interface LocalSourcesOptions {
   readonly selected?: typeof selectedNative;
   readonly export?: typeof exportSourceSnapshot;
   readonly secrets?: () => readonly string[];
-  /** The server process's environment, read at each capture (servesOthersByEnv); absent: process.env. Not `env`, the
+  /** The server process's environment, read at each capture (servesOthersWhy); absent: process.env. Not `env`, the
    *  environment the source's CLI is run with, which carries none of AgentRun's settings (nativeEnvironment). */
   readonly serverEnv?: () => NodeJS.ProcessEnv;
 }
@@ -78,7 +78,8 @@ export class LocalSources {
 
   private async capture(agentId: string, row?: LocalRecord, freshConsent = false) {
     // A local source is read on this host as the server's user: only where the server serves no one else.
-    if (servesOthersByEnv(this.options.serverEnv?.() ?? process.env)) throw denied(LOCAL_SOURCE_SERVES_OTHERS);
+    const servesOthers = servesOthersWhy(this.options.serverEnv?.() ?? process.env);
+    if (servesOthers !== undefined) throw denied(`${LOCAL_SOURCE_SERVES_OTHERS} This server's environment says it serves others: ${servesOthers}.`);
     const entry = await getAgent(this.store, agentId);
     if (!entry?.revision || entry.agent.archivedAt || entry.agent.purgedAt || entry.agent.externalRef) throw denied();
     const moved = sourceSyncOf(entry.revision.body), source = await this.store.settings.get(sourceKey(agentId)) as SourceRecord | undefined;
