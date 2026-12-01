@@ -182,6 +182,11 @@ export type DryRunOptions = {
   /** The host's executor for `code` nodes (WorkflowDeps.runCode). Present, the dry run validates
    *  with executeCode:false and hands every code node to it, so no code body runs in this process. */
   runCode?: WorkflowDeps["runCode"];
+  /** Answers for `tool` and `executor` calls in place of made-up ones: handed each call's request (as `runEffect` is),
+   *  it returns the result to use, or `undefined` to have one synthesized from the call's `out` schema. A returned
+   *  result is held to that schema like any effect's. Real answers let a dry run check a workflow that joins its input
+   *  to what a tool returns, which made-up data rarely satisfies. */
+  effects?: (request: Parameters<NonNullable<WorkflowDeps["runEffect"]>>[0]) => unknown;
   /** Ends the dry run: it stops at its next step, as not run. */
   signal?: AbortSignal;
   /** The most synthetic steps (an agent's or a judge's answer, an effect, a code node the host runs) before the dry run
@@ -203,6 +208,15 @@ export type DryRunOptions = {
   onOutput?: (output: unknown) => void;
 };
 
+
+/** What a failure ran on that the dry run made up: said plainly, since a workflow that joins its input to a tool's
+ *  result fails on made-up data however right it is. Empty when the host supplied both. */
+function madeUpNote(input: boolean, results: number): string {
+  if (!input && !results) return "";
+  const counted = `${results} call result${results === 1 ? "" : "s"}`;
+  const what = input && results ? `the input and ${counted} came from their schemas` : input ? "the input came from its schema" : `${counted} came from ${results === 1 ? "its schema" : "their schemas"}`;
+  return ` (on made-up values: ${what}, so a lookup that joins them can miss; give the dry run input and effects to run it on real ones)`;
+}
 
 export async function dryRunWorkflow(workflow: Workflow, opts: DryRunOptions = {}): Promise<DryRunResult> {
   const valid = validateWorkflow(workflow, { ...(opts.input === undefined ? {} : { input: opts.input }), ...(opts.runCode ? { executeCode: false } : {}) });
@@ -288,6 +302,8 @@ export async function dryRunWorkflow(workflow: Workflow, opts: DryRunOptions = {
     }
   };
   const runCode = opts.runCode;
+  const madeUpInput = opts.input === undefined && Boolean(workflow.input);
+  let madeUpResults = 0;
   try {
     const result = await runWorkflow(workflow, input, {
       onVisit: () => visit(),
@@ -312,9 +328,14 @@ export async function dryRunWorkflow(workflow: Workflow, opts: DryRunOptions = {
       },
       syntheticEffects: true,
       decisionProviders: syntheticProviders(workflow),
-      runEffect: async ({ node, schema }) => { await step(); return node.via === "shell"
-        ? { code: 0, stdout: "{}", stderr: "", truncated: false }
-        : synthesized(() => synthesize(schema ?? (workflow.schemas || {})[node.out as string] as Record<string, unknown>, (schema?.definitions as Record<string, unknown> | undefined) ?? workflow.schemas ?? {}, 0, spend)); },
+      runEffect: async (request) => {
+        const { node, schema } = request;
+        await step();
+        if (node.via === "shell") return { code: 0, stdout: "{}", stderr: "", truncated: false };
+        const answered = opts.effects?.(request);
+        if (answered !== undefined) return answered;
+        madeUpResults++;
+        return synthesized(() => synthesize(schema ?? (workflow.schemas || {})[node.out as string] as Record<string, unknown>, (schema?.definitions as Record<string, unknown> | undefined) ?? workflow.schemas ?? {}, 0, spend)); },
     });
     if (result.status === "escalated") {
       // Synthetic values tripping an escalate predicate proves nothing about real cases.
@@ -329,6 +350,6 @@ export async function dryRunWorkflow(workflow: Workflow, opts: DryRunOptions = {
     }
     if (error instanceof WorkflowInputInvalidError) return { ok: false, status: "failed", problems: [error.message] };
     const message = error instanceof Error ? error.message : String(error);
-    return { ok: false, status: "failed", problems: [`deterministic path threw over schema-conforming inputs${currentLabel ? ` (at "${currentLabel}")` : ""}: ${message.slice(0, 1200)}`], stage: currentLabel || undefined };
+    return { ok: false, status: "failed", problems: [`deterministic path threw over schema-conforming inputs${currentLabel ? ` (at "${currentLabel}")` : ""}: ${message.slice(0, 1200)}${madeUpNote(madeUpInput, madeUpResults)}`], stage: currentLabel || undefined };
   }
 }
