@@ -309,8 +309,14 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number,
   if (moment.cancelled || moment.terminal) throw finished(moment);
   const from = moment.maxCostUsd;
   if (from === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
-  // A run whose cap is split into budgets is raised by its budgets (raiseBudgets): a cap alone would not say which.
-  if (limits === undefined && moment.limits !== undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run's cap is split into budgets (limits): a cap alone does not say which of them to raise.", fix: "Send limits, the budgets to raise; the cap is then their new sum." }]);
+  // A run whose cap is split into budgets is raised by its budgets (raiseBudgets): a cap alone would not say which. The
+  // fix says the body to send: the same cap, as a raise of the run's other budget.
+  if (limits === undefined && moment.limits !== undefined) {
+    const other = moment.limits.otherUsd;
+    const sent = Number((other + cap - from).toFixed(9));
+    const body = cap > from ? `Send {"limits":{"other_usd":${sent}}}: the run's other budget raised by ${money(cap - from)}, its cap then ${money(cap)}.` : `Send {"limits":{"other_usd":<more than ${other}>}}.`;
+    throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run's cap is split into budgets (limits): a cap alone does not say which of them to raise.", fix: `${body} Or raise time_usd or an allowance the same way: a budget left out keeps its own, and the cap is their new sum.` }]);
+  }
   const raises = await raiseRows(store, moment.id);
   const last = raises.at(-1);
   // An agentic run paused at its cap goes on with one follow-up turn the runner sends under its pause's id
