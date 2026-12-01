@@ -30,6 +30,7 @@ import { llmTiers, type ModelRef, nodeTiers, type PinnedModel, type Tier, thinki
 import { heldRefusedProvider } from "../provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
+import { launchAllowancesOf } from "../run-limits.js";
 import type { Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
@@ -305,8 +306,9 @@ export function capModelOf(route: ModelRoute): CapModel {
         ...(cost.tiers ? { tiers: cost.tiers.map((tier) => ({ inputTokensAbove: tier.inputTokensAbove, input: tier.input, output: tier.output, cacheRead: tier.cacheRead, cacheWrite: tier.cacheWrite })) } : {}),
       }
     : null;
-  // The cap reads a request's provider overhead by the route's own wire (providerInputOverhead).
-  return { id: route.model, api: route.provider.api, price, outputCeiling: route.outputCeiling ?? null, ...(route.local ? { local: true } : {}) };
+  // The cap reads a request's provider overhead by the route's own wire (providerInputOverhead), and whose allowance it
+  // draws by the route's charger (ModelRoute.chargedBy).
+  return { id: route.model, api: route.provider.api, price, outputCeiling: route.outputCeiling ?? null, ...(route.local ? { local: true } : {}), ...(route.chargedBy === undefined ? {} : { chargedBy: route.chargedBy }) };
 }
 
 /** The model of a held run its model kept from running at its create (run-launch.ts hold.refused): as its revision names
@@ -910,6 +912,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     freeRequests: freeRequestLimitOf(deps.env, body.maxRequests),
     // The agent's own limit alone, which a local model's requests count toward too (run-cap.ts maxRequests).
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
+    // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
+    ...launchAllowancesOf(launch),
   };
   // The run's cap figure and what a refusal does to it (parkOf, with the kernel's raise rule): present only when the run
   // has a cap. A park names the cap the loop holds the run to then (a raise's, else this one).

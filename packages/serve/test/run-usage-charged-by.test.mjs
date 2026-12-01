@@ -1,0 +1,48 @@
+// Who a run's model requests were charged by, on its usage lines (run-usage.ts usageLinesOf): the provider of the
+// deployment its gateway said served each (the host its runner.turn keeps, servedHost), else the provider this server
+// sent it to itself, else the model's primary provider marked a fallback (charged_by_fallback). The same model served by
+// two deployments is two lines, one per charger. The expected lines are worked out by hand from the entries.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { usageLinesOf } from "../dist/run-usage.js";
+
+let id = 0;
+const e = (conversationId, kind, data) => ({ id: String(++id), conversationId, kind, data });
+const keys = () => [e(1, "agentrun.session.key", { key: "harness", conversation: 7 }), e(1, "agentrun.session.key", { key: "paid-tools", conversation: 9 })];
+const use = { input: 100, output: 10, cacheRead: 0, cacheWrite: 0 };
+/** A model request on `model`, answered at `usd`, its gateway naming `host` as the deployment that served it (or none). */
+const served = (turn, model, usd, host) => [e(7, "runner.request", { turn, model }), e(7, "runner.turn", { turn, usd, bookedUsd: usd, tableUsd: usd, usage: use, rule: "answered", ...(host ? { servedHost: host } : {}) })];
+const GATEWAY = { model: { provider: "agent-model", modelId: "gpt-5-mini" } };
+const tokens = (lines) => lines.filter((one) => one.meter === "tokens").map((one) => ({ model: one.model, charged_by: one.charged_by, fallback: one.charged_by_fallback ?? false, requests: one.requests, usd: one.usd }));
+
+test("one model behind a gateway, served by azure, then openai, then a response naming none: a line per charger, the last the primary marked a fallback", () => {
+  const entries = [...keys(), ...served(1, "gpt-5-mini", 0.002, "acme-east.openai.azure.com"), ...served(2, "gpt-5-mini", 0.001, "api.openai.com"), ...served(3, "gpt-5-mini", 0.003, "acme-east.openai.azure.com"), ...served(4, "gpt-5-mini", 0.004, undefined)];
+  const { lines, total } = usageLinesOf(entries, GATEWAY);
+  const got = tokens(lines).sort((a, b) => `${a.charged_by}${a.fallback}`.localeCompare(`${b.charged_by}${b.fallback}`));
+  assert.deepEqual(got, [
+    { model: "gpt-5-mini", charged_by: "azure", fallback: false, requests: 2, usd: 0.005 },
+    { model: "gpt-5-mini", charged_by: "openai", fallback: false, requests: 1, usd: 0.001 },
+    { model: "gpt-5-mini", charged_by: "openai", fallback: true, requests: 1, usd: 0.004 },
+  ]);
+  assert.equal(total.usd, 0.01, "split by charger, the join is the same");
+  for (const one of lines) if (one.charged_by_fallback === undefined) assert.ok(!("charged_by_fallback" in one), "the mark is absent, never false");
+});
+
+test("the staging walk's case: gpt-5-mini its gateway says api.openai.com served charges openai with no fallback mark", () => {
+  const { lines } = usageLinesOf([...keys(), ...served(1, "gpt-5-mini", 0.001, "api.openai.com")], GATEWAY);
+  const [line] = lines.filter((one) => one.meter === "tokens");
+  assert.equal(line.charged_by, "openai");
+  assert.ok(!("charged_by_fallback" in line));
+});
+
+test("a direct route is its own provider's charge, no fallback; a served host still wins; a model no provider's money pays names none", () => {
+  const direct = { model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } };
+  const { lines } = usageLinesOf([...keys(), ...served(1, "claude-sonnet-5-5", 0.03, undefined)], direct);
+  assert.deepEqual(tokens(lines), [{ model: "claude-sonnet-5-5", charged_by: "anthropic", fallback: false, requests: 1, usd: 0.03 }]);
+  const faux = usageLinesOf([...keys(), ...served(1, "faux-1", 0, undefined)], { model: { provider: "faux", modelId: "faux-1" } });
+  assert.deepEqual(tokens(faux.lines).map((one) => [one.charged_by, one.fallback]), [[null, false]]);
+  const plan = usageLinesOf([...keys(), ...served(1, "gpt-6.1-sol", 0, undefined)], { model: { provider: "chatgpt", modelId: "gpt-6.1-sol" } });
+  assert.deepEqual(tokens(plan.lines).map((one) => [one.charged_by, one.fallback]), [[null, false]], "billed to a plan");
+  const unknown = usageLinesOf([...keys(), ...served(1, "mystery-7b", 0.001, undefined)], { model: { provider: "agent-model", modelId: "mystery-7b" } });
+  assert.deepEqual(tokens(unknown.lines).map((one) => [one.charged_by, one.fallback]), [[null, false]], "no primary to fall back to: none named, no mark");
+});

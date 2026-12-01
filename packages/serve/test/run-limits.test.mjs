@@ -101,7 +101,8 @@ test("the providers an allowance may name: each GET /settings/prices lists, and 
   const prices = pricesInForce(env);
   const listed = [...prices.compute, ...prices.browser].map((row) => row.provider);
   assert.ok(listed.includes("daytona") && listed.includes("newbrowser"), JSON.stringify(listed));
-  assert.deepEqual([...known].sort(), [...new Set([...listed, ...MODEL_KEYS.map((key) => key.id)])].sort());
+  // And each provider a gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS): azure.
+  assert.deepEqual([...known].sort(), [...new Set([...listed, ...MODEL_KEYS.map((key) => key.id), "azure"])].sort());
   assert.ok(known.has("anthropic"));
   // Never another case, nor a plan's sign-in, which bills its owner's plan and never a run.
   for (const provider of ["Daytona", "ANTHROPIC", PLAN_PROVIDER, CLAUDE_LOGIN_PROVIDER, ""]) assert.ok(!known.has(provider), provider);

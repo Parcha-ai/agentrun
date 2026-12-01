@@ -153,6 +153,7 @@ export interface components {
     limits: components["Limits"];
     budgets: {
       limits: boolean;
+      allowances: boolean;
     };
     learning_model: {
       location: "server" | "native";
@@ -3837,6 +3838,7 @@ export interface operations {
         model: string | null;
         provider: string | null;
         charged_by: string | null;
+        charged_by_fallback?: true;
         quantity: number | null;
         unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
         basis: "reported" | "estimate" | "unpriced";
