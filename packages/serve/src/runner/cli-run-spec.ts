@@ -13,7 +13,8 @@
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
-import { lstat, mkdir, readdir, rm, rmdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open, readdir, rm, rmdir, unlink } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -236,8 +237,77 @@ export async function sweepEarlier(harnesses: string, epoch: number): Promise<vo
     throw error;
   }
   for (const name of names) {
-    if (/^\d+$/.test(name) && Number(name) < epoch) await rm(join(harnesses, name), { recursive: true, force: true });
+    if (/^\d+$/.test(name) && Number(name) < epoch) await removeEntry(harnesses, name);
   }
+}
+
+/** O_PATH (Linux): a handle on a folder that needs no permission on it, only on the way to it. */
+const O_PATH = 0o10000000;
+
+/** `name` in `parent` removed whatever its permissions, and never followed: a file or a link is unlinked (a link never
+ *  what it points at); a folder is held by a handle opened without following a link, made the server's to read and
+ *  change through that handle (chmod of its /proc/self/fd entry, never of a path a link could redirect) where it was
+ *  not, emptied entry by entry through the same handle, then removed. A read-only (0555) or closed (0000) folder a CLI
+ *  or any writer left is removed like any other. Off Linux (no O_PATH), a recursive rm, which removes a link itself. */
+export async function removeEntry(parent: string, name: string): Promise<void> {
+  const at = join(parent, name);
+  if (process.platform !== "linux") return rm(at, { recursive: true, force: true });
+  let held;
+  try {
+    held = await open(at, O_PATH | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return;
+    // Not a folder (a file, a link, a FIFO): its name goes.
+    if (code === "ENOTDIR" || code === "ELOOP") return unlink(at).catch((gone: unknown) => ((gone as NodeJS.ErrnoException).code === "ENOENT" ? undefined : Promise.reject(gone)));
+    throw error;
+  }
+  try {
+    const self = `/proc/self/fd/${held.fd}`;
+    const { mode } = await held.stat();
+    if ((mode & 0o700) !== 0o700) await chmod(self, (mode & 0o7777) | 0o700);
+    for (const inner of await readdir(self)) await removeEntry(self, inner);
+  } finally {
+    await held.close();
+  }
+  await rmdir(at).catch((error: unknown) => ((error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : Promise.reject(error)));
+}
+
+/** The run's scratch swept entry by entry (each claim's folder in `harnesses` its own entry), `keep` (a claim's own
+ *  folder's name in `harnesses`) left; stopped at the first read of the store, made again before each removal, that
+ *  names a claim above `epoch`. What fails is handed to `failed`. */
+async function sweepEntries(harnesses: string, epoch: number, recorded: () => Promise<number | undefined>, keep: string | undefined, failed: (error: unknown) => void): Promise<void> {
+  const later = (): Promise<boolean> => laterClaim(epoch, recorded).catch((error: unknown) => {
+    failed(error);
+    return true;
+  });
+  const listed = (folder: string): Promise<string[]> => readdir(folder).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed(error);
+    return [] as string[];
+  });
+  const scratch = dirname(harnesses);
+  for (const name of await listed(scratch)) {
+    const at = join(scratch, name);
+    // The claims' folder, while it is one: each claim's folder in it is an entry of its own.
+    const folder = at === harnesses && (await lstat(at).then((stat) => stat.isDirectory(), () => false));
+    for (const [from, entry] of folder ? (await listed(at)).filter((inner) => inner !== keep).map((inner) => [at, inner] as const) : [[scratch, name] as const]) {
+      if (await later()) return;
+      await removeEntry(from, entry).catch(failed);
+    }
+  }
+}
+
+/** A claim's start, before its CLI does: everything in the run's scratch but the claim's own folder (`<harnesses>/<epoch>`,
+ *  laid) removed, as its end removes it (sweepScratch): an earlier claim's folders, and any file or folder an earlier
+ *  claim's CLI or a writer left at the scratch's top, which the CLI would read from its working directory. Keyed on the
+ *  store's word as the end's sweep is: a claim the store records above this one (this claim is already superseded) keeps
+ *  it all. Thrown when something could not be removed or the store could not be read. */
+export async function sweepAtStart(harnesses: string, epoch: number, recorded: () => Promise<number | undefined>): Promise<void> {
+  const failures: unknown[] = [];
+  await sweepEarlier(harnesses, epoch).catch((error: unknown) => { failures.push(error); });
+  await sweepEntries(harnesses, epoch, recorded, String(epoch), (error) => { failures.push(error); });
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, failures.map((error) => (error as Error)?.message ?? String(error)).join("; "));
 }
 
 /** A claim's end: every earlier claim's folder of the run (sweepEarlier) and the claim's own (`<harnesses>/<epoch>`)
@@ -263,27 +333,9 @@ export async function sweepScratch(harnesses: string, epoch: number, parents: re
   });
   if (laid) {
     await sweepEarlier(harnesses, epoch).catch(failed);
-    await rm(join(harnesses, String(epoch)), { recursive: true, force: true }).catch(failed);
+    await removeEntry(harnesses, String(epoch)).catch(failed);
   }
-  const later = (): Promise<boolean> => laterClaim(epoch, recorded).catch((error: unknown) => {
-    failed(error);
-    return true;
-  });
-  const listed = (folder: string): Promise<string[]> => readdir(folder).catch((error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed(error);
-    return [] as string[];
-  });
-  const scratch = dirname(harnesses);
-  sweep: for (const name of await listed(scratch)) {
-    const at = join(scratch, name);
-    // The claims' folder, while it is one: each claim's folder in it is an entry of its own.
-    const folder = at === harnesses && (await lstat(at).then((stat) => stat.isDirectory(), () => false));
-    for (const entry of folder ? (await listed(at)).map((inner) => join(at, inner)) : [at]) {
-      if (await later()) break sweep;
-      // rm takes a link itself (it lstats each entry), never what it points at.
-      await rm(entry, { recursive: true, force: true }).catch(failed);
-    }
-  }
+  await sweepEntries(harnesses, epoch, recorded, undefined, failed);
   if (failures.length === 0) await rmEmptyParents(parents);
   else await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
   if (failures.length === 1) throw failures[0];
@@ -542,7 +594,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       if ((error as NodeJS.ErrnoException).code !== "ENOENT" || tries === 3) throw error;
     }
   }
-  await sweepEarlier(harnesses, claim.epoch).catch((error: unknown) => log(`an earlier claim's scratch folder could not be swept: ${(error as Error)?.message ?? String(error)}`));
+  // Before the CLI starts in the scratch: nothing there but this claim's own folder (sweepAtStart).
+  await sweepAtStart(harnesses, claim.epoch, () => deps.store.runs.get(claim.runId).then((row) => row?.epoch)).catch((error: unknown) => log(`the run's scratch folder could not be swept before its CLI started: ${(error as Error)?.message ?? String(error)}`));
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv), as the pi spec does.

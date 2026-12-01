@@ -140,20 +140,18 @@ test("a claim's sweep ends at a folder above it this process may not remove, as 
   assert.equal(existsSync(folder("agent-a", "run-x")), true, "the run's scratch folder is left to its runner");
 });
 
-test("an earlier claim's folder that cannot be swept never keeps the current claim's own folder", { skip: process.getuid?.() === 0 && "root can remove read-only folders" }, async (t) => {
+test("an earlier claim's folder a dead CLI left read-only is removed with the current claim's own", { skip: process.getuid?.() === 0 && "root can remove read-only folders" }, async (t) => {
   const { sweepScratch } = await import("../dist/runner/cli-run-spec.js");
   const { dir, lay } = laid(t);
   lay("agent-a", "run-x", 1);
   lay("agent-a", "run-x", 2);
   const harnesses = join(dir, "scratch", "agent-a", "run-x", "harness");
-  // Claim 1's home cannot be emptied (its parent is read-only), as a dead CLI's odd permissions leave it.
+  // Claim 1's home read-only (0500), as a dead CLI's odd permissions leave it: the sweep makes it the server's again.
   const locked = join(harnesses, "1", "home");
   const { chmodSync } = await import("node:fs");
   chmodSync(locked, 0o500);
-  try {
-    await assert.rejects(sweepScratch(harnesses, 2, [harnesses], async () => 2), /EACCES|permission/i);
-  } finally {
-    chmodSync(locked, 0o700);
-  }
-  assert.equal(existsSync(join(harnesses, "2")), false, "the current claim's folder is removed despite the earlier failure");
+  t.after(() => { if (existsSync(locked)) chmodSync(locked, 0o700); });
+  await sweepScratch(harnesses, 2, [harnesses], async () => 2);
+  assert.equal(existsSync(join(harnesses, "1")), false, "the earlier claim's read-only folder is gone");
+  assert.equal(existsSync(join(harnesses, "2")), false, "and the current claim's own");
 });

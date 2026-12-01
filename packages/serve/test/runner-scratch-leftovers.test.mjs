@@ -4,11 +4,12 @@
 // one the store records, never a folder's name: a harness/<n> the store has no claim for keeps nothing.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { sweepScratch } from "../dist/runner/cli-run-spec.js";
+
+const { sweepAtStart, sweepScratch } = await import("../dist/runner/cli-run-spec.js");
 
 async function laid(t) {
   const top = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "scratch-leftovers-"));
@@ -115,4 +116,71 @@ test("a later claim the store records while the sweep runs, which then lays its 
   assert.equal(existsSync(join(harnesses, "2", "home")), true, "the later claim's folder stays");
   assert.equal(existsSync(join(scratch, "live.txt")), true, "and the file its CLI wrote");
   assert.ok(reads >= 2, `the store was read again before a removal (${reads} reads)`);
+});
+
+// Read-only (0555) and closed (0000) folders, nested, and a read-only folder holding a link out, laid in `at`.
+async function lockedTree(at, outside) {
+  await mkdir(join(at, "ro", "closed", "deeper"), { recursive: true });
+  await writeFile(join(at, "ro", "closed", "deeper", "f.txt"), "left\n");
+  await writeFile(join(at, "ro", "closed", "g.txt"), "left\n");
+  await mkdir(join(at, "ro-link"), { recursive: true });
+  await symlink(outside, join(at, "ro-link", "out"));
+  await chmod(join(at, "ro", "closed", "deeper"), 0o555);
+  await chmod(join(at, "ro", "closed"), 0o000);
+  await chmod(join(at, "ro"), 0o555);
+  await chmod(join(at, "ro-link"), 0o555);
+}
+
+test("read-only (0555) and closed (0000) folders, nested, and a read-only folder holding a link, are all removed by the claim's end and by a claim's start, the link's target untouched", { skip: process.getuid?.() === 0 && "root removes read-only folders anyway" }, async (t) => {
+  for (const at of ["end", "start"]) {
+    const { top, scratch, harnesses, parents } = await laid(t);
+    const outside = join(top, "outside");
+    await mkdir(outside, { recursive: true });
+    await writeFile(join(outside, "keep.txt"), "kept");
+    const before = (await stat(outside)).mode & 0o7777;
+    await mkdir(join(harnesses, "1", "home"), { recursive: true });
+    await mkdir(join(harnesses, "0"), { recursive: true });
+    // At the scratch's top (a writer's) and in an earlier claim's folder; at the end, in the claim's own home too (its
+    // CLI's), which its start keeps.
+    await lockedTree(scratch, outside);
+    await lockedTree(join(harnesses, "0"), outside);
+    if (at === "end") {
+      await lockedTree(join(harnesses, "1", "home"), outside);
+      await sweepScratch(harnesses, 1, parents, async () => 1);
+      assert.equal(existsSync(scratch), false, "the claim's end removed the scratch whole");
+    } else {
+      await sweepAtStart(harnesses, 1, async () => 1);
+      assert.deepEqual(await readdir(scratch), ["harness"], "the claim's start left only the claims' folder");
+      assert.deepEqual(await readdir(harnesses), ["1"], "and in it only the claim's own");
+    }
+    assert.equal(await readFile(join(outside, "keep.txt"), "utf8"), "kept", `the link's target is untouched (${at})`);
+    assert.equal((await stat(outside)).mode & 0o7777, before, `and its mode unchanged (${at})`);
+  }
+});
+
+test("a claim's start removes what an earlier claim or a writer left at the scratch's top and every other claim's folder, keeps its own, and keeps it all for a claim the store records above it", async (t) => {
+  const { top, scratch, harnesses } = await laid(t);
+  const outside = join(top, "outside");
+  await mkdir(join(outside, "3"), { recursive: true });
+  await writeFile(join(outside, "3", "keep.txt"), "kept");
+  await mkdir(join(harnesses, "1", "home"), { recursive: true });
+  await mkdir(join(harnesses, "2", "home"), { recursive: true });
+  await writeFile(join(harnesses, "2", "home", "session.json"), "{}");
+  // Planted between claims: a harness config and its plugin folder at the top, a claim-named folder above claim 2 that
+  // the store records no claim for, and a link out under the claims' folder.
+  await writeFile(join(scratch, "opencode.json"), '{"plugin":["./.opencode/plug.js"]}');
+  await mkdir(join(scratch, ".opencode"), { recursive: true });
+  await writeFile(join(scratch, ".opencode", "plug.js"), "export default {}\n");
+  await mkdir(join(harnesses, "99999999999999", "home"), { recursive: true });
+  await symlink(join(outside, "3"), join(harnesses, "3"));
+  // The store records claim 3 above it: this claim is superseded, and the start keeps everything for claim 3.
+  await sweepAtStart(harnesses, 2, async () => 3);
+  assert.equal(existsSync(join(scratch, "opencode.json")), true, "a later claim's working directory is left to it");
+  assert.equal(existsSync(join(harnesses, "1")), false, "an earlier claim's folder still goes");
+  // The store records claim 2: the start sweeps everything else.
+  await sweepAtStart(harnesses, 2, async () => 2);
+  assert.deepEqual((await readdir(scratch)).sort(), ["harness"], "nothing at the scratch's top but the claims' folder");
+  assert.deepEqual(await readdir(harnesses), ["2"], "and in it only claim 2's own");
+  assert.equal(await readFile(join(harnesses, "2", "home", "session.json"), "utf8"), "{}", "claim 2's own folder is kept whole");
+  assert.equal(await readFile(join(outside, "3", "keep.txt"), "utf8"), "kept", "the link was removed, never followed");
 });

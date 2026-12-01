@@ -393,6 +393,21 @@ test("a CLI claim's start sweeps every earlier claim's folder of its run, never 
   assert.equal(existsSync(other(dir)), true, "another run's folder stays");
 });
 
+// What a writer left at the scratch's top between claims never reaches the next claim's CLI, which starts in that folder.
+test("a file and a folder planted at the run's scratch top between claims are gone when the next claim's CLI starts", async (t) => {
+  const plant = (dir) => {
+    const top = scratchFolder(dir, "agent-1", RUN);
+    mkdirSync(join(top, ".opencode", "plugins"), { recursive: true });
+    writeFileSync(join(top, ".opencode", "plugins", "plug.js"), "export default {}\n");
+    writeFileSync(join(top, "opencode.json"), '{"plugin":["./.opencode/plugins/plug.js"]}');
+    mkdirSync(join(top, "harness", "99999999999999", "home"), { recursive: true });
+  };
+  const { cwd, claim, dead } = await specOn(t, "opencode", { crashed: true, prepare: plant });
+  assert.ok(claim.epoch > dead.epoch, `claimed after the dead claim (epoch ${dead.epoch} → ${claim.epoch})`);
+  assert.deepEqual(readdirSync(cwd), ["harness"], "nothing at the scratch's top but the claims' folder");
+  assert.deepEqual(readdirSync(join(cwd, "harness")), [String(claim.epoch)], "and in it only the claim's own, laid");
+});
+
 test("a claim's sweep removes its own private folder, and the scratch folder only once no other claim's is in it", async (t) => {
   assert.equal(typeof spec.sweepScratch, "function", "runner/cli-run-spec.js exports sweepScratch");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-sweep-"));
