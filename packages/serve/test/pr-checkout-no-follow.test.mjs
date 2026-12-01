@@ -67,7 +67,7 @@ test("T2: a live box swapping repo/ for a link to the run's scratch while the ch
   assert.equal(outside, 0, "no checkout put anything outside work/repo");
 });
 
-test("a resume with the kept box still running in work/ and an earlier claim's repo/ still there: the new claim's checkout lands whole, the late release of the earlier one leaves it, and a repo/ the box made a link is refused in words, never followed", { timeout: 120_000 }, async (t) => {
+test("a resume with the kept box still running in work/ and an earlier claim's repo/ still there: the new claim's checkout lands whole, and the late release of the earlier one leaves it", { timeout: 120_000 }, async (t) => {
   const r = await layout(t);
   const gh = join(r.top, "gh");
   const { head, base } = pullRepo(gh, "acme/widgets");
@@ -87,15 +87,20 @@ test("a resume with the kept box still running in work/ and an earlier claim's r
   await earlier.end();
   assert.equal(git(repo, "rev-parse", "HEAD"), head, "the earlier claim's late release left the new checkout");
   await next.end();
-  assert.deepEqual((await readdir(r.work)).filter((name) => name === CHECKOUT_DIR), [], "its own release removed it");
-
-  // A repo/ the box left as a link to the scratch: the Workspace removes no link it is asked to, so the checkout is
-  // refused in words, and nothing goes through the link, at the checkout or at its release.
-  await symlink(relative(r.work, r.scratch), repo);
-  const third = await prCheckout({ workspace: r.workspace, fromGitHub: true, input, web: `file://${gh}` });
-  await third.end();
   stop(box);
-  assert.match(third.note, /could not be checked out \(it could not be copied into the run's repo\/ folder: .*symbolic link/, third.note);
+  assert.deepEqual((await readdir(r.work)).filter((name) => name === CHECKOUT_DIR), [], "its own release removed it");
+  assert.deepEqual(await readdir(r.scratch), []);
+});
+
+test("a repo/ the box left as a link to the run's scratch: the Workspace removes no link it is asked to, so the checkout is refused in words, and nothing goes through the link, at the checkout or at its release", { timeout: 120_000 }, async (t) => {
+  const r = await layout(t);
+  const gh = join(r.top, "gh");
+  const { head, base } = pullRepo(gh, "acme/widgets");
+  const repo = join(r.work, CHECKOUT_DIR);
+  await symlink(relative(r.work, r.scratch), repo);
+  const made = await prCheckout({ workspace: r.workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
+  await made.end();
+  assert.match(made.note, /could not be checked out \(it could not be copied into the run's repo\/ folder: .*symbolic link/, made.note);
   assert.ok((await lstat(repo)).isSymbolicLink(), "the box's link is left as it is");
   assert.deepEqual(await readdir(r.scratch), [], "nothing went through the link");
 });
