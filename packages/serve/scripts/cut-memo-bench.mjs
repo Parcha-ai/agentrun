@@ -26,7 +26,7 @@ if (args["bound-mb"] !== undefined) process.env.AGENTRUN_CUT_CACHE_MB = args["bo
 const { answerPasses, cutPasses } = await import("../dist/key-refusal.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const journalReads = await import("../dist/store-reads/journal.js");
-const { cutBudget, cutsKeptOf } = journalReads;
+const { cutBudget, cutsKeptOf, forgetServedAnswers } = journalReads;
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { runViewOverStore, timelineOverStore } = await import("../dist/store-view.js");
 if (args["bound-mb"] !== undefined) cutBudget.bytes = Math.floor(Number(args["bound-mb"]) * 1024 * 1024);
@@ -89,11 +89,16 @@ try {
   await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Research." } });
   const ids = Array.from({ length: RUNS }, (_, i) => `run-${i}`);
   for (const id of ids) await makeRun(store, id);
-  // One run read twice in a row, apart from the rest: what a read that finds all it can kept still cuts (the view's title).
+  // One run read twice in a row, apart from the rest, under no bound: what its second read still cuts is what no memo
+  // keeps (the view's title), whatever --bound-mb says. Its cuts are then forgotten and the bound put back.
   const probe = `run-${RUNS}`;
   await makeRun(store, probe);
+  const bound = cutBudget.bytes;
+  cutBudget.bytes = Number.MAX_SAFE_INTEGER;
   await read(store, probe);
   const steady = (await read(store, probe)).cuts;
+  cutBudget.bytes = bound;
+  forgetServedAnswers(store, probe);
   const before = memory();
   const rounds = [];
   const digests = new Map();
@@ -125,8 +130,8 @@ try {
     first_round: { text_cuts: firstCuts, answer_cuts: firstAnswers, ms_p50: quantile(t1, 0.5), ms_p95: quantile(t1, 0.95) },
     later_rounds: {
       text_cuts: laterCuts, answer_cuts: laterAnswers,
-      text_hit_rate: 1 - laterCuts / (firstCuts * (ROUNDS - 1)),
-      answer_hit_rate: 1 - laterAnswers / (firstAnswers * (ROUNDS - 1)),
+      text_hit_rate: firstCuts > 0 ? 1 - laterCuts / (firstCuts * (ROUNDS - 1)) : null,
+      answer_hit_rate: firstAnswers > 0 ? 1 - laterAnswers / (firstAnswers * (ROUNDS - 1)) : null,
       ms_p50: quantile(tn, 0.5), ms_p95: quantile(tn, 0.95),
     },
     title_cuts_per_read: steady,
@@ -137,11 +142,11 @@ try {
   };
   if (args.json) console.log(JSON.stringify(report));
   else {
-    const pct = (x) => `${(x * 100).toFixed(1)}%`;
+    const pct = (x) => (x === null ? "n/a" : `${(x * 100).toFixed(1)}%`);
     console.log(`${RUNS} runs of ${SEARCHES} web searches, read in turn ${ROUNDS} times; cut memo bound ${report.bound_mib} MiB${report.answer_bound_mib === null ? " (answer memos bounded by count)" : `, each answer memo ${report.answer_bound_mib} MiB`}`);
     console.log(`round 1:     ${firstCuts} texts and ${firstAnswers} answers cut; ms per read p50 ${report.first_round.ms_p50.toFixed(1)}, p95 ${report.first_round.ms_p95.toFixed(1)}`);
     console.log(`rounds 2-${ROUNDS}: ${laterCuts} texts and ${laterAnswers} answers cut again (hit rate ${pct(report.later_rounds.text_hit_rate)} texts, ${pct(report.later_rounds.answer_hit_rate)} answers); ms per read p50 ${report.later_rounds.ms_p50.toFixed(1)}, p95 ${report.later_rounds.ms_p95.toFixed(1)}`);
-    console.log(`(each read also cuts the view's title: ${steady} a read, not counted above)`);
+    console.log(`(each read also makes ${steady} cut${steady === 1 ? "" : "s"} no memo keeps, such as the view's title: not counted above)`);
     console.log(`cut memo: ${report.memo.bytes_mib} MiB of ${report.bound_mib} MiB, ${kept.sets} runs, ${kept.texts} texts, about ${report.memo.per_run_kib} KiB a run`);
     console.log(`heap ${report.heap_mib.before} -> ${report.heap_mib.after} MiB, RSS ${report.rss_mib.before} -> ${report.rss_mib.after} MiB (after a collection)`);
     console.log(`served bytes digest ${report.served}`);
