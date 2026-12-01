@@ -13,7 +13,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { beforeRequestOf, capRequestOf, type PricedRequest, budgetRoom, type RoomAsk, type RunBudgets } from "./port.js";
+import { beforeRequestOf, capRequestOf, type PricedRequest, budgetRoom, type RoomAsk, type RunBudgets, stepRefusal } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -115,6 +115,10 @@ export interface RunTools {
    *  what the run spent and holds now: an admit at that figure is admitted, past it refused. Undefined with no cap; NaN
    *  when a figure it reads is unknown. None on a booking with no budgets to read (paidCalls with no room). */
   room?(ask: RoomAsk): Promise<number | undefined>;
+  /** The refusal a paid call's step refused for room (its pause's figures.step) would meet now, judged as its admission
+   *  is, on the budgets it draws on, beside what the run spent and holds now: undefined when it fits (port.ts
+   *  stepRefusal). None on a booking with no budgets to read, as `room`. */
+  refusalNow?(step: NonNullable<RefusalFigures["step"]>): Promise<Refusal | undefined>;
 }
 
 /** The session a run's paid tool calls book under. */
@@ -218,15 +222,16 @@ export function runCap(options: RunCapOptions): RunCap {
         heldUsd: steps.heldUsd,
       };
     },
-    // A step's room, read from the same book and totals its admission is judged on (port.ts budgetRoom).
-    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, room: (ask) => before.totals((totals) => budgetRoom(ruleOptions, totals, ask)) }),
+    // A step's room, and a refused step's refusal now, read from the same book and totals its admission is judged on
+    // (port.ts budgetRoom, stepRefusal).
+    tools: (writer, toolOptions = {}) => paidCalls(writer, before, { ...toolOptions, room: (ask) => before.totals((totals) => budgetRoom(ruleOptions, totals, ask)), refusalNow: (step) => before.totals((totals) => stepRefusal(ruleOptions, totals, step)) }),
   };
 }
 
 /** A run's paid tool calls booked on `writer` (its TOOL_SESSION) under `before`, the run's one rule (runCap's, or the
  *  adapter loop's runBooking over its spec's check): each held at its price before it is sent (main's paidCall, by the
  *  rule's tool judgement), flushed first when `flush` is given, and settled at what it charged. */
-export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; room?: RunTools["room"] } = {}): Promise<RunTools> {
+export async function paidCalls(writer: SessionWriter, before: BeforeRequest, options: { flush?: () => Promise<void>; room?: RunTools["room"]; refusalNow?: RunTools["refusalNow"] } = {}): Promise<RunTools> {
   const steps = await stepsOn(writer, before, options.flush, "paid call", () => {});
   // Each `ref` the run's paid steps have booked (on its records, or admitted on this claim): a ref names one booking, so a
   // second admit of it books nothing (`booked`) and opens no step.
@@ -252,6 +257,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
     spentUsd: steps.spentUsd,
     heldUsd: steps.heldUsd,
     ...(options.room ? { room: options.room } : {}),
+    ...(options.refusalNow ? { refusalNow: options.refusalNow } : {}),
   };
 }
 

@@ -9,7 +9,7 @@ import { inputBound, pricingOf } from "./price.js";
 import { capRule, isFigure } from "./rule.js";
 import { BudgetBook, budgetLinesOf, type BudgetLimits, judgeBudgets, roomFor, type StepRoute } from "./budgets.js";
 import { raiseFigure, SPEND_CAP_REACHED, unmeasured } from "./words.js";
-import type { CapModel, ModelCapRequest } from "./types.js";
+import type { CapModel, ModelCapRequest, RefusalFigures } from "./types.js";
 
 /** The cap's refusal as the runner takes it: its words, its code, and what the run's end is decided from (parkOf): for
  *  good, or for room with its figures. */
@@ -144,7 +144,7 @@ function onBudgets(request: Parameters<BeforeRequest>[0], asked: ModelCapRequest
       const judged = judgeBudgets({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: request.feeUsd ?? 0, basis: request.paid.basis, ...(request.paid.least ? { least: request.paid.least } : {}) }, lines, route);
       return { holdUsd: judged.heldUsd };
     } catch (error) {
-      if (error instanceof CapRefused) return refusalOf(error);
+      if (error instanceof CapRefused) return routed(refusalOf(error), route);
       throw error;
     }
   }
@@ -222,6 +222,33 @@ export function budgetRoom(options: BeforeRequestOptions, totals: RunTotals, ask
   if (!flights) return Number.NaN;
   const book = budgetBookOf(totals, capUsd, options.budgets?.limits(), flights, options.spentUsd ? options.spentUsd() : 0, options.heldUsd ? options.heldUsd() : 0, options);
   return roomFor(book.lines(), { chargedBy: ask.chargedBy, tool: ask.tool });
+}
+
+/** A paid call's refusal with who charges for its step and its tool (`route`) named on the step, so the pause it makes can
+ *  be judged again on the budgets it draws on as it lands (stepRefusal). */
+function routed(refusal: ReturnType<typeof refusalOf>, route: StepRoute): ReturnType<typeof refusalOf> {
+  const step = refusal.figures?.step;
+  if (!refusal.figures || !step) return refusal;
+  return { ...refusal, figures: { ...refusal.figures, step: { ...step, ...(route.chargedBy === undefined ? {} : { chargedBy: route.chargedBy }), ...(route.tool === undefined ? {} : { tool: route.tool }) } } };
+}
+
+/** The refusal paid call `step` (a pause's, RefusalFigures.step) would meet now beside `totals`, judged as its admission
+ *  is (onBudgets: the same book, on the budgets its route draws on), so a pause judged again as it lands keeps the budget
+ *  that refused it, its words, figures, budgets and raise the run's now. Undefined when it fits, or with no cap. */
+export function stepRefusal(options: BeforeRequestOptions, totals: RunTotals, step: NonNullable<RefusalFigures["step"]>): ReturnType<typeof refusalOf> | undefined {
+  const capUsd = options.capUsd();
+  if (capUsd === undefined) return undefined;
+  const flights = flightsOf(totals.inFlight, options);
+  if (!flights) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED, forGood: true };
+  const route: StepRoute = { chargedBy: step.chargedBy, tool: step.tool };
+  const lines = budgetBookOf(totals, capUsd, options.budgets?.limits(), flights, options.spentUsd ? options.spentUsd() : 0, options.heldUsd ? options.heldUsd() : 0, options).lines();
+  try {
+    judgeBudgets({ kind: "tool", id: `refused-${step.name}`, name: step.name, holdUsd: step.holdUsd, basis: step.basis }, lines, route);
+    return undefined;
+  } catch (error) {
+    if (error instanceof CapRefused) return routed(refusalOf(error), route);
+    throw error;
+  }
 }
 
 /** A request in flight with no figure held for it: its input uncached and its output limit at its model's price; no price,

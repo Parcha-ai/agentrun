@@ -2301,12 +2301,22 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
          *  counts what parallel calls settled since the refusal. Undefined when the call would now fit (one of them settled
          *  for less than it held): no pause, and the request goes to the cap as any does. A refusal with no call named on
-         *  it, a spend unknown, or a pause for a machine's time (timePauses) lands as it was. */
+         *  it, a spend unknown, or a pause for a machine's time (timePauses) lands as it was. A run with budgets judges the
+         *  call again as its admission would now (RunTools.refusalNow): on the budgets it draws on, never on the whole cap,
+         *  which may have room in a budget the call cannot use; said again, its pause names those budgets and their raise. */
         const landing = async (pending: Refusal): Promise<Refusal | undefined> => {
           if (timePauses.has(pending)) return pending;
           const step = pending.figures?.step;
           const cap = capNow();
           if (!step || cap === undefined) return pending;
+          if (raisedLimits ?? spec.runCap?.budgets?.limits()) {
+            const tools = await paidOf();
+            if (!tools.refusalNow) return pending;
+            const again = await tools.refusalNow(step);
+            if (again === undefined) return undefined;
+            // A figure unknown (no figures to say it with): it lands as it was.
+            return again.figures ? { ...pending, refuse: again.refuse, figures: again.figures } : pending;
+          }
           const beside = await besideNow();
           if (beside === null) return pending;
           let spent = beside;

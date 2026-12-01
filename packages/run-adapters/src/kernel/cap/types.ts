@@ -122,8 +122,9 @@ export interface RefusalFigures {
   readonly needsUsd: number;
   readonly leastCapUsd: number;
   /** A paid call's refusal: the call (its name, hold and basis), so a pause that lands after the refusal can say it again
-   *  with the run's spend as it is then (paidRefusal). */
-  readonly step?: { readonly name: string; readonly holdUsd: number; readonly basis: string };
+   *  with the run's spend as it is then (paidRefusal). Under a run's budgets, who charges for it and its tool too, the
+   *  budgets it draws on, so that pause is judged again on them (port.ts stepRefusal). */
+  readonly step?: { readonly name: string; readonly holdUsd: number; readonly basis: string; readonly chargedBy?: string; readonly tool?: string };
   /** A refusal under a run's budgets (budgets.ts judgeBudgets): the budgets the step draws on, at their figures as it was
    *  judged, and the raise of its general budget that sends it. Absent on a run with no limits. */
   readonly budgets?: readonly BudgetLine[];
