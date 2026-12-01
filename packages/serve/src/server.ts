@@ -8226,9 +8226,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** The server's stop: once (`close` keeps its promise). */
   let stopped: Promise<void> | undefined;
   async function stop(): Promise<void> {
-    // The runner API first: a remote runner's next call finds no server and tries again inside its lease, never a store
-    // that is closing.
-    await runnerApi?.close();
     // The server writes rows and a runner (its own process) runs every run, so this stop drains no run process and writes
     // no "stopping" mark for a start to wait on: the store's EXCLUSIVE lock is this server's one-server lock, released as
     // the store closes, and the next server takes it. The deliveries, the import, the installs and the listener stop first;
@@ -8302,6 +8299,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A ChatGPT renewal OpenAI is answering saves its new pair first (renewalsStopped, above): none started since.
     await renewalsStopped;
     // The store's EXCLUSIVE lock is the one-server lock: closing it releases it for the next server.
+    // The runner API before the store: a remote runner's next call finds no server and tries again inside its lease,
+    // never a store that is closing.
+    await runnerApi?.close();
     await store.close();
     dataLock.release();
     seal.release();
