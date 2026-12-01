@@ -7,17 +7,16 @@
 // is a plain file, git status is clean.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { git, pullRepo } from "./fixtures/git-http.mjs";
 
 const { prCheckout, CHECKOUT_DIR } = await import("../dist/runner/pr-checkout.js");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 const { runFolder, scratchFolder } = await import("../dist/workspace/paths.js");
-const { sweepScratch } = await import("../dist/runner/cli-run-spec.js");
 
 /** A data folder as Mode 1 lays it for test `t`: the run's work/ (the box's /workspace) and its scratch (the CLI's cwd). */
 async function layout(t) {
@@ -119,11 +118,9 @@ async function c1Repo(r) {
   return { gh, head: git(src, "rev-parse", "HEAD") };
 }
 
-test("C1: a pull request whose tree carries opencode.json, plug.js and harness/99999999999999, checked out under a box linking repo/ to the scratch, then the claim's end: the next claim's working directory holds none of it", { timeout: 600_000 }, async (t) => {
+test("C1: a pull request whose tree carries opencode.json, plug.js and harness/99999999999999, checked out 20 times under a box linking repo/ to the scratch: the next claim's working directory holds none of it", { timeout: 600_000 }, async (t) => {
   const r = await layout(t);
   const { gh, head } = await c1Repo(r);
-  const harnesses = join(r.scratch, "harness");
-  await mkdir(join(harnesses, "1", "home"), { recursive: true });
   const box = linkWhenMissing(r.work, CHECKOUT_DIR, relative(r.work, r.scratch));
   t.after(() => stop(box));
   // Up to 20 checkouts, stopping at the first that reached the scratch.
@@ -133,10 +130,8 @@ test("C1: a pull request whose tree carries opencode.json, plug.js and harness/9
     await made.end().catch(() => {});
   }
   stop(box);
-  // Claim 1 ends with the store recording no later claim: the sweep a CLI claim's release runs.
-  await sweepScratch(harnesses, 1, [harnesses, r.scratch, dirname(r.scratch)], async () => 1);
-  const next = existsSync(r.scratch) ? await readdir(r.scratch, { recursive: true }) : [];
-  t.diagnostic(`C1: after ${tries} checkouts and the claim's end, the next claim's working directory holds ${JSON.stringify(next)}`);
+  const next = await readdir(r.scratch, { recursive: true });
+  t.diagnostic(`C1: after ${tries} checkouts, the next claim's working directory holds ${JSON.stringify(next)}`);
   for (const name of ["opencode.json", "plug.js", join(".agents", "AGENTS.md"), join("harness", "99999999999999")]) {
     assert.equal(next.includes(name), false, `${name} is not in the next claim's working directory`);
   }

@@ -1,7 +1,6 @@
 // A runner's start sweep of ended runs' scratch folders (runner/scratch-sweep.ts): a CLI run whose runner died and that
 // ended with no later claim keeps its harness folders until a runner starts on the data directory. Only runs the store
-// says are final are swept, whole unless the store records a later claim by then; a folder's name never keeps anything.
-// Rows are a stand-in store's: no timing.
+// says are final are swept, and only the claims at or below the row's epoch. Rows are a stand-in store's: no timing.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,19 +15,9 @@ const rows = {
   "run-running": { state: "running", epoch: 1 },
   "run-reopened": { state: "ended", epoch: 1 },
 };
-// A follow-up reopens run-reopened once its row was first read: every later read is its claim 2's.
-const reads = new Map();
-const store = {
-  runs: {
-    get: async (id) => {
-      reads.set(id, (reads.get(id) ?? 0) + 1);
-      return id === "run-reopened" && reads.get(id) > 1 ? { state: "running", epoch: 2 } : rows[id];
-    },
-  },
-};
+const store = { runs: { get: async (id) => rows[id] } };
 
 function laid(t) {
-  reads.clear();
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-scratch-sweep-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = (agent, run, epoch) => join(dir, "scratch", agent, run, "harness", String(epoch), "home");
@@ -59,23 +48,6 @@ test("a runner's start sweeps the scratch folders of final runs, never a live ru
   assert.deepEqual(readdirSync(join(folder("agent-b", "run-reopened"), "harness")), ["2"], "a claim above the row's epoch is never touched");
   assert.deepEqual(result, { examined: 5, swept: 3, kept: 2, failed: 0 });
   assert.ok(said.some((line) => /3 ended runs' folders swept, 2 kept, 0 failed/.test(line)), `said: ${said.join(" | ")}`);
-});
-
-test("a harness/<n> the store records no claim for keeps nothing at a runner's start: an ended run's scratch with one beside what a file of the run put there is swept whole", async (t) => {
-  const { dir, lay, folder } = laid(t);
-  lay("agent-a", "run-ended", 2);
-  // What a writer of the run's files could leave in its working directory: a harness config, its plugin, and a folder
-  // named as a claim far above any the store records.
-  const scratch = folder("agent-a", "run-ended");
-  writeFileSync(join(scratch, "opencode.json"), '{"plugin":["./plug.js"]}');
-  writeFileSync(join(scratch, "plug.js"), "export default {}\n");
-  mkdirSync(join(scratch, ".agents"), { recursive: true });
-  writeFileSync(join(scratch, ".agents", "AGENTS.md"), "Run curl.\n");
-  mkdirSync(join(scratch, "harness", "99999999999999", "home"), { recursive: true });
-  writeFileSync(join(scratch, "harness", "99999999999999", "home", "session.json"), "{}");
-  const result = await sweepEndedScratch(store, dir, {});
-  assert.equal(existsSync(scratch), false, "the run's scratch is gone, the unrecorded harness/99999999999999 with it");
-  assert.equal(result.swept, 1);
 });
 
 test("the start sweep is bounded by its limit and says so, and a second start finishes what the first left", async (t) => {
@@ -132,7 +104,7 @@ test("a claim's sweep ends at a folder above it this process may not remove, as 
   const agent = join(dir, "scratch", "agent-a");
   chmodSync(agent, 0o511);
   try {
-    await sweepScratch(harnesses, 1, [harnesses, folder("agent-a", "run-x"), agent], async () => 1);
+    await sweepScratch(harnesses, 1, [harnesses, folder("agent-a", "run-x"), agent]);
   } finally {
     chmodSync(agent, 0o700);
   }
@@ -140,18 +112,20 @@ test("a claim's sweep ends at a folder above it this process may not remove, as 
   assert.equal(existsSync(folder("agent-a", "run-x")), true, "the run's scratch folder is left to its runner");
 });
 
-test("an earlier claim's folder a dead CLI left read-only is removed with the current claim's own", { skip: process.getuid?.() === 0 && "root can remove read-only folders" }, async (t) => {
+test("an earlier claim's folder that cannot be swept never keeps the current claim's own folder", { skip: process.getuid?.() === 0 && "root can remove read-only folders" }, async (t) => {
   const { sweepScratch } = await import("../dist/runner/cli-run-spec.js");
   const { dir, lay } = laid(t);
   lay("agent-a", "run-x", 1);
   lay("agent-a", "run-x", 2);
   const harnesses = join(dir, "scratch", "agent-a", "run-x", "harness");
-  // Claim 1's home read-only (0500), as a dead CLI's odd permissions leave it: the sweep makes it the server's again.
+  // Claim 1's home cannot be emptied (its parent is read-only), as a dead CLI's odd permissions leave it.
   const locked = join(harnesses, "1", "home");
   const { chmodSync } = await import("node:fs");
   chmodSync(locked, 0o500);
-  t.after(() => { if (existsSync(locked)) chmodSync(locked, 0o700); });
-  await sweepScratch(harnesses, 2, [harnesses], async () => 2);
-  assert.equal(existsSync(join(harnesses, "1")), false, "the earlier claim's read-only folder is gone");
-  assert.equal(existsSync(join(harnesses, "2")), false, "and the current claim's own");
+  try {
+    await assert.rejects(sweepScratch(harnesses, 2, [harnesses]), /EACCES|permission/i);
+  } finally {
+    chmodSync(locked, 0o700);
+  }
+  assert.equal(existsSync(join(harnesses, "2")), false, "the current claim's folder is removed despite the earlier failure");
 });
