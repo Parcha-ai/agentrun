@@ -32,6 +32,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { isMain } from "../../../scripts/is-main.mjs";
 
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 export const DEFAULT_ALLOW = fileURLToPath(new URL("./capabilities-diff.allow.json", import.meta.url));
@@ -250,4 +251,4 @@ export async function main(argv, { out = (line) => process.stdout.write(`${line}
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = await main(process.argv.slice(2));
+if (isMain(import.meta)) process.exitCode = await main(process.argv.slice(2));
