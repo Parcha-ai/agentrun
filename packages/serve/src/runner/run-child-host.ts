@@ -83,7 +83,7 @@ import { loginForRun } from "../claude-login.js";
 import { harnessOfBody } from "../harness.js";
 import { agentRunLogin, LOGIN_CHANGED_SINCE_CLAIM, loginRunnerInProcess, loginTokensFor } from "../claude-login-token.js";
 import { logLine } from "../print.js";
-import type { Held, HeldComputerAsk } from "./held.js";
+import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused } from "./loop-contract.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
@@ -913,7 +913,20 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       if (!call) throw new ClaimRefused("this run's revision grants no monid endpoint");
       const ask = isObject(context) ? context : {};
       const answer = await call(String(name), dataOnly(input), { ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}), ...(typeof ask.callId === "string" ? { callId: ask.callId } : {}) });
-      return cutDeep(dataOnly(answer), cut);
+      // As JSON text, in pieces when it is long: a paid answer bigger than one channel message still reaches the run, which
+      // files it whole (monid.ts monidText). The text is let go once its last piece is read.
+      let text: string | undefined = JSON.stringify(cutDeep(dataOnly(answer), cut));
+      if (text.length <= MONID_PART_CHARS) return { json: text };
+      const parts = Math.ceil(text.length / MONID_PART_CHARS);
+      return {
+        parts,
+        part: async (index: number) => {
+          if (text === undefined || !Number.isInteger(index) || index < 0 || index >= parts) throw new ClaimRefused("a monid answer's pieces are read once, in order");
+          const piece = text.slice(index * MONID_PART_CHARS, (index + 1) * MONID_PART_CHARS);
+          if (index === parts - 1) text = undefined;
+          return piece;
+        },
+      };
     },
     githubAppAccess: async () => {
       // A run's process mints for one thing alone: its revision's pull-request checkout (pr-checkout.ts), of the pull

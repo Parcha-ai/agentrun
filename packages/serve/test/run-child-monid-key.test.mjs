@@ -104,11 +104,11 @@ test("the runner's monid seam sends only an endpoint of the pin it reads itself,
   const held = child.remote("held");
   const before = calls.length;
   // An endpoint the pin does not hold, though monid lists it: refused unsent.
-  const other = await held.monidCall("monid:faux/person/lookup", { body: { name: "Ada" } }, {});
+  const other = JSON.parse((await held.monidCall("monid:faux/person/lookup", { body: { name: "Ada" } }, {})).json);
   assert.match(other.error, /not a monid endpoint this run was granted/);
   // A granted endpoint asked outside any tool call (no ledger to book it on): refused unsent, as in the run's own process.
-  const unbooked = await held.monidCall(ENRICH, { body: { name: "Ada" } }, {});
-  assert.equal(typeof unbooked.error, "string");
+  const unbooked = JSON.parse((await held.monidCall(ENRICH, { body: { name: "Ada" } }, {})).json);
+  assert.match(unbooked.error, /no run to book its price under/);
   assert.equal(calls.length, before, "monid was sent nothing");
   const text = Buffer.concat(frames).toString("latin1");
   assert.ok(!text.includes(KEY) && !text.includes(Buffer.from(KEY).toString("base64")), "the key never crossed the channel");

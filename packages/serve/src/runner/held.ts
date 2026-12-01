@@ -38,6 +38,13 @@ export interface HeldMcpTool {
   call(args: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<{ text: string; isError?: true }>;
 }
 
+/** The most characters of one monid answer's JSON text one channel message carries (held.monidCall): at most 8 MiB as
+ *  the channel writes it, well inside its frame limit (run-channel.ts MAX_FRAME). */
+export const MONID_PART_CHARS = 4 * 1024 * 1024;
+
+/** A monid answer as the runner hands it to the run's process (held.monidCall). */
+export type HeldMonidAnswer = { readonly json: string } | { readonly parts: number; part(index: number): Promise<string> };
+
 /** The claim's MCP as the runner holds it: its tools, and its credentials' refresh and release. */
 export interface HeldMcp {
   readonly tools: readonly HeldMcpTool[];
@@ -111,8 +118,10 @@ export interface Held {
   /** One call of the claim's monid endpoint `name` (its catalog name, `monid:<provider>/<endpoint>`) with `input`, made by
    *  the runner on the monid key it holds (monid-run.ts monidCaller), which no run's process is handed: a paid step on the
    *  run's one ledger, which the call carries. Only an endpoint of the pin the runner reads from the claim's revision is
-   *  sent; any other name is refused unsent. monid's answer, as data, cut by the runner's redactor. */
-  monidCall(name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<unknown>;
+   *  sent; any other name is refused unsent. monid's answer as JSON text, cut by the runner's redactor: whole (`json`), or
+   *  for one longer than MONID_PART_CHARS in `parts` pieces read in order with `part(index)`, so an answer of any size
+   *  crosses the channel's frame limit and reaches the run's files. */
+  monidCall(name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<HeldMonidAnswer>;
   /** The GitHub App's access for the run's pull-request checkout (pr-checkout.ts): none unless its revision checks one
    *  out and its launch's payload names the pull request. Its mint makes a token of that repository alone, contents
    *  read, whatever the process names; its MCP mints on the runner (mcp). */

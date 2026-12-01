@@ -63,7 +63,14 @@ export type MonidCall = (name: string, input: unknown, context: { readonly signa
 export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.ProcessEnv, work: () => Workspace, options: { readonly sealKey: Buffer | undefined; readonly runId?: string; readonly capped?: () => boolean; readonly fake?: MonidFake }): ClaimMonid | undefined {
   const seam = options.sealKey ? undefined : held();
   if (!seam) return monidForClaim(pin, env, work, options.runId, options.capped, options.fake);
-  return monidTools(pin, work, async (name, input, context) => (await seam.monidCall(name, input, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) })) as MonidAnswer);
+  return monidTools(pin, work, async (name, input, context) => {
+    const given = await seam.monidCall(name, input, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) });
+    if ("json" in given) return JSON.parse(given.json) as MonidAnswer;
+    // A long answer, in its pieces, in order (held.ts MONID_PART_CHARS).
+    let text = "";
+    for (let index = 0; index < given.parts; index++) text += await given.part(index);
+    return JSON.parse(text) as MonidAnswer;
+  });
 }
 
 /** One host tool per endpoint of `pin`, each call made by `call` and its answer read as monidText reads it (an answer
