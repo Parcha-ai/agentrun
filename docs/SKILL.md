@@ -142,10 +142,19 @@ For either path, complete these steps in order before preparing the agent:
    workspace. Do not generate a device code while the person is signing in, claiming credits or adding funds. If
    authorization reports a funding requirement, return to step 2; do not keep generating replacement codes.
 
-After that account setup, reuse the installed CLI; if absent, install only the command with
-`curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`. Set `BASE` to the chosen API address ending in `/v2`
-and use it on every request. A named preview or another server stays that destination throughout, never silently
-Cloud production. Run `~/.agentrun/bin/agentrun whoami --base-url "$BASE"` to check an existing login without printing
+After that account setup, check the installed CLI before reusing it. Read `~/.agentrun/bin/agentrun help` and
+confirm it lists `whoami`, `login` and `template` with `import` and `apply`. Read `~/.agentrun/bin/agentrun login --help`
+only after `login` is listed, and confirm it offers `--to` for device sign-in. Help checks need no credential or server
+request; do not start sign-in or send a token just to test command support.
+
+If the CLI is absent, cannot run or lacks these commands or the device sign-in option, install or upgrade only the
+command with `curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`, then repeat the help checks. Do not start a
+local server or service for the Cloud path. If the installed release still lacks the required commands, stop the
+CLI flow and direct the person to their chosen Console. Do not retry unsupported commands. Never request a token.
+
+Set `BASE` to the chosen API address ending in `/v2` and use it on every request. A named preview or another server
+stays that destination throughout, never silently Cloud production. Run
+`~/.agentrun/bin/agentrun whoami --base-url "$BASE"` to check an existing login without printing
 its credential. A deployment-only Cloud endpoint may not serve the caller or agent-list route that `whoami` checks.
 If that check returns Not Found, run `~/.agentrun/bin/agentrun server capabilities --base-url "$BASE"` with the saved
 login. Its `source_deployment.workspace_id`, when present, identifies the workspace verified by that authenticated
