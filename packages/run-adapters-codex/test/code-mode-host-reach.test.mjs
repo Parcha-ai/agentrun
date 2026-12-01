@@ -62,13 +62,17 @@ const quoted = (text) => `'${text.replaceAll("'", `'\\''`)}'`;
  *  directory). The adapter hands Codex only PATH, LANG and TZ of its own environment, so a canary set in this process
  *  would never reach the host, and a script that read the host's whole environment would still find nothing. The host
  *  Codex starts is a wrapper that puts the env canary in the real host's environment, marks `envMark` once it is set, and
- *  execs the real host: the canary is in the environment of the process that runs the script. */
+ *  execs the real host: the canary is in the environment of the process that runs the script. The adapter checks the host
+ *  beside Codex against its pin when it is made (verify.ts), so the real host sits there for that check, and `afterCheck`
+ *  puts the wrapper in its place. */
 function codexWithHost(envMark) {
   const dir = join(ROOT, 'bin');
   mkdirSync(dir);
   place(binary.path, join(dir, 'codex'));
   const real = join(dir, 'real-codex-code-mode-host');
+  const host = join(dir, 'codex-code-mode-host');
   place(join(dirname(binary.path), 'codex-code-mode-host'), real);
+  place(real, host);
   const wrapper = [
     '#!/bin/sh',
     `export ${ENV_NAME}=${quoted(CANARY_ENV)}`,
@@ -76,9 +80,12 @@ function codexWithHost(envMark) {
     `exec ${quoted(real)} "$@"`,
     '',
   ].join('\n');
-  writeFileSync(join(dir, 'codex-code-mode-host'), wrapper);
-  chmodSync(join(dir, 'codex-code-mode-host'), 0o755);
-  return join(dir, 'codex');
+  const afterCheck = () => {
+    rmSync(host);
+    writeFileSync(host, wrapper);
+    chmodSync(host, 0o755);
+  };
+  return { path: join(dir, 'codex'), afterCheck };
 }
 
 /** The script: each attempt in turn, its outcome in the report, `REACHED` for any that returned a value. */
@@ -154,7 +161,9 @@ test("a code-mode script reaches no file, socket, environment variable or proces
   const events = [];
   let end;
   try {
-    const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codexWithHost(envMark) } });
+    const codex = codexWithHost(envMark);
+    const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codex.path } });
+    codex.afterCheck();
     const spec = { key: 'step:reach', label: 'reach', system: [], tools: [lookup], context: 'fresh' };
     const store = memorySessionStore();
     const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (e) => events.push(e) });

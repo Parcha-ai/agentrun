@@ -185,17 +185,24 @@ function local(path) {
   return once.get(path);
 }
 
-/** A directory holding the pinned `codex` and, as `codex-code-mode-host`, the real host, a script, or nothing. */
+/** The adapter's options for a directory holding the pinned `codex` with the real host beside it, so the adapter's check of
+ *  both pins passes when it is made (verify.ts), and its `afterCheck`: what leaves `codex-code-mode-host` the real host, or
+ *  makes it a script or nothing, once the adapter is made. That is how a run meets a host that dies or goes missing: after
+ *  the check passed. */
 function binDir(name, host) {
   const dir = join(ROOT, name);
   mkdirSync(dir);
   place(local(binary.path), join(dir, 'codex'));
-  if (host === 'real') place(local(join(dirname(binary.path), 'codex-code-mode-host')), join(dir, 'codex-code-mode-host'));
-  else if (host !== undefined) {
-    writeFileSync(join(dir, 'codex-code-mode-host'), `#!/bin/sh\n${host}\n`);
-    chmodSync(join(dir, 'codex-code-mode-host'), 0o755);
-  }
-  return join(dir, 'codex');
+  const hostFile = join(dir, 'codex-code-mode-host');
+  place(local(join(dirname(binary.path), 'codex-code-mode-host')), hostFile);
+  const afterCheck = () => {
+    if (host === 'real') return;
+    rmSync(hostFile);
+    if (host === undefined) return;
+    writeFileSync(hostFile, `#!/bin/sh\n${host}\n`);
+    chmodSync(hostFile, 0o755);
+  };
+  return { binary: { path: join(dir, 'codex') }, afterCheck };
 }
 
 /** One turn of a code-mode model whose first answer is an `exec` of `script`; then, if `waitOn` is set, a `wait` on the cell
@@ -226,7 +233,9 @@ async function turn({ model, script, run, waitOn }) {
     } else items = [say(n)];
     return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
   };
-  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, ...run });
+  const { afterCheck, ...options } = run;
+  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, ...options });
+  afterCheck?.();
   const spec = { key: 'step:host-down', label: 'boot', system: [], tools: [lookup], context: 'fresh' };
   const store = memorySessionStore();
   const events = [];
@@ -311,7 +320,7 @@ const LOOKUP_JS = 'text(JSON.stringify(await tools.lookup({ q: "x" })));';
 const SLOW_MS = HOST_SILENCE_MS + 3_000;
 /** The script the stand-ins that go quiet are handed: it asks Codex to yield after 1 s, so the host's silence is timed from there. */
 const QUICK_YIELD_JS = `// @exec: {"yield_time_ms": 1000}\n${LOOKUP_JS}`;
-const real = () => ({ binary: { path: binDir(`real-${++dirs}`, 'real') } });
+const real = () => binDir(`real-${++dirs}`, 'real');
 let dirs = 0;
 
 // The live groups run side by side: the quiet hosts and the slow call each take over a minute.
@@ -359,7 +368,7 @@ describe('live', { concurrency: true }, () => {
   describe("an exec the model wrote wrong, with no host beside Codex: Codex's answer is the model's to read, and the turn completes", { concurrency: true }, () => {
     for (const [what, script, said] of MISTAKEN_EXECS) {
       test(`${what}: "${said.trim()}"`, { skip, timeout: 120_000 }, async () => {
-        const r = await turn({ model: 'gpt-6-sol', script, run: { binary: { path: binDir(`mistake-${++dirs}`, undefined) } } });
+        const r = await turn({ model: 'gpt-6-sol', script, run: binDir(`mistake-${++dirs}`, undefined) });
         completed(r);
         assert.ok((r.told[0] ?? '').startsWith(said), r.told[0]);
       });
@@ -430,7 +439,7 @@ describe('live', { concurrency: true }, () => {
       test(`${what}: the turn fails, naming codex-code-mode-host and why`, { skip, timeout: why === QUIET ? 300_000 : 150_000 }, async () => {
         const name = `broken-${++dirs}`;
         const body = host?.sh?.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host'));
-        failedForTheHost(await turn({ model: 'gpt-6-sol', script: host?.script ?? LOOKUP_JS, run: { binary: { path: binDir(name, body) } }, ...(host?.waitOn ? { waitOn: host.waitOn } : {}) }), why, host?.ran);
+        failedForTheHost(await turn({ model: 'gpt-6-sol', script: host?.script ?? LOOKUP_JS, run: binDir(name, body), ...(host?.waitOn ? { waitOn: host.waitOn } : {}) }), why, host?.ran);
       });
     }
   });
