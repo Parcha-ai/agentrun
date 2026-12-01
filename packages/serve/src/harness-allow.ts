@@ -10,6 +10,12 @@
 // trigger's firing. A runner refuses its claim of one the same way, before any process or folder of the run is made, and
 // the run fails with that code, for good. What is stored stays readable and deletable. Capabilities list only the
 // harnesses offered.
+import { CURSOR_ID } from "./harness-cursor.js";
+import { GOOSE_ID } from "./harness-goose.js";
+import { facts as openCodeFacts } from "./harness-opencode/facts.js";
+
+/** The id the recipe AgentRun ships for Google Antigravity registers (run-adapters-acp recipes/bundled/antigravity.json). */
+const ANTIGRAVITY_ID = "antigravity";
 
 /** The setting: the harness ids this server offers, comma separated. */
 export const SERVE_HARNESSES_ENV = "AGENTRUN_SERVE_HARNESSES";
@@ -20,7 +26,7 @@ export const HARNESS_NOT_ALLOWED = "harness_not_allowed";
 /** The harnesses off on a server that serves others when AGENTRUN_SERVE_HARNESSES is unset: each runs plugins, hooks or
  *  MCP servers it finds in its folder, or installs a package at its start, on the runner's host. The ids their entries and
  *  recipes register. */
-export const OFF_WHEN_SERVING_OTHERS: readonly string[] = Object.freeze(["opencode", "goose", "cursor", "antigravity"]);
+export const OFF_WHEN_SERVING_OTHERS: readonly string[] = Object.freeze([openCodeFacts.id, GOOSE_ID, CURSOR_ID, ANTIGRAVITY_ID]);
 
 /** Which harnesses are offered: those `listed` (AGENTRUN_SERVE_HARNESSES), else every one but those `dropped`. */
 export type HarnessAllow = { readonly listed: ReadonlySet<string> } | { readonly dropped: ReadonlySet<string> };
