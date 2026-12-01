@@ -324,6 +324,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       onFiltered: (message) => ctx.halt?.(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => ctx.halt?.(new Error(message)),
+      // Its key admits only OpenCode and its descendants (onSpawn, below).
+      peers: true,
     }, proxyKey);
     const mcpKey = randomBytes(32).toString("base64url");
     // A start that fails here closes the model proxy it opened: the drive's own close is the finally below.
@@ -432,6 +434,9 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         ...(options.env ? { from: options.env } : {}),
         ...(options.confine ? { confine: options.confine } : {}),
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
+        // The model proxy's key is in a file of this user's, which every process of its user can read: the proxy admits it
+        // only from this OpenCode and its descendants.
+        onSpawn: (pid) => proxy.admitProcess(pid),
         env: {
           ...(options.command.env ?? {}),
           HOME: dirs.home,

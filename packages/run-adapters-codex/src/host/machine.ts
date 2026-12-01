@@ -12,7 +12,8 @@
 //  - Each child runs in its own process group, which kill() and close() end whole, and dies with this process: started
 //    with a watch on its parent (./host's parentWatched, inside the host's confinement), so a host that is SIGKILLed,
 //    and runs no close, leaves no Codex behind.
-//  - The model proxy (@parcha/agentrun-kernel/host, with the Codex policy) starts with the machine and stops with it.
+//  - The model proxy (@parcha/agentrun-kernel/host, with the Codex policy) starts with the machine and stops with it. It
+//    admits the session's key only from the processes this machine starts and their descendants (ModelProxyOptions.peers).
 import { spawn as spawnChild } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -146,7 +147,7 @@ function inside(base: string, rel: string): string {
 
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
-function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch): SessionProcess {
+function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, confine?: ConfineChild, watch?: ParentWatch, admit?: (pid: number) => void): SessionProcess {
   // The watch is inside the confinement, so it is set after any switch of user the prefix makes.
   const run = confined(parentWatched({ command: options.command, args: options.args ?? [] }, watch), confine);
   const child = spawnChild(run.command, run.args, {
@@ -155,6 +156,8 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
+  // Named to the model proxy before this turn of the event loop ends, so before the child can have asked it anything.
+  if (child.pid !== undefined) admit?.(child.pid);
   let stderr = "";
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => {
@@ -308,6 +311,9 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       onCut: (stop) => {
         for (const listener of cutListeners) listener(stop);
       },
+      // The key is in app-server's environment, which every process of its user can read: the proxy admits it only from
+      // the processes this machine starts (spawn) and theirs.
+      peers: true,
     }, key);
     const lost = new AbortController();
     const children = new Set<SessionProcess>();
@@ -336,7 +342,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       notes,
       spawn: async (spawnOptions) => {
         if (closed) throw new Error("agentrun-harness-codex: the session machine is closed");
-        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), ctx.signal);
+        const proc = withoutTurnsAfterStop(start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch, (pid) => proxy.admitProcess(pid)), ctx.signal);
         children.add(proc);
         void proc.exited.then(() => children.delete(proc));
         return proc;

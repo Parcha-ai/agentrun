@@ -100,7 +100,7 @@ export interface AcpHarnessOptions {
   resultBudget?: ResultBudget;
   /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables), closed with it.
    *  `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; server: string }) => Promise<{ env: Record<string, string>; close(): Promise<void> }>;
+  proxy?: (drive: { halt(reason: unknown): void; server: string }) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. */
   beforeStart?: (command: string) => Promise<void>;
@@ -714,7 +714,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const key = randomBytes(32).toString("base64url");
     const rt = { ctx, loading: false, fresh: true, wiped: false, firstBlocks: [], calls: new CallIds(), others: new Map(), server: serverName, announces: announcesAt(recipe.announces, serverName), counted: new Set(), claimed: new Set(), ownIds: new Set(), sessionId: "", mirror: new StateMirror(home, (recipe.state ?? []).map((p) => homePath(p)!), own, records, log, (words) => (rt.current?.ctx ?? ctx).live({ type: "notice", text: words })) } as unknown as Runtime;
     const mcp = await startMcpServer({ tools: listed.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema as Record<string, unknown> })), key, log, call: (name, args, callSignal) => onMcpCall(rt, name, args, callSignal) });
-    let proxy: { env: Record<string, string>; close(): Promise<void> } | undefined;
+    let proxy: { env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void } | undefined;
     let agent: AgentProcess | undefined;
     let disposed: Promise<void> | undefined;
     /** Close the proxy this start holds, once: whoever comes first (the drive's end, or a start the stop overtook). */
@@ -781,6 +781,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         onUpdate: (notification) => onUpdate(rt, notification),
         onPermission: (request, connection) => onPermission(rt, request, connection),
       });
+      // Named to the model proxy in the tick that spawned it, so before it can have asked the proxy anything.
+      if (agent.pid !== undefined) proxy?.admit?.(agent.pid);
       rt.agent = agent;
       const live = agent;
       const startMs = options.startMs ?? START_MS;

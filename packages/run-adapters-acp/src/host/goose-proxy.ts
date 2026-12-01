@@ -354,7 +354,10 @@ export function gooseProxy(options: GooseProxyOptions): AcpProxy {
       onFiltered: (message) => session.halt(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => session.halt(new Error(message)),
+      // The key is in Goose's environment, which every process of its user can read: the proxy admits it only from the
+      // Goose process (admit) and its descendants.
+      peers: true,
     }, randomBytes(32).toString("base64url"));
-    return { env: { ANTHROPIC_HOST: proxy.url, ANTHROPIC_API_KEY: proxy.key }, close: () => proxy.close() };
+    return { env: { ANTHROPIC_HOST: proxy.url, ANTHROPIC_API_KEY: proxy.key }, close: () => proxy.close(), admit: (pid) => proxy.admitProcess(pid) };
   };
 }

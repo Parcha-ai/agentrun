@@ -67,8 +67,9 @@ export interface AcpProxySession {
   readonly turn?: TurnBudget;
 }
 
-/** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. */
-export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; close(): Promise<void> }>;
+/** A proxy for one agent process: the variables that point it at the proxy, and the proxy's close. `admit`, when the proxy
+ *  checks who calls it (ModelProxyOptions.peers), is told the agent's pid as soon as the process is spawned. */
+export type AcpProxy = (session: AcpProxySession) => Promise<{ env: Record<string, string>; close(): Promise<void>; admit?(pid: number): void }>;
 
 /** The adapter's event for a harness live event, if it has one. */
 function adapterEvent(event: unknown): AdapterEvent | undefined {
