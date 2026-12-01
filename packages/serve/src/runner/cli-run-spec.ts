@@ -243,13 +243,15 @@ export async function sweepEarlier(harnesses: string, epoch: number): Promise<vo
 /** A claim's end: every earlier claim's folder of the run (sweepEarlier) and the claim's own (`<harnesses>/<epoch>`)
  *  removed, then everything else in the run's scratch folder (the one holding `harnesses`): what the CLI, or any writer,
  *  left in its working directory beside its private folder. Nothing there is a later claim's to need: each claim lays its
- *  own, its harness's session coming back from the run's journal. Only a later claim's private folder (a follow-up's,
- *  claimed while this one lets go) keeps the rest, which is then that claim's working directory, swept at its own end.
- *  Which claim is later is the store's word, never a folder's name: `recorded` reads the run's epoch as the store has it
- *  now, and only `<harnesses>/<that epoch>`, above `epoch` and a folder, keeps the rest. A folder named for any other
- *  number (one a file of the run's put there) is swept with everything else. A failed read keeps the rest, and is thrown.
- *  Then each of `parents` in order while it is empty. A link is removed, never followed: a `harnesses` that is not a
- *  folder is never listed. Run again over what a cut-off sweep left, it finishes it. */
+ *  own, its harness's session coming back from the run's journal. Only a later claim (a follow-up's, claimed while this
+ *  one lets go) keeps the rest, which is then that claim's working directory, swept at its own end. Which claim is later
+ *  is the store's word, never a folder's name: `recorded` reads the run's epoch as the store has it now, and only an epoch
+ *  above `epoch` keeps the rest. A store claims a run before its runner lays anything in the scratch, so the word is read
+ *  again before each removal: one entry at a time (each claim's folder in `harnesses` its own entry), never one removal
+ *  decided once, and the sweep stops at the first read that names a later claim. A `harnesses/<n>` the store records no
+ *  claim for (one a file of the run's put there) is swept with everything else. A failed read keeps the rest, and is
+ *  thrown. Then each of `parents` in order while it is empty. A link is removed, never followed: a `harnesses` that is
+ *  not a folder is never listed. Run again over what a cut-off sweep left, it finishes it. */
 export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[], recorded: () => Promise<number | undefined>): Promise<void> {
   // An earlier folder that cannot be swept never keeps this claim's own folder: its removal is attempted anyway, and the
   // earlier failure is thrown after it (with this one's, when both fail).
@@ -263,18 +265,24 @@ export async function sweepScratch(harnesses: string, epoch: number, parents: re
     await sweepEarlier(harnesses, epoch).catch(failed);
     await rm(join(harnesses, String(epoch)), { recursive: true, force: true }).catch(failed);
   }
-  const later = laid && (await laterClaimLaid(harnesses, epoch, recorded).catch((error: unknown) => {
+  const later = (): Promise<boolean> => laterClaim(epoch, recorded).catch((error: unknown) => {
     failed(error);
     return true;
-  }));
-  if (!later) {
-    const scratch = dirname(harnesses);
-    const names = await readdir(scratch).catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed(error);
-      return [] as string[];
-    });
-    // rm takes a link itself (it lstats each entry), never what it points at.
-    for (const name of names) await rm(join(scratch, name), { recursive: true, force: true }).catch(failed);
+  });
+  const listed = (folder: string): Promise<string[]> => readdir(folder).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed(error);
+    return [] as string[];
+  });
+  const scratch = dirname(harnesses);
+  sweep: for (const name of await listed(scratch)) {
+    const at = join(scratch, name);
+    // The claims' folder, while it is one: each claim's folder in it is an entry of its own.
+    const folder = at === harnesses && (await lstat(at).then((stat) => stat.isDirectory(), () => false));
+    for (const entry of folder ? (await listed(at)).map((inner) => join(at, inner)) : [at]) {
+      if (await later()) break sweep;
+      // rm takes a link itself (it lstats each entry), never what it points at.
+      await rm(entry, { recursive: true, force: true }).catch(failed);
+    }
   }
   if (failures.length === 0) await rmEmptyParents(parents);
   else await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
@@ -282,14 +290,10 @@ export async function sweepScratch(harnesses: string, epoch: number, parents: re
   if (failures.length > 1) throw new AggregateError(failures, failures.map((error) => (error as Error)?.message ?? String(error)).join("; "));
 }
 
-/** Whether the run's claim the store records now is above `epoch` and its private folder is laid in `harnesses`. */
-async function laterClaimLaid(harnesses: string, epoch: number, recorded: () => Promise<number | undefined>): Promise<boolean> {
+/** Whether the run's claim the store records now is above `epoch`. */
+async function laterClaim(epoch: number, recorded: () => Promise<number | undefined>): Promise<boolean> {
   const now = await recorded();
-  if (now === undefined || !Number.isSafeInteger(now) || now <= epoch) return false;
-  return lstat(join(harnesses, String(now))).then((at) => at.isDirectory(), (error: unknown) => {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  });
+  return now !== undefined && Number.isSafeInteger(now) && now > epoch;
 }
 
 async function rmEmptyParents(parents: readonly string[]): Promise<void> {

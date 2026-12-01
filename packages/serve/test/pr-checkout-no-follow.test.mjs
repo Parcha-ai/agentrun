@@ -209,3 +209,64 @@ test("the repository copied into work/repo is the one git made: an executable fi
   await made.end();
   assert.deepEqual(await readdir(r.work), [], "the end removed it");
 });
+
+/** A repository of `count` files, as a test's own bare repository under `<top>/gh/acme/many.git`. */
+async function manyRepo(r, count) {
+  const src = join(r.top, "many-src");
+  await mkdir(src);
+  git(src, "init", "-q", "-b", "main");
+  for (let i = 0; i < count; i++) writeFileSync(join(src, `f${String(i).padStart(4, "0")}.txt`), `file ${i}\n`);
+  git(src, "add", "-A");
+  git(src, "commit", "-q", "-m", "many files");
+  const gh = join(r.top, "gh");
+  await mkdir(join(gh, "acme"), { recursive: true });
+  git(r.top, "clone", "-q", "--bare", src, join(gh, "acme", "many.git"));
+  return { gh, head: git(src, "rev-parse", "HEAD") };
+}
+
+/** Every write of a LocalWorkspace under repo/ seen by `onWrite` (its count so far) before it is made. */
+function spyRepoWrites(t, onWrite) {
+  const proto = Object.getPrototypeOf(localWorkspace(tmpdir()));
+  const write = proto.write;
+  let count = 0;
+  proto.write = async function (path, ...rest) {
+    if (String(path).startsWith(`${CHECKOUT_DIR}/`)) await onWrite(++count);
+    return write.call(this, path, ...rest);
+  };
+  t.after(() => { proto.write = write; });
+}
+
+test("a stop while the checkout is copied into the run's folder: the copy ends at its next file, the stop is thrown at once, and no repo/ is left", { timeout: 120_000 }, async (t) => {
+  const r = await layout(t);
+  const { gh, head } = await manyRepo(r, 400);
+  const stopped = new AbortController();
+  let at;
+  let after = 0;
+  spyRepoWrites(t, (count) => {
+    if (count === 30) {
+      at = Date.now();
+      stopped.abort(new Error("stopped by a person"));
+    }
+    if (count > 30) after++;
+  });
+  await assert.rejects(prCheckout({ workspace: r.workspace, fromGitHub: true, input: firing("acme/many", { head }), web: `file://${gh}`, signal: stopped.signal }), /stopped by a person/);
+  const took = Date.now() - at;
+  t.diagnostic(`stopped at the 30th write; ${after} writes after it; thrown ${took} ms after the stop`);
+  assert.ok(after <= 1, `the copy ended at its next file (${after} writes after the stop)`);
+  assert.ok(took < 5_000, `the stop was thrown promptly (${took} ms)`);
+  assert.deepEqual(await readdir(r.work), [], "no repo/ is left in the run's folder");
+  assert.deepEqual(await readdir(r.scratch), []);
+});
+
+test("a copy into the run's folder that runs past the checkout's time: it ends, the run is told why in words, and no repo/ is left", { timeout: 180_000 }, async (t) => {
+  const r = await layout(t);
+  const { gh, head } = await manyRepo(r, 50);
+  const timeoutMs = 20_000;
+  // The first file's write waits past the checkout's whole time, as a stalled disk would.
+  spyRepoWrites(t, async (count) => {
+    if (count === 2) await new Promise((resolve) => setTimeout(resolve, timeoutMs + 500));
+  });
+  const made = await prCheckout({ workspace: r.workspace, fromGitHub: true, input: firing("acme/many", { head }), web: `file://${gh}`, timeoutMs });
+  assert.match(made.note, /could not be checked out \(it could not be copied into the run's repo\/ folder: the copy into the run's folder ran past the checkout's time\)/, made.note);
+  assert.deepEqual(await readdir(r.work), [], "no repo/ is left in the run's folder");
+});

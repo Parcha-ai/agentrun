@@ -226,9 +226,14 @@ const tail = (text: string, secrets: readonly string[]): string => {
  *  removes `repo/` through the Workspace too. */
 type CheckoutPlace = {
   run(argv: readonly string[], options: ExecOptions): Promise<ExecResult>;
-  place(): Promise<void>;
+  /** Cut short by `signal` (its reason thrown) or past `deadline` (ms since the epoch), checked before each entry: what it
+   *  had copied is removed through the Workspace before it throws. */
+  place(signal: AbortSignal | undefined, deadline: number): Promise<void>;
   removal(): Promise<void>;
 };
+
+/** The copy's words for a deadline it passed. */
+class CopyTimedOut extends Error {}
 
 function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly string[]): CheckoutPlace {
   const folder = localFolderOf(workspace);
@@ -249,58 +254,69 @@ function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly st
     // The script's own private repository ($P), which its trap removes unless a stop killed it first.
     await rm(`${PRIVATE_DIR}${claim}`, { recursive: true, force: true });
   };
-  const copy = async (from: string, rel: string): Promise<void> => {
+  const copy = async (from: string, rel: string, cut: () => void): Promise<void> => {
     const names = (await readdir(join(from, rel))).sort((a, b) => (a === ".git" ? -1 : b === ".git" ? 1 : a < b ? -1 : a > b ? 1 : 0));
     for (const name of names) {
+      cut();
       const child = rel === "" ? name : `${rel}/${name}`;
       if (child === `.git/${OWNER_FILE}`) continue;
       const at = await lstat(join(from, child));
       if (at.isDirectory()) {
         await workspace.mkdir(`${CHECKOUT_DIR}/${child}`);
-        await copy(from, child);
+        await copy(from, child, cut);
       } else if (at.isFile()) await write(`${CHECKOUT_DIR}/${child}`, await readFile(join(from, child)), { executable: (at.mode & 0o100) !== 0 });
       // A link the tree holds lands as a plain file of its target's words, as git's core.symlinks false checks one out.
       else if (at.isSymbolicLink()) await write(`${CHECKOUT_DIR}/${child}`, await readlink(join(from, child)));
       else throw new Error(`${child} in the checkout is neither a file nor a folder`);
     }
   };
+  const removal = async (): Promise<void> => {
+    await privateGone();
+    // Only this claim's checkout: an owner file that is not there, not a file, behind a link or naming another claim
+    // leaves the folder as it is.
+    const owner = await workspace.read(`${CHECKOUT_DIR}/.git/${OWNER_FILE}`).then((bytes) => Buffer.from(bytes).toString("utf8").trim(), (error: unknown) => {
+      if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") return undefined;
+      throw error;
+    });
+    if (owner === claim) await workspace.remove(CHECKOUT_DIR, { recursive: true, force: true });
+  };
   return {
     run: async (argv, options) => {
       made = await mkdtemp(join(tmpdir(), "agentrun-checkout-"));
       return localWorkspace(made).exec(argv, options);
     },
-    place: async () => {
+    place: async (signal, deadline) => {
       if (made === undefined) throw new Error("the checkout made no repository to place");
       const from = join(made, CHECKOUT_DIR);
+      const cut = (): void => {
+        signal?.throwIfAborted();
+        if (Date.now() > deadline) throw new CopyTimedOut("the copy into the run's folder ran past the checkout's time");
+      };
       try {
         // The copied repository keeps checking symlinks out as plain files, as its tree was.
         await appendFile(join(from, ".git", "config"), "[core]\n\tsymlinks = false\n");
+        cut();
         await workspace.remove(CHECKOUT_DIR, { recursive: true, force: true });
         await workspace.mkdir(`${CHECKOUT_DIR}/.git`);
         // The owner file before anything else: a copy cut short leaves a folder the removal still knows as this claim's.
         await workspace.write(`${CHECKOUT_DIR}/.git/${OWNER_FILE}`, `${claim}\n`);
-        await copy(from, "");
+        await copy(from, "", cut);
+      } catch (error) {
+        // A copy stopped or past its time leaves no half repo/: what it copied goes now, as this claim's.
+        if (signal?.aborted || error instanceof CopyTimedOut) await removal().catch(() => {});
+        throw error;
       } finally {
         await privateGone();
       }
     },
-    removal: async () => {
-      await privateGone();
-      // Only this claim's checkout: an owner file that is not there, not a file, behind a link or naming another claim
-      // leaves the folder as it is.
-      const owner = await workspace.read(`${CHECKOUT_DIR}/.git/${OWNER_FILE}`).then((bytes) => Buffer.from(bytes).toString("utf8").trim(), (error: unknown) => {
-        if (isWorkspaceError(error) && error.code !== "UNAVAILABLE" && error.code !== "TIMEOUT") return undefined;
-        throw error;
-      });
-      if (owner === claim) await workspace.remove(CHECKOUT_DIR, { recursive: true, force: true });
-    },
+    removal,
   };
 }
 
 /** The checkout placed in the run's folder (CheckoutPlace.place), or why it could not be: a stop's throw goes on. */
-async function placedOr(where: CheckoutPlace, signal: AbortSignal | undefined, secrets: readonly string[]): Promise<string | undefined> {
+async function placedOr(where: CheckoutPlace, signal: AbortSignal | undefined, deadline: number, secrets: readonly string[]): Promise<string | undefined> {
   try {
-    await where.place();
+    await where.place(signal, deadline);
     return undefined;
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -347,6 +363,8 @@ export async function prCheckout(options: PrCheckoutOptions): Promise<PrCheckout
 
   // From here a folder may exist: its removal is the claim's to run, whatever ends it.
   options.held?.({ end: removal });
+  // The fetch and the copy into the run's folder share the checkout's time.
+  const deadline = Date.now() + (options.timeoutMs ?? CHECKOUT_MS);
   let result;
   try {
     result = await where.run(
@@ -369,7 +387,7 @@ export async function prCheckout(options: PrCheckoutOptions): Promise<PrCheckout
     const said = tail(result.stderr, secrets);
     return failed(said ? `${step}: ${said}` : step);
   }
-  const placed = await placedOr(where, options.signal, secrets);
+  const placed = await placedOr(where, options.signal, deadline, secrets);
   if (placed !== undefined) return failed(placed);
   const mergeBase = Buffer.from(result.stdout).toString("utf8").trim();
   return { note: checkoutNote(pull, /^[0-9a-f]{40}$/.test(mergeBase) ? mergeBase : undefined), end: removal };
@@ -509,6 +527,8 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
   };
 
   options.held?.({ end: removal });
+  // The fetch and the copy into the run's folder share the checkout's time.
+  const deadline = Date.now() + (options.timeoutMs ?? CHECKOUT_MS);
   let result;
   try {
     result = await where.run(
@@ -528,7 +548,7 @@ export async function repoCheckout(options: RepoCheckoutOptions): Promise<PrChec
     const said = tail(result.stderr, secrets);
     return failed(said ? `${step}: ${said}` : step);
   }
-  const placed = await placedOr(where, options.signal, secrets);
+  const placed = await placedOr(where, options.signal, deadline, secrets);
   if (placed !== undefined) return failed(placed);
   const [sha = "", count = "", branch = ""] = Buffer.from(result.stdout).toString("utf8").trim().split(/\s+/);
   const at = /^[0-9a-f]{40}$/.test(sha) ? sha : "its head";

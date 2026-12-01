@@ -134,17 +134,24 @@ export async function fetchDownloads(options: { provider: Pick<BrowserProvider, 
     attempted += 1;
     if (file.sizeBytes > maxBytes) { result.skipped.push({ name: file.name, reason: `larger than the ${maxBytes}-byte limit` }); continue; }
     try {
-      // The bytes are held here (at most maxBytes): nothing is written until the file is whole and its name chosen.
+      // The bytes are held here (at most maxBytes): nothing is written until the file is whole and its name chosen, as
+      // its name may be its digest's. Each chunk is copied into one buffer, sized by the provider's listed size, as it
+      // comes and then dropped, so the file is held once; a read longer than listed grows it (to maxBytes at most).
       const hash = createHash("sha256");
-      const chunks: Uint8Array[] = [];
+      let held = Buffer.allocUnsafe(Number.isSafeInteger(file.sizeBytes) && file.sizeBytes > 0 ? Math.min(file.sizeBytes, maxBytes) : 0);
       let size = 0;
       for await (const chunk of await provider.downloads.read(ref, file.name, maxBytes)) {
-        size += chunk.byteLength;
-        if (size > maxBytes) throw new Error(`larger than the ${maxBytes}-byte limit`);
+        if (size + chunk.byteLength > maxBytes) throw new Error(`larger than the ${maxBytes}-byte limit`);
+        if (size + chunk.byteLength > held.length) {
+          const grown = Buffer.allocUnsafe(Math.min(maxBytes, Math.max(held.length * 2, size + chunk.byteLength)));
+          held.copy(grown, 0, 0, size);
+          held = grown;
+        }
         hash.update(chunk);
-        chunks.push(chunk);
+        held.set(chunk, size);
+        size += chunk.byteLength;
       }
-      const bytes = Buffer.concat(chunks, size);
+      const bytes = held.subarray(0, size);
       const sha256 = hash.digest("hex");
       // Naming, placing and recording are one step under the lock, so two writers never both find a name free. A file is
       // placed only where nothing is at its name (writeNew), so it never replaces other contents: a name that holds these

@@ -82,16 +82,37 @@ test("a harness/<n> above the claim that the store records no claim for keeps no
   assert.equal(existsSync(scratch), false, "the claim's end swept the scratch whole, both unrecorded folders with it");
 });
 
-test("a later claim the store records whose folder is not laid keeps nothing either, and a store that cannot be read keeps the rest and says so", async (t) => {
+test("a later claim the store records keeps the rest before its folder is laid (the store claims the run first), and a store that cannot be read keeps the rest and says so", async (t) => {
   const { scratch, harnesses, parents } = await laid(t);
   await mkdir(join(harnesses, "1", "home"), { recursive: true });
-  await mkdir(join(harnesses, "99999999999999"), { recursive: true });
   await writeFile(join(scratch, "opencode.json"), "{}");
   await sweepScratch(harnesses, 1, parents, async () => 2);
-  assert.equal(existsSync(scratch), false, "claim 2's folder is not there, so harness/99999999999999 kept nothing");
+  assert.equal(existsSync(join(harnesses, "1")), false, "the claim's own folder is gone");
+  assert.equal(existsSync(join(scratch, "opencode.json")), true, "claim 2, recorded and still laying its folder, keeps its working directory");
   await mkdir(join(harnesses, "1", "home"), { recursive: true });
   await writeFile(join(scratch, "opencode.json"), "{}");
   await assert.rejects(sweepScratch(harnesses, 1, parents, async () => { throw new Error("store busy"); }), /store busy/);
   assert.equal(existsSync(join(harnesses, "1")), false, "the claim's own folder is removed anyway");
   assert.equal(existsSync(join(scratch, "opencode.json")), true, "the rest waits for a sweep that can read the store");
+});
+
+test("a later claim the store records while the sweep runs, which then lays its folder and a file in its working directory: the sweep reads the store again before each removal and stops, so neither is removed", async (t) => {
+  const { scratch, harnesses, parents } = await laid(t);
+  await mkdir(join(harnesses, "1", "home"), { recursive: true });
+  for (const name of ["a.txt", "b.txt", "c.txt"]) await writeFile(join(scratch, name), "left\n");
+  // Another runner on the same data folder: the store claims the run for it (epoch 2) after the sweep's first read,
+  // and it lays its folder and a file of its CLI's before the sweep's next removal.
+  let reads = 0;
+  const recorded = async () => {
+    reads += 1;
+    if (reads < 2) return 1;
+    await mkdir(join(harnesses, "2", "home"), { recursive: true });
+    await writeFile(join(scratch, "live.txt"), "claim 2's\n");
+    return 2;
+  };
+  await sweepScratch(harnesses, 1, parents, recorded);
+  assert.equal(existsSync(join(harnesses, "1")), false, "the ending claim's own folder is gone");
+  assert.equal(existsSync(join(harnesses, "2", "home")), true, "the later claim's folder stays");
+  assert.equal(existsSync(join(scratch, "live.txt")), true, "and the file its CLI wrote");
+  assert.ok(reads >= 2, `the store was read again before a removal (${reads} reads)`);
 });

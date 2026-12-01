@@ -115,6 +115,38 @@ test("a deleted file is fetched again; a name taken by different bytes keeps bot
   } finally { await rm(workspace, { recursive: true, force: true }); }
 });
 
+test("a file whose read is longer or shorter than its listed size lands whole with its own SHA-256, and one that reads past the limit is skipped", async (t) => {
+  const workspace = await scratch(t, "dl-sized-");
+  const long = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 251));
+  const short = Buffer.from("twenty bytes, no more");
+  const past = Buffer.alloc(80, 7);
+  const files = [["long.bin", long, 3], ["short.txt", short, 10_000], ["past.bin", past, 10]];
+  const provider = {
+    name: "sized",
+    caps: { profiles: false },
+    downloads: {
+      list: async () => files.map(([name, , listed]) => ({ name, sizeBytes: listed, modifiedAt: "2026-12-01T00:00:00.000Z" })),
+      read: async (_ref, name) => (async function* () {
+        const bytes = files.find(([one]) => one === name)[1];
+        for (let i = 0; i < bytes.length; i += 7) yield bytes.subarray(i, i + 7);
+      })(),
+    },
+  };
+  try {
+    const ref = { id: "sess_sized", tag: "ar-dl-1-1" };
+    const out = await fetchDownloads({ provider, ref, session: ref.id, workspace, maxBytes: 10_000 });
+    assert.deepEqual(out.fetched.map((f) => [f.name, f.sizeBytes, f.sha256]), [["long.bin", 1000, sha(long)], ["short.txt", short.length, sha(short)], ["past.bin", 80, sha(past)]]);
+    assert.deepEqual(await readFile(path.join(workspace, "downloads", "long.bin")), long);
+    assert.deepEqual(await readFile(path.join(workspace, "downloads", "short.txt")), short);
+    // Under a 50-byte limit: long.bin and past.bin, listed under it, read past it; short.txt is listed past it.
+    const capped = await scratch(t, "dl-sized-capped-");
+    const cut = await fetchDownloads({ provider, ref, session: ref.id, workspace: capped, maxBytes: 50 });
+    assert.deepEqual(cut.skipped.map((s) => [s.name, s.reason]), ["long.bin", "short.txt", "past.bin"].map((name) => [name, "larger than the 50-byte limit"]));
+    assert.deepEqual(cut.fetched, []);
+    await rm(capped, { recursive: true, force: true });
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
 test("a file over the limit is skipped with its reason and the others still land; a symlinked downloads/ is refused", async (t) => {
   const { fake, provider, ref, workspace } = await remoteRig(t);
   try {
