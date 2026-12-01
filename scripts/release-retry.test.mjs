@@ -275,7 +275,7 @@ test('a failed PyPI upload is tried once more, a minute later, with the same inp
   assert.equal(first.if, "steps.pypi.outputs.publish == 'true'");
   assert.equal(second['continue-on-error'], undefined, 'the retry\'s failure fails the job');
   assert.equal(second.if, "steps.pypi.outputs.publish == 'true' && steps.upload.outcome == 'failure'");
-  assert.deepEqual(second.with, first.with, 'the same archives');
+  assert.deepEqual(second.with, { ...first.with, 'skip-existing': true }, 'the same archives, skipping a file the first try uploaded');
   const between = steps.slice(at1 + 1, at2);
   assert.equal(between.length, 1, 'one step between the two uploads');
   assert.equal(between[0].if, second.if, 'it runs only when the retry runs');
