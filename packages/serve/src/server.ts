@@ -81,7 +81,7 @@ import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOve
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
 import { answerStoreCall, type StoreCall } from "./import-proxy.js";
-import { inLearningQueue, LEARNING_LABEL, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
+import { inLearningQueue, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
 import { askReplay, type ReplayAsk, ReplayRefused, replayView } from "./runner/promotion.js";
 import { agentLearning, changeWorkflow, correctionsView, correctionsWrite, learningLog, pendingCount, readLearnedFile, sendText, statusesOf, textBody, workflowAtDigest, workflowRevisions } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
@@ -117,7 +117,7 @@ import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
 import { createLister, listerTimesOf } from "./run-listing.js";
-import { HELD_WAITS } from "./runner/journal-kinds.js";
+import { heldWait, heldWaitRereadMsOf, Waits } from "./held-waits.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
@@ -206,7 +206,7 @@ import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
-import { type RunNotice, WEBHOOK_EVENTS, WEBHOOK_FILE, waitMarkerOf, Webhooks } from "./webhooks.js";
+import { type RunNotice, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { appPermissionWarnings } from "./template-github-permissions.js";
 import { scopedShown, templateApplied, templateTriggerSecret, templateWebhookSecrets, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
@@ -8080,64 +8080,44 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return !end.endedAt || toldEnds.get(id) === end.endedAt ? end : endNotice(id);
   };
   const toldEnds = new Map<string, string>();
-  /** Each waiting run's row as it was last read for its wait (its state, epoch and runner): a row that has not moved since
-   *  is not read again, and a new wait comes with a new claim, so a new epoch. */
-  const readWaits = new Map<string, string>();
-  /** When each held wait (a run waiting on its person with its claim held) was last read again. */
-  const heldReadAt = new Map<string, number>();
-  const HELD_WAIT_REREAD_MS = 1_000;
-  const waitKinds = new Set(["question", "approval", "budget", "browser", "computer", "stopped"]);
-  /** The wait of a run its runner left parked (or let go of), or holds in its claim, told once per ask: its marker the
-   *  ask's own (webhooks.ts waitMarkerOf), its kind the pending card's (none when the run waits on no card). False when it
-   *  is not done (a read that failed, or its notice not saved): it is read again. */
-  const tellWait = async (row: RunRow): Promise<boolean> => {
-    const seen = `${row.state}\n${row.epoch}\n${row.runner ?? ""}\n${row.summary ?? ""}`;
-    // An audit's shadow run waits on no one (runner/audit.ts AUDIT_PARKED): the park it ends at once is no one's to answer.
-    if (readWaits.get(row.id) === seen || isShadowRun(row.id)) return true;
-    const view = await viewOverStore(store, row.id, viewDepsFor(ownOriginOf()));
-    if (view?.status !== "input_required") return (readWaits.set(row.id, seen), true);
-    const rows = (await timelineOverStore(store, row.id, viewDepsFor(ownOriginOf()))) ?? [];
-    const card = (view.pending as { kind?: unknown } | null | undefined)?.kind;
-    // A stop asked for and not yet taken reads stopped (store-view's stopAsked) before its row ends: it is told once the
-    // runner's end commit ends the row (a change the feed brings), under the one marker that end gives it.
-    if (card === "stopped" && row.endedAt === null) return true;
-    // One marker per ask, so the held read and the let-go read of one ask agree, whatever row shows last. A stop's is when
-    // its stop ended the row: rows its stopped turn still streams in (a late result, a charge) never move it.
-    const marker = card === "stopped" && row.endedAt !== null ? `stopped:${new Date(row.endedAt).toISOString()}` : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
-    if (!marker) return (readWaits.set(row.id, seen), true);
-    // Its kind is the read's own `pending.kind` (a stop's is stoppedTurn's), so the notice and GET never disagree; a wait
-    // whose card is withheld is a question. A run idle on nothing named (its harness ended its turn on its own) names no kind.
-    const kind = typeof card === "string" && waitKinds.has(card) ? card : view.state === "waiting" ? "question" : undefined;
-    const wait = kind === undefined ? undefined : ({ kind } as NonNullable<RunNotice["pending"]>);
-    const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
-    if (!(await toldAll(row.id, waitSubscribers.map((tell) => () => tell(notice, wait, marker))))) return false;
-    readWaits.set(row.id, seen);
-    return true;
-  };
+  /** The waits the follower tells (held-waits.ts), each once per ask to every wait subscriber that hears one now. A held
+   *  wait is read again every AGENTRUN_HELD_WAIT_REREAD_MS (read at start), and not at all while no subscriber hears. */
+  const waits = new Waits({
+    view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf())),
+    timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf())),
+    agentName: agentNameOf,
+    tell: (id, notice, wait, marker) => toldAll(id, waitSubscribers.map(({ tell }) => () => tell(notice, wait, marker))),
+    heard: () => waitSubscribers.some(({ hears }) => hears()),
+    shadow: isShadowRun,
+    unread: (id, error) => sayUnread(id, error),
+    rereadMs: heldWaitRereadMsOf(process.env),
+  });
+  const tellWait = (row: RunRow) => waits.tell(row);
   /** Who hears of each run's end and each wait the follower reads (runNotices): the outbound webhook first. Each is called
    *  once a run reads final (onEnded) or is let go waiting on a person (onWaits), and again on a later read while any of
    *  them threw (said once, run_notice_unread): so at least once, and the same moment always comes with the same `marker`
    *  (an end's time, a wait's ask), on which each dedupes in a ledger of its own. An end from while no server was up
    *  reaches the webhook alone, through its own catch-up (webhooks.ts catchUp). */
   const endedSubscribers: Array<(run: RunNotice, marker: string) => unknown> = [];
-  const waitSubscribers: Array<(run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown> = [];
+  /** Each wait subscriber with whether it hears a wait now (`hears`): while none does, held waits are not read (Waits). */
+  const waitSubscribers: Array<{ tell: (run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown; hears: () => boolean }> = [];
   const runNotices = {
     onEnded: (tell: (run: RunNotice, marker: string) => unknown) => void endedSubscribers.push(tell),
-    onWaits: (tell: (run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown) => void waitSubscribers.push(tell),
+    onWaits: (tell: (run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown, hears: () => boolean) => void waitSubscribers.push({ tell, hears }),
   };
   runNotices.onEnded(async (run, marker) => {
     if ((await webhooks.emit("run.ended", run, marker)) === "unsaved") throw new Error("its run.ended is not saved yet");
   });
   runNotices.onWaits(async (run, _wait, marker) => {
     if ((await webhooks.emit("run.needs_input", run, marker)) === "unsaved") throw new Error("its run.needs_input is not saved yet");
-  });
+  }, () => webhooks.hears("run.needs_input"));
   // Slack hears the same moments, under its own ledger (slack.ts).
   runNotices.onEnded(async (run, marker) => {
     if ((await slack.emit("run.ended", run, marker)) === "unsaved") throw new Error("its Slack run.ended is not saved yet");
   });
   runNotices.onWaits(async (run, _wait, marker) => {
     if ((await slack.emit("run.needs_input", run, marker)) === "unsaved") throw new Error("its Slack run.needs_input is not saved yet");
-  });
+  }, () => slack.hears("run.needs_input"));
   /** Every call of `calls` made: false when one threw (said once for the run), so the run is told again. */
   const toldAll = async (id: string, calls: ReadonlyArray<() => unknown>): Promise<boolean> => {
     let done = true;
@@ -8174,8 +8154,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (told) unreadSaid.delete(id);
       return told;
     }
-    readWaits.delete(id);
-    heldReadAt.delete(id);
+    waits.forget(id);
     if (!now?.endedAt || toldEnds.get(id) === now.endedAt) return (unreadSaid.delete(id), true);
     if (!(await toldAll(id, endedSubscribers.map((tell) => () => tell(now.notice, now.endedAt!))))) return false;
     toldEnds.set(id, now.endedAt);
@@ -8185,10 +8164,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run's row as the store holds it now: undefined when there is no such run, UNREAD when the read failed. */
   const UNREAD = Symbol("unread");
   const rowNow = (id: string) => store.runs.get(id).catch((): typeof UNREAD => UNREAD);
-  /** A run held in its claim waiting on its person (ask_person with its browser open, adapter-loop waitInClaim; or its
-   *  browser hand-over, tools.ts), which its row's summary says (HELD_WAITS). Its row's state and runner do not move, so
-   *  the feed has no change for it: each read looks for these among the running runs. */
-  const heldWait = (row: RunRow) => row.state === "running" && row.runner !== null && row.summary !== null && HELD_WAITS.has(row.summary);
   /** A run waiting on its person: let go by its runner (parked, or running with none), or held in its claim (heldWait). */
   const letGo = (row: RunRow) => row.state === "parked" || (row.state === "running" && row.runner === null) || heldWait(row);
   /** One change of the feed, handled: an end told, a wait told, or nothing to tell. One not done goes to endsLeft or
@@ -8235,19 +8210,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       changesCursor = page.next;
       if (page.changes.length < RUN_CHANGES_PAGE) break;
     }
-    // The held waits, which the feed has no change for. A held run's next ask in the same claim reads the same row as its
-    // last (state, epoch, runner, summary), and the answer between may come and go within one read: so a held wait is read
-    // again now and then (HELD_WAIT_REREAD_MS), and told once per ask all the same, each ask's notice keyed to the ask
-    // itself (webhooks.ts waitMarkerOf), never to the row that shows last.
-    for (const row of await store.runs.list({ state: "running" })) {
-      if (closing) return;
-      if (!heldWait(row)) continue;
-      if (Date.now() - (heldReadAt.get(row.id) ?? 0) >= HELD_WAIT_REREAD_MS) {
-        heldReadAt.set(row.id, Date.now());
-        readWaits.delete(row.id);
-      }
-      if (!(await tellWait(row).catch((error: Error) => (sayUnread(row.id, error.message), false)))) waitsLeft.add(row.id);
-    }
+    // The held waits, which the feed has no change for (held-waits.ts readHeld): each read again every
+    // AGENTRUN_HELD_WAIT_REREAD_MS while someone hears, none read while no one does.
+    await waits.readHeld(() => store.runs.list({ state: "running" }), () => closing, (id) => waitsLeft.add(id));
   };
   let endsTimer: NodeJS.Timeout | undefined;
   let endsRead: Promise<void> = Promise.resolve();

@@ -1,0 +1,7 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+The server reads a run that waits in its claim on its person (ask_person with its browser open, a browser hand-over) again every 5 s for its webhook notice, not every second, and not at all while no webhook or Slack would hear it. Each read rendered the run's view and its timeline, so each such run cost two full renders a second whether or not anyone listened. `AGENTRUN_HELD_WAIT_REREAD_MS` (default 5000, read at start) sets the interval in milliseconds, clamped to 250 through 60000; a value that is not a number reads as the default.
+- A webhook or Slack set while the server runs (a PUT, a PUT after a `410` turned it off, Slack's `run.needs_input` event turned on) is heard from the follower's next pass, with no restart: each run then waiting in its claim is told within one interval. While nothing hears, the server notes no wait as seen, so such a wait that stood before the set is now told; it was told only after a restart before. A parked run's wait from before the set is still told at the next start, as before.
+- Each ask is still told once. A new ask in the same claim is told up to one interval after it comes; an ask answered within that interval is told late or, when it is already gone at the next read, not at all. A run that is let go waiting (parked) and a run's end are told from the run-change feed as before, within its 250 ms poll.

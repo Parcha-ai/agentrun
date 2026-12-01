@@ -1,0 +1,220 @@
+// The webhook follower's held waits (held-waits.ts): a run held in its claim waiting on its person is read again every
+// AGENTRUN_HELD_WAIT_REREAD_MS (5 s by default, read at start), each read one render of its view and one of its timeline,
+// and not read at all while no webhook or Slack would hear it; one set while the server runs is heard from the next pass.
+// Each ask is told once. Every case drives the follower's passes on a fake clock, one pass per 250 ms of it (the feed's
+// poll), and counts the renders: no case sleeps.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
+import { test } from "node:test";
+import { HELD_WAIT_REREAD_MS, heldWaitRereadMsOf, MAX_HELD_WAIT_REREAD_MS, MIN_HELD_WAIT_REREAD_MS, Waits } from "../dist/held-waits.js";
+import { ASK_PERSON_WAITING, HANDOVER_WAITING } from "../dist/runner/journal-kinds.js";
+import { SlackPosts } from "../dist/slack.js";
+import { openSqliteStore } from "../dist/store/index.js";
+import { scratch } from "./support.mjs";
+import { logged, outboxOf, receiver, webhookOn } from "./webhook-support.mjs";
+
+/** The feed's poll (server.ts RUN_CHANGES_POLL_MS): the follower's passes, one per this many ms of its clock. */
+const PASS_MS = 250;
+
+/** A run's row as the store lists it: held in its claim on its question unless `over` says otherwise. */
+const rowOf = (id, over = {}) => ({ id, agentId: "a", state: "running", epoch: 1, runner: "runner-1", summary: ASK_PERSON_WAITING, endedAt: null, ...over });
+
+/** A follower's waits on a fake clock over `rows` (a function, so a case can move them), each run waiting on its question
+ *  `asks[id]` (a timeline row id, the ask's marker). Counts each render of a view and of a timeline, each list of the
+ *  running runs, and each notice told (`told`: [run, marker]). `heard` says whether someone hears now. */
+function follower({ rows, heard, rereadMs = HELD_WAIT_REREAD_MS, asks = {}, tell }) {
+  const clock = { now: 0 };
+  const renders = { view: new Map(), timeline: new Map(), lists: 0 };
+  const told = [];
+  const bump = (map, id) => map.set(id, (map.get(id) ?? 0) + 1);
+  const waits = new Waits({
+    view: async (id) => (bump(renders.view, id), { status: "input_required", state: "waiting", pending: { kind: "question" }, title: `run ${id}` }),
+    timeline: async (id) => (bump(renders.timeline, id), [{ id: `${id}:start`, kind: "message" }, { id: asks[id] ?? `${id}:ask-1`, kind: "waiting" }]),
+    agentName: async (agentId) => agentId,
+    tell: async (id, notice, wait, marker) => (told.push([id, marker]), tell ? tell(notice, marker) : true),
+    heard,
+    shadow: () => false,
+    unread: (id, error) => assert.fail(`${id} unread: ${error}`),
+    rereadMs,
+    now: () => clock.now,
+  });
+  const left = [];
+  /** One pass of the follower at the clock's time, then the clock on by one poll. */
+  const pass = async () => {
+    await waits.readHeld(async () => (renders.lists++, rows()), () => false, (id) => left.push(id));
+    clock.now += PASS_MS;
+  };
+  /** Passes for `ms` of the fake clock. */
+  const passFor = async (ms) => {
+    for (let i = 0; i < ms / PASS_MS; i++) await pass();
+  };
+  const count = (map, id) => map.get(id) ?? 0;
+  return { clock, renders, told, left, pass, passFor, count, waits };
+}
+
+test("AGENTRUN_HELD_WAIT_REREAD_MS: 5000 ms when unset, empty or not a number; a number is honoured, clamped to 250 through 60000", () => {
+  assert.equal(HELD_WAIT_REREAD_MS, 5_000);
+  assert.equal(MIN_HELD_WAIT_REREAD_MS, 250);
+  assert.equal(MAX_HELD_WAIT_REREAD_MS, 60_000);
+  const of = (value) => heldWaitRereadMsOf(value === undefined ? {} : { AGENTRUN_HELD_WAIT_REREAD_MS: value });
+  assert.equal(of(undefined), 5_000, "unset");
+  assert.equal(of(""), 5_000, "empty");
+  assert.equal(of("   "), 5_000, "blank");
+  assert.equal(of("soon"), 5_000, "not a number");
+  assert.equal(of("5s"), 5_000, "a unit is not a number");
+  assert.equal(of("2000"), 2_000);
+  assert.equal(of(" 1500 "), 1_500, "trimmed");
+  assert.equal(of("1e4"), 10_000);
+  assert.equal(of("2500.6"), 2_501, "whole ms");
+  assert.equal(of("10"), 250, "below the feed's poll reads as the poll");
+  assert.equal(of("0"), 250);
+  assert.equal(of("-5"), 250);
+  assert.equal(of("3600000"), 60_000, "past the bound reads as the bound");
+  assert.equal(of("Infinity"), 60_000);
+});
+
+test("with no webhook and no Slack to hear, held waits cause no render and no list of the running runs over 10 intervals", async () => {
+  const rows = [rowOf("r1"), rowOf("r2", { summary: HANDOVER_WAITING }), rowOf("r3")];
+  const f = follower({ rows: () => rows, heard: () => false });
+  await f.passFor(10 * HELD_WAIT_REREAD_MS);
+  assert.equal(f.clock.now, 50_000);
+  assert.deepEqual([...f.renders.view], [], "no view rendered");
+  assert.deepEqual([...f.renders.timeline], [], "no timeline rendered");
+  assert.equal(f.renders.lists, 0, "the running runs are not listed");
+  assert.deepEqual(f.told, [], "nothing told");
+  // The feed's and the start's reads of a wait (a parked run, a held one at the start) read nothing either.
+  for (const row of [rowOf("parked", { state: "parked", runner: null }), rowOf("r1")]) assert.equal(await f.waits.tell(row), true, `${row.id}: done`);
+  assert.equal(f.renders.view.size + f.renders.timeline.size + f.told.length, 0, "no render, nothing told");
+});
+
+test("a held wait the start read while no one heard is told once a webhook is set: nothing of it was noted", async () => {
+  let hears = false;
+  const f = follower({ rows: () => [rowOf("r1")], heard: () => hears });
+  // The server's start reads every run waiting on its person (server.ts startFollowing), this one among them.
+  assert.equal(await f.waits.tell(rowOf("r1")), true);
+  await f.passFor(2 * HELD_WAIT_REREAD_MS);
+  hears = true;
+  await f.pass();
+  assert.deepEqual(f.told, [["r1", "r1:ask-1"]], "told at the first pass after the set");
+});
+
+test("with a webhook to hear, each held wait renders its view once and its timeline once per 5 s interval at the default, and a running run that holds no wait renders nothing", async () => {
+  const rows = [rowOf("r1"), rowOf("r2", { summary: HANDOVER_WAITING }), rowOf("r3"), rowOf("busy", { summary: "Working" }), rowOf("free", { runner: null })];
+  const f = follower({ rows: () => rows, heard: () => true });
+  const intervals = 10;
+  await f.passFor(intervals * HELD_WAIT_REREAD_MS);
+  assert.equal(f.renders.lists, intervals * (HELD_WAIT_REREAD_MS / PASS_MS), "the running runs are listed at each pass (a row read, no render)");
+  for (const id of ["r1", "r2", "r3"]) {
+    assert.equal(f.count(f.renders.view, id), intervals, `${id}: one view render per interval`);
+    assert.equal(f.count(f.renders.timeline, id), intervals, `${id}: one timeline render per interval`);
+  }
+  for (const id of ["busy", "free"]) assert.equal(f.count(f.renders.view, id) + f.count(f.renders.timeline, id), 0, `${id} holds no wait: no render`);
+  // Rendered at 0, 5000, 10000, ...: two renders per held wait per interval, not per pass (20 passes an interval).
+  assert.equal(f.renders.view.get("r1") + f.renders.timeline.get("r1"), 2 * intervals);
+});
+
+test("AGENTRUN_HELD_WAIT_REREAD_MS is honoured: a held wait renders once per its interval, clamped, and once per 5 s when it is garbage", async () => {
+  for (const [value, every] of [["2000", 2_000], ["10", 250], ["90000", 60_000], ["soon", 5_000]]) {
+    const f = follower({ rows: () => [rowOf("r1")], heard: () => true, rereadMs: heldWaitRereadMsOf({ AGENTRUN_HELD_WAIT_REREAD_MS: value }) });
+    await f.passFor(120_000);
+    assert.equal(f.count(f.renders.view, "r1"), 120_000 / every, `${value}: a view render every ${every} ms`);
+    assert.equal(f.count(f.renders.timeline, "r1"), 120_000 / every, `${value}: a timeline render every ${every} ms`);
+  }
+});
+
+test("a webhook set while held waits stand is heard within one interval: each held wait is then read and told, with no restart", async () => {
+  let hears = false;
+  const f = follower({ rows: () => [rowOf("r1"), rowOf("r2")], heard: () => hears });
+  await f.passFor(3 * HELD_WAIT_REREAD_MS + 1_250);
+  assert.equal(f.renders.view.size + f.renders.timeline.size + f.told.length, 0, "nothing read or told while no one hears");
+  hears = true;
+  const setAt = f.clock.now;
+  while (f.told.length < 2 && f.clock.now - setAt <= HELD_WAIT_REREAD_MS) await f.pass();
+  assert.deepEqual(f.told.map(([id]) => id).sort(), ["r1", "r2"], "both held waits told");
+  assert.ok(f.clock.now - setAt <= HELD_WAIT_REREAD_MS, `told within one interval of the webhook set: ${f.clock.now - setAt} ms`);
+  assert.equal(f.clock.now - setAt, PASS_MS, "in fact at the first pass after it");
+});
+
+test("a webhook removed and set again: a new ask in the held claim meanwhile is told within one interval of the set", async () => {
+  let hears = true;
+  const asks = { r1: "r1:ask-1" };
+  const f = follower({ rows: () => [rowOf("r1")], heard: () => hears, asks });
+  await f.pass();
+  assert.deepEqual(f.told, [["r1", "r1:ask-1"]]);
+  hears = false;
+  await f.passFor(1_000);
+  // The person answers; the run asks again in the same claim (its row the same), while no one hears.
+  asks.r1 = "r1:ask-2";
+  await f.passFor(2 * HELD_WAIT_REREAD_MS);
+  assert.equal(f.told.length, 1, "nothing told while no one hears");
+  hears = true;
+  const setAt = f.clock.now;
+  while (f.told.length < 2 && f.clock.now - setAt <= HELD_WAIT_REREAD_MS) await f.pass();
+  assert.deepEqual(f.told, [["r1", "r1:ask-1"], ["r1", "r1:ask-2"]], "the new ask told");
+  assert.ok(f.clock.now - setAt <= HELD_WAIT_REREAD_MS, `within one interval: ${f.clock.now - setAt} ms`);
+});
+
+test("an ask is told once: the outbound webhook queues one run.needs_input for it however many intervals it stands, and one more for the next ask", async (t) => {
+  const dir = await scratch(t);
+  const hook = await receiver(t);
+  const on = await webhookOn(t, dir);
+  await on.runs("r1");
+  const webhooks = await on.open();
+  await webhooks.save({ url: hook.url });
+  const asks = { r1: "r1:ask-1" };
+  const emitted = [];
+  const f = follower({
+    rows: () => [rowOf("r1")], heard: () => webhooks.hears("run.needs_input"), asks,
+    tell: async (notice, marker) => (emitted.push(await webhooks.emit("run.needs_input", notice, marker)), true),
+  });
+  await f.passFor(6 * HELD_WAIT_REREAD_MS);
+  assert.equal(f.count(f.renders.view, "r1"), 6, "read again each interval");
+  assert.deepEqual(f.told.map(([, marker]) => marker), Array(6).fill("r1:ask-1"), "each read keys the notice to the ask itself");
+  const needs = () => outboxOf(dir).messages.filter((m) => JSON.parse(m.body).type === "run.needs_input");
+  assert.equal(needs().length, 1, "one message for the ask");
+  asks.r1 = "r1:ask-2";
+  await f.passFor(3 * HELD_WAIT_REREAD_MS);
+  assert.equal(needs().length, 2, "one more for the next ask");
+  assert.deepEqual(emitted, Array(9).fill("queued"));
+});
+
+test("whether the webhook hears a wait follows it as it changes: unset, set, turned off by a 410, set again, removed", async (t) => {
+  let answer = 200;
+  const hook = await receiver(t, () => answer);
+  const on = await webhookOn(t, await scratch(t));
+  await on.runs("r1");
+  const log = logged();
+  const webhooks = await on.open(log.push);
+  assert.equal(webhooks.hears("run.needs_input"), false, "unset");
+  await webhooks.save({ url: hook.url });
+  assert.equal(webhooks.hears("run.needs_input"), true, "set");
+  answer = 410;
+  await webhooks.emit("run.needs_input", { run_id: "r1", agent_id: "a", agent_name: "a", status: "input_required", title: "" }, "r1:ask-1");
+  await log.when("condition=webhook_disabled");
+  assert.equal(webhooks.hears("run.needs_input"), false, "turned off by its 410");
+  answer = 200;
+  await webhooks.save({ url: hook.url });
+  assert.equal(webhooks.hears("run.needs_input"), true, "set again");
+  await webhooks.remove();
+  assert.equal(webhooks.hears("run.needs_input"), false, "removed");
+});
+
+test("whether Slack hears a wait follows its URL and its run.needs_input event", async (t) => {
+  const dir = await scratch(t);
+  const store = await openSqliteStore({ file: join(dir, "store.sqlite") });
+  t.after(() => store.close());
+  const posts = new SlackPosts(store, randomBytes(32), () => {}, { sendTo: "http://127.0.0.1:9" });
+  t.after(() => posts.close());
+  await posts.load();
+  assert.equal(posts.hears("run.needs_input"), false, "unset");
+  await posts.saveSlack({ url: "https://hooks.slack.com/services/T000/B000/x000" });
+  assert.equal(posts.hears("run.needs_input"), true, "set, every event on by default");
+  await posts.saveSlack({ events: { "run.needs_input": false } });
+  assert.equal(posts.hears("run.needs_input"), false, "its run.needs_input turned off");
+  assert.equal(posts.hears("run.ended"), true, "its other events still on");
+  await posts.saveSlack({ events: { "run.needs_input": true } });
+  assert.equal(posts.hears("run.needs_input"), true, "turned on again");
+  await posts.remove();
+  assert.equal(posts.hears("run.needs_input"), false, "removed");
+});
