@@ -8,7 +8,7 @@ import { readdirSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { constants, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { auditBlockers } from './audit-exceptions.mjs';
+import { auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
 import { MACHINE_PATH } from './machine-path.mjs';
 import { publishedTextChecker } from './published-text.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
@@ -558,10 +558,14 @@ console.log(JSON.stringify({ loaded: loaded.filter(url => !url.startsWith('node:
   const audit = JSON.parse(auditRun.stdout);
   await writeFile(join(receiptDir, 'npm-audit.json'), JSON.stringify(audit, null, 2) + '\n');
   assert.ok(audit.metadata?.vulnerabilities, 'npm audit could not produce a vulnerability report');
-  const { accepted, blocking } = auditBlockers(audit);
-  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, exitCode: auditRun.exitCode };
+  // The version the consumer installed at each copy the report names: a `requiredBy` exception reads its packages' versions
+  // here, and the release preflight reads them again from the receipt.
+  const auditedVersions = Object.fromEntries(Object.values(audit.vulnerabilities ?? {}).flatMap(entry => entry.nodes ?? [])
+    .map(node => [node, consumerLock.packages[node]?.version]));
+  const { accepted, blocking } = auditBlockers(audit, Date.now(), undefined, auditedVersions);
+  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, installed: auditedVersions, exitCode: auditRun.exitCode };
   assert.equal(accepted.length + blocking.length, audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical, 'npm audit counts high or critical advisories it does not list; see .release/npm-audit.json');
-  assert.deepEqual(blocking, [], 'Production dependencies have high or critical advisories; see .release/npm-audit.json');
+  assert.deepEqual(blocking, [], ['Production dependencies have high or critical advisories; see .release/npm-audit.json', ...expiredExceptions(audit, Date.now(), undefined, auditedVersions)].join(' '));
   receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
   await writeFile(join(consumer, 'consumer.ts'), `import { runWorkflow, desugarWorkflow, defineWorkflow, runTypedWorkflow, type Workflow, type WorkflowDeps, type Predicate, type CallPredicate } from '@parcha/agentrun-dsl';
 import { z } from 'zod';
