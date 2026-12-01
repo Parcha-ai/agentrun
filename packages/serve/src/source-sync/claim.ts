@@ -35,8 +35,7 @@ export async function movedSkills(store: Store, run: RunRow, launch: RunLaunch, 
   const skills = new Map(seedEntries(snapshot).filter(entry => entry.path.startsWith(root)).map(entry => [entry.path.slice(root.length), entry] as const));
   const files = [...skills].filter(([, entry]) => entry.type === "file")
     .map(([path, entry]) => [path, textOrBytes(Buffer.from(snapshot.blobs[entry.sha256!]!, "base64"))] as const);
-  const apply = runModes(reader.mode, options, run.agentId, run.id);
-  const modes: SkillModes = { has: path => skills.has(path), set: paths => apply(work, paths.map(path => skills.get(path)!)) };
+  const modes: SkillModes = { has: path => skills.has(path), set: paths => runModes(reader.mode, options, run.agentId, run.id)(work, paths.map(path => skills.get(path)!)) };
   return layOwnSkills(work, Object.fromEntries(files), { computer, modes });
 }
 
