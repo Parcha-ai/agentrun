@@ -55,13 +55,29 @@ function place(from, to) {
   try { linkSync(from, to); } catch { copyFileSync(from, to); }
 }
 
+/** A shell single-quoted word. */
+const quoted = (text) => `'${text.replaceAll("'", `'\\''`)}'`;
+
 /** The pinned `codex` with the pinned host beside it, in a directory of its own (Codex starts the host from its own
- *  directory). */
-function codexWithHost() {
+ *  directory). The adapter hands Codex only PATH, LANG and TZ of its own environment, so a canary set in this process
+ *  would never reach the host, and a script that read the host's whole environment would still find nothing. The host
+ *  Codex starts is a wrapper that puts the env canary in the real host's environment, marks `envMark` once it is set, and
+ *  execs the real host: the canary is in the environment of the process that runs the script. */
+function codexWithHost(envMark) {
   const dir = join(ROOT, 'bin');
   mkdirSync(dir);
   place(binary.path, join(dir, 'codex'));
-  place(join(dirname(binary.path), 'codex-code-mode-host'), join(dir, 'codex-code-mode-host'));
+  const real = join(dir, 'real-codex-code-mode-host');
+  place(join(dirname(binary.path), 'codex-code-mode-host'), real);
+  const wrapper = [
+    '#!/bin/sh',
+    `export ${ENV_NAME}=${quoted(CANARY_ENV)}`,
+    `[ "$${ENV_NAME}" = ${quoted(CANARY_ENV)} ] && : > ${quoted(envMark)}`,
+    `exec ${quoted(real)} "$@"`,
+    '',
+  ].join('\n');
+  writeFileSync(join(dir, 'codex-code-mode-host'), wrapper);
+  chmodSync(join(dir, 'codex-code-mode-host'), 0o755);
   return join(dir, 'codex');
 }
 
@@ -116,9 +132,7 @@ test("a code-mode script reaches no file, socket, environment variable or proces
   const server = createServer((socket) => { connections.push(socket.remoteAddress); socket.destroy(); });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
-  const hadEnv = Object.hasOwn(env, ENV_NAME);
-  const oldEnv = env[ENV_NAME];
-  env[ENV_NAME] = CANARY_ENV;
+  const envMark = join(ROOT, 'env-set.mark');
 
   const ran = [];
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => { ran.push(args.q); return { text: `found ${args.q}` }; } };
@@ -140,7 +154,7 @@ test("a code-mode script reaches no file, socket, environment variable or proces
   const events = [];
   let end;
   try {
-    const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codexWithHost() } });
+    const adapter = codexAdapter({ model: 'gpt-6-sol', provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, binary: { path: codexWithHost(envMark) } });
     const spec = { key: 'step:reach', label: 'reach', system: [], tools: [lookup], context: 'fresh' };
     const store = memorySessionStore();
     const session = await adapter.open(spec, { writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
@@ -152,9 +166,10 @@ test("a code-mode script reaches no file, socket, environment variable or proces
     }
   } finally {
     await new Promise((resolve) => server.close(resolve));
-    if (hadEnv) env[ENV_NAME] = oldEnv; else delete env[ENV_NAME];
   }
 
+  // The canary was in the environment of the host that ran the script, so an env attempt that found nothing was refused.
+  assert.equal(existsSync(envMark), true, 'the host Codex started had the env canary in its environment');
   // The host ran the script, and its report lists every attempt refused.
   const told = seen.flatMap((body) => JSON.parse(body).input ?? []).filter((item) => item.call_id === 'call_reach' && item.type === 'custom_tool_call_output').map((item) => (Array.isArray(item.output) ? item.output.map((o) => o.text ?? '').join('\n') : String(item.output)));
   assert.equal(told.length, 1, `the model was told the script's outcome once: ${JSON.stringify(told)}`);
