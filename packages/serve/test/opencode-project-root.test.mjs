@@ -11,7 +11,7 @@
 // Without the pinned binary this skips; with AGENTRUN_OPENCODE_REQUIRE_BINARY=1 (CI) it fails.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -49,20 +49,17 @@ function answer(step, i) {
 
 const SKILL = "---\nname: refunds\ndescription: How refunds go.\n---\nRefunds go back to the card. SKILL-BODY-MARK\n";
 
+/** A host confinement that only records the server password the drive gives its child, in `file` (this user's only),
+ *  then runs the child unchanged: the drive's own env, handed back through the adapter's `confine` seam. */
+const recordPassword = (file) => (child) => ({
+  command: "/bin/sh",
+  args: ["-c", 'umask 077; printf %s "$OPENCODE_SERVER_PASSWORD" > "$0"; exec "$@"', file, child.command, ...child.args],
+});
+
 /** OpenCode's own lists of its agents, commands and skills, asked of the drive's live server (its URL from the adapter's
- *  log; its password from its process's environment, the process whose working directory is `cwd`). */
-async function openCodeLists(url, cwd) {
-  const real = realpathSync(cwd);
-  let password;
-  for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
-    try {
-      if (readlinkSync(`/proc/${pid}/cwd`) !== real) continue;
-      const line = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").find((v) => v.startsWith("OPENCODE_SERVER_PASSWORD="));
-      if (line) password = line.slice("OPENCODE_SERVER_PASSWORD=".length);
-    } catch {
-      // a process that ended, or another user's
-    }
-  }
+ *  log, its password as recordPassword wrote it). */
+async function openCodeLists(url, passwordFile) {
+  const password = existsSync(passwordFile) ? readFileSync(passwordFile, "utf8") : "";
   assert.ok(url && password, "the drive's OpenCode is found");
   const headers = { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` };
   const lists = {};
@@ -76,7 +73,8 @@ async function openCodeLists(url, cwd) {
 }
 
 /** A drive of a fresh session on the pinned OpenCode: the model calls the host's tool, reads the skill, then answers.
- *  `during` runs inside the host tool's call, while OpenCode runs, with the URL it listens on. */
+ *  `during` runs inside the host tool's call, while OpenCode runs, with the URL it listens on and the file its password
+ *  is recorded in. */
 async function drive(t, { cwd, dir, key, during }) {
   const script = [{ call: "hands_lookup", args: { q: "x" } }, { call: "hands_read_skill_file", args: { skill: "refunds", path: "SKILL.md" } }, { text: "Done." }];
   const seen = [];
@@ -87,14 +85,15 @@ async function drive(t, { cwd, dir, key, during }) {
   };
   let url;
   let observed;
+  const passwordFile = join(mkdtempSync(join(ROOT, "password-")), "password");
   const log = (message, fields) => {
     if (message === "opencode: OpenCode listens") url = fields?.url;
   };
   const lookup = { name: "lookup", description: "Look a thing up.", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] }, replay: "safe", call: async () => {
-    if (during) observed = await during(url).catch((error) => error);
+    if (during) observed = await during(url, passwordFile).catch((error) => error);
     return { text: "found: x" };
   } };
-  const a = openCodeAdapter({ model: "gpt-test", provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, price: () => 0.001, skills: [{ name: "refunds", files: { "SKILL.md": SKILL } }], fetch, log });
+  const a = openCodeAdapter({ model: "gpt-test", provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, price: () => 0.001, skills: [{ name: "refunds", files: { "SKILL.md": SKILL } }], fetch, log, ...(during ? { confine: recordPassword(passwordFile) } : {}) });
   const store = memorySessionStore();
   const events = [];
   const io = { writer: await store.open(key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, dir, cwd, onEvent: (e) => events.push(e) };
@@ -162,7 +161,7 @@ test("on the pinned OpenCode, no plugin, plugin entry or local MCP server laid a
   }
 
   // While OpenCode runs: its own lists of agents, commands and skills, and the repository git finds from the cwd.
-  const r = await drive(t, { cwd, dir, key: "ancestors", during: async (url) => ({ lists: await openCodeLists(url, cwd), top: execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8" }).trim() }) });
+  const r = await drive(t, { cwd, dir, key: "ancestors", during: async (url, passwordFile) => ({ lists: await openCodeLists(url, passwordFile), top: execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8" }).trim() }) });
   // A plugin is imported at the location's open, which a turn waits for; a local MCP server is spawned beside it.
   await new Promise((resolve) => setTimeout(resolve, 3000));
   assert.ok(!(r.observed instanceof Error), String(r.observed?.stack ?? r.observed));
