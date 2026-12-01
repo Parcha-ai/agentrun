@@ -12,10 +12,9 @@ nodeLinker: hoisted
 linkWorkspacePackages: true
 
 # Every zod in the tree is the root's, and the packages that bring their own undici take the one the rest of the tree
-# runs (npm's `overrides` before). cross-spawn is 7.1.0 or later on 7 (GHSA-ghv9-86vm-4v8m); the Pi packages pin 7.0.6.
+# runs (npm's `overrides` before).
 overrides:
   zod: $zod
-  cross-spawn: ^7.1.0
   '@earendil-works/pi-coding-agent>undici': ^8.14.0
   disk>undici: ^8.14.0
   e2b>undici: ^8.14.0
