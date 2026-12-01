@@ -12,7 +12,8 @@
 // disk as each call returns.
 //
 // A disk mount is the vendor's own mount of an Archil disk's folder (an Archil sandbox's), with no token: its run folder
-// case holds to the Archil one's rules, and a disk in another region than the provider's is refused before any call.
+// case holds to the Archil one's rules, a write by files.write and one by a program are on the disk once the computer is
+// deleted, and a disk in another region than the provider's is refused before any call.
 //
 // A synced folder has no disk of the provider's: the runner holds the copy (a SyncSink), pushes it in at the claim and
 // lands each call's delta on it before the call answers (FolderSync under syncingClient). Its cases hold that copy in
@@ -152,26 +153,29 @@ const runFolder = (kind: Exclude<MountKind, "sync">): Case =>
 		{ needs: [`mount:${kind}`, "exec", "files"] },
 	);
 
-/** "a write the computer answered is on the disk": written inside, the computer released, then read outside. */
-const archilDurable = mount(
-	"archil-durable",
-	async (t) => {
-		const folder = await t.runFolder("archil");
-		const { ref } = await mounted(t, folder, EPOCH, "mount-archil-durable");
-		const connected = await t.connect(ref);
-		const nonce = randomBytes(6).toString("hex");
-		const name = `durable-${nonce}.txt`;
-		const body = `written inside, then the computer released ${nonce}\n`;
-		t.ok(await connected.client.call("files.write", { path: `${WORKSPACE}/${name}`, data: b64(body) }), `files.write of ${WORKSPACE}/${name}`);
-		const ran = await t.exec(["sh", "-c", `printf '%s\\n' ${nonce} > exec-${nonce}.txt`], { cwd: WORKSPACE }, connected.client);
-		t.equal(ran.exitCode, 0, `a program's write at ${WORKSPACE}: its exit code (${ran.err.trim()})`);
-		await connected.close();
-		t.ok(await t.provider.release(ref, "delete"), `release of ${ref.name}`);
-		t.equal(text(await folder.read(name)), body, `${name}, written by files.write, read outside once the computer is released`);
-		t.equal(text(await folder.read(`exec-${nonce}.txt`)), `${nonce}\n`, `exec-${nonce}.txt, written by a program, read outside once the computer is released`);
-	},
-	{ needs: ["mount:archil", "exec", "files"], timeoutMs: 600_000 },
-);
+/** "a write the computer answered is on the disk": one file by files.write and one by a program, the computer deleted,
+ *  then both read outside through the disk. For an Archil disk's folder, mounted by the computer (archil) or by the
+ *  vendor itself (disk). */
+const durable = (kind: "archil" | "disk"): Case =>
+	mount(
+		`${kind}-durable`,
+		async (t) => {
+			const folder = await t.runFolder(kind);
+			const { ref } = await mounted(t, folder, EPOCH, `mount-${kind}-durable`);
+			const connected = await t.connect(ref);
+			const nonce = randomBytes(6).toString("hex");
+			const name = `durable-${nonce}.txt`;
+			const body = `written inside, then the computer released ${nonce}\n`;
+			t.ok(await connected.client.call("files.write", { path: `${WORKSPACE}/${name}`, data: b64(body) }), `files.write of ${WORKSPACE}/${name}`);
+			const ran = await t.exec(["sh", "-c", `printf '%s\\n' ${nonce} > exec-${nonce}.txt`], { cwd: WORKSPACE }, connected.client);
+			t.equal(ran.exitCode, 0, `a program's write at ${WORKSPACE}: its exit code (${ran.err.trim()})`);
+			await connected.close();
+			t.ok(await t.provider.release(ref, "delete"), `release of ${ref.name}`);
+			t.equal(text(await folder.read(name)), body, `${name}, written by files.write, read outside once the computer is released`);
+			t.equal(text(await folder.read(`exec-${nonce}.txt`)), `${nonce}\n`, `exec-${nonce}.txt, written by a program, read outside once the computer is released`);
+		},
+		{ needs: [`mount:${kind}`, "exec", "files"], timeoutMs: 600_000 },
+	);
 
 /** "a new claim takes the folder": epoch 1 writes, epoch 2 of the same run is made, epoch 1 is gone and 2 holds it. */
 const archilTakeover = mount(
@@ -470,12 +474,13 @@ function undeclaredMount(kind: MountKind, token: string): MountSpec {
 export const mountCases: Case[] = [
 	runFolder("bind"),
 	runFolder("archil"),
-	archilDurable,
+	durable("archil"),
 	archilTakeover,
 	archilToken,
 	archilIsolatedDurable,
 	archilLoopToolEdit,
 	runFolder("disk"),
+	durable("disk"),
 	diskRegion,
 	syncDurable,
 	syncPush,
