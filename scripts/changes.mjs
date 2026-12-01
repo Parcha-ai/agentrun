@@ -198,8 +198,8 @@ const sectionEnd = (lines, heading) => {
 };
 
 /** A block's heading inside a section, as a release pull request writes them: "**Breaking:**", "**Changes:**" (release-notes.mjs reads them alike). */
-const blockLabel = /^\*\*([^*]+?):?\*\*:?\s*$/;
-const isBreakingLabel = line => /^breaking$/i.test(blockLabel.exec(line)?.[1]?.trim() ?? '');
+export const blockLabel = /^\*\*([^*]+?):?\*\*:?\s*$/;
+export const isBreakingLabel = line => /^breaking$/i.test(blockLabel.exec(line)?.[1]?.trim() ?? '');
 
 /**
  * Puts the bullets of `fragments` (in the fold's order) into the section headed at `lines[heading]`, in place: the one place every fold
