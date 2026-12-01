@@ -137,6 +137,9 @@ export function runnerLiveOf(env: { readonly AGENTRUN_RUNNER_LIVE_HOST?: string 
 /** A run's own proof key, from the runners' shared one: what proves a request for one run's viewers and no other's. A
  *  run's own process is handed its run's (held.ts liveAt), never the shared key, so it can open no other run's viewer. */
 const runKey = (key: Buffer, runId: string): Buffer => createHmac("sha256", key).update(`${RUN_LABEL}\n${runId}`).digest();
+/** Run `runId`'s own live-view key, from the seal key: what the server hands a runner in remote mode for its claim of
+ *  the run (runner-api/envelope.ts), so the runner proves its run's viewers without the shared key. */
+export const runLiveKey = (sealKey: Buffer, runId: string): Buffer => runKey(proofKey(sealKey), runId);
 /** The run label of runKey: another MAC than the proof's own. */
 const RUN_LABEL = "agentrun live run v1";
 

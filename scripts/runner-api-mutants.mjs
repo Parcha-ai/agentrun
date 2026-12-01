@@ -52,6 +52,20 @@ export const MUTANTS = [
     killedBy: "a claim route refuses the runner key alone, another run's token, a stale epoch",
   },
   {
+    id: "M5", name: "a claim's envelope is built from every tenant's sealed rows (the store's whole secret set)",
+    file: "runner-api/envelope.js",
+    edits: [["const redaction = [...new Set([...Object.values(secrets), ...(gatewayKey ? [gatewayKey] : [])])];", "const redaction = [...new Set([...Object.values(secrets), ...(await (await import(\"../runner/store-secrets.js\")).storeSecrets(deps.store, deps.sealKey))])];"]],
+    tests: ["runner-api-envelope.test.mjs"],
+    killedBy: "T3:",
+  },
+  {
+    id: "M6", name: "a sealed write of a claim is made without its owner check (a hand-on of another run's launch)",
+    file: "runner/run-child-host.js",
+    edits: [['if (from !== claim.runId || typeof id !== "string")', 'if (typeof id !== "string")']],
+    tests: ["runner-api-envelope.test.mjs"],
+    killedBy: "T7:",
+  },
+  {
     id: "M7", name: "the source check takes every source",
     file: "runner-api/auth.js",
     edits: [["async allows(remoteAddress) {", "async allows(remoteAddress) {\n            return true;"]],

@@ -15,11 +15,17 @@ const { runnerSourcesOf } = await import("../dist/runner-api/auth.js");
 const { pinnedAgent, PinMismatch } = await import("../dist/runner-api/tls.js");
 
 let made = 0;
-/** A run queued on `server` and claimed through the API by `runner`: its claim and its token. */
-async function claimed(server, call, runner = "runner-1") {
+/** Every run this file made but `id`: what a claim of `id` alone leaves out. */
+const othersThan = (id) => Array.from({ length: made }, (_, i) => `run-${i + 1}`).filter((one) => one !== id);
+/** A launch the server's opener reads (run-launch.ts readLaunchBody). */
+const LAUNCH = { body: { input: { content: "Hello." }, place: { mode: "runner" }, title: "Hello." } };
+/** A run queued on `server` (`launched`: with a launch record) and claimed through the API by `runner`: its claim and its
+ *  token. */
+async function claimed(server, call, runner = "runner-1", launched = false) {
   const id = `run-${++made}`;
-  await queue(server, id);
-  const answer = await call("POST", "/v2/runner/claims:wait", { runner, body: { free: 1, except: [] } });
+  if (launched) await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, LAUNCH);
+  else await queue(server, id);
+  const answer = await call("POST", "/v2/runner/claims:wait", { runner, body: { free: 1, except: othersThan(id) } });
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   const one = answer.body.claims.find((each) => each.claim.runId === id);
   assert.ok(one, `the API claimed ${id}: ${JSON.stringify(answer.body)}`);
@@ -46,6 +52,8 @@ const PASSES = {
   "POST /v2/runner/claims/{run}/journal:mintId": { body: {}, ok: (body) => typeof body.id === "number" },
   "POST /v2/runner/claims/{run}/journal:read": { body: { method: "scanConversations", args: [{}, 1, { $: "u" }] }, ok: (body) => Array.isArray(body.answer?.items) },
   "POST /v2/runner/claims/{run}/journal:close": { body: {}, ok: () => true },
+  "POST /v2/runner/claims/{run}/envelope": { launched: true, body: {}, ok: (body) => typeof body.envelope?.keyed === "boolean" },
+  "POST /v2/runner/claims/{run}/held/{call}": { launched: true, call: "runZone", body: { args: [] }, ok: (body) => typeof body.answer === "string" },
 };
 
 /** A route's path for `runId`, for a command route the command row `commandId`, and for the store route its row's call. */
@@ -57,7 +65,7 @@ const steered = (server, runId) => server.command(runId, { kind: "steer", body: 
 test("every route of the runner API refuses a call with no runner key or one it does not hold, a claim route refuses the runner key alone, another run's token, a stale epoch, a lapsed lease and a released claim, and each passes with the right one", { timeout: 120_000 }, async (t) => {
   const { server, clock } = await stores({ runners: 0 });
   const leaseMs = 30_000;
-  const { call } = await apiOver(t, server, { leaseMs });
+  const { call } = await apiOver(t, server, { leaseMs, opens: { sealKey: Buffer.alloc(32, 3), env: {}, data: "/nonexistent" } });
   // The router's own table: what the server serves, listed by the code that serves it.
   const { routes, close } = runnerRoutes({ store: server, caps: { maxClaims: 1, maxLive: 1 }, leaseMs, log: () => {}, schema: { kind: "sqlite", known: 0 } });
   close();
@@ -113,7 +121,7 @@ test("every route of the runner API refuses a call with no runner key or one it 
         return;
       }
       // A route of one run: each wrong proof refused, on a claim of its own each time.
-      const target = await claimed(server, call);
+      const target = await claimed(server, call, "runner-1", row.launched === true);
       const command = row.command ? await steered(server, target.runId) : undefined;
       // The store route's call names its own run in its arguments.
       if (row.runArgs) row.body = { args: [target.runId] };
@@ -132,7 +140,7 @@ test("every route of the runner API refuses a call with no runner key or one it 
       // the old token with the new one.
       const stale = await claimed(server, call);
       await server.release({ ...stale, until: 0, from: "running" });
-      const answer = await call("POST", "/v2/runner/claims:wait", { body: { free: 1 } });
+      const answer = await call("POST", "/v2/runner/claims:wait", { body: { free: 1, except: othersThan(stale.runId) } });
       const again = answer.body.claims.find((each) => each.claim.runId === stale.runId);
       assert.ok(again && again.claim.epoch > stale.epoch, `the run was claimed again at a later epoch: ${JSON.stringify(answer.body)}`);
       for (const [token, epoch, what] of [[again.token, stale.epoch, "the current token at the old epoch"], [stale.token, again.claim.epoch, "the old token at the current epoch"], [stale.token, stale.epoch, "the old token at the old epoch"]]) {

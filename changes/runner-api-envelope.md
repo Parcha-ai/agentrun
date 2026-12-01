@@ -1,0 +1,9 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+`agentrun-serve runner` runs runs in remote mode. With `AGENTRUN_RUNNER_SERVER_URL` set, the runner holds no store URL, seal key or Archil key, and each run's keys come from the server, opened for that claim alone. Like the rest of the runner API, this is off unless the server sets `AGENTRUN_RUNNER_API=on`.
+- `POST /v2/runner/claims/{run}/envelope` answers a claim's envelope. The server opens it with its seal key as a runner on the store opens it at a claim: the run's own keys under its capped plane, whether the run brings its own model key, and the saved gateway's key. It holds only that claim's material, never another tenant's, and the runner's redaction set is built from it instead of every sealed row in the store.
+- `POST /v2/runner/claims/{run}/held/{call}` answers a run's seal-backed calls from the server: its model key, tier and decision keys, harness keys, GitHub App token, sign-in reads, email and calendar accounts, its learned first choice, and the hand-on of its own launch. Each reads or seals only the claim's own rows, whatever the call names. A call whose answer would be a handle the server cannot send refuses the run in words, naming what was asked: a plan's sign-in, an MCP session for a run that grants an MCP tool, an Archil disk, a browser sign-in, or a run that would run in the runner's own process.
+- The server cuts a remote runner's staged writes (a run's row, its summary, the rows beside it) with every secret it holds before storing them, a second pass after the runner's own.
+- In remote mode a run's computers are composed on the runner, with a vendor's key read from the runner's own environment. A key saved in the store is not read, a paired computer is not offered, and no computer live view is served until the relay's proofs reach remote mode.
