@@ -1,60 +1,118 @@
-// The variables of its runner's environment a run's process is started with (run-child-host.ts childEnv): an allowlist,
-// not the runner's whole environment less its secrets. A platform puts its own variables in every container (Northflank's
-// NF_*, Kubernetes' KUBERNETES_* and each service's link variables, a workload identity's GOOGLE_APPLICATION_CREDENTIALS)
-// and an operator may set any other; none of those is agentrun's, so none reaches the code a run executes. What does is
-// what agentrun and what it starts read: its own settings (AGENTRUN_*, AGENT_MODEL*, FAUX_*) and pi's (PI_*), the computer providers' settings
-// and the variables their children read (@parcha/agentrun-computer's lists), the process's own (the locale, the home,
-// the temp folder, the proxy, the CA bundle), and the settings run-side code reads by name (RUN_SETTINGS). The secrets cut
-// (secrets.ts withoutSecrets) still applies after it. run-env-names.test.mjs holds that every variable the packages'
-// sources read by name is here, or named there as the runner's alone.
-import { ADB_ENV_NAMES, CHROME_ENV_NAMES, DOCKER_ENV_NAMES, PROVIDERS } from "@parcha/agentrun-computer";
+// The variables of its runner's environment a run's process is started with (run-child-host.ts childEnv): a list of
+// names, each written out. Not the runner's whole environment less its secrets, and no prefix: a platform puts its own
+// variables in every container (Northflank's NF_*, Kubernetes' KUBERNETES_* and each service's link variables, a workload
+// identity's GOOGLE_APPLICATION_CREDENTIALS), an operator may set any other, a deployment may name its own settings under
+// agentrun's prefix, and a host's shell holds pointers to its credentials (an ssh agent's socket, GnuPG's home, a cloud
+// CLI's config, docker's config and daemon, the session bus). None of those is a run's, so none reaches the code a run
+// executes. No name here is a secret's: a run's keys come on its pipe (fd 3).
+//
+// run-env-names.test.mjs holds the list to the code: every name the code a run's process loads reads by name is here, a
+// secret, or named there as no run's, with why; every name here is read by that code, or by the package named beside it
+// (PACKAGE_SETTINGS); none is a secret's, key-shaped, or a service link's.
+//
+// A faux run (its runner started with a test's faux model, AGENTRUN_SERVE_FAUX) passes one family too: the names a test's
+// faux modules read in the run's process (AGENTRUN_TEST_*, FAUX_*), none key-shaped. A runner with no faux model, as every
+// deployment's, passes none of them.
+//
+// Open: CODEX_HOME, CLAUDE_CONFIG_DIR and PI_CODING_AGENT_DIR, where set, point a harness at the runner's own home for
+// it, which every run of that runner then shares.
 
-/** Name families that are agentrun's own: its settings, its model's, its fakes' switches (FAUX_*: the faux model's, browser's
- *  and tools' a test sets for the run it starts), pi's (PI_*: the harness a run's process loads, and its browser), and the
- *  locale's categories. */
-export const RUN_ENV_PREFIXES: readonly string[] = ["AGENTRUN_", "AGENT_MODEL", "FAUX_", "PI_", "LC_"];
+import { keyShaped } from "../secret-name.js";
 
-/** Settings run-side code reads by name that are not in a family or a provider's list: a harness's or a tool's, Node's
- *  own, a model gateway's address. Each is a setting, not a key: a key a run needs comes on its pipe (fd 3). */
-export const RUN_SETTINGS: readonly string[] = [
-  // The process, Node and the network it reaches.
-  "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM", "NODE_OPTIONS", "NODE_ENV", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "DO_NOT_TRACK",
+/** The process's own, read by Node, the C library, OpenSSL and the programs a run starts: where programs, the home and
+ *  the temp folder are, the time zone, who the user is, the terminal, Node's options and CA bundle, the proxy. */
+export const PROCESS_ENV: readonly string[] = [
+  "PATH", "HOME", "TMPDIR", "TZ", "USER", "LOGNAME", "SHELL", "TERM", "COLORTERM",
+  "NODE_OPTIONS", "NODE_ENV", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "DO_NOT_TRACK",
   // node --test's own mark: a harness's stand-in CLI runs only under it (run-adapters-claude-agent adapter.ts standInAllowed).
   "NODE_TEST_CONTEXT",
-  "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
-  // Model routes and gateways.
-  "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH", "AGENT_THINKING", "TYPESAFE_BASE_URL",
-  // pi-ai's providers' settings a run's model reads beside its key (Vertex's project and region, Cloudflare's gateway, a
-  // federation rule): run-env-names.test.mjs holds that every name their auth asks for is here or a secret.
-  "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID", "ANTHROPIC_FEDERATION_RULE_ID",
-  // The harnesses' own settings and homes.
-  "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "CLAUDE_STREAM_IDLE_TIMEOUT_MS",
-  "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "MAX_MCP_OUTPUT_TOKENS", "CODEX_BIN", "CODEX_HOME", "COPILOT_HOME", "CURSOR_CONFIG_DIR", "OPENCODE_BIN", "OPENCODE_DB",
-  // The browser's.
-  "CHROME_PATH", "STAGEHAND_EXTENSION_DIRECTORY_PATH",
-  // Computer providers' own endpoints, read in their code rather than declared (e2b.ts, modal.ts).
-  "E2B_SANDBOX_URL", "MODAL_SERVER_URL",
-  // Where this server is reached from a computer (dial-relay.ts).
-  "RENDER_EXTERNAL_URL",
+  "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 ];
 
-/** Every name a run's process gets when its runner has it: RUN_SETTINGS, the computer providers' keys' and host
- *  variables' names (a key among them is cut by withoutSecrets all the same), and the variables the docker CLI, Chrome and
- *  adb a run's computer starts read. */
-export const RUN_ENV_NAMES: ReadonlySet<string> = new Set([
-  ...RUN_SETTINGS,
-  ...DOCKER_ENV_NAMES, ...CHROME_ENV_NAMES, ...ADB_ENV_NAMES,
-  ...PROVIDERS.flatMap((entry) => [...entry.keys.map((key) => key.name), ...(entry.hostEnv ?? [])]),
-]);
+/** The locale: LANG, LANGUAGE and POSIX's and glibc's LC_ categories, each by name. */
+export const LOCALE_ENV: readonly string[] = [
+  "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_NUMERIC", "LC_TIME", "LC_MONETARY", "LC_PAPER",
+  "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
+];
 
-/** A Kubernetes service's link variables (<SERVICE>_SERVICE_HOST, _SERVICE_PORT[_NAME], _PORT_<n>_<PROTO>[_ADDR|_PORT|
- *  _PROTO], and <SERVICE>_PORT holding a tcp:// address): the platform's, even where a service's name makes them look
- *  like agentrun's (a service named agentrun-server gives AGENTRUN_SERVER_SERVICE_HOST). */
-const SERVICE_LINK = /_SERVICE_HOST$|_SERVICE_PORT(_[A-Z0-9_]+)?$|_PORT_\d+_(TCP|UDP|SCTP)(_ADDR|_PORT|_PROTO)?$/;
+/** agentrun's own settings that the code a run's process loads reads, each by name. */
+export const AGENTRUN_ENV: readonly string[] = [
+  "AGENTRUN_API_ONLY", "AGENTRUN_API_ONLY_MCP_ORIGINS", "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS", "AGENTRUN_ATTACH_EGRESS",
+  "AGENTRUN_BASE_URL", "AGENTRUN_BOXES", "AGENTRUN_BOX_ALLOW", "AGENTRUN_BOX_CPUS", "AGENTRUN_BOX_MAX_TUNNELS", "AGENTRUN_BOX_MEMORY",
+  "AGENTRUN_BOX_PIDS", "AGENTRUN_BROWSER_PERSON_WAIT_MIN", "AGENTRUN_CHECK_STORE_WAIT", "AGENTRUN_CLAUDE_AGENT_EXECUTABLE",
+  "AGENTRUN_CLAUDE_AGENT_STANDIN", "AGENTRUN_CLAUDE_CODE_LOGIN", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_CURSOR_MAX_TOOL_CALLS",
+  "AGENTRUN_CURSOR_MAX_TURNS", "AGENTRUN_DOCKER_HOST_ADDRESSES", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_DRAIN_TIMEOUT",
+  "AGENTRUN_E2B_TEMPLATE", "AGENTRUN_FREE_MODEL_REQUESTS", "AGENTRUN_HARNESS_MODULES", "AGENTRUN_HARNESS_RECIPES",
+  "AGENTRUN_HARNESS_TABLE", "AGENTRUN_INSTALLED_COMMAND", "AGENTRUN_IN_IMAGE", "AGENTRUN_LAUNCH_HOOK_URL",
+  "AGENTRUN_LEARNING_ROUND_WAIT_MS", "AGENTRUN_LOG", "AGENTRUN_MARKETPLACE", "AGENTRUN_MAX_RUNS", "AGENTRUN_MCP_ALLOW_LOOPBACK",
+  "AGENTRUN_MIN_FREE_MB", "AGENTRUN_MODEL_GATEWAY_SAVED", "AGENTRUN_NO_COST_WORDS", "AGENTRUN_NPX_PACKAGE",
+  "AGENTRUN_OPENCODE_STANDIN", "AGENTRUN_OPENROUTER_ATTRIBUTION", "AGENTRUN_PRIVATE_HOSTS", "AGENTRUN_PUBLIC_URL",
+  "AGENTRUN_REQUEST_METADATA", "AGENTRUN_RUNNER_HOSTS", "AGENTRUN_RUNNER_LIVE_BIND", "AGENTRUN_RUNNER_LIVE_HOST",
+  "AGENTRUN_RUNNER_NAME", "AGENTRUN_RUN_KEYS", "AGENTRUN_RUN_SLOT_FIRST", "AGENTRUN_RUN_USER", "AGENTRUN_SERVE_CODEX_STANDIN",
+  "AGENTRUN_SERVE_CODE_NODES", "AGENTRUN_SERVE_DATA", "AGENTRUN_SERVE_DEFAULT_MODEL", "AGENTRUN_SERVE_DOCUMENTS",
+  "AGENTRUN_SERVE_FAUX", "AGENTRUN_SERVE_FAUX_BROWSER", "AGENTRUN_SERVE_FAUX_EXA", "AGENTRUN_SERVE_FAUX_FIRECRAWL",
+  "AGENTRUN_SERVE_FAUX_JEV", "AGENTRUN_SERVE_FAUX_MONID", "AGENTRUN_SERVE_FAUX_MOUNTINFO", "AGENTRUN_SERVE_FAUX_NO_OLLAMA",
+  "AGENTRUN_SERVE_FAUX_OPENROUTER", "AGENTRUN_SERVE_FAUX_PARALLEL", "AGENTRUN_SERVE_FAUX_UPSTREAM", "AGENTRUN_SERVE_FAUX_VENDOR_API",
+  "AGENTRUN_SERVE_FAUX_WEB", "AGENTRUN_SERVE_HARNESSES", "AGENTRUN_SERVE_LEARNING", "AGENTRUN_SERVE_OPEN",
+  "AGENTRUN_SERVE_OPENCODE_STANDIN", "AGENTRUN_SERVE_PORT", "AGENTRUN_SERVE_TOOL_PLANE", "AGENTRUN_SERVE_WEB_HOLDS",
+  "AGENTRUN_SHARE_HOST", "AGENTRUN_STORE_POOL_SIZE", "AGENTRUN_STORE_SCHEMA", "AGENTRUN_SUPERVISOR_ROLE",
+  "AGENTRUN_UPLOAD_RETENTION", "AGENTRUN_WEBHOOK_PRIVATE_TARGETS", "AGENTRUN_WEB_JEV_OFF", "AGENTRUN_WORKSPACE_TOKENS",
+  // The run's model: its name, route, gateway and price, never its key.
+  "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_FAST", "AGENT_MODEL_GATEWAY_IDS", "AGENT_MODEL_PRICE", "AGENT_MODEL_STRONG",
+  "AGENT_THINKING",
+  // The faux browser's switches a test sets for the run it starts.
+  "FAUX_BROWSER_LOG", "FAUX_BROWSER_PERSON_MS",
+];
+
+/** Other settings the code a run's process loads reads by name: model routes, computer providers' endpoints (the run
+ *  builds its computer's description; the runner starts it), where this server is reached from, the harnesses' own. */
+export const READ_SETTINGS: readonly string[] = [
+  "ANTHROPIC_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH", "TYPESAFE_BASE_URL",
+  "BROWSERBASE_BASE_URL", "BROWSERBASE_CONNECT_BASE_URL", "KERNEL_BASE_URL", "E2B_SANDBOX_URL", "MODAL_SERVER_URL", "PHONE_HARNESS_APKS",
+  "RENDER_EXTERNAL_URL", "CLUSTER_INTERNAL_CIDRS",
+  "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "MAX_MCP_OUTPUT_TOKENS", "CLAUDE_AGENT_SDK_VERSION",
+  "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+  "CODEX_BIN", "OPENCODE_BIN", "OPENCODE_DB", "COPILOT_HOME", "CURSOR_CONFIG_DIR",
+  // Open: each points a harness at the runner's own home for it.
+  "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+];
+
+/** Settings a package the run's process loads reads by a name of its own, each with the package that reads it
+ *  (run-env-names.test.mjs finds the name in that package's code). */
+export const PACKAGE_SETTINGS: Readonly<Record<string, string>> = {
+  // pi-ai's providers' settings a run's model reads beside its key: Vertex's project and region, Cloudflare's gateway, a
+  // federation rule, the prompt cache's retention.
+  GOOGLE_CLOUD_PROJECT: "@earendil-works/pi-ai",
+  GCLOUD_PROJECT: "@earendil-works/pi-ai",
+  GOOGLE_CLOUD_LOCATION: "@earendil-works/pi-ai",
+  CLOUDFLARE_ACCOUNT_ID: "@earendil-works/pi-ai",
+  CLOUDFLARE_GATEWAY_ID: "@earendil-works/pi-ai",
+  ANTHROPIC_FEDERATION_RULE_ID: "@earendil-works/pi-ai",
+  PI_CACHE_RETENTION: "@earendil-works/pi-ai",
+  // Bedrock's profile name (its keys are secrets, on the pipe).
+  AWS_PROFILE: "@earendil-works/pi-ai",
+  // pi-coding-agent, which a workflow's model nodes run in the run's process (workflow/runner.ts).
+  OPENAI_BASE_URL: "@earendil-works/pi-coding-agent",
+  PI_OFFLINE: "@earendil-works/pi-coding-agent",
+  PI_SKIP_VERSION_CHECK: "@earendil-works/pi-coding-agent",
+  PI_TELEMETRY: "@earendil-works/pi-coding-agent",
+  // Open: points pi at the runner's own agent folder.
+  PI_CODING_AGENT_DIR: "@earendil-works/pi-coding-agent",
+};
+
+/** Every name a run's process is started with, where its runner has it. */
+export const RUN_ENV_NAMES: ReadonlySet<string> = new Set([...PROCESS_ENV, ...LOCALE_ENV, ...AGENTRUN_ENV, ...READ_SETTINGS, ...Object.keys(PACKAGE_SETTINGS)]);
+
+/** The names a test's faux modules (test/fixtures) read in a faux run's process. */
+const FAUX_TEST = /^(AGENTRUN_TEST_|FAUX_)[A-Z0-9_]+$/;
+
+/** A Kubernetes service link's address (<SERVICE>_PORT=tcp://10.0.0.1:443): the platform's, even where the service's
+ *  name makes it a name on the list (a service named agentrun-serve gives AGENTRUN_SERVE_PORT). */
 const LINK_ADDRESS = /^(tcp|udp|sctp):\/\//;
 
-/** Whether variable `name` (holding `value`) is one a run's process is started with. */
-export function forRun(name: string, value: string | undefined): boolean {
-  if (SERVICE_LINK.test(name) || (name.endsWith("_PORT") && LINK_ADDRESS.test(value ?? ""))) return false;
-  return RUN_ENV_NAMES.has(name) || RUN_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
+/** Whether variable `name` (holding `value`) is one a run's process is started with; `faux`, a faux run's. */
+export function forRun(name: string, value: string | undefined, faux = false): boolean {
+  if (name.endsWith("_PORT") && LINK_ADDRESS.test(value ?? "")) return false;
+  return RUN_ENV_NAMES.has(name) || (faux && FAUX_TEST.test(name) && !keyShaped(name));
 }

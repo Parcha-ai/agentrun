@@ -19,7 +19,7 @@ import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets } from "../secrets.js";
+import { encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { forRun } from "./run-env.js";
 import { helperEnv } from "../helper-env.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
@@ -1291,13 +1291,13 @@ export function heldComputeLedger(given: unknown): ComputeLedger | undefined {
 }
 
 /** The environment a run's process starts with: of the runner's run environment's plain values (runEnv: its secrets are
- *  not enumerable, so none is here), the ones run-env.ts allows (agentrun's own settings and what it starts reads, never
- *  the platform's or the operator's other variables), no key-shaped name, and where its keys come from. */
+ *  not enumerable, so none is here), the ones run-env.ts names (each a setting the run's code reads; none a secret's or
+ *  key-shaped, run-env-names.test.mjs holds that) and, on a faux runner, its test's faux names, and where its keys come
+ *  from. */
 function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>): NodeJS.ProcessEnv {
-  const plain: NodeJS.ProcessEnv = {};
-  for (const name of Object.keys(base)) if (typeof base[name] === "string" && forRun(name, base[name])) plain[name] = base[name];
-  const env = withoutSecrets(plain);
-  for (const name of SECRET_NAMES) delete env[name];
+  const env: NodeJS.ProcessEnv = {};
+  const faux = Boolean(base[FAUX_ENV]);
+  for (const name of Object.keys(base)) if (typeof base[name] === "string" && forRun(name, base[name], faux)) env[name] = base[name];
   return { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
 }
 

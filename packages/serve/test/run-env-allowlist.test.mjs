@@ -1,8 +1,10 @@
-// A run's process is started with an allowlist of its runner's environment (runner/run-env.ts, run-child-host.ts
-// childEnv): agentrun's own settings and what it starts reads. What a platform puts in every container (Northflank's NF_*,
+// A run's process is started with a list of names from its runner's environment (runner/run-env.ts, run-child-host.ts
+// childEnv): each a setting the run's code reads, written out. What a platform puts in every container (Northflank's NF_*,
 // Kubernetes' KUBERNETES_* and each service's link variables, a workload identity's GOOGLE_APPLICATION_CREDENTIALS, the
-// pod's HOSTNAME) and any other variable an operator sets never reaches the code a run executes: none in the run's
-// process's environment as the kernel holds it (/proc/<pid>/environ). Every value here is fake.
+// pod's HOSTNAME), a pointer to a credential a host's shell holds, a name under agentrun's own prefixes that no code reads,
+// and any other variable an operator sets never reaches the code a run executes: none in the run's process's environment
+// as the kernel holds it (/proc/<pid>/environ). The other programs serve starts get lists of their own (helper-env.ts,
+// harness-install.ts npmEnv). Every value here is fake.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +15,8 @@ const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
 const { forRun, RUN_ENV_NAMES } = await import("../dist/runner/run-env.js");
+const helpers = await import("../dist/helper-env.js");
+const install = await import("../dist/harness-install.js");
 
 const SEAL_KEY = Buffer.alloc(32, 7);
 const fake = (label) => `not-a-secret-canary-${label}`;
@@ -43,17 +47,43 @@ const PLATFORM = {
   OPERATOR_PLAIN_CANARY: fake("operator-plain"),
 };
 
-/** What the run's process still gets: the process's own, agentrun's settings, the model's route, a provider's setting. */
+/** What the run's process still gets: the process's own (Node's options among them), a locale category, agentrun's
+ *  settings (one named like a port), the model's route, a provider's setting. */
 const KEPT = {
   PATH: process.env.PATH,
   HOME: "/tmp",
   LANG: "C.UTF-8",
+  LC_CTYPE: "C.UTF-8",
   TZ: "UTC",
-  AGENTRUN_TELEMETRY: "0",
+  NODE_OPTIONS: "--no-warnings",
   AGENTRUN_MAX_RUNS: "1",
+  AGENTRUN_SERVE_PORT: "7340",
   AGENT_MODEL_BASE_URL: "http://127.0.0.1:4000",
   ANTHROPIC_BASE_URL: "http://127.0.0.1:4000",
-  DAYTONA_API_URL: "https://daytona.invalid/api",
+  GOOGLE_CLOUD_PROJECT: "not-a-project",
+};
+
+/** Pointers to a credential that a host's shell holds: an ssh agent's socket, GnuPG's home and agent, a cloud CLI's
+ *  config, docker's config and certificates, the session bus. */
+const POINTERS = {
+  SSH_AUTH_SOCK: `/tmp/${fake("ssh-sock")}`,
+  GNUPGHOME: `/tmp/${fake("gnupg")}`,
+  GPG_AGENT_INFO: fake("gpg-agent"),
+  CLOUDSDK_CONFIG: `/tmp/${fake("gcloud")}`,
+  AWS_CONFIG_FILE: `/tmp/${fake("aws")}`,
+  DOCKER_CONFIG: `/tmp/${fake("docker")}`,
+  DOCKER_CERT_PATH: `/tmp/${fake("docker-cert")}`,
+  DOCKER_HOST: `unix:///tmp/${fake("docker-sock")}`,
+  DBUS_SESSION_BUS_ADDRESS: fake("dbus"),
+};
+
+/** Names under agentrun's, pi's, the locale's, the faux's and the model's prefixes that no code of a run reads. */
+const UNREAD = {
+  PI_STASH_JSON: fake("pi"),
+  LC_PAYLOAD: fake("lc"),
+  FAUX_STASH: fake("faux"),
+  AGENT_MODELS_AUTH: fake("agent-models"),
+  AGENTRUN_UNREAD_THING: fake("agentrun-unread"),
 };
 
 /** A run's process that writes its environment as the kernel holds it (/proc/self/environ) to the file its one argument
@@ -85,18 +115,53 @@ test("a run's process is started with no variable the platform or an operator pu
   for (const name of Object.keys(KEPT)) assert.ok(names.includes(name), `${name} still reaches the run's process`);
 });
 
-test("the allowlist's rule: agentrun's families and the named settings pass; a Kubernetes service's link variables never do, under agentrun's prefix too", () => {
-  for (const name of ["AGENTRUN_TELEMETRY", "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "LC_ALL", "PATH", "HOME", "TMPDIR", "DOCKER_HOST", "DAYTONA_TARGET", "CHROME_PATH"]) assert.equal(forRun(name, "x"), true, `${name} passes`);
-  for (const name of Object.keys(PLATFORM)) assert.equal(forRun(name, PLATFORM[name]), false, `${name} does not pass`);
-  assert.equal(forRun("AGENTRUN_PORT", "7340"), true, "a setting named like a port, holding a port, passes");
-  assert.equal(forRun("AGENTRUN_PORT", "tcp://10.0.0.1:7340"), false, "a service link's <SERVICE>_PORT, holding its address, does not");
+/** Asserts no name of `vars`, and no value, is in the environment of a run's process whose runner holds them with KEPT. */
+async function absent(t, vars) {
+  const environ = await startedWith(t, { ...vars, ...KEPT });
+  assert.deepEqual(namesOf(environ).filter((name) => name in vars), [], "names that reached the run's process");
+  for (const [name, value] of Object.entries(vars)) assert.ok(!environ.includes(value), `${name}'s value reached the run's process`);
+}
+
+test("a pointer to a credential a host's shell holds (an ssh agent, GnuPG, a cloud CLI's config, docker's config, certificates and daemon, the session bus) never reaches a run's process", { timeout: 60_000 }, (t) => absent(t, POINTERS));
+
+test("a name under agentrun's, pi's, the locale's, the faux's or the model's prefix that no code of a run reads never reaches a run's process", { timeout: 60_000 }, (t) => absent(t, UNREAD));
+
+test("no secret reaches a run's process from its runner's environment: a computer provider's key, a key-shaped name under agentrun's prefix, the store's address under its own name and a deployment's", { timeout: 60_000 }, async (t) => {
+  const keys = { DAYTONA_API_KEY: fake("daytona-key"), AGENTRUN_PLAIN_TOKEN: fake("agentrun-token"), AGENTRUN_STORE_URL: `postgres://agentrun:${fake("store")}@db.invalid/agentrun`, AGENTRUN_RUNNER_STORE_URL: `postgres://agentrun:${fake("runner-store")}@db.invalid/agentrun` };
+  await absent(t, keys);
+  for (const name of Object.keys(keys)) assert.equal(forRun(name, keys[name]), false, `${name} is not on the list`);
+});
+
+test("the list's rule: the named settings pass; a platform's variable, a pointer, a name no run reads and a service's link address never do", () => {
+  for (const name of ["AGENTRUN_MAX_RUNS", "AGENT_MODEL", "AGENT_MODEL_BASE_URL", "LC_ALL", "LC_CTYPE", "PATH", "HOME", "TMPDIR", "NODE_OPTIONS", "PI_OFFLINE"]) assert.equal(forRun(name, "x"), true, `${name} passes`);
+  for (const vars of [PLATFORM, POINTERS, UNREAD]) for (const [name, value] of Object.entries(vars)) assert.equal(forRun(name, value), false, `${name} does not pass`);
+  assert.equal(forRun("AGENTRUN_SERVE_PORT", "7340"), true, "a setting named like a port, holding a port, passes");
+  for (const proto of ["tcp", "udp", "sctp"]) assert.equal(forRun("AGENTRUN_SERVE_PORT", `${proto}://10.0.0.1:7340`), false, `a service link's <SERVICE>_PORT, holding its ${proto} address, does not`);
   for (const name of RUN_ENV_NAMES) assert.ok(!/^(NF_|KUBERNETES_)/.test(name) && !["GOOGLE_APPLICATION_CREDENTIALS", "HOSTNAME"].includes(name), `${name} is not the platform's`);
 });
 
-test("the secrets cut still applies after the allowlist: a key it names (a computer provider's), a key-shaped name in agentrun's family and the store's address never reach a run's process", { timeout: 60_000 }, async (t) => {
-  const keys = { DAYTONA_API_KEY: fake("daytona-key"), AGENTRUN_PLAIN_TOKEN: fake("agentrun-token"), AGENTRUN_STORE_URL: `postgres://${fake("store")}@db.invalid/agentrun` };
-  for (const name of Object.keys(keys)) assert.equal(forRun(name, keys[name]), true, `${name} is a name the allowlist passes: the cut after it is what keeps it out`);
-  const environ = await startedWith(t, { ...keys, ...KEPT });
-  assert.deepEqual(namesOf(environ).filter((name) => name in keys), [], "no key's name in the run's process environment");
-  for (const [name, value] of Object.entries(keys)) assert.ok(!environ.includes(value), `${name}'s value is not in the run's process environment`);
+test("a faux run (its runner on a test's faux model) also passes the names a test's faux modules read, none key-shaped; no other run passes them", () => {
+  for (const name of ["AGENTRUN_TEST_FAUX_CALLS", "FAUX_MCP_HOLD_AFTER_CALL"]) {
+    assert.equal(forRun(name, "x", true), true, `${name} passes on a faux run`);
+    assert.equal(forRun(name, "x"), false, `${name} does not pass on any other`);
+  }
+  for (const name of ["AGENTRUN_TEST_PLANTED_SECRET", "FAUX_API_KEY", "AGENTRUN_TEST_LIVE_TOKEN", "NF_HOSTS", "SSH_AUTH_SOCK"]) assert.equal(forRun(name, "x", true), false, `${name} does not pass on a faux run`);
+});
+
+const EVERYTHING = { ...PLATFORM, ...POINTERS, ...UNREAD, PATH: "/usr/bin:/bin", HOME: "/home/someone", LANG: "C.UTF-8", LC_ALL: "C", TMPDIR: "/tmp", DISPLAY: ":0", AGENTRUN_SEAL_KEY: fake("seal"), AGENTRUN_STORE_URL: fake("store"), npm_config_registry: "http://127.0.0.1:9/", NPM_CONFIG_OMIT: "optional", npm_config__auth_token: fake("npm-token") };
+
+test("a helper program the server starts (pdf_pages, ps, nvidia-smi, the runner's helper calls) gets PATH, the locale and TMPDIR, and nothing else", () => {
+  assert.deepEqual([...helpers.HELPER_ENV_NAMES], ["PATH", "LANG", "LC_ALL", "TMPDIR"]);
+  assert.deepEqual(helpers.helperEnv(EVERYTHING), { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", LC_ALL: "C", TMPDIR: "/tmp" });
+});
+
+test("the desktop opener gets the person's desktop's and browser's variables, and no platform variable, credential pointer but the session bus, or secret", () => {
+  assert.equal(typeof helpers.openerEnv, "function", "helper-env.ts has openerEnv");
+  const env = helpers.openerEnv(EVERYTHING);
+  assert.deepEqual(env, { PATH: "/usr/bin:/bin", HOME: "/home/someone", LANG: "C.UTF-8", LC_ALL: "C", TMPDIR: "/tmp", DISPLAY: ":0", DBUS_SESSION_BUS_ADDRESS: POINTERS.DBUS_SESSION_BUS_ADDRESS });
+});
+
+test("npm, which a harness's first use runs, gets what npm reads and npm's own settings, and no platform variable, credential pointer, secret or key-shaped name", () => {
+  assert.equal(typeof install.npmEnv, "function", "harness-install.ts has npmEnv");
+  assert.deepEqual(install.npmEnv(EVERYTHING), { PATH: "/usr/bin:/bin", HOME: "/home/someone", TMPDIR: "/tmp", LANG: "C.UTF-8", LC_ALL: "C", npm_config_registry: "http://127.0.0.1:9/", NPM_CONFIG_OMIT: "optional" });
 });
