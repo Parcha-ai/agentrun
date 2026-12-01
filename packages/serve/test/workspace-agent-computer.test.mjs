@@ -203,10 +203,11 @@ test("a run made again under a freed id: the old run's hold of the agent's compu
   const { computers, calls, claim } = await setup();
   // The old run-1 held the agent's computer at its tenth claim, and its row was removed with the computer still on it.
   await claim("run-1", 10);
-  assert.deepEqual([computers.get("c-1").labels["agentrun.epoch"], computers.get("c-1").labels[START]], ["10", String(STARTED)]);
+  const held = { ...computers.get("c-1").labels };
   // Run-1 made again, a minute later: its first claim to reach a computer is its second (its first lost before it).
   const later = { startedAt: STARTED + 60_000 };
   const second = await claim("run-1", 2, {}, later);
+  assert.deepEqual([held["agentrun.epoch"], held[START]], ["10", String(STARTED)], "the old run held it at epoch 10, under its start");
   assert.equal(calls.filter(([verb]) => verb === "create").length, 1, "the agent's one computer, never made again");
   assert.deepEqual(calls.filter(([verb]) => verb === "attach").at(-1), ["attach", "c-1", { run: "run-1", epoch: 2, start: later.startedAt }], "attached under the new run's claim and start");
   assert.equal(computers.get("c-1").labels[START], String(later.startedAt), "it carries the new run's start now");
