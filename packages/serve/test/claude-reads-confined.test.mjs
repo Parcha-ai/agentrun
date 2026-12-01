@@ -67,7 +67,7 @@ async function onServesOthers(t, fake, input) {
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   const queued = await own.api("POST", "/agents/confined/runs", { input: { content: input } });
   assert.equal(queued.status, 202, JSON.stringify(queued.body));
-  const closeRunner = await startInProcessRunner(own.data, { faux: undefined, serverFacts: KNOWS_NOTHING });
+  const closeRunner = await startInProcessRunner(own.data, { faux: undefined, serverFacts: () => KNOWS_NOTHING });
   t.after(() => closeRunner());
   const end = Date.now() + 150_000;
   for (;;) {

@@ -104,7 +104,7 @@ test("a runner apart from its server, told nothing of it: a queued run whose age
   const queued = await own.api("POST", "/agents/probed/runs", { input: { content: "Use the probe skill, then answer." } });
   assert.equal(queued.status, 202, JSON.stringify(queued.body));
   // A runner apart, told nothing of its server (KNOWS_NOTHING, as one started on a store's URL is), claims it.
-  const closeRunner = await startInProcessRunner(own.data, { faux: undefined, serverFacts: KNOWS_NOTHING });
+  const closeRunner = await startInProcessRunner(own.data, { faux: undefined, serverFacts: () => KNOWS_NOTHING });
   t.after(() => closeRunner());
   const end = Date.now() + 120_000;
   let body;
