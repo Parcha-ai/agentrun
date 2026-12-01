@@ -18,7 +18,7 @@ import type { HostTool } from "@parcha/agentrun-kernel";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
-import { mcpGateway, type McpGatewayOptions } from "../mcp-gateway.js";
+import { mcpGateway, type McpGatewayOptions, type McpPin } from "../mcp-gateway.js";
 import { falBills, meterNamed, publicMedia } from "../fal-price.js";
 import { FAUX_ENV } from "../model.js";
 import { fetchOptions } from "../web-run.js";
@@ -196,66 +196,118 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
     held.abort();
     throw error;
   }
-  const pin = step.pin;
-  if (!pin) {
+  if (!step.pin) {
     held.abort();
     return undefined;
   }
+  // The claim is open from here: a read that throws lets it go before the throw, since a caller handed no release could
+  // never let it go itself.
+  let reach: McpReach;
+  try {
+    reach = await mcpReach(options, step.pin);
+  } catch (error) {
+    held.abort();
+    throw error;
+  }
+  return claimMcpOver(step, step.pin, held, options, redact, reach);
+}
+
+/** A claim's MCP on a runner in remote mode (design D5): its claim step is the server's (runner-api/mcp-proxy.ts), which
+ *  holds the claim's credentials, opens and refreshes them, and answers only the pin and each server's state (`step`);
+ *  every request of a server goes to the server through `send(server)` (runner/remote-mcp.ts), which adds the credential
+ *  there. The runner holds no credential, so its gateway adds none and checks no address: the server checks each one
+ *  before its credential leaves. */
+export async function mcpForRemoteClaim(options: ClaimMcpOptions & {
+  readonly redact: HeldRedact;
+  /** The server's claim step for the claim, its signal aborted at release(). */
+  readonly step: (signal: AbortSignal) => Promise<McpClaimStep>;
+  /** How one server's requests reach the server. */
+  readonly send: (server: string) => typeof fetch;
+}): Promise<ClaimMcp | undefined> {
+  const redact = mustHold(options.redact, "A claim's MCP");
+  const held = new AbortController();
+  let step: McpClaimStep;
+  try {
+    step = await options.step(held.signal);
+  } catch (error) {
+    held.abort();
+    throw error;
+  }
+  if (!step.pin) {
+    held.abort();
+    return undefined;
+  }
+  return claimMcpOver(step, step.pin, held, options, redact, async (_url, _signal, server) => ({ send: options.send(server) }));
+}
+
+/** How the gateway reaches one server's address (McpGatewayOptions.reach). */
+export type McpReach = NonNullable<McpGatewayOptions["reach"]>;
+
+/** Each request's address check for a claim's pinned servers, and where it is dialled: the runner's, and the server's for
+ *  a runner in remote mode (runner-api/mcp-proxy.ts), which holds the credential and so makes the check before it sends.
+ *  Each pinned server's rule is decided once from the rows the claim opened: a workspace's server on the public-https
+ *  mode alone is held to publicMcpServerAt for every request of this claim. Nothing that changes in the store later (its
+ *  row removed so a shared one of the name shows through, the mode turned off) relaxes it; a change may only make a
+ *  request stricter. */
+export async function mcpReach(options: Pick<McpForClaimOptions, "store" | "claim" | "network" | "loopback" | "own" | "fetch">, pin: McpPin): Promise<McpReach> {
   const network = options.network ?? systemNetwork;
+  const workspace = await options.store.runs.workspace(options.claim.runId);
+  const strictNow = async (url: string, server: string) => (await onPublicHttpsAlone(options.store, url)) && (await workspaceServer(options.store, workspace, server));
+  const strictAtClaim = new Set<string>();
+  for (const [server, pinned] of Object.entries(pin)) if (await strictNow(pinned.url, server)) strictAtClaim.add(server);
+  // Each request's address checked as the server checks it at a save (mcp-oauth.ts mcpServerAt), with the owner's
+  // private-network hosts read now, and dialled at the address checked: a name that resolves somewhere private since the
+  // save, or a host the owner no longer allows, is refused unsent. A URL on loopback is reached only by a runner told
+  // so by the local-install server beside it, in its own process (options.loopback): never by what a store says, so
+  // one host's local install never opens loopback for another host's runner on a shared store; and never at that
+  // server's own ports (options.own).
+  // A workspace's server that stands on the workspace public-https mode alone (mcp-api-only-origins.ts
+  // onPublicHttpsAlone), at the claim (strictAtClaim) or now, is held to publicMcpServerAt at each request instead,
+  // whatever its save checked: no private host the owner allows, no loopback, no cloud metadata name.
+  // A request whose rule or allowed hosts can't be read now (the stored mode, its workspace's row, the owner's private
+  // hosts) is refused, that call alone: refused here, it is marked unsent, so nothing is booked for it.
+  return async (url, signal, server) => {
+    let strict: boolean;
+    try {
+      strict = strictAtClaim.has(server) || (await strictNow(url, server));
+    } catch {
+      return { refused: "the rule its requests are held to could not be read just now" };
+    }
+    let at: Awaited<ReturnType<typeof mcpServerAt>>;
+    if (strict) at = await publicMcpServerAt(new URL(url), signal, network, options.own ?? []);
+    else {
+      let allowed: string[];
+      try {
+        allowed = await privateOAuthHosts(options.store);
+      } catch {
+        return { refused: "the private hosts its owner allows could not be read just now" };
+      }
+      at = await mcpServerAt(new URL(url), signal, network, { allowed, loopback: options.loopback === true, own: options.own ?? [] });
+    }
+    return "refused" in at ? { refused: at.refused } : { send: dialAt(network, at.address, options.fetch ?? fetch) as typeof fetch };
+  };
+}
+
+/** What claimMcpOver reads of a claim's options: the loop's, never the seal key's. */
+type ClaimMcpOptions = Pick<McpForClaimOptions, "claim" | "harness" | "work" | "callBounds" | "capped" | "toolSettings" | "media">;
+
+/** The claim's MCP over its claim step: ONE gateway for the claim, reading the step's credentials live, each request
+ *  reached through `reach`, and one host tool per pinned tool. `held` is the step's own signal's controller: release()
+ *  aborts it, as a gateway that fails to build does. */
+function claimMcpOver(step: McpClaimStep, pin: McpPin, held: AbortController, options: ClaimMcpOptions, redact: HeldRedact, reach: McpReach): ClaimMcp {
   const media = options.media;
-  // Each pinned server's rule, decided once from the rows the claim opened: a workspace's server on the public-https
-  // mode alone is held to publicMcpServerAt for every request of this claim. Nothing that changes in the store later (its
-  // row removed so a shared one of the name shows through, the mode turned off) relaxes it; a change may only make a
-  // request stricter.
-  // The claim is open from here: a read or the gateway's construction that throws lets it go before the throw, since a
-  // caller handed no release could never let it go itself.
   let gateway: ReturnType<typeof mcpGateway>;
   try {
-    const workspace = await options.store.runs.workspace(options.claim.runId);
-    const strictNow = async (url: string, server: string) => (await onPublicHttpsAlone(options.store, url)) && (await workspaceServer(options.store, workspace, server));
-    const strictAtClaim = new Set<string>();
-    for (const [server, pinned] of Object.entries(pin)) if (await strictNow(pinned.url, server)) strictAtClaim.add(server);
     gateway = mcpGateway({
       pin,
       credentials: step.credentials,
-      // Each request's address checked as the server checks it at a save (mcp-oauth.ts mcpServerAt), with the owner's
-      // private-network hosts read now, and dialled at the address checked: a name that resolves somewhere private since the
-      // save, or a host the owner no longer allows, is refused unsent. A URL on loopback is reached only by a runner told
-      // so by the local-install server beside it, in its own process (options.loopback): never by what a store says, so
-      // one host's local install never opens loopback for another host's runner on a shared store; and never at that
-      // server's own ports (options.own).
-      // A workspace's server that stands on the workspace public-https mode alone (mcp-api-only-origins.ts
-      // onPublicHttpsAlone), at the claim (strictAtClaim) or now, is held to publicMcpServerAt at each request instead,
-      // whatever its save checked: no private host the owner allows, no loopback, no cloud metadata name.
-      // A request whose rule or allowed hosts can't be read now (the stored mode, its workspace's row, the owner's private
-      // hosts) is refused, that call alone: refused here, it is marked unsent, so nothing is booked for it.
-      reach: async (url, signal, server) => {
-        let strict: boolean;
-        try {
-          strict = strictAtClaim.has(server) || (await strictNow(url, server));
-        } catch {
-          return { refused: "the rule its requests are held to could not be read just now" };
-        }
-        let at: Awaited<ReturnType<typeof mcpServerAt>>;
-        if (strict) at = await publicMcpServerAt(new URL(url), signal, network, options.own ?? []);
-        else {
-          let allowed: string[];
-          try {
-            allowed = await privateOAuthHosts(options.store);
-          } catch {
-            return { refused: "the private hosts its owner allows could not be read just now" };
-          }
-          at = await mcpServerAt(new URL(url), signal, network, { allowed, loopback: options.loopback === true, own: options.own ?? [] });
-        }
-        return "refused" in at ? { refused: at.refused } : { send: dialAt(network, at.address, options.fetch ?? fetch) as typeof fetch };
-      },
+      reach,
       beforeCall: step.beforeCall,
       work: options.work,
       // fal's submission keys are scoped to the run (fal-price.ts falKeys): the same on every claim of it, so a retry after
       // a resume still dedupes.
       run: options.claim.runId,
       commit: () => <T>(change: (tx: unknown) => Promise<T>) => options.harness.commit(change as never, BACKGROUND_CONTEXT) as Promise<T>,
-      ...(options.fetch ? { fetch: options.fetch } : {}),
       ...(options.callBounds ? { bounds: options.callBounds } : {}),
       capped: options.capped !== false,
       ...(options.toolSettings !== undefined ? { filed: filedBy(options.toolSettings) } : {}),

@@ -266,8 +266,9 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
 
 /** A runner in remote mode's loop for every run (remote-mode.ts): each run a process of its own (`isolation`), its store
  *  calls, journal, commands, keys and seal-backed calls all through the server's runner API (`port`), under the claim's
- *  token; the runner holds no seal key and opens no store. A run that would run in the runner's own process, or that needs a
- *  computer, an MCP session, an Archil disk or a plan's sign-in, is refused at its claim in words (remote-held.ts). */
+ *  token; the runner holds no seal key and opens no store. Its Mode 2 disk and its MCP servers are called through the
+ *  server, which holds their keys (remote-archil.ts, remote-mcp.ts). A run that would run in the runner's own process, or
+ *  that needs a plan's sign-in, is refused at its claim in words (remote-held.ts). */
 export function remoteRunnerLoop(port: RemoteRunnerPort, dataDir: string, env: NodeJS.ProcessEnv, isolation: RunIsolation): LoopFactory {
   const runs = runEnv(env);
   const log = (line: string) => errLine(`agentrun-serve runner: ${line}`);

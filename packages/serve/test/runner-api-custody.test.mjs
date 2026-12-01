@@ -9,10 +9,14 @@ import { test } from "node:test";
 import { fetch } from "undici";
 import { apiOver, runnerKey, tlsPair } from "./runner-api-support.mjs";
 import { queue, stores } from "./runner-support.mjs";
+import { archilOn } from "./runner-api-proxies-support.mjs";
+import { createServer } from "node:http";
 
 const { runnerRoutes } = await import("../dist/runner-api/routes.js");
 const { runnerSourcesOf } = await import("../dist/runner-api/auth.js");
 const { pinnedAgent, PinMismatch } = await import("../dist/runner-api/tls.js");
+const { sealMcpCredential } = await import("../dist/store/index.js");
+const { encodeWire } = await import("../dist/runner-api/wire.js");
 
 let made = 0;
 /** Every run this file made but `id`: what a claim of `id` alone leaves out. */
@@ -23,7 +27,9 @@ const LAUNCH = { body: { input: { content: "Hello." }, place: { mode: "runner" }
  *  token. */
 async function claimed(server, call, runner = "runner-1", launched = false) {
   const id = `run-${++made}`;
-  if (launched) await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, LAUNCH);
+  // A run of the agent granted the MCP server (mcpAgent), launched.
+  if (launched === "mcp") await server.runs.create({ id, agentId: "agent-mcp", revisionId: "rev-mcp" }, LAUNCH);
+  else if (launched) await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, LAUNCH);
   else await queue(server, id);
   const answer = await call("POST", "/v2/runner/claims:wait", { runner, body: { free: 1, except: othersThan(id) } });
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
@@ -54,7 +60,37 @@ const PASSES = {
   "POST /v2/runner/claims/{run}/journal:close": { body: {}, ok: () => true },
   "POST /v2/runner/claims/{run}/envelope": { launched: true, body: {}, ok: (body) => typeof body.envelope?.keyed === "boolean" },
   "POST /v2/runner/claims/{run}/held/{call}": { launched: true, call: "runZone", body: { args: [] }, ok: (body) => typeof body.answer === "string" },
+  // The Archil proxy (archil.ts): the claim's own disk, the agent's, over the fakes archilOn sets up.
+  "POST /v2/runner/claims/{run}/archil:open": { launched: true, body: {}, ok: (body) => /^dsk-/.test(body.archil?.disk ?? "") },
+  "POST /v2/runner/claims/{run}/archil/{call}": { launched: true, call: "listPage", diskArgs: ["", { recursive: false }], ok: (body) => Array.isArray(body.answer?.objects) },
+  "POST /v2/runner/claims/{run}/archil:stage": { launched: true, body: { upload: "custody-upload-1", bytes: encodeWire(Buffer.from("x")) }, ok: (body) => body.size === 1 },
+  "POST /v2/runner/claims/{run}/archil:unstage": { launched: true, body: { upload: "custody-upload-1" }, ok: () => true },
+  "POST /v2/runner/claims/{run}/archil:mount": { launched: true, body: {}, ok: (body) => typeof body.token === "string" },
+  "POST /v2/runner/claims/{run}/archil:revoke": { launched: true, body: {}, ok: () => true },
+  "POST /v2/runner/claims/{run}/archil:inherit": { launched: true, body: {}, ok: () => true },
+  "POST /v2/runner/claims/{run}/census": { launched: true, body: {}, ok: (body) => "census" in body },
+  // The MCP proxy (mcp-proxy.ts): a run of the agent granted the plain upstream mcpUpstream serves.
+  "POST /v2/runner/claims/{run}/mcp:open": { launched: "mcp", body: {}, ok: (body) => typeof body.mcp?.servers?.plain?.url === "string" },
+  "POST /v2/runner/claims/{run}/mcp:check": { launched: "mcp", body: { server: "plain" }, ok: (body) => typeof body.mcp?.servers?.plain?.url === "string" },
+  "POST /v2/runner/claims/{run}/mcp:fresh": { launched: "mcp", body: {}, ok: (body) => typeof body.mcp?.servers?.plain?.url === "string" },
+  "POST /v2/runner/claims/{run}/mcp/{call}": { launched: "mcp", call: "plain", body: { method: "POST", headers: { accept: "application/json, text/event-stream", "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }, ok: (body) => body.result?.answered === true },
 };
+
+/** A plain MCP upstream on loopback, saved as the server `plain` with a header credential, and an agent granted its one
+ *  tool (agent-mcp, rev-mcp): every POST is answered 200 with a JSON-RPC result, only when it bears the credential. */
+async function mcpUpstream(t, server, sealKey) {
+  const credential = "not-a-secret-custody-plain-bearer";
+  const upstream = createServer(async (req, res) => {
+    for await (const _ of req);
+    const ok = req.headers.authorization === `Bearer ${credential}`;
+    res.writeHead(ok ? 200 : 401, { "content-type": "application/json" }).end(JSON.stringify(ok ? { jsonrpc: "2.0", id: 1, result: { answered: true } } : { error: "no credential" }));
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const url = `http://127.0.0.1:${upstream.address().port}/mcp`;
+  await server.mcp.put({ name: "plain", url, auth: "headers", tools: [{ name: "echo", input_schema: { type: "object" } }], sealed: sealMcpCredential(sealKey, "plain", { type: "headers", headers: { Authorization: `Bearer ${credential}` } }, url) });
+  await server.agents.create({ id: "agent-mcp", name: "Agent MCP" }, { id: "rev-mcp", kind: "agentic", body: { instructions: "Answer.", tools: ["mcp:plain/echo"] }, mcpPin: { plain: { url, tools: [{ name: "echo", inputSchema: { type: "object" } }] } } });
+}
 
 /** A route's path for `runId`, for a command route the command row `commandId`, and for the store route its row's call. */
 const pathOf = (route, runId, commandId = 1) => route.path.replace("{run}", runId).replace("{id}", String(commandId)).replace("{call}", PASSES[`${route.method} ${route.path}`]?.call ?? "");
@@ -65,7 +101,10 @@ const steered = (server, runId) => server.command(runId, { kind: "steer", body: 
 test("every route of the runner API refuses a call with no runner key or one it does not hold, a claim route refuses the runner key alone, another run's token, a stale epoch, a lapsed lease and a released claim, and each passes with the right one", { timeout: 120_000 }, async (t) => {
   const { server, clock } = await stores({ runners: 0 });
   const leaseMs = 30_000;
-  const { call } = await apiOver(t, server, { leaseMs, opens: { sealKey: Buffer.alloc(32, 3), env: {}, data: "/nonexistent" } });
+  // The proxies' rows pass over fakes: Archil's control plane and disks (archilOn), a plain MCP upstream (mcpUpstream).
+  const archil = await archilOn(t, server);
+  await mcpUpstream(t, server, archil.opens.sealKey);
+  const { call } = await apiOver(t, server, { leaseMs, opens: archil.opens, proxies: { ...archil.proxies, mcp: { loopback: true } } });
   // The router's own table: what the server serves, listed by the code that serves it.
   const { routes, close } = runnerRoutes({ store: server, caps: { maxClaims: 1, maxLive: 1 }, leaseMs, log: () => {}, schema: { kind: "sqlite", known: 0 } });
   close();
@@ -121,10 +160,16 @@ test("every route of the runner API refuses a call with no runner key or one it 
         return;
       }
       // A route of one run: each wrong proof refused, on a claim of its own each time.
-      const target = await claimed(server, call, "runner-1", row.launched === true);
+      const target = await claimed(server, call, "runner-1", row.launched ?? false);
       const command = row.command ? await steered(server, target.runId) : undefined;
       // The store route's call names its own run in its arguments.
       if (row.runArgs) row.body = { args: [target.runId] };
+      // An Archil call names the claim's own disk, as the server told it at archil:open (one per agent: every run here is
+      // agent-1's).
+      if (row.diskArgs) {
+        const opened = await call("POST", `/v2/runner/claims/${target.runId}/archil:open`, { token: target.token, epoch: target.epoch, body: {} });
+        row.body = { disk: opened.body.archil.disk, args: encodeWire(row.diskArgs) };
+      }
       for (const key of [null, runnerKey()]) {
         const refused = await call(route.method, pathOf(route, target.runId), { key, token: target.token, epoch: target.epoch, body: row.body });
         assert.equal(refused.status, 401, `${name} with ${key === null ? "no runner key" : "a key the server does not hold"}`);

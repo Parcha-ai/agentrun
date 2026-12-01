@@ -198,6 +198,31 @@ export class RemoteRunnerPort {
     return field === null ? answer : decodeWire(answer[field]);
   }
 
+  /** One call of the API for `claim` whose answer is read as it streams (an MCP server's answer, which the server proxies:
+   *  runner-api/mcp-proxy.ts): sent once, never again (an MCP request may not be safe to repeat), and handed back as the
+   *  server answered it when the server marks it proxied (`proxied`, its header). Any other answer is the API's own
+   *  refusal, thrown as #call throws it. */
+  async streamClaim(claim: Pick<Claim, "runId" | "epoch">, path: string, body: Record<string, unknown>, proxied: string, signal?: AbortSignal): Promise<Response> {
+    const token = this.tokenOf(claim);
+    if (token === undefined) throw new Fenced(claim.runId, claim.epoch);
+    const headers: Record<string, string> = { authorization: `Bearer ${this.#options.key}`, [RUNNER_NAME_HEADER]: this.#options.runner, "content-type": "application/json", [CLAIM_TOKEN_HEADER]: token, [CLAIM_EPOCH_HEADER]: String(claim.epoch) };
+    const url = new URL(`${RUNNER_API_PREFIX}/claims/${encodeURIComponent(claim.runId)}${path}`, this.#options.url);
+    const response = await undiciFetch(url, { method: "POST", headers, dispatcher: this.#agent, body: JSON.stringify(body), ...(signal ? { signal } : {}) });
+    if (response.headers.get(proxied) === "1") return response as unknown as Response;
+    const text = await response.text();
+    let error: { code?: string; message?: string } = {};
+    try {
+      error = ((JSON.parse(text) as Answer).error ?? {}) as typeof error;
+    } catch {
+      throw new RunnerApiRefusal(response.status, "unreadable", `the runner API answered POST ${path} with ${response.status} and no JSON`);
+    }
+    if (response.status === 409 && error.code === "fenced") {
+      this.#forget(claim);
+      throw new Fenced(claim.runId, claim.epoch);
+    }
+    throw new RunnerApiRefusal(response.status, error.code ?? "refused", error.message ?? `the runner API refused POST ${path} (${response.status})`);
+  }
+
   /** The claim this runner holds of `runId`, at its epoch, or undefined. */
   claimOf(runId: string): Pick<Claim, "runId" | "epoch"> | undefined {
     const held = this.#tokens.get(runId);

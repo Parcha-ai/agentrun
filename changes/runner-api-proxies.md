@@ -1,0 +1,8 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+A runner in remote mode runs Mode 2 runs and runs that call remote MCP servers, and still holds no Archil account key and no MCP or connected-account credential (the Composio key among them). The server holds them and acts only for the claim's own disk and the claiming agent's granted servers. Like the rest of the runner API, this is off unless the server sets `AGENTRUN_RUNNER_API=on`.
+- Archil: `POST /v2/runner/claims/{run}/archil:open` names the claim's disk, which the server resolves from the run (its launch's disk, else its agent's). `POST .../archil/{call}` makes one file API or serverless exec call on it, and is refused when it names any other disk. `archil:mount`, `archil:revoke` and `archil:inherit` mint, remove and take on the run's mount credential there. `POST .../census` makes a run's end census on the server. The server's own janitor asks the mount credential removes a claim left.
+- MCP: `POST .../mcp:open`, `mcp:check` and `mcp:fresh` answer the claim's pin and each server's state, with no credential value. The server opens, refreshes and seals again each credential itself. `POST .../mcp/{server}` forwards one Streamable HTTP request of a granted server, refused unless each message in it calls a tool the pin holds or is the session's own. The server adds the credential, checks the address, follows no redirect, and streams the answer back, each SSE event cut of the credential before it leaves.
+- The runner's gateway builds its tools from the pin and sends every request through the server, so no harness, envelope, environment or secrets pipe on the runner holds an MCP credential.

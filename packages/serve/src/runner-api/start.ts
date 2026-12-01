@@ -23,7 +23,7 @@ function wholeOf(env: NodeJS.ProcessEnv, name: string, otherwise: number, min: n
 
 /** The runner API's start from `env`, or undefined when it is off. `secretOf` reads the TLS key, a secret handed over the
  *  launcher's pipe. `host`: where it listens (all interfaces unless a test says). */
-export async function runnerApiFromEnv(options: { readonly store: Store; readonly storeKind: string; readonly env: NodeJS.ProcessEnv; readonly secretOf: (name: string) => string | undefined; readonly log: (line: string) => void; readonly host?: string; readonly opens?: RunnerApiDeps["opens"] }): Promise<RunnerApi | undefined> {
+export async function runnerApiFromEnv(options: { readonly store: Store; readonly storeKind: string; readonly env: NodeJS.ProcessEnv; readonly secretOf: (name: string) => string | undefined; readonly log: (line: string) => void; readonly host?: string; readonly opens?: RunnerApiDeps["opens"]; readonly proxies?: RunnerApiDeps["proxies"] }): Promise<RunnerApi | undefined> {
   const { env } = options;
   const switched = env[RUNNER_API_ENV]?.trim();
   if (!switched || switched === "off") return undefined;
@@ -35,7 +35,7 @@ export async function runnerApiFromEnv(options: { readonly store: Store; readonl
   const caps = { maxClaims: wholeOf(env, RUNNER_MAX_CLAIMS_ENV, RUNNER_MAX_CLAIMS_DEFAULT, 1, 100_000), maxLive: wholeOf(env, RUNNER_MAX_LIVE_ENV, RUNNER_MAX_LIVE_DEFAULT, 1, 100_000) };
   const leaseMs = wholeOf(env, RUNNER_REMOTE_LEASE_ENV, RUNNER_REMOTE_LEASE_DEFAULT_MS, 10_000, 600_000);
   const known = options.storeKind === "postgres" ? migrationsIn().at(-1)!.version : SCHEMA_VERSION;
-  const api = await startRunnerApi({ store: options.store, caps, leaseMs, log: options.log, schema: { kind: options.storeKind, known }, sources, keyHashes, tls, port, ...(options.host ? { host: options.host } : {}), ...(options.opens ? { opens: options.opens } : {}) });
+  const api = await startRunnerApi({ store: options.store, caps, leaseMs, log: options.log, schema: { kind: options.storeKind, known }, sources, keyHashes, tls, port, ...(options.host ? { host: options.host } : {}), ...(options.opens ? { opens: options.opens } : {}), ...(options.proxies ? { proxies: options.proxies } : {}) });
   options.log(`runner API on port ${api.port} (TLS, key pin ${api.pin}), for ${sources.entries.join(", ")}: ${keyHashes.length} runner key${keyHashes.length === 1 ? "" : "s"}, at most ${caps.maxClaims} claims a runner and ${caps.maxLive} live runners a key, claims leased ${leaseMs} ms`);
   return api;
 }

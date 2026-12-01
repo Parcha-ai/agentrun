@@ -87,6 +87,12 @@ export async function startRemoteRunner(options: RemoteRunnerOptions): Promise<R
       createLoop: options.loopOf ? options.loopOf(port) : options.createLoop!,
       name: options.name,
       presence,
+      // Each end's census made by the server (runner-api/archil.ts censusOf), which holds the seal key and the Archil key
+      // the run's files are read with; a run this runner no longer holds has none, and its end writes "unscanned".
+      census: async (runId: string) => {
+        const claim = port.claimOf(runId);
+        return claim ? ((await port.callClaim(claim, "/census", {}, "census", false)) as Awaited<ReturnType<NonNullable<Parameters<typeof startRunner>[0]["census"]>>>) : undefined;
+      },
       // The server's lease, renewed a third of the way in and given up a sixth before its end when it is shorter than the
       // store's own (a test's): the defaults otherwise.
       leaseMs: hello.leaseMs,
