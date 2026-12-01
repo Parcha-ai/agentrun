@@ -267,6 +267,9 @@ interface TurnOutcome {
   capCut?: CapCut;
 }
 
+/** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn). */
+const hostFailedEnd = (said: string): TurnOutcome => ({ status: 'failed', error: `codex-code-mode-host did not run the model's script: ${said}`.slice(0, 500) });
+
 interface ActiveTurn {
   id?: string;
   /** The provider cut the turn's answer at its output limit (the model proxy read it before Codex had it). */
@@ -997,7 +1000,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
         // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
-        if (t.hostFailed !== undefined) return { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${t.hostFailed}`.slice(0, 500) };
+        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed);
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';
@@ -1097,7 +1100,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
           const last = summary.lastAgentMessage;
           const said = note.turn.entries.some((e) => e.data.type === 'message' && e.data.role === 'assistant' && e.data.text === last);
           if (last && !said) journal.message({ type: 'message', role: 'assistant', text: last });
-          await endTurn({ status: 'completed' });
+          // A script of the turn the code-mode host did not run: Codex ended it completed before the interrupt reached it, and the
+          // crash took the failed end the live turn was given. It ends failed here as it did there.
+          const unrun = await code.unrunInLastTurn(lines);
+          await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun));
         } else {
           let text = note.text;
           if (owed.length) {

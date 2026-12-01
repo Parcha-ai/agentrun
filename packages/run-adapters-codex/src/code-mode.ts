@@ -18,7 +18,7 @@ import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySys
 // cycle with harness.ts: read repairOutput only inside functions, never at module top level (pinned by "code mode and the harness
 // load in either order and the repair reads repairOutput"). A host loads harness.js first, so at that point none of its const bindings is set.
 import { repairOutput } from "./harness.js";
-import { type RolloutSummary, summarizeRollout } from "./rollout.js";
+import { parseLine, type RolloutSummary, summarizeRollout } from "./rollout.js";
 import { callKey, completedNested, execRecovery, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
 
 /** The stream that ties each nested call to the `exec` it ran under: `{ callId, exec, since }` (`since`: the turn it ran in), written before the call runs. */
@@ -548,6 +548,24 @@ export function codeMode(deps: CodeModeDeps) {
         await deps.guard(journal.flush());
       }
       return recoveryUserTurn(owed.map((s) => s.text ?? ""), note.pending.map((s) => s.text ?? ""));
+    },
+
+    /** After a crash, in a turn Codex ended completed: what is said of the first `exec` of its last Codex turn that Codex answered
+     *  with no script status (as hostFailed says it live), if one is there and no recovery answered it (RECOVERED_END_STREAM: that
+     *  answer is the adapter's, with no header of its own). Codex can end its turn completed before the harness's interrupt
+     *  reaches it, and its end line is in the log before the turn's failed end is written: a crash between the two must not
+     *  leave the recovery to end completed a turn whose script the host never ran. */
+    async unrunInLastTurn(lines: readonly string[]): Promise<string | undefined> {
+      const answered = new Set((await journal.read<{ exec: string }>(RECOVERED_END_STREAM)).map((r) => r.data.exec));
+      const read = new Scripts();
+      let unrun: string | undefined;
+      for (const line of lines) {
+        const l = parseLine(line);
+        if (l?.type === "event_msg" && l.payload?.type === "task_started") unrun = undefined;
+        const said = read.note(line);
+        if (unrun === undefined && said?.kind === "finished" && said.unrun !== undefined && !answered.has(said.exec)) unrun = `Codex answered it with no script status: ${said.unrun}`;
+      }
+      return unrun;
     },
 
     /** A turn ended: the calls answered from the log were for it alone. */
