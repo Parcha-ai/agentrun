@@ -10,7 +10,7 @@
 // runner and writes down the pipe it read its secrets from. Fake canaries only.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -198,8 +198,19 @@ function exposed(run) {
   return found;
 }
 
-/** Directories only root may write, from / down: the PATH an unreadable sh's launcher takes. */
-const ROOTS = "/usr/local/bin:/usr/bin:/bin";
+/** The PATH an unreadable sh's launcher takes: those of root's directories this user can't write, nor any directory
+ *  above one (a CI runner's user may write /usr/local/bin). */
+const ROOTS = ["/usr/local/bin", "/usr/bin", "/bin"]
+  .filter((dir) => {
+    for (let at = dir; ; at = dirname(at)) {
+      try {
+        accessSync(at, constants.W_OK);
+        return false;
+      } catch {}
+      if (at === "/") return true;
+    }
+  })
+  .join(delimiter);
 const pairs = (secrets) => Object.entries(secrets).map(([name, value]) => `${name}=${value}\0`).sort().join("");
 const sorted = (bytes) => bytes.split("\0").filter(Boolean).map((pair) => `${pair}\0`).sort().join("");
 

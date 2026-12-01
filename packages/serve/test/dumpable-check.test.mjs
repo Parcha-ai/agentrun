@@ -60,8 +60,9 @@ test("the exec window's check reads a canary from a readable chain's environment
   const piped = spawnSync(process.execPath, [WINDOW, "1", "--", "/usr/bin/env", "-i", "/bin/sh", "-c", "sleep 0.2; { printf not-a-secret-canary-x; sleep 0.5; } | { sleep 0.5; cat >/dev/null; }"], { encoding: "utf8" });
   assert.equal(piped.status, 1, `${piped.stdout}${piped.stderr}`);
   assert.match(piped.stderr, /a canary read from (sh|sleep|cat): fd \d, a pipe it holds/);
-  // A FIFO by its name: the chain writes the canary into one it made in its TMPDIR, once a reader has opened it.
-  const named = spawnSync(process.execPath, [WINDOW, "1", "--", "/bin/sh", "-c", `d=$(mktemp -d -p "${"$"}{TMPDIR:?}"); mkfifo "$d/f"; printf not-a-secret-canary-x >"$d/f"`], { encoding: "utf8" });
+  // A FIFO by its name: the chain writes the canary into one it made in its TMPDIR, once a reader has opened it. No
+  // $(mktemp -d): the check reads the pipe of a command substitution too, and could take the directory's name from it.
+  const named = spawnSync(process.execPath, [WINDOW, "1", "--", "/bin/sh", "-c", 'd="${TMPDIR:?}/tmp.fifo"; mkdir "$d"; mkfifo "$d/f"; printf not-a-secret-canary-x >"$d/f"'], { encoding: "utf8" });
   assert.equal(named.status, 1, `${named.stdout}${named.stderr}`);
   assert.match(named.stderr, /^exec window check: FAIL try 1: a canary read from tmp\.\w+\/f in its TMPDIR: a FIFO opened by its name$/m);
 });
