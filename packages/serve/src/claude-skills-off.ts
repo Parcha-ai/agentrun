@@ -7,6 +7,7 @@
 // current (422), its run's start (409), and its run's claim (before the run's skills are laid or its CLI starts). On a
 // server that serves its owner alone, nothing changes. This is the one place that decides it and words it; every entry
 // asks it.
+import { builtinHarness, harnessOf } from "./harness-table.js";
 import { servesOthers, type ServesOthersFacts } from "./serves-others.js";
 
 /** The harness this module is about. */
@@ -26,14 +27,32 @@ export function skillsCarried(body: { readonly skills?: unknown } | undefined, f
   return Math.max(count(body?.skills), count(files));
 }
 
-/** Whether the CLI of a `harness` run is handed no skill on the server `facts` describe: claude-agent on one that serves
- *  others. */
-export async function claudeSkillsOff(harness: string | undefined, facts: ServesOthersFacts): Promise<boolean> {
-  return harness === CLAUDE_AGENT && (await servesOthers(facts));
+/** Whether `harness` runs on claude-agent's adapter, read off its entry in `env`'s table, never its id alone: a harness
+ *  module or a test's table is handed the built-in entries (harness-table.ts entriesOf), so it can add another id that
+ *  spreads claude-agent's entry, with the same facts and adapter. */
+export function onClaudeAgent(harness: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  if (harness === CLAUDE_AGENT) return true;
+  const claude = builtinHarness(CLAUDE_AGENT);
+  const entry = harnessOf(env, harness);
+  return entry !== undefined && (entry.facts?.id === CLAUDE_AGENT || (claude?.adapter !== undefined && entry.adapter === claude.adapter));
+}
+
+/** Whether the CLI of a `harness` run is handed no skill on the server `facts` describe: claude-agent, or an id on its
+ *  adapter in `env`'s table (onClaudeAgent), on one that serves others. */
+export async function claudeSkillsOff(harness: string | undefined, facts: ServesOthersFacts, env: NodeJS.ProcessEnv): Promise<boolean> {
+  return onClaudeAgent(harness, env) && (await servesOthers(facts));
+}
+
+/** Whether claude-agent hands a skill the arguments the model's Skill call gives it (its `$ARGUMENTS`) on the server `facts`
+ *  describe: only on one that serves its owner alone. The CLI reads any `@path` in those arguments from the host's disk, so
+ *  elsewhere (a server that serves others, a runner apart from its server that can't prove what its server serves) the
+ *  model's arguments are dropped and a skill loads by its name alone. */
+export async function claudeSkillArgs(facts: ServesOthersFacts): Promise<boolean> {
+  return !(await servesOthers(facts));
 }
 
 /** Why a `harness` agent carrying `carried` skills does not run on the server `facts` describe, in words: CLAUDE_SKILLS_OFF
  *  for claude-agent with skills on a server that serves others; undefined otherwise. */
-export async function claudeSkillsRefusal(harness: string | undefined, carried: number, facts: ServesOthersFacts): Promise<string | undefined> {
-  return carried > 0 && (await claudeSkillsOff(harness, facts)) ? CLAUDE_SKILLS_OFF : undefined;
+export async function claudeSkillsRefusal(harness: string | undefined, carried: number, facts: ServesOthersFacts, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  return carried > 0 && (await claudeSkillsOff(harness, facts, env)) ? CLAUDE_SKILLS_OFF : undefined;
 }

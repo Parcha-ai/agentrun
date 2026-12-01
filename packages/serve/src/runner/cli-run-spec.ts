@@ -72,7 +72,7 @@ import { decisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
 import { entriesOf } from "./loop.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
-import { CLAUDE_SKILLS_OFF, claudeSkillsOff, KNOWS_NOTHING, skillsCarried } from "../claude-skills-off.js";
+import { CLAUDE_SKILLS_OFF, claudeSkillArgs, claudeSkillsOff, KNOWS_NOTHING, skillsCarried } from "../claude-skills-off.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
@@ -347,7 +347,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // claude-agent on a server that serves others, or on a runner that can't prove it doesn't (claude-skills-off.ts): its CLI
   // is handed no skill, and a run whose agent carries skills of its own is refused here, before anything of the run is
   // laid, an agent saved before the rule and a run queued before it included.
-  const skillsOff = await claudeSkillsOff(launch.harness ?? body.harness, deps.serverFacts?.() ?? KNOWS_NOTHING);
+  const skillsOff = await claudeSkillsOff(launch.harness ?? body.harness, deps.serverFacts?.() ?? KNOWS_NOTHING, deps.env);
+  // claude-agent hands a skill the model's Skill arguments only where its server serves its owner alone (the same facts):
+  // a runner apart from its server that can't prove it, and a server that serves others, drop them.
+  const skillArgs = await claudeSkillArgs(deps.serverFacts?.() ?? KNOWS_NOTHING);
   if (skillsOff && skillsCarried(body, revisionRow.skills) > 0) throw new ClaimRefused(CLAUDE_SKILLS_OFF);
   const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
   const movedProject = await verifyPlacedProject(deps.store, runRow, revisionRow, launch, sourceOptions);
@@ -633,7 +636,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A run's own process reads no trigger's row: its runner answers the zone (held.ts runZone).
   const seam = deps.sealKey ? undefined : runnerSeam();
   const zone = seam ? await seam.runZone() : await runZone(deps.store, launch.inputOrigin);
-  const built =await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(now ? { now: () => now } : {}) });
+  const built =await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}) });
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
   // the CLI's own error names the harness first, as main words it (harness-app.ts: `<harness>: <error>`), so the run's
