@@ -8,7 +8,8 @@
 //   - Money: /usage by every group it takes (none is a label), /stats, and a run's spend as the cap reads it are
 //     deep-equal before and after. Its metrics keep figures and names alone; its kept learning row is a link alone.
 //   - A message or a grade sent while its DELETE runs waits for it and is 410 purged.
-//   - Reads: every route of it 410 purged, with its tombstone; its DELETE 204 again; an unknown run 404.
+//   - Reads: every route of it 410 purged, with its tombstone, but its usage (run-purge-usage.test.mjs); its DELETE 204
+//     again; an unknown run 404.
 //   - Live (queued, running, waiting on a person, or held by a runner): 409 run_not_final, nothing purged. A run that
 //     ended and takes a follow-up (it reads idle), or that a person stopped, is not live.
 //   - Who: the owner's session or the API token; no credential 401; a console session that is no owner's 403.
@@ -202,7 +203,20 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
   const metrics = JSON.parse(stored);
   assert.equal(typeof metrics.requests, "number", `its figures are kept: ${stored}`);
   const CODES = new Set(["effort", "costBasis", "purged.spend.basis", "purged.learning.state", "purged.learning.reason"]);
-  for (const [at, text] of stringsIn(metrics)) assert.ok(CODES.has(at) && /^[\w-]+$/.test(text), `a string in its metrics that is no name or code: ${at} = ${JSON.stringify(text)}`);
+  // Its kept usage (GET /runs/{run_id}/usage as it read at the purge, runusage/8): codes, times, and the names and vendor
+  // ids a usage line or record carries, each a single token (no spaces, so no sentence of the run's).
+  const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+  const NAME = /^[\w.:/@+-]{1,200}$/;
+  const usageField = (at) => /^purged\.usage\.(currency|reason|lines\[\]\.(meter|unit|basis|absorbed|resource)|browser_sessions\[\]\.(release_reason|provider_record_status))$/.test(at) ? /^[\w-]+$/
+    : /^purged\.usage\.(ended_at|lines\[\]\.measured_to|browser_sessions\[\]\.(started_at|ended_at|provider_record\.(started_at|ended_at))|computer_intervals\[\]\.(started_at|ended_at))$/.test(at) ? TIME
+    : /^purged\.usage\.(lines\[\]\.(model|provider|charged_by|gpu_type)|browser_sessions\[\]\.(provider|tag|provider_session_id)|computer_intervals\[\]\.(provider|provider_id|kind|gpu\.type))$/.test(at) ? NAME
+    : undefined;
+  const keptUsage = stringsIn(metrics).filter(([at]) => at.startsWith("purged.usage."));
+  assert.ok(keptUsage.some(([at]) => at === "purged.usage.lines[].meter"), `its usage lines are kept: ${stored}`);
+  for (const [at, text] of stringsIn(metrics)) {
+    const shape = usageField(at) ?? (CODES.has(at) ? /^[\w-]+$/ : undefined);
+    assert.ok(shape?.test(text), `a string in its metrics that is no name or code: ${at} = ${JSON.stringify(text)}`);
+  }
   for (const words of ["What the grader said", "What the loop read", "another-run", "example.com/read"]) assert.deepEqual(mentions(data, words), [], `${words}: gone from its metrics`);
   assert.ok(outcome === null || ["completed", "escalated", "stopped", "cancelled"].includes(outcome), `its outcome is a code: ${outcome}`);
   assert.ok(!existsSync(dirname(runFolder(data, "calc", gone))), "its folder is gone");

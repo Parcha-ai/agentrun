@@ -119,7 +119,7 @@ import { createLister } from "./run-listing.js";
 import { HELD_WAITS } from "./runner/journal-kinds.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
-import { servedRunUsage } from "./run-usage.js";
+import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
@@ -3738,8 +3738,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetSdkCopies(store, agentId, runId);
       await notYetWith(() => forgetLegacyRunLearning(data, agentId, runId, store), ["unavailable"], "The agent's old learning folder keeps the run's text until the DELETE is sent again.");
     },
-    // /usage's meters and a live read's spend, from its journal, as they read now (store-reads/cap.ts), and how its
-    // learning ended as /stats counts it (its state and reason alone).
+    // /usage's meters and a live read's spend, from its journal, as they read now (store-reads/cap.ts), how its
+    // learning ended as /stats counts it (its state and reason alone), and its GET /runs/{run_id}/usage answer as served
+    // now (run-usage.ts keptRunUsage), which that route answers once the run is purged: a billing record outlives the run.
     kept: async (runId) => {
       const spend = await spendOverStore(store, runId, ctx);
       const learning = await runLearningEnd(store, runId);
@@ -3747,6 +3748,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         meters: await metersOverStore(store, runId, ctx),
         spend: { usd: spend.usd, ...(spend.basis === undefined ? {} : { basis: spend.basis }) },
         learning: learning ? { state: learning.state, reason: learning.reason } : null,
+        usage: await keptRunUsage({ serverSecrets, signIns, sealKey }, store, runId),
       };
     },
     turnOver: async (runId) => {
@@ -6059,11 +6061,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (found.pattern.source.startsWith("^\\/triggers\\/([^/]+)") && (await triggerOutOfScope(id))) throw new ApiError("not_found", `no trigger ${id}`);
     }
     // A purged run or agent (DELETE /runs/{id}, /agents/{id}): every route of it but its DELETE answers 410 purged, with
-    // its tombstone in the details.
+    // its tombstone in the details. A purged run's usage is the one read kept: the answer its purge kept, with `purged`
+    // and when (run-usage.ts purgedRunUsage); 410 too when it kept none (a withheld run, a tombstone from before it).
     if (id && ID.test(id)) {
       if (found.name !== "deleteRun" && found.pattern.source.startsWith("^\\/runs\\/([^/]+)")) {
         const row = await store.runs.get(id);
-        if (row && row.purgedAt !== null) throw purgedRun(row);
+        if (row && row.purgedAt !== null) {
+          const usage = found.name === "getRunUsage" ? purgedRunUsage(row) : undefined;
+          if (usage) return send(res, 200, usage);
+          throw purgedRun(row);
+        }
       }
       if (found.name !== "deleteAgent" && found.pattern.source.startsWith("^\\/agents\\/([^/]+)")) {
         const agent = await store.agents.get(id);
