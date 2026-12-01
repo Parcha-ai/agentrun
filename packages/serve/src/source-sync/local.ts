@@ -6,7 +6,8 @@ import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { getAgent } from "../agents-store.js";
 import type { CliConnection } from "../cli-learning/connections.js";
-import { servesOthersWhy } from "../env-switch.js";
+import { servesOthersRefusal } from "../serves-others-refusal.js";
+import type { ServesOthersFacts } from "../serves-others.js";
 import { ApiError } from "../errors.js";
 import { nativeOf } from "../native/binding.js";
 import { selectedNative } from "../native/connection.js";
@@ -69,17 +70,18 @@ export interface LocalSourcesOptions {
   readonly selected?: typeof selectedNative;
   readonly export?: typeof exportSourceSnapshot;
   readonly secrets?: () => readonly string[];
-  /** The server process's environment, read at each capture (servesOthersWhy); absent: process.env. Not `env`, the
+  /** What the server knows of whom it serves, its environment with it (server.ts serverFacts), read at each capture
+   *  (servesOthersRefusal); absent, the process knows nothing of its server and refuses every capture. Not `env`, the
    *  environment the source's CLI is run with, which carries none of AgentRun's settings (nativeEnvironment). */
-  readonly serverEnv?: () => NodeJS.ProcessEnv;
+  readonly serverFacts?: () => ServesOthersFacts;
 }
 export class LocalSources {
   constructor(readonly store: Store, readonly options: LocalSourcesOptions = {}) {}
 
   private async capture(agentId: string, row?: LocalRecord, freshConsent = false) {
-    // A local source is read on this host as the server's user: only where the server serves no one else.
-    const servesOthers = servesOthersWhy(this.options.serverEnv?.() ?? process.env);
-    if (servesOthers !== undefined) throw denied(`${LOCAL_SOURCE_SERVES_OTHERS} This server's environment says it serves others: ${servesOthers}.`);
+    // A local source is read on this host as the server's user: only where the server can show it serves no one else.
+    const servesOthers = await servesOthersRefusal(this.options.serverFacts);
+    if (servesOthers !== undefined) throw denied(`${LOCAL_SOURCE_SERVES_OTHERS} ${servesOthers.byEnv ? "This server's environment says it serves others" : "This server can't show that it serves no one else"}: ${servesOthers.why}.`);
     const entry = await getAgent(this.store, agentId);
     if (!entry?.revision || entry.agent.archivedAt || entry.agent.purgedAt || entry.agent.externalRef) throw denied();
     const moved = sourceSyncOf(entry.revision.body), source = await this.store.settings.get(sourceKey(agentId)) as SourceRecord | undefined;

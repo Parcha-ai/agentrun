@@ -41,8 +41,8 @@ export const PUBLIC_URL_ENVS = ["AGENTRUN_PUBLIC_URL", "RENDER_EXTERNAL_URL"] as
 
 /** Why `env` says its server serves others, in words that name the variable: API-only (AGENTRUN_API_ONLY on), or
  *  reached at a public URL (PUBLIC_URL_ENVS); undefined when it says neither. Read where the person's own machine is
- *  reached as the server's user (a local native run at its claim, a local source's capture), in the process that does
- *  it, whatever the run's start or a route checked. An API-only value that is neither on nor off reads as on. */
+ *  reached as the server's user (a local native run at its claim, a local source's capture), to word the refusal the
+ *  shared rule decides (serves-others-refusal.ts). An API-only value that is neither on nor off reads as on. */
 export function servesOthersWhy(env: NodeJS.ProcessEnv): string | undefined {
   try {
     if (switchFrom(API_ONLY_ENV, env)) return `${API_ONLY_ENV} is on`;
@@ -52,9 +52,6 @@ export function servesOthersWhy(env: NodeJS.ProcessEnv): string | undefined {
   const named = PUBLIC_URL_ENVS.find((name) => (env[name]?.trim() ?? "") !== "");
   return named ? `${named} is set` : undefined;
 }
-
-/** Whether `env` says its server serves others (servesOthersWhy). */
-export const servesOthersByEnv = (env: NodeJS.ProcessEnv): boolean => servesOthersWhy(env) !== undefined;
 
 /** Whether Jev is off for the web tools under `env`: AGENTRUN_WEB_JEV_OFF on. The CLI refuses any other value at start;
  *  one met later (a runner's claim) reads as off, so a typo never turns Jev on. */

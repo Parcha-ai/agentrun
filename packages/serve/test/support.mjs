@@ -60,6 +60,11 @@ process.env.AGENTRUN_SERVE_FAUX_NO_OLLAMA = "1";
 /** The secret writes (secret-writes.ts registers them on the server) the client sends from the owner's session, as the
  *  console does: the token can't make one. A plane's tests add theirs with secretWritePath, and need no client of their
  *  own. A path here is matched under /v2, its query left off. */
+/** What a self-hosted server on loopback, with one token and no public URL, tells the runner beside it of whom it serves
+ *  (server.ts serverFacts): it serves its owner alone. A test of a local native run that builds its runner by hand gives
+ *  it these; a runner told nothing of its server refuses the run (serves-others-refusal.ts). */
+export const SELF_HOST_FACTS = () => ({ apiOnly: false, host: "127.0.0.1", tokens: 1 });
+
 export const SECRET_WRITE_PATHS = [
   { methods: ["PUT", "DELETE"], path: /^\/settings\/tool-keys\/[^/]+$/ },
   { methods: ["POST"], path: /^\/triggers$/ },

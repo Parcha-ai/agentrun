@@ -2,7 +2,7 @@ import { RemoteConnectors, checkedPrepared, openRemoteSession, remoteResult } fr
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { nativeEnvironment } from "../native/environment.js";
-import { servesOthersWhy } from "../env-switch.js";
+import { servesOthersRefusal } from "../serves-others-refusal.js";
 // A native job participates in the existing claim/journal/end-of-run contract. Native side effects are never replayed
 // after an uncertain send. The original directory/configuration is untouched; pinned saved instructions and learned context are additive.
 import { createHash } from 'node:crypto';
@@ -36,12 +36,13 @@ import { runnerSecrets, mustHold } from './redact.js';
 import { secretRedactor } from './redact.js';
 import type { AdapterSpecDeps } from './adapter-run-spec.js';
 
-/** A local native run claimed by a runner whose environment says its server serves others (servesOthersWhy): the
- *  run-start check's words (server.ts), as this refusal holds the same rule at the claim; the claim's refusal then names
- *  the variable that says so (nativeLocalServesOthers). */
+/** A local native run claimed by a runner that can't show its server serves no one else (servesOthersRefusal, the shared
+ *  rule on what the runner knows of its server): the run-start check's words (server.ts), as this refusal holds the same
+ *  rule at the claim; the claim's refusal then says why (nativeLocalServesOthers). */
 export const NATIVE_LOCAL_SERVES_OTHERS='Native connections run only on an AgentRun server bound to loopback on the source machine, without a public URL.';
-/** The claim's refusal: the run-start check's words, then why this runner's environment says its server serves others. */
-export const nativeLocalServesOthers=(why:string):string=>`${NATIVE_LOCAL_SERVES_OTHERS} This runner's environment says its server serves others: ${why}.`;
+/** The claim's refusal: the run-start check's words, then why: the variable, where the runner's environment says its server
+ *  serves others; else why it can't show that its server serves no one else. */
+export const nativeLocalServesOthers=({byEnv,why}:{byEnv:boolean;why:string}):string=>`${NATIVE_LOCAL_SERVES_OTHERS} ${byEnv?"This runner's environment says its server serves others":"This runner can't show that its server serves no one else"}: ${why}.`;
 const ROOT=ROOT_CONVERSATION_ID;
 const MARK='agentrun.native';
 const pendingProjects=new Set<string>();
@@ -159,9 +160,10 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     // Recheck current binding to make disconnect win over queued starts and to reject another machine's claims.
     const current=await host.store.agents.revision((await host.store.agents.get(agentId))?.currentRevision??'');
     const binding=nativeOf(current?.body);if(!binding)throw new Error('The native binding was removed.');
-    // A local connection runs its CLI here as the server's user: never on a runner whose environment says the server
-    // serves others, whatever the run's start checked. Before the CLI is launched or a session opened.
-    const servesOthers=binding.remote?undefined:servesOthersWhy(host.env??process.env);
+    // A local connection runs its CLI here as the server's user: only on a runner that can show its server serves no one
+    // else (the shared rule on its server's facts; told nothing, it is apart and refuses), whatever the run's start
+    // checked. Before the CLI is launched or a session opened.
+    const servesOthers=binding.remote?undefined:await servesOthersRefusal(host.serverFacts,host.env??process.env);
     if(servesOthers!==undefined)throw new Error(nativeLocalServesOthers(servesOthers));
     const broker=binding.remote?new RemoteConnectors(host.store):undefined;
     const prepared=broker?checkedPrepared(binding,await broker.request(binding,'prepare',{}, {signal,timeoutMs:30_000})):undefined;
