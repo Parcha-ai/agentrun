@@ -61,13 +61,18 @@ const until = async (done, what, ms = 60_000) => {
 /** Whether `done` holds within `ms`: a bounded wait that never throws, so the assertions after it say what was missed. */
 const within = (done, ms) => until(done, "", ms).then(() => true, () => false);
 
+/** How far the test moves the meter's clock at a time while the command runs (as runner-compute-priced passes it). */
+const CLOCK_STEP_MS = 1_000;
+
 /** The meter's clock and its stretches, the test's: `pass(ms)` moves the clock on and runs each tick that falls due, at
- *  its own moment (a stretch cut to its budget's room ticks where it ends). */
+ *  its own moment (a stretch cut to its budget's room ticks where it ends). `ticked`: the moment of the last tick run. */
 function testClock() {
   let at = Date.now();
+  let ticked = at;
   const ticks = new Set();
   return {
     now: () => at,
+    ticked: () => ticked,
     every: (tick, ms) => {
       const one = { tick, ms, due: at + ms };
       ticks.add(one);
@@ -80,6 +85,7 @@ function testClock() {
         if (!next) break;
         at = Math.max(at, next.due);
         next.due += Math.max(1, next.ms);
+        ticked = at;
         next.tick();
       }
       at = to;
@@ -187,12 +193,15 @@ async function longCommandRun(t, { restMs = 30_000 } = {}) {
   // A second at a time, as runner-compute-priced passes it: a stretch cut to its budget's room ticks where it ends, so the
   // clock never runs past a tick before its booking and its next hold land. At most the command's 10 minutes.
   let passed = 0;
-  await within(async () => paused.length > 0 || passed >= COMMAND_MS || (clock.pass(1_000), (passed += 1_000), false), 60_000);
+  await within(async () => paused.length > 0 || passed >= COMMAND_MS || (clock.pass(CLOCK_STEP_MS), (passed += CLOCK_STEP_MS), false), 60_000);
+  // The pause's latency on the meter's clock: from the tick its hold was refused at to the step the pause landed in,
+  // after which the clock stands still. The desktop ran that long past its allowance (pause to stop).
+  const pauseMs = clock.now() - clock.ticked();
   await within(async () => {
     const now = await server.runs.get(RUN);
     return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null;
   }, restMs);
-  return { server, store, vendor, paused, row: await server.runs.get(RUN), interval: await interval() };
+  return { server, store, vendor, paused, pauseMs, row: await server.runs.get(RUN), interval: await interval() };
 }
 
 /** What the run's journal booked of the desktop's time, in USD: its compute steps' settled charges (no hold-only step). */
@@ -204,7 +213,7 @@ async function bookedComputeUsd(server, row) {
 }
 
 test("a 10-minute shell command on a $1 Daytona allowance stops within one tick of $1, with no kept row: the refused stretch cuts the command and parks the run for money, its desktop deleted", { timeout: 120_000 }, async (t) => {
-  const { server, vendor, paused, row, interval } = await longCommandRun(t);
+  const { server, vendor, paused, pauseMs, row, interval } = await longCommandRun(t);
   assert.equal(paused.length, 1, `the allowance refused the next stretch once: ${JSON.stringify(paused)}`);
   assert.equal(paused[0].code, "spend_cap_reached");
   // Within the one tick that was refused: the command cut, and the run parked, with no more of the meter's clock passing.
@@ -216,9 +225,11 @@ test("a 10-minute shell command on a $1 Daytona allowance stops within one tick 
   assert.deepEqual(vendor.released.filter(([, how]) => how === "delete").map(([id]) => id), ["sb1"], `the desktop deleted at the park: ${JSON.stringify(vendor.released)}`);
   assert.equal(vendor.held.size, 0, "Daytona holds none of the run's desktops");
   // What it ran is booked, within one tick of the allowance's $1: its last stretch cut to end at $1, where it was
-  // refused. The test's clock passes a second at a time while that refusal lands, and each such second the desktop ran
-  // is owed and booked at its stop: a few seconds past $1 at most, never another stretch.
+  // refused. The clock passes CLOCK_STEP_MS at a time while that refusal lands (pauseMs), and the desktop's time over
+  // those steps is owed and booked at its stop: at most RATE × pauseMs past $1, the pause-to-stop term (R × P) of
+  // #4419's overshoot table, and the pause lands well within a stretch.
+  assert.ok(pauseMs >= 0 && pauseMs < STRETCH_MS, `the pause landed within a stretch of its refused tick: ${pauseMs} ms`);
   const usd = await bookedComputeUsd(server, row);
-  assert.ok(usd <= 1 + 5 * RATE + 1e-9 && usd >= 1 - RATE * (STRETCH_MS / 1000) - 1e-9, `booked within one tick of $1: ${usd}`);
+  assert.ok(usd <= 1 + RATE * (pauseMs / 1000) + 1e-9 && usd >= 1 - RATE * (STRETCH_MS / 1000) - 1e-9, `booked within one tick of $1, plus ${pauseMs} ms owed: ${usd}`);
   assert.ok(interval?.bookedMs >= STRETCH_MS && interval.bookedMs < COMMAND_MS, `the desktop's time booked up to the cut, never the command's 10 minutes: ${interval?.bookedMs} ms`);
 });
