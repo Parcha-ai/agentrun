@@ -681,6 +681,85 @@ jobs:
           node scripts/stranger.mjs "${{ matrix.spec }}" | tee "$RUNNER_TEMP/stranger.out"
           if grep -q 'no-key path missing' "$RUNNER_TEMP/stranger.out"; then echo "::notice title=${{ matrix.spec }}::$(cat "$RUNNER_TEMP/stranger.out")"; fi
 
+  host-isolation:
+    # Each harness at its pinned version, run through serve's real server and runner against a scripted model on loopback,
+    # with hostile files planted in its working directory, every ancestor of it up to "/", its HOME and XDG folders, the
+    # run's own skills and a moved project, and the run driven through a follow-up, a crash takeover and a clean restart
+    # (packages/serve/test/host-isolation/engine.mjs). The test process runs under strace; its oracles judge every process
+    # started (a declared binary, from no folder a run can write), every environment (the declared names, no canary),
+    # every model request (no canary, no planted text the harness added) and the marker folder (no plant ran). What each
+    # harness may start is data beside its pin (host-isolation.json); host-isolation-registry.test.mjs, in the test
+    # shards, fails a harness or pin with no leg here. Each leg then runs its positive control (the same pinned binary with
+    # its own loading on, which must fire the plants), judges the oracles' mutants from the control's trace, and runs the
+    # no-plants mutant, which must fail. Not in verify's needs while a leg is red on main.
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: [claude-agent, codex, opencode, pi, goose]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: pnpm
+      - run: npm install --global npm@11.21.0 --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-24.22.3
+          path: ${{ runner.temp }}/build
+      - name: The build job's output, for this tree and this Node
+        run: node scripts/ci-build-output.mjs unpack "$RUNNER_TEMP/build"
+      - name: Install strace
+        run: |
+          for try in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends strace; then break; fi
+            if [ "$try" = 3 ]; then echo "apt-get failed three times" >&2; exit 1; fi
+            sleep 10
+          done
+          strace -V | head -1
+      - name: The pinned Goose release, its digests checked against GOOSE_PIN
+        if: matrix.harness == 'goose'
+        shell: bash
+        run: |
+          pin=$(node --input-type=module -e 'const { GOOSE_PIN } = await import("./packages/run-adapters-acp/dist/pinned-binary.js"); const a = GOOSE_PIN.archives["linux-x86_64"]; console.log([a.url, a.sha256, a.binarySha256].join(" "))')
+          read -r url sha binsha <<< "$pin"
+          dir="$RUNNER_TEMP/goose"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/goose.tar.bz2" "$url"
+          echo "$sha  $dir/goose.tar.bz2" | sha256sum -c -
+          tar -xjf "$dir/goose.tar.bz2" -C "$dir"
+          echo "$binsha  $dir/goose" | sha256sum -c -
+          echo "AGENTRUN_TEST_GOOSE=$dir/goose" >> "$GITHUB_ENV"
+      - name: The run, its positive control, the oracles' mutants and the no-plants mutant
+        shell: bash
+        working-directory: packages/serve
+        env:
+          HOST_ISO_SYSTEM: '1'
+          HOST_ISO_ROOT: ${{ runner.temp }}
+          AGENTRUN_TELEMETRY: '0'
+        run: |
+          out="$RUNNER_TEMP/host-isolation"
+          mkdir -p "$out"
+          # The no-plants mutant first, before the system plants are written.
+          HOST_ISO_SYSTEM=0 HOST_ISO_MUTANT=no-plants node test/host-isolation/run.mjs ${{ matrix.harness }} --control --out "$out/no-plants" && noplants=0 || noplants=$?
+          node test/host-isolation/run.mjs ${{ matrix.harness }} --out "$out" && run=0 || run=$?
+          node test/host-isolation/run.mjs ${{ matrix.harness }} --control --out "$out" && control=0 || control=$?
+          node test/host-isolation/mutants.mjs ${{ matrix.harness }} --out "$out" | tee "$out/mutants.txt" && mutants=0 || mutants=$?
+          echo "run: $run, control: $control, mutants: $mutants, no-plants mutant: $noplants (must fail)"
+          test "$run" = 0 && test "$control" = 0 && test "$mutants" = 0 && test "$noplants" != 0
+      - name: Keep the traces, findings and model requests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-isolation-${{ matrix.harness }}
+          path: ${{ runner.temp }}/host-isolation
+          retention-days: 14
+
   macos-local-run:
     # The server on macOS: a run's folder swapped for a link reaches no host file. The binary job builds and runs the Bun binary on a Mac too.
     runs-on: macos-latest

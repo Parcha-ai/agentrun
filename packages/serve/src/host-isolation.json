@@ -1,0 +1,37 @@
+{
+  "runner": {
+    "why": "What serve's runner starts itself, whatever the harness: its probe of each pinned binary's version (so a run is refused on a binary that does not start) and of setpriv (adapters.ts noNewPrivsPrefix), and source-sync's inventory of a project's files and modes (source-sync/capture-project.ts inventory: a fixed find over the workspace through its own exec, PATH=/usr/bin:/bin, LANG and LC_ALL C; on a local workspace that is this host). Each on a scrubbed environment; none started from a run's folder.",
+    "exec": [
+      "claude --version",
+      "codex --version",
+      "opencode --version",
+      "goose --version",
+      "cursor-agent --version",
+      "setpriv --help",
+      "find"
+    ],
+    "env": [
+      "PATH",
+      "HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_STATE_HOME",
+      "OPENCODE_DISABLE_AUTOUPDATE",
+      "DISABLE_AUTOUPDATER",
+      "LANG",
+      "LC_ALL"
+    ]
+  },
+  "pi": {
+    "pin": {
+      "packages/serve/package.json#/dependencies/@earendil-works~1pi-coding-agent": "1.5.2",
+      "packages/serve/package.json#/dependencies/@earendil-works~1pi-agent-core": "1.5.2",
+      "packages/serve/package.json#/dependencies/@earendil-works~1pi-codemode": "1.5.2",
+      "packages/serve/package.json#/devDependencies/@pydantic~1monty": "1.6.0"
+    },
+    "why": "pi runs in the runner's own process: a run's tools are serve's, and pi starts nothing of its own.",
+    "exec": [],
+    "env": []
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "codex": {
+    "pin": {
+      "packages/run-adapters-codex/src/binary.ts#CODEX_VERSION": "0.164.0"
+    },
+    "why": "The run's Codex app-server under setpriv, on the allowlist the adapter builds (machine.ts INHERITED_ENV and harness.ts): its HOME, CODEX_HOME and XDG folders per epoch, git pinned to nothing (GIT_DIR, no global or system config, a ceiling), and the key of its own loopback model proxy.",
+    "exec": [
+      "setpriv",
+      "codex"
+    ],
+    "env": [
+      "PATH",
+      "HOME",
+      "TMPDIR",
+      "LANG",
+      "CODEX_HOME",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_STATE_HOME",
+      "NO_COLOR",
+      "GIT_CEILING_DIRECTORIES",
+      "GIT_CONFIG_GLOBAL",
+      "GIT_CONFIG_NOSYSTEM",
+      "GIT_DIR",
+      "HARNESS_CODEX_GATEWAY_KEY"
+    ]
+  }
+}

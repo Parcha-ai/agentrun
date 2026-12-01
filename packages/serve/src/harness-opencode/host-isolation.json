@@ -1,0 +1,25 @@
+{
+  "opencode": {
+    "pin": {
+      "packages/serve/src/harness-opencode/binary.ts#OPENCODE_VERSION": "1.19.5",
+      "packages/serve/package.json#/devDependencies/opencode-ai": "1.19.5"
+    },
+    "why": "The run's OpenCode server under setpriv, on the environment the adapter builds.",
+    "exec": [
+      "setpriv",
+      "opencode"
+    ],
+    "env": [
+      "PATH",
+      "HOME",
+      "TMPDIR",
+      "LANG",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_STATE_HOME",
+      "GIT_CEILING_DIRECTORIES",
+      "OPENCODE_*"
+    ]
+  }
+}

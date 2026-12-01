@@ -1,0 +1,5 @@
+---
+packages: repo
+kind: ci
+---
+CI runs a host-isolation check per harness at its pinned version (`host-isolation` job): serve's real server and runner, under strace, against a scripted model on loopback, with hostile config, skills, hooks and plugins planted in the harness's working directory, every folder above it, its HOME and a moved project, and the run taken through a follow-up, a crash takeover and a clean restart. A run fails on any binary started that its harness does not declare, any environment name outside its declared list, the runner's canary in any process or model request, or any planted file that ran. Each harness's declaration is `host-isolation.json` beside its pin, and `host-isolation-registry.test.mjs` fails a harness, bundled recipe or pin that has none. `host-isolation-codemode.test.mjs` probes code mode's three interpreters (QuickJS-WASI, the Monty worker, Codex's own code mode) for files, network, environment, /proc and subprocesses, each oracle held to fire by a plain `node` and `python3` control.

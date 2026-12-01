@@ -1,0 +1,90 @@
+{
+  "goose": {
+    "pin": {
+      "packages/run-adapters-acp/src/pinned-binary.ts#GOOSE_PIN.version": "1.59.2"
+    },
+    "why": "The run's Goose ACP server under setpriv, on the environment the ACP adapter builds; git held to its own folder (GIT_CEILING_DIRECTORIES, harness.ts), and its egress through serve's refusing proxy, loopback excepted (harness-egress.ts).",
+    "exec": [
+      "setpriv",
+      "goose"
+    ],
+    "env": [
+      "PATH",
+      "HOME",
+      "TMPDIR",
+      "LANG",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_STATE_HOME",
+      "GOOSE_*",
+      "ANTHROPIC_HOST",
+      "ANTHROPIC_API_KEY",
+      "GIT_CEILING_DIRECTORIES",
+      "HTTPS_PROXY",
+      "HTTP_PROXY",
+      "https_proxy",
+      "http_proxy",
+      "NO_PROXY",
+      "no_proxy"
+    ]
+  },
+  "cursor": {
+    "pin": {
+      "packages/run-adapters-acp/src/pinned-binary.ts#CURSOR_PIN.version": "2026.11.13-eacade1"
+    },
+    "why": "The run's Cursor CLI over ACP under setpriv. Its model is Cursor's own service on the owner's key, so no loopback model can drive it: its suite is skipped, saying so.",
+    "exec": [
+      "setpriv",
+      "cursor-agent"
+    ],
+    "env": [
+      "PATH",
+      "HOME",
+      "TMPDIR",
+      "LANG",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_STATE_HOME",
+      "CURSOR_API_KEY",
+      "GIT_CEILING_DIRECTORIES",
+      "HTTPS_PROXY",
+      "HTTP_PROXY",
+      "https_proxy",
+      "http_proxy",
+      "NO_PROXY",
+      "no_proxy"
+    ]
+  },
+  "antigravity": {
+    "pin": {
+      "packages/run-adapters-acp/recipes/bundled/antigravity.json#/release/version": "1.5.14"
+    },
+    "why": "The bundled recipe's agy CLI over ACP under setpriv. Its model is Google's service on the owner's key, so no loopback model can drive it: its suite is skipped, saying so.",
+    "exec": [
+      "setpriv",
+      "antigravity"
+    ],
+    "env": [
+      "PATH",
+      "HOME",
+      "TMPDIR",
+      "LANG",
+      "XDG_CONFIG_HOME",
+      "XDG_DATA_HOME",
+      "XDG_CACHE_HOME",
+      "XDG_STATE_HOME",
+      "AGY_CLI_DISABLE_AUTO_UPDATE",
+      "AGY_ACP_FORCE_FILE_STORAGE",
+      "GEMINI_API_KEY",
+      "GIT_CEILING_DIRECTORIES",
+      "HTTPS_PROXY",
+      "HTTP_PROXY",
+      "https_proxy",
+      "http_proxy",
+      "NO_PROXY",
+      "no_proxy"
+    ]
+  }
+}
