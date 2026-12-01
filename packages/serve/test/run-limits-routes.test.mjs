@@ -1,6 +1,7 @@
 // A run's budgets (`limits`) through the API: a run create (an agent's, and an inline one) and a trigger's target take
 // them, the run's launch keeps them beside its cap, the run read shows them as given, and PATCH /runs/{run_id} raises
-// them, never lowers them. This server enforces only the cap they add up to, and its capabilities say so.
+// them, never lowers them. This server enforces each provider's allowance and the cap; the split of the rest between
+// time_usd and other_usd is one pool it does not enforce, and its capabilities say so.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { launchOf } from "../dist/handed-values.js";
@@ -106,6 +107,15 @@ test("capabilities say this server enforces a run's per-provider allowances, and
   const { api } = await serve(t, { runner: false });
   const caps = (await api("GET", "/capabilities")).body;
   assert.deepEqual(caps.budgets, { limits: false, allowances: true });
+});
+
+test("the OpenAPI document's capabilities describe budgets.allowances as a required boolean", async (t) => {
+  const { api } = await serve(t, { runner: false });
+  const doc = (await api("GET", "/openapi.json")).body;
+  const budgets = doc.components.schemas.Capabilities.properties.budgets;
+  assert.deepEqual(budgets.required, ["limits", "allowances"]);
+  assert.equal(budgets.properties.allowances.type, "boolean");
+  assert.equal(budgets.properties.limits.type, "boolean");
 });
 
 /** A run of `id` under budgets of $0.05 in all, paused at that cap: its first request (least $0.1024) is refused. */

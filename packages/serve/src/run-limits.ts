@@ -3,8 +3,8 @@
 // target and a raise (PATCH /runs/{run_id}) carry them as `limits`; the run's launch keeps them beside its cap
 // (run-launch.ts), and its reads show them as given. This server enforces the cap and each allowance: a charge draws the
 // allowance of the provider that charges it first, then the run's pool (the cap minus every allowance, `time_usd` plus
-// `other_usd`), and one provider's allowance never pays another's. The pool's split between time and other is not
-// enforced (capabilities `budgets.allowances` true, `budgets.limits` false).
+// `other_usd`), and one provider's allowance never pays another's. The pool's split between time and other is kept and
+// shown, never enforced (capabilities `budgets.allowances` true, `budgets.limits` false).
 import type { InputIssue } from "./errors.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { isObject, type Json } from "./validate.js";
