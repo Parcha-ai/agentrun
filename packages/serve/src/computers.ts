@@ -9,7 +9,7 @@
 // fills. A run's claim is refused by the workspace's resolver (workspace/resolve-computer.ts resolveComputer).
 import { type ComputerProvider, connectOf, type GpuCapability, type HostCommand, imagesOf, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { BOX_ALLOW_ENV, boxAllowOf } from "./box-settings.js";
-import { KEY_TABLE, type KeyChoice, keyChoices, type KeyTable, type ProviderFactories, type ProviderSettings, providerOptions, settingOptions, testConnection } from "./computer-keys.js";
+import { KEY_TABLE, type KeyChoice, keyChoices, type KeyTable, type ProviderFactories, type ProviderSettings, providerOptions, settingOptions, testConnection, unsetSettingsWhy } from "./computer-keys.js";
 import { COMPUTER_KINDS, type ComputerKind, type ComputerSetting, kindSettings, recordOf, type RecordView } from "./computer-setting.js";
 import { inArchilMode } from "./archil-settings.js";
 import { daemonUp, type DockerDaemon, noDockerWords } from "./docker-daemon.js";
@@ -23,7 +23,7 @@ import { getSealedKey, putSealedKey, removeSealedKey } from "./server-keys.js";
 import type { PairedComputerRow, Store } from "./store/index.js";
 import type { PairedView } from "./computer-attach.js";
 import { dialApartWords, RUNNER_APART_WORDS, withPaired } from "./workspace/attached-computers.js";
-import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf } from "./workspace/resolve-computer.js";
+import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf, unmountedWhy } from "./workspace/resolve-computer.js";
 import { restartWith } from "./start-switches.js";
 
 // Every request to a computer's keys is a secret write (secret-writes.ts), whatever its body (a value, a null, an empty
@@ -173,7 +173,7 @@ export const COMPUTER_UNAVAILABLE = "computer_unavailable";
  *  folderKindOf): undefined when it can. A sandbox holds the run's folder: Mode 1 keeps it on this machine, which only a
  *  computer that binds a local folder (Docker) reaches; Mode 2 keeps it on the owner's disk, which a computer holds as an
  *  Archil mount where its provider takes one and Archil's image is here, else as a synced folder the runner keeps on the
- *  disk (never a local Docker bind). A desktop, phone or browser holds no folder unless its provider takes one, so either
+ *  disk (never a local Docker bind, nor a provider whose vendor mounts the disk itself, which serve makes no mount for). A desktop, phone or browser holds no folder unless its provider takes one, so either
  *  mode takes it. `provider` is as this server has it (resolve-computer.ts entryHere). In Mode 1, a provider that would
  *  hold the folder in Mode 2 is told how to get there: Archil on, in Settings → Workspace. */
 export function modeRefusal(kind: ComputerKind, provider: ProviderEntry, mode: FolderMode): string | undefined {
@@ -183,7 +183,7 @@ export function modeRefusal(kind: ComputerKind, provider: ProviderEntry, mode: F
     return `${provider.label} can't mount this server's run folders (they are on its own disk): ${archil}set this agent's computer to sandbox on Docker, or none (Settings → Computers)`;
   }
   if (mode === "disk" && folderKindOf(provider, 2) === undefined) {
-    const why = [provider.unmounted?.archil, provider.unmounted?.sync].filter((one) => one !== undefined).join("; ");
+    const why = unmountedWhy(provider);
     return `${provider.label} can't mount the owner's disk this server keeps run folders on${why ? ` (${why})` : ""}: set this agent's computer to a sandbox that mounts it, or none (Settings → Computers)`;
   }
   return undefined;
@@ -276,7 +276,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
         const providers = serving.map((provider): ProviderView => {
           const missing = missingKeys(provider, saved);
           const daemon = daemons.get(provider.id);
-          const why = offline.get(provider.id) ?? unusable(kind, provider) ?? (daemon ? daemonWhy(kind, daemon, mode) : undefined) ?? hostOf(provider) ?? (missing.length ? keysWhy(provider, missing) : undefined);
+          // A provider whose required setting this server names none for (Archil's region) is not set up here at all: its
+          // claim and its options refuse it so (computer-keys.ts providerOptions), so it says that first.
+          const why = offline.get(provider.id) ?? unsetSettingsWhy(provider.id, settings, keyTable) ?? unusable(kind, provider) ?? (daemon ? daemonWhy(kind, daemon, mode) : undefined) ?? hostOf(provider) ?? (missing.length ? keysWhy(provider, missing) : undefined);
           // The images an agent's computer.image may name for this kind: those of its configurations that serve it.
           const serving = provider.capabilities.filter((one) => kinds.servingRefusals(one, kind).length === 0);
           const images = imagesOf(serving, provider.defaultImage?.[kind]);

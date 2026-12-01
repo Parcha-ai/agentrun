@@ -17,6 +17,7 @@ import { readFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { containerSigns, dockerEnv, PROVIDERS, type ProviderEntry } from "@parcha/agentrun-computer";
 import { BOX_ALLOW_ENV } from "./box-settings.js";
+import { unsetSettingsWhy } from "./computer-keys.js";
 import { withoutSecrets } from "./secrets.js";
 
 /**
@@ -25,7 +26,7 @@ import { withoutSecrets } from "./secrets.js";
  * (computer-setting.ts computerOfPlace), resolved and started by the claim as any computer setting is
  * (workspace/resolve-computer.ts, computer-deps.ts computerSpecOf), and it needs:
  * - a Linux shell with files and processes, for bash and the background tools: the provider serves the sandbox kind;
- * - the run's folder in that shell: it takes a bind, an Archil mount or a synced folder (its derived mounts; a provider
+ * - the run's folder in that shell: it takes a bind, an Archil mount, a disk or a synced folder (its derived mounts; a provider
  *   whose machines keep their own disk where the folder would be takes none);
  * - an image with none named: its default sandbox image, or the one its prepareImage() makes;
  * - what places.allow says: its computers keep to a host list, or reach nothing (its network forms hold allow or none).
@@ -253,12 +254,16 @@ async function probeDocker(env: NodeJS.ProcessEnv, timeoutMs: number, groups: { 
 }
 
 /** A vendor's box's offer: available when every key its computer provider requires is set, read as a run's claim reads
- *  it (`keyOf`: the server's environment, else the key saved in Settings → Computers); nothing is asked of the vendor. */
+ *  it (`keyOf`: the server's environment, else the key saved in Settings → Computers), and this server names every
+ *  setting it requires (computer-keys.ts unsetSettingsWhy: it names none, so Archil's box, whose region has no default,
+ *  is never available); nothing is asked of the vendor. */
 async function remoteOffer(id: string, keyOf: (name: string) => Promise<string | undefined>): Promise<BoxOffer> {
   const required = boxEntry(id).keys.filter((key) => key.required).map((key) => key.name);
   const missing: string[] = [];
   for (const name of required) if ((await keyOf(name)) === undefined) missing.push(name);
   if (missing.length) return { id, available: false, reason: `needs ${missing.join(" and ")}` };
+  const unset = unsetSettingsWhy(id);
+  if (unset !== undefined) return { id, available: false, reason: unset };
   return { id, available: true, reason: "configured; not probed at start" };
 }
 

@@ -92,6 +92,14 @@ const has = (record: object, key: string): boolean => Object.prototype.hasOwnPro
 const labelOf = (providerId: string, table: KeyTable): string => (has(table.labels, providerId) ? table.labels[providerId]! : providerId);
 const refused = (code: string, message: string): { ok: false; error: { code: string; message: string } } => ({ ok: false, error: { code, message } });
 
+/** Why provider `providerId` is not set up, in words naming each required setting the server's `settings` give no value
+ *  for (missingSettingsWords), or undefined: what providerOptions refuses it for, and what GET /v2/computers and the
+ *  boxes say of it, so no view shows ready a provider no computer can be made of. */
+export function unsetSettingsWhy(providerId: string, settings: ProviderSettings = {}, table: KeyTable = KEY_TABLE): string | undefined {
+  const unset = missingSettings(table.settings && has(table.settings, providerId) ? table.settings[providerId] : undefined, settings);
+  return unset.length > 0 ? missingSettingsWords(labelOf(providerId, table), unset) : undefined;
+}
+
 /**
  * Provider `providerId`'s create() options from its saved keys (by its descriptor's names) and the server's settings
  * (each of its descriptor's settings, by name, else its default). An id the table does not list is refused, naming the
@@ -111,8 +119,8 @@ export function providerOptions(providerId: string, keys: Readonly<Record<string
   if (missing.length > 0) {
     return refused("missing_key", `${label} needs ${missing.join(" and ")} saved: save ${missing.length > 1 ? "them" : "it"} in Settings → Computers (PUT /v2/computers/${providerId}/keys)`);
   }
-  const unset = missingSettings(table.settings && has(table.settings, providerId) ? table.settings[providerId] : undefined, settings);
-  if (unset.length > 0) return refused("missing_setting", missingSettingsWords(label, unset));
+  const unset = unsetSettingsWhy(providerId, settings, table);
+  if (unset !== undefined) return refused("missing_setting", unset);
   return { ok: true, options: { ...options, ...settingOptions(providerId, settings, table) } };
 }
 

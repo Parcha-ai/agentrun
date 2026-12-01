@@ -283,16 +283,28 @@ const namedImages = (entry: HereFields): string[] => (entry.namedImage === undef
  *  (archilImageHere), else a synced folder where it takes one (the runner keeps the folder on the disk: no Archil image
  *  or client is needed in the computer). `gpuMounts`: what its GPU computers take, where the setting asks for GPUs: a
  *  kind they leave out is not picked, unless they leave out every one, and then the kind with no GPU is (so the GPU's
- *  refusal says why). Settings (computers.ts) and the claim read this one rule. */
+ *  refusal says why). A provider that takes the disk kind (its vendor mounts the owner's disk itself: Archil's
+ *  sandboxes) holds none: its folder is that mount, which serve makes none of yet (diskUnmadeWhy), and a synced copy in
+ *  its place would leave the disk it mounts out of the run. Settings (computers.ts) and the claim read this one rule. */
 export function folderKindOf(entry: HereFields, mode: 1 | 2, gpuMounts?: readonly string[]): MountKind | undefined {
   const pick = (takes: (kind: MountKind) => boolean): MountKind | undefined => {
     if (mode === 1) return takes("bind") ? "bind" : undefined;
     if (takes("archil") && archilImageHere(entry)) return "archil";
+    if (entry.mounts.includes("disk")) return undefined;
     return takes("sync") ? "sync" : undefined;
   };
   const taken = (kind: MountKind) => entry.mounts.includes(kind);
   return pick((kind) => taken(kind) && (gpuMounts?.includes(kind) ?? true)) ?? pick(taken);
 }
+
+/** Why a provider whose vendor mounts the owner's disk itself (it takes the disk kind) holds no run's folder on this
+ *  server (folderKindOf), in words; undefined for any other. */
+const diskUnmadeWhy = (entry: HereFields): string | undefined =>
+  entry.mounts.includes("disk") ? `${entry.label ?? "This provider"} holds the run's folder on an Archil disk it mounts itself, and this server makes no such mount yet` : undefined;
+
+/** Why `entry` takes none of Mode 2's folders, in words joined by "; " (empty when none says): its descriptor's reasons
+ *  for the Archil mount and the synced folder (unmounted), and the disk mount serve makes none of. */
+export const unmountedWhy = (entry: HereFields): string => [entry.unmounted?.archil, entry.unmounted?.sync, diskUnmadeWhy(entry)].filter((one) => one !== undefined).join("; ");
 
 /** Whether a provider's computers run only on the vendor's own network: the network forms it declares (its
  *  descriptor's, its capabilities().network) are "open" alone, as a cloud phone's and a hosted browser's are. */
@@ -547,7 +559,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   if (kind === "sandbox" && folder === undefined) {
     if (mode === 1) return { refused: `Mode 1 runs a sandbox only on Docker: ${aLabel(entry.label)} sandbox can't reach the run's folder on this machine. Pick Docker for this agent's computer in ${SETTINGS}, or another kind of computer.` };
     if (entry.mounts.includes("bind")) return { refused: `Mode 2 keeps workspaces on Archil; a local Docker computer can't mount them. Pick a remote sandbox for this agent's computer in ${SETTINGS}, or no computer.` };
-    const why = [entry.unmounted?.archil, entry.unmounted?.sync].filter((one) => one !== undefined).join("; ");
+    const why = unmountedWhy(entry);
     return { refused: `${aLabel(entry.label, true)} sandbox can't hold the run's folder from Archil${why ? ` (${why})` : ""}: pick another sandbox for this agent's computer in ${SETTINGS}.` };
   }
 
