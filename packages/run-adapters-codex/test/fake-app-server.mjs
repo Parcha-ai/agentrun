@@ -44,7 +44,8 @@
  * tool calls (`[{ "tool", "args" }]`), all at once as `Promise.allSettled`
  * does, each a nested call under an id of Codex's own (`exec-<uuid>`) whose
  * `DynamicToolCall` completion line is written as it answers, then the exec's
- * output (each call's outcome, as JSON). An answer that ends
+ * output (each call's outcome, as JSON), or an `{ "answer" }` entry's text in its place, as Codex
+ * answers an exec itself when its code-mode host is off or could not be started. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
  * Codex 0.164's is ("Incomplete response returned, reason: ...").
  *
@@ -327,7 +328,10 @@ async function runScript(turnId, exec) {
   } catch {}
   // A `{ throw }` entry: the script throws once its calls are answered, and Codex's output says it failed, as its code mode does.
   const thrown = script.find((entry) => typeof entry?.throw === 'string')?.throw;
-  script = script.filter((entry) => typeof entry?.throw !== 'string');
+  // An `{ answer }` entry: once its calls are answered, the exec's output is that text alone, as Codex's own answer is when
+  // it could not hand the script to its code-mode host ("code-mode host is disabled", "failed to spawn code-mode host …").
+  const answered = script.find((entry) => typeof entry?.answer === 'string')?.answer;
+  script = script.filter((entry) => typeof entry?.throw !== 'string' && typeof entry?.answer !== 'string');
   const outcomes = await Promise.allSettled(script.map(async ({ tool, args }) => {
     const callId = `exec-${randomUUID()}`;
     notify('item/started', { threadId: thread.id, turnId, item: { type: 'dynamicToolCall', id: callId, tool } });
@@ -339,7 +343,8 @@ async function runScript(turnId, exec) {
     return { tool, ok: result.success !== false, text: items.map((c) => c.text ?? '').join('') };
   }));
   const output = JSON.stringify(outcomes.map((o) => (o.status === 'fulfilled' ? o.value : { ok: false, text: String(o.reason?.message ?? o.reason) })));
-  if (thrown !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: `Script failed\nWall time 0.0 seconds\nScript error:\n${thrown}` }] });
+  if (answered !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: answered });
+  else if (thrown !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: `Script failed\nWall time 0.0 seconds\nScript error:\n${thrown}` }] });
   else write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output });
 }
 
