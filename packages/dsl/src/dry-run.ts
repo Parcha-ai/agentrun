@@ -149,10 +149,12 @@ function synthesize(schema: unknown, definitions: Record<string, unknown>, depth
 }
 
 // A calendar date (`format: "date"`, YYYY-MM-DD) is the one format synthesis writes, so a code node's `dates` helpers
-// run on a real date in a dry run. Fixed, like every synthesized value.
+// run on a real date in a dry run. Fixed, like every synthesized value. A date beside a $ref, an anyOf or a oneOf is not
+// one: synthesis follows the reference or the branch, which does not carry the date, so the dry run stands down.
 const SYNTHETIC_DATE = "2001-02-03";
 function synthesizableDate(spec: Record<string, any>): boolean {
   return spec.format === "date" && (Array.isArray(spec.type) ? spec.type[0] : spec.type) === "string"
+    && spec.$ref === undefined && spec.anyOf === undefined && spec.oneOf === undefined
     && !(spec.minLength > SYNTHETIC_DATE.length) && !(spec.maxLength < SYNTHETIC_DATE.length);
 }
 

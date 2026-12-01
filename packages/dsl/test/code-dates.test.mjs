@@ -84,6 +84,23 @@ test('a dry run synthesizes only a plain string date; any other format still sta
   }
 });
 
+test('a date beside an anyOf or a oneOf stands a dry run down; a date inside the branch synthesis takes is synthesized', async () => {
+  // A node's output, which the dry run synthesizes and then checks against its schema.
+  const extracted = (ordered) => ({
+    v: 2, name: 'extracted-date', input: { schemaId: 'Q' }, output: { schemaId: 'Out', path: 'result' },
+    schemas: { Q: { type: 'object', properties: { q: { type: 'string' } } }, Got: { type: 'object', required: ['ordered'], properties: { ordered } }, Out: { type: 'object', properties: { deadline: { type: 'string' } } } },
+    root: { node: 'chain', steps: [{ node: 'extract', label: 'got', instructions: 'Read it.', out: 'Got' }, { node: 'code', label: 'window', code: "s => ({ result: { deadline: dates.addDays(s.got.ordered, 30) } })" }] },
+  });
+  // Synthesis takes the branch, which does not carry the date.
+  for (const ordered of [{ type: 'string', format: 'date', anyOf: [{ type: 'string' }, { type: 'null' }] }, { type: 'string', format: 'date', oneOf: [{ type: 'string', minLength: 1 }] }]) {
+    const dry = await dryRunWorkflow(extracted(ordered), { input: { q: 'a' } });
+    assert.equal(dry.status, 'not_run', JSON.stringify({ ordered, dry }));
+  }
+  for (const ordered of [{ anyOf: [{ type: 'string', format: 'date' }, { type: 'null' }] }, { oneOf: [{ type: 'string', format: 'date' }] }]) {
+    assert.deepEqual(await dryRunWorkflow(extracted(ordered), { input: { q: 'a' } }), { ok: true, status: 'passed' }, JSON.stringify(ordered));
+  }
+});
+
 test('a workflow uses them: it validates, dry-runs on synthesized dates and runs', async () => {
   assert.deepEqual(validateWorkflow(RETURN_WINDOW, { input: { ordered: '2026-11-15', today: '2026-12-01' } }), { ok: true });
   let synthesized;
