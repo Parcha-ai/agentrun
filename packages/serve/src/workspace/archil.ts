@@ -54,6 +54,7 @@ import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from 
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage } from "./archil-disk.js";
 import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, type ExecJob, MAX_EXEC_MS, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
+import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments } from "./paths.js";
@@ -600,6 +601,13 @@ class ArchilWorkspace implements Workspace {
         const regex = globRegex(options.glob);
         only = (path) => regex.test(path);
       }
+    }
+    // The disk's grep takes no folder to skip, and ripgrep's globs never fold names: the skipped folder's matches are
+    // dropped here, from as many as the disk gives (GREP_MAX), before `max` cuts.
+    if (options.skip !== undefined) {
+      const skip = relativeSegments(options.skip);
+      const kept = only;
+      only = (path) => foldedBelow(path.split("/"), skip) === undefined && (kept === undefined || kept(path));
     }
     // The disk's deadline is in whole seconds, at least one.
     const seconds = Math.max(1, Math.ceil(Math.min(timeMs, GREP_TIME_MS) / 1000));

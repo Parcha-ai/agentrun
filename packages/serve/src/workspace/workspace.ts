@@ -109,6 +109,9 @@ export type GrepOptions = {
   /** How long it searches before it stops and returns what it has, truncated "time" (default and ceiling
    *  GREP_TIME_MS). The deadline holds whatever the regex does: the search is stopped, not asked. */
   readonly timeMs?: number;
+  /** A folder, by its path from the root, never searched: nothing in it is read or counts toward `max`. A path whose
+   *  names fold to its own (folded.ts foldedBelow: ".AGENTS./Skills" for ".agents/skills") is in it too. */
+  readonly skip?: string;
 };
 
 export type ExecOptions = {
