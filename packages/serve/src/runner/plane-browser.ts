@@ -4,7 +4,7 @@
 // its sessions through that ClaimBrowser. A run's own process reaches it over its channel (held.ts planeBrowsers), so
 // neither its environment nor its pipe of keys ever holds a vendor key; what it gets is each session's CDP URL, which its
 // driver dials, and the session's bytes and usage through the runner's calls.
-import { type ComputerProvider, RUN_LABEL } from "@parcha/agentrun-computer";
+import type { ComputerProvider } from "@parcha/agentrun-computer";
 import type { Revision } from "../agent-rows.js";
 import { fauxFetch } from "../decisions.js";
 import { FAUX_ENV } from "../model.js";
@@ -14,7 +14,7 @@ import { type Vendors, vendorsOver } from "../sign-ins.js";
 import type { Claim, SealedKeys } from "../store/store.js";
 import { BROWSER_KEYS } from "../tool-plane.js";
 import { FAUX_VENDOR_API_ENV } from "../tools.js";
-import { providerError } from "../workspace/provider-error-words.js";
+import { type ClaimSessions, claimScoped, type SignIn } from "../workspace/claim-scoped-browser.js";
 import type { ClaimBrowser } from "../workspace/resolve-computer.js";
 import { openRunKeys } from "./claim-secrets.js";
 import { held } from "./held.js";
@@ -124,91 +124,6 @@ export function cutBrowser(browser: ClaimBrowser, cut: (text: string) => string)
   };
 }
 
-/** What the claim's browsers share: every session id the claim may reach (each one its browsers made, found, swept or
- *  read listed under its run), and each one made and not yet ended, with the browser that ends it. */
-type ClaimSessions = { readonly known: Set<string>; readonly open: Map<string, ClaimBrowser> };
-
-/** The words a call on a session that is not the claim's gets, which never say whether it exists elsewhere. */
-const NOT_THE_RUNS = "no session of this run has that id";
-
-/** `browser`, `vendor`'s for `claim`, reaching only the claim's run's sessions. The runner's vendor account holds every
- *  run's: a session id is the claim's when one of its browsers made it, found it under its tag, or swept it as an older
- *  claim's, or when the vendor lists it under the run's label (RUN_LABEL; a session another of the claim's browsers made
- *  is listed so). Any other id is answered as a session its vendor does not know: not running, nothing to close, no
- *  usage, no CDP URL and no downloads, and the vendor is never asked about it by id. With `signIn` (the run's process
- *  asks), a session's profile is the sign-in the runner handed the run for the vendor, pointer and save alike, or none:
- *  another agent's sign-in, or one made up, is refused, and no session is made. */
-function claimScoped(browser: ClaimBrowser, vendor: string, provider: ComputerProvider, claim: Pick<Claim, "runId" | "epoch"> | undefined, sessions: ClaimSessions, signIn: PlaneOptions["signIn"]): ClaimBrowser {
-  for (const id of browser.sweptOlder?.keys() ?? []) sessions.known.add(id);
-  const owns = async (id: unknown): Promise<boolean> => {
-    if (typeof id !== "string" || id === "") return false;
-    if (sessions.known.has(id)) return true;
-    if (!claim) return false;
-    const listed = await provider.list({ [RUN_LABEL]: claim.runId });
-    if (!listed.ok) throw providerError(listed.error);
-    if (!listed.value.some((one) => one.ref.id === id)) return false;
-    sessions.known.add(id);
-    return true;
-  };
-  const notTheRuns = () => providerError({ code: "not_found", message: NOT_THE_RUNS });
-  return {
-    ...browser,
-    async open(tag, lifetimeS, spec, signal) {
-      const profile = spec?.profile;
-      if (profile && signIn) {
-        const handed = signIn(vendor);
-        if (!handed || handed.ref !== profile.pointer || handed.save !== profile.save) {
-          const { BrowserFailureError, browserFailure } = await import("@parcha/pi-browser");
-          throw new BrowserFailureError(browserFailure("refused", "browser profile: the profile asked for is not the sign-in this run was handed. No session was started."));
-        }
-      }
-      const id = await browser.open(tag, lifetimeS, spec, signal);
-      sessions.known.add(id);
-      sessions.open.set(id, browser);
-      return id;
-    },
-    async find(tag, signal) {
-      const ids = await browser.find(tag, signal);
-      for (const id of ids) sessions.known.add(id);
-      return ids;
-    },
-    running: async (id, signal) => ((await owns(id)) ? browser.running(id, signal) : false),
-    async url(id) {
-      if (!(await owns(id))) throw notTheRuns();
-      return browser.url(id);
-    },
-    async close(id) {
-      if (!(await owns(id))) return;
-      await browser.close(id);
-      sessions.open.delete(id);
-    },
-    ...(browser.usage ? { usage: async (id: string, signal?: AbortSignal) => ((await owns(id)) ? browser.usage!(id, signal) : undefined) } : {}),
-    ...(browser.releaseUnheld
-      ? {
-          async releaseUnheld(...args: Parameters<NonNullable<ClaimBrowser["releaseUnheld"]>>) {
-            const swept = await browser.releaseUnheld!(...args);
-            for (const one of swept.released) sessions.open.delete(one.id);
-            return swept;
-          },
-        }
-      : {}),
-    ...(browser.downloads
-      ? {
-          downloads: {
-            async list(id: string) {
-              if (!(await owns(id))) throw notTheRuns();
-              return browser.downloads!.list(id);
-            },
-            async read(id: string, name: string, maxBytes: number) {
-              if (!(await owns(id))) throw notTheRuns();
-              return browser.downloads!.read(id, name, maxBytes);
-            },
-          },
-        }
-      : {}),
-  };
-}
-
 /** How the plane's browsers for a claim are made and what they answer to (planeBrowsersOn). */
 export type PlaneOptions = {
   /** The claim's redactor: everything a browser's call throws is cut by it, beside the claim's browser keys, each in
@@ -217,7 +132,7 @@ export type PlaneOptions = {
   /** The sign-in the runner handed the run for a vendor (held.ts runSignIn), where the run's own process is the caller:
    *  a session's profile must be it (claimScoped). Absent: the caller is the runner's own code, whose profile is the
    *  sign-in it read itself. */
-  readonly signIn?: (vendor: string) => { readonly ref: string; readonly save: boolean } | undefined;
+  readonly signIn?: SignIn;
   /** The vendor's provider over its environment: planeComputer's, unless a test stands in for it. */
   readonly provider?: (vendor: string, env: NodeJS.ProcessEnv) => Promise<ComputerProvider>;
 };

@@ -71,6 +71,7 @@ import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSett
 import { computerDenied } from "../tool-gate.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
+import { claimScoped } from "./claim-scoped-browser.js";
 import type { RunComputer, RunHold } from "./run-tools.js";
 import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, storedFolder } from "./synced-folder.js";
 import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
@@ -1447,7 +1448,10 @@ export async function computerForClaim(
         const sweptAt = new Date().toISOString();
         const opened = claimBrowser(provider, spec);
         madeBy = entry;
-        const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
+        const withSwept = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
+        // The server's Settings → Computers keys are one account every owner on the server shares: the run's browser tool,
+        // in the run's own process, reaches only this run's sessions through it, as the tool plane's browser does.
+        const browser = claimScoped(withSwept, entry.id, provider, { runId: launch.runId, epoch: launch.epoch }, { known: new Set(), open: new Map() });
         return { id: entry.id, groups: ["cdp"], browser, release: opened.release };
       }
       let launched: Awaited<ReturnType<typeof ownedLaunch>> | ProviderComputer;
