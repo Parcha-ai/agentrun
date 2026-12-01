@@ -115,6 +115,16 @@ export interface AcpRecipe {
    *  that declares a server under it has it refused for that start (a fresh name, the run told which file), and the file
    *  is never edited. Without any, each start names the server afresh. */
   readonly mcpConfigs?: readonly string[];
+  /** The folder the agent runs in, its process's cwd and the cwd its sessions name: `work` (the default), the work
+   *  directory; `private`, an empty folder in the session's own directory (`<dir>/cwd`), made afresh at each start, for an
+   *  agent that runs what its cwd holds (Goose 1.59.2 starts the MCP servers and hooks of `<cwd>/.agents/plugins/*`). The
+   *  host's tools act on the work directory either way: they never read the agent's cwd. An mcpConfigs path outside
+   *  HOME is in this folder, where the agent reads it. */
+  readonly cwd?: "work" | "private";
+  /** Paths in its cwd the agent loads and runs (Goose's `.agents/plugins`): a start whose cwd holds one, matched with
+   *  each name case-folded, is refused with ACP_CODES.cwdLoads naming it, before anything starts. Never removed: a cwd's
+   *  files are the run's. */
+  readonly refuseInCwd?: readonly string[];
   /** What the agent is expected to advertise at initialize: a mismatch refuses with ACP_CODES.capabilityMismatch.
    *  `load`: it resumes a session with session/load. `mcp`: the transport our tools go over. */
   readonly declares: { readonly load: boolean; readonly mcp: "http" | "stdio" };
@@ -184,6 +194,10 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
   const configs: unknown = recipe.mcpConfigs;
   if (configs !== undefined && !Array.isArray(configs)) problems.push("mcpConfigs must be a list of paths");
   else for (const path of configs ?? []) if (!mcpConfigPath(path)) problems.push(`the mcpConfigs path ${JSON.stringify(path)} must be ~/<a path inside the private HOME> or a path inside the work directory`);
+  if (recipe.cwd !== undefined && recipe.cwd !== "work" && recipe.cwd !== "private") problems.push('cwd is "work" or "private"');
+  const refused: unknown = recipe.refuseInCwd;
+  if (refused !== undefined && !Array.isArray(refused)) problems.push("refuseInCwd must be a list of paths");
+  else for (const path of refused ?? []) if (typeof path !== "string" || path.startsWith("$HOME/") || !homePath(path)) problems.push(`the refuseInCwd path ${JSON.stringify(path)} must be a path inside the agent's cwd`);
   if (recipe.allowFile !== undefined) {
     const allow = recipe.allowFile as { path?: unknown; form?: unknown } | null;
     const path = typeof allow?.path === "string" ? homePath(allow.path) : undefined;

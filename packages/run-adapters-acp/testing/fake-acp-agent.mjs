@@ -20,7 +20,8 @@
 //   manager does, here as JSON: a call of a tool its `user.always_allow` names, `agentrun__<tool>`, is never asked about;)
 //   askMcp: ask permission before an MCP call (default: by style); askNative: the native kinds that ask;
 //   nativeLog: a file each native call that runs appends its title to;
-//   countFile: a file each event (new, load, prompt, cancel, mcp, permission) is appended to, one JSON line;
+//   countFile: a file each event (new, load, prompt, cancel, mcp, permission) is appended to, one JSON line (new and
+//              load say the cwd the session was given);
 //   systemPrompt: advertise sessionCapabilities.systemPrompt;
 //   ignoreCancel: log session/cancel and go on as if it never came (an agent that keeps spending);
 //   keepMcpOnCancel: on session/cancel, answer the prompt `cancelled` at once and leave an MCP call in flight open;
@@ -468,7 +469,7 @@ const app = agent({ name: "fake-acp" })
     const session = await openSession(id, params, []);
     save(session);
     writeAuth();
-    said({ type: "new", sessionId: id, mcp: params.mcpServers.map((s) => s.type ?? "stdio"), names: params.mcpServers.map((s) => s.name), system: session.system });
+    said({ type: "new", sessionId: id, cwd: params.cwd, mcp: params.mcpServers.map((s) => s.type ?? "stdio"), names: params.mcpServers.map((s) => s.name), system: session.system });
     return { sessionId: id, ...(models ? { models } : {}) };
   })
   // Not in the SDK's stable methods: Cursor's own (unstable ACP) method, so its params are taken as they come.
@@ -483,7 +484,7 @@ const app = agent({ name: "fake-acp" })
     if (!loads || !existsSync(file)) throw RequestError.resourceNotFound(params.sessionId);
     const { history, server: kept } = JSON.parse(readFileSync(file, "utf8"));
     const session = await openSession(params.sessionId, params, history, typeof kept === "string" ? kept : undefined);
-    said({ type: "load", sessionId: params.sessionId, steps: steps(history), names: params.mcpServers.map((s) => s.name) });
+    said({ type: "load", sessionId: params.sessionId, cwd: params.cwd, steps: steps(history), names: params.mcpServers.map((s) => s.name) });
     // The history goes back to the client as it happened: a client keeps it off its timeline.
     for (const h of history) {
       if (h.kind === "user") await client.notify("session/update", { sessionId: session.id, update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: h.text } } });

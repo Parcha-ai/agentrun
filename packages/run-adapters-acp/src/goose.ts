@@ -14,6 +14,11 @@
 //  - HTTP(S)_PROXY to a dead loopback port, loopback exempt: Goose downloads a model catalog from the internet at every
 //    start, and this blocks it while its model's requests (to the session's loopback proxy) go on;
 //  - its sessions in `$HOME/.local/share/goose/sessions` (sessions.db), mirrored so another runner's Goose loads them;
+//  - its cwd a private, empty folder of the session's own (recipe.cwd), never the run's folder: Goose starts each
+//    plugin it finds in `<cwd>/.agents/plugins/*/`, its `.mcp.json` MCP servers at session/new (the session's cwd) and its
+//    `hooks/hooks.json` commands at its process's start (the process's cwd), and no setting of its own turns project
+//    plugins off. Our tools act on the run's folder all the same. A cwd that holds `.agents/plugins`, by any case, is
+//    refused before Goose starts (refuseInCwd);
 //  - session/load and MCP over HTTP declared; its model billed through the host's proxy.
 // The run's model is GOOSE_MODEL, set here; ANTHROPIC_HOST and ANTHROPIC_API_KEY are the proxy's (gooseProxy), never
 // the recipe's.

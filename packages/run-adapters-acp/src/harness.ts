@@ -14,8 +14,8 @@
 //     permission request for a tool of the agent's own through the host's gate, both journaled.
 // ACP's own report of a tool call (its status, its content) is never trusted: what ran is what the bridge recorded.
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
@@ -206,6 +206,32 @@ const outputText = (output: unknown): string => {
   const text = (output as { text?: unknown } | null)?.text;
   return typeof text === "string" ? text : (JSON.stringify(output) ?? String(output));
 };
+
+/** A name as a case-insensitive disk matches it. */
+const folded = (name: string) => name.normalize("NFC").toLowerCase();
+
+/** The first of `paths` (recipe.refuseInCwd, `.agents/plugins`) that `cwd` holds, as its names are on disk, each matched
+ *  case-folded (`.Agents/Plugins` is Goose's `.agents/plugins` on a case-insensitive disk); undefined when it holds none.
+ *  A folder's link is followed, as the agent follows it. */
+function heldInCwd(cwd: string, paths: readonly string[]): string | undefined {
+  for (const path of paths) {
+    let found = [""];
+    for (const part of (homePath(path) ?? path).split(sep)) {
+      found = found.flatMap((at) => {
+        let names: string[];
+        try {
+          names = readdirSync(join(cwd, at));
+        } catch {
+          return [];
+        }
+        return names.filter((name) => folded(name) === folded(part)).map((name) => (at ? join(at, name) : name));
+      });
+      if (!found.length) break;
+    }
+    if (found.length) return found[0];
+  }
+  return undefined;
+}
 
 /** Whether every promise in `running` settled within `ms`. */
 async function settledWithin(running: ReadonlySet<Promise<unknown>>, ms: number): Promise<boolean> {
@@ -639,6 +665,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const root = options.cwd === undefined ? join(base, "work") : normalize(options.cwd);
     const home = join(base, "home");
     const tmp = join(base, "tmp");
+    // The folder the agent runs in (recipe.cwd): the work directory, or a private one, empty at each start, for an agent
+    // that runs what its cwd holds. Our tools act on the work directory either way.
+    const agentCwd = recipe.cwd === "private" ? join(base, "cwd") : root;
     // The recipe's keys, read by name from the host's environment (a host may hold them readable by name alone), refused
     // before anything starts when one is not there.
     const hostEnv = options.env ?? process.env;
@@ -654,11 +683,15 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     if (absent.length) throw new Error(`${ACP_CODES.keyMissing}: ${recipe.label ?? recipe.id} runs on ${absent.join(" and ")}, which this host does not hold; the agent was not started`);
     mkdirSync(base, { recursive: true, mode: 0o700 });
     // Everything the agent kept goes: what it starts with is the session's records, never an earlier process's files.
-    for (const dir of [home, tmp]) {
+    for (const dir of agentCwd === root ? [home, tmp] : [home, tmp, agentCwd]) {
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    // A cwd that holds what the agent loads and runs (recipe.refuseInCwd) is refused before anything starts, its files
+    // left as they are: they are the run's.
+    const held = recipe.refuseInCwd?.length ? heldInCwd(agentCwd, recipe.refuseInCwd) : undefined;
+    if (held !== undefined) throw new Error(`${ACP_CODES.cwdLoads}: ${recipe.label ?? recipe.id} loads and runs what its folder holds at ${held}, so it was not started there; the folder's files are left as they are`);
     const records = (await journal.read<StateRecord>(STATE_STREAM)).map((r) => r.data);
     restoreState(home, records);
     // Our server's name (server-name.ts): under a per-start name and a recipe that lists the configs its agent reads
@@ -669,7 +702,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     let serverName = minted;
     if (minted !== MCP_SERVER && recipe.mcpConfigs?.length) {
       const kept = journal.records<ServerRecord>(SERVER_STREAM).map((r) => r.data?.name).filter((name): name is string => typeof name === "string" && KEPT_SERVER.test(name)).at(-1);
-      const refusal = kept === undefined ? undefined : configDeclaring(kept, recipe.mcpConfigs, home, root, log);
+      const refusal = kept === undefined ? undefined : configDeclaring(kept, recipe.mcpConfigs, home, agentCwd, log);
       if (kept !== undefined && refusal === undefined) serverName = kept;
       else {
         journal.append(SERVER_STREAM, { name: minted, ...(refusal !== undefined ? { refused: kept, file: refusal.file, how: refusal.how } : {}) } satisfies ServerRecord);
@@ -759,7 +792,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       agent = startAgent({
         command: recipe.command,
         args: recipe.args ?? [],
-        cwd: root,
+        cwd: agentCwd,
         env: {
           ...(recipe.env ?? {}),
           ...keyEnv,
@@ -829,7 +862,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // The agent's history comes back as session/update notifications before the answer: kept off the timeline.
         rt.loading = true;
         try {
-          opening = await ask("session/load", () => live.connection.agent.request("session/load", { sessionId: last, cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
+          opening = await ask("session/load", () => live.connection.agent.request("session/load", { sessionId: last, cwd: agentCwd, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
           rt.sessionId = last;
           rt.fresh = false;
         } catch (error) {
@@ -855,7 +888,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         }
       }
       if (rt.fresh) {
-        const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
+        const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: agentCwd, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
         rt.sessionId = opened.sessionId;
         // `prompted`: its instructions go in its first prompt, so a load checks they reached its history.
         journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(instructions && !systemPrompt ? { prompted: true } : {}) });

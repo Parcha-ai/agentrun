@@ -34,6 +34,8 @@ export const ACP_CODES = Object.freeze({
   authUnlisted: "ACP_AUTH_UNLISTED",
   /** The agent refused the recipe's sign-in method (ACP authenticate failed): no session was opened. */
   authFailed: "ACP_AUTH_FAILED",
+  /** The agent's cwd holds a path it loads and runs (recipe.refuseInCwd): the agent was not started. */
+  cwdLoads: "ACP_CWD_LOADS",
 } as const);
 
 export interface AcpFacts {
