@@ -29,6 +29,8 @@ export interface ProviderSetting {
   readonly name: string;
   readonly option: string;
   readonly default?: string;
+  /** No default, and the provider can't be made without it: a server that names none has it not set up. */
+  readonly required?: true;
 }
 
 /** The server's settings that are no key, by their names in the descriptors (modalApp): what fills each setting. */
@@ -65,9 +67,18 @@ export function keyTableOf(entries: readonly Pick<ProviderEntry, "id" | "label" 
   return {
     keys: Object.fromEntries(entries.map((entry) => [entry.id, entry.keys.map(({ name, option, required, picked }) => ({ name, option, required, ...(picked ? { picked } : {}) }))])),
     labels: Object.fromEntries(entries.map((entry) => [entry.id, entry.label])),
-    settings: Object.fromEntries(entries.map((entry) => [entry.id, (entry.settings ?? []).map(({ name, option, default: fallback }) => ({ name, option, ...(fallback === undefined ? {} : { default: fallback }) }))])),
+    settings: Object.fromEntries(entries.map((entry) => [entry.id, (entry.settings ?? []).map(({ name, option, default: fallback, required }) => ({ name, option, ...(fallback === undefined ? {} : { default: fallback }), ...(required ? { required } : {}) }))])),
   };
 }
+
+/** The names of `settings`' required ones (a descriptor's, ProviderSetting.required) that the server's `given` names no
+ *  value for: each one leaves its provider not set up. */
+export const missingSettings = (settings: readonly ProviderSetting[] | undefined, given: ProviderSettings = {}): string[] =>
+  (settings ?? []).filter((setting) => setting.required && !(Object.prototype.hasOwnProperty.call(given, setting.name) && given[setting.name]?.trim())).map((setting) => setting.name);
+
+/** Why a provider with required settings unset is not set up, in words naming them (the region of Archil's sandboxes). */
+export const missingSettingsWords = (label: string, missing: readonly string[]): string =>
+  `${label} needs its ${missing.join(" and ")} setting${missing.length > 1 ? "s" : ""}, and this server names none`;
 
 /** Serve's table: every provider the computer package declares. */
 export const KEY_TABLE: KeyTable = keyTableOf(PROVIDERS);
@@ -100,6 +111,8 @@ export function providerOptions(providerId: string, keys: Readonly<Record<string
   if (missing.length > 0) {
     return refused("missing_key", `${label} needs ${missing.join(" and ")} saved: save ${missing.length > 1 ? "them" : "it"} in Settings → Computers (PUT /v2/computers/${providerId}/keys)`);
   }
+  const unset = missingSettings(table.settings && has(table.settings, providerId) ? table.settings[providerId] : undefined, settings);
+  if (unset.length > 0) return refused("missing_setting", missingSettingsWords(label, unset));
   return { ok: true, options: { ...options, ...settingOptions(providerId, settings, table) } };
 }
 

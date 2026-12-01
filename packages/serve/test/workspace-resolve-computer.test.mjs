@@ -131,6 +131,17 @@ test("a provider whose required keys are not saved is refused at the claim, nami
   assert.equal("refused" in (await resolve({ kind: "desktop", provider: "orgo" }, 2, scratch(), { orgo: { ORGO_API_KEY: "ok" } })), false, "ORGO_WORKSPACE_ID is optional");
 });
 
+test("a provider whose required setting the server names no value for is refused at the claim, naming the setting; named, it is taken", async () => {
+  const regioned = { ...KINDS, PROVIDERS: KINDS.PROVIDERS.map((one) => (one.id === "orgo" ? { ...one, settings: [{ name: "orgoRegion", option: "region", required: true }] } : one)) };
+  const saved = { orgo: { ORGO_API_KEY: "ok" } };
+  const setting = { kind: "desktop", provider: "orgo" };
+  const refused = { refused: "Orgo needs its orgoRegion setting, and this server names none: pick another provider for this agent's computer in Settings → Computers." };
+  assert.deepEqual(await resolveComputer(setting, 2, regioned, claim(scratch(), saved)), refused);
+  assert.deepEqual(await resolveComputer(setting, 2, regioned, { ...claim(scratch(), saved), settings: { orgoRegion: "  " } }), refused, "a blank value names none");
+  const named = await resolveComputer(setting, 2, regioned, { ...claim(scratch(), saved), settings: { orgoRegion: "eu-1" } });
+  assert.equal("refused" in named, false, JSON.stringify(named));
+});
+
 test("start: a mounted desktop launches with the run's folder as its mount and only its declared keys, and runTools gives the shell, the background tools and the desktop's", async () => {
   const root = scratch();
   const side = claim(root);

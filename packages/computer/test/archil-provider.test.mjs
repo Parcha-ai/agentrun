@@ -78,7 +78,7 @@ test("the archil descriptor: one key, the region from settings, metered and size
 			id: "archil",
 			label: "Archil",
 			keys: [{ name: "ARCHIL_API_KEY", option: "apiKey", required: true }],
-			settings: [{ name: "archilRegion", option: "region" }],
+			settings: [{ name: "archilRegion", option: "region", required: true }],
 			metered: true,
 			sized: true,
 			mounts: ["disk"],
@@ -87,6 +87,9 @@ test("the archil descriptor: one key, the region from settings, metered and size
 			prepareImage: true,
 		},
 	);
+	const region = ARCHIL.settings[0];
+	assert.deepEqual(descriptorProblems({ ...ARCHIL, settings: [{ ...region, required: false }] }), ["a setting's required is true, on a setting with no default"]);
+	assert.deepEqual(descriptorProblems({ ...ARCHIL, settings: [{ ...region, default: "aws-us-east-1" }] }), ["a setting's required is true, on a setting with no default"], "a required setting has no default");
 	assert.ok(isProviderId("archil"), "the registry has it");
 	assert.equal(descriptorOf("archil"), ARCHIL);
 	const { provider } = await setup();

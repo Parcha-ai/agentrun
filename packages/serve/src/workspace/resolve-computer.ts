@@ -11,7 +11,8 @@
 // change (synced-folder.ts). A sandbox must hold it: Mode 1 refuses a sandbox that is not Docker's (only a bind reaches
 // this machine), Mode 2 refuses Docker's (it takes neither). A desktop, a phone and a browser are allowed in both modes:
 // a desktop mounts only where its provider takes the mode's folder and it offers files and exec; a phone and a browser
-// never do. A provider whose required keys are not all saved is refused here, before anything starts; start hands the
+// never do. A provider whose required keys are not all saved, or whose required settings are not all named, is refused
+// here, before anything starts; start hands the
 // provider its declared keys alone. A sandbox's GPUs are held to what its provider declares, with the mode's folder as their mount (the kind its GPU computers take, where the
 // provider takes more than one), in the computer package's checkGpu words, and go into the computer's spec.
 //
@@ -21,6 +22,7 @@
 // serverless exec. runShellOf reads it off a setting before anything starts (the tool plane shows bash unavailable by
 // it), and the claim's runTools takes the same rule over the computer it started.
 import { noExecWords } from "../archil-settings.js";
+import { missingSettings, missingSettingsWords, type ProviderSettings } from "../computer-keys.js";
 import { hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { type BrowserFeatures, type BrowserFile, type BrowserSessionUsage, type BrowserSpec, type ComputerClient, type ComputerSettingKind, configurationOf, connectOf, type GpuSpec, type Group, type HelloResult, imagesOf, type KindCapabilities, type MountKind, type MountReadBack, type MountSpec, mountsOf, type ProviderEntry, type Result, type SettingKindSpec, syncingClient } from "@parcha/agentrun-computer";
 import { CapacityRefused, capacityEnd } from "../computer-capacity.js";
@@ -167,6 +169,9 @@ export type ClaimBrowser = {
  *  computer of the kind, with the run's folder as its mount when it mounts it. A launch that fails throws its words. */
 export type ClaimSide = {
   keysOf(provider: string): Promise<Readonly<Record<string, string>>>;
+  /** The server's settings that are no key (computer-keys.ts ProviderSettings): a provider whose required setting it
+   *  names no value for is refused. Absent: none named. */
+  readonly settings?: ProviderSettings;
   /** Whether a provider that binds a folder of this machine (Docker) answers here now: the Mode 1 default asks it. */
   answers(provider: string): Promise<boolean>;
   /** Its daemon's answer (docker-daemon.ts), asked when a launch on such a provider fails: none answering is refused in
@@ -568,6 +573,9 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   if (missing.length > 0) {
     return { refused: `${entry.label} needs its key${missing.length === 1 ? "" : "s"} ${missing.join(", ")} saved: add ${missing.length === 1 ? "it" : "them"} in ${SETTINGS}.` };
   }
+  // Its required settings (a descriptor's, with no default): a provider the server names none for is not set up.
+  const unset = missingSettings(entry.settings, side.settings);
+  if (unset.length > 0) return { refused: `${missingSettingsWords(entry.label, unset)}: pick another provider for this agent's computer in ${SETTINGS}.` };
   const keys = Object.fromEntries(entry.keys.filter((key) => has(key.name)).map((key) => [key.name, saved[key.name]!]));
 
   const ports: readonly Port[] = kind === "sandbox" ? FOLDER_PORTS

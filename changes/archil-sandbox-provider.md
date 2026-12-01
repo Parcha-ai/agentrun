@@ -4,6 +4,7 @@ kind: feature
 ---
 New computer provider `archil`, on Archil's persistent sandboxes (`providerFor("archil", { apiKey, region })`, subpath `/archil`). It takes the key `ARCHIL_API_KEY` and the `archilRegion` setting, which has no default. Its run folder is the new mount kind `disk`, `{ kind: "disk", disk, region, folder }`: a subdirectory of an Archil disk that Archil mounts at `/workspace` itself, with no token in the computer. A disk in another region than the provider's is refused in words before any call.
 - The `disk` SDK goes from 1.12.0 to 1.15.1.
+- A descriptor setting may say `required: true`; serve has its provider not set up, and refuses an agent's computer on it in words, until the server names the setting. `archilRegion` is one, so serve offers no Archil sandbox yet.
 - A `MachineHost` may declare `parks: "pause"` and give `pause`, `resume` and `start`. The adapter calls none of them yet.
 - A conformance module may give its own `cases`, which the CLI runs after the shared ones, and `--only` takes their ids.
 - serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour. A setting still wins, and a setting that can't be read leaves the time unpriced.

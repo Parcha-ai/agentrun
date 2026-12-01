@@ -758,8 +758,11 @@ The tests that cover every provider read the descriptors, so your descriptor is 
 A credential of several parts is several `keys`. A value that isn't secret but has a default that works for everyone
 (an app name) is a `setting`: the server passes its `default`, and Settings has no field for it. A value with no such
 default (a server URL, a team, project or workspace id) is a key with `required: true`, so Settings asks for it and
-names it while it's missing, as it names a missing secret. Modal's descriptor (`src/descriptors/modal.ts`) is the
-worked example:
+names it while it's missing, as it names a missing secret. A setting with no default that the provider can't be made
+without, and that the server gives from its own configuration rather than a field a person fills, says
+`required: true` (Archil's `archilRegion`, the region of its sandboxes and of the server's disks): a server that names
+none has the provider not set up, and refuses an agent's computer on it in words that name the setting. Modal's
+descriptor (`src/descriptors/modal.ts`) is the worked example:
 
 ```ts
 	keys: [

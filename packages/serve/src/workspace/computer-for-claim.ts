@@ -1293,6 +1293,7 @@ export async function computerForClaim(
   };
   const side: ClaimSide = {
     keysOf: providerKeys(kinds, keyOf),
+    ...(deps.settings ? { settings: deps.settings } : {}),
     answers: deps.answers ?? (async () => false),
     ...(deps.daemon ? { daemon: deps.daemon } : {}),
     // The computer an earlier claim kept at the run's park, when it is this setting's (its provider and kind, holding the

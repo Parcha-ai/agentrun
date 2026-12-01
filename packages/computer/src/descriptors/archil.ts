@@ -9,9 +9,9 @@ export const ARCHIL = defineProvider({
 	label: "Archil",
 	// The account's API key, the one serve's Archil folders take (Archil's keys are per region).
 	keys: [{ name: "ARCHIL_API_KEY", option: "apiKey", required: true }],
-	// The region its sandboxes and disks are in (aws-us-east-1): no default, since a key is for one region and a disk
-	// mounts only in its own.
-	settings: [{ name: "archilRegion", option: "region" }],
+	// The region its sandboxes and disks are in (aws-us-east-1): required, with no default, since a key is for one region
+	// and a disk mounts only in its own. A server that names none has the provider not set up.
+	settings: [{ name: "archilRegion", option: "region", required: true }],
 	metered: true,
 	// Its create answers the vCPUs and memory Archil runs the sandbox at, which its time is priced by.
 	sized: true,
