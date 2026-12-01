@@ -27,7 +27,7 @@ import { danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
 import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
-import { checkProjectRoot, clearProjectRoot, layProjectRoot, rootOwner } from "./project-root.js";
+import { checkProjectRoot, clearProjectRoot, layProjectRoot, rootOwner, watchProjectRoot } from "./project-root.js";
 
 /** The journal stream that holds OpenCode's own events for the session, as `/sync/history` gives them. */
 export const SYNC_STREAM = "opencode.sync";
@@ -256,6 +256,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
     const calls = new CallIds();
     // The drive its repository at the working directory is laid for (./project-root.ts).
     const owner = rootOwner();
+    let unwatchRoot: (() => void) | undefined;
     const stopped = new AbortController();
     const signal = AbortSignal.any([ctx.signal, stopped.signal]);
     let server: OpenCodeServer | undefined;
@@ -450,6 +451,14 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // still running in the same folder (a lost claim's, ending) is waited on; the drive's stop ends the wait and the check.
       await layProjectRoot(root, owner, signal);
       await checkProjectRoot(root, childEnv(options.env ?? process.env, env), options.confine, signal);
+      // Its repository gone while the drive runs, for any reason: OpenCode could take a folder above as its project, so it
+      // is killed at once and the turn fails, in these words.
+      unwatchRoot = watchProjectRoot(root, owner, (why) => {
+        const error = new Error(`opencode: ${why}, so OpenCode was stopped: it would take a folder above the working directory as its project`);
+        server?.kill();
+        stopped.abort(error);
+        ctx.halt?.(error);
+      });
       server = await startOpenCodeServer({
         command: options.command.command,
         args: options.command.args,
@@ -464,6 +473,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       });
       const live = server;
       log("opencode: OpenCode listens", { url: live.url, mcp: mcp.url });
+      // OpenCode resolves its v2 routes' (`/api/*`) project at their first request, and keeps it: asked here, while the
+      // drive's repository is there, so no later request resolves it from a folder above (./project-root.ts). Its answer
+      // is not read.
+      await live.request("GET", "/api/agent", undefined, signal).catch(() => undefined);
 
       // The event stream, open before anything is asked of the session (no event of a turn is missed): each try gets
       // `connectMs` to say `server.connected`, and a stream that does not, or that ends while OpenCode still runs, is
@@ -679,6 +692,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // The config held the drive's keys: it goes with the drive.
       rmSync(configFile, { force: true });
       // Only this drive's own repository: another drive's in the same folder stays.
+      unwatchRoot?.();
       clearProjectRoot(root, owner);
     }
   }

@@ -39,7 +39,10 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
   refuses to start in a folder whose `.git` is not one a drive laid. The repository is the drive's lock on the folder: its
   mark names the drive (a random id, its process, when), a drive takes away only its own, and a drive that finds one a
   running drive holds (a lost claim's, still ending) waits up to a minute for it, then refuses; a dead drive's is laid
-  fresh. A stop ends the wait and kills git's check.
+  fresh. A stop ends the wait and kills git's check. Once OpenCode listens the drive asks its v2 routes once, so their
+  project is resolved while the repository is there. A drive whose repository goes away or changes while it runs, for any
+  reason, is stopped at once and its turn fails: a v2 route first asked after that would take a folder above as its
+  project and import that folder's plugins.
 - **The host's tools only.** Every OpenCode tool is denied, and the host's tools reach it as one MCP server of the
   adapter's own on the loopback interface, behind a key of the session's. OpenCode names them `hands_<tool>` to the
   model; every event the adapter reports uses the host's own names. Each call is a kernel effect, whose intent is

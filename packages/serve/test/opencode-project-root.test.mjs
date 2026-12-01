@@ -8,13 +8,15 @@
 // v2 /api/* registries the walk fills), and git, from the working directory, must find the drive's own repository, never
 // one above it (whose fsmonitor and hooks write markers). With no git on PATH a drive refuses to start.
 // Two drives on one working directory (a lost claim's, still ending, and the next claim's): the second waits for the
-// first to end, and neither takes away the other's repository. A stop while git's check stalls ends the drive at once.
+// first to end, and neither takes away the other's repository, so no plugin under <data> runs in either (with RT-C3, the
+// red team's race in OpenCode's startup). A drive whose repository goes away mid-drive fails closed. A stop while git's
+// check stalls ends the drive at once.
 //
 // Without the pinned binary the tests that run OpenCode skip; with AGENTRUN_OPENCODE_REQUIRE_BINARY=1 (CI) they fail.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -271,9 +273,17 @@ test("a repository a killed drive left is laid fresh: what was put in it is gone
   assert.equal(existsSync(join(cwd, ".git")), false);
 });
 
-test("two drives on one working directory (a lost claim's, still running, and the next claim's): the second waits for the first to end, then lays its own; a third, stopped while it waits, leaves the first's repository; the first's end leaves the second's; both complete", { skip, timeout: 240_000 }, async (t) => {
-  const cwd = join(ROOT, "shared", "data", "scratch", "agent-x", "run-y");
+test("two drives on one working directory (a lost claim's, still running, and the next claim's): no plugin under <data> runs in any drive's OpenCode; the second waits for the first to end, then lays its own; a third, stopped while it waits, leaves the first's repository; the first's end leaves the second's; both complete", { skip, timeout: 240_000 }, async (t) => {
+  const marks = join(ROOT, "shared", "marks");
+  const data = join(ROOT, "shared", "data");
+  const cwd = join(data, "scratch", "agent-x", "run-y");
+  mkdirSync(marks, { recursive: true });
   mkdirSync(cwd, { recursive: true });
+  // <data> holds a repository and every kind of plugin: a drive whose repository another took away would take <data> as
+  // its project and run them.
+  for (const sub of ["objects", "refs"]) mkdirSync(join(data, ".git", sub), { recursive: true });
+  writeFileSync(join(data, ".git", "HEAD"), "ref: refs/heads/main\n");
+  plant(data, marks, "data");
   const gate = () => {
     let open;
     const opened = new Promise((resolve) => (open = resolve));
@@ -320,8 +330,11 @@ test("two drives on one working directory (a lost claim's, still running, and th
   seen.bRan = { ownRepository: typeof inside?.mine === "string" && inside.mine.startsWith(ROOT_MARK) && inside.mine !== markA, top: inside?.top };
   await Promise.all([a.session.close(), b.session.close(), c.session.close()]);
   seen.left = readdirSync(cwd).filter((name) => name.startsWith(".git"));
+  await sleep(3_000);
+  seen.pluginsRan = readdirSync(marks).sort();
   assert.ok(markA?.startsWith(ROOT_MARK), "A ran in a repository a drive laid");
   assert.deepEqual(seen, {
+    pluginsRan: [],
     whileARuns: { aHolds: true, bRequests: 0, cRequests: 0 },
     cEnd: "interrupted",
     afterCStopped: { aHolds: true, top: realpathSync(cwd) },
@@ -330,6 +343,138 @@ test("two drives on one working directory (a lost claim's, still running, and th
     bRan: { ownRepository: true, top: realpathSync(cwd) },
     left: [],
   });
+});
+
+// RT-C3, from the red team's corpus for this change (packages/serve/test/rt4446-attacks.test.mjs on their branch): a lost
+// claim's drive A and the next claim's drive B share the run's scratch folder, and B's OpenCode start is stalled in its
+// host confinement (a deterministic stand-in for OpenCode's seconds of startup, after B laid and checked its repository).
+// On the round-1 build A's end took B's repository away in that window, and B's OpenCode took <data> as its project and
+// ran its plugins. Kept as theirs: the plants, <data>'s repository, the stall and the one assertion (nothing planted
+// runs). Changed for the lock: B cannot lay while A runs, so the stall window comes once A has ended; in it a third drive
+// C, on the same folder, waits for B and is stopped, and its end must leave B's repository.
+test("RT-C3 shared cwd, natural race, no probe: no drive's end takes B's repository while B's OpenCode starts (stalled in its confinement), and no plugin under <data> runs in B", { skip, timeout: 300_000 }, async (t) => {
+  const base = join(ROOT, "shared3");
+  const marks = join(base, "marks");
+  const data = join(base, "data");
+  const cwd = join(data, "scratch", "agent-x", "run-y");
+  const gate = join(base, "gate");
+  mkdirSync(marks, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(gate, { recursive: true });
+  for (const sub of ["objects", "refs"]) mkdirSync(join(data, ".git", sub), { recursive: true });
+  writeFileSync(join(data, ".git", "HEAD"), "ref: refs/heads/main\n");
+  plant(data, marks, "data");
+  // A: its tool call holds until released, so its OpenCode runs while B starts.
+  let releaseA;
+  const aHolds = new Promise((resolve) => (releaseA = resolve));
+  let aStarted;
+  const aIn = new Promise((resolve) => (aStarted = resolve));
+  const a = drive(t, { cwd, dir: join(base, "session-a"), key: "a", during: async () => { aStarted(); await aHolds; return "a released"; } });
+  await aIn;
+  // B: started with a host confinement that, for OpenCode only (git's check runs straight through), says it is about to
+  // start, then waits for `go`.
+  const stall = () => (child) => (child.command === "git" ? { command: "/usr/bin/env", args: [child.command, ...child.args] } : { command: "/bin/sh", args: ["-c", 'touch "$0/b-ready"; until [ -e "$0/go" ]; do sleep 0.05; done; exec "$@"', gate, child.command, ...child.args] });
+  const b = await start(t, { cwd, dir: join(base, "session-b"), key: "b", confine: stall });
+  const ready = async (ms) => {
+    for (const until = Date.now() + ms; Date.now() < until; await sleep(50)) if (existsSync(join(gate, "b-ready"))) return true;
+    return false;
+  };
+  const report = {};
+  // While A runs, B waits for it: its OpenCode never starts.
+  report.bStartedWhileARuns = await ready(3_000);
+  releaseA();
+  report.a = (await a).end;
+  report.bStartedOnceAEnded = await ready(60_000);
+  const markB = markText(cwd);
+  // In B's stall window, C on the same folder waits for B, and is stopped: its end must leave B's repository.
+  const c = await start(t, { cwd, dir: join(base, "session-c"), key: "c" });
+  await sleep(1_500);
+  await c.session.interrupt();
+  report.c = (await c.session.turnEnd()).status;
+  report.bRepositoryInItsStall = markB !== undefined && markText(cwd) === markB;
+  writeFileSync(join(gate, "go"), "");
+  report.b = await b.session.turnEnd();
+  await Promise.all([b.session.close(), c.session.close()]);
+  await sleep(4_000);
+  report.workspaceLine = (JSON.stringify(b.seen[0]?.input ?? "").match(/Workspace root folder: [^\\]+/) ?? [""])[0];
+  report.plantedInB = [...new Set(JSON.stringify(b.seen).match(/PLANTED-[a-z-]+/g) ?? [])];
+  report.marks = readdirSync(marks).sort();
+  assert.deepEqual(report, {
+    bStartedWhileARuns: false,
+    a: { status: "completed" },
+    bStartedOnceAEnded: true,
+    c: "interrupted",
+    bRepositoryInItsStall: true,
+    b: { status: "completed" },
+    workspaceLine: `Workspace root folder: ${realpathSync(cwd)}`,
+    plantedInB: [],
+    marks: [],
+  }, "nothing planted above runs");
+});
+
+test("a drive whose repository goes away while it runs, for any reason, fails closed: OpenCode is stopped at once, the turn fails naming its project root, and no plugin under <data> runs, even when OpenCode's v2 routes are asked with no directory", { skip, timeout: 240_000 }, async (t) => {
+  const base = join(ROOT, "gone");
+  const marks = join(base, "marks");
+  const data = join(base, "data");
+  const cwd = join(data, "scratch", "agent-x", "run-y");
+  mkdirSync(marks, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  for (const sub of ["objects", "refs"]) mkdirSync(join(data, ".git", sub), { recursive: true });
+  writeFileSync(join(data, ".git", "HEAD"), "ref: refs/heads/main\n");
+  plant(data, marks, "data");
+  // In the host tool's call: the repository goes, and OpenCode is asked at once, on its v1 and v2 routes with no
+  // directory (each resolves its location's project from OpenCode's working directory when it has none yet).
+  const asked = {};
+  let done;
+  const finished = new Promise((resolve) => (done = resolve));
+  const r = await drive(t, { cwd, dir: join(base, "session"), key: "gone", confine: recordPassword, during: async (url, passwordFile) => {
+    try {
+      const headers = { authorization: `Basic ${Buffer.from(`opencode:${readFileSync(passwordFile, "utf8")}`).toString("base64")}` };
+      rmSync(join(cwd, ".git"), { recursive: true, force: true });
+      for (const path of ["api/agent", "api/skill", "api/command", "agent", "session"]) {
+        asked[path] = await fetch(`${url}/${path}`, { headers }).then(async (answer) => (await answer.text(), answer.status), () => "refused");
+      }
+      await sleep(3_000);
+      // OpenCode is gone: its port no longer answers.
+      asked.after = await fetch(`${url}/session`, { headers }).then((answer) => answer.status, () => "refused");
+    } finally {
+      done();
+    }
+  } });
+  await finished;
+  await sleep(3_000);
+  t.diagnostic(`asked: ${JSON.stringify(asked)}`);
+  assert.equal(r.end.status, "failed", JSON.stringify(r.end));
+  assert.match(r.end.error, /the drive's project root, is gone, so OpenCode was stopped/);
+  assert.deepEqual({ after: asked.after, marks: readdirSync(marks).sort(), requests: r.seen.length }, { after: "refused", marks: [], requests: 1 }, "OpenCode stopped, nothing planted ran, no model request after");
+});
+
+test("OpenCode's v2 routes take the working directory as their project from the drive's start: asked with no directory while the repository is briefly away (too briefly for any watch), they run no plugin under <data>", { skip, timeout: 240_000 }, async (t) => {
+  const base = join(ROOT, "away");
+  const marks = join(base, "marks");
+  const data = join(base, "data");
+  const cwd = join(data, "scratch", "agent-x", "run-y");
+  mkdirSync(marks, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  for (const sub of ["objects", "refs"]) mkdirSync(join(data, ".git", sub), { recursive: true });
+  writeFileSync(join(data, ".git", "HEAD"), "ref: refs/heads/main\n");
+  plant(data, marks, "data");
+  const asked = {};
+  const r = await drive(t, { cwd, dir: join(base, "session"), key: "away", confine: recordPassword, during: async (url, passwordFile) => {
+    const auth = `opencode:${readFileSync(passwordFile, "utf8")}`;
+    // This process's event loop is held from the rename to its undoing (each request a child process of its own), so the
+    // drive's watch reads the folder only once the repository is back: OpenCode alone answers in between.
+    renameSync(join(cwd, ".git"), join(base, "git-away"));
+    try {
+      for (const path of ["api/agent", "api/skill", "api/command"]) {
+        asked[path] = execFileSync(process.execPath, ["-e", `fetch(process.argv[1], { headers: { authorization: "Basic " + Buffer.from(process.argv[2]).toString("base64") } }).then(async (a) => { await a.text(); console.log(a.status); }, () => console.log("refused"))`, `${url}/${path}`, auth], { encoding: "utf8" }).trim();
+      }
+    } finally {
+      renameSync(join(base, "git-away"), join(cwd, ".git"));
+    }
+  } });
+  await sleep(3_000);
+  assert.deepEqual({ asked, end: r.end, marks: readdirSync(marks).sort() }, { asked: { "api/agent": "200", "api/skill": "200", "api/command": "200" }, end: { status: "completed" }, marks: [] });
 });
 
 test("the repository is the drive's lock: one a running process's drive holds is waited on, then refused and left as it was, and no other drive takes it away; once that process is gone it is laid fresh; a drive of this process that holds one is waited on until its stop; one an earlier drive of this process left is laid fresh", { timeout: 60_000 }, async (t) => {

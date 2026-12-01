@@ -18,11 +18,16 @@
 // over. So the repository is the drive's lock on the folder. It is laid whole under a name of its own and renamed into
 // place, which only one drive can do; its mark names the drive that laid it (a random id, its process, and when); a drive
 // takes away only the repository its own mark names; and a drive that finds one a running drive holds waits for it to
-// end, then refuses. One whose drive is gone (its process ended, or a drive of this process that never took it away) is
-// laid fresh.
+// end, then refuses: a running drive's repository is never removed by another. One whose drive is gone (its process ended,
+// or a drive of this process that never took it away) is laid fresh. A drive whose repository goes away while it runs, for
+// any reason, is stopped at once (watchProjectRoot).
+//
+// Not a working directory of each drive's own: the run's scratch folder is what the run's file tools take as an alias of
+// the run's folder (runner/cli-run-spec.ts runTools `aliases`), so a path the model builds from OpenCode's working
+// directory lands in the run's folder; a folder of the drive's own would be outside that alias.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { type FSWatcher, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { confined, type ConfineChild } from "./host/server.js";
 
@@ -34,6 +39,8 @@ export const ROOT_MARK = "AgentRun: OpenCode's project root, laid for one drive\
  *  claim was lost is stopped by its runner and ends in seconds. */
 export const HOLD_WAIT_MS = 60_000;
 const HOLD_POLL_MS = 200;
+/** How often a running drive reads its repository again, beside the folder's watch (a watch can miss an event). */
+const WATCH_POLL_MS = 1_000;
 /** How long git may take to answer the check. */
 const CHECK_MS = 30_000;
 
@@ -159,6 +166,39 @@ export function clearProjectRoot(dir: string, owner: RootOwner): void {
   } finally {
     held.delete(owner.id);
   }
+}
+
+/** Watch `owner`'s repository at `dir` while the drive runs: `lost` is called once, at once, when it is no longer there as
+ *  the drive laid it (taken away, replaced, its mark changed). The pinned build resolves a location's project once, at
+ *  its first request, and keeps it; but a location first asked after the repository went (its v2 `/api/*` routes, with no
+ *  directory) is resolved from a folder above, and that folder's plugins run in OpenCode's process. So the drive does not
+ *  run on: `lost` stops it. The folder is watched, and read again each second too. Returns the watch's end. */
+export function watchProjectRoot(dir: string, owner: RootOwner, lost: (why: string) => void): () => void {
+  const git = join(dir, ".git");
+  let ended = false;
+  let watcher: FSWatcher | undefined;
+  const end = () => {
+    ended = true;
+    clearInterval(timer);
+    watcher?.close();
+  };
+  const check = () => {
+    if (ended) return;
+    const there = found(git);
+    if (typeof there === "object" && there.owner?.id === owner.id) return;
+    end();
+    lost(`${git}, the drive's project root, is ${there === "absent" ? "gone" : "no longer the repository the drive laid"}`);
+  };
+  const timer = setInterval(check, WATCH_POLL_MS);
+  timer.unref();
+  try {
+    watcher = watch(dir, check);
+    watcher.on("error", check);
+  } catch {
+    // No watch on this folder: the poll alone.
+  }
+  check();
+  return end;
 }
 
 /** Refuse the drive unless git, run as OpenCode will run it (its environment, under the host's confinement), says `dir`
