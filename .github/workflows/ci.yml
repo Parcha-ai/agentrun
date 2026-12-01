@@ -842,7 +842,7 @@ jobs:
   host-isolation-codemode:
     # Code mode's interpreters at their pins, each probed for the host's files, network, environment, /proc and processes
     # (test/host-isolation/code-mode.test.mjs, here alone: outside the test shards' test/*.test.mjs): QuickJS-WASI (no process, require, fetch or Buffer; load reads no host path),
-    # the Monty worker (a child process of the runner's user, with an empty environment and fds 0, 1 and 2 alone) and the
+    # the Monty worker (a child process of the runner's user, with an empty environment and fds 0, 1 and 2 alone, past those the job's own process inherited) and the
     # pinned Codex's code_mode_host, each beside a positive control in plain node and python3 that must reach every one.
     # Code mode is the written exception (an interpreter, with no files, network or environment): any reach fails here.
     needs: [build]

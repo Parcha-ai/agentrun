@@ -18,6 +18,10 @@ import { after, before, test } from "node:test";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { codexAdapter, codexBinary, verifyCodexBinary } from "@parcha/agentrun-harness-codex";
 
+/** The fds this process held before any interpreter started, by number: those it inherited open from whoever started
+ * it (a CI runner leaves pipes open to its steps), which every child below it inherits too, serve's or not. */
+const INHERITED = process.platform === "linux" ? fdsOf("self") : {};
+
 const { metaTools } = await import("../../dist/runner/meta-tools.js");
 
 const CANARY_NAME = "FAKE_CANARY";
@@ -63,7 +67,7 @@ function descendants() {
     try {
       const environ = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean);
       const uid = Number(/^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1]);
-      const fds = Object.fromEntries(readdirSync(`/proc/${pid}/fd`).map((fd) => { try { return [fd, readlinkSync(`/proc/${pid}/fd/${fd}`)]; } catch { return [fd, "?"]; } }));
+      const fds = fdsOf(pid);
       return [{ pid, exe: readlinkSync(`/proc/${pid}/exe`), uid, names: environ.map((p) => p.slice(0, p.indexOf("="))), canary: environ.some((p) => p.includes(CANARY)), fds }];
     } catch { return []; }
   });
@@ -171,7 +175,12 @@ test("QuickJS-WASI (codemode's JavaScript, pi-codemode at its pin) reaches no fi
   assert.match(answer.text, /refused/, `the probe ran: ${answer.text}`);
 });
 
-test("the Monty worker (codemode's Python, @pydantic/monty at its pin) reaches no file, network, environment, /proc or process, and runs as this process's user with an empty environment and only fds 0, 1 and 2", { skip: process.platform !== "linux" && "reads /proc" }, async () => {
+/** `pid`'s open fds: number to what it names. */
+function fdsOf(pid) {
+  return Object.fromEntries(readdirSync(`/proc/${pid}/fd`).map((fd) => { try { return [fd, readlinkSync(`/proc/${pid}/fd/${fd}`)]; } catch { return [fd, "?"]; } }));
+}
+
+test("the Monty worker (codemode's Python, @pydantic/monty at its pin) reaches no file, network, environment, /proc or process, and runs as this process's user with an empty environment and only fds 0, 1 and 2 (past those this process inherited)", { skip: process.platform !== "linux" && "reads /proc" }, async () => {
   reset();
   const { workers, nested } = peeking();
   const answer = await codemode().call({ script: pyProbe("monty", "await tools.peek()"), language: "python" }, { nested, signal: AbortSignal.timeout(60_000) });
@@ -182,7 +191,10 @@ test("the Monty worker (codemode's Python, @pydantic/monty at its pin) reaches n
   const monty = workers.filter((w) => w.exe.endsWith("/monty"));
   assert.ok(monty.length >= 1, `its worker, seen while the script waited on its call: ${JSON.stringify(workers)}`);
   assert.deepEqual(monty.map((w) => w.names), monty.map(() => []), "each worker's environment has no names");
-  assert.deepEqual(monty.map((w) => Object.keys(w.fds).sort()), monty.map(() => ["0", "1", "2"]), `each worker holds fds 0, 1 and 2 alone: ${JSON.stringify(monty.map((w) => w.fds))}`);
+  // Past 0, 1 and 2, a worker holds only what this process was started holding, the same fd naming the same thing:
+  // nothing serve or the pool opened reaches it.
+  const extra = monty.map((w) => Object.entries(w.fds).filter(([fd, what]) => !["0", "1", "2"].includes(fd) && INHERITED[fd] !== what));
+  assert.deepEqual(extra, monty.map(() => []), `each worker holds fds 0, 1 and 2 alone, past what this process inherited (${JSON.stringify(INHERITED)}): ${JSON.stringify(monty.map((w) => w.fds))}`);
   assert.deepEqual(monty.map((w) => w.uid), monty.map(() => process.getuid()), "each worker runs as this process's user, no other");
 });
 
