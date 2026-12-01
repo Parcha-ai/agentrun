@@ -27,9 +27,16 @@
 # builtin printf into base64), so no secret is ever in an environment or a command line. It keeps them for the runner's
 # start, as the server keeps them for its life. The runner is handed them less the server's own (AGENTRUN_TOKEN,
 # AGENTRUN_TOKENS, AGENTRUN_API_KEY), which no runner reads: the seal key, the store's URL and the provider keys.
+#
+# No program but node and this sh holds a secret, or a pipe that carries one: the secrets are read, kept, sorted and
+# written by node (docker/secrets-hand.mjs) and by this shell's builtins and forks, and every other program it runs
+# (mktemp, mkfifo, rm, rmdir, sleep) runs with no such pipe open. In the image only node, sh and tini are root's and 0711;
+# another process of this user can open /proc/<pid>/fd/N of any other program while it runs (docker/dumpable-check.mjs).
 set -u
 
-here=$(cd "$(dirname "$0")/.." && pwd)
+case $0 in */*) here=${0%/*} ;; *) here=. ;; esac
+here=$(cd "$here/.." && pwd)
+hand_secrets=$here/docker/secrets-hand.mjs
 cli=$here/dist/cli.js
 say() { printf 'agentrun-serve: %s\n' "$*" >&2; }
 
@@ -67,6 +74,8 @@ done
 # either process starts: the store, the runs' folders and the installed harnesses are all written there. One not made
 # yet is left to the server, which makes it.
 if [ -n "$data" ] && [ -d "$data" ] && { [ ! -w "$data" ] || [ ! -x "$data" ]; }; then
+  # id and stat say whose it is, with the launcher's pipe closed first.
+  case ${AGENTRUN_SECRETS_FD-} in [0-9]) eval "exec $AGENTRUN_SECRETS_FD<&-" ;; esac
   say "$data is not writable by uid $(id -u), the user this runs as: it is owned by uid $(stat -c %u "$data") with mode $(stat -c %a "$data"); give it to uid $(id -u) (chown $(id -u) $data) or mount one that is"
   exit 1
 fi
@@ -90,37 +99,35 @@ case $listen in
 esac
 health="http://$host:$port/v2/health"
 
-# The launcher's secrets, into this shell's memory (base64, as a variable holds no NUL), and its pipe closed.
+# The launcher's secrets, into this shell's memory (base64, as a variable holds no NUL), and its pipe closed: node
+# reads them, and says how many bytes came short.
 len=
 if [ -n "${AGENTRUN_SECRETS_FD-}" ]; then
   fd=$AGENTRUN_SECRETS_FD
   len=${AGENTRUN_SECRETS_LEN:-0}
   case $fd in [0-9]) ;; *) say "AGENTRUN_SECRETS_FD is a descriptor from 0 to 9, not $fd"; exit 2 ;; esac
   case $len in '' | *[!0-9]*) say "AGENTRUN_SECRETS_LEN is a byte count, not $len"; exit 2 ;; esac
-  eval "held=\$(head -c \"\$len\" <&$fd | base64)"
+  eval "held=\$(node \"\$hand_secrets\" read \"\$len\" <&$fd)" || exit 1
   eval "exec $fd<&-"
-  got=$(printf '%s' "$held" | base64 -d | wc -c)
-  if [ "$got" -ne "$len" ]; then
-    say "the launcher's pipe ended after $got of $len bytes"
-    exit 1
-  fi
 fi
-# The runner's: every NAME=VALUE but the server's own, each still ending in its NUL (grep -z reads to each NUL, so a
-# value with a newline in it stays whole). On a pipe, never a command line.
+# The runner's: every NAME=VALUE but the server's own, each still ending in its NUL. On a pipe, never a command line.
 runner_held=${held-} runner_len=$len
 if [ -n "$len" ]; then
-  runner_held=$(printf '%s' "$held" | base64 -d | { grep -zv -E '^(AGENTRUN_TOKEN|AGENTRUN_TOKENS|AGENTRUN_API_KEY)=' || :; } | base64)
-  runner_len=$(printf '%s' "$runner_held" | base64 -d | wc -c)
+  runner_held=$(printf '%s' "$held" | node "$hand_secrets" drop AGENTRUN_TOKEN AGENTRUN_TOKENS AGENTRUN_API_KEY) || exit 1
+  # Its bytes, from its base64: three for every four characters, less one for each = at its end.
+  case $runner_held in *==) pad=2 ;; *=) pad=1 ;; *) pad=0 ;; esac
+  runner_len=$((${#runner_held} / 4 * 3 - pad))
 fi
 unset AGENTRUN_SECRETS_FD AGENTRUN_SECRETS_LEN
 
 # What each process tells this script, one line each on a pipe of its own: `started NAME PID`, `ended NAME CODE`, and
-# the health wait's `healthy` or `unhealthy`. Opened read-write, so neither end waits; its name is gone at once.
+# the health wait's `healthy` or `unhealthy`. Opened read-write, so neither end waits; its name is gone at once. No other
+# program holds it, so no other process of this user can write a line into it through one.
 dir=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-start.XXXXXX")
 mkfifo -m 600 "$dir/events"
 exec 9<>"$dir/events"
-rm -f "$dir/events"
-rmdir "$dir"
+rm -f "$dir/events" 9>&-
+rmdir "$dir" 9>&-
 
 # Starts "$@" in the background, with the secrets on fd 3 over a pipe of its own when the launcher handed any: $! is it.
 hand() {
@@ -128,16 +135,17 @@ hand() {
     "$@" 9>&- &
     return 0
   fi
-  pipe=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-start.XXXXXX")
-  mkfifo -m 600 "$pipe/secrets"
+  pipe=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-start.XXXXXX" 9>&-)
+  mkfifo -m 600 "$pipe/secrets" 9>&-
   exec 4<>"$pipe/secrets"
   exec 5<"$pipe/secrets"
   exec 4>"$pipe/secrets"
-  rm -f "$pipe/secrets"
-  rmdir "$pipe"
+  rm -f "$pipe/secrets" 4>&- 5<&- 9>&-
+  rmdir "$pipe" 4>&- 5<&- 9>&-
   # The writer: forked twice, so tini reaps it; it holds no read end and none of this script's stdio. Once the process
-  # has read every byte it ends; if the process ends first, its next write fails and it ends.
-  ( (printf '%s' "$held" | base64 -d >&4) & ) 5<&- 9>&- </dev/null >/dev/null 2>&1
+  # has read every byte it ends; if the process ends first, its next write fails and it ends. node turns the base64 back
+  # into bytes: no readable program holds the pipe.
+  ( (printf '%s' "$held" | node "$hand_secrets" write >&4) & ) 5<&- 9>&- </dev/null >/dev/null 2>&1
   exec 4>&-
   AGENTRUN_SECRETS_FD=3 AGENTRUN_SECRETS_LEN=$len "$@" 3<&5 5<&- 9>&- &
   exec 5<&-

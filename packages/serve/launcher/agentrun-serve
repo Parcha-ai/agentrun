@@ -7,14 +7,25 @@
 #
 # Each secret named below that is set goes into one pipe as NAME=VALUE and a NUL, AGENTRUN_SECRETS_LEN bytes in all,
 # on fd AGENTRUN_SECRETS_FD; the server reads exactly that many bytes first thing and closes the pipe. First, each
-# secret moves out of the environment into this shell's own memory, so no process it starts (mktemp, mkfifo, rm, env)
+# secret moves out of the environment into this shell's own memory, so no process it starts (mktemp, mkfifo, rm, rmdir)
 # inherits one; only this launcher's own initial environment ever held them, and its writer's, a fork of it (below). The
 # pipe is a FIFO whose name is gone before any secret is written, and only that fork of this shell writes it, with its
 # builtin printf, as the server reads, so the secrets may come to any length; it is gone once the last byte is in the
-# pipe, or at its next write once the server has exited without reading. `env -u` drops every name from what COMMAND
-# inherits too. The condition:
-# this runs before any run's process exists. A process of the same user started earlier could open the FIFO while it is
-# named.
+# pipe, or at its next write once the server has exited without reading. No secret is on any command line: not this
+# launcher's, its writer's (a fork with the same one), the server's or COMMAND's.
+#
+# No program but this sh and the server (or COMMAND) ever holds the pipe: mktemp and mkfifo run before it is open, rm and
+# rmdir with it closed, and the server is exec'd straight from this shell, its two AGENTRUN_SECRETS_ variables set here.
+# Another process of the same user can open /proc/<pid>/fd/N of any program that user may read, while it runs, and read
+# the pipe through it: in the image only sh, tini and node are not (root's and 0711, docker/dumpable-check.mjs). The
+# conditions: this runs before any run's process exists, and a process of the same user started earlier could open the
+# FIFO while it is named.
+#
+# fs.suid_dumpable: the kernel starts a program its user cannot read with this setting as its dumpable flag. At 0 or 2
+# no other process of that user reads its environment, descriptors or memory; at 1 any one does, as if the program were
+# readable. Where this sh is one its user can't read (the image's), that is what keeps the secrets from such a process,
+# so the launcher refuses to start unless it reads 0 or 2 there. Where its user can read it, every program here is
+# dumpable whatever the setting, and the launcher does not look.
 #
 # AGENTRUN_SEAL_KEY, the key the server keeps every secret under (src/seal-key.ts), is one of them. Not set, the
 # server keeps its own in seal/seal.key in its data directory, beside the store, made at its first start: this launcher
@@ -45,6 +56,16 @@
 # run's: name it here to keep it from the server's too.
 SECRETS='AGENTRUN_TOKEN AGENTRUN_TOKENS AGENTRUN_API_KEY AGENTRUN_STORE_URL AGENT_MODEL_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY BROWSERBASE_API_KEY BROWSERBASE_PROJECT_ID KERNEL_API_KEY OPENROUTER_API_KEY PARTICLE_API_KEY TYPESAFE_API_KEY PARALLEL_API_KEY MONID_API_KEY CURSOR_API_KEY AGENTRUN_SEAL_KEY AGENTRUN_LAUNCH_HOOK_SECRET COMPOSIO_API_KEY AGENTRUN_COMPOSIO_API_KEY ARCHIL_API_KEY E2B_API_KEY ORGO_API_KEY PHONE_HARNESS_API_KEY AGENT37_API_KEY AGENT37_SSH_KEY DAYTONA_API_KEY BOXD_API_KEY MORPH_API_KEY SMOLCLOUD_API_KEY GROUNDBOX_API_KEY VERCEL_TOKEN SPRITES_TOKEN INSTABOX_API_KEY NORTHFLANK_API_TOKEN MARITIME_API_KEY FREESTYLE_API_KEY CLOUDFLARE_RELAY_TOKEN FLY_API_TOKEN RENDER_API_KEY MODAL_TOKEN_ID MODAL_TOKEN_SECRET ANTHROPIC_AUTH_TOKEN ANTHROPIC_OAUTH_TOKEN AI_GATEWAY_API_KEY ANT_LING_API_KEY AWS_ACCESS_KEY_ID AWS_BEARER_TOKEN_BEDROCK AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AZURE_OPENAI_API_KEY BASETEN_API_KEY CEREBRAS_API_KEY CLOUDFLARE_API_KEY COPILOT_GITHUB_TOKEN DEEPSEEK_API_KEY FIREWORKS_API_KEY GEMINI_API_KEY GOOGLE_CLOUD_API_KEY GROQ_API_KEY HF_TOKEN KIMI_API_KEY META_API_KEY MINIMAX_API_KEY MINIMAX_CN_API_KEY MISTRAL_API_KEY MOONSHOT_API_KEY NVIDIA_API_KEY OPENCODE_API_KEY QWEN_TOKEN_PLAN_API_KEY QWEN_TOKEN_PLAN_CN_API_KEY RADIUS_API_KEY TOGETHER_API_KEY XAI_API_KEY XIAOMI_API_KEY XIAOMI_TOKEN_PLAN_AMS_API_KEY XIAOMI_TOKEN_PLAN_CN_API_KEY XIAOMI_TOKEN_PLAN_SGP_API_KEY ZAI_API_KEY ZAI_CODING_CN_API_KEY'
 set -eu
+dumpable_setting=/proc/sys/fs/suid_dumpable
+this_sh=/bin/sh
+if [ ! -r "$this_sh" ]; then
+  dumpable=unreadable
+  { read -r dumpable <"$dumpable_setting"; } 2>/dev/null || :
+  case $dumpable in
+    0 | 2) ;;
+    *) echo "agentrun-serve: fs.suid_dumpable is $dumpable, not 0 or 2, so another process of this user could read the server's environment, descriptors and memory, secrets and all: the launcher refuses to start (set it to 2 on the host: sysctl -w fs.suid_dumpable=2)" >&2; exit 1 ;;
+  esac
+fi
 # Each secret out of the environment and into an unexported variable of this shell (agentrun_secret_<NAME>).
 for name in $SECRETS; do
   eval "given=\${$name+x}"
@@ -70,8 +91,8 @@ mkfifo -m 600 "$dir/secrets"
 exec 4<>"$dir/secrets"
 exec 3<"$dir/secrets"
 exec 4>"$dir/secrets"
-rm -f "$dir/secrets"
-rmdir "$dir"
+rm -f "$dir/secrets" 3<&- 4>&-
+rmdir "$dir" 3<&- 4>&-
 
 # From here to the exec: this shell's builtins and forks of it only.
 total=0
@@ -100,14 +121,13 @@ if [ -n "$locale_set" ]; then LC_ALL=$locale; else unset LC_ALL; fi
 
 if [ "${1-}" = "--" ]; then
   shift
+  [ $# -gt 0 ] || { echo "agentrun-serve: -- needs a COMMAND to start" >&2; exit 2; }
 else
   # The server beside this launcher, found by node from this file's real path: a package manager's bin is a link. The
   # code is CommonJS (no --input-type): a worker thread inherits its process's flags, and Node refuses a worker from a
   # file that inherits --input-type, as a codemode script's sandbox is.
   set -- node -e 'const { realpathSync } = require("node:fs"); const { pathToFileURL } = require("node:url"); const cli = new URL("../dist/cli.js", pathToFileURL(realpathSync(process.argv[1]))); process.argv[1] = cli.pathname; import(cli.href).catch((error) => { process.exitCode = 1; console.error(error); });' "$0" "$@"
 fi
-set -- AGENTRUN_SECRETS_FD=3 "AGENTRUN_SECRETS_LEN=$total" "$@"
-for name in $SECRETS; do
-  set -- -u "$name" "$@"
-done
-exec env "$@"
+# Every secret's name was unset above; these two are all the server is told.
+export AGENTRUN_SECRETS_FD=3 AGENTRUN_SECRETS_LEN="$total"
+exec "$@"

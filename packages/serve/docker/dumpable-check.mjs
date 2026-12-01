@@ -10,14 +10,15 @@
 // CAP_SYS_PTRACE can still open them. Without this, any process of the uid could read them: a run's own tool reading its
 // run's process, or a program of the server's user reading the server's.
 //
-// Each program is started as a child of this check and read by it, while it runs: its environment, its descriptors and
-// its maps must be refused (EACCES), and so must its memory. A readable program (/bin/sleep) is read the same way, as the
+// Each program is started as a child of this check and read by it, while it runs: its environment and its thread's, its
+// descriptors (listed, and one opened), their fdinfo, its maps, memory, cwd, root, exe and io must each be refused
+// (EACCES). exec-window-check.mjs then reads the launcher's whole chain as it starts, forks and execs included. A readable program (/bin/sleep) is read the same way, as the
 // control: this check must read that one, so a refusal comes from the program and not from how this reader is set up.
 // One line for each failure; it exits 1 after the last.
 //
 //   node dumpable-check.mjs [program...]   (default: /usr/local/bin/node /usr/bin/dash /usr/bin/tini)
 import { spawn } from "node:child_process";
-import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { basename } from "node:path";
 
 const PROGRAMS = process.argv.length > 2 ? process.argv.slice(2) : ["/usr/local/bin/node", "/usr/bin/dash", "/usr/bin/tini"];
@@ -49,9 +50,16 @@ const reach = (pid) => {
   };
   return {
     environ: tried(() => readFileSync(`/proc/${pid}/environ`)),
+    "task/<tid>/environ": tried(() => readFileSync(`/proc/${pid}/task/${pid}/environ`)),
     fd: tried(() => readdirSync(`/proc/${pid}/fd`)),
+    "fd/1": tried(() => closeSync(openSync(`/proc/${pid}/fd/1`, "r"))),
+    fdinfo: tried(() => readFileSync(`/proc/${pid}/fdinfo/0`)),
     maps: tried(() => readFileSync(`/proc/${pid}/maps`)),
     mem: tried(() => closeSync(openSync(`/proc/${pid}/mem`, "r"))),
+    cwd: tried(() => readdirSync(`/proc/${pid}/cwd`)),
+    root: tried(() => readlinkSync(`/proc/${pid}/root`)),
+    exe: tried(() => readlinkSync(`/proc/${pid}/exe`)),
+    io: tried(() => readFileSync(`/proc/${pid}/io`)),
   };
 };
 
@@ -67,7 +75,8 @@ const readWhileRunning = async (program) => {
 };
 
 const control = await readWhileRunning(CONTROL);
-for (const what of ["environ", "fd", "maps"]) {
+// mem aside: opening it is ptrace's attach, which a ptrace_scope above 1 refuses even a parent.
+for (const what of Object.keys(control).filter((what) => what !== "mem")) {
   if (control[what] !== "read") fail(`the control, ${CONTROL} (readable), refuses its ${what} to its parent (${control[what]}): this reader reads no process of its uid, so the refusals below prove nothing`);
 }
 for (const program of PROGRAMS) {
@@ -84,4 +93,4 @@ for (const program of PROGRAMS) {
 }
 for (const why of failed) console.error(`dumpable check: FAIL ${why}`);
 if (failed.length) process.exit(1);
-console.log(`dumpable check: PASS as uid ${process.getuid()}: ${PROGRAMS.join(", ")} each root's and 0711; a process of each refuses its environment, descriptors, maps and memory to another process of its uid, which reads ${CONTROL}'s`);
+console.log(`dumpable check: PASS as uid ${process.getuid()}: ${PROGRAMS.join(", ")} each root's and 0711; a process of each refuses ${Object.keys(control).join(", ")} to another process of its uid, which reads ${CONTROL}'s`);
