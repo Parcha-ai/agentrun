@@ -190,6 +190,11 @@ test("an image's install not as its build sealed it is never linked: its bytes c
     "cut short: a file of it gone since the seal": (at) => rmSync(join(at, "node_modules", PACKAGE, "package.json")),
     "no seal": (at) => rmSync(install.bakedSealOf(at)),
     "a seal others can write to": (at) => chmodSync(install.bakedSealOf(at), 0o666),
+    "a seal cut short (not JSON)": (at) => {
+      chmodSync(install.bakedSealOf(at), 0o644);
+      writeFileSync(install.bakedSealOf(at), '{"tree":');
+      chmodSync(install.bakedSealOf(at), 0o444);
+    },
     "laid from a lock other than the one this server ships": (at, entry) => writeFileSync(entry.lock, JSON.stringify({ ...LOCK, packages: { ...LOCK.packages, [`node_modules/${PACKAGE}`]: { version: VERSION, integrity: "sha512-other" } } })),
   };
   for (const [name, change] of Object.entries(cases)) {
@@ -205,6 +210,24 @@ test("an image's install not as its build sealed it is never linked: its bytes c
     assert.ok(!error.message.includes(s.dir), `${name}: the refusal names a path: ${error.message}`);
     assert.ok(!existsSync(s.target), `${name}: linked`);
   }
+});
+
+test("the image's build lays an install again over one already there (fromImage: false); a look at the image never links its install over itself", async (t) => {
+  const s = setup(t, { lays: true });
+  const root = join(s.dir, "image");
+  mkdirSync(root);
+  const at = await bake(root, s.entry);
+  const env = { npm_execpath: s.npm, AGENTRUN_BAKED_HARNESSES: root };
+  // A first use's look, asked for the image's own folder: refused, and the install is left as it was.
+  const error = await npmInstall(s.entry, at, PINS, { env }).then(() => undefined, (e) => e);
+  assert.ok(error instanceof HarnessNotInstalled && /not installed over itself/.test(error.message), error?.message ?? "linked over itself");
+  assert.ok(lstatSync(at).isDirectory() && !lstatSync(at).isSymbolicLink(), "the image's install is gone");
+  assert.ok(!existsSync(s.asked), "npm was started");
+  // The build laying it again: npm lays a fresh install in its place, a folder, which the build then seals again.
+  await npmInstall(s.entry, at, PINS, { env, fromImage: false });
+  assert.ok(existsSync(s.asked), "npm was not started");
+  assert.ok(lstatSync(at).isDirectory() && !lstatSync(at).isSymbolicLink(), "not a fresh folder");
+  assert.equal(s.entry.lacking(at, PINS), undefined);
 });
 
 test("a build's seal is refused for an install that is not its lock's: a package missing, one at another version, or one the lock does not name", async (t) => {

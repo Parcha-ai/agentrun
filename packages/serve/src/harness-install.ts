@@ -574,7 +574,9 @@ export async function sealBake(entry: HarnessInstallEntry, at: string, pins: Har
 async function readSeal(path: string): Promise<BakeSeal | undefined> {
   const st = await lstat(path).catch(() => undefined);
   if (!st?.isFile() || !heldBy(st) || (st.mode & 0o022) !== 0) return undefined;
-  const seal = await readFile(path, "utf8").then((text) => JSON.parse(text) as Partial<BakeSeal>, () => undefined);
+  // A seal that can't be read or isn't JSON (cut short) is no seal: undefined, so the caller says why the install can't
+  // be used, never throws.
+  const seal = await readFile(path, "utf8").then((text) => JSON.parse(text) as Partial<BakeSeal>).catch(() => undefined);
   return typeof seal?.tree === "string" && typeof seal.lock === "string" ? { tree: seal.tree, lock: seal.lock } : undefined;
 }
 
@@ -675,14 +677,20 @@ async function linkBaked(baked: string, dir: string): Promise<void> {
  *  beside it: `npm ci` in a fresh directory beside `dir`, with no key of this server's in its environment, no package's
  *  install script and the optional platform package included; checked whole there (its `lacking`), then renamed into
  *  place and made read-only. Resolves once it is in; rejects with HarnessNotInstalled naming why, and leaves `dir` as it
- *  was. `signal`: aborted, npm is stopped (SIGTERM, then SIGKILL after NPM_STOP_GRACE_MS); `onKilled` hears of a SIGKILL. */
-export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, { lock = entry.lock, env = process.env, timeoutMs = INSTALL_TIMEOUT_MS, signal, onKilled }: { lock?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal; onKilled?: () => void } = {}): Promise<void> {
+ *  was. `signal`: aborted, npm is stopped (SIGTERM, then SIGKILL after NPM_STOP_GRACE_MS); `onKilled` hears of a SIGKILL.
+ *  `fromImage: false`: the image's install is not looked at, for the image's build laying it (scripts/bake-harnesses.mjs),
+ *  which may lay it again over one already there; a server's first use always looks. */
+export async function npmInstall(entry: HarnessInstallEntry, dir: string, pins: HarnessPins, { lock = entry.lock, env = process.env, timeoutMs = INSTALL_TIMEOUT_MS, signal, onKilled, fromImage = true }: { lock?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal; onKilled?: () => void; fromImage?: boolean } = {}): Promise<void> {
   const { version } = pins;
   const fail = (why: string) => new HarnessNotInstalled(entry, dir, version, `Couldn't install ${entry.label} (${entry.package}@${version}) from npm: ${why}`, lock);
   // The image's own install, when it has one at this pin: linked, and nothing is fetched. Else an API-only server stops
   // here: it fetches no harness at run time (runtimeFetchRefused).
-  const baked = await bakedLook(entry, pins, env, lock);
-  if (baked && "at" in baked) return linkBaked(baked.at, dir);
+  const baked = fromImage ? await bakedLook(entry, pins, env, lock) : undefined;
+  if (baked && "at" in baked) {
+    // Never the image's install linked over itself: that would leave a link to itself and remove the install.
+    if (resolve(baked.at) === resolve(dir)) throw new HarnessNotInstalled(entry, dir, version, `${entry.label} (${entry.package}@${version}) is the image's own install here: it is not installed over itself`, lock, false);
+    return linkBaked(baked.at, dir);
+  }
   // Its words name no path of this server and no command to run by hand: its caller has no shell here, and that command
   // would fetch.
   const image = baked ? `its image's install of it for ${pins.platform} can't be used (${baked.why})` : `its image holds no install of it for ${pins.platform}`;

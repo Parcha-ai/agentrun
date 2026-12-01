@@ -25,7 +25,9 @@ for (const id of list.split(",").map((each) => each.trim()).filter(Boolean)) {
   }
   const pins = await PINS[id]();
   const dir = bakedDirOf(root, id, pins);
-  await npmInstall(entry, dir, pins, { env });
+  // fromImage: false: the build lays the install, so it never looks for one (the image's root file may already name this
+  // root, and an install already here is laid again, not linked over itself).
+  await npmInstall(entry, dir, pins, { env, fromImage: false });
   // Its seal beside it: the digest of its tree and of the lock it was laid from, which a server checks before it links the
   // install and again at every claim, so a tree changed or cut short since is never used.
   await sealBake(entry, dir, pins);
