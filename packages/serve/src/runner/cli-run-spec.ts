@@ -24,7 +24,7 @@ import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
 import { claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
-import { HarnessUnavailable } from "../provider.js";
+import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
 import { effortGuidance } from "../effort-guidance.js";
 import { wireName } from "../catalog.js";
@@ -36,9 +36,11 @@ import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
 import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
 import { type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
+import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
+import { launchAllowancesOf } from "../run-limits.js";
 import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
@@ -94,7 +96,7 @@ import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-che
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { monidForClaim, withMonid } from "./monid-run.js";
+import { monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
@@ -164,14 +166,34 @@ type CapPrice = { input: number; output: number; cacheRead: number; cacheWrite: 
 
 /** The model a CLI run of `entry` on `chosen` (modelsOf) is capped at, on its `wire`: the catalog entry that bills it
  *  (its entry's priceModel), priced by capModelOf. A harness its vendor bills to its owner's plan (no model wire of ours:
- *  modelWire, Cursor's) is the plan rule's, as a ChatGPT plan's model is. */
-function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>, wire: HarnessWire): CapModel {
+ *  modelWire, Cursor's) is the plan rule's, as a ChatGPT plan's model is. It is held against the account its route sends
+ *  to (routeChargerOf), whose allowance it draws first until its answer names the deployment that served it; a plan's
+ *  names none. */
+async function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>, wire: HarnessWire): Promise<CapModel> {
   const priced = entry.priceModel(env, chosen.model);
   const listed = chosen.models.getModel(priced.provider, priced.modelId) as { cost?: Partial<CapPrice>; maxTokens?: number } | undefined;
   const capped = capModelOf(priced.modelId, wire, listed, chosen.unpriced.has(priced.modelId) || listed === undefined, priced.provider === PLAN_PROVIDER || priced.provider === CLAUDE_LOGIN_PROVIDER || !modelWire(wire));
+  const chargedBy = capped.plan ? undefined : routeChargerOf(wire, env, chosen.model, entry.id);
+  const charged = chargedBy === undefined ? capped : { ...capped, chargedBy };
   // A model of this machine's own Ollama (the route's translation, provider.ts routedProvider): its requests never count
   // toward the run's free-model limit, as pi's on the same route do (model-route.ts ModelRoute.local).
-  return priced.provider === OLLAMA_PROVIDER ? { ...capped, local: true } : capped;
+  return priced.provider === OLLAMA_PROVIDER ? { ...charged, local: true } : charged;
+}
+
+/** Who a CLI run of `model` on `wire` is held against before each request is sent: the account of the route its proxy
+ *  sends to (providerFor, model-charger.ts routeChargedBy), so a run naming `openai/<id>` on OpenRouter's key alone draws
+ *  openrouter's allowance. A route this host refuses sends nothing (the run is refused at its start), and its cap model
+ *  (a save's cap warning) is held against the model's primary provider. */
+function routeChargerOf(wire: HarnessWire, env: NodeJS.ProcessEnv, model: ModelRef, who: string): string | undefined {
+  const named = `${model.provider}/${model.modelId}`;
+  let route: ReturnType<typeof providerFor>;
+  try {
+    route = providerFor(wire, env, model, who);
+  } catch (error) {
+    if (error instanceof HarnessUnavailable) return primaryModelProvider(named);
+    throw error;
+  }
+  return routeChargedBy(route, named);
 }
 
 /** The context window of the run's model (modelsOf), in tokens, from its catalog entry, or the entry that bills it (its
@@ -675,7 +697,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
 
   // The run's cap (its launch's maxCostUsd): the kernel's check before each paid request, at the catalog price of the
   // model that bills the run, and what a refusal does to the run, with the kernel's raise rule.
-  const capModel = chosenCapModel(entry, env, chosen, facts.wire);
+  const capModel = await chosenCapModel(entry, env, chosen, facts.wire);
   const capUsd = launch.maxCostUsd;
   // The run's one cap, as the loop's runCap reads it (adapter-loop.ts RunCapConfig): the launch's cap figure (undefined
   // uncapped), the model that bills this CLI run priced WITH tiers, strict where the launch says. The loop builds the
@@ -697,6 +719,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     freeRequests: freeRequestLimitOf(deps.env, body.maxRequests),
     // The agent's own limit alone, which a local model's requests count toward too (run-cap.ts maxRequests).
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
+    // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
+    ...launchAllowancesOf(launch),
   };
   const cap = capUsd === undefined
     ? undefined
@@ -735,7 +759,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const held = run.redact;
   // The run's monid endpoints (monid-run.ts), one host tool each from its revision's pin, on the claim's keys and beside
   // its MCP tools in the loop's one catalog seam; their answers pass the redactors as the web tools' do.
-  const monid = monidForClaim(revisionRow.monidPin ?? undefined, { ...claimed }, () => written, claim.runId, () => launch.maxCostUsd !== undefined, fakes?.monid);
+  const monid = monidWhereHeld(revisionRow.monidPin ?? undefined, { ...claimed }, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, held)) });
   // A run whose web_search is the harness's own search (ownSearchRuns: native on its plane, Claude's WebSearch, Codex's
   // live search) is not handed the host's web_search beside it.

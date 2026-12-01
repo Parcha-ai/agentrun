@@ -1468,8 +1468,12 @@ owner's.
 - **Before you upgrade.** In Archil mode, an agent's files from before this release stay on the old server disk at
   Archil; the agent starts on a new disk of its own. `diskId` is no longer a setting: there is no server-wide disk, and
   no agent falls back to one.
-- **Later, narrower tokens.** Archil's tokens reach a whole disk; nothing narrower exists today. If Archil ships
-  path-scoped tokens, a run's token narrows from its disk to its own folder with no other change.
+- **Who holds a run's token.** Archil's tokens reach a whole disk; nothing narrower exists today (a token user names
+  no folder, and a mount names its folder on the client's side). So the token stays out of the run's reach: the runner
+  mints it for the computer that mounts the run's folder, whose root helper alone takes it, and the run's tools in that
+  computer never see it. The folder Workspace a runner hands a run's own process refuses `mountSpec()` and mints
+  nothing. If Archil ships path-scoped tokens, a run's token narrows from its disk to its own folder with no other
+  change.
 
 **A Daytona computer's snapshot.** `AGENTRUN_DAYTONA_SNAPSHOT` names the snapshot (its id or name) every Daytona
 computer is made from, as `AGENTRUN_DOCKER_IMAGE` names Docker's image; unset, it is Daytona's default snapshot. One of
@@ -6305,8 +6309,10 @@ carries no cost at all, as from a provider that does not price the model. The te
   run needs are read from the store at its claim, opened with the seal key, and are put on that run's environment alone.
   It gets none of the computer providers' account keys ([Sandbox](#sandbox)), not the Archil account key
   (`ARCHIL_API_KEY`), from which the claim mints the run's own mount credential, and not the Composio account key
-  (`COMPOSIO_API_KEY` and `AGENTRUN_COMPOSIO_API_KEY`), which the runner sends only as a granted Composio server's MCP header. A tool key reaches it only when its
-  revision names a tool the key unlocks (`MONID_API_KEY` a monid tool, `BROWSERBASE_API_KEY` and `KERNEL_API_KEY` `browser`; a workflow's
+  (`COMPOSIO_API_KEY` and `AGENTRUN_COMPOSIO_API_KEY`), which the runner sends only as a granted Composio server's MCP header. A run in a
+  process of its own never gets the monid key (`MONID_API_KEY`) either: its runner holds it and makes each of the run's
+  monid calls for it, only to an endpoint the run's revision pinned, booked on the run's ledger. A tool key reaches it only when its
+  revision names a tool the key unlocks (`MONID_API_KEY` a monid tool in the runner's process, `BROWSERBASE_API_KEY` and `KERNEL_API_KEY` `browser`; a workflow's
   tools are those its model and call nodes name), and a model key only when its model needs it ([Models](#models)), read
   from the revision at each claim, a resume after a restart included.
 - A variable named like a key that is not on the launcher's list (`capabilities.secrets.names`) is left out of every
