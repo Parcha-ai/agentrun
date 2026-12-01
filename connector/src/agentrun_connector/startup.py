@@ -36,7 +36,7 @@ def configure(state, action):
                 value = value.replace("$", "$$")
             return '"' + value.replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"') + '"'
         content = ("[Unit]\nDescription=AgentRun observation connector\nAfter=network-online.target\n\n[Service]\n"
-                   "Type=simple\nExecStart=" + quote(sys.executable, exec_start=True) + " -I -m agentrun_cli daemon start --foreground --state-dir " +
+                   "Type=simple\nExecStart=" + quote(sys.executable, exec_start=True) + " -I -m agentrun_connector daemon start --foreground --state-dir " +
                    quote(str(state.directory), exec_start=True) + "\nEnvironment=" + quote("PATH=" + os.environ.get("PATH", "")) +
                    "\nRestart=on-failure\nRestartSec=30\nUMask=0077\n\n[Install]\nWantedBy=default.target\n")
         fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)

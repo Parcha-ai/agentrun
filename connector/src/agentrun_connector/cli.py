@@ -45,7 +45,7 @@ ERROR_MESSAGES = {
     "explicit_selection_and_workspace_required": "Noninteractive connect requires an explicit workspace and session or subscription selection.",
     "workspace_not_authorized": "Choose a workspace returned by the authenticated identity.",
     "invalid_selection": "Choose one or more discovered sessions or explicit subscriptions, up to 1,000 selections per connector.",
-    "no_supported_sessions": "No supported local sessions were found. Start a Claude Code session or use a Codex app-server daemon with visible threads, then run agentrun discover and connect again. Installing the Codex CLI alone does not expose sessions.",
+    "no_supported_sessions": "No supported local sessions were found. Start a Claude Code session or use a Codex app-server daemon with visible threads, then run agentrun-connector discover and connect again. Installing the Codex CLI alone does not expose sessions.",
     "invalid_project": "Choose a project ID from local discovery.",
     "unsupported_harness": "Choose an available Claude Code or Codex source.",
     "unsafe_state": "Use a private state directory owned by you without symlinks.",
@@ -330,7 +330,7 @@ def main(argv=None):
     if incoming and incoming[0] == "remote":
         from .remote import main as remote_main
         return remote_main(incoming[1:])
-    parser = argparse.ArgumentParser(prog="agentrun")
+    parser = argparse.ArgumentParser(prog="agentrun-connector")
     parser.add_argument("command", choices=["setup", "hook", "discover", "connect", "status", "daemon", "disconnect", "startup"])
     parser.add_argument("action", nargs="?", choices=["start", "stop", "enable", "disable", "status"])
     parser.add_argument("--state-dir", default=str(Path.home() / ".agentrun"))

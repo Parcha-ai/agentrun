@@ -3,8 +3,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
-from agentrun_cli.network import APIError, InvalidResponse, request
-from agentrun_cli.device_auth import provider_request
+from agentrun_connector.network import APIError, InvalidResponse, request
+from agentrun_connector.device_auth import provider_request
 from test_cli_process import Peer
 
 
@@ -31,7 +31,7 @@ class NetworkResponses(unittest.TestCase):
     def test_programming_error_from_success_read_is_not_swallowed(self):
         opener = MagicMock()
         opener.open.return_value.__enter__.return_value.read.side_effect = RuntimeError("test programming error")
-        with patch("agentrun_cli.network.build_opener", return_value=opener):
+        with patch("agentrun_connector.network.build_opener", return_value=opener):
             with self.assertRaisesRegex(RuntimeError, "test programming error"):
                 request("http://127.0.0.1", None, "GET", "/identity")
 
@@ -41,7 +41,7 @@ class NetworkResponses(unittest.TestCase):
         error = HTTPError("http://127.0.0.1", 401, "Unauthorized", {"Retry-After": "17"}, body)
         opener = MagicMock()
         opener.open.side_effect = error
-        with patch("agentrun_cli.network.build_opener", return_value=opener):
+        with patch("agentrun_connector.network.build_opener", return_value=opener):
             with self.assertRaisesRegex(RuntimeError, "test programming error"):
                 request("http://127.0.0.1", None, "GET", "/identity")
 
@@ -50,12 +50,12 @@ class HookErrors(unittest.TestCase):
     def test_unexpected_hook_programming_errors_remain_visible(self):
         from io import BytesIO
         from types import SimpleNamespace
-        from agentrun_cli.hooks import emit
+        from agentrun_connector.hooks import emit
         opener = MagicMock()
         opener.open.side_effect = RuntimeError("test programming error")
-        with patch("agentrun_cli.hooks.sys.stdin", SimpleNamespace(buffer=BytesIO(
+        with patch("agentrun_connector.hooks.sys.stdin", SimpleNamespace(buffer=BytesIO(
                 b'{"hook_event_name":"Stop","session_id":"fixture-session"}'))), \
-                patch("agentrun_cli.hooks.build_opener", return_value=opener):
+                patch("agentrun_connector.hooks.build_opener", return_value=opener):
             with self.assertRaisesRegex(RuntimeError, "test programming error"):
                 emit("http://127.0.0.1:1/v1/logs")
 
@@ -83,7 +83,7 @@ class DeviceResponses(unittest.TestCase):
     def test_programming_error_from_success_read_remains_visible(self):
         opener = MagicMock()
         opener.open.return_value.__enter__.return_value.read.side_effect = RuntimeError("test programming error")
-        with patch("agentrun_cli.device_auth.build_opener", return_value=opener):
+        with patch("agentrun_connector.device_auth.build_opener", return_value=opener):
             with self.assertRaisesRegex(RuntimeError, "test programming error"):
                 provider_request("http://127.0.0.1/fixture")
 
@@ -93,7 +93,7 @@ class DeviceResponses(unittest.TestCase):
         error = HTTPError("http://127.0.0.1/fixture", 401, "Unauthorized", {}, body)
         opener = MagicMock()
         opener.open.side_effect = error
-        with patch("agentrun_cli.device_auth.build_opener", return_value=opener):
+        with patch("agentrun_connector.device_auth.build_opener", return_value=opener):
             with self.assertRaisesRegex(RuntimeError, "test programming error"):
                 provider_request("http://127.0.0.1/fixture")
 

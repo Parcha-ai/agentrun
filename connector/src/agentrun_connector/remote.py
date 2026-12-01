@@ -582,7 +582,7 @@ def start(state, bridge=None):
         raise ValueError('This is a history-only connection. Create a new live connection to run an agent.')
     if running(state):
         return
-    command = [sys.executable, '-m', 'agentrun_cli', 'remote', 'worker', '--foreground', '--state-dir', str(state.directory)]
+    command = [sys.executable, '-m', 'agentrun_connector', 'remote', 'worker', '--foreground', '--state-dir', str(state.directory)]
     if bridge or state.data.get('bridge'):
         command += ['--bridge', bridge or state.data['bridge']]
     log = os.open(state.directory / 'remote-worker.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
@@ -893,7 +893,7 @@ def safe_message(error):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='agentrun remote', description='Explicitly connect a source-machine native setup to an OSS AgentRun server.')
+    parser = argparse.ArgumentParser(prog='agentrun-connector remote', description='Explicitly connect a source-machine native setup to an OSS AgentRun server.')
     parser.add_argument('action', choices=['discover', 'history-preview', 'connect', 'enable-sync', 'import-history', 'worker', 'status', 'disconnect'])
     parser.add_argument('--state-dir', default=str(Path.home() / '.agentrun-remote'))
     parser.add_argument('--origin')

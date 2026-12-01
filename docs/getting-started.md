@@ -4,7 +4,7 @@ Choose where your agents run:
 
 | Option | Start here | Who operates the server |
 | --- | --- | --- |
-| **AgentRun Cloud** | [Create an account or sign in](https://console.agentrun.ai/) | The Grep team |
+| **AgentRun Cloud** | [Create an account or sign in](https://console.agentrun.ai/) | The AgentRun team |
 | **Local** | [Have your coding agent set it up](#run-locally) | You |
 | **Self-hosted** | [Deploy on Render or Docker](../README.md#deploy-it) | You, on your infrastructure |
 
