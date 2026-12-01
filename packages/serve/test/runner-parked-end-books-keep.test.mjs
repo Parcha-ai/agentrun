@@ -18,7 +18,8 @@ const PRICES = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_E2B: "0.00001", AGENTRUN_C
 /** run-1 parked by runner-a, its desktop kept `keptMs` ago (its row pinned to runner-b, held), then stopped: runner-a's
  *  next claim of it only ends it (endRetried), with no loop. */
 async function stoppedWhileParked(t, keptMs) {
-  const opened = await stores({ runners: 1 });
+  // The store's clock stands still (a fake one): the keep's booked time is read on it, to the ms.
+  const opened = await stores({ runners: 1, time: () => 1_800_000_000_000 });
   const [store] = opened.runners;
   await queue(opened.server, "run-1");
   const parking = startRunner({ store, createLoop: fauxLoops({ park: true }).createLoop, name: "runner-a", pollMs: 20 });
