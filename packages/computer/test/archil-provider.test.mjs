@@ -144,6 +144,8 @@ test("create with a disk mount gives Archil its native mount of the folder at /w
 	const order = vendor.calls.filter(([name, id]) => (name === "stop" || name === "delete") && id === computer.id).map(([name]) => name);
 	assert.deepEqual(order, ["stop", "delete"], "stop, then delete");
 	assert.equal(vendor.records.get(computer.id).status, "deleted");
+	assert.deepEqual(vendor.fake.rootRuns, [], "release let nothing go by hand: no final sync, no checkin; the disk is Archil's, let go with its sandbox");
+	assert.equal(vendor.fake.syncs.length, 0, "no archil sync at release");
 });
 
 test("the wire: the real SDK sends a disk mount as Archil's disk_id, subdirectory and path, exclusive, and egress deny for network none", async (t) => {
@@ -180,6 +182,34 @@ test("the wire: the real SDK sends a disk mount as Archil's disk_id, subdirector
 	assert.deepEqual(posted.body.mounts, [{ disk_id: DISK, read_only: false, conditional: false, path: "/workspace", subdirectory: FOLDER }], "Archil's native mount, exclusive");
 	assert.deepEqual(posted.body.network, { egress: { default: "deny" } }, "Archil's egress deny, a second layer under init's");
 	assert.match(posted.url, /wait=false/);
+	assert.equal(posted.body.idle_ttl_seconds, 0, "the idle timer is off: a computer with no process attached is still in use");
+	assert.ok(Math.abs(posted.body.max_ttl_seconds - 3_600) <= 2, `the backstop is the request's, an hour away, not Archil's longest: ${posted.body.max_ttl_seconds}`);
+});
+
+test("a label Archil can't store is refused in words, with no call: a name outside 1-63 of letters, digits and ._/:-, or a value over 256 bytes", async () => {
+	const { vendor, provider } = await setup();
+	for (const [labels, words] of [
+		[{ "has space": "1" }, /label name of 1 to 63/],
+		[{ ["n".repeat(64)]: "1" }, /label name of 1 to 63/],
+		[{ "agentrun.note": "v".repeat(257) }, /at most 256 bytes/],
+	]) {
+		const refusals = provider.check({ ...SPEC, labels });
+		assert.ok(refusals.some(({ field, message }) => field === "labels" && words.test(message)), `${JSON.stringify(Object.keys(labels))}: ${JSON.stringify(refusals)}`);
+		assert.equal((await create(provider, { ...SPEC, labels })).ok, false);
+	}
+	assert.deepEqual(vendorCalls(vendor), [], "no call reached Archil");
+	assert.deepEqual(provider.check({ ...SPEC, labels: { "agentrun.note/a:b-c_d": "v".repeat(256) } }), []);
+});
+
+test("a disk mount holds to the Archil rule: made for a labelled run, under its claim epoch, in that run's folder", async () => {
+	const { vendor, provider } = await setup();
+	const unlabelled = provider.check({ ...SPEC, mount: DISK_MOUNT });
+	assert.ok(unlabelled.some(({ field, message }) => field === "labels" && /agentrun\.run/.test(message)), JSON.stringify(unlabelled));
+	assert.ok(unlabelled.some(({ field, message }) => field === "labels" && /agentrun\.epoch/.test(message)), JSON.stringify(unlabelled));
+	const another = provider.check({ ...SPEC, labels: runLabels("r9876543210", 1), mount: DISK_MOUNT });
+	assert.ok(another.some(({ field, message }) => field === "mount" && /not the run this computer is labelled for/.test(message)), JSON.stringify(another));
+	assert.equal((await create(provider, { ...SPEC, mount: DISK_MOUNT })).ok, false);
+	assert.deepEqual(vendorCalls(vendor), [], "no call reached Archil");
 });
 
 test("a disk in another region than the provider's is refused in words before any call to Archil", async () => {
@@ -326,6 +356,25 @@ test("delete stops a running sandbox before it deletes it, and one Archil no lon
 	await provider.host.delete("6f1c2a3b-0000-4000-8000-0000000000ff", CTX);
 });
 
+test("a sandbox gone between delete's read and its calls is deleted already: Archil's 404 on stop or delete is done", async () => {
+	const { vendor, provider } = await setup();
+	const id = await sandbox(provider);
+	// Another delete takes it as this one's stop goes out: stop and delete each answer 404.
+	const push = vendor.calls.push.bind(vendor.calls);
+	vendor.calls.push = (...entries) => {
+		const length = push(...entries);
+		if (entries.some(([name, of]) => name === "stop" && of === id)) vendor.records.get(id).status = "deleted";
+		return length;
+	};
+	await provider.host.delete(id, CTX);
+	assert.deepEqual(
+		vendor.calls.filter(([name, of]) => ["stop", "delete"].includes(name) && of === id).map(([name]) => name),
+		["stop", "delete"],
+		"both went out, and each 404 read as done",
+	);
+	assert.equal(await provider.host.get(id, CTX), undefined);
+});
+
 test("the leftover sweep lists every sandbox and keeps only ours, by name prefix and labels; it stops, then deletes them, and leaves others' alone", async () => {
 	const run = { "agentrun.conformance": "0123456789ab" };
 	const others = [
@@ -425,6 +474,7 @@ test("the disk mount reads back from inside and from Archil: nothing at /workspa
 		["read-only", (_m, rec) => (rec.mounts[0].readOnly = true), /not exclusive/],
 		["another folder", (_m, rec) => (rec.mounts[0].subdirectory = "agents/a1/runs/other/work"), /runs\/other\/work/],
 		["not listed", (_m, rec) => (rec.mounts = []), /Archil does not list/],
+		["inside shows another folder than Archil lists", (m) => (m.box.mounted = { ...m.box.mounted, folder: `agents/a1/runs/${RUN}/other` }), /where Archil lists/],
 	]) {
 		const { vendor, provider } = await setup();
 		const computer = made(await create(provider, diskSpec()));
