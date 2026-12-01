@@ -39,7 +39,9 @@ function counted(store, clock, buildMs = 0) {
  *  test. */
 function handTimers(t) {
   const real = { setTimeout: globalThis.setTimeout, setImmediate: globalThis.setImmediate };
-  const fromLister = () => /run-listing\.js/.test(new Error().stack ?? "");
+  // The frame that called the timer is run-listing.js's own: a store's timer set further down a call the lister made
+  // (a pool's connection wait on Postgres) has the lister deeper in its stack, never as its caller.
+  const fromLister = () => /run-listing\.js/.test((new Error().stack ?? "").split("\n")[3] ?? "");
   const scheduled = [];
   let told;
   const timers = {
