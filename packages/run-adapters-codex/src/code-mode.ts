@@ -8,7 +8,9 @@
 //  - writes the tie to the session's records before the call runs;
 //  - answers, after a recovery, a `never` call the log already holds a completed outcome for from the log, one re-issue for each;
 //  - answers a cut-off `exec` with a custom tool call output built from the nested calls the log holds for it, and runs nothing;
-//  - gives the model the harness's note about an interrupted turn as a developer message, once per interrupted turn.
+//  - gives the model the harness's note about an interrupted turn as a developer message, once per interrupted turn;
+//  - tells the harness when the code-mode host did not run a script: Codex answered it with no script status, or the host
+//    left an exec or a wait unanswered well past the time Codex waits before it yields.
 import type { OwnCalls } from "@parcha/agentrun-kernel";
 import type { DriveContext, SessionState } from "./host/kernel.js";
 import type { ResultBudget, SessionMachine } from "./host/process.js";
@@ -72,10 +74,21 @@ export interface CodeModeDeps {
   /** The bridge's budget (CodexHarnessOptions.resultBudget): a result handed Codex from the log is held to it as the
    *  bridge holds one it runs. */
   budget?: ResultBudget;
-  /** Told, live, of an exec Codex answered itself because its code-mode host is off or did not start (ScriptEvent.hostDown,
-   *  Codex's words), when none of that exec's nested calls ran: the script never ran, and the turn fails on it. */
-  hostDown?(text: string): void;
+  /** Told, live, when the code-mode host did not run a script to its end, and the turn fails on it: Codex answered its `exec`
+   *  (or the `wait` on its cell) with no script status (ScriptEvent.unrun, Codex's words; scripts.ts SCRIPT_STATUS), whether or
+   *  not a nested call of it ran first (a script that lost its host part way is no completed turn); or the host left the
+   *  `exec` or `wait` unanswered for `ms` (HOST_SILENCE_MS past its yield), with no nested call of it running. Not for an
+   *  output this drive wrote itself (a recovered exec's). `text`: what to say of it. */
+  hostFailed?(text: string): void;
+  /** When the invocation ends (the harness's deadline): a script's wait is not bounded past it. */
+  deadline?: number;
 }
+
+/** How long past its yield (the time Codex waits on an `exec` or a `wait` before it answers "Script running") the code-mode host
+ *  may leave one unanswered, no nested call of it running, before the turn fails. The first `exec` of a session also starts
+ *  the host: Codex gives up on its handshake by itself at about 30 s, inside this. Codex itself waits on the host without
+ *  bound: a host that took the session and then went quiet held the turn open until the invocation was stopped. */
+export const HOST_SILENCE_MS = 60_000;
 
 interface Dangling {
   callId: string;
@@ -198,8 +211,30 @@ export function codeMode(deps: CodeModeDeps) {
   const scripts = new Scripts();
   /** The exec each nested call was admitted under. */
   const execOf = new Map<string, string>();
-  /** The execs a nested call of which ran and succeeded: their host started, whatever Codex answered after. */
-  const ranUnder = new Set<string>();
+  /** The execs this drive answered itself (recoverItems): their output is the session's words, with no script status. */
+  const answeredHere = new Set<string>();
+  /** The `exec` or `wait` waiting on the code-mode host now (its script, and how long Codex waits before it yields), the
+   *  nested calls of a script running now, and the timer on the host's silence (HOST_SILENCE_MS). */
+  let awaited: { exec: string; yieldMs: number } | undefined;
+  let nestedLive = 0;
+  let silence: ReturnType<typeof setTimeout> | undefined;
+  /** Times the host's silence again: from now, while an `exec` or `wait` waits on it and no nested call runs. */
+  const watch = () => {
+    if (silence) clearTimeout(silence);
+    silence = undefined;
+    if (!awaited || nestedLive > 0 || !deps.hostFailed) return;
+    const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - Date.now());
+    const ms = Math.min(awaited.yieldMs, left) + HOST_SILENCE_MS;
+    silence = setTimeout(() => {
+      silence = undefined;
+      deps.hostFailed?.(`the host left it unanswered for ${Math.round(ms / 1000)} s`);
+    }, ms);
+    silence.unref?.();
+  };
+  machine.signal?.addEventListener?.("abort", () => {
+    awaited = undefined;
+    watch();
+  }, { once: true });
   /** After a recovery: the `never` calls the log holds a completed outcome for, by tool and arguments, until the turn ends. Each answers one re-issue. */
   const recovered = new Map<string, { tool: string; text: string; sent?: string }[]>();
   /** Each `exec` whose row this drive opened on the host's record (SessionIO.ownCalls): its end waits for that write. */
@@ -239,10 +274,14 @@ export function codeMode(deps: CodeModeDeps) {
   // recovery ran or found cut off, failed as the recovery recorded (RECOVERED_END_STREAM).
   machine.onRolloutLine?.((line) => {
     const said = scripts.note(line);
-    if (said?.kind === "finished" && said.hostDown !== undefined && !ranUnder.has(said.exec)) deps.hostDown?.(said.hostDown);
-    if (!said || !deps.ownCalls) return;
+    if (!said) return;
+    // Codex waits on the host from an exec's line or a wait's on its cell, until an output answers it.
+    awaited = said.kind === "opened" || said.kind === "waiting" ? { exec: said.exec, yieldMs: said.yieldMs } : awaited?.exec === said.exec ? undefined : awaited;
+    watch();
+    if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`);
+    if (!deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
-    else endRow(said.exec, said.output, said.failed);
+    else if (said.kind === "finished") endRow(said.exec, said.output, said.failed);
   });
 
   /** The script a nested call is tied to now, as the log and the proxy's latest answer have it. */
@@ -349,13 +388,21 @@ export function codeMode(deps: CodeModeDeps) {
           // whether or not the answer was built, so a call whose answer throws leaves none in the bridge for the session's life.
           let extras: { images?: readonly Image[]; structured?: unknown } | undefined;
           let answer: unknown;
+          // A script's nested call running is no silence of the host's: its timer starts again once the call is answered.
+          const nested = NESTED_CALL.test(callId);
+          if (nested) {
+            nestedLive += 1;
+            watch();
+          }
           try {
             answer = await next(req);
           } finally {
             extras = deps.bridge.take?.(callId);
+            if (nested) {
+              nestedLive -= 1;
+              watch();
+            }
           }
-          const under = NESTED_CALL.test(callId) ? execOf.get(callId) : undefined;
-          if (under !== undefined && (answer as { success?: unknown } | undefined)?.success !== false) ranUnder.add(under);
           // A script's nested call gets the tool's value, images and all, to compute on (scriptAnswer); the model's own
           // call gets the words and the images to look at.
           return NESTED_CALL.test(callId) ? scriptAnswer(answer, extras) : withImages(answer, extras?.images);
@@ -446,7 +493,10 @@ export function codeMode(deps: CodeModeDeps) {
           }
           // This output finishes the cell's exec, and it carries no status header: that exec ends as its last call says.
           const exec = cell === undefined ? undefined : yielders.execOn(cell);
-          if (exec !== undefined) journal.append(RECOVERED_END_STREAM, { exec, failed: recoveredFailed(ties.filter((tie) => tie.exec === exec).map(fact)) });
+          if (exec !== undefined) {
+            journal.append(RECOVERED_END_STREAM, { exec, failed: recoveredFailed(ties.filter((tie) => tie.exec === exec).map(fact)) });
+            answeredHere.add(exec);
+          }
           items[i] = withOutputKind(waited !== undefined ? { ...item, output: waited } : pictured !== undefined ? { ...item, output: pictured } : item, c);
           return;
         }
@@ -455,6 +505,7 @@ export function codeMode(deps: CodeModeDeps) {
         const recovered = execRecovery(own, loose, budgets[i]);
         items[i] = { type: "custom_tool_call_output", call_id: c.callId, output: recovered.output };
         journal.append(RECOVERED_END_STREAM, { exec: c.callId, failed: recoveredFailed(own) });
+        answeredHere.add(c.callId);
         built.add(i);
         shown.push(...recovered.shown);
       });
@@ -502,6 +553,8 @@ export function codeMode(deps: CodeModeDeps) {
     /** A turn ended: the calls answered from the log were for it alone. */
     turnEnded(): void {
       recovered.clear();
+      awaited = undefined;
+      watch();
     },
   };
 }

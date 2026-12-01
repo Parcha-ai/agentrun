@@ -271,8 +271,11 @@ interface ActiveTurn {
   id?: string;
   /** The provider cut the turn's answer at its output limit (the model proxy read it before Codex had it). */
   cut?: { outputTokens?: number; capCut?: CapCut };
-  /** Codex answered an exec itself, its code-mode host off or not started (Codex's words): the turn fails with them. */
-  hostDown?: string;
+  /** The code-mode host did not run a script of the turn (CodeModeDeps.hostFailed, what is said of it): the turn fails with it. */
+  hostFailed?: string;
+  /** The harness stopped the turn itself (a command past the invocation's deadline): Codex's answer to an exec it stopped
+   *  ("aborted by user ...") is the stop's, not the host's. */
+  stopped?: true;
   /** Completed agent messages since the last transcript entry. */
   said: string[];
   /** Agent messages still streaming (item id to text so far). */
@@ -605,14 +608,17 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         mirror();
       };
       const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
-        // Codex answered an exec itself, its code-mode host off or not started (scripts.ts CODE_MODE_HOST_FAILURES): the
-        // script never ran, and Codex would end the turn completed. The turn is stopped here, and fails naming the host.
-        hostDown: (text) => {
+        // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
+        // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
+        // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
+        // writes for the exec it stopped ("aborted by user ...") is the stop's.
+        deadline,
+        hostFailed: (text) => {
           const t = active;
-          log('codex: codex-code-mode-host never ran a script: the turn fails', { said: text.slice(0, 200) });
-          if (!t || t.hostDown !== undefined) return;
-          t.hostDown = text;
-          if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script never ran could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+          log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });
+          if (!t || t.hostFailed !== undefined || t.cut || t.stopped) return;
+          t.hostFailed = text;
+          if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
         },
       });
       /**
@@ -701,6 +707,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
               }
               log('codex: a command ran out of time in this invocation: stopped', { callId: id });
               timedOut.add(id);
+              t.stopped = true;
               void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => {
                 timedOut.delete(id);
                 log('codex: the turn could not be interrupted', { callId: id, error: String((err as Error)?.message ?? err).slice(0, 200) });
@@ -989,8 +996,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         const said = takeSaid(t);
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
-        // An exec Codex answered for want of its code-mode host: the turn was stopped for it, and fails naming the host.
-        if (t.hostDown !== undefined) return { status: 'failed', error: `codex-code-mode-host is off or did not start, so the model's script never ran: ${t.hostDown}`.slice(0, 500) };
+        // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
+        if (t.hostFailed !== undefined) return { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${t.hostFailed}`.slice(0, 500) };
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';
