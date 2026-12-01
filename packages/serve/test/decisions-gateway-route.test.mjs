@@ -30,6 +30,7 @@ const { decisionProvidersIn, decisionsOf, FAUX_JEV_ENV, jevNoRunKey, jevRoute, j
 const { layJevRunKey } = await import("../dist/runner/claim-secrets.js");
 const { FAUX_ENV } = await import("../dist/model.js");
 const { searchFor } = await import("../dist/web-search.js");
+const { webOf } = await import("../dist/web-run.js");
 const { jevWebWhy } = await import("../dist/decisions.js");
 const { TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
 const { bookedIn } = await import("../dist/paid-calls.js");
@@ -52,6 +53,8 @@ const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, poll
 const NAMES = ["TYPESAFE_API_KEY", "TYPESAFE_BASE_URL", "OPENROUTER_API_KEY", "PARALLEL_API_KEY", "AGENT_MODEL_API_KEY", "AGENT_MODEL_BASE_URL", FAUX_ENV];
 /** The gateway's model, which a gateway server names (AGENT_MODEL) before any run is runnable. */
 const MODEL = "claude-sonnet-5-5";
+/** A fake OpenRouter key, for the route that one picks. */
+const OPENROUTER_KEY = "not-a-secret-canary-jev-or";
 const QUESTION = { holds: { type: "noul", instructions: "Does it hold?" } };
 const CTX = () => ({ decisionId: "d", signal: AbortSignal.timeout(10_000), deadlineMs: 10_000 });
 
@@ -228,7 +231,7 @@ test("6. capabilities say Jev is available on a gateway server with no TypeSafe 
   assert.equal(jevRoute({}), undefined);
   assert.equal(decisionsOf({})[0].available, false);
   assert.equal(jevRoute({ AGENT_MODEL_BASE_URL: "https://openrouter.ai/api/v1" }), undefined);
-  assert.equal(jevRoute({ ...server, OPENROUTER_API_KEY: "not-a-secret-canary-or" }), "openrouter", "the OpenRouter route stays as it is");
+  assert.equal(jevRoute({ ...server, OPENROUTER_API_KEY: OPENROUTER_KEY }), "openrouter", "the OpenRouter route stays as it is");
   assert.equal(jevRoute({ AGENT_MODEL_BASE_URL: "http://gateway.example/v1" }), undefined, "a gateway a key may not go to (http off loopback)");
 });
 
@@ -270,7 +273,7 @@ test("8. a gateway's redirect is never followed: the run's key and the decision'
   assert.deepEqual(elsewhere.requests, [], "the host the redirect named heard nothing: no key, no state");
 });
 
-test("9. a run handed its first model key after its web tools were made has its later searches ranked by Jev through the gateway", async (t) => {
+test("9. a run handed its first model key after its web tools were made has its later searches ranked by Jev through the gateway, in the same Web", async (t) => {
   clearEnv(t);
   const gw = await gatewayFor(t, { keys: [RUN_KEY] });
   let now;
@@ -286,8 +289,10 @@ test("9. a run handed its first model key after its web tools were made has its 
   assert.equal(before.error, undefined, JSON.stringify(before).slice(0, 300));
   assert.doesNotMatch(before.sift ?? "", /^jev /, "no key yet: the results are not ranked by Jev");
   assert.deepEqual(gw.requests, [], "and nothing was sent to the gateway");
+  const web = webOf(env);
   now = RUN_KEY; // a message hands the run its first key
   const after = await search();
+  assert.equal(webOf(env), web, "the same Web: its pages and holds are kept when the key comes");
   assert.match(after.sift ?? "", /^jev ordered \d+ results by relevance/, `ranked once the key came: sift ${JSON.stringify(after.sift)}`);
   assert.deepEqual([...new Set(gw.requests.map((r) => `${r.path} ${r.bearer}`))], [`${SYSTEMONE_PATH} ${RUN_KEY}`], "on the run's own key");
 });

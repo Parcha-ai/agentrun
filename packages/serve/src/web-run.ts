@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
-import { createWeb, destinationsWords, type FetchProvider, type Guard, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient } from "@parcha/agentrun-web";
+import { createWeb, destinationsWords, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { webJevOff } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
@@ -113,49 +113,45 @@ export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fe
 
 /** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0, rerank+label): on the TypeSafe key the claim handed
  *  it (handedKeyOf: in `env`, the claim's own environment, never process.env), else, on the gateway route, through the
- *  model gateway's TypeSafe route on the run's own model key the claim laid (decisions.ts jevRunKeyOf, read at each
- *  request; none when the run holds no key of its own when its Web is made), unless
+ *  model gateway's TypeSafe route on the run's own model key the claim laid (decisions.ts jevRunKeyOf): a decider the Web
+ *  asks for at each call, none while the run holds no key of its own, so a run a message hands its first key has its
+ *  later calls ranked in the same Web (its pages and holds kept), and a run that never holds one is never sifted. Unless
  *  Jev is off, in the run's plane (the server's switch at launch, tool-plane.ts planeFor) or by AGENTRUN_WEB_JEV_OFF in
  *  `env`. None on an OpenRouter key: the web decider runs on TypeSafe's API alone. Its requests go through `env`'s
  *  faux Jev under --faux, priced at Jev's published price for the run's cap. */
-export function jevWebOf(env: NodeJS.ProcessEnv): ReturnType<typeof jevWebDecider> {
-  if (planeOf(env).jev === "off" || webJevOff(env)) return jevWebDecider(null);
+export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() => WebDecider | undefined); policy: "rerank+label"; model: typeof JEV_MODEL } | undefined {
+  if (planeOf(env).jev === "off" || webJevOff(env)) return undefined;
   // Each request carries the key, so a redirect is an error and is never followed. The faux Jev gets the same init.
   const send = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => ((await fauxFetch(env, FAUX_JEV_ENV)) ?? fetch)(input, { ...init, redirect: "error" });
   const key = handedKeyOf(env, JEV_KEY_ENV);
   if (key !== undefined) return jevWebDecider({ key, jevProvider, price: JEV_PUBLISHED_PRICING, fetch: send });
   const base = jevGatewayBase(env);
   const read = jevRunKeyOf(env);
-  const now = read?.();
-  if (base === undefined || read === undefined || !hasKey(now)) return jevWebDecider(null);
-  return jevWebDecider({ key: now, jevProvider: (options) => gatewayJevProvider(jevProvider, base, read, options.fetch), price: JEV_PUBLISHED_PRICING, fetch: send });
+  if (base === undefined || read === undefined) return undefined;
+  // Made at the first call the run holds a key for; its provider reads the key again at each request (gatewayJevProvider).
+  let made: WebDecider | undefined;
+  const decider = (): WebDecider | undefined => {
+    const now = read();
+    if (typeof now !== "string" || now.trim() === "") return undefined;
+    made ??= jevWebDecider({ key: now, jevProvider: (options) => gatewayJevProvider(jevProvider, base, read, options.fetch), price: JEV_PUBLISHED_PRICING, fetch: send })!.decider;
+    return made;
+  };
+  return { decider, policy: "rerank+label", model: JEV_MODEL };
 }
 
 /** One Web for each environment a run's calls are given (main's run process hands process.env; the runner hands each
  *  claim its own), so one run's key, client, pages and breakers never serve another. */
-const webs = new WeakMap<NodeJS.ProcessEnv, { web: Web; waitsOnRunKey: boolean }>();
-
-/** Whether `env`'s Web, made now, would rank on the gateway route but for the run's own model key, which it does not hold
- *  yet (a run whose first key a message hands later): Jev on, no TypeSafe key handed, a gateway, a key reader laid, and no
- *  key read from it. webOf makes that Web again, once, when the key comes. */
-function waitsOnRunKey(env: NodeJS.ProcessEnv): boolean {
-  if (planeOf(env).jev === "off" || webJevOff(env) || handedKeyOf(env, JEV_KEY_ENV) !== undefined || jevGatewayBase(env) === undefined) return false;
-  const read = jevRunKeyOf(env);
-  return read !== undefined && !hasKey(read());
-}
-const hasKey = (key: string | undefined): key is string => typeof key === "string" && key.trim() !== "";
+const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
 
 /** The run's Web. Each keyed provider either web tool asks has its key read here, once, from the variable its registry
  *  entry names. It starts with the server's keyless holds (web-holds.ts: its spawn environment's, and the server's own
  *  where it runs in the server), and hands each hold it meets back (reportHold), each logged as web_provider_held. Made,
  *  it writes the run's one start line, web_destinations: each tool's order, keyed or keyless, any hold known then,
  *  and its classifier (Jev's model and policy, or off); never a key. A search's deadlines are its call's
- *  (web-search.ts), never the Web's. On the gateway route a Web made before the run held its own key is made again when
- *  the key comes (waitsOnRunKey), so a run handed its first key by a message has its later searches ranked. */
+ *  (web-search.ts), never the Web's. */
 export function webOf(env: NodeJS.ProcessEnv): Web {
   const made = webs.get(env);
-  // A Web made unranked while the run held no key of its own is made again, ranked, once the key has come.
-  if (made && !(made.waitsOnRunKey && !waitsOnRunKey(env))) return made.web;
+  if (made) return made;
   const order = ordersOf(env);
   const keys: Partial<Record<KeyedProvider, string>> = {};
   for (const id of new Set([...order.search, ...order.fetch])) {
@@ -186,7 +182,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
       reportHold(hold);
     },
   });
-  webs.set(env, { web, waitsOnRunKey: !jev && waitsOnRunKey(env) });
+  webs.set(env, web);
   serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), classifier: jev ? `jev ${jev.model} ${jev.policy}` : "off" }));
   return web;
 }
