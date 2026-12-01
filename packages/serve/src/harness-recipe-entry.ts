@@ -125,7 +125,7 @@ export function recipeEntryOf(options: RecipeEntryOptions): HarnessEntry {
             // The proxy's own address, under the recipe's variable, beside the key that opens it alone (never a provider's).
             const started = await messagesProxy(session);
             const { ANTHROPIC_HOST: address, ...opens } = started.env;
-            return { env: { ...opens, [hostEnv]: address! }, close: started.close };
+            return { ...started, env: { ...opens, [hostEnv]: address! } };
           };
         },
         beforeStart: options.beforeStart,
