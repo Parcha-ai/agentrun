@@ -184,6 +184,24 @@ test("the runner's check: a call a person approved goes once, with the arguments
   assert.match(await later({ catalog: "mcp:acme/send", args: { to: "a@example.com", body: { a: 1, b: 2 } }, callId: "c1" }), /approved for one call, which has run/);
 });
 
+test("the runner's check: two of the claim's MCP handles spending one approval at once send it once", async () => {
+  const store = storeWith({ commands: [approve("c1")], asks: [{ callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } }] });
+  // Both read no row before either writes: each handle's gate is its own, as two held MCPs of one claim are.
+  const get = store.settings.get;
+  let reads = 0;
+  let bothRead;
+  const met = new Promise((resolve) => (bothRead = resolve));
+  store.settings.get = async (key) => {
+    const value = await get(key);
+    if ((reads += 1) === 2) bothRead();
+    await met;
+    return value;
+  };
+  const call = { catalog: "mcp:acme/send", args: { to: "a@example.com" }, callId: "c1" };
+  const answers = await Promise.all([checkOf(store)(call), checkOf(store)(call)]);
+  assert.equal(answers.filter((one) => one === undefined).length, 1, `one goes, the other is refused: ${JSON.stringify(answers)}`);
+});
+
 test("the runner's check: a deny, a refused approve or a denied ask refuses; an allow, or approvals \"never\", lets a call go with none", async () => {
   const asked = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
   const call = { catalog: "mcp:acme/send", args: { to: "a@example.com" }, callId: "c1" };

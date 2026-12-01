@@ -11,6 +11,7 @@
 //   loop passes it (adapter-loop.ts approvedCardOver). Each approved call goes once: the runner keeps the calls it let
 //   through on approvals in a store row of its own (runnerApprovalsKey), which the run's process can neither read nor
 //   write, so neither another call nor a later claim spends one again.
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
@@ -81,8 +82,11 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
       const was = (await store.settings.get(key)) as { calls?: unknown } | undefined;
       const calls = Array.isArray(was?.calls) ? (was.calls as unknown[]).filter((one): one is string => typeof one === "string") : [];
       if (calls.includes(callId)) return false;
-      const next = { calls: [...calls, callId] };
-      const landed = was === undefined ? JSON.stringify(await store.settings.putIfAbsent(key, next, undefined, claim)) === JSON.stringify(next) : await store.settings.replaceIf(key, was, next, claim);
+      // Each write carries a token of its own, so a write that landed is told apart from one another writer (another of
+      // the claim's MCP handles, spending the same approval at once) made with the same calls: only the one whose token
+      // is in the row spends it. A later write is a compare-and-set of the row it read.
+      const next = { calls: [...calls, callId], write: randomUUID() };
+      const landed = was === undefined ? (await store.settings.putIfAbsent(key, next, undefined, claim) as { write?: unknown } | undefined)?.write === next.write : await store.settings.replaceIf(key, was, next, claim);
       if (!landed) throw new Error("the record of its approval was written meanwhile");
       return true;
     });
