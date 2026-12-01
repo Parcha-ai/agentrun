@@ -29,7 +29,9 @@ export function floorRefusal(hello: Pick<RunnerHello, "store">): string | undefi
 export interface RemoteRunnerOptions {
   readonly remote: RemoteMode;
   readonly name: string;
-  readonly createLoop: LoopFactory;
+  /** Each claim's loop, made over the runner's port to the server (`loopOf`), or given as is (`createLoop`). */
+  readonly loopOf?: (port: RemoteRunnerPort) => LoopFactory;
+  readonly createLoop?: LoopFactory;
   readonly loops?: number;
   readonly drainMs?: number;
   readonly onEvent?: (event: RunnerEvent) => void;
@@ -82,7 +84,7 @@ export async function startRemoteRunner(options: RemoteRunnerOptions): Promise<R
     presence = keepPresence(port.runners, options.name, null, { warn: options.warn, incarnation: randomUUID(), slots });
     runner = startRunner({
       store: port,
-      createLoop: options.createLoop,
+      createLoop: options.loopOf ? options.loopOf(port) : options.createLoop!,
       name: options.name,
       presence,
       // The server's lease, renewed a third of the way in and given up a sixth before its end when it is shorter than the

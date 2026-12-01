@@ -53,6 +53,8 @@ import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { type Bound, dataOnly, readOf, storeCall } from "../runner-api/claim-scope.js";
+import type { Envelope } from "../runner-api/envelope.js";
+import type { RemoteClaims } from "./remote-held.js";
 // The claim's scope moved to the runner API's module, which both channels read: named here still for their callers.
 export { type Bound, dataOnly, settingReadable, storeCall } from "../runner-api/claim-scope.js";
 import { claimModelKey, claimSecrets, claimSpendOff, hostDecisionKeys, keyedNow, learnedDecisionKeys, openRunModelKey, savedModelKeys, sendsNoModelKey, serverKeyless, tierModelKeys, withoutModelKeys } from "./claim-secrets.js";
@@ -951,7 +953,10 @@ const stringsOf = (env: NodeJS.ProcessEnv): Record<string, string> => Object.fro
 
 /** What the runner's child loops share: its deps (its seal key), its isolation, its slots, its log. */
 export interface ChildLoopsOptions {
-  readonly deps: AdapterSpecDeps & { readonly sealKey: Buffer };
+  /** The runner's deps. Its seal key is undefined only in remote mode (`remote`), where the server opens each claim. */
+  readonly deps: AdapterSpecDeps & { readonly sealKey: Buffer | undefined };
+  /** A runner in remote mode (remote-held.ts): each claim's envelope and seal-backed Held calls from its server. */
+  readonly remote?: RemoteClaims;
   readonly isolation: RunIsolation;
   readonly log: (line: string) => void;
   /** The program a run's process starts with (default this Node and dist/runner/run-child.js under dist/secrets.js). */
@@ -1000,7 +1005,7 @@ export { RECIPE_SIGN_IN_PERSON_ONLY } from "./harness-loops.js";
  *  (heldFor claudeLogin), and is refused there, in fixed words, when that read names none or another folder. A run that
  *  sends no model key (sendsNoModelKey) reads no login at its claim: it is never handed one, so never refused for one. */
 export type ClaimPlace = { readonly stays: true } | { readonly stays: false; readonly login: ClaudeAgentLogin | undefined };
-export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey" | "serverFacts">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation): Promise<ClaimPlace> {
+export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data" | "env" | "sealKey" | "serverFacts">, harness: string, launch: RunLaunch, runId: string, isolation: RunIsolation, remote?: RemoteClaims): Promise<ClaimPlace> {
   // A harness this runner does not offer (harness-allow.ts): refused before its process or folder is made.
   await refuseHarnessOff(deps, harness);
   // A recipe's harness reads its install, its check's note and its owner's sign-in, each the server user's alone: never
@@ -1021,7 +1026,9 @@ export async function staysInRunner(deps: Pick<AdapterSpecDeps, "store" | "data"
   if (sendsNoModelKey(launch, deps.env ?? {})) return OFF_LOGIN;
   const login = await loginForRun(deps.store.settings, deps.data, deps.env ?? {}, harness, launch.place);
   if (login === undefined) return OFF_LOGIN;
-  if ((await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined) return OFF_LOGIN;
+  // Whether the run brings its own model key: read with the seal key, or in remote mode from the claim's envelope.
+  const held = remote?.claimOf(runId);
+  if (remote ? held !== undefined && (await remote.envelope(held)).keyed : (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey }, runId)) !== undefined) return OFF_LOGIN;
   if (isolation.kind !== "uid") return STAYS;
   if (!agentRunLogin(login, deps.data)) throw new ClaimRefused(LOGIN_MACHINE_NEEDS_SERVER_USER);
   const other = await loginRunnerInProcess(deps.data, deps.store.runners);
@@ -1043,7 +1050,8 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
     // its process reads its launch (learning-reseed.ts).
     launchOf: reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) }),
     resolve: async (harness, launch, runId) => {
-      const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
+      const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation, options.remote);
+      if (place.stays && options.remote) throw new ClaimRefused("this run runs in its runner's own process (a learning, SDK, native or document run, or one on this machine's Claude login), which a runner in remote mode does not run yet: run it on a runner that holds the store");
       if (place.stays) return here(harness, launch, runId);
       const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login);
       return own;
@@ -1052,6 +1060,24 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
 }
 
 registerRunErrors();
+
+/** The claim's keys as its envelope holds them (remote mode): the claim's environment less its secrets, with the
+ *  envelope's laid on it, each held by the run's redactor first, as claimSecrets holds what it opens. */
+function envelopeClaimed(env: NodeJS.ProcessEnv, envelope: Envelope, redact: HeldRedact | undefined): NodeJS.ProcessEnv {
+  mustHold(redact, "a claim's envelope").hold([...envelope.redaction]);
+  return { ...withoutSecrets(env), ...envelope.secrets };
+}
+
+/** The claim's Held: the runner's own (heldFor, with its seal key), or in remote mode the server's for every seal-backed
+ *  call (remote-held.ts), over a Held of the runner's own for its disk and installs, which holds no seal key. */
+function heldOrRemote(remote: RemoteClaims | undefined, deps: AdapterSpecDeps & { readonly sealKey: Buffer | undefined }, claim: Claim, reads: Parameters<typeof heldFor>[1], cut: RunnerCut, log: (line: string) => void, bigs: RunBigWrites): ReturnType<typeof heldFor> {
+  if (!remote) {
+    if (!deps.sealKey) throw new Error("a runner on the store holds the seal key: no claim is opened without it");
+    return heldFor(deps as AdapterSpecDeps & { readonly sealKey: Buffer }, reads, cut, log, bigs);
+  }
+  const local = heldFor(deps as AdapterSpecDeps & { readonly sealKey: Buffer }, reads, cut, log, bigs);
+  return { ...local, held: remote.held(claim, local.held, ((reads.revision.body as { tools?: unknown }).tools as readonly string[] | undefined) ?? []) };
+}
 
 /** `claimed` with the saved gateway's key beside its own (the runner's reads of what the run must never keep, heldFor):
  *  a copy, every property as it is (its non-enumerable keys and the sign-in's reader too), the key non-enumerable. */
@@ -1164,6 +1190,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         // The model gateway saved in the console, read from the store now and laid over this claim's environment, as a run
         // in this process has it laid (harness-loops.ts): the run's process reads no store row of it and holds no seal key.
+        // In remote mode the claim's envelope, opened by the server, stands in for every read below that needs the seal key.
+        const envelope = options.remote ? await options.remote.envelope(claim) : undefined;
         const claimDeps = await withSavedGatewayDeps(deps);
         const claimEnv = claimDeps.env ?? {};
         // Refuse before taking a slot: even a slot's final reap normalizes modes in its run folders.
@@ -1179,20 +1207,20 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // handed none, not even its revision's model's.
         // Its keys are its capped plane's (harness-loops.ts underServerCeilings), as the run's own loop reads that plane: a
         // run kept on Parallel and claimed after the server set kernel or native is handed no Parallel key.
-        const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
-        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
+        const capped = envelope ? { ...launch, ...(envelope.plane !== undefined ? { plane: envelope.plane as RunLaunch["plane"] } : {}) } : await underServerCeilings(claimDeps, launch, revisionRow as never);
+        const claimed = envelope ? envelopeClaimed(claimEnv, envelope, loopDeps.redact) : await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
         // A run that holds a model key of its own (model_key, its launch's) spends that key alone: its process is handed
         // none of the server's model keys, as its spec drops them from its tools' (claim-secrets.ts withoutModelKeys). Read
         // over the claim's environment, so a run on a --faux runner, or held, never has that key read for it.
         // Copies: the runner's own reads (heldFor's `claimed`: what the run's learning must never keep) stay whole.
-        const keyed = (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId)) !== undefined;
+        const keyed = envelope ? envelope.keyed : (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId)) !== undefined;
         const toProcess = keyed ? withoutModelKeys({ ...claimed }) : claimed;
         // The saved gateway's key, kept off the claim's tool keys (claimSecrets), is handed for the run's model routes alone,
         // read as the server's model keys are (savedModelKeys, over the claim's environment the gateway was laid over), as a
         // run in this process reads it from its environment by name; none to a run that brings its own key, and none to a
         // run whose model sends no key (sendsNoModelKey: a held run its model kept from running, any run on a --faux runner,
         // a faux-pinned one).
-        const gatewayKey = savedGateway && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
+        const gatewayKey = envelope ? envelope.gatewayKey : savedGateway && !sendsNoModelKey(launch, claimEnv) ? (keyed ? {} : await savedModelKeys({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }))[GATEWAY_KEY_ENV] || undefined : undefined;
         const handed = (name: string): string | undefined => (name === GATEWAY_KEY_ENV && savedGateway ? gatewayKey : toProcess[name] || undefined);
         const keys = encode(SECRET_NAMES.flatMap((name) => {
           const value = handed(name);
@@ -1218,7 +1246,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const tops = runTops(deps.data, runRow.agentId, claim.runId);
         // The run's pieced writes (big-writes.ts): let go when its channel ends, or at the claim's release.
         const bigs = runBigWrites();
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}) }, cut, log, bigs);
+        const heldSide = heldOrRemote(options.remote, { ...deps, env: claimEnv }, claim, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}) }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on

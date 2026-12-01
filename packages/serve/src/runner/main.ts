@@ -73,6 +73,8 @@ import { RunnerApiRefused } from "../runner-api/auth.js";
 import { RUNNER_KEY_ENV, RUNNER_SERVER_URL_ENV } from "../runner-api/names.js";
 import { type RemoteMode, remoteModeOf } from "./remote-mode.js";
 import { RemoteRunnerRefused, startRemoteRunner } from "./remote-runner.js";
+import { remoteClaims } from "./remote-held.js";
+import type { RemoteRunnerPort } from "./runner-port.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { listedHarnesses } from "../harness-allow.js";
@@ -123,6 +125,9 @@ export interface RunnerProcessOptions {
   /** How often the store's runner floor is read again (Store.schemaState): each renewal (RUNNER_RENEW_EVERY_MS) unless a
    *  test says, and soon after each hint the store gives that it changed (Store.watchSchema; watchFloor). */
   floorEveryMs?: number;
+  /** In remote mode, each claim's loop over the server's runner API (remoteRunnerLoop): what the runner subcommand runs. A
+   *  loop factory given as createLoop is used as is instead. */
+  remoteLoop?: (port: RemoteRunnerPort) => LoopFactory;
 }
 
 export interface RunnerProcess {
@@ -259,6 +264,29 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
   return { createLoop, computers: computers.computerDeps, env: runs };
 }
 
+/** A runner in remote mode's loop for every run (remote-mode.ts): each run a process of its own (`isolation`), its store
+ *  calls, journal, commands, keys and seal-backed calls all through the server's runner API (`port`), under the claim's
+ *  token; the runner holds no seal key and opens no store. A run that would run in the runner's own process, or that needs a
+ *  computer, an MCP session, an Archil disk or a plan's sign-in, is refused at its claim in words (remote-held.ts). */
+export function remoteRunnerLoop(port: RemoteRunnerPort, dataDir: string, env: NodeJS.ProcessEnv, isolation: RunIsolation): LoopFactory {
+  const runs = runEnv(env);
+  const log = (line: string) => errLine(`agentrun-serve runner: ${line}`);
+  const store = port.storeFor();
+  // Its computers as a runner on the store composes them (runnerComputers), with no seal key: a vendor's key is read from
+  // this runner's environment alone (design D3), and a key saved in the store is no claim's to read, so a computer that
+  // needs one is refused. No live view of a computer until the relay's proofs reach remote mode.
+  // No paired computer either: a person's own computer reaches its run through the server's relay to a runner, which
+  // remote mode does not take yet.
+  const computers = computerDepsFrom({ env: runs, store: { sealedKeys: store.sealedKeys, computerLedger: store.computerLedger }, sealKey: undefined, openComputerView: claimViewOpener(undefined), ...(envValue(runs, FAUX_ENV) ? { faux: fauxComputers() } : {}), dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH) });
+  const deps = {
+    env: runs, data: dataDir, journal: (claim: Parameters<Store["journal"]>[0]) => port.journal(claim), store, sealKey: undefined, routeOf, log,
+    computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps,
+    serverFacts: () => runnerFacts(env),
+  };
+  listedHarnesses(env);
+  return childLoops({ deps: deps as unknown as Parameters<typeof childLoops>[0]["deps"], isolation, log, remote: remoteClaims(port) });
+}
+
 /** What a runner in its own process may reach on loopback, from its own environment alone, as a server takes its opt-in
  *  (cli.ts mcpLoopback): with AGENTRUN_MCP_ALLOW_LOOPBACK=1, an MCP server on this machine's loopback (the machine this
  *  process runs on, its container's in a container), never at `own`: the port a server listens on unless --port says
@@ -337,12 +365,13 @@ export function runnerRemoteMode(env: NodeJS.ProcessEnv): RemoteMode | undefined
  *  loops alone: a factory of the store has no store to be given. */
 async function startRemoteRunnerProcess(options: RunnerProcessOptions, remote: RemoteMode, warn: (message: string) => void): Promise<RunnerProcess> {
   const made = options.createLoop;
-  if (made === undefined || isStoreFactory(made)) throw new RunnerRefused(`${RUNNER_SERVER_URL_ENV} is set, so this runner reaches the store only through the server's runner API, and this build runs no run's loop that way yet: unset ${RUNNER_SERVER_URL_ENV} to run this runner on the store`);
+  const loopOf = made !== undefined && !isStoreFactory(made) ? () => made as LoopFactory : options.remoteLoop;
+  if (!loopOf) throw new RunnerRefused(`${RUNNER_SERVER_URL_ENV} is set, so this runner reaches the store only through the server's runner API: give it a loop over that API (remoteLoop), not one over a store it does not open`);
   const name = options.name ?? runnerName();
   let started: Awaited<ReturnType<typeof startRemoteRunner>>;
   try {
     started = await startRemoteRunner({
-      remote, name, createLoop: made, warn,
+      remote, name, loopOf, warn,
       ...(options.loops ? { loops: options.loops } : {}),
       ...(options.drainMs ? { drainMs: options.drainMs } : {}),
       ...(options.onEvent ? { onEvent: options.onEvent } : {}),
@@ -815,6 +844,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       // Each run a process of its own (`isolation`); its computer, with this runner's relay's dial, held here in the
       // runner, which the run's process asks for it over its channel (run-child-host.ts, held.ts computer).
       createLoop: ofStore((store, sealKey, dial, paired) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired)),
+      // In remote mode the same isolation, each claim's store, journal and keys through the server (remoteRunnerLoop).
+      remoteLoop: (port) => remoteRunnerLoop(port, args.dataDir, env, isolation),
       // Each run's own process weighed beside its harness's run (memory-claim.ts RUN_PROCESS_MIB).
       processMib: RUN_PROCESS_MIB,
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).

@@ -1678,7 +1678,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const reach = liveReachOf(process.env, seal.key);
   // The runner API (runner-api/routes.ts), when AGENTRUN_RUNNER_API is on: runners in remote mode reach the store through
   // it, on its own port, with TLS and their runner key; a setting it lacks refuses this start in words.
-  const runnerApi = await runnerApiFromEnv({ store, storeKind: onSqlite ? "sqlite" : "postgres", env: process.env, secretOf: secret, log: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ...(options.runnerApiHost ? { host: options.runnerApiHost } : {}) });
+  const runnerApi = await runnerApiFromEnv({ store, storeKind: onSqlite ? "sqlite" : "postgres", env: process.env, secretOf: secret, log: (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ...(options.runnerApiHost ? { host: options.runnerApiHost } : {}), opens: { sealKey: seal.key, env: withSecrets({ ...base, ...fauxEnvOf(options) }, "own"), data } });
   // Closed before the store, on a failed start as on the stop: no runner's call reaches a store that is closing.
   if (runnerApi) stops.unshift(() => runnerApi.close());
   // A runner in a process of its own that relays its dials (dial-relay.ts): one whose attach listener said it is there
