@@ -235,7 +235,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `react`, `
 | cors | 2.8.6 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve | no | 1 |
 | cpu-features | 0.0.10 | MIT | agentrun, computer, serve | yes | 1 |
 | croner | 11.0.0 | MIT | agentrun, serve | no | 1 |
-| cross-spawn | 7.0.6 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve | no | 1 |
+| cross-spawn | 7.1.2 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve | no | 1 |
 | crossws | 0.4.17 | MIT | eve | no | 1 |
 | css-select | 5.2.2 | BSD-2-Clause | agentrun, pi-browser, serve | no | 1 |
 | css-what | 6.2.2 | BSD-2-Clause | agentrun, pi-browser, serve | no | 1 |

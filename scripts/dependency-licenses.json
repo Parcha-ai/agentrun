@@ -198,7 +198,7 @@
   "cors@2.8.6": "MIT",
   "cpu-features@0.0.10": null,
   "croner@11.0.0": "MIT",
-  "cross-spawn@7.0.6": "MIT",
+  "cross-spawn@7.1.2": "MIT",
   "crossws@0.4.17": "MIT",
   "css-select@5.2.2": "BSD-2-Clause",
   "css-what@6.2.2": "BSD-2-Clause",
