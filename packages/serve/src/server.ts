@@ -272,6 +272,7 @@ import { sdkRunKey } from "./sdk/runs.js";
 import { waitEndedKey } from "./browser-wait-ended.js";
 import { browserHoldKey } from "./browser-hold.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, agentHomeFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, localWorkspace, reconcileAgentComputer, registryHere, runShellOf, serverRunWorkspace, type ShellPlace, storeLedger, type Workspace } from "./workspace/index.js";
+import { rmShut } from "./workspace/skill-listing.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 
@@ -3612,7 +3613,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (own) await notYetWith(() => archil.removeRunFolder(agentId, runId, own, "agent"), ["unavailable", "upstream_failed"], again);
       }
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine.
-      for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await rm(folder, { recursive: true, force: true });
+      // A claim's listing of its skills left in the scratch is shut (skill-listing.ts): rmShut opens it.
+      await rm(dirname(runFolder(data, agentId, runId)), { recursive: true, force: true });
+      await rmShut(scratchFolder(data, agentId, runId));
+      await rm(join(data, "native-context", runId), { recursive: true, force: true });
       // Its settings: an SDK run's row, its browser wait's end and take, the Archil disk it resolved to, the learning work it
       // started (learning-work.ts: child run ids; each child keeps its own row, one still going cancelled with its sealed
       // key copy erased before this, agent-delete.ts endLearningWork).
@@ -3632,7 +3636,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       for (const key of [legacyGradesKey(agentId), legacyPromotionsKey(agentId)]) await store.settings.remove(key);
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
-      await rm(join(data, "scratch", agentDirName(agentId)), { recursive: true, force: true });
+      await rmShut(join(data, "scratch", agentDirName(agentId)));
       // Private source metadata is owned by this exact agent. Prefix siblings with dotted IDs are left alone.
       for (const key of [`source-sync.agent.${agentId}`, `source-sync.local.${agentId}`]) await store.settings.remove(key);
       for (const prefix of [`source-sync.tool.${agentId}.`, `source-sync.checkpoint.${agentId}.`]) {

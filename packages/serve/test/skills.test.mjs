@@ -116,23 +116,27 @@ test("the system prompt: with the adapter's check, the skills it takes leave the
   assert.deepEqual(systemOf("  Answer.\n", [], nativeOnly, skillProblems), { system: "Answer.", native: [] }, "no skills: the instructions alone");
 });
 
-test("on demand: a run that reads its files is told each skill's name, what it is for and its SKILL.md's path, never its text; one that cannot read gets each SKILL.md whole", () => {
+/** A claim's listing of its skills, as the specs pass it (skill-listing.ts). */
+const LISTING = "/data/scratch/agent/run/harness/2/listed-skills";
+
+test("on demand: a run that reads its files is told each skill's name, what it is for and its SKILL.md's path in the claim's listing, never its text; one that cannot read gets each SKILL.md whole", () => {
   const files = {
     "cite/SKILL.md": md("cite", `${CANARY} cite every source.`, "Cite each source by its title."),
     "cite/reference/sources.md": "Primary sources first.\n",
     "legacy/SKILL.md": "# Legacy way\nThe old way.\n",
   };
   const paths = Object.keys(files);
-  const listed = promptOf("Answer.", paths, files, { onDemand: true });
-  assert.equal(listed, `Answer.\n\n${ON_DEMAND}\n\n- cite: Cite each source by its title. (.agents/skills/cite/SKILL.md)\n- legacy: Legacy way (.agents/skills/legacy/SKILL.md)`);
+  const listed = promptOf("Answer.", paths, files, { onDemand: LISTING });
+  assert.equal(listed, `Answer.\n\n${ON_DEMAND}\n\n- cite: Cite each source by its title. (${LISTING}/cite/SKILL.md)\n- legacy: Legacy way (${LISTING}/legacy/SKILL.md)`);
   assert.ok(!listed.includes(CANARY), "no skill's text is in the prompt");
   assert.doesNotMatch(listed, /<skill name=/);
+  assert.doesNotMatch(listed, /\.agents\/skills/, "no path in the run's folder is listed");
   // A run that cannot read its files: every SKILL.md whole, as before.
   assert.match(promptOf("Answer.", paths, files), /<skill name="cite">\n---\nname: cite/);
   // systemOf with no harness check is promptOf's; with claude-agent's check, its Skill tool's as before, on demand or not.
-  assert.deepEqual(systemOf("Answer.", paths, files, undefined, { onDemand: true }), { system: listed, native: [] });
-  assert.deepEqual(systemOf("Answer.", paths, files, skillProblems, { onDemand: true }), systemOf("Answer.", paths, files, skillProblems));
-  assert.equal(promptOf("Answer.", [], files, { onDemand: true }), "Answer.", "no skills: the instructions alone");
+  assert.deepEqual(systemOf("Answer.", paths, files, undefined, { onDemand: LISTING }), { system: listed, native: [] });
+  assert.deepEqual(systemOf("Answer.", paths, files, skillProblems, { onDemand: LISTING }), systemOf("Answer.", paths, files, skillProblems));
+  assert.equal(promptOf("Answer.", [], files, { onDemand: LISTING }), "Answer.", "no skills: the instructions alone");
 });
 
 test("a run reads its files when it has the read or the bash tool", () => {
@@ -156,7 +160,7 @@ test("on demand: a skill's description is read whole as YAML folds it: a plain o
     "below/SKILL.md": "---\nname: below\ndescription:\n  Answer a question\n  about a store's returns\n---\nThe body.\n",
     "folded/SKILL.md": "---\nname: folded\ndescription: >\n  Folded words\n  on two lines\n---\nThe body.\n",
   };
-  const listed = promptOf("Answer.", Object.keys(files), files, { onDemand: true });
+  const listed = promptOf("Answer.", Object.keys(files), files, { onDemand: LISTING });
   assert.match(listed, /- wrapped: Find refund policies and shipping policies \(/, listed);
   assert.match(listed, /- below: Answer a question about a store's returns \(/, listed);
   assert.match(listed, /- folded: Folded words on two lines \(/, listed);
@@ -164,6 +168,6 @@ test("on demand: a skill's description is read whole as YAML folds it: a plain o
 
 test("on demand: an indented comment after a plain name or description is no part of it", () => {
   const files = { "cite/SKILL.md": "---\nname: cite\n  # Citation helper\ndescription: Cite each source\n  # a note to self\n  by its title\n---\nThe body.\n" };
-  const listed = promptOf("Answer.", Object.keys(files), files, { onDemand: true });
-  assert.match(listed, /- cite: Cite each source by its title \(\.agents\/skills\/cite\/SKILL\.md\)/, listed);
+  const listed = promptOf("Answer.", Object.keys(files), files, { onDemand: LISTING });
+  assert.ok(listed.endsWith(`- cite: Cite each source by its title (${LISTING}/cite/SKILL.md)`), listed);
 });

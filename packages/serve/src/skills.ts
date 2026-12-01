@@ -1,8 +1,10 @@
 // A revision's skills as a run's harness gets them. pi, when the run has the `read` tool, gets each skill's name, what it
 // is for and its SKILL.md's path in the system prompt, and reads the SKILL.md with read when it fits the step it is on
-// (on demand); read answers every path under .agents/skills/ from the claim's SkillTexts, never from the folder
-// (run-tools.ts agentsShut). A run without read (bash alone, whose `cat` reads the folder the computer can rewrite, or
-// no tool that reads) gets every skill's SKILL.md inlined there. claude-agent, codex
+// (on demand). The path is in the claim's listing (workspace/skill-listing.ts): a folder on this machine the run's
+// computer never mounts, laid from the claim's SkillTexts; read answers a path there, and every path under
+// .agents/skills/, from the same texts (run-tools.ts agentsShut). A run without read (bash alone, whose `cat` runs in the
+// computer, which never sees the listing and can rewrite the run's folder; or no tool that reads) gets every skill's
+// SKILL.md inlined there. claude-agent, codex
 // and opencode load skills themselves (claude-agent's Skill tool, from a local plugin the adapter writes; Codex's own skills
 // list, from the session's CODEX_HOME/skills; OpenCode's instructions; codex and opencode read a skill's files with
 // read_skill_file): each gets every skill whole, every file of it, and the prompt keeps only the skills its adapter would
@@ -27,8 +29,6 @@ export type SkillTexts = Readonly<Record<string, string | Uint8Array>>;
 /** A harness's check of the skills it would load: why it refuses them, or none. */
 export type SkillCheck = (skills: readonly SkillFiles[]) => string[];
 
-/** `path` under the run's skills directory, as the workspace reads it. */
-const skillPath = (path: string) => [".agents", "skills", path].join("/");
 
 /** Each of `paths` as its text in `texts` (bytes as UTF-8), in order. A path `texts` does not hold is no skill file of
  *  the run's. */
@@ -45,7 +45,8 @@ export const READING_TOOLS: readonly string[] = ["read", "bash"];
 /** Whether a run with `tools` reads its own files. */
 export const readsFiles = (tools: readonly string[]): boolean => tools.some((tool) => READING_TOOLS.includes(tool));
 /** Whether a run with `tools` is given its skills on demand: it has read, which answers a skill's path from the claim's
- *  SkillTexts. bash alone is not enough: its `cat` reads the folder, which the run's computer can rewrite mid-claim. */
+ *  SkillTexts. bash alone is not enough: it runs in the run's computer, which never sees the claim's listing, and its
+ *  `cat` of the run's folder reads what the computer can rewrite mid-claim. */
 export const readsSkills = (tools: readonly string[]): boolean => tools.includes("read");
 
 /** The line before the skills a run reads on demand. */
@@ -62,10 +63,10 @@ function describedBy(name: string, text: string): string {
   return (described || first || name).replace(/\s+/g, " ").trim().slice(0, DESCRIPTION_MAX);
 }
 
-/** The instructions, then each skill as a line: its name, what it is for and its SKILL.md's path under the run's
- *  work/, which the run reads when the skill fits (on demand). */
-function listingWith(instructions: string, skills: readonly { name: string; files: Readonly<Record<string, string>> }[]): string {
-  const lines = skills.map(({ name, files }) => `- ${name}: ${describedBy(name, files["SKILL.md"] ?? "")} (${skillPath(`${name}/SKILL.md`)})`);
+/** The instructions, then each skill as a line: its name, what it is for and its SKILL.md's path in `listed`, the
+ *  claim's listing (workspace/skill-listing.ts), which the run reads when the skill fits (on demand). */
+function listingWith(instructions: string, skills: readonly { name: string; files: Readonly<Record<string, string>> }[], listed: string): string {
+  const lines = skills.map(({ name, files }) => `- ${name}: ${describedBy(name, files["SKILL.md"] ?? "")} (${listed}/${name}/SKILL.md)`);
   return [instructions.trim(), ...(lines.length ? [ON_DEMAND, lines.join("\n")] : [])].join("\n\n");
 }
 
@@ -76,12 +77,13 @@ function promptWith(instructions: string, skills: readonly { name: string; files
 }
 
 /** The revision's instructions, then each skill's `<name>/SKILL.md` from `texts`, by name: whole, or, with `onDemand`
- *  (the run has read: readsSkills), as a line naming it, what it is for and its path. */
-export function promptOf(instructions: string, skillFiles: Iterable<string>, texts: SkillTexts, { onDemand = false }: { onDemand?: boolean } = {}): string {
+ *  (the claim's listing's folder, for a run that has read: readsSkills), as a line naming it, what it is for and its
+ *  path there. */
+export function promptOf(instructions: string, skillFiles: Iterable<string>, texts: SkillTexts, { onDemand }: { onDemand?: string } = {}): string {
   const names = skillNames(skillFiles);
   const read = textsOf(texts, names.map((name) => `${name}/SKILL.md`));
   const skills = names.map((name, i) => ({ name, files: { "SKILL.md": read[i]! } }));
-  return onDemand ? listingWith(instructions, skills) : promptWith(instructions, skills);
+  return onDemand !== undefined ? listingWith(instructions, skills, onDemand) : promptWith(instructions, skills);
 }
 
 /**
@@ -116,8 +118,8 @@ export function splitSkills(skills: readonly SkillFiles[], check: SkillCheck): {
 /** A run's system prompt, and the skills its harness loads itself. With the harness's `check`, the skills it takes are
  *  its own and leave the prompt, and the ones it refuses stay inlined; with none, the skills are as promptOf gives them
  *  (on demand, with `onDemand`). */
-export function systemOf(instructions: string, skillFiles: Iterable<string>, texts: SkillTexts, check?: SkillCheck, { onDemand = false }: { onDemand?: boolean } = {}): { system: string; native: SkillFiles[] } {
-  if (!check) return { system: promptOf(instructions, skillFiles, texts, { onDemand }), native: [] };
+export function systemOf(instructions: string, skillFiles: Iterable<string>, texts: SkillTexts, check?: SkillCheck, { onDemand }: { onDemand?: string } = {}): { system: string; native: SkillFiles[] } {
+  if (!check) return { system: promptOf(instructions, skillFiles, texts, onDemand === undefined ? {} : { onDemand }), native: [] };
   const { native, inlined } = splitSkills(skillsOf(skillFiles, texts), check);
   return { system: promptWith(instructions, inlined), native };
 }

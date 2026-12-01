@@ -5,8 +5,9 @@
 // anything else at one of their paths is replaced. The run's computer can write there (its shell writes the folder it
 // mounts itself, past the run's Workspace), so nothing an earlier claim's computer left there lasts into the next claim.
 // What a harness loads and what the prompt names are never read back from there: they are the texts layOwnSkills
-// returns, the revision's and the kind's. The run's own read answers a path there from the same texts (readingSkills),
-// since the computer can still rewrite the folder mid-claim.
+// returns, the revision's and the kind's, and the paths the prompt names are the claim's listing's (skill-listing.ts), a
+// folder on this machine no computer mounts. The run's own read answers a path there, or in the listing, from the same
+// texts (readingSkills), since the computer can still rewrite the folder mid-claim.
 import type { SkillTexts } from "../skills.js";
 import { globRegex } from "./glob.js";
 import { kindSkillOf } from "./kind-skills.js";

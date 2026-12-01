@@ -13,7 +13,7 @@
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
 // with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
-import { mkdir, readdir, rm, rmdir } from "node:fs/promises";
+import { mkdir, readdir, rmdir } from "node:fs/promises";
 import { stopRunWith } from "../paid-calls.js";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -47,6 +47,7 @@ import { openRunWorkspace } from "../workspace/run-workspace.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { withoutKindSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
+import { layListedSkills, LISTED_SKILLS, rmShut } from "../workspace/skill-listing.js";
 import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
 import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
@@ -236,7 +237,8 @@ export async function sweepEarlier(harnesses: string, epoch: number): Promise<vo
     throw error;
   }
   for (const name of names) {
-    if (/^\d+$/.test(name) && Number(name) < epoch) await rm(join(harnesses, name), { recursive: true, force: true });
+    // With its listing of its skills, shut (skill-listing.ts rmShut).
+    if (/^\d+$/.test(name) && Number(name) < epoch) await rmShut(join(harnesses, name));
   }
 }
 
@@ -248,7 +250,7 @@ export async function sweepScratch(harnesses: string, epoch: number, parents: re
   // earlier failure is thrown after it (with this one's, when both fail).
   const failures: unknown[] = [];
   await sweepEarlier(harnesses, epoch).catch((error: unknown) => { failures.push(error); });
-  await rm(join(harnesses, String(epoch)), { recursive: true, force: true }).catch((error: unknown) => { failures.push(error); });
+  await rmShut(join(harnesses, String(epoch))).catch((error: unknown) => { failures.push(error); });
   if (failures.length === 0) await rmEmptyParents(parents);
   else await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
   if (failures.length === 1) throw failures[0];
@@ -508,13 +510,18 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     }
   }
   await sweepEarlier(harnesses, claim.epoch).catch((error: unknown) => log(`an earlier claim's scratch folder could not be swept: ${(error as Error)?.message ?? String(error)}`));
+  // The claim's listing of its skills (skill-listing.ts), laid fresh from its texts in its private folder, which no computer
+  // mounts: the paths the run is told (systemOf's onDemand), so the harness reading one itself reads the claim's bytes,
+  // never the run's folder's.
+  const listed = join(dir, LISTED_SKILLS);
+  await layListedSkills(listed, skillTexts);
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv), as the pi spec does.
   const bashPolicy = bashPolicyOf(body.toolSettings);
   // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does. Its read answers a
-  // path under .agents/skills/ from the claim's skills, as the pi spec's does.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  // path under .agents/skills/ and in the listing from the claim's skills, as the pi spec's does.
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, listed, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
   // files, for the same reason.
@@ -540,7 +547,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const check = movedProject ? undefined : await entry.skillCheck?.();
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
-  const { system: instructions, native } = systemOf((body.instructions ?? "").trim(), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
+  const { system: instructions, native } = systemOf((body.instructions ?? "").trim(), skills, skillTexts, check, movedProject || readsSkills(granted) ? { onDemand: listed } : {});
   const guidance = effortGuidance(launch.effort);
 
   // The run's model (the launch's, pinned at start, else the revision's) and its adapter, as main builds them, on the

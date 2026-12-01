@@ -165,6 +165,21 @@ export function portPath(given: string, names: readonly string[]): string | unde
   return undefined;
 }
 
+/**
+ * portPath, with `listed` (a claim's listing of its skills, skill-listing.ts) taken first: a path in it is the same path
+ * under `.agents/skills/`, so the run's file tools answer it from the claim's skills (agentsShut), and one through the
+ * folder's names (the scratch folder holds the listing) never reaches a file the run wrote.
+ */
+export function listedPortPath(given: string, names: readonly string[], listed: string | undefined): string | undefined {
+  if (listed !== undefined && typeof given === "string" && names.length > 0 && !/^(~|file:)/.test(given) && !given.includes("\0")) {
+    const abs = posix.resolve(names[0]!, given);
+    const root = posix.resolve(listed);
+    if (abs === root) return `${AGENTS_DIR}/skills`;
+    if (abs.startsWith(`${root}/`)) return `${AGENTS_DIR}/skills/${abs.slice(root.length + 1)}`;
+  }
+  return portPath(given, names);
+}
+
 /** The unicode spaces pi's file tools read as a plain space. */
 const UNICODE_SPACES = /[  -   　]/g;
 /**

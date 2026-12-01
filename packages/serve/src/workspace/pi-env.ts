@@ -23,7 +23,7 @@ import {
 } from "@earendil-works/pi-durable/env";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
-import { portPath, relativePath } from "./paths.js";
+import { listedPortPath, relativePath } from "./paths.js";
 import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
 /** Where a long bash output is spilled whole, in the run's folder. */
@@ -54,6 +54,8 @@ export type PiEnvOptions = {
   readonly cwd: string;
   /** Other absolute names of the same folder, taken as `cwd`. */
   readonly aliases?: readonly string[];
+  /** The claim's listing of its skills (skill-listing.ts): a path in it is the same path under `.agents/skills/`. */
+  readonly listed?: string;
   /** bash's whole environment: nothing of this process's is passed. */
   readonly env: Readonly<Record<string, string>>;
   /** Shell text bash runs before each command string (a bash policy's, bash-read-only.ts policyPrelude). */
@@ -76,7 +78,7 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
 
   /** `path` relative to the run's folder, for the port, or the refusal of one outside it. */
   const relative = (path: string): Result<string, FileError> => {
-    const port = portPath(path, names);
+    const port = listedPortPath(path, names, options.listed);
     if (port === undefined) return err(new OutsideWorkspace(path));
     try {
       return ok(relativePath(port));
@@ -329,15 +331,16 @@ const imagePath = (path: string): boolean => path.startsWith("/") && !path.start
  * pi's read (from fileTools), which in a computer also opens an image at any path there, such as one rendered to /tmp:
  * read through the computer itself (Workspace.exec, the attached workspace's), never on this machine, and only when the
  * bytes are an image's; anything else outside the run's folder is refused as before. `names` are the folder's names
- * (portPath), `env` the shell environment the read runs with. Only for a run with a computer: with none, a path outside
- * the folder is this machine's, and read never opens it.
+ * (portPath), `env` the shell environment the read runs with, `listed` the claim's listing of its skills: an image in
+ * it is read from the claim's skills, never through the computer, which could put a file at the same path. Only for a
+ * run with a computer: with none, a path outside the folder is this machine's, and read never opens it.
  */
-export function readAnywhereInComputer(read: ToolRegistration, workspace: Workspace, names: readonly string[], env: Readonly<Record<string, string>>): ToolRegistration {
+export function readAnywhereInComputer(read: ToolRegistration, workspace: Workspace, names: readonly string[], env: Readonly<Record<string, string>>, listed?: string): ToolRegistration {
   return {
     ...read,
     async execute(args, api, context) {
       const path = (args as { path?: unknown } | null)?.path;
-      if (typeof path !== "string" || !imagePath(path) || portPath(path, names) !== undefined) return read.execute(args, api, context);
+      if (typeof path !== "string" || !imagePath(path) || listedPortPath(path, names, listed) !== undefined) return read.execute(args, api, context);
       const ran = await workspace.exec(["sh", "-c", READ_IMAGE_SCRIPT, "agentrun-read-image", path, String(READ_IMAGE_MAX_BYTES + 1)], {
         env, timeoutMs: 30_000, maxOutput: READ_IMAGE_MAX_BYTES + 1, ...(context.abortSignal ? { signal: context.abortSignal } : {}),
       }).catch(() => undefined);
