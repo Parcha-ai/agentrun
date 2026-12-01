@@ -260,6 +260,42 @@ test("a deployment's spend that neither its allowance nor the pool covers is the
   assert.match(refused.refuse, /openai's allowance and the run's remaining budget can't cover this request/);
 });
 
+test("a CLI run is held against the account its route sends to: Codex on openai/gpt-6.1-sol with only OpenRouter's key draws openrouter's allowance, on OpenAI's own key openai's", async () => {
+  const { cliCapModel } = await import("../dist/runner/cli-run-spec.js");
+  const { harnessOf } = await import("../dist/harness-table.js");
+  const heldFor = async (env) => (await cliCapModel(harnessOf(env, "codex"), env, "openai/gpt-6.1-sol")).chargedBy;
+  assert.equal(await heldFor({ OPENROUTER_API_KEY: "fake-test-key" }), "openrouter", "OpenRouter invoices a request it is sent");
+  assert.equal(await heldFor({ OPENAI_API_KEY: "fake-test-key" }), "openai");
+  assert.equal(await heldFor({ OPENAI_API_KEY: "fake-test-key", OPENROUTER_API_KEY: "fake-test-key" }), "openai", "OpenAI's own key goes first");
+});
+
+test("a workflow decision is held against the account that pays it: under openrouter's $1 and no pool, an OpenRouter decision is admitted and booked to openrouter; one naming no account has only the pool", async () => {
+  const { decisionJudge } = await import("../dist/runner/workflow-spec.js");
+  const { decisionProvidersIn } = await import("../dist/decisions.js");
+  // The providers a run's keys make name who each one's requests are charged to.
+  const made = await decisionProvidersIn({ OPENROUTER_API_KEY: "fake-test-key" });
+  assert.deepEqual(made.chargedBy, { jev: "openrouter", parallel: "openrouter", openrouter: "openrouter" });
+  const own = await decisionProvidersIn({ TYPESAFE_API_KEY: "fake-test-key", PARALLEL_API_KEY: "fake-test-key" });
+  assert.deepEqual(own.chargedBy, { jev: "typesafe", parallel: "parallel" });
+  const decide = async (chargedBy) => {
+    const store = memorySessionStore();
+    const rc = cap.runCap({ sessions: store, capUsd: () => 1, modelOf: () => undefined, allowances: () => [allowance("openrouter", 1)] });
+    const decisions = await rc.decisions(await store.open(cap.DECISION_SESSION));
+    const provider = { id: "openrouter", priceOf: async () => ({ promptUsd: 0, completionUsd: 0, requestUsd: 0.01, imageUsd: 0, maxCompletionTokens: 16 }) };
+    let parked;
+    const judge = decisionJudge(async () => ({ answers: {}, cost_usd: 0.01 }), { getCap: () => decisions, providers: { providers: { openrouter: provider }, default: "openrouter", ...(chargedBy ? { chargedBy: { openrouter: chargedBy } } : {}) }, park: (refusal) => (parked = refusal) });
+    const outcome = await judge({ label: "ask", kind: "judge", provider: "openrouter", model: "liquid/d1", state: {}, questions: {} }).then(() => "answered", (error) => error.message);
+    const requests = (await (await store.open(cap.DECISION_SESSION)).read()).filter((r) => r.kind === "runner.request").map((r) => r.data.charged_by);
+    return { outcome, parked, requests };
+  };
+  const charged = await decide("openrouter");
+  assert.equal(charged.outcome, "answered", JSON.stringify(charged.parked));
+  assert.deepEqual(charged.requests, ["openrouter"], "booked to openrouter");
+  const unnamed = await decide(undefined);
+  assert.notEqual(unnamed.outcome, "answered");
+  assert.match(unnamed.parked?.message ?? "", /budget|cap/i, JSON.stringify(unnamed.parked));
+});
+
 /** The run's cap as a loop spec carries it, with the kernel's raise rule: its launch's figure and its park. */
 const specCapRule = (capUsd) => ({ capUsd, park: (refusal, capNow = capUsd) => cap.parkOf(refusal, capNow), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf });
 
