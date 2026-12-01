@@ -298,35 +298,58 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install --disable-pip-version-check build==1.6.1 twine==7.0.0
-      - name: Build the sdist and wheel
-        run: python -m build --sdist --wheel --outdir "$RUNNER_TEMP/python-dist" python
-      # The project, the archives against this tree's python/ file for file, twine check, and a clean venv's offline smoke.
+      # Two projects, one job: the client (python/) and the connector (connector/), each on its own version line
+      # (scripts/python-release.mjs PROJECTS). One job keeps one approval, one trusted publisher environment and one watchdog.
+      - name: Build the sdists and wheels
+        run: |
+          python -m build --sdist --wheel --outdir "$RUNNER_TEMP/python-dist" python
+          python -m build --sdist --wheel --outdir "$RUNNER_TEMP/connector-dist" connector
+      # Each project, its archives against this tree's directory file for file, twine check, and a clean venv's offline smoke.
       - run: node scripts/python-release.mjs --verify "$RUNNER_TEMP/python-dist" --python python
-      # On PyPI already: skipped only when its wheel is this build's agentrun/, byte for byte; other contents stop the job.
+      - run: node scripts/python-release.mjs --project connector --verify "$RUNNER_TEMP/connector-dist" --python python
+      # On PyPI already: skipped only when its wheel is this build's package, byte for byte; other contents stop the job.
       - name: Is this version on PyPI already?
         id: pypi
         run: node scripts/python-release.mjs --on-pypi "$RUNNER_TEMP/python-dist" --python python
+      - name: Is this connector version on PyPI already?
+        id: connector
+        run: node scripts/python-release.mjs --project connector --on-pypi "$RUNNER_TEMP/connector-dist" --python python
+      # The archives to upload: each project's whose version PyPI does not hold. publish=true when there is any.
+      - name: Gather what PyPI does not hold
+        id: stage
+        env:
+          CLIENT: ${{ steps.pypi.outputs.publish }}
+          CONNECTOR: ${{ steps.connector.outputs.publish }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pypi-upload"
+          if [ "$CLIENT" = true ]; then cp -- "$RUNNER_TEMP"/python-dist/* "$RUNNER_TEMP/pypi-upload/"; fi
+          if [ "$CONNECTOR" = true ]; then cp -- "$RUNNER_TEMP"/connector-dist/* "$RUNNER_TEMP/pypi-upload/"; fi
+          if [ -n "$(ls -A "$RUNNER_TEMP/pypi-upload")" ]; then echo publish=true >> "$GITHUB_OUTPUT"; else echo publish=false >> "$GITHUB_OUTPUT"; fi
+          ls -l "$RUNNER_TEMP/pypi-upload"
       # A failed upload is tried once more, a minute later, with the same archives; that second failure fails the job. The
       # action writes <archive>.publish.attestation beside each archive before it uploads and refuses a directory that
-      # already holds one, so the first try's attestations go before the second.
+      # already holds one, so the first try's attestations go before the second. The first try may have uploaded some of the
+      # archives before one was refused, so the second skips a file PyPI already has: every archive here was absent from PyPI
+      # when the probes above asked, and the release's concurrency group lets no other run upload in between.
       - name: Upload to PyPI
         id: upload
-        if: steps.pypi.outputs.publish == 'true'
+        if: steps.stage.outputs.publish == 'true'
         continue-on-error: true
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          packages-dir: ${{ runner.temp }}/python-dist
+          packages-dir: ${{ runner.temp }}/pypi-upload
       - name: Clear the first try's attestations and wait a minute
-        if: steps.pypi.outputs.publish == 'true' && steps.upload.outcome == 'failure'
+        if: steps.stage.outputs.publish == 'true' && steps.upload.outcome == 'failure'
         run: |
-          rm -f -- "$RUNNER_TEMP"/python-dist/*.publish.attestation
+          rm -f -- "$RUNNER_TEMP"/pypi-upload/*.publish.attestation
           sleep 60
       - name: Upload to PyPI, second try
-        if: steps.pypi.outputs.publish == 'true' && steps.upload.outcome == 'failure'
+        if: steps.stage.outputs.publish == 'true' && steps.upload.outcome == 'failure'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          packages-dir: ${{ runner.temp }}/python-dist
-      # The plan and the exact archives, kept as the publish job keeps its evidence (the repository's retention).
+          packages-dir: ${{ runner.temp }}/pypi-upload
+          skip-existing: true
+      # The plans and the exact archives, kept as the publish job keeps its evidence (the repository's retention).
       - name: Retain the Python archives and plan
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -334,7 +357,9 @@ jobs:
           name: pypi-release-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/python-dist
+            ${{ runner.temp }}/connector-dist
             .release/python-plan.json
+            .release/connector-plan.json
           if-no-files-found: ignore
           include-hidden-files: true
 
