@@ -1,6 +1,6 @@
 ---
 name: agentrun-setup
-description: Set up AgentRun in Cloud, locally or on a self-hosted server. Create a new Cloud agent or deploy a local agent's instructions and portable text skills with the same harness and model, or connect existing local jobs. Reuse the person's choices and guide them to a verified agent and an optional first run. Use when asked to set up, install or try AgentRun.
+description: Set up AgentRun in Cloud, locally or on a self-hosted server. Create a Cloud agent through MCP or connect existing local jobs. Reuse the person's choices and guide them to a verified agent and an optional first run. Use when asked to set up, install or try AgentRun.
 ---
 
 # Set up AgentRun
@@ -106,155 +106,71 @@ existing job can be the first run.
 - No, start fresh: a new agent from a template, on a model you pick.
 
 A provider CLI that is signed in, a deploy button, `render.yaml` or a README section is never a choice. Never create
-a service on a provider the person did not name. For an existing server, check its advertised health endpoint
-(`/health` on hosted Cloud, `/v2/health` on a local server) and `/v2/capabilities` before proceeding.
+a service on a provider the person did not name. For an existing local or self-hosted server, check `/v2/health` and `/v2/capabilities` before proceeding. For Cloud,
+use the MCP connection check below.
 
 ## 3. Start it where they chose
 
 ### AgentRun Cloud
 
-First choose whether to create an agent or deploy one. Reuse an explicit choice already made: naming a local agent
-and project selects deployment. Otherwise, before reading any local agent files:
+Use the coding agent's remote MCP connection at `https://api.agentrun.ai/mcp`. The Cloud path uses MCP and the
+Console. Skip CLI installation and device authorization. If they named another Cloud environment, use its verified
+MCP endpoint and Console throughout.
 
-Question tool, header `Cloud agent`: "Would you like to deploy an existing agent or create a new one?"
-Recommendation: Deploy an existing agent because it reuses instructions and skills they already work with.
-- Deploy an existing agent (Recommended): copy selected instructions and portable skills, keeping its harness and model.
-- Create a new agent: describe its task and choose a Cloud harness, model and compute; no local setup needed.
+If the endpoint or a setup tool returns **404 / Not Found**, stop the automated setup and say:
+"Automated AgentRun Cloud setup is coming soon. Continue in the [AgentRun Console](https://console.agentrun.ai)."
+Open the Console for them if possible. Use the matching Console for a named environment and keep that destination.
+Give the same handoff if this client cannot connect to AgentRun's MCP or the needed tools are unavailable. If a write
+may already have succeeded, tell the person to check the Agents list before creating anything again.
 
-For either choice, explain before confirmation: "Deploying makes this agent available in AgentRun. It does not
-start a run." Creating or deploying an agent is separate from running it. Do not start a task, test run, loop or
-schedule as part of deployment; a first run needs its own explicit request.
+1. **Sign in to the Console.** Open [Billing](https://console.agentrun.ai/settings?section=billing) and have the person
+   sign in and select the destination workspace. Reuse an existing signed-in session. For a named environment, use
+   its own Billing page.
+2. **Fund the workspace or claim credits.** If it needs funding, guide the person to
+   [Partner credits](https://console.agentrun.ai/settings?section=billing#partner-credits) to claim $1,000 in
+   free credits subject to the displayed offers and eligibility, or to Billing to add funds. They complete any
+   required verification or payment in the Console. Wait until the Console confirms the funding or credit claim.
+   Reuse existing eligible funding and available credit without another payment. If you cannot observe confirmation,
+   use the question tool to confirm completion and wait for the answer.
+3. **Connect AgentRun MCP.** Reuse the host's connection for that endpoint if available. Otherwise add it using the
+   host's remote MCP setup and have the person finish browser sign-in and consent. Keep credentials in the host.
+   In **Settings → MCP clients** in the Console, confirm the client's workspace matches the one selected and funded
+   above. Resolve a mismatch before sending any content. Call `agent_list` with `include_public: false` to check read
+   access. If the server reports that the workspace still needs funds, return to Billing and wait for confirmation.
 
-For either path, sign in before preparing the agent. Reuse the installed CLI; if absent, install only the command with
-`curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`. Set `BASE` to the chosen API address ending in `/v2`
-and use it on every request. A named preview or another server stays that destination throughout, never silently
-Cloud production. Run `~/.agentrun/bin/agentrun whoami --base-url "$BASE"` to check an existing login without printing
-its credential. A deployment-only Cloud endpoint may not serve the caller or agent-list route that `whoami` checks.
-If that check returns Not Found, run `~/.agentrun/bin/agentrun server capabilities --base-url "$BASE"` with the saved
-login. Its `source_deployment.workspace_id`, when present, identifies the workspace verified by that authenticated
-request; a bare capabilities response without a workspace does not verify sign-in. If accepted, tell the person
-that a saved login is being reused and name its server and workspace.
-If no working login exists, run `~/.agentrun/bin/agentrun login --to "$BASE"`, open the device sign-in page and wait
-for the person to approve it, then repeat the supported login check above. A successful health check is not a login. If the server does
-not report the workspace, confirm it in the person's signed-in Console before uploading; never infer it from a
-local folder or agent name. Cloud supplies model access; never request a provider key or transfer a local sign-in.
+Reuse an explicit choice to create or bring an agent. Otherwise:
+
+Question tool, header `Cloud agent`: "Would you like to create a new agent or bring an existing one?"
+Recommendation: Create a new agent because AgentRun MCP can create it directly.
+- Create a new agent (Recommended): create an agent through MCP from the instructions you review.
+- Deploy an existing agent: check whether the full local setup can be copied.
 
 #### Create a new agent
 
-Ask what the agent should do and what result it should produce (free text, one plain message), then draft its name,
-description and instructions for review. Do not scan or copy local instructions, skills or configuration on this path.
-Read `~/.agentrun/bin/agentrun server capabilities --base-url "$BASE"` and
-`~/.agentrun/bin/agentrun local list-computers --base-url "$BASE"`. Use the question tool to choose its harness,
-exact provider/model and compute, one choice at a time. Offer an available harness and its `ready_models`, not the
-broader model catalogue that may need keys. Take compute providers and images from the returned compute catalogue;
-`none` needs no provider. If discovery is refused or a catalogue is missing, finish through the existing signed-in
-Console creation flow and read back that agent below; do not guess, request broader credentials or create a second copy.
-Explain usage costs and
-recommend the available option that fits the task; do not invent model identifiers or silently accept platform defaults.
-Start with no external tools, repository access or skills unless requested.
+Ask what the agent should do and what result it should produce (free text, one plain message). Draft its name,
+description and instructions for review. Use the hosted MCP tool's advertised fields and confirm any selected
+runtime, model or compute with the person. If a requested setting can't be set or verified through MCP, open the
+Console to continue setup. Start with no added tools, skills, repository access or schedules.
 
-Prepare `new-agent.json` with the reviewed `definition`: a unique `id`, `name`, `description`, `instructions`, explicit
-`harness`, `model` and `computer`, and `tools: []`. Review the destination workspace and the complete definition with
-the person. After approval, create it once with `~/.agentrun/bin/agentrun agents create --base-url "$BASE" --body @new-agent.json`.
-If the deployment credential cannot create it, use the person's authorized Console session and its existing
-agent-creation flow; do not request broader credentials. On an uncertain response, read the chosen agent ID rather
-than blindly creating it again. Read the saved agent with `~/.agentrun/bin/agentrun agents get "$AGENT_ID" --base-url "$BASE"`
-and compare its instructions, harness, model, compute and empty tools/skills with the review. Stop on a mismatch or
-run blocker. Share a clickable link to its existing Console page and say "Available in AgentRun; no runs started."
-Then follow the first-run guidance in step 8 below; skip the deployment recipe.
+Check the draft with `agent_create` using `validate_only: true`. Include `name`, `description` and `system_prompt`, plus
+any reviewed settings the tool supports. Resolve validation errors with the person and show the final draft and
+destination workspace. After the person approves, call `agent_create` once with the same values and
+`validate_only: false`. Creation makes the agent available and starts no run. If the write's outcome is uncertain,
+look for it with `agent_list` before doing anything else. If you cannot tell whether it was created, stop and point the
+person to the Console.
+
+Read the saved agent with `agent_get`, passing the returned `id` as `expert_id`. Confirm its instructions and
+reviewed settings. Share its verified public Console link and say "Available in AgentRun. No runs started."
+Offer a first task only after sharing the link. Use the Console for a first run and start it only on explicit request.
+Cloud setup ends here.
 
 #### Deploy an existing agent
 
-This path creates an ordinary Cloud agent from selected content. Keep the local setup unchanged. It copies the
-instructions and portable text skills with their supporting text files, using the same harness and model. It does
-not copy external tools, MCP connections, repository code, credentials, history, subagent definitions or schedules.
-The new-agent choices do not override an existing agent's harness or model.
-
-1. Reuse the selected local agent and project. If none was selected, ask which one to copy (free text, one plain message). Read only its instruction
-   files, selected skills and the configuration fields needed to identify its harness and exact model; never read
-   authentication files or transcripts. Map Claude Code to `claude-agent`, Codex to `codex`, and Pi to `pi`. Resolve
-   a model alias to its explicit provider/model identifier; if that cannot be established, ask for the exact model (free text, one plain message) rather than guess.
-   Other harnesses, or a model Cloud cannot run on that harness, stop this path; never substitute another.
-2. Prepare a separate package folder containing `agent.md` and `skills/<name>/SKILL.md` plus each selected skill's
-   supporting UTF-8 text files. Preserve those files' bytes and relative paths. A skill folder must match its
-   front-matter `name`. Do not follow links outside the reviewed skill or include hidden files, executable scripts,
-   binary assets or secrets. If a skill needs an omitted tool, subagent or file, explain the limitation before upload;
-   do not silently rewrite it or call it portable. Keep the package within 256 files, 256 KiB per file and 1 MiB total.
-   Over a limit, ask which content to leave out (free text, one plain message); never truncate or silently drop a file.
-3. Give `agent.md` a new package name (lowercase letters, digits and dashes) and the selected instructions as its body.
-   Fill the reviewed name, description and one exact harness into this manifest; only built-in file reading is granted:
-
-   ```yaml
-   ---
-   name: <unique-package-name>
-   version: 1.0.0
-   description: <reviewed-description>
-   harness: [<exact-harness>]
-   tools: [read]
-   computer: [none]
-   ---
-   <reviewed-instructions>
-   ```
-
-   Leave out model preferences, MCP, checkout, secrets, parameters, triggers and learning. The exact model is supplied
-   in the apply request below. Review the destination workspace, harness/model, instruction text, skill names and a
-   manifest of relative paths, byte counts and hashes with the person. Note that the package reader trims whitespace
-   around the instruction body; compare the reviewed body after that trim, without changing the local file.
-4. Confirm that the reviewed destination is the workspace verified at sign-in. If the destination changes, verify its
-   login and workspace before uploading; do not send the package or the old server's credential to a different server.
-5. Encode only the reviewed package as `package.json` with `files: [{path, encoding: "utf8", content}]`, in a private
-   working folder outside the package. Keep the same verified `BASE` on every request.
-   Once copying that content is authorized, store the package and retain its returned `template.id` and `template.sha`:
-
-   ```sh
-   ~/.agentrun/bin/agentrun template import --base-url "$BASE" --body @package.json
-   ```
-
-   Set `TEMPLATE_ID` from that response. Write `apply.json` with those reviewed values:
-
-   ```json
-   {"sha":"<returned SHA>","grants":[],"overrides":{"model":"<exact provider/model>"}}
-   ```
-
-   ```sh
-   ~/.agentrun/bin/agentrun template apply "$TEMPLATE_ID" --base-url "$BASE" --dry-run --body @apply.json
-   ```
-
-   This reads the apply plan without creating an agent. The plan does not expose its resolved harness and model:
-   `overrides.model` and the one-element harness list are required; `model.prefer` can fall back through a gateway.
-   Stop on an unavailable harness/model or other blocker; do not change the model to make the plan pass.
-6. At the deployment confirmation, repeat that this only makes the agent available in AgentRun and starts no run.
-   After the person approves the reviewed copy and plan, create and retain a request UUID as `APPLY_REQUEST_ID`,
-   then apply that same SHA and model once:
-
-   ```sh
-   ~/.agentrun/bin/agentrun template apply "$TEMPLATE_ID" --base-url "$BASE" --body @apply.json --idempotency-key "$APPLY_REQUEST_ID"
-   ```
-
-   Keep the returned agent ID and revision. An update of an agent this flow already created also sends its `agent_id`
-   and freshly read `revision`; never overwrite an unrelated agent. A lost response is an unknown outcome: read the
-   agent with GET if its ID is known, or inspect recent deployments in the Console if it is not. Stop if acceptance
-   cannot be established. Do not repeat an uncertain import or apply blindly.
-7. Set `AGENT_ID` and retain `REVISION` from the accepted apply. Before any run, read the saved agent:
-
-   ```sh
-   ~/.agentrun/bin/agentrun agents get "$AGENT_ID" --base-url "$BASE"
-   ```
-
-   Require the accepted revision and compare its definition's harness, exact model and instruction body with the
-   review. Compare the complete `skills` inventory (`path`, `sha256`, `size_bytes`) with every reviewed skill file;
-   its paths are relative to the package's `skills/` directory. These hashes verify the installed bytes without
-   downloading them. Verify that its tools are only `read`, with no
-   MCP, checkout or triggers added. Any mismatch, missing size/hash or run blocker stops the flow. Share a clickable
-   link to the agent's existing Console page immediately after verification, before offering a first run, and say
-   "Deployed to AgentRun; no runs started." Use the verified public Console URL, never an internal server address
-   or a template's URL in place of the agent link. External tools can be connected there later if requested.
-8. Offer a first task using only the copied content. Run it only when requested, on the verified harness and model,
-   with no invented spend cap. The Cloud CLI sign-in grants deployment access, not run access: use the person's
-   authorized Console session, or open the agent page and give them the task to submit with **Run agent**. Follow
-   its result and give the person the Console link and reported cost. Otherwise
-   finish with the verified agent link. Cloud setup ends here: skip the local connection, history and model-key steps
-   below. Do not enable learning or import further content without their request.
+Full deployment must preserve the exact local harness and model, instructions and all selected skill files.
+The current Cloud MCP can create agents and save individual `SKILL.md` files. It cannot import a complete package
+with its harness and skill supporting files. Say "Importing an existing agent through MCP is coming soon" and
+open the Console for the chosen destination so they can continue there. Do not upload local files or
+create a partial copy. If they explicitly choose to create a new agent instead, follow the recipe above.
 
 ### Local or self-hosted setup
 
