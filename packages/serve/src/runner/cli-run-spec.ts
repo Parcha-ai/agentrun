@@ -69,7 +69,7 @@ import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { held as runnerSeam, heldSignInReads } from "./held.js";
-import { type ScratchHold, scratchHold } from "./scratch-hold.js";
+import { type ScratchHold, ScratchHeld, scratchHold } from "./scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { decisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
@@ -316,12 +316,16 @@ const removeScratch = (harnesses: string): Promise<void> => {
 /** A claim's start, before its harness does, under the scratch's `hold`: the run's whole scratch folder removed (what any
  *  earlier claim, its CLI or any writer left, a folder already named for this claim's epoch among it), then this claim's
  *  own folder (`<harnesses>/<epoch>`, 0700) laid. A claim the store records above this one that holds the scratch
- *  (laterClaimHolds) keeps it all, and this claim is refused: it is superseded. Thrown, in words, when something could not
- *  be removed: a harness never starts on what an earlier claim left. */
+ *  (laterClaimHolds) keeps it all, and this claim is refused: it is superseded. A hold not had within its wait, or
+ *  something that could not be removed, refuses the claim for good (ClaimRefused: the run fails in these words, never
+ *  tried again unseen): a harness never starts on what an earlier claim left. */
 export async function sweepAtStart(harnesses: string, epoch: number, recorded: Recorded, hold: ScratchHold): Promise<void> {
+  const refused = (error: unknown): never => {
+    throw new ClaimRefused(`the run's scratch folder could not be swept before its harness started: ${(error as Error)?.message ?? String(error)}`, { cause: error });
+  };
   await hold(async () => {
     if (await laterClaimHolds(harnesses, epoch, recorded)) throw new Error("a later claim of the run holds its scratch folder");
-    await removeScratch(harnesses).catch((error: unknown) => { throw new Error(`the run's scratch folder could not be swept before its harness started: ${(error as Error)?.message ?? String(error)}`, { cause: error }); });
+    await removeScratch(harnesses).catch(refused);
     // Made again if a parent went as it was made (another run's sweep removing the then empty agent folder).
     for (let tries = 1; ; tries += 1) {
       try {
@@ -331,7 +335,7 @@ export async function sweepAtStart(harnesses: string, epoch: number, recorded: R
         if (errno(error) !== "ENOENT" || tries === 3) throw error;
       }
     }
-  });
+  }).catch((error: unknown) => (error instanceof ScratchHeld ? refused(error) : Promise.reject(error)));
 }
 
 /** A claim's end, under the scratch's `hold`: the run's whole scratch folder removed (this claim's own folder, every
@@ -431,7 +435,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const dir = join(harnesses, String(claim.epoch));
   const ownProcess = deps.sealKey === undefined && runnerSeam() !== undefined;
   const recorded = () => deps.store.runs.get(claim.runId);
-  const scratchHeld = scratchHold(deps.data, claim.runId);
+  const scratchHeld = scratchHold(deps.data, claim.runId, deps.scratchHoldWaitMs);
   if (!ownProcess) holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, scratchHeld) } });
   // Every secret the server keeps sealed (store-secrets.ts) held by the runner's one redactor (the loop's) and this spec's
   // log cut, before any of the run's text is written: a run's text may quote one it was never handed.

@@ -92,8 +92,8 @@ async function deadClaim(store, dir) {
 
 /** A run of `harness` stored with its launch (`launch`: more of its body, as the server writes it), and a runner whose
  *  dispatch resolves a CLI harness to cliRunSpecFromLaunch. `crashed`: a first claim died with its folder in place
- *  (deadClaim) before this runner starts. `body`: more of the revision's body. */
-async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}, crashed = false, body = {} }) {
+ *  (deadClaim) before this runner starts. `body`: more of the revision's body. `deps`: more of the spec's deps. */
+async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}, crashed = false, body = {}, deps: given = {} }) {
   assert.equal(typeof spec.cliRunSpecFromLaunch, "function", "runner/cli-run-spec.js exports cliRunSpecFromLaunch");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-spec-"));
   await prepare?.(dir);
@@ -113,7 +113,7 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
   await server.flush?.();
   const dead = crashed ? await deadClaim(store, dir) : undefined;
   const computers = noComputer();
-  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: computers.forClaim, serverFacts: OWN_MACHINE };
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: computers.forClaim, serverFacts: OWN_MACHINE, ...given };
   runner = startRunner({
     store,
     name: "runner-a",
@@ -191,7 +191,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   const env = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }), ...more };
   const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, ...(archil ? { makeArchilDisk: () => archil, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } : {}), serverFacts: OWN_MACHINE, ...given };
   built = await spec.cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given) }, deps, claim);
-  return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead };
+  return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead, server, store };
 }
 
 /** The shared computerForClaim(launch, store, deps), stood in for a runner place: no computer, and its release counted.
@@ -473,6 +473,46 @@ test("a sweep cut off partway is finished by the run's next sweep, and an earlie
   await spec.sweepScratch(harnesses, 3, parents, recordedAt(4), hold);
   assert.equal(existsSync(dirname(scratch)), false, "the run's and the agent's scratch folders are gone");
   await spec.sweepScratch(harnesses, 3, parents, recordedAt(4), hold);
+});
+
+// A claim's end reads the store again, under the hold, never the row its spec read at the build: a follow-up claimed on
+// another runner after this claim's run ended holds the scratch then, and this claim's release leaves it to that claim.
+test("a CLI claim's release reads the store at its end: a follow-up claimed since its run ended keeps the run's scratch", async (t) => {
+  const { spec: built, cwd, claim, server, store } = await specOn(t, "opencode");
+  await store.runs.update(claim, { state: "ended", summary: "done" });
+  await server.runs.reopen(RUN, { kind: "steer", body: { text: "go on" } });
+  const [next] = await store.runs.claimMany("runner-b", 1, { leaseMs: 60_000 });
+  assert.equal(next?.epoch, claim.epoch + 2, "the follow-up's claim, on runner-b");
+  mkdirSync(join(cwd, "harness", String(next.epoch), "home"), { recursive: true });
+  writeFileSync(join(cwd, "notes.md"), "the follow-up's own file\n");
+  await built.release();
+  assert.equal(readFileSync(join(cwd, "notes.md"), "utf8"), "the follow-up's own file\n", "the follow-up's working directory stays");
+  assert.equal(existsSync(join(cwd, "harness", String(next.epoch), "home")), true, "with its folder");
+});
+
+// A claim whose start cannot have its run's scratch hold within the wait (another claim or sweep keeps it) is refused for
+// good: the run fails in words that say so, its harness never started, and the runner does not take it up again unseen.
+test("a CLI claim whose scratch hold stays taken past its wait is refused: the run fails in words, its harness never started", async (t) => {
+  const { scratchHold } = await import("../dist/runner/scratch-hold.js");
+  const gateway = await responsesGateway(t, "Hello from OpenCode.");
+  const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
+  let letGo;
+  const keeping = new Promise((resolve) => (letGo = resolve));
+  let other;
+  t.after(() => {
+    letGo();
+    return other;
+  });
+  const prepare = (dir) => new Promise((taken) => {
+    other = scratchHold(dir, RUN)(async () => {
+      taken();
+      await keeping;
+    });
+  });
+  const { row } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, prepare, deps: { scratchHoldWaitMs: 200 } });
+  assert.equal(row.state, "failed", `the run failed: ${JSON.stringify(row)}`);
+  assert.match(JSON.stringify(row), /could not be swept before its harness started: run run-1: its scratch folder stayed held by another claim or sweep for 200 ms/);
+  assert.equal(gateway.seen.length, 0, "no model request: the harness never started");
 });
 
 // A run whose effort is above its harness's highest level (a revision's or the host's "max"; OpenCode's and Codex's

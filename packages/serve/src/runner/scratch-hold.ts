@@ -7,8 +7,12 @@
 // kernel drops it when the process dies, and a second connection is refused it whether it is in another process or in
 // this one. A run's id picks one of 256 lock files under `<data>/scratch-holds` (0700, the server's alone: a run's own
 // process on a slot never takes it, its runner takes it for it), so the files never pile up and two runs rarely share one.
+// Each lock file is 0600 and never removed, so no take races an unlink. Neither the folder nor a lock file is ever
+// followed through a link: a link at either refuses the hold. Linux only, as the sweep it guards is (cli-run-spec.ts
+// removeEntry, on Mode 1's no-follow Workspace, beneath.ts): nothing here is made for another system.
 import { createHash } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -16,6 +20,11 @@ import { sqliteBusy } from "../agents.js";
 
 /** Runs `body` while the run's scratch folder is held, and lets go when it settles. */
 export type ScratchHold = <T>(body: () => Promise<T>) => Promise<T>;
+
+/** A hold not had within its wait: another claim or sweep of a run sharing the lock file held it all that time. */
+export class ScratchHeld extends Error {
+  override name = "ScratchHeld";
+}
 
 /** How long a claim or a sweep waits for another's hold on the same scratch before it gives up, in words. */
 export const SCRATCH_HOLD_WAIT_MS = 60_000;
@@ -28,7 +37,7 @@ export function scratchHold(data: string, runId: string, waitMs: number = SCRATC
   const folder = scratchHolds(data);
   const file = join(folder, `${createHash("sha256").update(runId).digest("hex").slice(0, 2)}.lock`);
   return async (body) => {
-    await mkdir(folder, { recursive: true, mode: 0o700 });
+    await laid(folder, file);
     const held = await take(file, waitMs, runId);
     try {
       return await body();
@@ -36,6 +45,27 @@ export function scratchHold(data: string, runId: string, waitMs: number = SCRATC
       held.close();
     }
   };
+}
+
+/** The holds' folder (0700) and the lock `file` in it (0600), each made if missing and refused when it is a link or not
+ *  what it should be (a folder, a regular file): the file is opened without following a link at its name, so SQLite then
+ *  opens the file this made or found, in a folder only the server can write. */
+async function laid(folder: string, file: string): Promise<void> {
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  const stat = await lstat(folder);
+  if (!stat.isDirectory()) throw new Error(`${folder} is not a folder (a link or a file in its place); no scratch hold is taken through it`);
+  let handle;
+  try {
+    handle = await open(file, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ELOOP") throw new Error(`${file} is a link; no scratch hold is taken through it`, { cause: error });
+    throw error;
+  }
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error(`${file} is not a regular file; no scratch hold is taken through it`);
+  } finally {
+    await handle.close();
+  }
 }
 
 /** The lock on `file`, taken: tried at once, then again after a pause that doubles up to 200 ms, until `waitMs` has
@@ -53,7 +83,7 @@ async function take(file: string, waitMs: number, runId: string): Promise<Databa
     } catch (error) {
       db.close();
       if (!sqliteBusy(error)) throw error;
-      if (Date.now() >= until) throw new Error(`run ${runId}: its scratch folder stayed held by another claim or sweep for ${waitMs} ms`, { cause: error });
+      if (Date.now() >= until) throw new ScratchHeld(`run ${runId}: its scratch folder stayed held by another claim or sweep for ${waitMs} ms`, { cause: error });
     }
     await sleep(pause);
   }

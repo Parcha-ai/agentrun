@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -98,8 +98,8 @@ test("S2: after the claim's end sweep, a follow-up claim's start finds only its 
 });
 
 // S2b: a claim whose runner died never ran its end sweep: the follow-up's start takes what it left, a folder already
-// named for the follow-up's own epoch among it.
-test("S2b: a killed claim's leftovers, a folder named for the next claim's epoch among them, are gone at the next claim's start", async (t) => {
+// named for the follow-up's own epoch among it, and lays that folder again, empty.
+test("S2b: a killed claim's leftovers, a folder already named for the next claim's own epoch among them, are gone at the next claim's start", async (t) => {
   const { store } = await storeOn(t);
   const { scratch, harnesses, hold } = await laid(t);
   await queued(store, "run-1");
@@ -160,6 +160,55 @@ test("S4: two runners: a follow-up claimed between A's read and A's removal keep
   await racing;
   assert.equal(b.epoch, claim.epoch + 2);
   assert.equal(existsSync(join(harnesses, String(b.epoch), "session.json")), true, "B's live folder survives A's sweep");
+});
+
+// A claim's start that cannot have the scratch's hold within its wait is refused for good, in words (ClaimRefused: the
+// run fails, never tried again unseen), and touches nothing: what is in the scratch stays and no folder is laid.
+test("a claim's start whose hold stays taken past its wait is refused in words, and removes and lays nothing", async (t) => {
+  const { store } = await storeOn(t);
+  const { data, scratch, harnesses } = await laid(t);
+  await queued(store, "run-1");
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await plant(scratch);
+  let letGo;
+  const keeping = new Promise((resolve) => (letGo = resolve));
+  let other;
+  await new Promise((taken) => {
+    other = scratchHold(data, "run-1")(async () => {
+      taken();
+      await keeping;
+    });
+  });
+  const refused = await sweepAtStart(harnesses, claim.epoch, recordedOf(store), scratchHold(data, "run-1", 150)).then(() => undefined, (error) => error);
+  letGo();
+  await other;
+  assert.equal(refused?.name, "ClaimRefused", `refused for good: ${refused?.stack ?? refused}`);
+  assert.match(refused.message, /could not be swept before its harness started: run run-1: its scratch folder stayed held by another claim or sweep for 150 ms/);
+  assert.equal(existsSync(join(scratch, "opencode.json")), true, "nothing removed");
+  assert.equal(existsSync(join(harnesses, String(claim.epoch))), false, "no folder laid");
+});
+
+// The hold's folder (0700) and lock files (0600) are the server's, never reached through a link: a link at the folder or
+// at a lock file refuses the hold, and what it points at is left as it was.
+test("the scratch hold is never taken through a link: a link at its folder or at its lock file refuses it, and what the link points at is untouched", async (t) => {
+  const { top, data } = await laid(t);
+  const outside = join(top, "outside");
+  await mkdir(outside, { recursive: true });
+  await mkdir(data, { recursive: true });
+  const holds = join(data, "scratch-holds");
+  await symlink(outside, holds);
+  await assert.rejects(scratchHold(data, "run-1")(async () => assert.fail("no body runs through a link")), /is not a folder/);
+  assert.deepEqual(await readdir(outside), [], "nothing made where the folder's link points");
+  await rm(holds);
+  await scratchHold(data, "run-1")(async () => {});
+  const [name] = await readdir(holds);
+  assert.equal((await stat(holds)).mode & 0o777, 0o700, "the holds' folder is 0700");
+  assert.equal((await stat(join(holds, name))).mode & 0o777, 0o600, "a lock file is 0600");
+  await rm(join(holds, name));
+  await writeFile(join(outside, "target"), "outside\n");
+  await symlink(join(outside, "target"), join(holds, name));
+  await assert.rejects(scratchHold(data, "run-1")(async () => assert.fail("no body runs through a link")), /is a link/);
+  assert.equal(await readFile(join(outside, "target"), "utf8"), "outside\n", "the file the link points at is untouched");
 });
 
 // A later claim that holds the scratch (a runner on the row above this claim, its folder laid) keeps it from this claim's

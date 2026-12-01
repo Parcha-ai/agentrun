@@ -258,6 +258,9 @@ export interface AdapterSpecDeps {
    *  on purpose does not wait out MODEL_RETRY's two and a half minutes. No environment variable, flag or setting maps onto
    *  it; absent, MODEL_RETRY and MODEL_STREAM. */
   readonly modelRetry?: Pick<AdapterLoopOptions, "retry" | "stream">;
+  /** For tests only: how long a claim waits for its run's scratch hold (scratch-hold.ts), so a test that keeps the hold
+   *  does not wait out the minute. No environment variable, flag or setting maps onto it; absent, SCRATCH_HOLD_WAIT_MS. */
+  readonly scratchHoldWaitMs?: number;
   /** The runs' GenAI tracing (AdapterLoopOptions.tracing): in a run's own process, the one posted to its runner
    *  (run-child.ts); absent, this process's own. */
   readonly tracing?: AdapterLoopOptions["tracing"];
@@ -856,7 +859,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   if (!(deps.sealKey === undefined && runnerSeam())) {
     const { sweepAtStart, sweepScratch } = await import("./cli-run-spec.js");
     const recorded = () => deps.store.runs.get(claim.runId);
-    const hold = scratchHold(deps.data, claim.runId);
+    const hold = scratchHold(deps.data, claim.runId, deps.scratchHoldWaitMs);
     holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, hold) } });
     await sweepAtStart(harnesses, claim.epoch, recorded, hold);
   }
