@@ -183,10 +183,10 @@ export type DryRunOptions = {
    *  with executeCode:false and hands every code node to it, so no code body runs in this process. */
   runCode?: WorkflowDeps["runCode"];
   /** Answers for `tool` and `executor` calls in place of made-up ones: handed each call's request (as `runEffect` is),
-   *  it returns the result to use, or `undefined` to have one synthesized from the call's `out` schema. A returned
+   *  it returns (or resolves to) the result to use, or `undefined` to have one synthesized from the call's `out` schema. A returned
    *  result is held to that schema like any effect's. Real answers let a dry run check a workflow that joins its input
    *  to what a tool returns, which made-up data rarely satisfies. */
-  effects?: (request: Parameters<NonNullable<WorkflowDeps["runEffect"]>>[0]) => unknown;
+  effects?: (request: Parameters<NonNullable<WorkflowDeps["runEffect"]>>[0]) => unknown | Promise<unknown>;
   /** Ends the dry run: it stops at its next step, as not run. */
   signal?: AbortSignal;
   /** The most synthetic steps (an agent's or a judge's answer, an effect, a code node the host runs) before the dry run
@@ -332,7 +332,7 @@ export async function dryRunWorkflow(workflow: Workflow, opts: DryRunOptions = {
         const { node, schema } = request;
         await step();
         if (node.via === "shell") return { code: 0, stdout: "{}", stderr: "", truncated: false };
-        const answered = opts.effects?.(request);
+        const answered = await opts.effects?.(request);
         if (answered !== undefined) return answered;
         madeUpResults++;
         return synthesized(() => synthesize(schema ?? (workflow.schemas || {})[node.out as string] as Record<string, unknown>, (schema?.definitions as Record<string, unknown> | undefined) ?? workflow.schemas ?? {}, 0, spend)); },

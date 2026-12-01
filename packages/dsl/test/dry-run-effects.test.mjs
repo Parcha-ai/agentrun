@@ -45,6 +45,18 @@ test('an effect the host leaves undefined is made up, and counted', async () => 
   assert.match(result.problems[0], /on made-up values: 1 call result came from its schema/);
 });
 
+test('an async host answer counts the same: one that resolves to undefined is made up, one that resolves to a result is used', async () => {
+  const twice = doc([lookup, { ...lookup, label: 'look up again', as: 'again' }, price]);
+  const effects = async (request) => { await new Promise((resolve) => setImmediate(resolve)); return request.node.label === 'look up again' ? ORDER : undefined; };
+  const result = await dryRunWorkflow(twice, { input: INPUT, effects });
+  assert.equal(result.ok, false);
+  assert.match(result.problems[0], /on made-up values: 1 call result came from its schema/);
+  let output;
+  const answered = await dryRunWorkflow(JOIN, { input: INPUT, effects: async () => ORDER, onOutput: (value) => { output = value; } });
+  assert.deepEqual(answered, { ok: true, status: 'passed' });
+  assert.deepEqual(output, { price: 9.5 });
+});
+
 test('when nothing was made up, a failure is reported as it always was', async () => {
   const broken = doc([lookup, { ...price, code: 's => ({ result: { price: s.order.items.missing.price } })' }]);
   const result = await dryRunWorkflow(broken, { input: INPUT, effects: () => ORDER });
