@@ -248,7 +248,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
 
   /** The time `one` ran since its last booking, up to `to`, booked on the ledger: one owed step per priced resource, each
    *  named by its computer, resource and time (ref), so it is booked once; then its interval's booked time, once every
-   *  step of it landed. A step the ledger refused (a run's spec never built, a ledger that can't be written) is said on
+   *  step of it landed, unless every one was booked already (the booking that landed them all moved it). A step the ledger refused (a run's spec never built, a ledger that can't be written) is said on
    *  the log, and its time stays the run's unheld time. */
   const book = async (one: Held, to: number): Promise<void> => {
     const from = one.from;
@@ -261,11 +261,12 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
         const usd = resource.usdPerSecond * (ms / 1000);
         const tag = computeTag(resource);
         const stepped = await paidStep(paid, undefined, { name: `${one.provider}'s computer time (${tag})`, holdUsd: usd, basis: `${ms / 1000} s of ${resource.perSecond} ${COMPUTE_UNITS[resource.resource]} at $${resource.rate}`, by: one.provider, tool: COMPUTE_TOOL, tag, ...OWED.bookedTime, ref: `compute:${one.provider}:${one.providerId}:${tag}@${from}-${from + ms}` }, async () => undefined, () => usd).catch((error: unknown) => ({ refused: String((error as Error)?.message ?? error) }));
-        if (!("refused" in stepped)) return true;
+        // A stretch booked already (its ref's first booking, another meter's or an earlier claim's) moved its time then.
+        if (!("refused" in stepped)) return stepped.booked ? "booked" : true;
         log(logLine("compute_spend_unbooked", { said: `${ms / 1000} s of ${one.provider} ${one.providerId}'s ${tag} time was not booked on the run's ledger (${stepped.refused.slice(0, 200)})` }));
         return false;
       }));
-      if (landed.includes(false)) return;
+      if (landed.includes(false) || landed.every((one) => one === "booked")) return;
     }
     await options.booked?.(one.provider, one.providerId, ms).catch(() => undefined);
   };
