@@ -1,20 +1,36 @@
-// Advisories the package gate accepts until a date, each scoped to one package under the parents it names.
-// None today: the two this list held (brace-expansion 5.0.9 and undici 8.10.2, each pinned under
-// @earendil-works/pi-coding-agent before 1.5.0) left the tree with pi 1.5.0, which pins neither. An entry names a parent the
-// lockfile holds (audit-exceptions.test.mjs checks it in pnpm-lock.yaml), so one whose copy is gone is taken out, not left to expire.
-/** @type {{ package: string, under: string | string[], advisories: string[], expires: string }[]} */
-export const AUDIT_EXCEPTIONS = [];
+// Advisories the package gate accepts until a date, each scoped to one package: either the copies under the parents it
+// names (`under`), or a copy that only the packages it names require, at the versions it names (`requiredBy`). An entry
+// names what the lockfile holds (audit-exceptions.test.mjs checks it in pnpm-lock.yaml), so one whose copy is gone is
+// taken out, not left to expire.
+/** @type {({ package: string, under: string | string[], advisories: string[], expires: string } | { package: string, requiredBy: Record<string, string>, advisories: string[], expires: string })[]} */
+export const AUDIT_EXCEPTIONS = [
+  // cross-spawn before 7.1.0 escapes a batch file's arguments wrongly on Windows. pi-coding-agent and pi-mcp pin 7.0.6
+  // exactly (through pi 1.7.0), and npm hoists that copy to the consumer's top level, so no `under` parent names it. Taken
+  // out when pi drops the exact pin.
+  { package: 'cross-spawn', requiredBy: { '@earendil-works/pi-coding-agent': '1.5.2', '@earendil-works/pi-mcp': '1.5.2' }, advisories: ['GHSA-ghv9-86vm-4v8m'], expires: '2026-12-15' },
+];
 
 const advisoryId = via => typeof via === 'object' && via !== null ? String(via.url ?? '').match(/GHSA(?:-[a-z0-9]{4}){3}$/)?.[0] : undefined;
 
-// An `npm audit --json` entry is accepted only before its exception expires, when every installed
-// copy sits under one of the named parents and every advisory it carries is one the exception names.
-function accepts(exception, name, entry, now) {
-  if (name !== exception.package || now >= Date.parse(`${exception.expires}T00:00:00Z`)) return false;
-  const parents = [exception.under].flat();
-  if (!entry.nodes?.length || !entry.nodes.every(node => parents.some(parent => node.startsWith(parent)))) return false;
+// Whether an `npm audit --json` entry is the one an exception names, whatever the date: every advisory it carries is one the
+// exception names, and every installed copy sits under one of the named parents, or (`requiredBy`) the consumer does not
+// require it itself and every package that requires a vulnerable copy (npm's `effects`) is a named one, each of its
+// installed copies (`installed`, node path to version) at the named version.
+function covers(exception, name, entry, entries, installed) {
+  if (name !== exception.package || !entry.nodes?.length) return false;
+  if (exception.requiredBy) {
+    const required = exception.requiredBy;
+    if (entry.isDirect || !entry.effects?.length) return false;
+    if (!entry.effects.every(dependent => Object.hasOwn(required, dependent) && entries[dependent]?.nodes?.length > 0
+      && entries[dependent].nodes.every(node => installed[node] === required[dependent]))) return false;
+  } else {
+    const parents = [exception.under].flat();
+    if (!entry.nodes.every(node => parents.some(parent => node.startsWith(parent)))) return false;
+  }
   return entry.via?.length > 0 && entry.via.every(via => exception.advisories.includes(advisoryId(via)));
 }
+
+const expired = (exception, now) => now >= Date.parse(`${exception.expires}T00:00:00Z`);
 
 const blocks = severity => severity === 'high' || severity === 'critical';
 
@@ -22,7 +38,7 @@ const blocks = severity => severity === 'high' || severity === 'critical';
 // names is accepted when every high or critical package it names as a cause is, with their advisories and the earliest
 // expiry. A package the report lists as moderate or low blocks nothing, as on its own, and is never accepted. Anything
 // else below it (an advisory of its own, a package no exception accepts, one the report does not list, a cycle) blocks it.
-export function auditBlockers(audit, now = Date.now(), exceptions = AUDIT_EXCEPTIONS) {
+export function auditBlockers(audit, now = Date.now(), exceptions = AUDIT_EXCEPTIONS, installed = {}) {
   const entries = audit.vulnerabilities ?? {};
   const verdicts = new Map();
   const verdict = (name, path) => {
@@ -30,7 +46,7 @@ export function auditBlockers(audit, now = Date.now(), exceptions = AUDIT_EXCEPT
     const entry = entries[name];
     if (!entry || path.has(name)) return null;
     let result = null;
-    const exception = exceptions.find(candidate => accepts(candidate, name, entry, now));
+    const exception = exceptions.find(candidate => !expired(candidate, now) && covers(candidate, name, entry, entries, installed));
     if (exception) result = { advisories: entry.via.map(advisoryId), expires: exception.expires };
     else if (entry.via?.length > 0) {
       // A cause named by package is accepted when that package is, and an advisory of the entry's own never is. A package
@@ -53,4 +69,17 @@ export function auditBlockers(audit, now = Date.now(), exceptions = AUDIT_EXCEPT
     else blocking.push({ package: name, severity: entry.severity });
   }
   return { accepted, blocking };
+}
+
+// The expired exceptions that would still cover a high or critical entry of the report, each as the line the gate fails with.
+export function expiredExceptions(audit, now = Date.now(), exceptions = AUDIT_EXCEPTIONS, installed = {}) {
+  const entries = audit.vulnerabilities ?? {};
+  return exceptions
+    .filter(exception => expired(exception, now) && Object.entries(entries).some(([name, entry]) => blocks(entry.severity) && covers(exception, name, entry, entries, installed)))
+    .map(exception => {
+      const scope = exception.requiredBy
+        ? `required by ${Object.entries(exception.requiredBy).map(([name, version]) => `${name}@${version}`).join(' and ')}`
+        : `under ${[exception.under].flat().join(' and ')}`;
+      return `The audit exception for ${exception.package} ${exception.advisories.join(', ')}, ${scope}, expired on ${exception.expires}: remove it from scripts/audit-exceptions.mjs, or renew it with a reason.`;
+    });
 }
