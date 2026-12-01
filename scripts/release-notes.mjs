@@ -24,16 +24,15 @@ export function changelogSection(text, version) {
   return section;
 }
 
-/** The release's versions in the checkout at `root`: the workspace's (the server's), the launcher's own line, the Python client's
- *  and the connector's. */
+/** The release's versions in the checkout at `root`: the workspace's (the server's), the launcher's own line, and the Python client's. */
 export function releaseVersions(root = resolve(dirname(fileURLToPath(import.meta.url)), '..')) {
   const manifest = path => JSON.parse(readFileSync(join(root, path), 'utf8')).version;
-  return { version: manifest('packages/serve/package.json'), launcher: manifest('packages/agentrun/package.json'), python: pythonVersionOf(readFileSync(join(root, 'python/pyproject.toml'), 'utf8')), connector: pythonVersionOf(readFileSync(join(root, 'connector/pyproject.toml'), 'utf8')) };
+  return { version: manifest('packages/serve/package.json'), launcher: manifest('packages/agentrun/package.json'), python: pythonVersionOf(readFileSync(join(root, 'python/pyproject.toml'), 'utf8')) };
 }
 
 /** The notes' install block. Every field is required. */
-export function installLines({ version, launcher, python, connector, image, platforms, chart }) {
-  for (const [name, value] of Object.entries({ version, launcher, python, connector, image, chart })) if (typeof value !== 'string' || !value) throw new Error(`the install lines need the ${name}`);
+export function installLines({ version, launcher, python, image, platforms, chart }) {
+  for (const [name, value] of Object.entries({ version, launcher, python, image, chart })) if (typeof value !== 'string' || !value) throw new Error(`the install lines need the ${name}`);
   if (!Array.isArray(platforms) || !platforms.length) throw new Error('the install lines need the image\'s platforms');
   return [
     '## Install',
@@ -41,7 +40,6 @@ export function installLines({ version, launcher, python, connector, image, plat
     `- Server: \`npx @parcha/agentrun-serve@${version}\`; every \`@parcha/agentrun-*\` package of this release is ${version} on npm`,
     `- Launcher and CLI: \`npx @parcha/agentrun@${launcher}\``,
     `- Python client: \`pip install parcha-agentrun==${python}\``,
-    `- Source connector: \`pipx install parcha-agentrun-connector==${connector}\` (the \`agentrun-connector\` command)`,
     `- Server image: \`docker pull ${image}\` (${platforms.join(', ')})`,
     `- Helm chart: \`helm install agentrun ${chart} --version ${version}\``,
   ].join('\n');

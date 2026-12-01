@@ -4,13 +4,10 @@ from pathlib import Path
 import shutil
 import tarfile
 import tempfile
-import tomllib
 import unittest
 import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
-# The release sets the version (docs/releasing.md); the archives are named by whatever pyproject.toml says.
-IDENTITY='parcha_agentrun_connector-'+tomllib.loads((ROOT/'pyproject.toml').read_text())['project']['version']
 spec=importlib.util.spec_from_file_location('agentrun_build_backend',ROOT/'build_support/backend.py')
 backend=importlib.util.module_from_spec(spec);spec.loader.exec_module(backend)
 
@@ -19,7 +16,7 @@ class Packaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             name=backend.build_wheel(temp)
             with zipfile.ZipFile(Path(temp)/name) as wheel:
-                prefix=IDENTITY+'.dist-info/'
+                prefix='parcha_agentrun_connector-0.1.11.dev0.dist-info/'
                 self.assertIn('Apache License',wheel.read(prefix+'licenses/LICENSE').decode())
                 self.assertIn('Parcha',wheel.read(prefix+'licenses/NOTICE').decode())
                 self.assertIn('0.1.10',wheel.read(prefix+'PROVENANCE.md').decode())
@@ -41,8 +38,8 @@ class Packaging(unittest.TestCase):
                 name=backend.build_sdist(str(Path(temp)/'out'))
                 with tarfile.open(Path(temp)/'out'/name) as archive:
                     names=archive.getnames()
-                    self.assertEqual(name,IDENTITY+'.tar.gz')
+                    self.assertEqual(name,'parcha_agentrun_connector-0.1.11.dev0.tar.gz')
                     self.assertTrue(any(item.endswith('/src/agentrun_connector/remote.py') for item in names))
-                    self.assertIn('Name: parcha-agentrun-connector\n',archive.extractfile(IDENTITY+'/PKG-INFO').read().decode())
+                    self.assertIn('Name: parcha-agentrun-connector\n',archive.extractfile('parcha_agentrun_connector-0.1.11.dev0/PKG-INFO').read().decode())
                     self.assertFalse(any('private' in item or '.venv/' in item or '.agentrun/' in item for item in names))
             finally:backend.ROOT=original

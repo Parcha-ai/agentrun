@@ -23,7 +23,7 @@ export function gatedCut(body) {
   return found.at(-1);
 }
 
-const VERSION_FILES = [/(^|\/)package(-lock)?\.json$/, /^pnpm-lock\.yaml$/, /^render\.yaml$/, /^deploy\//, /^python\/pyproject\.toml$/, /^python\/agentrun\/__init__\.py$/, /^connector\/pyproject\.toml$/, /^connector\/src\/agentrun_connector\/__init__\.py$/];
+const VERSION_FILES = [/(^|\/)package(-lock)?\.json$/, /^pnpm-lock\.yaml$/, /^render\.yaml$/, /^deploy\//, /^python\/pyproject\.toml$/, /^python\/agentrun\/__init__\.py$/];
 const isVersionFile = path => VERSION_FILES.some(pattern => pattern.test(path));
 const isChangelog = path => posix.basename(path) === 'CHANGELOG.md';
 const isFragment = path => posix.dirname(path) === 'changes' && path.endsWith('.md') && path !== 'changes/README.md';
@@ -33,11 +33,11 @@ function versionOf(path, text) {
   if (path.endsWith('package.json')) {
     try { return JSON.parse(text).version; } catch { return undefined; }
   }
-  if (path === 'python/pyproject.toml' || path === 'connector/pyproject.toml') return /^version = "([^"]+)"$/m.exec(text)?.[1];
+  if (path === 'python/pyproject.toml') return /^version = "([^"]+)"$/m.exec(text)?.[1];
   return undefined;
 }
 
-/** The release's version moves, [old, new] once each: from every package.json and each Python project's pyproject whose version changed. */
+/** The release's version moves, [old, new] once each: from every package.json and the Python client's pyproject whose version changed. */
 export function versionMoves(changes) {
   const moves = new Map();
   for (const { path, before, after } of changes) {

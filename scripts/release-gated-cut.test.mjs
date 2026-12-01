@@ -30,14 +30,9 @@ test('the version moves come from the version fields a release changed', () => {
     change('packages/serve/package.json', 'M', pkg('0.1.0-beta.67'), pkg('0.1.0-beta.68')),
     change('packages/agentrun/package.json', 'M', pkg('0.4.35'), pkg('0.4.36')),
     change('python/pyproject.toml', 'M', '[project]\nversion = "0.3.34"\n', '[project]\nversion = "0.3.35"\n'),
-    change('connector/pyproject.toml', 'M', '[project]\nversion = "0.1.11.dev0"\n', '[project]\nversion = "0.1.11"\n'),
     change('packages/web/package.json', 'M', pkg('0.1.0-beta.68', { a: '1' }), pkg('0.1.0-beta.68', { a: '2' })),
   ]);
-  assert.deepEqual(moves, [['0.1.0-beta.67', '0.1.0-beta.68'], ['0.4.35', '0.4.36'], ['0.3.34', '0.3.35'], ['0.1.11.dev0', '0.1.11']]);
-  const connector = [['0.1.11.dev0', '0.1.11']];
-  assert.equal(releaseOwn(change('connector/pyproject.toml', 'M', '[project]\nversion = "0.1.11.dev0"\n', '[project]\nversion = "0.1.11"\n'), connector), true, 'the connector\'s version is the release\'s to set');
-  assert.equal(releaseOwn(change('connector/src/agentrun_connector/__init__.py', 'M', '__version__ = "0.1.11.dev0"\n', '__version__ = "0.1.11"\n'), connector), true);
-  assert.equal(releaseOwn(change('connector/src/agentrun_connector/cli.py', 'M', 'V = "0.1.11.dev0"\n', 'V = "0.1.11"\n'), connector), false, 'its other files are not version files');
+  assert.deepEqual(moves, [['0.1.0-beta.67', '0.1.0-beta.68'], ['0.4.35', '0.4.36'], ['0.3.34', '0.3.35']]);
 });
 
 test("a release's own files: version lines moved by its versions, changelogs that only gain lines, fragments deleted", () => {
