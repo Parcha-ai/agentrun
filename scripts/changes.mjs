@@ -585,7 +585,8 @@ export async function checkBase(root, base) {
  *  reachable from HEAD) while its version does not: the release would find that version on PyPI already and publish nothing,
  *  or stop on it. Against the last release, not the pull request's base, so a change merged in an earlier pull request still
  *  needs the release to bump it. With no release tag, or a release that had no such project, nothing has been published to go
- *  stale. `base` is the caller's. */
+ *  stale; nor at a development or pre-release version (0.1.11.dev0: the release does not publish it, scripts/python-release.mjs),
+ *  whatever changed. `base` is the caller's. */
 export async function stalePython(root, base, dir = 'python') {
   void base;
   const tag = await lastReleaseTag(root);
@@ -594,6 +595,7 @@ export async function stalePython(root, base, dir = 'python') {
   const was = await gitShow(root, tag, project);
   const now = await readOptional(join(root, project));
   if (was === null || now === null || pythonVersionOf(was) !== pythonVersionOf(now)) return false;
+  if (!/^\d+\.\d+\.\d+$/.test(pythonVersionOf(now) ?? '')) return false;
   const under = list => list.split('\n').filter(Boolean).map(path => path.slice(`${dir}/`.length));
   const changed = under(await git(root, ['diff', '--name-only', tag, '--', dir]));
   const added = under(await git(root, ['ls-files', '--others', '--exclude-standard', '--', dir]));

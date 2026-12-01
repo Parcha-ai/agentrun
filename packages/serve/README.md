@@ -679,6 +679,14 @@ On a server the installer runs as a service, `agentrun service install --env AGE
 AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1` saves the two yes-or-no switches in the service and restarts it; `--env KEY=` takes
 one off.
 
+One variable narrows what the server reaches instead: `CLUSTER_INTERNAL_CIDRS`, a comma list of address ranges that are
+public address space on paper but internal where the server runs, such as a managed Kubernetes cluster's Service range.
+The outbound webhook, web_fetch and web_save, and the MCP server, calendar and feed checks refuse an address in them as a
+private one, and no owner's private-hosts list allows it. Unset or blank, it is GKE's default Service range,
+`34.118.224.0/20`; a value replaces that (set your cluster's own ranges). A value that is not a list of ranges refuses
+every outbound address until it is fixed. Each process holds to its own environment: set it on the server and on each
+runner, and restart them to change it.
+
 ## Sandbox
 
 A sandbox agent's `bash` runs in a box, a machine apart from this server. Docker is the default box and the only one offered
