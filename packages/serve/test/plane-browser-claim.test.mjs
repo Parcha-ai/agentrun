@@ -3,8 +3,9 @@
 // unknown to it (no CDP URL, not running, no usage, nothing to close). A session's profile is the sign-in the runner
 // handed the run, or none. What any of its calls throws crosses to the run's process with no key the claim holds, in any
 // form and at any depth. The sessions its claim made and left open end at the claim's release; a vendor whose sessions
-// end on idle time alone (Kernel) has each deleted at its lifetime; and once the run is final, its run end deletes any
-// session of the run still at the vendor (workspace/run-end-computers.ts). Every key here is fake; no network.
+// end on idle time alone (Kernel) has each deleted at its session timeout, not its idle release; and once the run is
+// final, its run end deletes any session of the run still at the vendor (workspace/run-end-computers.ts), within its
+// bound. Every key here is fake; no network.
 import assert from "node:assert/strict";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
@@ -20,7 +21,7 @@ const { Channel } = await import("../dist/runner/run-channel.js");
 const { FAUX_ENV } = await import("../dist/model.js");
 const { FAUX_VENDOR_API_ENV } = await import("../dist/tools.js");
 const { planeBrowserKeys, planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
-const { planeBrowser } = await import("../dist/browser-computer.js");
+const { planeBrowser, claimBrowserProvider } = await import("../dist/browser-computer.js");
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 
 const SEAL_KEY = Buffer.alloc(32, 9);
@@ -228,16 +229,18 @@ test("the sessions a claim's plane browsers made and left open end at the claim'
 /** A browser provider that makes sessions by id and records each delete; `timeout`, what its sessions end on. */
 function sessionsVendor(timeout) {
   const deleted = [];
+  const asked = [];
   let made = 0;
   return {
     deleted,
+    asked,
     provider: {
       id: "stand-in",
       version: "0",
       capabilities: () => ({ kind: "browser", lifetime: "vendor", maxLifetimeMs: 259_200_000, browser: { timeout } }),
       check: () => [],
       list: async () => ({ ok: true, value: [] }),
-      create: async () => ({ ok: true, value: { id: `s${++made}`, name: `s${made}` } }),
+      create: async (spec) => (asked.push(spec.lifetimeMs), { ok: true, value: { id: `s${++made}`, name: `s${made}` } }),
       release: async (ref, how) => (deleted.push(`${ref.id}:${how}`), { ok: true, value: undefined }),
     },
   };
@@ -264,6 +267,45 @@ test("a session of a vendor that ends its sessions on idle time alone (Kernel) i
   assert.deepEqual(wall.deleted, [], "a wall-clock vendor ends its own");
 });
 
+/** The browser tool's spec of a session (pi-browser's SessionSpec) under custody's defaults: a 30 min session timeout, a
+ *  3 min idle release. */
+const SESSION = { tag: "tag-1", maxLifetimeS: 1_800, idleTimeoutS: 180, proxies: false, verified: false, captcha: false, viewport: { width: 1280, height: 800 }, metadata: { run: "run-1", label: "a" } };
+
+test("a session the browser tool opens at a vendor that ends sessions on idle time alone (Kernel) lives to its session timeout while in use: the vendor is asked to end it at its idle release, and the claim deletes it at the session timeout", async (t) => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const idle = sessionsVendor("inactivity");
+  // The plane's browser as the run's process gets it (claim-scoped, its errors cut), under the tool's provider.
+  const planes = planeBrowsersOn({ KERNEL_API_KEY: RUNNER.KERNEL_API_KEY }, {}, CLAIM, { provider: async () => idle.provider });
+  const tool = claimBrowserProvider(await planes.open("kernel"));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { id } = await tool.create(SESSION, new AbortController().signal);
+  assert.deepEqual(idle.asked, [180_000], "the vendor ends it after its idle release with no client");
+  t.mock.timers.tick(180_000);
+  await settle();
+  assert.deepEqual(idle.deleted, [], "a session still in use is not deleted at its idle release");
+  t.mock.timers.tick(1_800_000 - 180_000 - 1);
+  await settle();
+  assert.deepEqual(idle.deleted, [], "nor before its session timeout");
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual(idle.deleted, [`${id}:delete`], "the claim deletes it at its session timeout, as a wall-clock vendor ends its own");
+});
+
+test("a run's process that asks a session end past the vendor's longest lifetime gets that longest; one that asks none gets the session's lifetime", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const idle = sessionsVendor("inactivity");
+  const browser = planeBrowser(idle.provider, CLAIM);
+  const far = await browser.open("tag-1", 30, undefined, undefined, 10 ** 9);
+  const none = await browser.open("tag-2", 30);
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.deepEqual(idle.deleted, [`${none}:delete`], "no end asked: deleted at its lifetime");
+  t.mock.timers.tick(259_200_000 - 30_000);
+  await settle();
+  assert.deepEqual(idle.deleted, [`${none}:delete`, `${far}:delete`], "deleted at the vendor's longest lifetime (72 h), not the run's ask");
+});
+
 test("once a run is final, its run end deletes the run's plane browser sessions still at the vendor, on the runner's keys, and no other run's", { timeout: 60_000 }, async (t) => {
   const seed = [
     { id: "sess-left", run: "run-b", epoch: 1 },
@@ -283,6 +325,32 @@ test("once a run is final, its run end deletes the run's plane browser sessions 
   await end({ runId: "run-b", epoch: claim.epoch });
   const released = asked.filter((call) => call.method === "POST" && /^\/v1\/sessions\/[^/]+$/.test(call.path)).map((call) => call.path.split("/").at(-1));
   assert.deepEqual(released, ["sess-left"], `the run's session left at the vendor is deleted, no other run's: ${said.join(" | ")}`);
+});
+
+test("a run's end whose plane vendor never answers a delete is answered at its bound, the sessions left said in the log", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-h", name: "h" }, { id: "rev-h", kind: "agentic", body: { instructions: "Browse.", tools: ["browser"] } });
+  await store.runs.create({ id: "run-h", agentId: "agent-h", revisionId: "rev-h" });
+  const asked = [];
+  const hung = {
+    id: "stand-in",
+    version: "0",
+    capabilities: () => ({ kind: "browser", lifetime: "vendor", maxLifetimeMs: 259_200_000, browser: { timeout: "inactivity" } }),
+    check: () => [],
+    list: async () => ({ ok: true, value: [{ ref: { id: "sess-h", name: "sess-h" }, labels: { "agentrun.run": "run-h", "agentrun.epoch": "1" } }] }),
+    create: async () => ({ ok: false, error: { code: "refused", message: "no creates here" } }),
+    // A delete the vendor takes and never answers: no signal reaches it, and it sets no timeout of its own.
+    release: (ref) => (asked.push(ref.id), new Promise(() => {})),
+  };
+  const said = [];
+  const end = runEndComputers({ store, computers: { kinds: { PROVIDERS: [] }, providers: {} }, log: (line) => said.push(line), env: { ...RUNNER }, sealKey: SEAL_KEY, timeoutMs: 300, planeVendor: async () => hung });
+  const claim = await store.claim("run-h", "runner-1", { leaseMs: 60_000 });
+  const started = Date.now();
+  const answered = await Promise.race([end({ runId: "run-h", epoch: claim.epoch }).then(() => "answered"), new Promise((resolve) => setTimeout(() => resolve("still waiting"), 5_000).unref())]);
+  assert.equal(answered, "answered", `the run's end is answered though its vendor never answers the delete: ${said.join(" | ")}`);
+  assert.ok(Date.now() - started < 5_000);
+  assert.ok(asked.length > 0, `the delete was asked: ${said.join(" | ")}`);
+  assert.ok(said.some((line) => /browser sessions .*could not be let go: .*did not answer within 0\.3 s/.test(line)), `the sessions left are said: ${said.join(" | ")}`);
 });
 
 /** `store`, its runs' rows read with `epoch` from the `from`th read on (1 the first): a later claim taking the run while
