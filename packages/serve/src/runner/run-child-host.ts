@@ -51,7 +51,7 @@ import { runZone } from "../environment.js";
 import { shadowRunId } from "../learn/audit.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
-import { openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
+import { noMountCredential, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import type { Workspace } from "../workspace/workspace.js";
@@ -1082,7 +1082,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     archil: () => projectCall(async () => {
       const made = await archilOf();
       if (made === undefined) return undefined;
-      const ws = await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
+      // The run's process holds this Workspace by handle: its mountSpec is refused (noMountCredential), since an Archil
+      // token reaches the whole disk. The computer answer above mints the run's credential here, in the runner.
+      const ws = await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, mountToken: noMountCredential, log });
       releases.push(() => ws.end());
       // A write bigger than the channel's frame is pulled in pieces and written here, on this Workspace (big-writes.ts).
       return { workspace: projectGate ? projectGate.capability(ws.workspace) : ws.workspace, pieces: projectGate ? projectGate.capability(bigs.pieces(ws.workspace)) : bigs.pieces(ws.workspace),
