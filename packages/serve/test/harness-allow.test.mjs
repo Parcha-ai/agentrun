@@ -11,7 +11,7 @@
 // role, counts as serving others; a runner beside a server takes the server's facts, its public URL included.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -46,14 +46,16 @@ const OPERATOR = `fake-test-key-${"operator"}-0123456789abcdef`;
 const OTHER = `fake-test-key-${"other"}-0123456789abcdef`;
 const withHeaders = (server, headers) => (method, path, body) => server.api(method, path, body, headers);
 const PUBLIC = "https://agentrun.example.com";
-const listedWords = (harness) => `Harness ${harness} is not offered on this server.`;
-const droppedWords = (harness) => `Harness ${harness} is off on a server that serves others; set ${LIST} to offer it.`;
+/** A refusal's words, the same whether a list or the drop left the harness out: they reach API callers and stored trigger
+ *  errors, so they name the harness and never the setting. */
+const notOffered = (harness) => `Harness ${harness} is not offered on this server.`;
 
-/** `answer` is a 409 harness_not_allowed for `harness`, in `words`, naming no list. */
-function refused(answer, harness, words) {
+/** `answer` is a 409 harness_not_allowed for `harness`, in notOffered's words, naming no setting, list or path. */
+function refused(answer, harness) {
   assert.equal(answer.status, 409, JSON.stringify(answer.body));
   assert.equal(answer.body.error?.code, "harness_not_allowed", JSON.stringify(answer.body));
-  assert.equal(answer.body.error.message, words(harness));
+  assert.equal(answer.body.error.message, notOffered(harness));
+  assert.doesNotMatch(JSON.stringify(answer.body), new RegExp(LIST), "the setting's name is not in the answer");
   assert.equal(answer.body.error.retryable, false);
   assert.equal(answer.body.error.details?.harness, harness, JSON.stringify(answer.body));
   assert.doesNotMatch(JSON.stringify(answer.body), /pi,claude-agent|claude-agent,codex|\/home\/|\/tmp\//, "no setting's value and no path");
@@ -73,13 +75,14 @@ async function gateway(t) {
   return `http://127.0.0.1:${server.address().port}`; // key-gate: loopback-rule the test's own gateway
 }
 
-/** OpenCode's stand-in, behind a fake OpenCode that first writes `marker`: the marker says OpenCode was started. Its env
+/** OpenCode's stand-in, behind a fake OpenCode that first adds a line to `marker`: the marker says OpenCode was started,
+ *  and its lines how often (starts). Its env
  *  (the stand-in's and the gateway's), set in this process for the test, and returned for a process of its own. */
 async function fakeOpenCode(t) {
   const dir = await scratch(t);
   const marker = join(dir, "opencode-started");
   const fake = join(dir, "fake-opencode.mjs");
-  writeFileSync(fake, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, String(process.pid));\nawait import(${JSON.stringify(STAND_IN.href)});\n`);
+  writeFileSync(fake, `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(marker)}, String(process.pid) + "\\n");\nawait import(${JSON.stringify(STAND_IN.href)});\n`);
   const env = {
     AGENTRUN_OPENCODE_STANDIN: "1",
     AGENTRUN_SERVE_OPENCODE_STANDIN: JSON.stringify({ command: process.execPath, args: [fake] }),
@@ -91,6 +94,9 @@ async function fakeOpenCode(t) {
   withEnv(t, env);
   return { marker, env };
 }
+
+/** How often the fake OpenCode behind `marker` was started. */
+const starts = (marker) => (existsSync(marker) ? readFileSync(marker, "utf8").split("\n").filter(Boolean).length : 0);
 
 const MANIFEST = `---
 name: coder
@@ -136,8 +142,9 @@ test("the drop: unset, a server that serves others drops opencode, goose, cursor
   assert.deepEqual(offered({}, false), ids);
   assert.deepEqual(offered({ [LIST]: HOSTED }, false), ["pi", "claude-agent", "codex"], "a list on a server of its owner");
   assert.deepEqual(offered({ [LIST]: "opencode,Goose" }, true), ["opencode", "goose"], "a list that names the dropped ones offers them");
-  assert.equal(allow.harnessRefusal(allow.harnessAllow({}, true), "OpenCode"), droppedWords("OpenCode"), "case-folded where it is checked");
-  assert.equal(allow.harnessRefusal(allow.harnessAllow({ [LIST]: HOSTED }, true), "goose"), listedWords("goose"));
+  assert.equal(allow.harnessRefusal(allow.harnessAllow({}, true), "OpenCode"), notOffered("OpenCode"), "case-folded where it is checked; the drop's words are the list's");
+  assert.doesNotMatch(allow.harnessRefusal(allow.harnessAllow({}, true), "opencode"), new RegExp(LIST), "the drop's refusal never names the setting");
+  assert.equal(allow.harnessRefusal(allow.harnessAllow({ [LIST]: HOSTED }, true), "goose"), notOffered("goose"));
   assert.equal(allow.harnessRefusal(allow.harnessAllow({ [LIST]: HOSTED }, true), "Codex"), undefined);
 });
 
@@ -148,7 +155,7 @@ test("the hosted service's list (pi, claude-agent, codex; spaced and cased as a 
   const server = await serve(t, { publicUrl: PUBLIC, templates: await templates(t), harnessRecipes: ["antigravity"], runner: false });
   const { api } = server;
   for (const harness of OFF) {
-    refused(await api("POST", "/agents", agent(`a-${harness}`, { harness })), harness, listedWords);
+    refused(await api("POST", "/agents", agent(`a-${harness}`, { harness })), harness);
     assert.equal((await api("GET", `/agents/a-${harness}`)).status, 404, `no ${harness} agent saved`);
   }
   for (const harness of ["pi", "claude-agent", "codex"]) {
@@ -156,12 +163,12 @@ test("the hosted service's list (pi, claude-agent, codex; spaced and cased as a 
     assert.equal(made.status, 201, `${harness}: ${JSON.stringify(made.body)}`);
   }
   const { definition } = (await api("GET", "/agents/a-pi")).body;
-  for (const harness of OFF) refused(await api("PUT", "/agents/a-pi/definition", { definition: { ...definition, harness } }), harness, listedWords);
+  for (const harness of OFF) refused(await api("PUT", "/agents/a-pi/definition", { definition: { ...definition, harness } }), harness);
   assert.equal((await api("GET", "/agents/a-pi")).body.definition.harness, "pi", "the saved definition is kept");
 
-  refused(await api("POST", "/templates/coder/apply", { parameters: {} }), "opencode", listedWords);
-  refused(await api("POST", "/templates/coder/apply", { parameters: {}, dry_run: true }), "opencode", listedWords);
-  for (const harness of OFF) refused(await api("POST", "/runs", INLINE(harness)), harness, listedWords);
+  refused(await api("POST", "/templates/coder/apply", { parameters: {} }), "opencode");
+  refused(await api("POST", "/templates/coder/apply", { parameters: {}, dry_run: true }), "opencode");
+  for (const harness of OFF) refused(await api("POST", "/runs", INLINE(harness)), harness);
   assert.deepEqual((await api("GET", "/runs")).body.runs, [], "no run made");
 
   const caps = (await api("GET", "/capabilities")).body;
@@ -181,9 +188,9 @@ const SERVES_OTHERS = [
 ];
 
 for (const [shape, options, clientOf] of SERVES_OTHERS) {
-  test(`${shape}, the list unset: opencode, goose, cursor and antigravity are refused 409 naming ${LIST} and not its value; pi is made`, { timeout: 60_000 }, async (t) => {
+  test(`${shape}, the list unset: opencode, goose, cursor and antigravity are refused 409, the harness named and never ${LIST}; pi is made`, { timeout: 60_000 }, async (t) => {
     const api = clientOf(await serve(t, { ...options, harnessRecipes: ["antigravity"], runner: false }));
-    for (const harness of OFF) refused(await api("POST", "/agents", agent(`a-${harness}`, { harness })), harness, droppedWords);
+    for (const harness of OFF) refused(await api("POST", "/agents", agent(`a-${harness}`, { harness })), harness);
     assert.equal((await api("POST", "/agents", agent("helper", { harness: "pi" }))).status, 201);
   });
 }
@@ -192,7 +199,16 @@ test(`a public-URL server whose list names opencode and antigravity makes agents
   withEnv(t, { [LIST]: "pi,opencode,antigravity" });
   const { api } = await serve(t, { publicUrl: PUBLIC, harnessRecipes: ["antigravity"], runner: false });
   for (const harness of ["opencode", "antigravity"]) assert.equal((await api("POST", "/agents", agent(`a-${harness}`, { harness }))).status, 201, harness);
-  refused(await api("POST", "/agents", agent("a-goose", { harness: "goose" })), "goose", listedWords);
+  refused(await api("POST", "/agents", agent("a-goose", { harness: "goose" })), "goose");
+});
+
+test("a public-URL server, the list unset: an SDK agent naming opencode is refused at its save like any other agent; one naming no harness is made", { timeout: 60_000 }, async (t) => {
+  const { api } = await serve(t, { publicUrl: PUBLIC, runner: false });
+  const sdkAgent = (id, extra = {}) => ({ definition: { id, name: id, instructions: "Keep the policy.", sdk: { runtime: "claude-agent-sdk" }, tools: [], ...extra } });
+  refused(await api("POST", "/agents", sdkAgent("sdk-opencode", { harness: "opencode" })), "opencode");
+  assert.equal((await api("GET", "/agents/sdk-opencode")).status, 404, "no agent saved");
+  const made = await api("POST", "/agents", sdkAgent("sdk-plain"));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
 });
 
 for (const blank of ["", " , "]) {
@@ -214,7 +230,7 @@ const resolvesTo = (addresses) => async () => addresses.map((address) => ({ addr
 test("a server named localhost (resolving to loopback) whose listener is bound to every interface serves others: the drop applies, and capabilities drop opencode", { timeout: 60_000 }, async (t) => {
   const hostLookup = resolvesTo(["127.0.0.1"]); // key-gate: loopback-rule localhost's usual answer
   const { api } = await serve(t, { host: "localhost", hostLookup, listener: await listener(t, "0.0.0.0"), runner: false });
-  refused(await api("POST", "/agents", agent("coder", { harness: "opencode" })), "opencode", droppedWords);
+  refused(await api("POST", "/agents", agent("coder", { harness: "opencode" })), "opencode");
   assert.equal((await api("GET", "/capabilities")).body.harnesses.some((offer) => offer.id === "opencode"), false);
 });
 
@@ -262,13 +278,13 @@ test("what was stored on opencode before the list was set stays listable, readab
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   const older = listed.body.revisions.find((one) => one.definition.harness === "opencode");
   assert.ok(older, JSON.stringify(listed.body));
-  refused(await api("POST", "/agents/coder/current", { revision: older.revision }), "opencode", listedWords);
+  refused(await api("POST", "/agents/coder/current", { revision: older.revision }), "opencode");
   assert.equal((await api("GET", "/agents/coder")).body.definition.harness, "pi", "the current revision is kept");
 
   const other = await api("GET", "/agents/other");
   assert.equal(other.body.definition.harness, "opencode", JSON.stringify(other.body));
-  refused(await api("POST", "/agents/other/runs", { input: { content: "Say what you did." } }), "opencode", listedWords);
-  refused(await api("POST", `/runs/${queued.body.run_id}/messages`, { content: "go on" }), "opencode", listedWords);
+  refused(await api("POST", "/agents/other/runs", { input: { content: "Say what you did." } }), "opencode");
+  refused(await api("POST", `/runs/${queued.body.run_id}/messages`, { content: "go on" }), "opencode");
   assert.equal((await api("GET", `/runs/${queued.body.run_id}`)).status, 200, "the queued run is readable");
 
   const fired = await api("POST", `/triggers/${created.body.id}/fire`, undefined, { "idempotency-key": "by-hand-1" });
@@ -280,13 +296,65 @@ test("what was stored on opencode before the list was set stays listable, readab
   }
   assert.notEqual(firing.status, "started", JSON.stringify(firing));
   assert.equal(firing.run_id ?? null, null, JSON.stringify(firing));
-  assert.ok(JSON.stringify(firing).includes(listedWords("opencode")), JSON.stringify(firing));
+  assert.ok(JSON.stringify(firing).includes(notOffered("opencode")), JSON.stringify(firing));
   assert.deepEqual((await api("GET", "/runs")).body.runs.map((run) => run.run_id ?? run.id), [queued.body.run_id], "no run made");
 
   assert.equal((await api("POST", "/agents/other/archive")).status, 200);
   const dropped = await api("DELETE", "/agents/other");
   assert.ok(dropped.status < 300, JSON.stringify(dropped.body));
 });
+
+// Two paths an outside review of this change walked that the tests above did not: a message_run trigger's firing, and a
+// held run's start. Each is refused where it is admitted, not left to the claim.
+
+/** An opencode run completed on a loopback server with its runner in process (OpenCode started once), the server stopped. */
+async function completedOpenCodeRun(t) {
+  const { marker } = await fakeOpenCode(t);
+  const first = await serve(t, { faux: undefined });
+  assert.equal((await first.api("POST", "/agents", agent("coder", { harness: "opencode" }))).status, 201);
+  const run = await first.api("POST", "/agents/coder/runs", { input: { content: "Say what you did." }, max_cost_usd: 0.5 });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const { last } = await follow(first.api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed", JSON.stringify((await first.api("GET", `/runs/${run.body.run_id}`)).body));
+  assert.equal(starts(marker), 1, "OpenCode started once on loopback");
+  await first.stop();
+  return { marker, data: first.data, runId: run.body.run_id };
+}
+
+for (const [shape, options] of [["a public URL", { publicUrl: PUBLIC }], ["every interface", { host: "0.0.0.0" }]]) {
+  test(`a message_run trigger on an opencode run completed on loopback, fired once the same data is served on ${shape}, the list unset: the firing fails harness_not_allowed and OpenCode does not start again`, { timeout: 150_000 }, async (t) => {
+    const done = await completedOpenCodeRun(t);
+    const { api } = await serve(t, { ...options, data: done.data, faux: undefined });
+    const created = await api("POST", "/triggers", { name: "poke", source: { kind: "schedule", every_s: 3600 }, target: { kind: "message_run", run_id: done.runId, input: { content: "Again." } } });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const fired = await api("POST", `/triggers/${created.body.id}/fire`, undefined, { "idempotency-key": "poke-1" });
+    assert.ok(fired.status < 500, JSON.stringify(fired.body));
+    let firing;
+    for (const end = Date.now() + 30_000; !firing; await sleep(100)) {
+      firing = (await api("GET", `/triggers/${created.body.id}/firings`)).body.firings?.find((one) => one.status !== "pending");
+      assert.ok(firing || Date.now() < end, "the firing ends");
+    }
+    assert.equal(firing.status, "failed", JSON.stringify(firing));
+    assert.match(JSON.stringify(firing), /harness_not_allowed/);
+    assert.doesNotMatch(JSON.stringify(firing), new RegExp(LIST), "the stored error never names the setting");
+    await sleep(1_500);
+    assert.equal(starts(done.marker), 1, "OpenCode never starts again");
+  });
+
+  test(`an opencode run made held on loopback (a desktop agent), started once the same data is served on ${shape}, the list unset: 409 harness_not_allowed, and OpenCode never starts`, { timeout: 150_000 }, async (t) => {
+    const { marker } = await fakeOpenCode(t);
+    const first = await serve(t, { runner: false });
+    const made = await first.api("POST", "/agents", agent("coder", { harness: "opencode", computer: { kind: "desktop", provider: "faux-desktop" } }));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const held = await first.api("POST", "/agents/coder/runs", { input: { content: "Say what you did." }, hold: true, max_cost_usd: 0.5 });
+    assert.ok(held.status < 300, JSON.stringify(held.body));
+    await first.stop();
+    const { api } = await serve(t, { ...options, data: first.data, faux: undefined });
+    refused(await api("POST", `/runs/${held.body.run_id}/start`, {}), "opencode");
+    await sleep(1_500);
+    assert.equal(starts(marker), 0, "OpenCode never starts");
+  });
+}
 
 // ---- The runner.
 
@@ -301,14 +369,15 @@ async function queuedOpenCodeRun(t, { list } = {}) {
   return { ...opencode, server, runId: run.body.run_id };
 }
 
-/** The queued run failed harness_not_allowed for good, in `words`: OpenCode never started and no scratch folder was laid. */
-async function refusedAtClaim({ server, runId, marker }, words) {
+/** The queued run failed harness_not_allowed for good, in notOffered's words: OpenCode never started and no scratch folder
+ *  was laid. */
+async function refusedAtClaim({ server, runId, marker }) {
   const { last } = await follow(server.api, runId, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
   const ended = (await server.api("GET", `/runs/${runId}`)).body;
   assert.equal(last.status, "failed", JSON.stringify(ended));
   assert.equal(ended.error?.code, "harness_not_allowed", JSON.stringify(ended));
   assert.equal(ended.error.retryable, false, JSON.stringify(ended));
-  assert.equal(ended.error.message, words("opencode"), JSON.stringify(ended));
+  assert.equal(ended.error.message, notOffered("opencode"), JSON.stringify(ended));
   assert.equal(existsSync(marker), false, "OpenCode never started");
   assert.equal(existsSync(scratchDir(server.data, runId)), false, "no scratch folder was laid for the run");
 }
@@ -319,14 +388,14 @@ test("a run queued before the list was set is refused at the claim by a runner w
   const queued = await queuedOpenCodeRun(t);
   const runner = await runnerBeside(queued.server.data, { env: { ...process.env, [LIST]: HOSTED }, serverFacts: LOOPBACK_FACTS });
   t.after(() => runner.close());
-  await refusedAtClaim(queued, listedWords);
+  await refusedAtClaim(queued);
 });
 
 test("a runner whose list differs from its server's reads its own: the server queued the run, the runner refuses its claim", { timeout: 90_000 }, async (t) => {
   const queued = await queuedOpenCodeRun(t, { list: "pi,opencode" });
   const runner = await runnerBeside(queued.server.data, { env: { ...process.env, [LIST]: "pi" }, serverFacts: LOOPBACK_FACTS });
   t.after(() => runner.close());
-  await refusedAtClaim(queued, listedWords);
+  await refusedAtClaim(queued);
 });
 
 for (const [shape, serverFacts] of [
@@ -339,7 +408,7 @@ for (const [shape, serverFacts] of [
     const queued = await queuedOpenCodeRun(t);
     const runner = await runnerBeside(queued.server.data, { env: process.env, serverFacts });
     t.after(() => runner.close());
-    await refusedAtClaim(queued, droppedWords);
+    await refusedAtClaim(queued);
   });
 }
 
@@ -347,7 +416,7 @@ test("a runner told nothing of its server refuses it too: it fails closed", { ti
   const queued = await queuedOpenCodeRun(t);
   const runner = await runnerBeside(queued.server.data, { env: process.env });
   t.after(() => runner.close());
-  await refusedAtClaim(queued, droppedWords);
+  await refusedAtClaim(queued);
 });
 
 // A guard of the test's own: the fake OpenCode, on a runner beside a loopback server given its facts, is started (so an
@@ -398,7 +467,7 @@ for (const [shape, own] of [
   const queued = await queuedOpenCodeRun(t);
   const apart = runnerApart(t, queued.server.data, queued.env, own);
   await ready(apart);
-  await refusedAtClaim(queued, droppedWords);
+  await refusedAtClaim(queued);
   apart.child.kill("SIGTERM");
   assert.equal((await apart.exited).code, 0, `the runner stops cleanly: ${apart.said.err}`);
 });
@@ -444,10 +513,10 @@ test("a hosted runner's shape (a held store URL, the runner role, no API-only, n
   const answered = claimCheck(RUNNER_SHAPE, [...OFF, "pi"]);
   for (const harness of OFF) {
     assert.equal(answered[harness]?.name, "ClaimRefused", JSON.stringify(answered));
-    assert.equal(answered[harness].message, `harness_not_allowed: ${droppedWords(harness)}`);
+    assert.equal(answered[harness].message, `harness_not_allowed: ${notOffered(harness)}`);
   }
   assert.equal(answered.pi, null, JSON.stringify(answered));
   assert.doesNotMatch(JSON.stringify(answered), /db\.invalid/);
   const listed = claimCheck({ ...RUNNER_SHAPE, [LIST]: HOSTED }, ["opencode", "codex"]);
-  assert.deepEqual(listed, { opencode: { name: "ClaimRefused", message: `harness_not_allowed: ${listedWords("opencode")}` }, codex: null });
+  assert.deepEqual(listed, { opencode: { name: "ClaimRefused", message: `harness_not_allowed: ${notOffered("opencode")}` }, codex: null });
 });

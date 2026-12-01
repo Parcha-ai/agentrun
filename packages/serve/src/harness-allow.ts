@@ -55,12 +55,13 @@ export function harnessAllow(env: NodeJS.ProcessEnv, servesOthers: boolean): Har
   return listed ? { listed } : { dropped: new Set(servesOthers ? OFF_WHEN_SERVING_OTHERS : []) };
 }
 
-/** Why `harness` is not offered under `allow`, in words that name the harness and no setting's value or path; undefined
- *  when it is offered. */
+/** Why `harness` is not offered under `allow`, in the same words whether a list or the drop left it out: they reach API
+ *  callers and stored trigger errors, so they name the harness and no setting, value or path (the operator's own words
+ *  are the start's, HarnessListInvalid). Undefined when it is offered. */
 export function harnessRefusal(allow: HarnessAllow, harness: string): string | undefined {
   const id = fold(harness);
-  if ("listed" in allow) return allow.listed.has(id) ? undefined : `Harness ${harness} is not offered on this server.`;
-  return allow.dropped.has(id) ? `Harness ${harness} is off on a server that serves others; set ${SERVE_HARNESSES_ENV} to offer it.` : undefined;
+  const offered = "listed" in allow ? allow.listed.has(id) : !allow.dropped.has(id);
+  return offered ? undefined : `Harness ${harness} is not offered on this server.`;
 }
 
 /** `items` (offers, ids) less those whose harness `allow` does not offer. */

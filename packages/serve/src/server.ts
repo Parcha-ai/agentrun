@@ -4124,10 +4124,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
       return { warnings: unlearned, stamp: {} };
     }
-    if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
     // A harness this server does not offer (harness-allow.ts), first: an agent's create and save, an inline agent's and a
-    // template's agent come through here before anything is written.
+    // template's agent come through here before anything is written, a CLI-learning or SDK agent's too.
     await refuseHarness(harnessOfBody(body));
+    if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -4456,7 +4456,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // offers made with it.
     await loginNow();
     // A harness this server does not offer (harness-allow.ts), the choice's or the package's (the first of its harnesses
-    // offered here, else its first): refused as a save of the agent would be, before anything else is read, in a plan too.
+    // offered here, else its first): refused as a save of the agent would be, before anything else is read. A plan saves
+    // nothing, so this is its only check; an apply's save refuses it too (harness-allow.test.mjs, the hosted list's test).
     await refuseHarness((choice ? choice.harness : packageHarness(template)) ?? DEFAULT_HARNESS);
     // A model choice's own keys are needed as the package's are: missing, the apply is refused and nothing is made. Under
     // the run-keys setting, a tool key is each run's to carry (run-keys.ts): its agent is made, the warning says so, and a
