@@ -4375,6 +4375,16 @@ A proxy checks it before it forwards, on each instance: during a rolling deploy 
 the header and serves every row. The backend names the workspace itself: it overwrites, never passes through, an
 `AgentRun-Workspace` header its own callers send.
 
+Every answer to a request served in a workspace carries the `AgentRun-Workspace` response header, its value the
+request's workspace exactly, whatever the answer: JSON, a timeline's event stream, a file's bytes, `HEAD`, an
+idempotent replay, and errors too. No answer to a request without the header carries it, nor one refused before it is
+served in its workspace (a malformed name, no server token, an operation outside the scoped routes).
+`features.workspaces.echoed` is true where this holds, as `enforced` is, and absent on an earlier build. A proxy that
+caches what `GET /capabilities` said can then check each answer instead of trusting the cache: once an instance says
+`echoed`, an answer below 400 without the header, or naming another workspace, came from a server that did not keep the
+request in its workspace (an earlier build reached during a rollback or a mixed-version deploy), so the proxy drops it
+and asks the instance again.
+
 `agentrun-serve workspace-backfill FILE [--apply]` puts agents made before the backend sent the header in a workspace:
 FILE is `{"<agent id>": "<workspace>"}`. It sets an agent with none, refuses one in another workspace and keeps it, and
 without `--apply` writes nothing and prints what it would do. On SQLite it adds the workspace columns first when a server

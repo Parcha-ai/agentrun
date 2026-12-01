@@ -1246,8 +1246,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       files: { upload: true, read: true, range: true, during_run: true },
       /** Whether a request's workspace keeps it to its own agents, runs, imported packages and files (workspace-scope.ts):
        *  the header that names it, `enforced` on an API-only server alone and `required_for_tokens` when a token must send
-       *  it (both set at the answer, as api_keys.routes is), and the operations a scoped request is served (WORKSPACE_ROUTES). */
-      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, routes: [...WORKSPACE_ROUTES].sort() },
+       *  it (both set at the answer, as api_keys.routes is), `echoed` where every answer served in a workspace names it in
+       *  the header (onRequest), as `enforced` is, and the operations a scoped request is served (WORKSPACE_ROUTES). */
+      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, echoed: false, routes: [...WORKSPACE_ROUTES].sort() },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
       efforts: [...EFFORTS],
@@ -5797,7 +5798,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // tools[].held: the server's keyless holds on each web tool now (web-run.ts withHeld), never cached.
       // features.api_keys.routes: false on an API-only server, which serves none of the keys' routes and reads no key.
       // features.computers for a request in a workspace counts no paired computer's kind: none is its to use.
-      return send(res, 200, { ...answer, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0 } } });
+      return send(res, 200, { ...answer, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
     }
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'
@@ -7824,6 +7825,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const served = servedScoped(ROUTES, req.method, raw);
       if (served === "none") return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
       if (served === "not_scoped") return fail(new ApiError("forbidden", `${raw} is not served to a request in a workspace (${WORKSPACE_NAME}).`, { details: { reason: "not_scoped" } }));
+      // Every answer served in the workspace names it (capabilities.features.workspaces.echoed), whatever its status or
+      // body (JSON, an event stream, a file's bytes): set before the route writes a byte, so a proxy in front can check
+      // that the server it reached kept the request in the workspace it sent, not one that ignores the header.
+      res.setHeader(WORKSPACE_NAME, named);
       return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);
     }
     if (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "")) return fail(new ApiError("forbidden", `This token's every request carries the ${WORKSPACE_NAME} header (${WORKSPACE_TOKENS_ENV}): send it.`));

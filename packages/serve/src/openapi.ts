@@ -5031,11 +5031,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "webhook/1",
     },
     workspaces: {
-      type: "object", additionalProperties: false, required: ["header", "enforced", "required_for_tokens", "routes"],
+      type: "object", additionalProperties: false, required: ["header", "enforced", "required_for_tokens", "echoed", "routes"],
       properties: {
         header: { const: "AgentRun-Workspace", description: "The request header that names a request's workspace: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, sent with a server token." },
         enforced: { type: "boolean", description: "Whether this server keeps workspaces apart: true on an API-only server (AGENTRUN_API_ONLY=1), where a request that names a workspace reaches that workspace's agents, runs, imported template packages, files and MCP servers alone (and the shared MCP servers' names), another workspace's reading as missing (404), and is refused any operation outside `routes` (403 not_scoped). False on any other server, which refuses the header (400). A proxy that forwards one tenant's requests checks this first, on each instance it sends to: a server of an earlier build ignores the header." },
         required_for_tokens: { type: "boolean", description: "Whether a request without the header is refused (403) for some token: true when the server names the tokens that must send it (AGENTRUN_WORKSPACE_TOKENS). False when every token may leave it out, and a request without it is served every workspace's rows." },
+        echoed: { type: "boolean", description: "Whether every answer to a request served in a workspace carries the `AgentRun-Workspace` response header, its value the request's workspace exactly: JSON, an event stream, a file's bytes, `HEAD`, an idempotent replay and an error alike. True wherever `enforced` is; false on a server that refuses the header. No answer to a request without the header carries it, nor one refused before it is served in its workspace (a malformed name, no server token, an operation outside `routes`). A proxy that forwards one tenant's requests may require the header on each answer below 400 once the instance said `echoed`: an answer without it, or naming another workspace, came from a server that did not keep the request in its workspace. A server of an earlier build leaves this field out.", "x-agentrun-serve": "workspaces/2" },
         routes: { type: "array", items: { type: "string" }, description: "The operationIds a request in a workspace is served, sorted." },
       },
       description: "Workspaces: how a backend in front of this server keeps each of its tenants to its own rows.",
