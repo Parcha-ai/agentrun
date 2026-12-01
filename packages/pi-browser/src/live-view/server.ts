@@ -20,8 +20,10 @@ export type LiveViewOptions = {
   baseUrl?: string;
   /** With no `baseUrl`: the address its own server listens on, and the host the viewer's link names, for a host whose
    *  viewer is reached from another machine (its own proxy, never a person's browser directly). Absent: loopback for
-   *  both. A host that listens off loopback gives `admit` too. */
-  listen?: { readonly bind: string; readonly host: string };
+   *  both. A host that listens off loopback gives `admit` too. `fd`, in place of `bind`: a socket already listening that
+   *  this process was handed (its parent made it, and knows its address), served as it is; the link names `host` and
+   *  that socket's own port. */
+  listen?: { readonly bind: string; readonly host: string } | { readonly fd: number; readonly host: string };
   /** Asked of every page request and upgrade before anything else is read of it: false is a 403. The host's own check
    *  that the request comes from its own proxy (a signed header, say). Absent: every request is asked only what it is
    *  asked today. */
@@ -396,7 +398,9 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       // Loopback unless the host names another address (`listen`, with its `admit`): the host that wants more mounts the
       // handler on its own server.
       const at = options.listen ?? { bind: LOOPBACK_HOST, host: LOOPBACK_HOST };
-      s.listen(0, at.bind, () => { s.unref(); server = s; origin = `http://${at.host}:${(s.address() as AddressInfo).port}`; resolve(); });
+      const listening = () => { s.unref(); server = s; origin = `http://${at.host}:${(s.address() as AddressInfo).port}`; resolve(); };
+      if ("fd" in at) s.listen({ fd: at.fd }, listening);
+      else s.listen(0, at.bind, listening);
     });
     return starting;
   };

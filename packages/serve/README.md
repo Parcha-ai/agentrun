@@ -2652,10 +2652,13 @@ every browser call is refused. Under a cap the browser's time is held before it 
 
 The owner watches a run's browser live from the console, and takes it over: the same view for every vendor (pi-browser's
 own viewer, a screencast of the page the agent is on), never the vendors' own live-view links, which stay in the run's
-process. As a session opens, the run's process runs its viewer on a loopback port of its own and hands it to the server in
-one file in the run's directory, outside `work/` (`browser-live/<session>.json`, one file per session, 0600), which goes
-when that session ends: a session's end never touches another's, so a relaunch's old session never hides its new one's
-view. A session a restarted process keeps (it was still running at the vendor) gets its viewer handed over again by the
+process. As a session opens, the run's process runs its viewer and its runner hands it to the server through the store,
+under the run's claim (one row per session, its token sealed), which goes when that session ends: a session's end never
+touches another's, so a relaunch's old session never hides its new one's view. Where the viewer listens is the
+runner's choice, never the run's: for a run in a process of its own, the runner makes the listening socket (on loopback,
+or on its `AGENTRUN_RUNNER_LIVE_HOST` address) and hands it to the process, and every hand-over names that socket's port
+and the runner's host, whatever the process says. The server connects only to loopback or to a host its
+`AGENTRUN_RUNNER_HOSTS` lists; a row naming any other host is refused, said once on its log (`live_host_refused`). A session a restarted process keeps (it was still running at the vendor) gets its viewer handed over again by the
 new process, with a new token, and nobody holding the browser. `GET /v2/runs/{id}/browser` answers `{state: "live", viewer}` while a session is open (`viewer`, a link on this server
 with its token in the fragment), `{state: "none"}` when the run has a browser but no session is open, and
 `{state: "off", reason}` when it has none: its agent has no `browser` tool, or its browser resolves unavailable here (the

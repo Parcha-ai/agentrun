@@ -142,13 +142,15 @@ export const inBlock = (address: number, block: Ipv4Block): boolean => ((address
 
 /** What the server needs to reach a runner's viewer: the hosts it dials (its runners'), the IPv4 blocks whose every
  *  address it dials (its runners' network), the HMAC proof's key, the signing key where it has one, and the run whose
- *  viewers the reach is for (reachForRun). */
+ *  viewers the reach is for (reachForRun). `refused`: told each host a row names that it dials not (the server's log),
+ *  so a refusal is said, never only a viewer that does not answer. */
 export type LiveReach = {
   readonly hosts: ReadonlySet<string>;
   readonly blocks: readonly Ipv4Block[];
   readonly key: Buffer;
   readonly signing?: KeyObject;
   readonly run?: string;
+  readonly refused?: (host: string) => void;
 };
 
 /** The server's reach, from its environment (AGENTRUN_RUNNER_HOSTS: host names, IPv4 addresses and IPv4 blocks;
@@ -163,14 +165,20 @@ export function liveReachOf(env: { readonly AGENTRUN_RUNNER_HOSTS?: string | und
 }
 
 /** Where the server dials `host` (a row's): loopback with none; the host when it is one of its runners' or an IPv4
- *  address in one of their blocks; else nowhere. */
+ *  address in one of their blocks; else nowhere, and `reach.refused` is told. With no AGENTRUN_RUNNER_HOSTS that is
+ *  loopback alone. */
 export function dialHost(host: string | undefined, reach: LiveReach | undefined): string | undefined {
   if (host === undefined || host === LOOPBACK) return LOOPBACK;
   if (reach === undefined) return undefined;
   if (reach.hosts.has(host.toLowerCase())) return host;
   const address = ipv4Of(host);
-  return address !== undefined && reach.blocks.some((block) => inBlock(address, block)) ? host : undefined;
+  if (address !== undefined && reach.blocks.some((block) => inBlock(address, block))) return host;
+  reach.refused?.(host);
+  return undefined;
 }
+
+/** The server's words for a host it does not dial (LiveReach.refused). */
+export const refusedHostWords = (host: string): string => `a runner's row names the host ${host}, which is not loopback and not one of AGENTRUN_RUNNER_HOSTS: nothing is dialled there; list the runners' hosts (or their IPv4 block) in AGENTRUN_RUNNER_HOSTS on the server`;
 
 /** The proxy's HMAC proof for viewer `viewerId`, at `at` (ms). */
 export const liveProof = (reach: Pick<LiveReach, "key">, viewerId: string, at: number = Date.now()): string => `${at}.${mac(reach.key, viewerId, at)}`;
@@ -241,7 +249,7 @@ export const liveRunKeyOf = (sealKey: Buffer, runId: string): Buffer => runKey(p
 
 /** The server's reach for run `runId`'s viewers: its hosts and blocks, under that run's key, its proofs signed for that
  *  run. */
-export const reachForRun = (reach: LiveReach, runId: string): LiveReach => ({ hosts: reach.hosts, blocks: reach.blocks, key: runKey(reach.key, runId), ...(reach.signing ? { signing: reach.signing } : {}), run: runId });
+export const reachForRun = (reach: LiveReach, runId: string): LiveReach => ({ hosts: reach.hosts, blocks: reach.blocks, key: runKey(reach.key, runId), ...(reach.signing ? { signing: reach.signing } : {}), run: runId, ...(reach.refused ? { refused: reach.refused } : {}) });
 
 /** A runner's live address for run `runId`'s viewers: its host and bind, under that run's key (the HMAC's), or the
  *  server's public key with that run's proofs alone. */
