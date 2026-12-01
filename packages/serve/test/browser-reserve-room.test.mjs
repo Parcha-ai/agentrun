@@ -34,7 +34,9 @@ async function ledgerOf(cap, spent, { roomless = false, answers = "promise" } = 
       throw new Error("the run's channel is closed");
     },
   }[answers];
-  if (!roomless) paid.room = (request) => (paid.asked.push(request), room());
+  // The kernel's paid steps answer room of their own: a ledger with none is one without it.
+  if (roomless) delete paid.room;
+  else paid.room = (request) => (paid.asked.push(request), room());
   return paid;
 }
 
