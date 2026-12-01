@@ -526,7 +526,7 @@ test("under its launcher behind a gateway, with OpenAI's key saved in Settings a
   const { body: started } = await api("POST", "/agents/on-default/runs", { input: { content: "What is six times seven?" } });
   const { last } = await follow(api, started.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed", JSON.stringify((await api("GET", `/runs/${started.run_id}`)).body.error));
-  assert.ok(endpoint.models.length > 0 && endpoint.models.every((model) => model === "openai/gpt-6.1-sol"), `the gateway is asked for the key's default: ${endpoint.models}`);
+  assert.ok(endpoint.models.length > 0 && endpoint.models.every((model) => model === "openai/gpt-6.1-terra"), `the gateway is asked for the key's default: ${endpoint.models}`);
   assert.ok(endpoint.authorizations.every((sent) => sent === `Bearer ${canary}-gateway`), "on the gateway's key");
   assert.ok(!JSON.stringify(endpoint.bodies).includes(`${canary}-openai`), "OpenAI's key is in no request");
 });

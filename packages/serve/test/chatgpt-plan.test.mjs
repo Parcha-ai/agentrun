@@ -271,10 +271,10 @@ test("a server with no model key runs codex and pi on a person's ChatGPT plan: s
   const signed = await caps();
   assert.equal(signed.models.ready, true, JSON.stringify(signed.models));
   assert.equal(signed.models.source, "chatgpt");
-  assert.equal(signed.models.default, "chatgpt/gpt-6.1-sol");
+  assert.equal(signed.models.default, "chatgpt/gpt-6.1-terra");
   for (const id of ["codex", "pi"]) {
     assert.equal(harness(signed, id).available, true, `${id}: ${JSON.stringify(harness(signed, id))}`);
-    assert.equal(harness(signed, id).default_model, "chatgpt/gpt-6.1-sol", id);
+    assert.equal(harness(signed, id).default_model, "chatgpt/gpt-6.1-terra", id);
     assert.ok(harness(signed, id).models.includes("chatgpt/gpt-6-luna"), `${id} lists the plan's models`);
   }
   const claude = harness(signed, "claude-agent");
@@ -293,20 +293,21 @@ test("a server with no model key runs codex and pi on a person's ChatGPT plan: s
   };
   const turnsOf = (runId) => journalOf(data, runId).filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data);
 
-  // A codex run and a pi run on the plan: the plan's bearer upstream, no output limit sent, booked to the plan at no price.
+  // A codex run and a pi run on the plan, on its default (GPT-6.1 Terra) and on GPT-6.1 Sol named: the plan's bearer
+  // upstream, no output limit sent, booked to the plan at no price.
   const ran = [];
-  for (const id of ["codex", "pi"]) {
+  for (const [id, model] of [["codex"], ["pi"], ["codex", "gpt-6.1-sol"], ["pi", "gpt-6.1-sol"]]) {
     const before = openai.responses.length;
-    const done = await run(id);
+    const done = await run(id, model ? { model: `chatgpt/${model}` } : {});
     assert.equal(done.last?.status, "completed", `${id}: ${JSON.stringify(done.view?.error ?? done.refused?.body)}`);
     ran.push(done.runId);
     const sent = openai.responses.slice(before);
     assert.ok(sent.length > 0, `${id} reached OpenAI's Responses API`);
     for (const request of sent) {
       assert.equal(request.authorization, `Bearer ${openai.issued[0].access}`, `${id} sends the plan's bearer`);
-      assert.equal(request.body.model, "gpt-6.1-sol", id);
+      assert.equal(request.body.model, model ?? "gpt-6.1-terra", id);
       assert.equal("max_output_tokens" in request.body, false, `${id}: no max_output_tokens on the plan`);
-      assert.notEqual(request.body.reasoning?.effort, "none", `${id}: no "none" effort to a model whose catalog takes none (sol's off is null)`);
+      if (model === "gpt-6.1-sol") assert.notEqual(request.body.reasoning?.effort, "none", `${id}: no "none" effort to a model whose catalog takes none (sol's off is null)`);
     }
     const turns = turnsOf(done.runId);
     assert.ok(turns.length > 0, `${id} booked its turns`);
@@ -621,7 +622,7 @@ test("a server with no key says codex and pi run after a ChatGPT sign-in, and Cl
   for (const id of ["codex", "pi"]) {
     const offer = harness(signed, id);
     assert.equal(offer.available, true, `${id}: ${JSON.stringify(offer)}`);
-    assert.equal(offer.default_model, "chatgpt/gpt-6.1-sol", id);
+    assert.equal(offer.default_model, "chatgpt/gpt-6.1-terra", id);
     assert.equal(offer.reason, undefined, `${id}: ${JSON.stringify(offer)}`);
     assert.equal(offer.needs, undefined, `${id}: ${JSON.stringify(offer)}`);
   }
