@@ -56,7 +56,8 @@ function clusterRange(entry: string): { family: 4; base: number; bits: number } 
   return hostBits ? null : { family, groups, bits };
 }
 /** The cluster's internal ranges, read from this process's environment at each use (CLUSTER_INTERNAL_CIDRS_ENV); null when
- *  the value holds an entry that is not a CIDR, so a bad setting refuses every address instead of opening one. */
+ *  the value holds an entry that is not a CIDR, or names none, so a bad setting refuses every address instead of opening
+ *  one. */
 function clusterInternalRanges(): ClusterRanges | null {
   const value = process.env[CLUSTER_INTERNAL_CIDRS_ENV]?.trim() || DEFAULT_CLUSTER_INTERNAL_CIDRS;
   if (parsedClusterRanges?.value === value) return parsedClusterRanges.ranges;
@@ -67,6 +68,8 @@ function clusterInternalRanges(): ClusterRanges | null {
     if (range.family === 4) ranges.v4.push([range.base, range.bits]);
     else ranges.v6.push([range.groups, range.bits]);
   }
+  // A value of separators alone names no range: as malformed as a bad entry, never an empty list.
+  if (ranges && !ranges.v4.length && !ranges.v6.length) ranges = null;
   parsedClusterRanges = { value, ranges };
   return ranges;
 }

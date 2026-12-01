@@ -70,7 +70,7 @@ test("a value replaces the default; a blank value keeps it; it is read at each u
 });
 
 test("a value that is not a list of CIDRs refuses every address instead of opening one", () => {
-  for (const value of ["34.118.224.0/20,not-a-range", "34.118.236.1/20", "34.118.224.0/33", "2001:4860::1/32", "34.118.224.0/20/1", "/20"]) {
+  for (const value of ["34.118.224.0/20,not-a-range", "34.118.236.1/20", "34.118.224.0/33", "2001:4860::1/32", "34.118.224.0/20/1", "/20", ",", " , ,"]) {
     withValue(value, () => {
       for (const ip of ["8.8.8.8", "2606:4700:4700::1111", ...SERVICE_ADDRESSES]) assert.equal(isPrivateAddress(ip), true, `${value}: ${ip}`);
     });

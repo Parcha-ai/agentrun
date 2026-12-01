@@ -684,8 +684,8 @@ public address space on paper but internal where the server runs, such as a mana
 The outbound webhook, web_fetch and web_save, and the MCP server, calendar and feed checks refuse an address in them as a
 private one, and no owner's private-hosts list allows it. Unset or blank, it is GKE's default Service range,
 `34.118.224.0/20`; a value replaces that (set your cluster's own ranges). A value that is not a list of ranges refuses
-every outbound address until it is fixed. Each process reads it from its own environment at each use, so it takes no
-restart.
+every outbound address until it is fixed. Each process holds to its own environment: set it on the server and on each
+runner, and restart them to change it.
 
 ## Sandbox
 
