@@ -72,7 +72,8 @@ import { DATA_ENV, syncDir, TOKEN_FILE, writeDurable } from "./server-fs.js";
 import { homePath, hostOwnedOf, type OwnedReadAt } from "./home-path.js";
 import { asksOllama, catalogMissWarning, chooseModel, EFFORTS, FAUX_ENV, hostModel, MODEL_NODES, type ModelNeeds, modelSource, THINKING_LEVELS, unpricedModels, withoutFaux } from "./model.js";
 import { DEFAULT_HARNESS, HARNESSES, type HarnessCapability, harnessOfBody, harnessOffers } from "./harness.js";
-import { harnessOff, offersOff } from "./opencode-off.js";
+import { OPENCODE, offersOff, openCodeRefusal } from "./opencode-off.js";
+import { type Lookup, loopbackAddress, loopbackBind, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliIn, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
@@ -627,6 +628,10 @@ export type ServeOptions = {
    *  (webhooks.ts), in place of the system resolver's. A test's server answers its example hosts here, so no CI
    *  runner's resolver decides what a test sees. */
   webhookLookup?: (host: string) => Promise<string[]>;
+  /** A test's seam: the addresses a `host` that is a name resolves to, for whether this server listens on loopback alone
+   *  (serves-others.ts loopbackBind: every one of them loopback), in place of the system resolver's. The listen itself
+   *  still resolves it as the system does. */
+  hostLookup?: Lookup;
   /** A test's seam: the origin Slack's messages are posted to in place of https://hooks.slack.com, each URL's path kept
    *  (slack.ts sendTo), so no test reaches Slack. */
   slackTarget?: string;
@@ -680,9 +685,11 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  it is this process's finding, never a store's, so another runner on a shared store never inherits it. A runner in
    *  its own process takes its own operator's opt-in from its own environment (runner/main.ts runnerLoopback). */
   localInstall: boolean;
-  /** Whether this server serves others (the API-only profile, a public URL, or a listener past loopback): the runner
-   *  beside it is told (runner/beside.ts servesOthers), and refuses OpenCode's runs where it does (opencode-off.ts). */
-  servesOthers: boolean;
+  /** What the runner beside this server, in its process, knows of whom it serves (serves-others.ts): this server's own
+   *  options (API-only, its public URL, the address it listens on and its resolver), never the environment. The runner
+   *  beside it is told them (runner/beside.ts serverFacts), and refuses OpenCode's runs where they say it serves others
+   *  (opencode-off.ts). */
+  serverFacts: ServesOthersFacts;
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
   ollamaHost: string | undefined;
@@ -705,8 +712,6 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  isolation refused, cli.ts): while no runner that claims is there, a start is refused in them and the runs queued
    *  fail (runner/presence.ts). Once; a second call keeps the first. */
   refuseRuns(words: string): void };
-
-const isLoopback = (host: string) => host === "localhost" || host === "::1" || /^127\./.test(host);
 
 /** A private token in `file` (0600), made once and kept; `made` when this call made it. */
 async function tokenIn(file: string): Promise<{ token: string; made: boolean }> {
@@ -1400,13 +1405,28 @@ export function harnessSignInRefusal(options: Pick<ServeOptions, "host" | "publi
 // A data directory an earlier version wrote (old agent homes, an old runs/ layout, or an earlier store version) is refused
 // by the store itself when it opens (StoreFromEarlierVersion), in words, to start fresh: no pre-open scan, no migration.
 
+/** `lookup`, each name's answer asked once and kept (a failure too): every loopback decision of one server reads the one
+ *  answer its start got. */
+function keptLookup(lookup: Lookup): Lookup {
+  const kept = new Map<string, ReturnType<Lookup>>();
+  return (name) => {
+    let answer = kept.get(name);
+    if (answer === undefined) kept.set(name, (answer = lookup(name)));
+    return answer;
+  };
+}
+
 export async function startServe(options: ServeOptions): Promise<Serve> {
   // API-only: no console, so no owner to sign in to it (and no setup code printed for a page that is refused).
   if (options.apiOnly) options = { ...options, accounts: false, openSetup: false };
+  // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
+  // every address it resolves to is loopback), decided once here.
+  const lookup = keptLookup(options.hostLookup ?? systemLookup);
+  const boundLoopback = await loopbackBind(options.host ?? DEFAULT_HOST, lookup);
   // The share host: no console, owner or runner either, and its share URLs on its public address alone.
   if (options.shareHost) {
     if (options.apiOnly) throw new Error(`a server is a share host (--share-host) or API-only (${API_ONLY_ENV}=1), not both`);
-    if (!options.publicUrl && !isLoopback(options.host ?? DEFAULT_HOST)) throw new Error("a share host on an address other than loopback names its shares' address in AGENTRUN_PUBLIC_URL (the origin people open its /r/ links at): a request's Host header never names it");
+    if (!options.publicUrl && !boundLoopback) throw new Error("a share host on an address other than loopback names its shares' address in AGENTRUN_PUBLIC_URL (the origin people open its /r/ links at): a request's Host header never names it");
     options = { ...options, accounts: false, openSetup: false, runnerApart: true };
   }
   // A harness table module is the server's to name, from `harnessTable` alone, for itself and its runs: one in its own
@@ -1468,7 +1488,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // would write the next server's outbox.
   const stops: Array<() => Promise<void>> = [];
   try {
-    return await startHolding(options, data, { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn }, stops);
+    return await startHolding(options, data, { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
   } catch (error) {
     for (const stop of stops) await stop().catch(() => undefined);
     throw error;
@@ -1495,13 +1515,16 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
   }
 }
 
-async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[] }, stops: Array<() => Promise<void>>): Promise<Serve> {
-  const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn } = checked;
-  // Whether this server serves others: the API-only profile, a public URL, or a listener past loopback. What native
-  // connections and CLI learning run only without, and what turns OpenCode off (opencode-off.ts), as a server whose runs
-  // run on runners apart does (--no-runner: they can't tell whom it serves). The runner beside this one is told it.
-  const servesOthers = options.apiOnly === true || Boolean(options.publicUrl) || !isLoopback(options.host ?? DEFAULT_HOST);
-  const openCodeOff = servesOthers || options.runnerApart === true;
+async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
+  const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback } = checked;
+  // Whom this server serves, from its own options alone (serves-others.ts): the API-only profile, a public URL, or a
+  // listener past loopback. The runner beside it, in this process, is told them (Serve.serverFacts).
+  const serverFacts: ServesOthersFacts = { apiOnly: options.apiOnly === true, ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}), host: options.host ?? DEFAULT_HOST, lookup, runner: { placement: "beside" } };
+  // Whether it serves others: what native connections and CLI learning run only without.
+  const servesOthers = await servesOthersOf(serverFacts);
+  // OpenCode's facts here (opencode-off.ts openCodeRefusal): the server's own, with its runs' runners where they are. Under
+  // --no-runner they run on runners in processes of their own, which prove nothing of whom it serves.
+  const openCodeFacts: ServesOthersFacts = { ...serverFacts, runner: options.runnerApart === true ? { placement: "separate" } : { placement: "beside" } };
   /** What an agent's view says of its learning, for an agentic agent that asks to learn (its learning on as
    *  agent-run-learning.ts reads it: the newer of its newest run that asked to learn and its current revision): with this
    *  server's learning on, `on` and how many learned items wait for its owner's OK (left out when the count cannot be
@@ -1901,8 +1924,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const started = performance.now();
       const next = await harnessOffers(offersEnvOf(env));
       log?.(logLine("harness_offers", { why, ms: Math.round(performance.now() - started) }));
+      const openCodeOff = await openCodeRefusal(OPENCODE, openCodeFacts);
       if (mine !== probes) return;
-      [offers, offersFrom] = [openCodeOff ? offersOff(next) : next, from];
+      [offers, offersFrom] = [offersOff(next, openCodeOff), from];
       recompose();
     } finally {
       if (mine === probes) probing = undefined;
@@ -2050,7 +2074,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       pinned: async () => claudeCliIn(installDirOf(data, LOGIN_HARNESS), (await import("@parcha/agentrun-harness-claude")).claudeAgentPlatform()),
       // `refused` and `turn`: the keys are counted when the refusal is asked (inside the turn-on's turn, the keys' own).
       ...oneOwner,
-      startOff: signInHereOff(host, options.publicUrl, isLoopback(host), options.publicUrlFrom),
+      startOff: signInHereOff(host, options.publicUrl, boundLoopback, options.publicUrlFrom),
       claude: () => import("@parcha/agentrun-harness-claude"),
       saved: (login) => {
         made = handOver(login, "turn");
@@ -2906,9 +2930,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         await rename(`${keptFile}.partial`, keptFile);
       }));
   const host = options.host ?? DEFAULT_HOST;
-  // Open setup (no code) only where no one else reaches the port: a loopback listener. Bound to any other address
-  // (0.0.0.0 in the image, a LAN address), the first visit takes the printed code even with no public address.
-  const openSetup = options.openSetup === true && isLoopback(host);
+  // Open setup (no code) only where no one else reaches the port: a loopback listener (boundLoopback: a name only when
+  // every address it resolves to is loopback). Bound to any other address (0.0.0.0 in the image, a LAN address, a name
+  // that resolves past loopback), the first visit takes the printed code even with no public address.
+  const openSetup = options.openSetup === true && boundLoopback;
   const owner = options.accounts ? new Owner(data, openSetup, (line) => void process.stdout.write(`${line}\n`), options.signInAddresses) : undefined;
   // With no accounts, the console's sessions: made by the link this start prints, never from the token (page.ts).
   const consoleSessions = owner ? undefined : new ConsoleSessions();
@@ -2931,7 +2956,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     log?.(logLine("forwarded_untrusted", { peer }));
   };
   /** Whether `req` may be shown a secret this server mints (trigger-secrets-shown.ts): the caller that may write one. */
-  const mayHoldSecrets = (req: IncomingMessage) => writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: isLoopback(host) });
+  const mayHoldSecrets = (req: IncomingMessage) => writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback });
   /** A trigger's view with its minted secret's metadata, never the secret (trigger-secrets-shown.ts). */
   const withSecretOf = <T extends { id: string; source: { kind: string } }>(view: T) =>
     withTriggerSecret(view, adapters, (adapterId, scope, field) => {
@@ -4455,7 +4480,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const lacking = plan && missing.length > 0;
     // A harness this server refuses for what it is (opencode-off.ts), the choice's or the package's: refused as a save of
     // the agent would be, before its model is read, in a plan too.
-    const off = harnessOff(choice ? choice.harness : packageHarness(pkg), openCodeOff);
+    const off = await openCodeRefusal(choice ? choice.harness : packageHarness(pkg), openCodeFacts);
     if (off) throw invalid([{ field: "definition.harness", reason: "not_allowed", message: off }]);
     const unrunnable = choice && !lacking && (await choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)));
     if (choice && unrunnable) {
@@ -5610,7 +5635,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // secrets_writable: whether this browser may save a secret (secret-writes.ts mayWriteSecrets, the dispatch check's
         // own rule), so the console offers a paste only where it would be taken. Answered before the page marks the
         // request, so its facts are read here: accounts are on, and its session is its password's.
-        const writable = secretsWritableFields({ accounts: true, passwordSession: signedIn(req, me), consoleSession: false, token: req.headers.authorization !== undefined && !signedIn(req, me), loopbackBound: isLoopback(host) });
+        const writable = secretsWritableFields({ accounts: true, passwordSession: signedIn(req, me), consoleSession: false, token: req.headers.authorization !== undefined && !signedIn(req, me), loopbackBound: boundLoopback });
         return send(res, 200, { accounts: true, password_set: set, signed_in: signedIn(req, me), ...writable, ...(set ? {} : { setup_code: !me.openSetup }) });
       }
     }
@@ -5709,7 +5734,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'
     // verdict over the request the page just marked, never a signed-in user it doesn't have.
-    if (found.name === "getAuthSession") return send(res, 200, { accounts: false, ...secretsWritableFields(secretWriterFacts(req, { accounts: false, loopbackBound: isLoopback(host) })) });
+    if (found.name === "getAuthSession") return send(res, 200, { accounts: false, ...secretsWritableFields(secretWriterFacts(req, { accounts: false, loopbackBound: boundLoopback })) });
     // The one route with no token: a pushed trigger source's request, checked by its source before anything else is
     // read (push-handler.ts).
     if (found.name === "receiveHook") {
@@ -5817,7 +5842,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // owner's session or the API token. A console session counts as the owner's only where it does for a secret
     // (secret-writes.ts: accounts off on a loopback-bound server); bound off loopback with accounts off, whoever opened the
     // console is no owner. With no credential at all it is 401, as every route is.
-    if ((found.name === "deleteRun" || found.name === "deleteAgent" || found.name === "deleteAgentLearning") && byConsoleSession(req) && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: isLoopback(host) })) {
+    if ((found.name === "deleteRun" || found.name === "deleteAgent" || found.name === "deleteAgentLearning") && byConsoleSession(req) && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback })) {
       authFailed(`/v2${path}`, "delete_without_owner");
       throw new ApiError("forbidden", "Deleting a run or an agent, or resetting an agent's learning, takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token.");
     }
@@ -5831,7 +5856,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // the statement that writes or removes the row (mcp-servers-store.ts save, remove).
     let secretSeen: unknown;
     let byToken = false;
-    if (isSecretWriteOperation(found.name) && req.headers.authorization !== undefined && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: isLoopback(host) })) {
+    if (isSecretWriteOperation(found.name) && req.headers.authorization !== undefined && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback })) {
       byToken = true;
       const body = req.method === "DELETE" || req.method === "GET" ? undefined : await bodyOf(req).catch(() => undefined);
       // A segment that is not valid percent-encoding is taken as it came: the request goes on to the token's own check.
@@ -5920,7 +5945,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return send(res, 200, found.name === "remoteCommandEvents" ? await broker.events(connectorId, commandId, body) : await broker.complete(connectorId, commandId, body));
     }
     if (found.name === "startCliLearningRun") {
-      if (servesOthers || !isLoopback(req.socket.remoteAddress ?? "")) throw new ApiError("forbidden", "CLI learning runs require the enrolled local source server.");
+      if (servesOthers || !loopbackAddress(req.socket.remoteAddress ?? "")) throw new ApiError("forbidden", "CLI learning runs require the enrolled local source server.");
       const connectionId=decodeURIComponent(found.pattern.exec(path)![1]!);
       const broker=new CliLearningConnections(store,sdkSecret);
       const connection=await broker.authenticate(connectionId,String(req.headers.authorization??"").replace(/^Bearer /,""));
@@ -5988,7 +6013,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     switch (found.name) {
       case "enrollCliLearning": {
-        if(!isLoopback(req.socket.remoteAddress ?? ""))throw new ApiError("forbidden","CLI learning enrollment must come from the local source machine.");
+        if(!loopbackAddress(req.socket.remoteAddress ?? ""))throw new ApiError("forbidden","CLI learning enrollment must come from the local source machine.");
         const { source_sync, ...body } = await bodyOf(req);
         const connection = await new CliLearningConnections(store,sdkSecret).enroll(body);
         if (source_sync !== undefined) {
@@ -6229,7 +6254,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           if (!candidate) throw invalid([{ field: "revision", reason: "not_an_option", message: `${revision} is not a revision of the agent ${id}` }]);
           // A revision on a harness this server refuses for what it is (opencode-off.ts) is not made current, as its save
           // would not be.
-          const off = harnessOff(harnessOfBody(candidate.revision.body as { harness?: string }), openCodeOff);
+          const off = await openCodeRefusal(harnessOfBody(candidate.revision.body as { harness?: string }), openCodeFacts);
           if (off) throw invalid([{ field: "definition.harness", reason: "not_allowed", message: off }]);
           if (sourceSyncOf(candidate.revision.body)?.id !== sourceSyncOf(entry.revision?.body)?.id) throw new ApiError("input_invalid", "A revision restore cannot change this agent’s source ownership. Keep a revision from after Move.");
           if (stable(cliLearningOf(candidate.revision.body)) !== stable(cliLearningOf(entry.revision?.body))) throw new ApiError("input_invalid", "A revision restore cannot change the enrolled CLI learning connection.");
@@ -7826,7 +7851,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // listen hands back no close to stop them.
   if (offersImport && existsSync(importAsked)) void importAtSetup();
   else if (offersImport && options.countSessions && owner && !owner.hasPassword()) countSessions();
-  if (isLoopback(host)) names = loopbackNames(host, options.allowHosts, options.publicUrl);
+  if (boundLoopback) names = loopbackNames(host, options.allowHosts, options.publicUrl);
   // An address of every interface is reached on this machine at its loopback one.
   const url = urlOf(server, host);
   owner?.attach(options.publicUrl ?? url, options.publicUrl ? [] : elsewhereOf(host, (server.address() as AddressInfo).port, { container: () => containerSigns() !== undefined }));
@@ -8203,7 +8228,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },
     localInstall,
-    servesOthers,
+    serverFacts,
     ollamaHost,
     own: mcpServers.own,
     ...(fauxGitHub ? { fauxGitHub: { api: fauxGitHub.url, ...(fauxGitHub.web ? { web: fauxGitHub.web } : {}) } } : {}),

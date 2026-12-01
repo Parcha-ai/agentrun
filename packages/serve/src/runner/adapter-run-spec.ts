@@ -36,6 +36,7 @@ import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV 
 import { readApprovers } from "../server-approvers.js";
 import { ASK_TOOL, askPerson, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
 import type { SaveSlots } from "../web-save.js";
+import type { ServesOthersFacts } from "../serves-others.js";
 import { WEB_SAVE_TOOL } from "../web-save-path.js";
 import type { WebFake } from "../web-fake.js";
 import { type HostToolCtx, hostToolOf, RUNS_ONCE } from "../host-tools.js";
@@ -238,11 +239,12 @@ export interface AdapterSpecDeps {
    *  the server kept in the store at its last start (mcp-private-hosts.ts serverOwn), so a server on any port stays
    *  refused. Read only when mcpLoopback is set. */
   readonly mcpOwnOf?: () => Promise<readonly string[]>;
-  /** Set on a runner that is not told that the server beside it serves its owner alone (opencode-off.ts): one in its own
-   *  process (runner/main.ts runnerLoop), and one beside a server that serves others or was not told (runner/beside.ts).
-   *  Its claim of an OpenCode run is refused before any process or folder of the run is made (harness-loops.ts
-   *  refuseHarnessOff). */
-  readonly openCodeOff?: boolean;
+  /** What this runner knows of whom its server serves (serves-others.ts): the server's own options, for a runner beside
+   *  it in its process (runner/beside.ts); its own environment and its placement apart, for one in a process of its own
+   *  (runner/main.ts runnerLoop), which proves nothing of its server. Absent, it is a runner apart that knows nothing:
+   *  serving others. Where they say its server serves others, its claim of an OpenCode run is refused before any process
+   *  or folder of the run is made (harness-loops.ts refuseHarnessOff, opencode-off.ts openCodeRefusal). */
+  readonly serverFacts?: ServesOthersFacts;
   /** A template eval's fakes, by the agent a run is of (template-eval.ts, from its case: EvalFakes). Only the eval's own
    *  runner, in the eval's process, is given it (runner/beside.ts); no environment variable, flag, setting or API field
    *  maps onto it. Absent, or undefined for a run: none. */
