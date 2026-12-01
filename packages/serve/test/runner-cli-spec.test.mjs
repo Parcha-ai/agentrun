@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { tmpdir } from "node:os";
@@ -673,6 +673,52 @@ for (const at of ["scripts/check.sh", "scripts"]) test(`a moved skill's mode set
   const set = runModes("local", { data, sealKey: undefined }, "agent-1", RUN);
   await assert.rejects(set(undefined, [{ path: ".agents/skills/check/scripts/check.sh", type: "file", mode: 0o755 }, { path: ".agents/skills/check/scripts", type: "directory", mode: 0o750 }]), (error) => error.code === "ELOOP");
   assert.equal(statSync(join(outside, "check.sh")).mode & 0o777, 0o600, "the file outside keeps its mode");
+  assert.equal(statSync(outside).mode & 0o777, 0o700, "and its folder its own");
+});
+
+// The same window at the claim (movedSkills, which the CLI and adapter spec builders await): the computer swaps the
+// link in the moment the lay has written the script. The claim fails, naming ELOOP, and touches nothing outside.
+for (const at of ["scripts/check.sh", "scripts"]) test(`a moved claim whose computer swaps a link in at ${at} right after the lay wrote it fails, naming ELOOP, and what the link points at keeps its mode`, async t => {
+  const { movedSkills } = await import("../dist/source-sync/claim.js");
+  const { localWorkspace } = await import("../dist/workspace/local.js");
+  const { commitSourceSnapshot } = await import("../dist/source-sync/snapshots.js");
+  const { sourceWorkspace } = await import("../dist/source-sync/workspace.js");
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "moved-claim-race-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const snapshot = await checkSnapshot("---\nname: check\ndescription: Run the authored script.\n---\nRun scripts/check.sh.\n", [["skills/source/check/scripts", 0o750]]);
+  const noArchil = { settings: { get: async () => undefined }, sealedKeys: { get: async () => undefined }, runs: { get: async () => undefined } };
+  const options = { data, sealKey: undefined, env: {} };
+  await commitSourceSnapshot((await sourceWorkspace(noArchil, "agent-1", options)).workspace, snapshot);
+  const outside = join(data, "outside"); mkdirSync(outside);
+  writeFileSync(join(outside, "check.sh"), OUTSIDE); chmodSync(join(outside, "check.sh"), 0o600); chmodSync(outside, 0o700);
+  const folder = runFolder(data, "agent-1", RUN); mkdirSync(folder, { recursive: true });
+  const scripts = join(folder, ".agents", "skills", "check", "scripts");
+  const real = localWorkspace(folder);
+  let swapped = 0;
+  const work = new Proxy(real, {
+    get(target, key) {
+      const member = Reflect.get(target, key, target);
+      if (typeof member !== "function") return member;
+      if (key !== "write") return member.bind(target);
+      return async (path, ...rest) => {
+        const done = await member.call(target, path, ...rest);
+        if (path === ".agents/skills/check/scripts/check.sh") {
+          swapped++;
+          if (at === "scripts") { renameSync(scripts, `${scripts}-laid`); symlinkSync(outside, scripts); }
+          else { rmSync(join(scripts, "check.sh")); symlinkSync(join(outside, "check.sh"), join(scripts, "check.sh")); }
+        }
+        return done;
+      };
+    },
+  });
+  await assert.rejects(movedSkills(noArchil, { agentId: "agent-1", id: RUN }, { sourceProject: { digest: snapshot.digest } }, work, options), (error) => {
+    assert.equal(error.code, "ELOOP", `${error?.code}: ${error?.message}`);
+    assert.match(error.message, /^ELOOP\b/);
+    return true;
+  });
+  assert.equal(swapped, 1, "the lay wrote the script, and the computer swapped the link in after it");
+  assert.equal(readFileSync(join(outside, "check.sh"), "utf8"), OUTSIDE, "the file outside is as it was");
+  assert.equal(statSync(join(outside, "check.sh")).mode & 0o777, 0o600, "and keeps its mode");
   assert.equal(statSync(outside).mode & 0o777, 0o700, "and its folder its own");
 });
 
