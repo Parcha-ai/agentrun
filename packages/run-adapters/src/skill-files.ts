@@ -35,8 +35,8 @@ const SKILL_PATH = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,99}\/){0,4}[A-Za-z0-9_][A-Z
 export const SKILL_BYTES = 1024 * 1024;
 
 /** The skills, checked, as every adapter that takes a host's skills checks them when it is made: each a name, a
- *  `SKILL.md` whose front matter has that name and a description, and files at plain relative paths, 1 MiB in all; or the
- *  problems. What one harness would refuse or rename (the Claude Agent CLI, Codex) is refused here for all of them. */
+ *  `SKILL.md` whose front matter has that name and a description, and files at plain relative paths no two of which differ
+ *  only in case, 1 MiB in all; or the problems. What one harness would refuse or rename (the Claude Agent CLI, Codex) is refused here for all of them. */
 export function skillProblems(skills: readonly HostSkill[]): string[] {
   const problems: string[] = [];
   const seen = new Set<string>();
@@ -54,10 +54,18 @@ export function skillProblems(skills: readonly HostSkill[]): string[] {
       if (!new RegExp(`^name:\\s*(['"]?)${name}\\1\\s*$`, "m").test(front)) problems.push(`the skill ${name}'s SKILL.md names it otherwise`);
       if (!/^description:\s*\S/m.test(front)) problems.push(`the skill ${name}'s SKILL.md has no description`);
     }
-    // A path that is another's folder (reference, and reference/sources.md) can't be written as both.
-    const paths = new Set(Object.keys(files));
-    for (const folder of new Set([...paths].flatMap((path) => path.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"))))) {
-      if (paths.has(folder)) problems.push(`the skill ${name}'s ${folder} is both a file and a folder`);
+    // A case-insensitive filesystem (macOS, Windows) takes two paths that differ only in case for one file, the later
+    // write replacing the earlier (a skill.md over the SKILL.md served); and a path that is another's folder (reference,
+    // and reference/sources.md) can't be written as both. Each path is kept by its fold.
+    const byFold = new Map<string, string>();
+    for (const path of Object.keys(files)) {
+      const first = byFold.get(fold(path));
+      if (first === undefined) byFold.set(fold(path), path);
+      else problems.push(`the skill ${name}'s files ${JSON.stringify(first.slice(0, 80))} and ${JSON.stringify(path.slice(0, 80))} differ only in case, so they are one file on macOS and Windows`);
+    }
+    for (const folder of new Set([...byFold.keys()].flatMap((path) => path.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"))))) {
+      const file = byFold.get(folder);
+      if (file !== undefined) problems.push(`the skill ${name}'s ${file} is both a file and a folder`);
     }
     for (const [path, text] of Object.entries(files)) {
       if (!SKILL_PATH.test(path) || path.split("/").some((part) => part === "." || part === "..")) problems.push(`the skill ${name}'s file ${JSON.stringify(path.slice(0, 80))} is not a plain relative path`);
@@ -67,6 +75,12 @@ export function skillProblems(skills: readonly HostSkill[]): string[] {
   }
   if (bytes > SKILL_BYTES) problems.push(`the skills hold ${bytes} bytes, more than ${SKILL_BYTES}`);
   return problems;
+}
+
+/** A path as a case-insensitive filesystem compares it: case folded both ways (ß is SS is ss) and one Unicode form, so
+ *  paths that differ in either name the same file. */
+function fold(path: string): string {
+  return path.toUpperCase().toLowerCase().normalize("NFD");
 }
 
 /** Why `path` of `skill` is not readable, or undefined: the checks made before any filesystem call. */
