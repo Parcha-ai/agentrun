@@ -29,7 +29,7 @@ describe("MonidGrants: a web endpoint beside the built-in web tools", () => {
 
   it("warns on a wildcard whose provider has web endpoints, beside web_fetch", () => {
     const page = render(["monid:exa/*", "web_fetch"]);
-    expect(page.alert("monid:exa/*")).toBe("monid:exa/* grants exa/search, exa/answer, exa/contents and exa/find_similar, which search the web or read its pages; web_search and web_fetch are built in, so the agent doesn't need them.");
+    expect(page.alert("monid:exa/*")).toBe("monid:exa/* grants exa/search, exa/answer and exa/contents, which search the web or read its pages; web_search and web_fetch are built in, so the agent doesn't need them.");
   });
 
   it("says nothing with neither web_search nor web_fetch granted", () => {

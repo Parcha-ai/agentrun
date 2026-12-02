@@ -42,8 +42,8 @@ describe("the browser's provider names and help", () => {
     expect(providerHelp("kernel", "web_fetch")).toBe("This server's own fetch, guarded against private addresses.");
     // auto is the built-in web_search, said first; its engines in the order the server resolves them (tool-plane.ts):
     // Parallel on the server's key, then keyless Firecrawl with keyless Exa behind it, on every harness. Parallel is
-    // named, so a person with its key knows auto uses it. A native search is never auto.
-    expect(providerHelp("auto", "web_search")).toBe("Built in (our web_search). Its engine: Parallel where this server holds its key; else keyless Firecrawl, with keyless Exa behind it. A native search runs only where native is picked.");
+    // named, so a person with its key knows auto uses it. The help never points at native.
+    expect(providerHelp("auto", "web_search")).toBe("Built in (our web_search). Its engine: Parallel where this server holds its key; else keyless Firecrawl, with keyless Exa behind it.");
     expect(providerHelp("auto", "web_fetch")).toBe("Built in (our web_fetch). Its engine: Parallel's extract where this server holds a Parallel key; else keyless Firecrawl, which is sent each URL read. The guarded direct fetch is behind either.");
     // A caller that names no tool reads the shared names, as before.
     expect(providerLabel("kernel")).toBe("kernel fetch");

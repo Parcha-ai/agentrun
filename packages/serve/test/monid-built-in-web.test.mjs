@@ -29,7 +29,6 @@ test("monid:exa/* beside web_fetch: each web endpoint it pins is warned of at th
   assert.deepEqual(builtIn(saved.body), [
     { field: "definition.tools[0]", message: BUILT_IN("monid:exa/answer", "answers a question from a web search") },
     { field: "definition.tools[0]", message: BUILT_IN("monid:exa/contents", "reads web pages") },
-    { field: "definition.tools[0]", message: BUILT_IN("monid:exa/find_similar", "searches the web for pages like a given one") },
     { field: "definition.tools[0]", message: BUILT_IN("monid:exa/search", "searches the web") },
   ], JSON.stringify(saved.body.warnings));
 });
