@@ -42,13 +42,15 @@ const runIds = async (server) => (await send(server, "GET", "/v2/runs?limit=100"
 /** An API-only server with no runner and two tokens: `v2` (a workspace token) and `ops` (the operator's). */
 const backend = (t, options = {}) => serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"], ...options });
 
-test("capabilities say the server takes a run's network and browser stealth: features.per_run_network", { timeout: 120_000 }, async (t) => {
+test("capabilities say the server takes a run's network and browser stealth (features.per_run_network), and gives a run under none a synced folder where Archil can't be held (features.none_synced_folder)", { timeout: 120_000 }, async (t) => {
   const server = await backend(t);
   const answer = await send(server, "GET", "/v2/capabilities");
   assert.equal(answer.status, 200, answer.text);
   assert.equal(answer.body.features.per_run_network, true);
+  assert.equal(answer.body.features.none_synced_folder, true);
   const doc = (await send(server, "GET", "/v2/openapi.json", { token: SCOPED, workspace: W1 })).body;
   assert.ok(doc.components.schemas.Features.properties.per_run_network?.description, "the served document describes it");
+  assert.ok(doc.components.schemas.Features.properties.none_synced_folder?.description, "and the synced folder under none");
   const create = doc.components.schemas.RunCreate.properties;
   assert.deepEqual(create.network.enum, ["none", "open"]);
   assert.equal(create.browser_stealth.type, "boolean");

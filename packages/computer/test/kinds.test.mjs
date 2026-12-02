@@ -254,6 +254,8 @@ test("a descriptor is checked when it is defined: its id, keys, settings and con
 	const relay = { ...good, keys: [...good.keys, { name: "ACME_RELAY", option: "relay", required: false }], unmounted: { archil: "Archil's client hangs here" }, mountsWith: { archil: "ACME_RELAY" } };
 	assert.deepEqual(descriptorProblems(relay), [], "a kind it takes once the operator sets one of its keys");
 	assert.deepEqual(descriptorProblems({ ...good, unserved: { desktop: "its window manager can't start there" } }), [], "a setting kind it doesn't serve, with why");
+	assert.deepEqual(descriptorProblems({ ...good, mounts: ["archil"], network: ["none", "open"], archilNetwork: ["open"] }), [], "an Archil mount under fewer networks than its computers make");
+	assert.deepEqual(descriptorProblems({ ...relay, network: ["none", "open"], archilNetwork: ["open"] }), [], "the same where a key turns the mount on");
 	for (const [change, words] of [
 		[{ id: "Acme Cloud" }, /id "Acme Cloud" is not lowercase letters, digits and hyphens/],
 		[{ label: " " }, /label is not a name in words/],
@@ -280,6 +282,9 @@ test("a descriptor is checked when it is defined: its id, keys, settings and con
 		[{ unserved: ["desktop"] }, /unserved maps setting kinds/],
 		[{ network: [] }, /network is not a list of the network forms/],
 		[{ network: ["vpn"] }, /network is not a list of the network forms/],
+		[{ mounts: ["archil"], archilNetwork: ["open"] }, /archilNetwork is a list of network forms among network's/],
+		[{ mounts: ["archil"], network: ["none", "open"], archilNetwork: "open" }, /archilNetwork is a list of network forms among network's/],
+		[{ network: ["none", "open"], archilNetwork: ["open"] }, /archilNetwork is an Archil mount's: neither mounts nor mountsWith names archil/],
 		[{ load: "./acme.js" }, /load is not a function/],
 		[{ ledger: {} }, /ledger names the option it fills/],
 		[{ imageEnv: "acme image" }, /imageEnv is an environment variable name/],
@@ -381,6 +386,10 @@ test("a built provider's capabilities, in each configuration, are its entry's st
 		// Each configuration's network is among its entry's, and together they are all of it (Orgo: Linux none, Windows open).
 		for (const { network } of built) assert.ok(network.every((form) => entry.network.includes(form)), `${id}: ${network} is among ${entry.network}`);
 		assert.deepEqual([...new Set(built.flatMap(({ network }) => network))].sort(), [...entry.network].sort(), `${id}: its configurations make every form its entry declares`);
+		// The networks an Archil mount takes, where fewer than its network's, are its entry's (archilNetwork), which a server
+		// reads before it builds one to give a run under none a synced folder in place of Archil (Agent37, E2B, Modal). A
+		// configuration that takes no Archil mount (Modal's desktop, which dials) declares none.
+		for (const one of built) assert.deepEqual(one.archilNetwork, one.mount?.includes("archil") ? entry.archilNetwork : undefined, `${id}: the networks an Archil mount takes`);
 	}
 });
 
@@ -400,6 +409,16 @@ test("mountsOf: a descriptor's mounts with the operator's keys, the kinds of mou
 	// The registry's entry carries it, for a server to read without loading the provider.
 	assert.deepEqual(PROVIDERS.find((one) => one.id === "daytona").mountsWith, { archil: "DAYTONA_ARCHIL_EGRESS" });
 	assert.deepEqual(mountsOf({ mounts: ["bind"], unmounted: { archil: "why" }, mountsWith: { archil: "K" }, capabilities: [] }, () => true), { mounts: ["bind", "archil"], unmounted: {} });
+});
+
+test("archilNetwork: Agent37, E2B and Modal take an Archil mount under open or a list alone, and Daytona's, with its relay, under none too", () => {
+	for (const id of ["agent37", "e2b", "modal"]) assert.deepEqual(PROVIDERS.find((one) => one.id === id).archilNetwork, ["open", "allow"], id);
+	assert.deepEqual(DESCRIPTORS.filter((one) => one.archilNetwork !== undefined).map((one) => one.id).sort(), ["agent37", "e2b", "modal"]);
+	// Daytona's Archil mount comes only with DAYTONA_ARCHIL_EGRESS, the relay its networkAllowList holds the machine to.
+	const relayed = new DaytonaProvider({ apiKey: "fake-test-key", apiUrl: "https://api.daytona.test/api", daemonPath: "/nonexistent/computerd", fetch: async () => new Response(null, { status: 500 }), connect: "exec", archilEgress: "192.0.2.40:18100:42050" });
+	assert.ok(relayed.capabilities().mount.includes("archil"));
+	assert.equal(relayed.capabilities().archilNetwork, undefined, "with its relay, every network");
+	assert.equal(PROVIDERS.find((one) => one.id === "daytona").archilNetwork, undefined);
 });
 
 test("mountsOf with dial: machines that dial the server take no Archil mount, even with the key that turns it on, and say why in one sentence", () => {

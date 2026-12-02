@@ -150,7 +150,8 @@ function vendor(root, groups, machine = "linux") {
 const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys"];
 const PHONE_GROUPS = ["screen", "input.touch", "input.keys", "apps", "ui"];
 const E2B_DESKTOP = { kind: "desktop", provider: "e2b" };
-const SPEC = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" });
+// Open: under none Agent37, E2B and Modal take the run's folder synced, not mounted from Archil.
+const SPEC = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "open" });
 const T0 = 1_800_000_000_000;
 /** The agent's Archil disk, where run-1's folder and its mount credentials are. */
 const DISK = "dsk-0000000000000001";

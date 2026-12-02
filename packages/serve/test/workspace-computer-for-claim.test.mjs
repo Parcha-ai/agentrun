@@ -86,6 +86,8 @@ function fakeProvider(root, record, groups, machine = "linux") {
 }
 
 const SPEC = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" });
+/** SPEC under open, for a Mode 2 Archil mount: under none Agent37, E2B and Modal take the run's folder synced, not mounted from Archil (computer-none-synced-folder.test.mjs). */
+const SPEC_OPEN = () => ({ ...SPEC(), network: "open" });
 
 /** A stand-in for openComputerView (computer-live.ts), in its exact type: records each open and each close,
  *  and answers `refusal` when given. Test fixture only. */
@@ -195,7 +197,7 @@ test("an Agent37 desktop starts from the template its prepareImage() answers, wh
 });
 
 test("a Mode 2 Modal sandbox starts from the image its prepareImage() answers (the box image), with the run's folder mounted", async () => {
-  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const spec = () => ({ lifetimeMs: 60_000, network: "open" });
   const { record, run } = await claim({ kind: "sandbox", provider: "modal" }, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec });
   const answer = await run();
   assert.equal(answer.computer.kind, "sandbox");
@@ -205,7 +207,7 @@ test("a Mode 2 Modal sandbox starts from the image its prepareImage() answers (t
 });
 
 test("a Mode 2 E2B sandbox and desktop start from the template its prepareImage() answers (the box template), each with the run's folder mounted", async () => {
-  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const spec = () => ({ lifetimeMs: 60_000, network: "open" });
   for (const [kind, groups] of [["sandbox", ["exec", "files", "processes"]], ["desktop", ["exec", "files", "processes", "screen", "input.pointer", "input.keys"]]]) {
     const { record, run } = await claim({ kind, provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, groups, spec });
     const answer = await run();
@@ -519,7 +521,7 @@ test("a run of an agent in a workspace never takes a paired computer: its claim 
 
 test("a Mode 2 computer that mounts the run's folder says the run folder is kept; Mode 1 never claims it", async () => {
   const said = [];
-  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const spec = () => ({ lifetimeMs: 60_000, network: "open" });
   const { record, run } = await claim({ kind: "desktop", provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, groups: DESKTOP, spec, existing: [OLDER], onConnected: (one) => void said.push(one) });
   const answer = await run();
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted");
@@ -595,7 +597,7 @@ test("a desktop whose setting names an image is made with that configuration's o
 test("a sandbox's GPUs go into the spec its provider makes the computer with; GPUs its provider does not give are refused before anything is made", async () => {
   // A GPU computer that takes the Archil mount (Modal's, once its FUSE mount is proven there), in Mode 2.
   const MODAL_KEYS = { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" };
-  const { record, run } = await claim({ kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 1 } }, { mode: 2, keys: MODAL_KEYS, kinds: GPU_ARCHIL_KINDS });
+  const { record, run } = await claim({ kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 1 } }, { mode: 2, keys: MODAL_KEYS, kinds: GPU_ARCHIL_KINDS, spec: SPEC_OPEN });
   const answer = await run();
   assert.deepEqual(record.created[0].gpu, { type: "H100", count: 1 });
   assert.equal(record.created[0].mount?.kind !== undefined, true, "with the run's folder mounted beside them");

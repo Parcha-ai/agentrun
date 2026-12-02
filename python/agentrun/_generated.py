@@ -1080,13 +1080,11 @@ __all__ = [
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
-    "RunCreateInlineToolQuotasItem",
     "RunCreateLearning",
     "RunCreateLearningSettings",
     "RunCreateLimits",
     "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
-    "RunCreateToolQuotasItem",
     "RunCreateTriggerFiring",
     "RunError",
     "RunErrorCode",
@@ -1158,7 +1156,6 @@ __all__ = [
     "RunSummaryTrigger",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
-    "RunToolQuotasItem",
     "RunTrigger",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -6038,7 +6035,6 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
-    tool_quotas: list[RunToolQuotasItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -6201,18 +6197,6 @@ class RunFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
-
-
-class _RunToolQuotasItemRequired(TypedDict):
-    tools: list[str]
-    used: int
-
-
-class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
-    writes: bool
-    most: int
-    ask: bool
-    reason: str
 
 
 class RunRecordingsItem(TypedDict):
@@ -8026,7 +8010,8 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
-    tool_quotas: list[RunCreateInlineToolQuotasItem]
+    network: Literal["none", "open"]
+    browser_stealth: bool
 
 
 class ExternalRef(TypedDict):
@@ -8064,17 +8049,6 @@ class ComposioRunBinding(_ComposioRunBindingRequired, total=False):
 
 class RunCreateInlineArchilDisk(TypedDict):
     disk_id: str
-
-
-class _RunCreateInlineToolQuotasItemRequired(TypedDict):
-    tools: list[str]
-
-
-class RunCreateInlineToolQuotasItem(_RunCreateInlineToolQuotasItemRequired, total=False):
-    writes: bool
-    most: int
-    ask: bool
-    reason: str
 
 
 CreateInlineRunResponse: TypeAlias = "Run"
@@ -8533,7 +8507,8 @@ class RunCreate(_RunCreateRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
-    tool_quotas: list[RunCreateToolQuotasItem]
+    network: Literal["none", "open"]
+    browser_stealth: bool
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -8576,17 +8551,6 @@ class RunCreateLearningSettings(TypedDict, total=False):
 
 class RunCreateArchilDisk(TypedDict):
     disk_id: str
-
-
-class _RunCreateToolQuotasItemRequired(TypedDict):
-    tools: list[str]
-
-
-class RunCreateToolQuotasItem(_RunCreateToolQuotasItemRequired, total=False):
-    writes: bool
-    most: int
-    ask: bool
-    reason: str
 
 
 class RunCreateTriggerFiring(TypedDict):
@@ -9172,8 +9136,9 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     replay_only: bool
-    tool_quotas: bool
     caller_run_id: bool
+    per_run_network: bool
+    none_synced_folder: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
     computers: FeaturesComputers

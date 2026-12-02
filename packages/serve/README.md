@@ -1417,6 +1417,14 @@ passes the binding's conformance cases (below) needs no change here.
   (mounted from the disk), `sync` (a synced folder the runner keeps on the disk), `bind` (Mode 1's folder of this
   machine) or null (none).
 
+  Under a run's computer network `none` (its launch's `network: "none"`, or behind a backend a run that names none), an
+  Agent37, E2B or Modal computer holds a synced folder in place of the Archil mount, and its vendor's network stays
+  closed: an Archil mount reaches Archil over the machine's own network, which those vendors can't hold to Archil alone
+  (their descriptors' `archilNetwork`). Daytona with `DAYTONA_ARCHIL_EGRESS` mounts Archil under `none` too, the sandbox
+  held to the relay's address alone. Under `open` or a list, the Archil mount as before. A synced folder holds at most
+  20,000 entries and 2 GiB; a larger folder's computer is refused at the claim in words. Behind a backend, `folder` says
+  what a run that names no network holds. Capabilities say a server does this with `features.none_synced_folder`.
+
   The PUT is a secret write, so it takes the owner's signed-in session. A server with none to give it (API only, or
   `AGENTRUN_ACCOUNTS=0` reached beyond loopback) is set where it is started instead: `AGENTRUN_ARCHIL_REGION`,
   `AGENTRUN_ARCHIL_S3_URL` for a region serve doesn't know (or to use another endpoint than a known region's), and

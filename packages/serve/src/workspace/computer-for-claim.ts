@@ -1170,16 +1170,14 @@ export async function computerForClaim(
    *  `provider` declares it makes, from the image it prepares (readyImage) or the spec's, under the claim's labels. */
   /** What the run asks of a computer from `provider`: what the launch allows, within what the provider declares it makes
    *  (its networks, its lifetime: computer-deps.ts computerSpecOf). */
-  const runOf = (provider: ComputerProvider): ComputerRun => {
-    const { network: networks, maxLifetimeMs } = provider.capabilities();
-    return {
-      ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }),
-      ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
-      ...(launch.network !== undefined ? { network: launch.network } : {}),
-      ...(networks ? { networks } : {}),
-      ...(typeof maxLifetimeMs === "number" ? { maxLifetimeMs } : {}),
-    };
-  };
+  const runWith = ({ network: networks, maxLifetimeMs }: { readonly network?: ComputerRun["networks"]; readonly maxLifetimeMs?: number }): ComputerRun => ({
+    ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }),
+    ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    ...(launch.network !== undefined ? { network: launch.network } : {}),
+    ...(networks ? { networks } : {}),
+    ...(typeof maxLifetimeMs === "number" ? { maxLifetimeMs } : {}),
+  });
+  const runOf = (provider: ComputerProvider): ComputerRun => runWith(provider.capabilities());
   /** Where a computer of `kind` from `provider` made under this launch reaches (ClaimComputer.reach): the spec's network,
    *  read without its image. A spec this server refuses now says nothing. */
   const reachSpec = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities): Reach | undefined => {
@@ -1306,6 +1304,19 @@ export async function computerForClaim(
     keysOf: providerKeys(kinds, keyOf),
     answers: deps.answers ?? (async () => false),
     ...(deps.daemon ? { daemon: deps.daemon } : {}),
+    // The network a computer of the setting is made with under this launch, as specOf asks the deps' spec for it, within
+    // the network forms its entry declares (which its built providers declare too: the computer package's kinds test), so
+    // the run's folder is picked by it (resolve-computer.ts folderKindOf): under none, a synced folder on a provider whose
+    // Archil mount needs the machine's own network. A spec refused says nothing here; specOf refuses it in its own words.
+    networkOf(entry, kind, configuration) {
+      if (kind === "none") return undefined;
+      try {
+        const network = deps.spec(entry, kind, runWith({ network: entry.network }), configuration.image).network;
+        return network === "none" || network === "open" ? network : typeof network === "object" ? "allow" : undefined;
+      } catch {
+        return undefined;
+      }
+    },
     // The computer an earlier claim kept at the run's park, when it is this setting's (its provider and kind, holding the
     // run's folder the same way) and its time is not over: marked taking on its row first (computer-kept.ts takeKept),
     // then attached and connected again, then the mark taken off (keptTaken), so its end and this claim never both have

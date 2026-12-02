@@ -336,7 +336,8 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
     const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
     const error = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "e2b" } }, claimStore, {
       mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
-      spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+      // Open: under none an E2B sandbox takes the run's folder synced, and no Archil mount is minted.
+      spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "open" }),
       workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(),
       log: (line) => void lines.push(line),
     }).then(() => undefined, (thrown) => thrown);

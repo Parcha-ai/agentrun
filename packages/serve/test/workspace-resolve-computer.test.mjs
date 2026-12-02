@@ -380,6 +380,44 @@ test("an image the provider does not offer for the kind is refused before anythi
   assert.equal(runShellOf({ kind: "desktop", provider: "acme-desk", image: "beos" }, 2, IMAGED), "none", "a refused setting runs nothing");
 });
 
+test("the run's computer network picks the folder in Mode 2: under none Agent37, E2B and Modal hold a synced folder in place of Archil; open, a list or a network not known, Archil as before", async () => {
+  const saved = { ...SAVED, agent37: { AGENT37_API_KEY: "fake-test-key" } };
+  const asked = [];
+  const under = (network, root = scratch()) => ({ ...claim(root, saved), networkOf: (entry, kind, configuration) => (asked.push([entry.id, kind, configuration.kind]), network) });
+  for (const [provider, kind] of [["agent37", "sandbox"], ["e2b", "sandbox"], ["modal", "sandbox"], ["agent37", "desktop"], ["e2b", "desktop"]]) {
+    assert.equal((await resolveComputer({ kind, provider }, 2, KINDS, under("none"))).folder, "sync", `${provider} ${kind} under none`);
+    for (const network of ["open", "allow", undefined]) assert.equal((await resolveComputer({ kind, provider }, 2, KINDS, under(network))).folder, "archil", `${provider} ${kind} under ${network}`);
+    // The side's network is asked of the provider, the kind and the configuration the setting selected.
+    assert.deepEqual(asked.at(-1), [provider, kind, kind === "desktop" ? "desktop" : "linux"]);
+  }
+  // A side that knows no network (a readiness check, Settings) picks as for any network: Archil.
+  assert.equal((await resolve({ kind: "sandbox", provider: "e2b" }, 2, scratch(), saved)).folder, "archil");
+  // Hosted Daytona holds a synced folder whatever the network; Mode 1 never asks the network.
+  assert.equal((await resolveComputer({ kind: "sandbox", provider: "daytona" }, 2, KINDS, under("none"))).folder, "sync");
+  asked.length = 0;
+  assert.equal((await resolveComputer({ kind: "desktop", provider: "e2b" }, 1, KINDS, under("none"))).folder, undefined);
+  assert.deepEqual(asked, [], "Mode 1 binds this machine's folder or none: no network asked");
+});
+
+test("under none, Daytona with its Archil relay mounts Archil (the relay holds the machine to its /32), and a sandbox is refused only where it takes neither Archil under the run's network nor a synced folder", async () => {
+  const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
+  const { registryHere } = await import("../dist/workspace/index.js");
+  const real = { SETTING_KINDS, PROVIDERS: REAL, servingRefusals };
+  const relayed = await registryHere(real, async (name) => ({ DAYTONA_ARCHIL_EGRESS: "192.0.2.40:18100:42050", AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-archil-0123456789ab" })[name]);
+  const side = (network) => ({ keysOf: async () => ({ DAYTONA_API_KEY: "fake-test-key", DAYTONA_ARCHIL_EGRESS: "192.0.2.40:18100:42050" }), launch: async () => assert.fail("nothing starts"), networkOf: () => network });
+  for (const network of ["none", "open", "allow"]) assert.equal((await resolveComputer({ kind: "sandbox", provider: "daytona" }, 2, relayed, side(network))).folder, "archil", network);
+  // A provider whose Archil mount takes open alone and that takes no synced folder: under none it holds no folder, and
+  // its sandbox is refused, saying why; under open, Archil.
+  const e2b = REAL.find((one) => one.id === "e2b");
+  const archilOnly = { ...e2b, id: "archil-only", label: "Archil-only", mounts: ["archil"], unmounted: { sync: "its machines take no synced folder" }, archilNetwork: ["open"] };
+  const registry = { ...real, PROVIDERS: [...REAL, archilOnly] };
+  const keyed = (network) => ({ keysOf: async () => ({ E2B_API_KEY: "fake-test-key" }), launch: async () => assert.fail("nothing starts"), networkOf: () => network });
+  assert.equal((await resolveComputer({ kind: "sandbox", provider: "archil-only" }, 2, registry, keyed("open"))).folder, "archil");
+  assert.deepEqual(await resolveComputer({ kind: "sandbox", provider: "archil-only" }, 2, registry, keyed("none")), {
+    refused: 'An Archil-only sandbox can\'t hold the run\'s folder from Archil (its Archil mount needs the machine\'s own network, and this run is given computer network "none"; its machines take no synced folder): pick another sandbox for this agent\'s computer in Settings → Computers.',
+  });
+});
+
 test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a value, names its image where AGENTRUN_DAYTONA_SNAPSHOT does, reads those names alone, and leaves every other provider as it is", async () => {
   const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
   const { registryHere, runShellOf: shellOf } = await import("../dist/workspace/index.js");

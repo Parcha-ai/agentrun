@@ -1302,6 +1302,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  backend (API-only, or workspace tokens) a run that names neither runs under none with no browser stealth
        *  (run-launch.ts network, browserStealth). */
       per_run_network: true,
+      /** Under a run's computer network none, a Mode 2 sandbox or desktop whose vendor can't hold its machine to Archil
+       *  alone (an Archil mount needs the machine's own network: Agent37, E2B, Modal, by their descriptors' archilNetwork)
+       *  holds the run's folder as a synced folder in place of an Archil mount, its vendor's network closed; one that can
+       *  (Daytona with its Archil relay) mounts Archil through the relay (resolve-computer.ts folderKindOf). */
+      none_synced_folder: true,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true` (replayonly/1): a read of the answer

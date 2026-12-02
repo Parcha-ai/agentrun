@@ -114,6 +114,15 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 */
 	readonly network: readonly NetworkForm[];
 	/**
+	 * The network forms an Archil mount takes on its computers, where that is fewer than network's, as its built providers'
+	 * capabilities().archilNetwork declare them. An Archil computer's root reaches Archil over the machine's own network,
+	 * so under none its machine is held to Archil alone only where the vendor holds it to the operator's Archil relay by
+	 * address (hosted/provider.ts #archilReach); elsewhere the mount is refused under none. A server reads this before it
+	 * builds the provider, and gives a run under a form not listed a synced folder in place of Archil (Agent37, E2B, Modal
+	 * under none). Absent: every form of network (Daytona, whose Archil mount comes only with the relay that holds it).
+	 */
+	readonly archilNetwork?: readonly NetworkForm[];
+	/**
 	 * The machine kind and groups of each configuration it offers, as each built provider's capabilities() declare them;
 	 * where it offers more than one image of a kind, each one's image (the name a setting selects it by) and the create()
 	 * options that build it (KindCapabilities).
@@ -234,6 +243,11 @@ export function descriptorProblems(value: unknown): string[] {
 	}
 	if (d.unserved !== undefined && (typeof d.unserved !== "object" || d.unserved === null || Array.isArray(d.unserved) || Object.entries(d.unserved).some(([kind, why]) => !UNSERVABLE.includes(kind) || typeof why !== "string" || why.trim() === ""))) problems.push(`unserved maps setting kinds (${UNSERVABLE.join(", ")}) to why, in words`);
 	if (!Array.isArray(d.network) || d.network.length === 0 || d.network.some((form) => form !== "none" && form !== "open" && form !== "allow")) problems.push("network is not a list of the network forms its computers make (none, open, allow)");
+	if (d.archilNetwork !== undefined) {
+		const takesArchil = (Array.isArray(d.mounts) && d.mounts.includes("archil")) || typeof d.mountsWith?.archil === "string";
+		if (!Array.isArray(d.archilNetwork) || d.archilNetwork.some((form) => !Array.isArray(d.network) || !d.network.includes(form))) problems.push("archilNetwork is a list of network forms among network's");
+		else if (!takesArchil) problems.push("archilNetwork is an Archil mount's: neither mounts nor mountsWith names archil");
+	}
 	if (!Array.isArray(d.capabilities) || d.capabilities.length === 0) problems.push("capabilities is not a list of one configuration or more");
 	else if (d.capabilities.some((one) => typeof one?.kind !== "string" || !Array.isArray(one.groups))) problems.push("each configuration is a machine kind and its groups");
 	else {

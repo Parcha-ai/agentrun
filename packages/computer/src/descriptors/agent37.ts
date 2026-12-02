@@ -26,8 +26,9 @@ export const AGENT37 = defineProvider({
 	// deny-all. Open and a list: the instance is made allow-all, and its programs' one way out is init's egress proxy,
 	// which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts). An Archil mount takes
 	// open or a list: the instance is allow-all or deny-all, so under none nothing would hold the mount's root steps to
-	// Archil alone (HostedProvider.check refuses it).
+	// Archil alone (HostedProvider.check refuses it, and a server gives a run under none a synced folder instead).
 	network: ["none", "open", "allow"],
+	archilNetwork: ["open", "allow"],
 	// Each configuration built by its own create() options: kind linux is the provider's default.
 	capabilities: [SANDBOX, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
 	// No default image: every computer starts from the box template its prepareImage() registers (agentrun-box-<hash>).

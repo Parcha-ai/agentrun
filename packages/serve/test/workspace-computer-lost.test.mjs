@@ -165,7 +165,8 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved } = 
     kinds: KINDS,
     sealKey,
     providers: { [vendor]: () => provider },
-    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+    // Open: under none Agent37, E2B and Modal take the run's folder synced, not mounted from Archil.
+    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "open" }),
     workspace: synced ? archilWorkspace(synced, SYNCED) : workspace,
     check: { readBackOf, epoch },
     revokeMount: async () => void (record.revoked += 1),

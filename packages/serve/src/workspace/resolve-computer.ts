@@ -172,6 +172,12 @@ export type ClaimSide = {
   /** Its daemon's answer (docker-daemon.ts), asked when a launch on such a provider fails: none answering is refused in
    *  the one wording a run's start and Settings → Computers say (noDockerWords). Absent: the launch's own words. */
   daemon?(provider: string): Promise<DockerDaemon>;
+  /** The network form a computer of `kind` on `entry`'s `configuration` is made with under the claim's run (its launch's
+   *  network, else its box_allow, within what the provider makes: computer-deps.ts networkOf), or undefined where it is
+   *  not known yet or the spec is refused (its launch refuses it in its own words). The run's folder is picked by it
+   *  (folderKindOf): under a form an Archil mount does not take on the provider, a synced folder. Absent: not known (a
+   *  readiness check, Settings → Computers), and the folder is picked as for any network. */
+  networkOf?(entry: ProviderEntry, kind: ComputerSettingKind, configuration: KindCapabilities): RunNetworkForm | undefined;
   /** `configuration`: the provider's configuration the setting selected; its options go to the provider with the keys,
    *  and its image, when it names one, is the computer's. `gpu`: a sandbox's GPUs, held to that configuration.
    *  `persistent`: the agent's own computer, which that configuration keeps (and which mounts no run's folder). */
@@ -183,6 +189,9 @@ export type ClaimSide = {
    *  and a new one in place of it, once its provider loses it, holds the same. Never throws. Absent: always a launch. */
   reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number }) | undefined>;
 };
+
+/** A computer's network form: none, the vendor's own network (open), or init's egress proxy held to a list (allow). */
+export type RunNetworkForm = "none" | "open" | "allow";
 
 /** A narrow port of the kernel's hands a computer fills: files, exec and processes where the folder is mounted; a
  *  desktop's screen and input; a phone; a browser. */
@@ -209,6 +218,8 @@ type HereFields = {
   readonly mounts: readonly string[];
   readonly unmounted?: Readonly<Partial<Record<string, string>>>;
   readonly mountsWith?: Readonly<Partial<Record<string, string>>>;
+  /** The network forms an Archil mount takes on its computers, where fewer than its network's (its descriptor's). */
+  readonly archilNetwork?: readonly string[];
   readonly imageEnv?: string;
   readonly prepareImage?: boolean;
   /** Its descriptor's imageEnv has a value here: the operator names the image every computer of it starts from. */
@@ -273,16 +284,26 @@ const selectingImage = (entry: HereFields, image: string | undefined): string | 
 /** The operator's image here (namedImage), as a list of none or one. */
 const namedImages = (entry: HereFields): string[] => (entry.namedImage === undefined ? [] : [entry.namedImage]);
 
+/** Whether an Archil mount on `entry` takes the run's computer network `network`: it is among the forms its descriptor
+ *  says an Archil mount takes (archilNetwork), or the descriptor says none (every form), or the network is not known. */
+export const archilTakes = (entry: Pick<HereFields, "archilNetwork">, network: RunNetworkForm | undefined): boolean =>
+  network === undefined || entry.archilNetwork === undefined || entry.archilNetwork.includes(network);
+
 /** The kind of the run's folder a sandbox or a desktop of `entry` with files and exec holds in `mode`, or undefined for
- *  none. Mode 1: a bind of this machine. Mode 2: an Archil mount where the provider takes one and Archil's image is here
- *  (archilImageHere), else a synced folder where it takes one (the runner keeps the folder on the disk: no Archil image
- *  or client is needed in the computer). `gpuMounts`: what its GPU computers take, where the setting asks for GPUs: a
- *  kind they leave out is not picked, unless they leave out every one, and then the kind with no GPU is (so the GPU's
- *  refusal says why). Settings (computers.ts) and the claim read this one rule. */
-export function folderKindOf(entry: HereFields, mode: 1 | 2, gpuMounts?: readonly string[]): MountKind | undefined {
+ *  none. Mode 1: a bind of this machine. Mode 2: an Archil mount where the provider takes one, Archil's image is here
+ *  (archilImageHere) and the mount takes the run's computer network (`network`, archilTakes), else a synced folder where
+ *  it takes one (the runner keeps the folder on the disk and pushes it in: no Archil image or client is needed in the
+ *  computer, and its machine reaches nothing for it). Under none, an Archil computer's machine would reach Archil over
+ *  its own network, which Agent37, E2B and Modal can't hold to Archil alone, so a run under none on them is given a
+ *  synced folder and its vendor's network stays closed; Daytona's, with its relay, mounts Archil through it.
+ *  `gpuMounts`: what its GPU computers take, where the setting asks for GPUs: a kind they leave out is not picked, unless
+ *  they leave out every one, and then the kind with no GPU is (so the GPU's refusal says why). `network`: undefined where
+ *  it is not known (Settings), and the folder is picked as for any network. Settings (computers.ts) and the claim read
+ *  this one rule. */
+export function folderKindOf(entry: HereFields, mode: 1 | 2, gpuMounts?: readonly string[], network?: RunNetworkForm): MountKind | undefined {
   const pick = (takes: (kind: MountKind) => boolean): MountKind | undefined => {
     if (mode === 1) return takes("bind") ? "bind" : undefined;
-    if (takes("archil") && archilImageHere(entry)) return "archil";
+    if (takes("archil") && archilImageHere(entry) && archilTakes(entry, network)) return "archil";
     return takes("sync") ? "sync" : undefined;
   };
   const taken = (kind: MountKind) => entry.mounts.includes(kind);
@@ -399,14 +420,14 @@ export function shellPlaceOf(mounts: boolean, mode: 1 | 2, noExec: string | unde
 
 /** The kind of the run's folder a computer of `kind` on `entry` holds in `mode` (folderKindOf), or undefined for none:
  *  the kind has files and exec (a configuration of the provider that serves the kind offers both) and the provider takes
- *  the mode's folder. A phone and a browser never do. `gpuMounts`: folderKindOf's. */
-function folderOf(kind: ComputerSettingKind, entry: ProviderEntry, serving: readonly KindCapabilities[], mode: 1 | 2, gpuMounts?: readonly string[]): MountKind | undefined {
+ *  the mode's folder. A phone and a browser never do. `gpuMounts`, `network`: folderKindOf's. */
+function folderOf(kind: ComputerSettingKind, entry: ProviderEntry, serving: readonly KindCapabilities[], mode: 1 | 2, gpuMounts?: readonly string[], network?: RunNetworkForm): MountKind | undefined {
   const shell = serving.some((one) => one.groups.includes("files") && one.groups.includes("exec"));
   if (!((kind === "sandbox" || kind === "desktop") && shell)) return undefined;
   // Configurations made on dial by their own options take no Archil mount either (mountsOf), as entryHere's settings'
   // dial. `entry` holds its keyed mounts already: no key is read again.
   const dialed = serving.every((one) => dials(entry, one.options ?? {}));
-  return folderKindOf(dialed ? { ...entry, ...mountsOf(entry, () => false, true) } : entry, mode, gpuMounts);
+  return folderKindOf(dialed ? { ...entry, ...mountsOf(entry, () => false, true) } : entry, mode, gpuMounts, network);
 }
 
 /** The configurations of `entry` that serve `kind`. */
@@ -424,18 +445,19 @@ function selectedFor(setting: ComputerSetting, registry: Pick<KindRegistry, "SET
 }
 
 /** The kind of the run's folder a computer of `setting` on `entry`'s `configuration` holds in `mode` (folderOf), or
- *  undefined for none: of the kinds its GPU computers take, where a sandbox's setting asks for GPUs. By what the
- *  computer is, whatever its agent may run there (`exec`): the mount is serve's own calls. resolveComputer's folder, and
- *  runFolderOf's. */
-const settingFolderOf = (setting: ComputerSetting, kind: ComputerSettingKind, entry: ProviderEntry, configuration: KindCapabilities, mode: 1 | 2): MountKind | undefined =>
-  folderOf(kind, entry, [configuration], mode, kind === "sandbox" && setting.gpu ? configuration.gpu?.mounts : undefined);
+ *  undefined for none: of the kinds its GPU computers take, where a sandbox's setting asks for GPUs, under the run's
+ *  computer network where it is known (`network`, folderKindOf). By what the computer is, whatever its agent may run
+ *  there (`exec`): the mount is serve's own calls. resolveComputer's folder, and runFolderOf's. */
+const settingFolderOf = (setting: ComputerSetting, kind: ComputerSettingKind, entry: ProviderEntry, configuration: KindCapabilities, mode: 1 | 2, network?: RunNetworkForm): MountKind | undefined =>
+  folderOf(kind, entry, [configuration], mode, kind === "sandbox" && setting.gpu ? configuration.gpu?.mounts : undefined, network);
 
 /** The kind of the run's folder a run of an agent with computer `setting` holds in `mode`, read off the setting and the
  *  kind registry before anything starts (selectedFor, settingFolderOf): a bind, an Archil mount or a synced folder, or
- *  undefined for none (kind none, a computer that holds no folder, or a setting the claim refuses). */
-export function runFolderOf(setting: ComputerSetting, mode: 1 | 2, registry: Pick<KindRegistry, "SETTING_KINDS" | "servingRefusals" | "PROVIDERS">): MountKind | undefined {
+ *  undefined for none (kind none, a computer that holds no folder, or a setting the claim refuses). `network`: the run's
+ *  computer network where it is known (folderKindOf: under none, a synced folder where an Archil mount takes no none). */
+export function runFolderOf(setting: ComputerSetting, mode: 1 | 2, registry: Pick<KindRegistry, "SETTING_KINDS" | "servingRefusals" | "PROVIDERS">, network?: RunNetworkForm): MountKind | undefined {
   const selected = selectedFor(setting, registry);
-  return selected && settingFolderOf(setting, selected.kind, selected.entry, selected.configuration, mode);
+  return selected && settingFolderOf(setting, selected.kind, selected.entry, selected.configuration, mode, mode === 2 ? network : undefined);
 }
 
 /**
@@ -542,12 +564,17 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   // (of the kinds its GPU computers take, where the setting asks for GPUs), whatever its agent may run there: a desktop
   // whose agent has exec off holds it too, so what it writes at /workspace is in the run's files.
   const gpu = kind === "sandbox" && setting.gpu ? setting.gpu : undefined;
-  const folder = settingFolderOf(setting, kind, entry, configuration, mode);
+  // Under the run's computer network, where the claim knows it: a form an Archil mount does not take on the provider
+  // (none on Agent37, E2B, Modal) gives a synced folder in place of Archil, and the refusal below only where it takes none.
+  const network = mode === 2 ? side.networkOf?.(entry, kind, configuration) : undefined;
+  const folder = settingFolderOf(setting, kind, entry, configuration, mode, network);
   const mounts = folder !== undefined;
   if (kind === "sandbox" && folder === undefined) {
     if (mode === 1) return { refused: `Mode 1 runs a sandbox only on Docker: ${aLabel(entry.label)} sandbox can't reach the run's folder on this machine. Pick Docker for this agent's computer in ${SETTINGS}, or another kind of computer.` };
     if (entry.mounts.includes("bind")) return { refused: `Mode 2 keeps workspaces on Archil; a local Docker computer can't mount them. Pick a remote sandbox for this agent's computer in ${SETTINGS}, or no computer.` };
-    const why = [entry.unmounted?.archil, entry.unmounted?.sync].filter((one) => one !== undefined).join("; ");
+    // An Archil mount it would take under another network: said first, with the network this run is given.
+    const unheld = entry.mounts.includes("archil") && !archilTakes(entry, network) ? `its Archil mount needs the machine's own network, and this run is given computer network ${JSON.stringify(network)}` : undefined;
+    const why = [unheld, entry.unmounted?.archil, entry.unmounted?.sync].filter((one) => one !== undefined).join("; ");
     return { refused: `${aLabel(entry.label, true)} sandbox can't hold the run's folder from Archil${why ? ` (${why})` : ""}: pick another sandbox for this agent's computer in ${SETTINGS}.` };
   }
 

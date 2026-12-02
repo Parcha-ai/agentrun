@@ -76,7 +76,9 @@ function sandboxOverArchil(disk, scratch, mounts, computer, providerAttach) {
   // The claim's own read-back check, under its epoch, as the runner's composer gives it.
   return (launch, store, given) => (epoch = launch.epoch, computerForClaim(launch, store, {
     ...given, kinds: KINDS, providers: { e2b: () => provider },
-    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+    // Open: E2B mounts Archil over the sandbox's own network, so under none the run's folder would be synced instead
+    // (computer-none-synced-folder.test.mjs).
+    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "open" }),
     check: { readBackOf, epoch: launch.epoch },
   }));
 }
