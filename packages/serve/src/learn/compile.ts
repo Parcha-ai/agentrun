@@ -631,7 +631,9 @@ export function readCompile(answer: string, ask: CompileAsk): CompileRead {
 /** What the checks made of one draft (runner/learning-end.ts checkDraftOf): why it is refused, each in the checks' words
  *  (empty when it passed), and, when it passed, what is committed (`kept`) and its workflow.json's digest
  *  (runner/workflow-first.ts workflowDigest's, so a run serving it records the same). */
-export type DraftChecked<K> = { readonly errors: readonly string[]; readonly problems?: readonly Problem[]; readonly kept?: K; readonly digest?: string };
+/** One draft through the checks: its errors (and the problems behind them), else what they kept and its digest. `final`:
+ *  a refusal no attempt answers (the host's, learning-judge.ts), so the turn asks the model no more. */
+export type DraftChecked<K> = { readonly errors: readonly string[]; readonly problems?: readonly Problem[]; readonly kept?: K; readonly digest?: string; readonly final?: true };
 
 /** The errors one attempt keeps: at most ERRORS_MAX, each cut to ERROR_MAX characters. */
 const keptErrors = (errors: readonly string[]): string[] => errors.slice(0, ERRORS_MAX).map((error) => error.slice(0, ERROR_MAX));
@@ -642,7 +644,7 @@ const keptProblems = (problems: readonly Problem[]): Problem[] => problems.slice
 export const UNNAMED = "(unnamed)";
 
 /** The compile turn, start to end: ask, read, check (`check` over the one draft the answer gives), and on a refusal ask
- *  again with the errors, at most 1 + COMPILE_RETRIES times and within `deadlineMs`. What it ends with: `kept`, what the
+ *  again with the errors (never after a `final` one), at most 1 + COMPILE_RETRIES times and within `deadlineMs`. What it ends with: `kept`, what the
  *  checks kept of the draft that passed; else none, with every attempt, and `drafted` when an attempt answered (its
  *  drafts failed their checks: the compile's attempt, DRAFT_FAILED; a turn that never answered is none). */
 export async function compileTurn<K>(input: {
@@ -679,6 +681,7 @@ export async function compileTurn<K>(input: {
     answered = true;
     const read = readCompile(said.answer, input.compile);
     let errors: string[];
+    let final = false;
     if (!read.ok) errors = [read.error];
     else {
       name = read.name;
@@ -690,8 +693,11 @@ export async function compileTurn<K>(input: {
       }
       if (checked && !errors.length) errors = ["the draft is the very text the folder holds already"];
       else if (checked?.problems?.length) problemsOf.set(attempts.length, keptProblems(checked.problems));
+      final = checked?.final === true && errors.length > 0;
     }
     attempts.push({ ok: false, errors });
+    // A refusal no rewrite answers ends the turn: the model is never asked to write around it.
+    if (final) break;
     const again = compileAgain(errors, attempt + 1);
     // Native/managed sessions retain the earlier turn. SDK booked requests are independent: every retry must carry
     // the same bounded contract/catalog and only its immediately preceding, redacted failed answer as data.

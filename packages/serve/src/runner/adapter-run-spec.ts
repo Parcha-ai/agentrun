@@ -526,7 +526,7 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   const askedOne = (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], asks: NonNullable<ToolEntry["asks"]>, made: ToolHost, ran: Ran, approved: GateOptions["approved"]): Promise<string | undefined> => {
     const turn = (asking.get(call.tool) ?? Promise.resolve()).then(async () => {
       const because = await asks((call.args ?? {}) as Record<string, unknown>, { host: made, ran: counted(ran), made: madeWith(ran) });
-      if (call.callId && (because === undefined || (await approved?.(call.callId)))) reserved.set(call.tool, (reserved.get(call.tool) ?? new Map()).set(call.callId, call.args));
+      if (call.callId && (because === undefined || (await approved?.(call.callId, true)))) reserved.set(call.tool, (reserved.get(call.tool) ?? new Map()).set(call.callId, call.args));
       return because;
     });
     asking.set(call.tool, turn.catch(() => undefined));
@@ -589,7 +589,9 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
     let answer = await rest();
     if (denies(answer)) return answer;
     if (because !== undefined) answer = typeof answer === "object" && "ask" in answer ? { ask: answer.ask, because: answer.because === undefined ? because : `${because}; ${answer.because}` } : { ask: {}, because };
-    const runsNow = answer === "allow" || (call.callId !== undefined && (await options.approved?.(call.callId)) === true);
+    // An ask with a reason (the quota's, or its tool's own) runs on the call's own approval alone (`reasoned`).
+    const reasoned = typeof answer === "object" && "ask" in answer && answer.because !== undefined;
+    const runsNow = answer === "allow" || (call.callId !== undefined && (await options.approved?.(call.callId, reasoned)) === true);
     if (call.callId && runsNow) for (const i of counted) quotaHeld.set(i, (quotaHeld.get(i) ?? new Set()).add(call.callId));
     return answer;
   });

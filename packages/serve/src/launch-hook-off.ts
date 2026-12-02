@@ -18,6 +18,10 @@ export const HOOK_DECISIONS: readonly { readonly id: string; readonly without: s
     id: "workspace_scans",
     without: "a workspace's repository scan starts its run on this server, never through the host",
   },
+  {
+    id: "learning",
+    without: "no correction or workflow draft an agent learns is judged by the host, so none of it is kept",
+  },
 ];
 
 /** The start line's event. */
