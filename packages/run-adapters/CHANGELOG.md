@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.105 (2026-12-02)
+
+- A built-in `fal` tool makes one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, the way the run's model requests go: the server holds no fal key and sends none. An agent lists the models it may use and the price of one job of each in its own tool settings, `definition.tool_settings.fal.models`; a model not listed is refused unsent, and each id reaches its own route alone. The tool submits, waits up to 10 minutes, and saves each output under `media/` through `web_save`'s guard; a longer job answers its `request_id`, which a later call collects at no new charge. The run's cap holds the job's price before it is sent, and the job is booked once on fal's `tools` line marked `on_model_key` (new on GET /runs/{run_id}/usage), which `cost.tools_usd` leaves out because the gateway bills the key for it. A run with no model key of its own makes no job. <!-- changes/fal-model-gateway.md -->
+
+## 0.1.0-beta.95 (2026-12-02)
+
+- A built-in `agy` harness runs Antigravity's CLI (1.5.14, pinned) on Gemini models of the server's model gateway, Gemini 4 Neon by default. Its owner installs it with `agentrun harness install agy`. Each agy process gets a Gemini model proxy of its own, which books every request against the run's cap. The proxy offers the model AgentRun's tools alone, never agy's own (with none left, function calling is off), and refuses hosted tools, provider-fetched parts and cached contexts. The recipe refuses agy's own tools, starts it in a fresh folder, turns its update check off and sends its other traffic to a dead proxy. agy is off on a server that serves others until `AGENTRUN_SERVE_HARNESSES` names it. <!-- changes/agy-gemini-gateway.md -->
+  - The kernel's model proxy matches a route whose path holds a colon (Gemini's `models/<model>:generateContent`), and a route may forward to another upstream path (`ProxyRoute.upstreamPath`).
+
+## 0.1.0-beta.94 (2026-12-02)
+
+- The model proxy's peer check no longer refuses the session's own process when a scan lands while a child it just started is in the middle of its exec. The kernel gives the child its new program before it closes the child's close-on-exec descriptors, so for that moment the child looks exec'd and still holds a copy of the connection. The check now looks again, as it does for a child between fork and exec, while such a child shows only that state: its command line not laid out yet (`/proc/<pid>/cmdline` reads empty), every copy of the socket it holds close-on-exec, and the proxy's own user namespace. A child that has exec'd and kept the socket is still refused at once, even one that marks its copy close-on-exec again. <!-- changes/peer-check-exec-window.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - The model proxy's peer check no longer refuses the session's own process when a scan lands while a child it just started still holds a copy of its connection, between fork and exec. While every holder that is no pin is a pin's own child that has not exec'd yet (it runs the pin's own program, the same executable and command line), the check looks again, a little later each time, for about a second; a child that still holds the socket then (a fork that keeps it) is refused as before, and any other holder, a child that has exec'd included, is refused at once. A refusal's `model_proxy.peer` line says how many times it looked again (`rescans`). <!-- changes/peer-check-fork-window.md -->
