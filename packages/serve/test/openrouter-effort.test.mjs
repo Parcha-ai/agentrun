@@ -56,7 +56,7 @@ async function turn(t, adapter, level) {
 }
 
 test("pi on OpenRouter alone: its default's request carries OpenRouter's reasoning effort at each level, to /api/v1/chat/completions with the key as a bearer token", { timeout: 60_000 }, async (t) => {
-  const { models, model } = await runModels(ONLY, undefined);
+  const { models, model } = await runModels(ONLY, undefined, ["default"], "pi");
   assert.equal(`${model.provider}/${model.modelId}`, "openrouter/particle-ai/particle-1");
   const full = models.getModel(model.provider, model.modelId);
   const provider = models.getProvider(model.provider);

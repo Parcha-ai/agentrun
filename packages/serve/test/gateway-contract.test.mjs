@@ -224,7 +224,7 @@ test("pi on OPENROUTER_API_KEY alone: its default model, on pi-ai's own openrout
   const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...pi } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "pi");
   assert.deepEqual(pi, { id: "pi", available: true, steer: true, default_model: PI_OR_DEFAULT, run_memory_mib: 128 });
   const { runModels } = await import("../dist/model.js");
-  const { models, model } = await runModels({ OPENROUTER_API_KEY: OR_KEY }, undefined);
+  const { models, model } = await runModels({ OPENROUTER_API_KEY: OR_KEY }, undefined, ["default"], "pi");
   assert.equal(`${model.provider}/${model.modelId}`, PI_OR_DEFAULT);
   assert.equal(model.provider, "openrouter", "pi-ai's own openrouter provider, not serve's gateway");
   const full = models.getModel(model.provider, model.modelId);

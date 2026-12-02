@@ -1202,8 +1202,8 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
  *  place. Through a gateway (AGENT_MODEL_BASE_URL), which never said it serves `prefer`, it is not used and a warning says
  *  so. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
  *  or AGENT_MODEL_STRONG, else the default of a model key it holds), unless that is a gateway's own id with no provider,
- *  which no definition can name: then no model, and the agent runs on the server's default (a warning when the tier's
- *  model is not that default). No model either when the package names none or the server has none. */
+ *  which no definition can name: then no model, and the agent runs on the server's default for `harness` (a warning when
+ *  the tier's model is not that default). No model either when the package names none or the server has none. */
 export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model"], harness: string): Promise<{ model?: string; warning?: string; refused?: { why: string; fix: string } }> {
   if (!model) return {};
   // Through a gateway, only the gateway knows what it serves: a preferred model it never named is not picked, and the
@@ -1220,7 +1220,7 @@ export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model
   // default, which is the gateway's model, and a tier model other than the default is said. The warning says the one
   // model the agent runs on, never the tier's when it is left out.
   const bare = Boolean(id && !MODEL_REF.test(id));
-  const runsOn = bare && id !== env.AGENT_MODEL ? `The ${model.tier} tier's model ${id} is this gateway's own id, which an agent's definition can't name, so the agent runs on this server's default model.`
+  const runsOn = bare && id !== hostModel(env, "default", harness) ? `The ${model.tier} tier's model ${id} is this gateway's own id, which an agent's definition can't name, so the agent runs on this server's default model.`
     : skipped ? (bare || !id ? "The agent runs on this server's default model." : `The agent runs on this server's model for the ${model.tier} tier.`)
     : undefined;
   const warning = [skipped, runsOn, skipped ? "overrides.model picks another the gateway serves." : undefined].filter(Boolean).join(" ");

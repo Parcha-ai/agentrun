@@ -2,6 +2,7 @@
 // sign-in state without reading or renewing a managed token. Only admission checks the actual credential; neither
 // sends a model request or treats a tool/decision key as a generative model credential.
 import { chooseModel, FAUX_ENV, hostModel, type ModelNeeds } from "./model.js";
+import { DEFAULT_HARNESS } from "./harness.js";
 import { harnessOf } from "./harness-table.js";
 import { HarnessUnavailable, modelWire, providerFor } from "./provider.js";
 import { nativeOf } from "./native/binding.js";
@@ -30,10 +31,13 @@ export async function learningModelOf(env: NodeJS.ProcessEnv, revision?: { kind:
     reason: "Uses the connected runtime's existing sign-in. Native corrections do not need a server model key; learned workflows are unavailable on this connection." };
   const notReady = (model: string | null, needs: ModelNeeds | null, reason: string): LearningModel => ({ location: "server", ready: false, model, needs, reason });
   if (revision && revision.kind !== "agentic") return notReady(null, null, "Workflow definitions do not create new learning.");
-  const configured = body.model ?? hostModel(env, "default", body.harness) ?? null;
+  // A managed agent compiles in its own harness session, on its harness's default (pi's where it names none); an SDK
+  // agent's compile, and the default route with no agent yet, on the server's own default (hostModel, no harness).
+  const harness = revision && !body.sdk ? (body.harness ?? DEFAULT_HARNESS) : body.harness;
+  const configured = body.model ?? hostModel(env, "default", harness) ?? null;
   try {
-    const entry = harnessOf(env, body.harness);
-    const choice = entry?.onWire(env) ? await entry.model(env, body.model, true) : await chooseModel(env, body.model, "default", body.harness);
+    const entry = harnessOf(env, harness);
+    const choice = entry?.onWire(env) ? await entry.model(env, body.model, true) : await chooseModel(env, body.model, "default", harness);
     if (!choice) return notReady(configured, "model", "Choose a server model supported by this agent's harness in Settings → API Keys.");
     if ("why" in choice) return notReady(configured, choice.needs ?? (choice.host ? "key" : "model"), choice.why.replaceAll("Settings → Model keys", "Settings → API Keys"));
     if (!choice.model) return notReady(configured, "model", "Configure a server model in Settings → API Keys before enabling learning.");

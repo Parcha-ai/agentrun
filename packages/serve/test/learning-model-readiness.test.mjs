@@ -36,7 +36,7 @@ test('learning requires credentials for its selected model, not any saved API ke
   assert.match(wrongWire.reason, /Anthropic models/);
   const router = await learningModelOf({ OPENROUTER_API_KEY: 'fake-test-key' }, sdk());
   assert.equal(router.ready, true);
-  assert.equal(router.model, 'openrouter/particle-ai/particle-1');
+  assert.equal(router.model, 'openrouter/openai/gpt-6.1-terra');
 });
 
 test('gateway key and model are both required for background compilation', async () => {

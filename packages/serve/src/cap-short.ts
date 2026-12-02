@@ -8,7 +8,7 @@
 import { o200kModel, o200kTokens, type ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, requestFigures } from "@parcha/agentrun-kernel/kernel/cap";
 import { harnessOf } from "./harness-table.js";
-import { thinkingLevel } from "./model.js";
+import { hostModel, thinkingLevel } from "./model.js";
 import { capBelowWarning, stepAndAnswerFor } from "./wrap-up.js";
 
 /** What the warning reads of an agent's definition: its model, its thinking level, its instructions. */
@@ -30,11 +30,12 @@ async function firstRequestOf(env: NodeJS.ProcessEnv, harness: string, revision:
     return { capModel, policy: facts.policy({ model: capModel.id, tools: [] }), reasoning: effortBody(capModel.api, level ? thinkingFor(facts, level) : undefined), baseTokens: facts.baseInputTokens ?? 0 };
   }
   // An entry with no adapter facts is pi's (harness-table.ts): it runs in the run's process on its route, and its first
-  // request's reasoning settings are the ones pi-ai builds for its session's model at that level.
+  // request's reasoning settings are the ones pi-ai builds for its session's model at that level. An agent that names no
+  // model runs on its harness's default (hostModel), never the server's own: a key's `agentModel` (Particle-1) on pi.
   const { routeOf } = await import("./runner/model-route.js");
   const { capModelOf, PI_WIRES } = await import("./runner/adapter-run-spec.js");
   const { PI_BASE_INPUT_TOKENS, piReasoningOf, policyFor } = await import("./runner/adapters/pi.js");
-  const route = await routeOf(revision.model, env, "default", PI_WIRES);
+  const route = await routeOf(revision.model ?? hostModel(env, "default", harness), env, "default", PI_WIRES);
   return { capModel: capModelOf(route), policy: await policyFor(route.provider, route.model, []), reasoning: await piReasoningOf(route, level), baseTokens: PI_BASE_INPUT_TOKENS };
 }
 

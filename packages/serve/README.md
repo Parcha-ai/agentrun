@@ -1590,12 +1590,14 @@ connection is tested, and no run's process gets them, in its environment or on i
 
 An agentic revision names its model as `provider/model-id` (`"model"` in its definition), or names none and runs on
 this host's default, `AGENT_MODEL`. With no `AGENT_MODEL`, a model provider's key, the server's own or saved as a
-[tool key](#tool-keys), gives the default. pi's is Particle-1 wherever a key here reaches it: `particle/particle-1`
-with `PARTICLE_API_KEY`, else `openrouter/particle-ai/particle-1` with `OPENROUTER_API_KEY`, whatever other key is
-set; else `anthropic/claude-sonnet-5-5` with `ANTHROPIC_API_KEY`, then `openai/gpt-6.1-terra` with `OPENAI_API_KEY`.
-Every other harness takes the first of: `anthropic/claude-sonnet-5-5` with `ANTHROPIC_API_KEY`,
-`openai/gpt-6.1-terra` with `OPENAI_API_KEY`, then its model on `OPENROUTER_API_KEY` ([Harnesses](#harnesses)). A workflow's
-model nodes run on pi, so they take pi's. With none of those, pi's default is the first model of this
+[tool key](#tool-keys), gives the default, the first of: `anthropic/claude-sonnet-5-5` with `ANTHROPIC_API_KEY`,
+`openai/gpt-6.1-terra` with `OPENAI_API_KEY`, `particle/particle-1` with `PARTICLE_API_KEY`, then
+`openrouter/openai/gpt-6.1-terra` with `OPENROUTER_API_KEY`; every other harness takes the first of those keys it runs
+on ([Harnesses](#harnesses)). An agent on pi takes Particle-1 first wherever a key here reaches it:
+`particle/particle-1` with `PARTICLE_API_KEY`, else `openrouter/particle-ai/particle-1` with `OPENROUTER_API_KEY`,
+whatever other key is set. A workflow's model nodes and the server's own default (`models.default`, below) name no
+agent's harness and keep the order above. Behind a gateway (`AGENT_MODEL_BASE_URL`) no key moves pi's default:
+`AGENT_MODEL_PI` does (below). With none of those, pi's default is the first model of this
 machine's Ollama that calls tools ([below](#on-this-machines-ollama)), and so is claude-agent's and Goose's. Set `AGENT_MODEL` for another. Direct Particle runs on Pi;
 claude-agent takes the Anthropic one and codex the OpenAI one. A workflow revision names no model: each model node names a tier (`fast`, `default`
 or `strong`), and the host maps it, `fast` to `AGENT_MODEL_FAST` and `strong` to `AGENT_MODEL_STRONG`, each falling back
@@ -1620,7 +1622,10 @@ model with no price set that the catalog does not list in any form; null while `
   models `vendor/model`, and `AGENT_MODEL`, `AGENT_MODEL_FAST` and `AGENT_MODEL_STRONG` are sent as they are. Codex runs
   only the models its own catalog lists (OpenAI's): where `AGENT_MODEL` is a Claude model, `AGENT_MODEL_CODEX` names
   codex's own default, which a codex agent that names no model runs on (other harnesses keep `AGENT_MODEL`), sent as it
-  is and priced by `AGENT_MODEL_CODEX_PRICE`, else as `AGENT_MODEL` is. Unset, codex runs on `AGENT_MODEL`. For a
+  is and priced by `AGENT_MODEL_CODEX_PRICE`, else as `AGENT_MODEL` is. Unset, codex runs on `AGENT_MODEL`.
+  `AGENT_MODEL_PI` does the same for an agent on pi (`AGENT_MODEL_PI=particle-1` gives pi agents Particle-1 while
+  every other harness, a workflow's model nodes and `models.default` keep `AGENT_MODEL`), priced by
+  `AGENT_MODEL_PI_PRICE`, else as `AGENT_MODEL` is. For a
   gateway that wants the id alone, `AGENT_MODEL_GATEWAY_IDS=bare` sends a revision's model without its provider. `AGENT_MODEL_API_KEY` is its key when it needs one. `AGENT_MODEL_PRICE` is `input,output,cacheRead[,cacheWrite]`
   in USD per million tokens, so a run's cost estimate has a price; `AGENT_MODEL_FAST_PRICE` and `AGENT_MODEL_STRONG_PRICE`
   price their tier's model, and default to it. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
@@ -1848,8 +1853,9 @@ unchanged either way, so a reader that shows a cost reads it there.
 ### Direct Particle-1
 
 Save a Particle key in **Settings → Model keys → Particle**: with no `AGENT_MODEL`, `particle/particle-1` is then the
-**Pi** harness's default, and every workflow tier's that names no model of its own, whatever other key is set.
-Alternatively supply `PARTICLE_API_KEY` where AgentRun starts. Get an inference-enabled key from [Particle's platform](https://platform.particle.ai/).
+default of an agent on the **Pi** harness that names no model, whatever other key is set ([Models](#models)). A
+workflow's tiers take it with no earlier key, or with `AGENT_MODEL=particle/particle-1` (or `AGENT_MODEL_FAST` /
+`AGENT_MODEL_STRONG`). Alternatively supply `PARTICLE_API_KEY` where AgentRun starts. Get an inference-enabled key from [Particle's platform](https://platform.particle.ai/).
 The key uses the existing sealed storage and provider-scoped handover; it is not placed in run environments. Saving
 it checks `GET /v1/models`, which performs no generation. No OpenRouter key is required.
 
@@ -4714,9 +4720,10 @@ to serve's gateway (`AGENT_MODEL_BASE_URL`), else OpenAI with `OPENAI_API_KEY`. 
 `OPENROUTER_API_KEY` is set, runs through OpenRouter (`https://openrouter.ai/api`, the key as a bearer token):
 claude-agent on its Messages endpoint, with Anthropic's own id on the wire (OpenRouter takes it: its Claude Code guide
 says its "Anthropic Skin … handles model mapping") and the run priced by OpenRouter's catalog entry; codex and opencode on its Responses API, with the model's whole id (`openai/gpt-6.1-terra`). On that key alone the defaults are
-`openrouter/particle-ai/particle-1` for pi (pi-ai's OpenRouter provider, on the bearer route), `anthropic/claude-sonnet-5.5` for
+`openrouter/openai/gpt-6.1-terra` for a workflow and the server's own default (pi-ai's OpenRouter provider, on the bearer
+route), `openrouter/particle-ai/particle-1` for an agent on pi, `anthropic/claude-sonnet-5.5` for
 claude-agent and `openai/gpt-6.1-terra` for codex and opencode; a direct provider's key gives the default for its harnesses where it is
-set, but on pi, OpenRouter's Particle-1 stays the default beside Anthropic's or OpenAI's key, and only Particle's own key
+set, but an agent on pi keeps OpenRouter's Particle-1 beside Anthropic's or OpenAI's key, and only Particle's own key
 takes its place ([Models](#models)). A model named `openrouter/<vendor>/<model>` (pi's name for it) goes through OpenRouter on every harness. An endpoint
 the host names never gets OpenRouter's key: `ANTHROPIC_BASE_URL` without `ANTHROPIC_API_KEY` is refused. A model with more
 than one segment after its provider (`anthropic/anthropic/claude-sonnet-5.5`) is refused, naming the form to use. A provider

@@ -27,12 +27,11 @@ const holdsNone = (bytes, forms, where) => { for (const form of forms) assert.ok
 const filesUnder = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? filesUnder(join(dir, entry.name)) : entry.isFile() ? [join(dir, entry.name)] : []));
 const keyed = (...ids) => Object.fromEntries(MODEL_KEYS.filter((row) => ids.includes(row.id)).map((row) => [row.field, made()]));
 
-test("with no AGENT_MODEL a provider's key gives the default: anthropic, then openai, then openrouter, but pi's is Particle-1 on OpenRouter's key; a harness takes only a key it runs on; AGENT_MODEL wins", () => {
+test("with no AGENT_MODEL a provider's key gives the default: anthropic, then openai, then openrouter; a harness takes only a key it runs on; AGENT_MODEL wins", () => {
   assert.equal(hostModel({}), undefined);
-  assert.equal(hostModel(keyed("anthropic", "openai")), "anthropic/claude-sonnet-5-5");
-  assert.equal(hostModel(keyed("anthropic", "openai", "openrouter")), "openrouter/particle-ai/particle-1", "pi's Particle-1 wins beside a direct key (pi-particle-default.test.mjs)");
-  assert.equal(hostModel(keyed("openai")), "openai/gpt-6.1-terra");
-  assert.equal(hostModel(keyed("openrouter")), "openrouter/particle-ai/particle-1", "pi's on OpenRouter: on its bearer route (model.ts)");
+  assert.equal(hostModel(keyed("anthropic", "openai", "openrouter")), "anthropic/claude-sonnet-5-5");
+  assert.equal(hostModel(keyed("openai", "openrouter")), "openai/gpt-6.1-terra");
+  assert.equal(hostModel(keyed("openrouter")), "openrouter/openai/gpt-6.1-terra", "pi's on OpenRouter: on its bearer route (model.ts)");
   assert.equal(hostModel({ ...keyed("anthropic"), AGENT_MODEL: "openai/gpt-6-luna" }), "openai/gpt-6-luna", "the host's own default wins");
   assert.equal(hostModel(keyed("anthropic"), "fast"), "anthropic/claude-sonnet-5-5", "a tier with no model of its own takes the default");
   assert.equal(hostModel(keyed("anthropic", "openai"), "default", "codex"), "openai/gpt-6.1-terra", "codex runs OpenAI's models");

@@ -518,7 +518,7 @@ test("with no key and Ollama up, the default is the first Ollama model that call
   withEnv(t, { OPENROUTER_API_KEY: `not-a-secret-${"ollama-default"}` });
   const keyed = await serve(t, { faux: undefined });
   const withKey = (await keyed.api("GET", "/capabilities")).body;
-  assert.equal(withKey.models.default, "openrouter/particle-ai/particle-1", "a key's model wins over Ollama's");
+  assert.equal(withKey.models.default, "openrouter/openai/gpt-6.1-terra", "a key's model wins over Ollama's");
   assert.ok(withKey.harnesses.find((h) => h.id === "pi").models.includes(`ollama/${TOOLS}`), "Ollama's models stay pickable");
 });
 

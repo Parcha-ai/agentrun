@@ -28,9 +28,11 @@ export const RESERVED_HARNESS_IDS: readonly string[] = Object.freeze([
 export const PLAN_HARNESSES: readonly string[] = Object.freeze(["pi", "codex"] satisfies HarnessId[]);
 /** The variable that names a harness's own default, read like a tier's (model.ts harnessModelOf): before AGENT_MODEL for a
  *  revision of that harness that names no model, so a host whose default is one the harness's own catalog does not list
- *  (a gateway's Claude model, for codex) runs it on one it does. Its price is `<variable>_PRICE` (gatewayPrices). A fixed
+ *  (a gateway's Claude model, for codex) runs it on one it does, and a gateway's operator can give pi agents their own
+ *  (Particle-1) without moving every harness. Only an agent's harness reads it: a workflow's model nodes and the server's
+ *  own default (capabilities' `models`) name none. Its price is `<variable>_PRICE` (gatewayPrices). A fixed
  *  table: a variable named from a harness id could read AGENT_MODEL_API_KEY as a model. */
-export const HARNESS_MODEL_ENV: Readonly<Record<string, string>> = Object.freeze({ codex: "AGENT_MODEL_CODEX" } satisfies Partial<Record<HarnessId, string>>);
+export const HARNESS_MODEL_ENV: Readonly<Record<string, string>> = Object.freeze({ codex: "AGENT_MODEL_CODEX", pi: "AGENT_MODEL_PI" } satisfies Partial<Record<HarnessId, string>>);
 /** The vendor whose models a harness's own model catalog describes (codex's binary carries OpenAI's): a model pi-ai's
  *  catalog lists only under other vendors runs there on the harness's fallback metadata, which a save warns of
  *  (model.ts catalogMissOf). */

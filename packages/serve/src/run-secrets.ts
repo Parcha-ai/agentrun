@@ -9,7 +9,7 @@ import { providersNamed } from "./decisions.js";
 import { harnessOfBody } from "./harness.js";
 import { BUILTIN_OWN_KEYS, builtinOwns, harnessOf } from "./harness-table.js";
 import { RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
-import { GATEWAY_KEY_ENV, llmTiers, modelKeys, nodeTiers, PROVIDER_KEYS, type Tier, workflowNodes } from "./model.js";
+import { GATEWAY_KEY_ENV, hostModel, llmTiers, modelKeys, nodeTiers, PROVIDER_KEYS, type Tier, workflowNodes } from "./model.js";
 import { DECISION_KEYS, SECRET_NAMES } from "./secrets.js";
 import { TOOL_KEYS, unlocksTool } from "./tool-keys.js";
 import { workflowTools } from "./tools.js";
@@ -75,7 +75,7 @@ export function keysFor(needs: RunNeeds, env: NodeJS.ProcessEnv, rows: readonly 
   const unlocked = new Set(unlockedFields(needs.tools, rows));
   const scoped = scopedOf(rows);
   const entry = harnessOf(env, needs.harness);
-  const model = new Set(!entry || entry.facts ? harnessModelKeys(needs.harness, env, needs.model) : needs.tiers ? modelKeys(env, undefined, needs.tiers) : modelKeys(env, needs.model));
+  const model = new Set(!entry || entry.facts ? harnessModelKeys(needs.harness, env, needs.model) : needs.tiers ? modelKeys(env, undefined, needs.tiers) : modelKeys(env, needs.model ?? hostModel(env, "default", needs.harness)));
   // A built-in's own key (BUILTIN_OWN_KEYS) goes to the built-in that owns it alone, by the pair (builtinOwns): an entry of
   // any other id that names it in ownKeys (a module's, a test's) is never handed it, nor moves any key.
   return RUN_SECRETS.filter((name) => (!scoped.includes(name) || unlocked.has(name)) && (!MODEL_KEYS.includes(name) || model.has(name)) && (!BUILTIN_OWN_KEYS.includes(name) || builtinOwns(needs.harness, name)));
