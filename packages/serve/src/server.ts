@@ -77,11 +77,12 @@ import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
+import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
 import { answerStoreCall, type StoreCall } from "./import-proxy.js";
-import { inLearningQueue, LEARNING_LABEL, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
+import { inLearningQueue, SAID_MAX, secretsShown, type LearningMode, learningOf, learnsOf, RUN_LEARNING_USE, seedOf } from "./learning.js";
 import { askReplay, type ReplayAsk, ReplayRefused, replayView } from "./runner/promotion.js";
 import { agentLearning, changeWorkflow, correctionsView, correctionsWrite, learningLog, pendingCount, readLearnedFile, sendText, statusesOf, textBody, workflowAtDigest, workflowRevisions } from "./learning-routes.js";
 import type { DraftDecisions } from "./learn/workflow-draft.js";
@@ -117,7 +118,7 @@ import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
 import { createLister, listerTimesOf } from "./run-listing.js";
-import { HELD_WAITS } from "./runner/journal-kinds.js";
+import { heldWait, heldWaitRereadMsOf, type WaitSubscriber, Waits } from "./held-waits.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
 import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
@@ -132,6 +133,7 @@ import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-expo
 import { shareHost } from "./share-host.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelFilter, labelsIssues } from "./run-labels.js";
+import { toolQuotasIssues } from "./tool-quotas.js";
 import { listRuns as listRunsOverStore, readRun as readRunOverStore, runOfOrigin as runOfOriginOverStore } from "./store-reads/runs.js";
 import { observationOf } from "./factory-activity.js";
 import { factoryRunsPage } from "./factory-runs.js";
@@ -205,7 +207,7 @@ import { privateHostsRoute, saveServerOwn } from "./mcp-private-hosts.js";
 import { metaToolOf } from "./mcp-meta.js";
 import { type McpPin, mcpPinOf } from "./mcp-gateway.js";
 import { LOOPBACK, MCP_SETTINGS_PAGE, signInCookie, startedHere } from "./mcp-oauth.js";
-import { type RunNotice, WEBHOOK_EVENTS, WEBHOOK_FILE, waitMarkerOf, Webhooks } from "./webhooks.js";
+import { type RunNotice, WEBHOOK_EVENTS, WEBHOOK_FILE, Webhooks } from "./webhooks.js";
 import { SLACK_EVENTS, SlackPosts } from "./slack.js";
 import { appPermissionWarnings } from "./template-github-permissions.js";
 import { scopedShown, templateApplied, templateTriggerSecret, templateWebhookSecrets, triggerMade, triggerRotated, webhookRotated, webhookSaved, withTriggerSecret } from "./trigger-secrets-shown.js";
@@ -550,6 +552,11 @@ export type ServeOptions = {
   maxRuns?: number;
   /** Free disk under the data directory below which GET /v2/health fails (default 64 MiB, or AGENTRUN_MIN_FREE_MB). */
   minFreeBytes?: number;
+  /** For tests: what GET /v2/live reads (liveness.ts), on a test's clock and ticked by the test. Default: one of the
+   *  server's own, its bound AGENTRUN_LIVE_STALL_MS, started with the server and stopped with it. */
+  loopWatch?: LoopWatch;
+  /** For tests: how the server opens its store (store/open.ts openStore, the default), so a test can hand it a double. */
+  openStore?: typeof openStore;
   /** Where the log lines go (print.ts); none without it. AGENTRUN_LOG=quiet leaves out the request lines. */
   log?: (line: string) => void;
   /** The lines a person reads about a stop on this data root: this server's, as its close begins and runs' processes are
@@ -792,6 +799,7 @@ export const ROUTES: readonly Route[] = [
   // Answered here only with accounts off: with accounts on, the owner's routes answer it before any route (ownerRoute).
   { method: "GET", pattern: /^\/auth\/session$/, name: "getAuthSession" },
   { method: "GET", pattern: /^\/health$/, name: "getHealth" },
+  { method: "GET", pattern: /^\/live$/, name: "getLive" },
   { method: "POST", pattern: /^\/agents$/, name: "createAgent" },
   { method: "GET", pattern: /^\/agents$/, name: "listAgents" },
   { method: "GET", pattern: /^\/agents\/([^/]+)$/, name: "getAgent" },
@@ -1292,6 +1300,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      /** POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (toolquotas/1, tool-quotas.ts): an operator's
+       *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
+       *  read serves them with `used`. */
+      tool_quotas: true,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true` (replayonly/1): a read of the answer
@@ -1606,13 +1618,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     sayReplaced(`another server holds this data root: waiting up to ${Math.max(1, Math.ceil((until - Date.now()) / 1000))} s for the previous server to stop`);
   };
   const onSqlite = storeTarget(data).kind === "sqlite";
-  const store = await whileReplaced(() => openStore({
+  const store = await whileReplaced(() => (options.openStore ?? openStore)({
     dataDir: data, role: "server",
     warn: (message) => void process.stderr.write(`agentrun-serve: ${message}\n`),
     ...(options.onStoreLost ? { onOwnerLost: options.onStoreLost } : {}),
   }), (error) => onSqlite && error instanceof StoreOwned, replacedUntil, waitingForReplaced);
   let stopObservationRetention: () => Promise<void> = async () => undefined;
   stops.push(async () => { await stopObservationRetention(); await store.close(); });
+  // GET /v2/live's measure of the event loop (liveness.ts), started once this server answers requests: a start's own
+  // holds (loading, the store's open) are no stall of a server that serves.
+  const loopWatch = options.loopWatch ?? new LoopWatch({ stallMs: liveStallMsOf(process.env) });
+  // A start that fails stops it first, before the store closes, as every timer it set is.
+  stops.unshift(async () => loopWatch.stop());
   // The packages served: the bundled ones, read and checked before the start, and those imported here, which the store
   // keeps and are checked again as they load (template-import.ts). One that no longer checks is left out, said in the log.
   const registry = new TemplateRegistry(templates);
@@ -3194,6 +3211,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A Composio trigger's instance, and the project's subscription, are made and kept on Composio with its server's key.
     upstream: (kind) => (kind === "composio" ? composioTriggers : undefined),
     ...(options.launchHook ? { launchHook: options.launchHook } : {}),
+    // API-only, a firing with no hook to go to fails, never started on this server's keys (triggers.ts HOOKLESS).
+    ...(options.apiOnly === true ? { hostOnly: true } : {}),
   });
   const composioTriggers = new ComposioTriggers({
     control: options.composioControl ?? {},
@@ -4630,7 +4649,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A trigger is made only when its firings have somewhere to go: on an API-only server, a schedule or a feed with the
     // launch hook set (api-only.ts); under the run-keys setting, for an agent whose runs owe keys, only with the launch
     // hook, the one way a firing's run carries them (run-keys.ts). Each other is said, and stays listed, so a trigger the
-    // agent has by its name is left as it is, never removed. One left on still fires, so its skip says so and how to stop it.
+    // agent has by its name is left as it is, never removed. One left on still fires (on an API-only server with no hook, a
+    // firing that would start a run fails instead), so its skip says so and how to stop it.
     const hooked = options.launchHook !== undefined;
     const hostless = new Map(made.triggers.flatMap((trigger, i) => {
       const apiOnlySkip = options.apiOnly ? apiOnlyTriggerSkipped(pkg.name, trigger, hooked) : undefined;
@@ -4640,8 +4660,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // Under the run-keys setting the kept one's firings bring no keys. One that starts a run of this revision is refused
       // for the keys it owes, but the kept trigger's target is not checked here: a message_run trigger whose run is pinned
       // to an earlier revision that owes no keys still messages it, and that run may spend. So the warning promises no refusal.
+      // API-only with no hook, a kept one that starts runs stays on, but its firings fail here (triggers.ts HOOKLESS).
+      const startsRuns = isObject(keptOn?.target) && keptOn.target.kind === "start_run";
       const kept = apiOnlySkip
-        ? `is kept as it was, and still fires: PATCH /v2/triggers/${keptOn?.id} with {"enabled": false} turns it off`
+        ? !hooked && startsRuns
+          ? `is kept as it was and stays on, but each of its firings fails here, starting no run, until the launch hook is set: PATCH /v2/triggers/${keptOn?.id} with {"enabled": false} turns it off`
+          : `is kept as it was, and still fires: PATCH /v2/triggers/${keptOn?.id} with {"enabled": false} turns it off`
         : `is kept as it was and still fires until you turn it off (PATCH /v2/triggers/${keptOn?.id} with {"enabled": false}): a firing that would start a run of this revision is refused 409 for the keys it owes, but one aimed at a run of an earlier revision that owes none still reaches that run, which may spend`;
       return [[i, keptOn ? { ...skip, message: `${skip.message} The agent's trigger ${keptOn.id} of that name ${kept}.` } : skip] as const];
     }));
@@ -5244,7 +5268,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id"]);
+    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas"]);
     issues.push(...holdIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
@@ -5264,6 +5288,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (isObject(body.learning)) issues.push(...runLearningIssues(body.learning));
     else if (body.learning !== undefined && body.learning !== RUN_LEARNING_USE) issues.push({ field: "learning", reason: "not_an_option", message: `learning is "${RUN_LEARNING_USE}" (the run starts from what its agent learned and keeps nothing), an object { settings } (the run learns for its agent with these loop numbers, on its own model_key inside its own max_cost_usd), or absent (its agent's own)` });
     issues.push(...labelsIssues(body.labels));
+    issues.push(...toolQuotasIssues(body.tool_quotas));
     return issues;
   }
 
@@ -5811,6 +5836,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!matching.length) throw new ApiError("not_found", path.startsWith("/v2/") ? `no route /v2${path}: /v2 is in it twice. A path an answer gives (upload.url, a Location) starts at the server's root: send it to the server's address, not after the /v2 base.` : `no route ${path}`);
     const found = matching.find((r) => r.method === req.method || (req.method === "HEAD" && r.method === "GET"));
     if (!found) throw new ApiError("method_not_allowed", `${req.method} is not a method of ${path}`, {}, { allow: [...new Set(matching.map((r) => r.method))].join(", ") });
+    // Liveness, from memory alone (liveness.ts): first, before anything that may read the store.
+    if (found.name === "getLive") {
+      const live = loopWatch.answer();
+      return send(res, live.status === "ok" ? 200 : 503, live);
+    }
     // On API-only, a login route never gets here: the API-only gate refused it before routing.
     if (CLAUDE_LOGIN_ROUTES.has(found.name) && loginOff) throw new ApiError("not_found", claudeLoginRouteOff(found.name, loginOff));
     if (found.name === "getCapabilities") {
@@ -5907,7 +5937,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (found.name === "getHealth") {
       // The store this server opened (SQLite or Postgres), never a second open of the data directory's file.
       // Degraded (every runner here refused to claim) is 200: a platform's health check never restarts it over a setting.
-      const health = await healthOf(store, data, minFreeBytes, undefined, refusedNow);
+      // Its reads on the store's readiness connection where it has one (Postgres: Store.readiness), never behind the
+      // store's pool, which requests may hold whole while the server is busy.
+      const ready = store.readiness;
+      const health = await healthOf(ready ?? store, data, minFreeBytes, undefined, ready ? () => runnersRefused(ready.runners) : refusedNow);
       return send(res, health.status === "failing" ? 503 : 200, health);
     }
     // Approving a learned workflow held for its owner's OK (a step calls a tool with no price) takes the owner's
@@ -7993,6 +8026,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
   };
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
+  if (!options.loopWatch) loopWatch.start();
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {
     server.on("request", onRequest);
@@ -8087,64 +8121,45 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return !end.endedAt || toldEnds.get(id) === end.endedAt ? end : endNotice(id);
   };
   const toldEnds = new Map<string, string>();
-  /** Each waiting run's row as it was last read for its wait (its state, epoch and runner): a row that has not moved since
-   *  is not read again, and a new wait comes with a new claim, so a new epoch. */
-  const readWaits = new Map<string, string>();
-  /** When each held wait (a run waiting on its person with its claim held) was last read again. */
-  const heldReadAt = new Map<string, number>();
-  const HELD_WAIT_REREAD_MS = 1_000;
-  const waitKinds = new Set(["question", "approval", "budget", "browser", "computer", "stopped"]);
-  /** The wait of a run its runner left parked (or let go of), or holds in its claim, told once per ask: its marker the
-   *  ask's own (webhooks.ts waitMarkerOf), its kind the pending card's (none when the run waits on no card). False when it
-   *  is not done (a read that failed, or its notice not saved): it is read again. */
-  const tellWait = async (row: RunRow): Promise<boolean> => {
-    const seen = `${row.state}\n${row.epoch}\n${row.runner ?? ""}\n${row.summary ?? ""}`;
-    // An audit's shadow run waits on no one (runner/audit.ts AUDIT_PARKED): the park it ends at once is no one's to answer.
-    if (readWaits.get(row.id) === seen || isShadowRun(row.id)) return true;
-    const view = await viewOverStore(store, row.id, viewDepsFor(ownOriginOf()));
-    if (view?.status !== "input_required") return (readWaits.set(row.id, seen), true);
-    const rows = (await timelineOverStore(store, row.id, viewDepsFor(ownOriginOf()))) ?? [];
-    const card = (view.pending as { kind?: unknown } | null | undefined)?.kind;
-    // A stop asked for and not yet taken reads stopped (store-view's stopAsked) before its row ends: it is told once the
-    // runner's end commit ends the row (a change the feed brings), under the one marker that end gives it.
-    if (card === "stopped" && row.endedAt === null) return true;
-    // One marker per ask, so the held read and the let-go read of one ask agree, whatever row shows last. A stop's is when
-    // its stop ended the row: rows its stopped turn still streams in (a late result, a charge) never move it.
-    const marker = card === "stopped" && row.endedAt !== null ? `stopped:${new Date(row.endedAt).toISOString()}` : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
-    if (!marker) return (readWaits.set(row.id, seen), true);
-    // Its kind is the read's own `pending.kind` (a stop's is stoppedTurn's), so the notice and GET never disagree; a wait
-    // whose card is withheld is a question. A run idle on nothing named (its harness ended its turn on its own) names no kind.
-    const kind = typeof card === "string" && waitKinds.has(card) ? card : view.state === "waiting" ? "question" : undefined;
-    const wait = kind === undefined ? undefined : ({ kind } as NonNullable<RunNotice["pending"]>);
-    const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
-    if (!(await toldAll(row.id, waitSubscribers.map((tell) => () => tell(notice, wait, marker))))) return false;
-    readWaits.set(row.id, seen);
-    return true;
-  };
   /** Who hears of each run's end and each wait the follower reads (runNotices): the outbound webhook first. Each is called
    *  once a run reads final (onEnded) or is let go waiting on a person (onWaits), and again on a later read while any of
    *  them threw (said once, run_notice_unread): so at least once, and the same moment always comes with the same `marker`
    *  (an end's time, a wait's ask), on which each dedupes in a ledger of its own. An end from while no server was up
    *  reaches the webhook alone, through its own catch-up (webhooks.ts catchUp). */
   const endedSubscribers: Array<(run: RunNotice, marker: string) => unknown> = [];
-  const waitSubscribers: Array<(run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown> = [];
+  /** Each wait subscriber with whether it hears a wait now (`hears`): a wait is told to those that do, and while none does,
+   *  no wait is read (Waits). */
+  const waitSubscribers: WaitSubscriber[] = [];
   const runNotices = {
     onEnded: (tell: (run: RunNotice, marker: string) => unknown) => void endedSubscribers.push(tell),
-    onWaits: (tell: (run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown) => void waitSubscribers.push(tell),
+    onWaits: (tell: (run: RunNotice, wait: RunNotice["pending"], marker: string) => unknown, hears: () => boolean) => void waitSubscribers.push({ tell, hears }),
   };
   runNotices.onEnded(async (run, marker) => {
     if ((await webhooks.emit("run.ended", run, marker)) === "unsaved") throw new Error("its run.ended is not saved yet");
   });
   runNotices.onWaits(async (run, _wait, marker) => {
     if ((await webhooks.emit("run.needs_input", run, marker)) === "unsaved") throw new Error("its run.needs_input is not saved yet");
-  });
+  }, () => webhooks.hears("run.needs_input"));
   // Slack hears the same moments, under its own ledger (slack.ts).
   runNotices.onEnded(async (run, marker) => {
     if ((await slack.emit("run.ended", run, marker)) === "unsaved") throw new Error("its Slack run.ended is not saved yet");
   });
   runNotices.onWaits(async (run, _wait, marker) => {
     if ((await slack.emit("run.needs_input", run, marker)) === "unsaved") throw new Error("its Slack run.needs_input is not saved yet");
+  }, () => slack.hears("run.needs_input"));
+  /** The waits the follower tells (held-waits.ts), each once per ask to every wait subscriber that hears one now. A held
+   *  wait is read again every AGENTRUN_HELD_WAIT_REREAD_MS (read at start), and not at all while no subscriber hears. */
+  const waits = new Waits({
+    view: (id) => viewOverStore(store, id, viewDepsFor(ownOriginOf())),
+    timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf())),
+    agentName: agentNameOf,
+    subscribers: waitSubscribers,
+    toldAll: (id, calls) => toldAll(id, calls),
+    shadow: isShadowRun,
+    unread: (id, error) => sayUnread(id, error),
+    rereadMs: heldWaitRereadMsOf(process.env),
   });
+  const tellWait = (row: RunRow) => waits.tell(row);
   /** Every call of `calls` made: false when one threw (said once for the run), so the run is told again. */
   const toldAll = async (id: string, calls: ReadonlyArray<() => unknown>): Promise<boolean> => {
     let done = true;
@@ -8181,8 +8196,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (told) unreadSaid.delete(id);
       return told;
     }
-    readWaits.delete(id);
-    heldReadAt.delete(id);
+    waits.forget(id);
     if (!now?.endedAt || toldEnds.get(id) === now.endedAt) return (unreadSaid.delete(id), true);
     if (!(await toldAll(id, endedSubscribers.map((tell) => () => tell(now.notice, now.endedAt!))))) return false;
     toldEnds.set(id, now.endedAt);
@@ -8192,10 +8206,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run's row as the store holds it now: undefined when there is no such run, UNREAD when the read failed. */
   const UNREAD = Symbol("unread");
   const rowNow = (id: string) => store.runs.get(id).catch((): typeof UNREAD => UNREAD);
-  /** A run held in its claim waiting on its person (ask_person with its browser open, adapter-loop waitInClaim; or its
-   *  browser hand-over, tools.ts), which its row's summary says (HELD_WAITS). Its row's state and runner do not move, so
-   *  the feed has no change for it: each read looks for these among the running runs. */
-  const heldWait = (row: RunRow) => row.state === "running" && row.runner !== null && row.summary !== null && HELD_WAITS.has(row.summary);
   /** A run waiting on its person: let go by its runner (parked, or running with none), or held in its claim (heldWait). */
   const letGo = (row: RunRow) => row.state === "parked" || (row.state === "running" && row.runner === null) || heldWait(row);
   /** One change of the feed, handled: an end told, a wait told, or nothing to tell. One not done goes to endsLeft or
@@ -8242,19 +8252,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       changesCursor = page.next;
       if (page.changes.length < RUN_CHANGES_PAGE) break;
     }
-    // The held waits, which the feed has no change for. A held run's next ask in the same claim reads the same row as its
-    // last (state, epoch, runner, summary), and the answer between may come and go within one read: so a held wait is read
-    // again now and then (HELD_WAIT_REREAD_MS), and told once per ask all the same, each ask's notice keyed to the ask
-    // itself (webhooks.ts waitMarkerOf), never to the row that shows last.
-    for (const row of await store.runs.list({ state: "running" })) {
-      if (closing) return;
-      if (!heldWait(row)) continue;
-      if (Date.now() - (heldReadAt.get(row.id) ?? 0) >= HELD_WAIT_REREAD_MS) {
-        heldReadAt.set(row.id, Date.now());
-        readWaits.delete(row.id);
-      }
-      if (!(await tellWait(row).catch((error: Error) => (sayUnread(row.id, error.message), false)))) waitsLeft.add(row.id);
-    }
+    // The held waits, which the feed has no change for (held-waits.ts readHeld): each read again every
+    // AGENTRUN_HELD_WAIT_REREAD_MS while someone hears, none read while no one does.
+    await waits.readHeld(() => store.runs.list({ state: "running" }), () => closing, (id) => waitsLeft.add(id));
   };
   let endsTimer: NodeJS.Timeout | undefined;
   let endsRead: Promise<void> = Promise.resolve();
@@ -8305,6 +8305,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     closing = true;
     stopping.abort();
     clearInterval(localSourceTimer);
+    loopWatch.stop();
     // Cancel a pending ChatGPT callback without signing out or changing the saved credential. One past its code's
     // exchange is waited for a short while (planClosed), so its row lands before the store closes.
     const planStopped = planClosed(plan, options.planCloseMs ?? PLAN_CLOSE_MS);

@@ -137,7 +137,7 @@ function cardOf<A extends Record<string, unknown> | undefined>(tool: string, sho
  *  now (a tool's own ask counts by it, with the calls its gate let through that have no result yet). `approved`: whether
  *  a person has approved the call by its id (its answer in the journal an allow, or their approve for it waiting to be
  *  taken), so a call its tool asks about that a person approved is counted with those let through before it runs. */
-export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean; readonly ran?: (tool: string) => Promise<ToolCalls>; readonly approved?: (callId: string) => Promise<boolean> }) => GateAnswer | Promise<GateAnswer>) & {
+export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean; readonly ran?: (tool: string | ((name: string) => boolean)) => Promise<ToolCalls>; readonly approved?: (callId: string) => Promise<boolean> }) => GateAnswer | Promise<GateAnswer>) & {
   readonly askedAs?: (tool: string, args?: unknown) => string;
   /** A tool's setting now, by any name a call reaches the gate by (a harness's own, Codex's `web_search`), read again at
    *  each ask: what the session reads (SessionIO.permission) for a tool no call of which reaches the gate before it runs. */
@@ -3368,7 +3368,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const callId = `${outer}/${key}`;
             const catalog = mcp?.catalogOf(name) ?? name;
             const asked = spec.gate?.askedAs?.(catalog) ?? catalog;
-            const given = (await spec.gate?.({ callId, tool: catalog as never, args })) ?? "allow";
+            // Counted as any call of the run is (ranOf, approvedOf): a tool quota's `most` holds a served workflow's calls too.
+            const given = (await spec.gate?.({ callId, tool: catalog as never, args }, { ran: ranOf, approved: approvedOf })) ?? "allow";
             if (given === "deny") return { text: setToDenyText(asked, undefined, "server", "no"), isError: true, refused: true, fresh: true };
             if (typeof given === "object" && "deny" in given) return { text: given.deny, isError: true, refused: true, fresh: true };
             if (given !== "allow" && !learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(catalog)) {
@@ -3987,7 +3988,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The calls of `tool` the run's journal shows now (toolCalls): run to a good end, and every one with a result. Read
    *  over every agent conversation of the run (agentEntriesOf): the root's and each subagent's, so a child's calls count
    *  on the claim after a pause as on the one they ran in. */
-  async function ranOf(tool: string): Promise<ToolCalls> {
+  async function ranOf(tool: string | ((name: string) => boolean)): Promise<ToolCalls> {
     return toolCalls(await agentEntriesOf(gate!.journal, context), tool);
   }
 

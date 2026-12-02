@@ -80,6 +80,7 @@ import { BROWSER_VENDOR_IDS, DECISION_PROVIDER_KEYS, JEV_TOOLS, KIND_KEYS, MAX_P
 import { tableTools } from "./tool-list.js";
 import { SECRET_META_SCHEMA } from "./secret-writes.js";
 import { LABEL_KEY, MAX_LABEL_VALUE, MAX_LABELS } from "./run-labels.js";
+import { MAX_QUOTA_CALLS, MAX_QUOTA_REASON, MAX_QUOTA_TOOLS, MAX_TOOL_QUOTAS } from "./tool-quotas.js";
 import { COST_BASES } from "./runner/metrics.js";
 import { FIRST_REASONS, PAST_RUNS } from "./runner/workflow-first.js";
 import { BASH_POLICIES } from "./bash-read-only.js";
@@ -123,6 +124,18 @@ const RUN_LABELS: Json = {
   additionalProperties: { type: "string", minLength: 1, maxLength: MAX_LABEL_VALUE },
   "x-agentrun-serve": "runlabels/1",
 };
+/** toolquotas/1: one of a run's tool quotas (tool-quotas.ts), its fields as RunCreate takes them and the run read serves them. */
+const TOOL_QUOTA_FIELDS: Json = {
+  tools: {
+    type: "array", minItems: 1, maxItems: MAX_QUOTA_TOOLS, uniqueItems: true, items: { type: "string", minLength: 1 },
+    description: "The settings keys the quota covers, as the tool settings name them: a tool's own (`bash`, `web_fetch`), `mcp:<server>/<tool>`, a server's `mcp:<server>/*`, `monid:<provider>/<endpoint>` or a provider's `monid:<provider>/*`. A call is covered when a key its tool's setting is read under is one of them.",
+  },
+  writes: { type: "boolean", description: "true: an MCP tool is covered only where the run's pin does not mark it read-only (its server's `readOnlyHint`); a tool with no such mark is covered. Absent: false, every call of the tools." },
+  most: { type: "integer", minimum: 0, maximum: MAX_QUOTA_CALLS, description: "At most this many covered calls run in the run (across its subagents and served workflows): counted are the calls that ran to a good end and those let through that have not ended; a call that failed or was refused frees its slot, and a call run again after a crash is not counted twice. The next call is refused before it runs, never parked, in words naming the quota and its reason, saying it was not run and not to retry it." },
+  ask: { type: "boolean", description: "true: every covered call needs a person's approval, its card saying the quota's `reason`, whatever the tool's setting or the agent's `approvals` (`never` does not lift it); a deny still refuses first. On a server where no one can approve (accounts off), each covered call is refused at once." },
+  reason: { type: "string", minLength: 1, maxLength: MAX_QUOTA_REASON, description: `The operator's words for why, 1 to ${MAX_QUOTA_REASON} characters with no control character: said in a refusal, and on an asked call's card (\`because\`).` },
+};
+
 /** runlabels/1: GET /runs' and GET /agents/{agent_id}/runs' filter on a run's labels. */
 const LABEL_PARAMETER: Json = {
   name: "label", in: "query", required: false,
@@ -203,6 +216,14 @@ const HEALTH = {
       },
     },
     runner_refused: { type: "string", description: "With `checks.runner`: why no runner here can take a run, in the runners' own words and their fix.", "x-agentrun-serve": "runners/1" },
+  },
+};
+/** GET /live's answer (liveness.ts Live; listen-first.ts while the server is warming). */
+const LIVE = {
+  type: "object", additionalProperties: false, required: ["status", "checks"],
+  properties: {
+    status: { enum: ["ok", "failing"], description: "`failing` (503): the event loop was held past its bound within the last 5 s." },
+    checks: { type: "object", additionalProperties: false, required: ["event_loop"], properties: { event_loop: { enum: ["ok", "stalled"] } } },
   },
 };
 
@@ -2608,6 +2629,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json({ type: "object" }, "The OpenAPI document: the contract, with this server's marks."), ...errors(429, 500) },
     },
   },
+  "/live": {
+    get: {
+      operationId: "getLive", tags: ["capabilities"], summary: "Whether this server's process is up and its event loop turns", security: [{}],
+      description: "Readable without a credential: the liveness check. Answered from memory alone, reading no store, file or network, so a server whose store connections are all in use, or whose store does not answer, still answers 200. 503 with `checks.event_loop` `stalled` while the event loop was held for `AGENTRUN_LIVE_STALL_MS` (2000 by default) or more within the last 5 s. 200 while the server is still starting. Point a platform's liveness check here and its readiness check at GET /health.",
+      responses: {
+        "200": json(LIVE, "Up: the event loop turns."),
+        "503": json(LIVE, "The event loop was held past its bound within the last 5 s."),
+        ...errors(429, 500),
+      },
+      "x-agentrun-serve": "live/1",
+    },
+  },
   "/health": {
     get: {
       operationId: "getHealth", tags: ["capabilities"], summary: "Whether this server can serve", security: [{}],
@@ -4452,6 +4485,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: `The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most ${RUN_ID_AHEAD_MS / 60_000} minutes after this server's clock; anything else is 422 \`input_invalid\` at \`run_id\`, nothing made. An id a run already has is 409 \`run_exists\`, nothing made, unless the same \`Idempotency-Key\` and body ask again, which replays the first create; the same key with another \`run_id\` is 409 \`idempotency_mismatch\`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 \`idempotency_in_progress\` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: \`run_exists\` tells a tenant that some workspace has the id. Never on a run for a trigger firing (\`trigger_firing\`). Absent: the server mints one. \`capabilities.features.caller_run_id\` says a server takes it.`,
       "x-agentrun-serve": "runid/1",
     },
+    tool_quotas: {
+      type: "array", maxItems: MAX_TOOL_QUOTAS,
+      items: { type: "object", additionalProperties: false, required: ["tools"], properties: TOOL_QUOTA_FIELDS },
+      description: `An operator's limits on some of the run's tools, kept by its gate at every call: at most ${MAX_TOOL_QUOTAS} quotas, each naming its \`tools\` and giving \`most\`, \`ask: true\`, or both (neither is 422). A tool's deny still refuses first; then a call past a covering quota's \`most\` is refused; then one a covering quota asks about is put to a person. A workflow run's node never counts or waits, so its call of a covered tool is refused. A native job takes none (422). Another shape is 422 under \`tool_quotas\` or \`tool_quotas[i].<field>\`. Kept on the run, served with \`used\` on its read (Run.tool_quotas). Absent: none. \`capabilities.features.tool_quotas\` says a server takes it.`,
+      "x-agentrun-serve": "toolquotas/1",
+    },
     trigger_firing: {
       type: "object", additionalProperties: false, required: ["trigger_id", "firing_id"],
       properties: {
@@ -4489,6 +4528,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
     ...RUN_FIELDS,
+    tool_quotas: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false, required: ["tools", "used"],
+        properties: { ...TOOL_QUOTA_FIELDS, used: { type: "integer", minimum: 0, description: "The covered calls the run's record shows run to a good end, in every conversation of its agent: as of every turn's end at least (a call still running is counted once it ends)." } },
+      },
+      description: "On the run read alone, never a list's: the tool quotas the run was started with (RunCreate.tool_quotas), as given, each with `used`. Absent for a run started with none.",
+      "x-agentrun-serve": "toolquotas/1",
+    },
     approvals: { enum: ["ask", "never"], description: "Whether the run runs unattended: its revision's approvals, as it started (a run keeps the revision it started on). never: each tool that would ask was allowed at its gate, a deny still refused; ask: a tool set to ask parks it for an approval.", "x-agentrun-serve": "unattended/1" },
     last_progress_at: {
       type: ["string", "null"],
@@ -4997,6 +5045,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     learning: { enum: [...LEARNING_MODES], description: "This server's learning switch (`--learning`): `on`, a run of an agent whose definition says `learning: true` starts from what its agent learned and adds to it; `off`, no run this server starts does, whatever its agent says, and its `learning` is null.", "x-agentrun-serve": "learning/1" },
     caller: { type: "boolean", description: "Whether GET /caller answers who opened a request (caller/1). Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
     replay_only: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true`: the create reads the answer its `Idempotency-Key` holds and starts nothing (replayonly/1). Absent on an earlier server, which ignores the header and treats the request as a create: check this before sending it.", "x-agentrun-serve": "replayonly/1" },
+    tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
     caller_run_id: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "runid/1" },
     run_learning: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs takes `learning: {settings?}`: the run learns for its agent with those loop numbers whatever its revision says, all its learning work on its own `model_key` inside its own `max_cost_usd` (else `400 learning_needs_cap`). True only while this server's learning is on; off, the object is `400 learning_off`.", "x-agentrun-serve": "runlearning/1" },
     browser_live: {

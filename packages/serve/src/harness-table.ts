@@ -16,7 +16,8 @@ import type { AcpProxy, AcpRecipe } from "@parcha/agentrun-harness-acp";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { CURSOR_FACTS, GOOSE_FACTS } from "./adapter-facts.js";
+import { AGY_FACTS, CURSOR_FACTS, GOOSE_FACTS } from "./adapter-facts.js";
+import { agyHidden, agyMissing, agyModel } from "./harness-agy.js";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { gooseHidden, gooseMissing } from "./harness-goose.js";
 import type { OwnerMissing } from "./harness-owned.js";
@@ -493,9 +494,9 @@ const MODULE_KIT: HarnessModuleKit = Object.freeze<HarnessModuleKit>({
   acpEntry: (options) => acpProxyEntryOf(options),
 });
 
-/** Why Goose cannot run here (harness-owned.ts `missing`: not installed, or not the pinned binary) as an error of its
- *  code, so moduleAdapter refuses it with the install fix its facts name. */
-const gooseRefused = (missing: OwnerMissing): Error => Object.assign(new Error(missing.message), { code: missing.code });
+/** Why an owner-installed harness (Goose, agy) cannot run here (harness-owned.ts `missing`: not installed, or not the
+ *  pinned binary) as an error of its code, so moduleAdapter refuses it with the install fix its facts name. */
+const ownerRefused = (missing: OwnerMissing): Error => Object.assign(new Error(missing.message), { code: missing.code });
 
 /** Goose's adapter for one run (moduleAdapter's builder, after its `missing`): its package's gooseAdapter on the binary
  *  its owner installed into the data's harnesses directory (`agentrun harness install goose`) and from nowhere else,
@@ -503,11 +504,51 @@ const gooseRefused = (missing: OwnerMissing): Error => Object.assign(new Error(m
  *  where claude-agent's does, the host's Anthropic Messages provider, through a model proxy of its own. */
 async function gooseLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
   const found = await gooseMissing(launch.env);
-  if ("missing" in found) throw gooseRefused(found.missing);
+  if ("missing" in found) throw ownerRefused(found.missing);
   return acpPackage()!.gooseAdapter({
     binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
     ...(launch.confine ? { confine: launch.confine } : {}),
     ...(launch.fetch ? { fetch: launch.fetch } : {}),
+  });
+}
+
+/** agy's adapter for one run (moduleAdapter's builder, after its `missing`): its package's agyAdapter on the binary its
+ *  owner installed into the data's harnesses directory (`agentrun harness install agy`) and from nowhere else, looked
+ *  up and verified again. Its model goes to serve's gateway on Gemini's API (providerFor), through a model proxy of its
+ *  own. */
+async function agyLaunch(launch: ModuleLaunch): Promise<AgentAdapter> {
+  const found = await agyMissing(launch.env);
+  if ("missing" in found) throw ownerRefused(found.missing);
+  return acpPackage()!.agyAdapter!({
+    binary: found.binary, sha256: found.sha256, model: launch.model, provider: launch.provider, price: launch.price, log: launch.log,
+    ...(launch.confine ? { confine: launch.confine } : {}),
+    ...(launch.fetch ? { fetch: launch.fetch } : {}),
+  });
+}
+
+/** agy's entry: as Goose's (moduleEntryOf over its launch, listed once installed and verified), its model a Gemini
+ *  model of serve's gateway alone, one its package lists, the first by default (harness-agy.ts agyModel); its start's
+ *  probe asks of that default. */
+function agyEntryOf(facts: AdapterFacts): HarnessEntry {
+  const base = moduleEntryOf(facts, agyLaunch, {
+    missing: async (env) => {
+      const found = await agyMissing(env);
+      if ("missing" in found) throw ownerRefused(found.missing);
+      return undefined;
+    },
+    promises: ACP_PROMISES,
+    // Read when called, never here: harness-agy's import of model.js reaches this table while harness-agy is still
+    // loading when it is the first module imported, and its names are not yet set.
+    hidden: (env) => agyHidden(env),
+  });
+  return Object.freeze({
+    ...base,
+    runs: (env: NodeJS.ProcessEnv, model: string) => "model" in agyModel(env, model),
+    model: async (env: NodeJS.ProcessEnv, ref: string | undefined, available: boolean) => (available ? agyModel(env, ref) : undefined),
+    refusal: (env: NodeJS.ProcessEnv, given: AdapterNeeds | undefined, options: { atStart: boolean }) => {
+      const chosen = given ? undefined : agyModel(env, undefined);
+      return base.refusal(env, given ?? (chosen && "model" in chosen ? { model: chosen.model, models: { getModel: () => undefined } } : undefined), options);
+    },
   });
 }
 
@@ -586,7 +627,7 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
     [GOOSE_FACTS.id]: moduleEntryOf(GOOSE_FACTS, gooseLaunch, {
       missing: async (env) => {
         const found = await gooseMissing(env);
-        if ("missing" in found) throw gooseRefused(found.missing);
+        if ("missing" in found) throw ownerRefused(found.missing);
         return undefined;
       },
       promises: GOOSE_PROMISES,
@@ -596,6 +637,10 @@ const BUILTIN: Readonly<Record<HarnessId, HarnessEntry>> = Object.freeze({
   // Cursor, over ACP, where the same package is beside serve: its owner installs its pinned release (`agentrun harness
   // install cursor`, harness-cursor.ts) and sets CURSOR_API_KEY; listed only once it is installed and verified.
   ...(CURSOR_FACTS ? { [CURSOR_FACTS.id]: acpEntryOf(cursorOptions(CURSOR_FACTS)) } : {}),
+  // agy (Antigravity's CLI), over ACP, where the same package has it: its owner installs its pinned binary (`agentrun
+  // harness install agy`, harness-agy.ts); listed only once it is installed and verified, and its model only a Gemini
+  // model of serve's gateway.
+  ...(AGY_FACTS ? { [AGY_FACTS.id]: agyEntryOf(AGY_FACTS) } : {}),
 } as Record<HarnessId, HarnessEntry>);
 
 /** The ids of the harnesses this server has built in (Goose and Cursor where their package is beside it, as a recipe

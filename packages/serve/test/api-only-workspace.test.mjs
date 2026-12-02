@@ -199,6 +199,7 @@ const TABLE = {
   listMonidEndpoints: { catalog: true },
   getCaller: { method: "GET", path: "/v2/caller", served: true },
   getHealth: { method: "GET", path: "/v2/health", served: true },
+  getLive: { method: "GET", path: "/v2/live", served: true },
   getOpenapi: { method: "GET", path: "/v2/openapi.json", served: true },
   validateWorkflow: { method: "POST", path: "/v2/workflows/validate", served: true, body: { workflow: { v: 2, name: "nothing" } } },
   listMarketplaceTemplates: { method: "GET", path: "/v2/marketplace/templates", served: true },

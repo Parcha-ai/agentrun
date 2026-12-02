@@ -83,8 +83,8 @@ test('the verdict: the same tree passes, the release\'s own files pass, anything
   assert.match(slipped.say, /packages\/computer\/src\/e2b\.ts/);
   assert.match(slipped.say, /1 commit the gate never saw:\n  ed0942bf7a fix\(computer\): a REST retry/);
   const unfolded = verdict({ ...base, tagTree: 'c'.repeat(40), changes: [], fragments: ['changes/late.md'] });
-  assert.equal(unfolded.pass, true, 'a fragment in the gated tree was gated; the publish job folds it into the release');
-  assert.match(unfolded.say, /1 changes\/ fragment at the tag, unfolded, which the publish job folds into the release: changes\/late\.md/);
+  assert.equal(unfolded.pass, true, 'a fragment in the gated tree was gated; the verify job folds it into the release');
+  assert.match(unfolded.say, /1 changes\/ fragment at the tag, unfolded, which the verify job folds into the release: changes\/late\.md/);
 });
 
 test('a release that leaves the connector at its development version is its own files alone: the connector asks nothing of the cut', () => {
@@ -168,14 +168,14 @@ test("a gate on main before the bump passes when the tag adds only the release's
   assert.match(out.stdout, /only in the release's own files/);
 });
 
-test("a re-gate of the merge commit itself passes, its late fragments named for the publish job's fold", t => {
+test("a re-gate of the merge commit itself passes, its late fragments named for the verify job's fold", t => {
   const repo = repository(t);
   const cut = cutRelease(repo);
   repo.commit('feat: a provider (#2)', { 'src/b.js': 'b\n', 'changes/provider.md': '---\n---\nA provider.\n' });
   const tag = squash(repo, cut);
   const out = repo.run('--tag', 'v0.1.0-beta.68', '--cut', tag);
   assert.equal(out.status, 0, out.stdout + out.stderr);
-  assert.match(out.stdout, /are the same\.\n1 changes\/ fragment at the tag, unfolded, which the publish job folds into the release: changes\/provider\.md/);
+  assert.match(out.stdout, /are the same\.\n1 changes\/ fragment at the tag, unfolded, which the verify job folds into the release: changes\/provider\.md/);
 });
 
 test('without a cut or a repository to ask, it stops and says what it needs', t => {

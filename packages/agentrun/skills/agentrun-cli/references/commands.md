@@ -231,6 +231,12 @@ Route: `GET /capacity`.
 
 - `--window INTEGER` (integer): The hand-back window in minutes, from 1 to 1440. Default 15.
 
+### `agentrun capabilities get-live`
+
+Whether this server's process is up and its event loop turns.
+
+Route: `GET /live`.
+
 ### `agentrun capabilities list-monid-endpoints`
 
 List the Monid endpoints this server can use.
@@ -543,7 +549,7 @@ Route: `PUT /files/{file_id}`.
 
 ### `agentrun harness install HARNESS`
 
-Install a harness AgentRun runs only once its owner installs it (goose, cursor, antigravity, or a recipe file's), then restart AgentRun.
+Install a harness AgentRun runs only once its owner installs it (goose, cursor, agy, antigravity, or a recipe file's), then restart AgentRun.
 
 Route: none, it runs on this machine.
 

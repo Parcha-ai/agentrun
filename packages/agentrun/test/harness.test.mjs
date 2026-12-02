@@ -29,7 +29,7 @@ function home(t) {
   return dir;
 }
 
-test("agentrun harness install names the harnesses it installs: goose, cursor and antigravity alone", (t) => {
+test("agentrun harness install names the harnesses it installs: goose, cursor, agy and antigravity alone", (t) => {
   const dir = home(t);
   const none = agentrun(["harness", "install"], dir);
   assert.equal(none.status, 2, none.stderr);
@@ -38,6 +38,7 @@ test("agentrun harness install names the harnesses it installs: goose, cursor an
   assert.match(other.stderr, /goose/);
   assert.match(other.stderr, /cursor/);
   assert.match(other.stderr, /antigravity/);
+  assert.match(other.stderr, /\bagy\b/);
   assert.match(other.stderr, /codex/);
   const help = agentrun(["help", "harness"], dir);
   assert.equal(help.status, 0, help.stderr);

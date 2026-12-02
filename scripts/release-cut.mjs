@@ -7,6 +7,12 @@
 //       The refusals, then the commit and a local tag. Prints tag=, commit= and parent= for $GITHUB_OUTPUT, and writes the diff
 //       and the folded changelog to $GITHUB_STEP_SUMMARY; with no fragment to release, prints skip=true and cuts nothing. Reads
 //       GitHub through GITHUB_REPOSITORY and GH_TOKEN.
+//   node scripts/release-cut.mjs --wait-for-release
+//       Waits until every unfinished run of release.yml has started its uploads (publish, pypi and box in progress or done), up to 40
+//       minutes; nothing is created. GITHUB_REPOSITORY, GH_TOKEN.
+//   node scripts/release-cut.mjs --wait-for-uploads
+//       release.yml's verify job: waits until every older unfinished release run has finished its uploads, up to 40 minutes, then
+//       goes on. GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID.
 //   node scripts/release-cut.mjs --publish --tag <tag>
 //       Creates the local tag's commit and the tag on GitHub, and dispatches release.yml at it. GITHUB_REPOSITORY, GH_TOKEN.
 import { execFile } from 'node:child_process';
@@ -418,6 +424,91 @@ export async function createCommitOnGitHub({ root = defaultRoot, tree, parent, m
   return made.sha;
 }
 
+/** How long a cut waits for the release before it: a release takes about 20 minutes, its npm-release approval included. */
+export const RELEASE_WAIT_MS = 40 * 60_000;
+
+/** Every status of a workflow run that has not completed. */
+export const UNFINISHED_RUN_STATUSES = ['requested', 'queued', 'pending', 'waiting', 'in_progress'];
+
+/** The jobs of release.yml that upload, under the npm-release approval: npm (publish), PyPI (pypi), the box image and template (box). */
+export const UPLOAD_JOBS = ['publish', 'pypi', 'box'];
+
+/** The job statuses that say a job has started: it holds its concurrency group, or is done. */
+const STARTED = ['in_progress', 'completed'];
+
+/**
+ * Polls release.yml's runs every 30 seconds until `holds(run, uploads)` is false for every unfinished run that `among` keeps, and
+ * returns the milliseconds it waited. `uploads` maps each of UPLOAD_JOBS to its status in the run's newest attempt ('not listed'
+ * before the run reaches it). It reads the 20 newest runs, and the runs in each of `statuses` (GitHub's filter finds an old release
+ * re-run however many runs are newer; it is not the run's status: beta.90's run, in progress between its jobs, was in no unfinished
+ * status's list), then the jobs of each unfinished run. A read that fails, or a body that is not a list, holds the wait. Once
+ * `budgetMs` passes it calls `onBudget(why)` and returns what that returns.
+ */
+async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, log, statuses, among, holds, onBudget }) {
+  const start = now();
+  const headers = { accept: 'application/vnd.github+json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  const read = async (label, path, key) => {
+    try {
+      const response = await fetchImpl(`https://api.github.com/repos/${repository}/actions/${path}`, { headers, signal: AbortSignal.timeout(30_000) });
+      if (!response.ok) return { failed: `${label}: ${response.status}` };
+      const list = (await response.json())?.[key];
+      return Array.isArray(list) ? { list } : { failed: `${label}: no list of ${key === 'jobs' ? 'jobs' : 'runs'}` };
+    } catch (error) {
+      return { failed: `${label}: ${error.name}` };
+    }
+  };
+  for (;;) {
+    const reads = await Promise.all([undefined, ...statuses].map(status => read(status ?? 'newest', `workflows/release.yml/runs?${status ? `status=${status}&per_page=100` : 'per_page=20'}`, 'workflow_runs')));
+    const failed = reads.filter(each => each.failed).map(each => each.failed);
+    const unfinished = [...new Map(reads.flatMap(each => each.list ?? []).filter(run => run?.status !== 'completed' && among(run)).map(run => [run.id, run])).values()];
+    const held = [];
+    for (const run of unfinished) {
+      const jobs = await read(`jobs of run ${run.id}`, `runs/${run.id}/jobs?per_page=100`, 'jobs');
+      if (jobs.failed) { failed.push(jobs.failed); continue; }
+      const uploads = Object.fromEntries(UPLOAD_JOBS.map(name => [name, jobs.list.find(job => job?.name === name)?.status ?? 'not listed']));
+      if (holds(run, uploads)) held.push(`${run.head_branch} (run ${run.id}, ${UPLOAD_JOBS.map(name => `${name} ${uploads[name]}`).join(', ')})`);
+    }
+    if (!failed.length && !held.length) return now() - start;
+    const why = [...held, ...(failed.length ? [`the runs could not be read (${failed.join(', ')})`] : [])].join('; ');
+    if (now() - start >= budgetMs) return onBudget(why, now() - start);
+    log(`Waiting for the release before this one: ${why}.`);
+    await wait(30_000);
+  }
+}
+
+/**
+ * The cut's wait: until every unfinished run of release.yml has started its uploads (publish, pypi and box each in progress or done).
+ * Each upload job has its own concurrency group, and GitHub keeps one job pending in a group: a newer one arriving cancels it, and a
+ * tag that is never moved or deleted names a version npm never got (beta.86 and beta.88, when the whole run was the group). A
+ * release that has not started its uploads is the one that may be pending, so the cut creates its tag only once none is left: the new
+ * release is then the only one that can wait for the groups. Its gate and verify job run beside the uploads before it, and its verify
+ * job waits for them to finish (waitForUploads), so the three upload jobs start together and one approval covers them. Cut runs go one
+ * at a time (release-cut's concurrency), and a newer push replaces a cut run still waiting to start, whose fragments its cut carries.
+ * Throws, having created nothing, once `budgetMs` passes. Returns the milliseconds it waited.
+ */
+export async function waitForRelease({ repository, token, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
+  return holdWhile({
+    repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: () => true,
+    holds: (run, uploads) => UPLOAD_JOBS.some(name => !STARTED.includes(uploads[name])),
+    onBudget: why => { throw new Error(`a release has not started its uploads after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Nothing was created; the next push's cut carries this commit's fragments, or dispatch Cut a release once it starts uploading`); },
+  });
+}
+
+/**
+ * The verify job's last step: until every unfinished release run older than `runId` (run ids grow) has finished its uploads, so this
+ * run's upload jobs never wait in a concurrency group behind another run's, and they ask for the npm-release approval together. It
+ * reads the runs as the cut does, so an older release re-run is found however many runs are newer. Once `budgetMs` passes it goes on,
+ * with a warning: the concurrency groups still let one run upload at a time, and the approval may be asked for more than once.
+ */
+export async function waitForUploads({ repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
+  if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
+  return holdWhile({
+    repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: run => Number(run?.id) < Number(runId),
+    holds: (run, uploads) => UPLOAD_JOBS.some(name => uploads[name] !== 'completed'),
+    onBudget: (why, waited) => { log(`::warning::the uploads before this release have not finished after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Going on: each upload job waits for its concurrency group, and the npm-release approval may be asked for again.`); return waited; },
+  });
+}
+
 /**
  * Creates the local tag's commit on GitHub (createCommitOnGitHub), then the tag (refs API) at it, then dispatches release.yml at the
  * tag. The tree GitHub answers must be the local tree and the commit's parent the local parent, or nothing is tagged. A tag that
@@ -464,7 +555,13 @@ if (isMain(import.meta)) {
   const flag = name => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
   const { GITHUB_REPOSITORY: repository, GH_TOKEN: token, GITHUB_STEP_SUMMARY: stepSummary } = process.env;
   try {
-    if (args.includes('--publish')) {
+    if (args.includes('--wait-for-release')) {
+      const waited = await waitForRelease({ repository, token });
+      console.log(waited ? `Every release has started its uploads now, after ${Math.round(waited / 1000)} s.` : 'Every release has started its uploads.');
+    } else if (args.includes('--wait-for-uploads')) {
+      const waited = await waitForUploads({ repository, token, runId: process.env.GITHUB_RUN_ID });
+      console.log(waited ? `The releases before this one have finished their uploads, after ${Math.round(waited / 1000)} s.` : 'No release before this one is uploading.');
+    } else if (args.includes('--publish')) {
       const tag = flag('--tag');
       if (!tag) throw new Error('usage: node scripts/release-cut.mjs --publish --tag <tag>');
       const { commit, parent } = await publishCut({ tag, repository, token });
