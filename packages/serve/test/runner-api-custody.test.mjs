@@ -1,4 +1,4 @@
-// The runner API's custody matrix (design T2, T11 and the caps): every route, read from the router's own table so a route
+// The runner API's custody matrix (its key, its claim tokens and the caps): every route, read from the router's own table so a route
 // added without its row here fails this file, is called with no runner key, a key the server does not hold, and, on a
 // route of one run, with the runner key alone, another run's claim token, a stale epoch, a lapsed lease and a released
 // claim. Each is refused, and the right call passes. A source outside AGENTRUN_RUNNER_HOSTS is refused before its key is

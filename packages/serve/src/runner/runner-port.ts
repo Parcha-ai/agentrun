@@ -65,7 +65,7 @@ export class NotServedRemotely extends Error {
 }
 
 /** How long a call is tried again after a failure that may be the server's restart (no connection, a 502, 503 or 504),
- *  with its backoff, before it fails: a redeploy's handoff of the store's owner lock (design D2), inside the lease. */
+ *  with its backoff, before it fails: a redeploy's handoff of the store's owner lock, inside the lease. */
 export const REMOTE_RETRY_MS = 8_000;
 const BACKOFF_FIRST_MS = 100;
 const BACKOFF_MAX_MS = 2_000;

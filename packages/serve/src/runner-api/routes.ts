@@ -58,7 +58,7 @@ export interface RunnerRoute {
   handle(request: RouteRequest): Promise<unknown>;
 }
 
-/** The caps (design 4.2): the most claims one runner holds through the API, and the most runners one key keeps live. */
+/** The caps: the most claims one runner holds through the API, and the most runners one key keeps live. */
 export interface RunnerCaps {
   readonly maxClaims: number;
   readonly maxLive: number;

@@ -1,4 +1,4 @@
-// A runner in remote mode (design T5 and the claim path): its environment names the server's runner API, and it holds no
+// A runner in remote mode (its start and the claim path): its environment names the server's runner API, and it holds no
 // store URL, no seal key and no Archil key. Handed any of them, the runner refuses to start, in words, before it opens or
 // claims anything (exit 2). Given none, it says hello over TLS pinned to the server's key, keeps its presence through the
 // API, claims a queued run with its claim token, renews it past the lease, and hands it back at its close: every write on
