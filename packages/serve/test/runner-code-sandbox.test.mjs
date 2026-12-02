@@ -21,7 +21,7 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
 const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
-const { computerForClaim } = await import("../dist/workspace/index.js");
+const { claimComputer } = await import("../dist/workspace/computer-deps.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
 const { viewOverStore } = await import("../dist/store-view.js");
@@ -62,7 +62,7 @@ const FLOWS = {
  *  connect hands its client, delete ends it. `execs` counts the programs run, `made` the sandboxes created. */
 function sandboxVendor(root) {
   const computers = new Map();
-  const seen = { made: 0, execs: 0, argv: [] };
+  const seen = { made: 0, execs: 0, argv: [], launches: [] };
   const client = (home) => {
     const at = (path) => join(home, path);
     return {
@@ -134,7 +134,7 @@ function sandboxVendor(root) {
 }
 
 /** run-1 of `shape` through a runner on the workflow loop, until it rests: its view, its row, the vendor, the server. */
-async function ranOn(t, env, shape, { sandbox = true } = {}) {
+async function ranOn(t, env, shape, { sandbox = true, capUsd = 20 } = {}) {
   delete Math[CALLS];
   t.after(() => { delete Math[CALLS]; });
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-code-sandbox-"));
@@ -148,7 +148,8 @@ async function ranOn(t, env, shape, { sandbox = true } = {}) {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow: shape.flow } });
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: shape.input ?? {}, title: "t", place: { mode: "runner" }, max_cost_usd: 20 } });
+  // The run's launch lets its computer reach a host, as a server's default allow-list does: a code sandbox reaches none.
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: shape.input ?? {}, title: "t", place: { mode: "runner" }, max_cost_usd: capUsd, box_allow: ["github.com"] } });
   const fetch = async () => { throw new Error("a workflow with no model node sends no model request"); };
   const providerOf = () => ({
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"o"}`,
@@ -160,13 +161,16 @@ async function ranOn(t, env, shape, { sandbox = true } = {}) {
     keyOf: async (name) => (name === "FAUX_SANDBOX_KEY" ? "not-a-secret" : undefined),
     spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open", cpus: 2, memoryMb: 4096 }), check: { readBackOf },
   };
+  // The claim as production makes it (claimComputer, which fills an absent allow-list from the run's launch), each
+  // launch kept for the test to read.
+  const computerForClaim = (launch, ...rest) => { vendor.seen.launches.push(launch); return claimComputer(launch, ...rest); };
   const codeSandbox = sandbox ? { computerForClaim, computerDeps, store } : undefined;
   runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf, env, ...(codeSandbox ? { codeSandbox } : {}) })), name: "runner-a", ...TIMING });
   const from = Date.now();
   let row;
   for (;;) {
     row = await server.runs.get(RUN);
-    if (["ended", "failed", "stopped"].includes(row.state) && row.runner === null) break;
+    if (["ended", "failed", "stopped", "parked"].includes(row.state) && row.runner === null) break;
     if (Date.now() - from > 60_000) assert.fail(`the run never ended: ${JSON.stringify({ state: row.state, summary: row.summary })}`);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
@@ -186,6 +190,31 @@ for (const [name, shape] of Object.entries(FLOWS)) {
     assert.equal(vendor.computers.size, 0, "the run's end let the sandbox go");
   });
 }
+
+test("a code node's sandbox reaches no network, whatever the run's launch lets its computer reach", { timeout: 120_000 }, async (t) => {
+  const { view, vendor } = await ranOn(t, { ...NAMED }, FLOWS.plain);
+  assert.equal(view.status, "completed", JSON.stringify({ status: view.status, error: view.error }));
+  assert.equal(vendor.seen.launches.length, 1);
+  assert.equal(vendor.seen.launches[0].boxAllow, "none", "the code sandbox's claim says no network, so the launch's allow-list is never filled in");
+});
+
+test("a run whose cap has no room for its code sandbox's first stretch parks for a raise, and nothing runs", { timeout: 120_000 }, async (t) => {
+  // A stretch of the test's sandbox is 300 s of 2 vCPU and 4 GiB: $7.20 at these prices, over a $1 cap.
+  const { row, vendor } = await ranOn(t, { ...NAMED, ...PRICES }, FLOWS.plain, { capUsd: 1 });
+  assert.equal(row.state, "parked", JSON.stringify({ state: row.state, summary: row.summary }));
+  assert.equal(vendor.seen.made, 0, "no sandbox was made");
+  assert.equal(vendor.seen.execs, 0, "the code never ran");
+  assert.equal(Math[CALLS], undefined);
+});
+
+test("a code node stopped short of an outcome on its sandbox fails the run as code_node_failed, in words that name it", { timeout: 120_000 }, async (t) => {
+  const shape = { flow: flowOf({ node: "code", label: "sum", code: "() => ({ result: { n: 1, pad: \"x\".repeat(9 * 1024 * 1024) } })" }), input: {} };
+  const { view, vendor } = await ranOn(t, { ...NAMED }, shape);
+  assert.equal(view.status, "failed");
+  assert.equal(view.error?.code, "code_node_failed", JSON.stringify(view.error));
+  assert.match(view.error?.message ?? "", new RegExp(`code node "sum" gave a result of \\d+ bytes, over the ${CODE_NODE_MAX_BYTES}`));
+  assert.equal(vendor.computers.size, 0, "the failed run let its sandbox go");
+});
 
 test("a workflow whose code node is never reached rents no sandbox", { timeout: 120_000 }, async (t) => {
   const shape = { flow: flowOf({ node: "map", label: "each", itemsPath: "items", as: "result", body: { node: "code", label: "double", code: counted("s.item * 2") } }, { type: "array" }), input: { items: [] } };

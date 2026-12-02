@@ -93,6 +93,8 @@ export function deniedGlobalReferences(src: string): string[] {
 const EMPTY_SOURCE = "code transform source must be a non-empty string";
 const ASYNC_FUNCTION = "code transforms are synchronous; async functions are not supported";
 const THENABLE = "code transforms are synchronous; returned a Promise or thenable";
+/** The start of the error a code node's program gives for a value JSON would drop silently (a function, a symbol). */
+const NOT_JSON = "a code node run in an isolated computer must return JSON data, and its value holds a ";
 
 /** The factory's body: `src` evaluated once, strict, under the denied globals' parameters. Both compileTransform and
  *  transformProgram build their function from this one text, so a code node means the same wherever it runs. */
@@ -144,7 +146,7 @@ export type TransformOutcome = { readonly ok: true; readonly value?: unknown; re
  * rather than in its own process. Run with `node run.mjs` in a directory holding `in.json` ({ state, ctx }), it builds
  * the function exactly as compileTransform does (the same factory text, denied globals and synchronous checks), calls
  * it once with the state and ctx, and writes a TransformOutcome to `out.json`. A value JSON can't carry (a BigInt, a
- * cycle) is an error. The program writes nothing else and reads no environment: the isolation is the computer's.
+ * cycle, or a function or symbol, which JSON would drop without a word) is an error. The program writes nothing else and reads no environment: the isolation is the computer's.
  */
 export function transformProgram(src: string): string {
   if (typeof src !== "string" || !src.trim()) throw new Error(EMPTY_SOURCE);
@@ -166,7 +168,12 @@ export function transformProgram(src: string): string {
     `  if (isPromise(result)) { void Promise.prototype.then.call(result, undefined, () => {}); throw new Error(${text(THENABLE)}); }`,
     `  if (result && typeof result.then === "function") throw new Error(${text(THENABLE)});`,
     `  outcome = result === undefined ? { ok: true, undefined: true } : { ok: true, value: result };`,
-    `  outcome = JSON.stringify(outcome);`,
+    `  const kept = outcome;`,
+    `  outcome = JSON.stringify(outcome, function (key, value) {`,
+    `    if (typeof value !== "function" && typeof value !== "symbol") return value;`,
+    `    const where = this === kept && key === "value" ? "" : " at " + JSON.stringify(key);`,
+    `    throw new Error(${text(NOT_JSON)} + typeof value + where);`,
+    `  });`,
     `} catch (e) {`,
     `  outcome = JSON.stringify({ ok: false, error: String(e?.message ?? e) });`,
     `}`,

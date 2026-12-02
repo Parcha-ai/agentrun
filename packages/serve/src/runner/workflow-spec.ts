@@ -25,6 +25,7 @@ import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { codeNodesInProcess, codeSandboxSettingOf } from "../runnable.js";
 import type { ComputerDeps } from "../workspace/computer-deps.js";
 import type { ComputerForClaim } from "./adapter-run-spec.js";
+import { type CodeNodeEndCode } from "./code-nodes-off.js";
 import { type CodeSandbox, codeSandbox, NO_FOLDER } from "./code-sandbox.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
@@ -383,23 +384,26 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     const inProcess = hasCodeNodes && codeNodesInProcess(env, mode);
     let code: CodeSandbox | undefined;
     // Told by the host once its loop's hooks are wired (build): a run whose code nodes get no sandbox ends in its words.
-    let codeRefused: ((words: string) => void) | undefined;
+    let codeEnded: ((code: CodeNodeEndCode, words: string) => void) | undefined;
     const codeSandboxDeps = deps.codeSandbox;
     if (hasCodeNodes && !inProcess && codeSandboxDeps) {
       const pause = async (refusal: { refuse: string; figures?: unknown }) => parkAt({ message: refusal.refuse, forGood: false, ...(refusal.figures ? { figures: refusal.figures } : {}) } as CapRefusal);
+      // The sandbox is made at a node, inside the run's paid call: a cap with no room for its first stretch parks the run
+      // for a raise (pauseAtCreate), as a later stretch's refusal does, rather than failing the node.
       code = codeSandbox(
         async () => {
           if (!paidTools) throw new Error("the run's ledger is not open yet, so no sandbox's time could be booked");
           const setting = codeSandboxSettingOf(env);
           return codeSandboxDeps.computerForClaim(
-            // No revision (a workflow names no computer) and no allow-list (no network); the claim itself, as the live view fences on it.
-            { runId: claim.runId, epoch: claim.epoch ?? 1, claim, folderless: true, ...(setting ? { computer: setting } : {}) },
+            // No revision (a workflow names no computer), and no network: "none" said, never left out, since the claim fills
+            // an absent one from the run's launch (computer-deps.ts claimComputer). The claim itself, as the live view fences on it.
+            { runId: claim.runId, epoch: claim.epoch ?? 1, claim, folderless: true, boxAllow: "none", ...(setting ? { computer: setting } : {}) },
             codeSandboxDeps.store,
-            { ...codeSandboxDeps.computerDeps, mode, noExec: noExecRegionOf(archil), workspace: NO_FOLDER, sealKey: deps.sealKey, compute: { ledger: { paid: paidTools, pause }, env }, ...(run?.signal ? { signal: run.signal } : {}) },
+            { ...codeSandboxDeps.computerDeps, mode, noExec: noExecRegionOf(archil), workspace: NO_FOLDER, sealKey: deps.sealKey, compute: { ledger: { paid: paidTools, pause, pauseAtCreate: true }, env }, ...(run?.signal ? { signal: run.signal } : {}) },
           );
         },
         (call) => (paidTools ? { call, paid: paidTools, pause } : { call }),
-        { refused: (error) => codeRefused?.(error.message) },
+        { refused: (error) => codeEnded?.(error.code, error.message), failed: (error) => codeEnded?.(error.code, error.message) },
       );
     }
     // The call nodes' effects as they run (KINDS.nodeEffect on NODE_LOG_SESSION), opened at harnessReady: the run's graph
@@ -452,7 +456,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       endPatch: async () => endPatchOf(booking, run?.journal),
       build: (loopHooks: WorkflowHostHooks) => {
         hooks.setPark(loopHooks);
-        codeRefused = (words) => loopHooks.codeNodesOff(words);
+        codeEnded = (code, words) => loopHooks.codeNodeFailed(code, words);
         const hostDeps: WorkflowHostDeps = {
           modelOf,
           // Each model node's execution, kept on the node log (KINDS.nodeModel) before it runs: its path, the tier it asked
@@ -473,7 +477,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           // step whatever the server checked.
           ...(code ? { runCode: code.runCode } : {}),
           codeNodes: inProcess,
-          onCodeNodesOff: (error) => loopHooks.codeNodesOff(error.message),
+          onCodeNodesOff: (error) => loopHooks.codeNodeFailed(error.code, error.message),
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
           // parks the run through the loop's hook, the same as a model node's. The cap is wired at harnessReady, so the

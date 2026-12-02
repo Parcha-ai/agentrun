@@ -65,6 +65,20 @@ test('a value JSON cannot carry is the program\'s error, never a silent drop', (
   assert.match(outcome.error, /BigInt/);
 });
 
+test('a function or a symbol in the value is the program\'s error, never a silent drop', () => {
+  for (const [src, where] of [
+    ['() => ({ total: () => 1 })', /function at "total"/],
+    ['() => () => 1', /holds a function$/],
+    ['() => [1, Symbol("s")]', /symbol at "1"/],
+    ['() => ({ deep: { f() {} } })', /function at "f"/],
+  ]) {
+    const outcome = viaProgram(src, state, ctx);
+    assert.equal(outcome.ok, false, src);
+    assert.match(outcome.error, /must return JSON data/, src);
+    assert.match(outcome.error, where, src);
+  }
+});
+
 test('an empty source is refused before any program is made, in compileTransform\'s words', () => {
   assert.throws(() => transformProgram('  '), /non-empty string/);
   assert.throws(() => compileTransform('  '), /non-empty string/);

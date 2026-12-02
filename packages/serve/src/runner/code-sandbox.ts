@@ -11,7 +11,7 @@ import type { ComputerClient, DaemonMethods } from "@parcha/agentrun-computer";
 import { type CodeNode, TRANSFORM_FILES, type TransformOutcome, transformProgram, WorkflowCodeError } from "@parcha/agentrun-dsl";
 import { bookedIn, type Ledger } from "../paid-calls.js";
 import { CODE_SANDBOX_ENV } from "../runnable.js";
-import { CodeNodesOff } from "./code-nodes-off.js";
+import { CODE_NODE_FAILED_CODE, CodeNodesOff } from "./code-nodes-off.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { Workspace } from "../workspace/workspace.js";
 
@@ -41,7 +41,7 @@ export interface CodeSandbox {
  *  result, a sandbox call that failed), in words that name it. Its code's own failure is the DSL's WorkflowCodeError. */
 export class CodeNodeFailed extends Error {
   override name = "CodeNodeFailed";
-  readonly code = "code_node_failed";
+  readonly code = CODE_NODE_FAILED_CODE;
 }
 
 /** The Workspace a folderless claim is given: it holds no folder, so nothing reads it (ClaimLaunch.folderless). A read
@@ -58,7 +58,7 @@ export const NO_FOLDER: Workspace = new Proxy({} as Workspace, {
  * first code node; `ledger` is the run's one ledger for that node (its paid tool session and its park), under which the
  * lazy sandbox is made (it is made only inside one of the run's calls: paid-calls.ts inToolCall).
  */
-export function codeSandbox(claim: () => Promise<ClaimComputer>, ledger: (call: string) => Ledger, { timeoutMs = CODE_NODE_TIMEOUT_MS, refused }: { readonly timeoutMs?: number; readonly refused?: (error: CodeNodesOff) => void } = {}): CodeSandbox {
+export function codeSandbox(claim: () => Promise<ClaimComputer>, ledger: (call: string) => Ledger, { timeoutMs = CODE_NODE_TIMEOUT_MS, refused, failed }: { readonly timeoutMs?: number; readonly refused?: (error: CodeNodesOff) => void; readonly failed?: (error: CodeNodeFailed) => void } = {}): CodeSandbox {
   let claimed: Promise<ClaimComputer> | undefined;
   /** A run with no sandbox for its code nodes ends in words that say so (code_nodes_off), told to `refused` first. */
   const off = (label: string, why: string): CodeNodesOff => {
@@ -80,32 +80,37 @@ export function codeSandbox(claim: () => Promise<ClaimComputer>, ledger: (call: 
   const runCode: RunCode = async (node, state, ctx) => {
     const label = ctx.label || node.label;
     const call = `code:${label}@${ctx.executionPath}`;
-    return bookedIn(ledger(call), async () => {
-      const own = await client(label);
-      const said = <M extends keyof DaemonMethods>(method: M, params: DaemonMethods[M]["params"], doing: string) => daemonCall(own, method, params, ctx.signal, `code node "${label}" could not ${doing}`);
-      const program = transformProgram(node.code);
-      const input = Buffer.from(JSON.stringify({ state, ctx: { ...(ctx.sop === undefined ? {} : { sop: ctx.sop }) } }), "utf8");
-      if (input.length > CODE_NODE_MAX_BYTES) throw new CodeNodeFailed(`code node "${label}" did not run: its state is ${input.length} bytes, over the ${CODE_NODE_MAX_BYTES} a code node is given.`);
-      const dir = `${CODE_ROOT}/${randomUUID()}`;
-      await said("files.mkdir", { path: dir, parents: true, mode: 0o700 }, "make its directory on the sandbox");
-      try {
-        await writeAll(said, `${dir}/${TRANSFORM_FILES.program}`, Buffer.from(program, "utf8"));
-        await writeAll(said, `${dir}/${TRANSFORM_FILES.input}`, input);
-        const ran = await said("exec.run", { argv: ["node", TRANSFORM_FILES.program], cwd: dir, env: CODE_ENV, timeoutMs, maxOutput: 16 * 1024 }, "run on the sandbox");
-        if (ran.timedOut) throw new CodeNodeFailed(`code node "${label}" ran past ${Math.round(timeoutMs / 1000)} s and was stopped.`);
-        if (ran.exitCode !== 0) {
-          const stderr = Buffer.from(ran.stderr, "base64").toString("utf8").trim();
-          if (ran.exitCode === 127 || /node: (command )?not found|no such file or directory.*node/i.test(stderr)) throw new CodeNodeFailed(`code node "${label}" did not run: this sandbox has no node (Node.js) to run it with.`);
-          throw new CodeNodeFailed(`code node "${label}" failed on the sandbox (exit ${ran.exitCode ?? ran.signal ?? "unknown"})${stderr ? `: ${stderr.slice(-500)}` : "."}`);
-        }
-        const outcome = parseOutcome(await readAll(said, `${dir}/${TRANSFORM_FILES.output}`, label), label);
-        // The code's own failure, in the words and class the DSL gives it when it runs one in process.
-        if (!outcome.ok) throw new WorkflowCodeError(label, new Error(outcome.error));
-        return outcome.undefined ? undefined : outcome.value;
-      } finally {
-        await own.call("files.remove", { path: dir, recursive: true }).catch(() => undefined);
-      }
+    // A node stopped short of an outcome is told to `failed` before it throws, so the run's end keeps its code and words.
+    return bookedIn(ledger(call), () => ranOn(label, node, state, ctx)).catch((error: unknown) => {
+      if (error instanceof CodeNodeFailed) failed?.(error);
+      throw error;
     });
+  };
+  const ranOn = async (label: string, node: CodeNode, state: unknown, ctx: Parameters<RunCode>[2]): Promise<unknown> => {
+    const own = await client(label);
+    const said = <M extends keyof DaemonMethods>(method: M, params: DaemonMethods[M]["params"], doing: string) => daemonCall(own, method, params, ctx.signal, `code node "${label}" could not ${doing}`);
+    const program = transformProgram(node.code);
+    const input = Buffer.from(JSON.stringify({ state, ctx: { ...(ctx.sop === undefined ? {} : { sop: ctx.sop }) } }), "utf8");
+    if (input.length > CODE_NODE_MAX_BYTES) throw new CodeNodeFailed(`code node "${label}" did not run: its state is ${input.length} bytes, over the ${CODE_NODE_MAX_BYTES} a code node is given.`);
+    const dir = `${CODE_ROOT}/${randomUUID()}`;
+    await said("files.mkdir", { path: dir, parents: true, mode: 0o700 }, "make its directory on the sandbox");
+    try {
+      await writeAll(said, `${dir}/${TRANSFORM_FILES.program}`, Buffer.from(program, "utf8"));
+      await writeAll(said, `${dir}/${TRANSFORM_FILES.input}`, input);
+      const ran = await said("exec.run", { argv: ["node", TRANSFORM_FILES.program], cwd: dir, env: CODE_ENV, timeoutMs, maxOutput: 16 * 1024 }, "run on the sandbox");
+      if (ran.timedOut) throw new CodeNodeFailed(`code node "${label}" ran past ${Math.round(timeoutMs / 1000)} s and was stopped.`);
+      if (ran.exitCode !== 0) {
+        const stderr = Buffer.from(ran.stderr, "base64").toString("utf8").trim();
+        if (ran.exitCode === 127 || /node: (command )?not found|no such file or directory.*node/i.test(stderr)) throw new CodeNodeFailed(`code node "${label}" did not run: this sandbox has no node (Node.js) to run it with.`);
+        throw new CodeNodeFailed(`code node "${label}" failed on the sandbox (exit ${ran.exitCode ?? ran.signal ?? "unknown"})${stderr ? `: ${stderr.slice(-500)}` : "."}`);
+      }
+      const outcome = parseOutcome(await readAll(said, `${dir}/${TRANSFORM_FILES.output}`, label), label);
+      // The code's own failure, in the words and class the DSL gives it when it runs one in process.
+      if (!outcome.ok) throw new WorkflowCodeError(label, new Error(outcome.error));
+      return outcome.undefined ? undefined : outcome.value;
+    } finally {
+      await own.call("files.remove", { path: dir, recursive: true }).catch(() => undefined);
+    }
   };
   return {
     runCode,

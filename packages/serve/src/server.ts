@@ -2396,7 +2396,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A self-hosted (Mode 1) operator is told of the in-process escape hatch too; a hosted (Mode 2) one never takes it.
     const hatch = mode === 1 ? ` Or, where every workflow's author is trusted with this machine, start it with --allow-code-nodes (${CODE_NODES_ENV}=1) to run them in its own process, which is not a security boundary.` : "";
     if (!setting) return { refused: `this server names no sandbox for them: its operator sets ${CODE_SANDBOX_ENV} to the sandbox provider agent runs use.${hatch}` };
-    const ready = await computerReadiness(setting, mode, registry, runnerKeys(), dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), { folderless: true, subject: `The sandbox for them (${codeSandboxSettingOf(over) ? `${CODE_SANDBOX_ENV}=${setting.provider}` : "this server's default"})` });
+    // Checked with no network, as its claim makes it (workflow-spec.ts): a provider whose sandbox always reaches out is refused.
+    const ready = await computerReadiness(setting, mode, registry, runnerKeys(), dockerAnswers, "none", (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), { folderless: true, subject: `The sandbox for them (${codeSandboxSettingOf(over) ? `${CODE_SANDBOX_ENV}=${setting.provider}` : "this server's default"})` });
     return "refused" in ready ? { refused: `${ready.refused.replace(/[.!?]+$/, "")}.${hatch}` } : ready;
   };
   // The in-process escape hatch is said at the start, every start: what it does on a self-hosted (Mode 1) server, and that a
