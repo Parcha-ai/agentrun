@@ -57,8 +57,8 @@ Reasoning tokens are not on chat spans yet.
 
 ### Logs
 
-The same two variables send the server's and the runner's log lines (the `at=… event=…` lines of their logs; a notice
-or a fault's stack written straight to stderr is not one) to Sentry's **Logs** too ([Sentry: OTLP
+The same two variables send the server's and the runner's log lines (every line of their logs; a notice or a fault's
+stack the server writes straight to stderr is not one) to Sentry's **Logs** too ([Sentry: OTLP
 logs][sentry-otlp-logs]): the exporter adds `/v1/logs` to the combined endpoint. Sentry's page names the logs-only
 variables, and those work as written: `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (the one ending in
 `/integration/otlp/v1/logs`) and `OTEL_EXPORTER_OTLP_LOGS_HEADERS`. Each line is one log, its fields searchable as
