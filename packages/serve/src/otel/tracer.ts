@@ -96,8 +96,9 @@ export interface RunTrace {
    *  restart's spec), nothing changes. */
   known(run: TracedRun): void;
   /** A model request admitted (`route`: the session's route it came by, where it names one): its chat span starts now,
-   *  and the function it returns ends it with how it ended. One the claim's end finds still open ends interrupted. */
-  request(model: string | undefined, route?: string): (usage: ModelUsage, ended?: Ended) => void;
+   *  and the function it returns ends it with how it ended and, where its harness reports it, the model that answered
+   *  (`answered`, cut as any name is). One the claim's end finds still open ends interrupted. */
+  request(model: string | undefined, route?: string): (usage: ModelUsage, ended?: Ended, answered?: string) => void;
   /** An event of the session (genai.ts tracedEvent): a tool call's start and end; on a plan-billed harness, its turns. */
   event(event: TraceEvent): void;
   /** The claim ended (`failed`: why, when it failed): every span still open ends, and is handed to the exporter, which
@@ -128,7 +129,7 @@ export function postedTracing(post: (method: string, args: unknown[]) => void): 
         request: (model, route) => {
           const id = requests++;
           post("request", [id, model, route]);
-          return (usage, ended) => post("ended", [id, usage, ended]);
+          return (usage, ended, answered) => post("ended", answered === undefined ? [id, usage, ended] : [id, usage, ended, answered]);
         },
         event: (event) => {
           if (event.type === "other" && heard) return;
@@ -203,7 +204,7 @@ function usageOf(value: unknown): ModelUsage {
 export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text: string) => string, agent?: AgentOfRun): { post(method: string, args: readonly unknown[]): void; end(failed: string): Promise<void> } {
   let trace: RunTrace | undefined;
   const ofRun = agent ? { agent: tracedAgent(agent, redact) } : {};
-  const requests = new Map<number, (usage: ModelUsage, ended?: Ended) => void>();
+  const requests = new Map<number, (usage: ModelUsage, ended?: Ended, answered?: string) => void>();
   const name = (value: unknown): string | undefined => (typeof value === "string" ? written(value, redact) : undefined);
   const shaped = (value: unknown, shape: RegExp): string | undefined => {
     const cut = name(value);
@@ -227,7 +228,7 @@ export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text:
         if (!requests.has(args[0]) && requests.size < OPEN_MAX) requests.set(args[0], trace.request(name(args[1]), route === undefined ? undefined : keptId(route)));
       }
       else if (method === "ended" && typeof args[0] === "number") {
-        requests.get(args[0])?.(usageOf(args[1]), endedOf(args[2]));
+        requests.get(args[0])?.(usageOf(args[1]), endedOf(args[2]), name(args[3]));
         requests.delete(args[0]);
       } else if (method === "event") {
         const event = fields(args[0]);
@@ -403,9 +404,9 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
           const asked = { ...(model ? { model } : {}), ...(route === undefined ? {} : { route }) };
           const span = child(spanName.chat(model ?? on.model), api.SpanKind.CLIENT, chatAttributes(on, asked));
           chats.add(span);
-          return guarded((usage: ModelUsage, ended?: Ended) => {
+          return guarded((usage: ModelUsage, ended?: Ended, answered?: string) => {
             if (!chats.delete(span)) return;
-            const attributes = chatAttributes(on, asked, usage, ended);
+            const attributes = chatAttributes(on, asked, usage, ended, answered);
             span.setAttributes(attributes);
             if (attributes["error.type"] !== undefined) span.setStatus({ code: api.SpanStatusCode.ERROR });
             span.end();

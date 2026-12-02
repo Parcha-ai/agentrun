@@ -1,7 +1,8 @@
 # Send run traces to Sentry or any OpenTelemetry backend
 
-AgentRun's server can export a trace of every run on a pi or CLI harness over OTLP/HTTP: an `invoke_agent` span for
-the run, a `chat` span per model request with its tokens, and an `execute_tool` span per tool call. The spans follow the OpenTelemetry GenAI
+AgentRun's server can export a trace of every run over OTLP/HTTP (on a pi or CLI harness, a workflow, a backend SDK run
+or a native job): an `invoke_agent` span for the run, a `chat` span per model request with its tokens, and an
+`execute_tool` span per tool call. The spans follow the OpenTelemetry GenAI
 semantic conventions ([v0.1.0][genai]), so any backend that reads those shows a run's model calls, tool calls, tokens
 and cost with no SDK of its own in the run. This page sets it up for Sentry, and for any other backend through an
 OpenTelemetry Collector. What the trace holds and the variables it takes are in
@@ -35,7 +36,12 @@ Then open **Explore → Agents** in Sentry ([Sentry: Agents][sentry-agents]):
   `agentrun.harness`.
 - **Traces**: one trace per run. Its root is `invoke_agent {agent name}`; under it, `chat {model}` for each model request
   and `execute_tool {tool}` for each tool call, in order, each with its duration and any error. A run that a runner
-  took up again (a resume) has one `invoke_agent` span per claim, all in the same trace.
+  took up again (a resume) has one `invoke_agent` span per claim, all in the same trace. A backend SDK run's and a native
+  job's model requests are their own, never seen by the server: a backend SDK run's job is one `chat` span with the
+  usage its completion reports, and a native job's turn one `chat` span with the usage its CLI reports for the turn. A
+  job or turn that failed is in error with `error.type=error_after`, one cancelled or stopped with `stopped`, with no
+  token counts.
+  Their calls are the ones they report.
 - **LLM Calls**: each `chat` span with its provider, model and tokens: `gen_ai.usage.input_tokens` (the whole input,
   cache included), `gen_ai.usage.cache_read.input_tokens`, the cache write, and `gen_ai.usage.output_tokens`.
 - **Cost**: Sentry prices each `chat` span from its tokens and model when its price list knows the model
@@ -46,8 +52,8 @@ Then open **Explore → Agents** in Sentry ([Sentry: Agents][sentry-agents]):
 
 Two attributes Sentry reads are filled in by Sentry rather than sent:
 
-- `gen_ai.response.model` is not set. Sentry uses `gen_ai.request.model` in its place
-  ([Relay][relay-model]).
+- `gen_ai.response.model` is set only on a native job's turn and a backend SDK run's job, whose harness says which
+  model answered. Elsewhere Sentry uses `gen_ai.request.model` in its place ([Relay][relay-model]).
 - The cache write goes under both names: `gen_ai.usage.cache_write.input_tokens` (OpenTelemetry's) and
   `gen_ai.usage.cache_creation.input_tokens` (the one Sentry's cost reads, [Relay][relay-cost]). Sentry prices the
   uncached input as `input_tokens - cache_read - cache_creation` ([Relay][relay-raw]), which is why `input_tokens`
