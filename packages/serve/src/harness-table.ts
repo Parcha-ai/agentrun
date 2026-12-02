@@ -24,7 +24,7 @@ import { CURSOR_DEFAULT_MODEL, CURSOR_KEY, cursorCardOf, cursorHidden, cursorLim
 import type { AdapterNeeds } from "./adapters.js";
 import { DEFAULT_HARNESS, HARNESS_ID_PATTERN, type HarnessId, PLAN_HARNESSES, RESERVED_HARNESS_IDS } from "./harness.js";
 import { HARNESS_INSTALLS, type HarnessInstallEntry, type HarnessPins } from "./harness-install.js";
-import { chooseModel, gatewayClaudeModel, hostModel } from "./model.js";
+import { chooseModel, gatewayClaudeModel, hostModel, MODEL_PROVIDER } from "./model.js";
 import { HarnessUnavailable, type ModelChoice, modelOn, openRouterOnly, priceModelFor, providerFor } from "./provider.js";
 import { modelWire, routedId, wireOf, WIRES } from "./wires.js";
 import type { SkillCheck } from "./skills.js";
@@ -226,10 +226,12 @@ function adapterEntry(facts: AdapterFacts, make: (env: NodeJS.ProcessEnv, needs:
     ...(installs ? { installs } : {}),
     ...extra,
     // Its wire's vendor's model, or that vendor's on OpenRouter; behind serve's gateway, on the wire it serves, any id,
-    // which is the gateway's own string and names no provider here. One that runs on a ChatGPT plan, the plan's models.
-    // A model the route translates onto its wire (wires.ts routed: an Ollama model on Messages or Responses), where its
-    // proxy forwards with the route's fetch (its forwardsRoute fact), except behind a gateway.
-    runs: (env, model) => (gateway && Boolean(env.AGENT_MODEL_BASE_URL)) || model.slice(0, Math.max(0, model.indexOf("/"))) === vendor || onOpenRouter(model, vendor) || (onPlan && model.startsWith(`${PLAN_PROVIDER}/`)) || (facts.forwardsRoute === true && routedId(wire, model) && !env.AGENT_MODEL_BASE_URL),
+    // which is the gateway's own string and names no provider here, and on Messages any model the run names as the
+    // gateway's (`agent-model/<id>`, a GPT or Gemini model included: the gateway takes Messages for every model it serves).
+    // One that runs on a ChatGPT plan, the plan's models. A model the route translates onto its wire (wires.ts routed: an
+    // Ollama model on Messages or Responses), where its proxy forwards with the route's fetch (its forwardsRoute fact),
+    // except behind a gateway.
+    runs: (env, model) => (Boolean(env.AGENT_MODEL_BASE_URL) && (gateway || model.startsWith(`${MODEL_PROVIDER}/`))) || model.slice(0, Math.max(0, model.indexOf("/"))) === vendor || onOpenRouter(model, vendor) || (onPlan && model.startsWith(`${PLAN_PROVIDER}/`)) || (facts.forwardsRoute === true && routedId(wire, model) && !env.AGENT_MODEL_BASE_URL),
     onWire: (env) => facts.ownModel || openRouterOnly(wire, env),
     // Where it does not run here and its model is its own, or the run names none, no model: the harness's reason says what
     // it needs. Its wire's generic "No model yet" would name keys it never runs on (an Anthropic key for codex).
