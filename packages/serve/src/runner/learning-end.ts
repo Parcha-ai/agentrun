@@ -40,7 +40,7 @@ import { loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
 import { draftDryRunApart } from "../learn/dry-run-apart.js";
-import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
+import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, held as heldReadme, isHeld, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { handedValuesOf } from "../handed-values.js";
 import { excerptShown, MIN_SECRET, redactSecrets } from "../learn/secrets.js";
@@ -501,14 +501,18 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
     else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${[...new Set(again.map((problem) => problem.rule))].join(", ")})`);
   }
   if (text !== json && at.text(jsonPath) === text && at.text(readmePath) === readme) return { errors: [] };
+  // Held for its owner's OK when a step calls an unpriced tool: its README carries `status: pending` as committed
+  // (learn/commit.ts), so the host judges that text.
+  const pending = await heldOf(deps.store, input.runId, text, manifest);
+  const committed = pending && !isHeld(readme) ? heldReadme(readme) : readme;
   // Last, the host's judge of the draft as it would be committed: one it refuses, or could not judge, is never committed,
   // and no attempt follows (`final`), so the compile model is never asked to write around it.
-  const judged = await judgedProblems(deps, { kind: "learning_workflow", agent_id: input.agentId, run_id: input.runId, round: input.round ?? 1, workflow: { name, workflow: text, readme } }, jsonPath);
+  const judged = await judgedProblems(deps, { kind: "learning_workflow", agent_id: input.agentId, run_id: input.runId, round: input.round ?? 1, workflow: { name, workflow: text, readme: committed } }, jsonPath);
   if (judged.length) return { ...refused(judged), final: true };
-  const files = [{ path: jsonPath, text }, { path: readmePath, text: readme }];
+  const files = [{ path: jsonPath, text }, { path: readmePath, text: committed }];
   return {
     errors: [],
-    kept: { name, files, ...((await heldOf(deps.store, input.runId, text, manifest)) ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
+    kept: { name, files, ...(pending ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
     digest: workflowDigest({ workflow: text }),
   };
 }

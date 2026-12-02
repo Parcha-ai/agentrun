@@ -20,7 +20,7 @@ import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-
 import { learningAt, mergesOf } from "./learn-support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { learningEndOfRun } = await import("../dist/runner/learning-end.js");
+const { checkDraftOf, learningEndOfRun } = await import("../dist/runner/learning-end.js");
 const { promotionsOf } = await import("../dist/learn/promote.js");
 const { seedOf } = await import("../dist/learning.js");
 const { learningCommit } = await import("../dist/learn/commit.js");
@@ -292,6 +292,39 @@ test("a passing draft the host refuses is never saved and never asked again: the
   const records = await promotionsOf(w.server.learning, "agent-1");
   assert.deepEqual(records.map(({ decided, check }) => [decided, check?.attempt, check?.n]), [["hold", 1, 0]], JSON.stringify(records));
   assert.match(records[0].reason, /the host refused workflow answer/);
+});
+
+// A draft whose step calls a tool with no price waits for its owner's OK: its README.md is saved with `status: pending`.
+// The host judges that README, the one the merge saves, never the draft's text before the hold. Checked through the
+// compile's check (checkDraftOf) over a store holding the run, then the run's merge (learningCommit).
+test("a draft held for its owner's OK is judged with the README it is saved with: status pending, the same text", async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-direct-commit-held-"));
+  const store = await openSqliteStore({ dataDir: dir, role: "server" });
+  t.after(async () => {
+    await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const tool = "mcp:linear/create_issue";
+  await store.agents.create({ id: "agent-1", name: "Files tickets" }, { id: "rev-1", kind: "agentic", body: { instructions: "File the ticket.", tools: [tool], learning: true } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "The checkout page is down." }, title: "t", place: { mode: "runner" } } });
+  await store.flush?.();
+  const { sha } = await seedOf(dir, store, "agent-1");
+  const flow = {
+    v: 2, name: "file-ticket",
+    schemas: { In: { type: "object", properties: { content: { type: "string" } }, required: ["content"] }, Ticket: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+    input: { schemaId: "In" }, output: { schemaId: "Ticket", path: "ticket" },
+    root: { node: "chain", steps: [{ node: "call", label: "File the ticket", via: "tool", tool, args: { title: "{content}" }, out: "Ticket", as: "ticket", deadline_s: 60 }] },
+  };
+  const text = `---\ndescription: Files a ticket for an outage; use when told something is down\n---\n${JSON.stringify(flow)}\n`;
+  const { asked, judge } = judgeOf();
+  const checked = await checkDraftOf({ store, data: dir, judge }, { runId: "run-1", agentId: "agent-1", seed: sha, draft: { name: flow.name, text }, refuse: [] });
+  assert.deepEqual(checked.errors, [], JSON.stringify(checked));
+  assert.deepEqual(checked.kept.held, ["workflows/file-ticket/README.md"], "held: its step's tool has no price");
+  assert.equal(asked.length, 1, JSON.stringify(asked));
+  assert.match(asked[0].workflow.readme, /^status: pending$/m, "the host is told the draft waits for its owner's OK");
+  const done = await learningCommit(learningOf(store, "agent-1"), { runId: "run-1", reason: "compile", files: checked.kept.files, held: checked.kept.held });
+  assert.equal(done.ok, true, JSON.stringify(done));
+  assert.equal((await learningAt(store, "agent-1")).text("workflows/file-ticket/README.md"), asked[0].workflow.readme, "what is saved is what was judged");
 });
 
 test("corrections.md another write changed while the host judged it is judged again as the merge would save it now: what is saved is what was judged", async (t) => {
