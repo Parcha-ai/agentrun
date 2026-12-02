@@ -173,9 +173,75 @@ test('the server image is built natively per architecture from the start, pushed
   assert.match(move, /for try in 1 2 3; do/);
   assert.match(move, /target="\$\(node scripts\/image-beta\.mjs --tag "\$RELEASE_TAG"\)"/);
   assert.match(move, /\[ "\$target" = "\$moved" \] && exit 0/, 'done once a read after a move gives the same answer');
-  assert.match(move, /if ! docker buildx imagetools inspect "\$IMAGE:\$target" > \/dev\/null; then/, 'a newer release whose image is not tagged yet moves beta itself');
   assert.match(move, /docker buildx imagetools create --tag "\$IMAGE:beta" "\$IMAGE:\$target"\n\s*moved="\$target"/);
   assert.equal(move.match(/--tag "\$IMAGE:beta"/g).length, 1);
+});
+
+// The step itself, run by bash as the runner does, with node, docker and sleep faked: `targets` is what image-beta.mjs prints on
+// each read; `inspect` is what docker answers for each inspect: 'ok', 'missing' (the registry's not found) or 'down' (any other error).
+const moveBeta = async ({ targets, inspect = [] }) => {
+  const dir = await mkdtemp(join(tmpdir(), 'move-beta-'));
+  try {
+    const step = jobs['image-release'].steps.find(step => step.name === 'Move beta forward');
+    await writeFile(join(dir, 'targets'), targets.join('\n') + '\n');
+    await writeFile(join(dir, 'inspect'), inspect.join('\n') + '\n');
+    const fake = body => `#!/usr/bin/env bash\nd=${JSON.stringify(dir)}\n${body}\n`;
+    await writeFile(join(dir, 'node'), fake('n=$(($(cat "$d/node.n" 2>/dev/null || echo 0)+1)); echo $n > "$d/node.n"; echo "node $*" >> "$d/log"; t=$(sed -n "${n}p" "$d/targets"); [ -n "$t" ] || exit 1; echo "$t"'), { mode: 0o755 });
+    await writeFile(join(dir, 'docker'), fake([
+      'echo "docker $*" >> "$d/log"',
+      'if [ "$3" = inspect ]; then n=$(($(cat "$d/inspect.n" 2>/dev/null || echo 0)+1)); echo $n > "$d/inspect.n"',
+      '  case "$(sed -n "${n}p" "$d/inspect")" in ok) exit 0;; missing) echo "ERROR: $4: not found" >&2; exit 1;; *) echo "ERROR: failed to do request: 502 Bad Gateway" >&2; exit 1;; esac',
+      'fi',
+    ].join('\n')), { mode: 0o755 });
+    await writeFile(join(dir, 'sleep'), fake('echo "sleep $*" >> "$d/log"'), { mode: 0o755 });
+    const env = { PATH: `${dir}:${process.env.PATH}`, IMAGE: 'ghcr.io/parcha-ai/agentrun-server', RELEASE_TAG: 'v0.1.0-beta.96' };
+    const ran = await promisify(execFile)('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], { env }).then(
+      ({ stdout }) => ({ code: 0, stdout }), error => ({ code: error.code, stdout: error.stdout }));
+    const log = (await readFile(join(dir, 'log'), 'utf8').catch(() => '')).trim().split('\n').filter(Boolean);
+    return { ...ran, log, moves: log.filter(line => / create /.test(line)).map(line => line.split(' ').at(-1)) };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+test('Move beta forward: its own release moves beta without a read of its image, and a second read that agrees ends it', async () => {
+  const ran = await moveBeta({ targets: ['v0.1.0-beta.96', 'v0.1.0-beta.96'] });
+  assert.equal(ran.code, 0);
+  assert.deepEqual(ran.moves, ['ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.96']);
+  assert.ok(!ran.log.some(line => / inspect /.test(line)), 'no read of the image this run tagged');
+  assert.equal(ran.log.filter(line => line.startsWith('node ')).length, 2);
+});
+
+test('Move beta forward: a newer release on npm moves beta there once its image reads, and again when npm moves on', async () => {
+  const ran = await moveBeta({ targets: ['v0.1.0-beta.96', 'v0.1.0-beta.97', 'v0.1.0-beta.97'], inspect: ['ok'] });
+  assert.equal(ran.code, 0);
+  assert.deepEqual(ran.moves, ['ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.96', 'ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.97']);
+  const three = await moveBeta({ targets: ['v0.1.0-beta.97', 'v0.1.0-beta.98', 'v0.1.0-beta.99'], inspect: ['ok', 'ok', 'ok'] });
+  assert.equal(three.code, 0);
+  assert.equal(three.moves.length, 3);
+  assert.match(three.stdout, /::warning::npm's latest serve changed on each of 3 reads/);
+});
+
+test('Move beta forward: only the registry\'s not found leaves beta to the newer release; other failed reads retry, then fail the job', async () => {
+  const missing = await moveBeta({ targets: ['v0.1.0-beta.97'], inspect: ['missing'] });
+  assert.deepEqual([missing.code, missing.moves], [0, []]);
+  assert.match(missing.stdout, /::notice::.*:beta stays: npm's latest serve is 0\.1\.0-beta\.97, whose image is not tagged yet/);
+
+  const blip = await moveBeta({ targets: ['v0.1.0-beta.97', 'v0.1.0-beta.97'], inspect: ['down', 'ok'] });
+  assert.equal(blip.code, 0);
+  assert.deepEqual(blip.moves, ['ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.97']);
+  assert.match(blip.stdout, /::warning::.*could not be read \(try 1 of 3\): .*502/);
+  assert.equal(blip.log.filter(line => line.startsWith('sleep ')).length, 1);
+
+  const down = await moveBeta({ targets: ['v0.1.0-beta.97'], inspect: ['down', 'down', 'down'] });
+  assert.equal(down.code, 1);
+  assert.deepEqual(down.moves, []);
+  assert.equal(down.log.filter(line => / inspect /.test(line)).length, 3);
+  assert.match(down.stdout, /::error::.*:v0\.1\.0-beta\.97 could not be read after 3 tries; .*:beta was not moved/);
+
+  const unread = await moveBeta({ targets: [] });
+  assert.notEqual(unread.code, 0, 'npm unreadable: image-beta.mjs exits 1 and the step fails');
+  assert.deepEqual(unread.moves, []);
 });
 
 test('the Helm chart is packaged from Chart.yaml as it stands and pushed once its image is tagged, with this run\'s token; its logged-out read holds nothing', () => {

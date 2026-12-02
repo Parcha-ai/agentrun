@@ -723,9 +723,21 @@ jobs:
           for try in 1 2 3; do
             target="$(node scripts/image-beta.mjs --tag "$RELEASE_TAG")"
             [ "$target" = "$moved" ] && exit 0
-            if ! docker buildx imagetools inspect "$IMAGE:$target" > /dev/null; then
-              echo "::notice::$IMAGE:beta stays: npm's latest serve is ${target#v}, whose image is not tagged yet; its release moves beta"
-              exit 0
+            # This run tagged its own image above. A newer release's image may not be tagged yet: only the registry saying so leaves
+            # beta to that release's job; any other failed read is tried again, then fails the job (release-retry.yml re-runs it).
+            if [ "$target" != "$RELEASE_TAG" ]; then
+              found=
+              for read in 1 2 3; do
+                if said="$(docker buildx imagetools inspect "$IMAGE:$target" 2>&1)"; then found=yes; break; fi
+                if grep -qiE ': not found|manifest unknown' <<< "$said"; then found=no; break; fi
+                echo "::warning::$IMAGE:$target could not be read (try $read of 3): $said"
+                sleep 15
+              done
+              if [ "$found" = no ]; then
+                echo "::notice::$IMAGE:beta stays: npm's latest serve is ${target#v}, whose image is not tagged yet; its release moves beta"
+                exit 0
+              fi
+              [ "$found" = yes ] || { echo "::error::$IMAGE:$target could not be read after 3 tries; $IMAGE:beta was not moved"; exit 1; }
             fi
             docker buildx imagetools create --tag "$IMAGE:beta" "$IMAGE:$target"
             moved="$target"
