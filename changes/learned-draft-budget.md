@@ -1,8 +1,0 @@
----
-packages: @parcha/agentrun-dsl, @parcha/agentrun-serve
-kind: fix
----
-A workflow can no longer hold its host's thread or heap through a schema pattern or a map:
-- Validation refuses a schema `pattern` (or `patternProperties` key) that can backtrack exponentially before any string is tested against it: a repeat or optional part inside a repeat that can match the same text (`(a+)+`, `(a?a?)+`, `(\w+\s?)*`), an alternation repeated more than 16 times whose branches can start alike (`(a|ab)*`), or a backreference. Such a pattern took seconds on a 30-character string and doubled with each character more. The error is `SCHEMA_INVALID`, saying which pattern and why. Patterns over 4,096 characters or 128 quantifiers are refused too. Every string format the authoring layer writes passes, and so does every pattern the repository's own workflows use. To fix a refused pattern, make each repeated part unable to match the text of the next pass (`(-[a-z0-9]+)*` instead of `([a-z0-9-]+)*`). `patternRisk(pattern)` says whether, and why, a pattern is refused.
-- A `map` node takes at most 10,000 items, and its items times the state's JSON size at most 256 Mi characters (each item runs on its own copy of the state). Past either it fails before any item runs, with a `WorkflowStateError` whose `reason` is `map_too_large`; before, ten thousand small items over a chain body ran a 2 GB heap out. `MAP_LIMITS` holds the defaults, and a host changes them with `deps.mapLimits`.
-- serve runs a learned draft's dry run in a worker thread of its own, held to 30 s and a 512 MiB heap. A draft past either fails its dry run, saying why, and the runner's other runs never wait on it. A draft that fits passes as it did.
