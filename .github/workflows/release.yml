@@ -146,10 +146,24 @@ jobs:
       - run: node scripts/generate-schema.mjs --check
       - run: pnpm run export:source
       - run: node scripts/check-generated.mjs
-      # --console: a server archive without the console and its notices stops the release.
+      # --console: a server archive without the console and its notices stops the release. The dependency audit is report
+      # only here (AGENTRUN_AUDIT=report): its advisories go into the release notes (the release-audit artifact), and a pull
+      # request that changes the dependencies is where the audit blocks (ci.yml).
       - run: pnpm run verify:packages --console
+        env:
+          AGENTRUN_AUDIT: report
+      - name: Keep the dependency advisories for the release notes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-audit
+          path: .release/audit-advisories.md
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
       - run: pnpm run verify:source
       - run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"
+        env:
+          AGENTRUN_AUDIT: report
       - name: Publish exact verified archives in dependency order
         shell: bash
         # Hosted's capabilities, read with no token: its server.version is the serve hosted runs (scripts/hosted-serve-floor.mjs).
@@ -727,8 +741,12 @@ jobs:
         with:
           name: release-changelog
           path: ${{ runner.temp }}/changelog
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-audit
+          path: ${{ runner.temp }}/release-audit
       - name: Write the notes
-        run: node scripts/release-notes.mjs --tag "$RELEASE_TAG" --changelog "${{ runner.temp }}/changelog/CHANGELOG.md" --changelog-root "${{ runner.temp }}/changelog" --image "$IMAGE:$RELEASE_TAG" --platforms "$PLATFORMS" --chart oci://ghcr.io/parcha-ai/charts/agentrun --out "${{ runner.temp }}/notes.md"
+        run: node scripts/release-notes.mjs --tag "$RELEASE_TAG" --changelog "${{ runner.temp }}/changelog/CHANGELOG.md" --changelog-root "${{ runner.temp }}/changelog" --image "$IMAGE:$RELEASE_TAG" --platforms "$PLATFORMS" --chart oci://ghcr.io/parcha-ai/charts/agentrun --advisories "${{ runner.temp }}/release-audit/audit-advisories.md" --out "${{ runner.temp }}/notes.md"
       - name: Publish the release on its tag
         id: publish-release
         env:
