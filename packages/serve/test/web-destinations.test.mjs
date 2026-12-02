@@ -24,12 +24,16 @@ test("a run's Web writes one start line naming each tool's order, keyed or keyle
   assert.doesNotMatch(lines[0], new RegExp(CANARY));
 });
 
-test("on a server holding a Parallel key, a run with no pick (auto) asks Parallel first for both tools, the guarded direct fetch behind its fetch", (t) => {
+test("on a server holding a Parallel key and no Firecrawl key, a run with no pick (auto) asks Parallel first for both tools, keyless search and the guarded direct fetch behind it", (t) => {
   const keyed = { PARALLEL_API_KEY: CANARY };
   const plane = planeFor(keyed, { tools: ["web_search", "web_fetch"] }, {});
   const lines = stderrOf(t, () => webOf({ ...keyed, [TOOL_PLANE_ENV]: JSON.stringify(plane) }));
   assert.equal(lines.length, 1, lines.join("\n"));
-  assert.match(lines[0], /^agentrun-serve: at=\S+ event=web_destinations search="parallel \(keyed\)" fetch="parallel \(keyed\) > direct" classifier=off$/, "auto on a keyed server: Parallel's extract first, the direct fetch its fallback");
+  assert.match(lines[0], /^agentrun-serve: at=\S+ event=web_destinations search="parallel \(keyed\) > firecrawl-keyless \(keyless\) > exa-keyless \(keyless\)" fetch="parallel \(keyed\) > direct" classifier=off$/, "auto on a Parallel key alone: Parallel first, keyless search and the direct fetch behind it");
+  const both = { PARALLEL_API_KEY: CANARY, FIRECRAWL_API_KEY: `${CANARY}-firecrawl` };
+  const auto = stderrOf(t, () => webOf({ ...both, [TOOL_PLANE_ENV]: JSON.stringify(planeFor(both, { tools: ["web_search", "web_fetch"] }, {})) }));
+  assert.match(auto[0], /search="firecrawl \(keyed\) > parallel \(keyed\)" fetch="firecrawl \(keyed\) > parallel \(keyed\) > direct"/, "both keys: Firecrawl on ours first, Parallel behind it, no keyless");
+  assert.doesNotMatch(auto[0], new RegExp(CANARY));
   const keyless = stderrOf(t, () => webOf({ [TOOL_PLANE_ENV]: JSON.stringify(planeFor({}, { tools: ["web_search", "web_fetch"] }, {})) }));
   assert.match(keyless[0], /search="firecrawl-keyless \(keyless\) > exa-keyless \(keyless\)" fetch="firecrawl-keyless \(keyless\) > direct"/, "no key: keyless Firecrawl, as before");
 });

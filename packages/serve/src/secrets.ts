@@ -34,7 +34,7 @@ export const MCP_AUTH = "AGENTRUN_MCP_AUTH";
 
 /** The decision keys among them: never among a run's secrets (run-secrets.ts RUN_SECRETS); the runner's claim lays them
  *  on the claim's own environment (claim-secrets.ts) for its decision providers and web tools. */
-export const DECISION_KEYS: readonly string[] = ["TYPESAFE_API_KEY", "PARALLEL_API_KEY"];
+export const DECISION_KEYS: readonly string[] = ["TYPESAFE_API_KEY", "PARALLEL_API_KEY", "FIRECRAWL_API_KEY"];
 
 const held = new Map<string, string>();
 /** Whether this process was handed its secrets over a pipe, and closed it. */

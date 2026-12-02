@@ -140,6 +140,21 @@ test("searchInTurn on a signal already stopped starts no backend, and answers a 
   assert.deepEqual(tries.map(({ provider, outcome, failure }) => [provider, outcome, failure?.class, failure?.code]), [["exa", "error", "infra", "STOPPED"]]);
 });
 
+test("searchInTurn: a backend the run's cap refused answers the call, and no backend after it is asked; any other failure passes it on", async () => {
+  const asked = [];
+  const refusedBy = { exa: { class: "refused", code: "CAP_REFUSED", message: "spend_cap_reached: Not sent" }, firecrawl: { class: "infra", code: "HTTP_500", message: "firecrawl failed" } };
+  const backend = (name, ok) => ({ name, ask: async () => (asked.push(name), ok ? { answer: { provider: name, results: [{ url: "https://one.example/", title: "One", snippet: "" }] } } : { answer: { error: refusedBy[name].message }, failure: refusedBy[name] }) });
+  const made = new Map();
+  const breakerOf = (name) => made.get(name) ?? made.set(name, searchBreaker(() => START)).get(name);
+  const tries = [];
+  const capped = await searchInTurn([backend("exa"), backend("parallel", true)], breakerOf, undefined, 60_000, tries);
+  assert.deepEqual([capped, asked], [{ error: "spend_cap_reached: Not sent" }, ["exa"]], "the cap's refusal is the answer; parallel never asked");
+  assert.deepEqual(tries.map(({ provider, outcome, failure }) => [provider, outcome, failure?.code]), [["exa", "error", "CAP_REFUSED"]]);
+  asked.length = 0;
+  const failed = await searchInTurn([backend("firecrawl"), backend("parallel", true)], breakerOf, undefined, 60_000);
+  assert.deepEqual([failed.provider, asked], ["parallel", ["firecrawl", "parallel"]], "a 5xx passes the call on");
+});
+
 test("unsentWhy: a connect-phase fetch failure or a stop before the send is unsent; anything that may have left is not", async () => {
   const { unsentWhy } = await import("../dist/providers/keyed.js");
   for (const code of ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "CERT_HAS_EXPIRED", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "ERR_TLS_CERT_ALTNAME_INVALID", "ERR_TLS_HANDSHAKE_TIMEOUT"]) {

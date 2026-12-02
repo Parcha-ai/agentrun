@@ -60,7 +60,7 @@ test("with no key, web_search and web_fetch resolve to keyless Firecrawl on ever
   }
   assert.deepEqual(planeFor({}, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" }, "a run's plane on a server with no key");
   const keyed = { PARALLEL_API_KEY: "not-a-secret" };
-  assert.deepEqual(planeFor(keyed, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "parallel", web_fetch: "parallel" }, "the Parallel key wins for both: search and fetch on it, and no URL goes to a keyless service");
+  assert.deepEqual(planeFor(keyed, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "parallel", web_fetch: "parallel", auto: ["web_search", "web_fetch"] }, "the Parallel key wins for both: search and fetch on it, and no URL goes to a keyless service");
   // The privacy line, where the resolution is shown.
   const fetchWhy = explainCapability("web_fetch", { ...base, harness: "pi" }).why;
   assert.match(fetchWhy, /web_fetch sends each URL to Firecrawl's keyless service/);

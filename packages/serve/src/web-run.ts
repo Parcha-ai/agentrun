@@ -7,13 +7,13 @@ import { pathToFileURL } from "node:url";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { createWeb, destinationsWords, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
-import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
+import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, FIRECRAWL_KEY_ENV, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf, PARALLEL_KEY_ENV } from "./decisions.js";
 import { webJevOff } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
 import { paidRequest } from "./paid-calls.js";
 import { logLine } from "./print.js";
-import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
+import { autoChainOf, fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
 import { activeHolds, type HeldView, heldViewOf, holdsFromEnv, reportHold } from "./web-holds.js";
 
 /** pi-browser's guard and reader, loaded at the first fetch, so a run that never fetches never loads pi-browser. */
@@ -32,6 +32,8 @@ export const FAUX_EXA_ENV = "AGENTRUN_SERVE_FAUX_EXA";
 /** Under `--faux` only: the URL of a fake MCP server asked in place of keyless Firecrawl. With none named, Firecrawl is
  *  never asked. */
 export const FAUX_FIRECRAWL_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL";
+/** Under --faux, the base URL of a fake of Firecrawl's keyed API (/v2/search, /v2/scrape), which keyed Firecrawl calls. */
+export const FAUX_FIRECRAWL_API_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL_API";
 
 /** The fetch's resolver and transport: the faux module's under `--faux` with one named, else none. */
 export async function fetchOptions(env: NodeJS.ProcessEnv, fauxEnv: string): Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> {
@@ -88,8 +90,9 @@ export function receiptLine(receipt: Receipt): string {
 /** `receipt`'s line (receiptLine) on the server's log: one per web_search or web_fetch call a run's Web answers. */
 export const logReceipt = (receipt: Receipt): void => serverLog(receiptLine(receipt));
 
-/** Under --faux, the variable naming each keyless provider's fake: one with none named is left out. */
-const FAUX_FAKES: Readonly<Partial<Record<string, string>>> = { "firecrawl-keyless": FAUX_FIRECRAWL_ENV, "exa-keyless": FAUX_EXA_ENV };
+/** Under --faux, the variable naming the fake of each provider with one (the keyless two and keyed Firecrawl): one with
+ *  none named is left out. */
+const FAUX_FAKES: Readonly<Partial<Record<string, string>>> = { "firecrawl-keyless": FAUX_FIRECRAWL_ENV, "exa-keyless": FAUX_EXA_ENV, firecrawl: FAUX_FIRECRAWL_API_ENV };
 
 /** `tools`, GET /capabilities' (cached), each web tool with `held`, read live: the server's holds at `now` on any provider
  *  it asks where it resolves on some harness, or on that provider's key (web-holds.ts). None held, no field. */
@@ -97,18 +100,23 @@ export function withHeld<T extends { name: string; resolves?: Readonly<Record<st
   return tools.map((tool) => {
     const op = tool.name === "web_search" ? "search" : tool.name === "web_fetch" ? "fetch" : undefined;
     if (!op || !tool.resolves) return tool;
-    const asked = new Set(Object.values(tool.resolves).flatMap((resolved): readonly string[] => (op === "search" ? searchChainOf(resolved) : fetchChainOf(resolved))));
+    // Picked or on auto's chain, with Firecrawl's key or without: every provider a run resolved so may ask.
+    const chains = (resolved: string): readonly string[] => [false, true].flatMap((auto) => [false, true].flatMap((firecrawl) => (op === "search" ? searchChainOf(resolved, auto, { firecrawl, parallel: true }) : fetchChainOf(resolved, auto, { firecrawl, parallel: true }))));
+    const asked = new Set(Object.values(tool.resolves).flatMap(chains));
     const held = heldViewOf(op, asked, now);
     return held.length ? { ...tool, held } : tool;
   });
 }
 
-/** The providers each web tool asks where the run's plane resolves it. Under --faux, a keyless provider the server names
- *  no fake for is left out, so a test never reaches the network. */
+/** The providers each web tool asks where the run's plane resolves it: on auto's chain where the plane puts it there,
+ *  each keyed provider behind the first where the run holds its key, keyless where it holds no Firecrawl key
+ *  (tool-plane.ts searchChainOf).
+ *  Under --faux, a provider the server names no fake for is left out, so a test never reaches the network. */
 export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fetch: FetchProvider[] } {
-  const { web_search: search, web_fetch: fetch } = planeOf(env);
+  const plane = planeOf(env);
+  const held = { firecrawl: handedKeyOf(env, FIRECRAWL_KEY_ENV) !== undefined, parallel: handedKeyOf(env, PARALLEL_KEY_ENV) !== undefined };
   const faked = (id: string) => !env[FAUX_ENV] || FAUX_FAKES[id] === undefined || Boolean(env[FAUX_FAKES[id]!]);
-  return { search: searchChainOf(search).filter(faked), fetch: fetchChainOf(fetch).filter(faked) };
+  return { search: searchChainOf(plane.web_search, autoChainOf(plane, "web_search"), held).filter(faked), fetch: fetchChainOf(plane.web_fetch, autoChainOf(plane, "web_fetch"), held).filter(faked) };
 }
 
 /** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0, rerank+label): on the TypeSafe key the claim handed
@@ -160,6 +168,8 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     if (key !== undefined) keys[id as KeyedProvider] = key;
   }
   const fakeFirecrawl = env[FAUX_ENV] ? env[FAUX_FIRECRAWL_ENV] : undefined;
+  const fakeFirecrawlApi = env[FAUX_ENV] ? env[FAUX_FIRECRAWL_API_ENV] : undefined;
+  const endpoints = { ...(fakeFirecrawl ? { "firecrawl-keyless": fakeFirecrawl } : {}), ...(fakeFirecrawlApi ? { firecrawl: fakeFirecrawlApi } : {}) };
   const jev = jevWebOf(env);
   const web = createWeb({
     order,
@@ -169,7 +179,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: GUARD,
     pay: paidRequest,
-    ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
+    ...(Object.keys(endpoints).length ? { endpoints } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),
       ...(env[FAUX_ENV] && env[FAUX_EXA_ENV] ? { "exa-keyless": async (...args: Parameters<typeof fetch>) => (await fauxFetch(env, FAUX_EXA_ENV))!(...args) } : {}),

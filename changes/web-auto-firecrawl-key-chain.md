@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-web
+kind: feature
+---
+web_search's and web_fetch's `auto` now runs Firecrawl on the server's own Firecrawl key, `FIRECRAWL_API_KEY` (set where the server starts, or saved in Settings → API Keys as `firecrawl`), and falls through on a failure. Search asks Firecrawl first, then Parallel where the server holds Parallel's key, then keyless Firecrawl and keyless Exa only when no Firecrawl key is held. Fetch asks Firecrawl's scrape, then Parallel's extract, then the guarded direct fetch. A provider that errors or is held passes the call to the next one. A server with neither key resolves as before. An explicit pick is the picked provider alone: a pick of `parallel` gets Parallel, and its failure is the answer. A run is handed Firecrawl's key only where its auto chain asks Firecrawl. Capabilities may now say `firecrawl` in `resolves`, and their `why` names each step. A call the run's cap refuses (`CAP_REFUSED`) is the search's answer: no provider after it is asked, so a capped run still pauses at its cap.

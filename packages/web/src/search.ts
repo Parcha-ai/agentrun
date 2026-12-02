@@ -1,7 +1,9 @@
 // web_search's one answer shape (Search), its bounds, and searchInTurn: a call asks its backends in order, each behind
 // a breaker of its own. A quota answer turns a backend off until the reset it names, else for the breaker's life; a rate
 // limit holds it for the wait it named (60 s when none), and one naming a wait past 15 minutes turns it off for that
-// wait. A backend that fails, answers no results, is held or is off passes the call to the next.
+// wait. A backend that fails, answers no results, is held or is off passes the call to the next, except where the run's
+// cap refused it (CAP_REFUSED): that refusal is the call's answer, so a capped run stops at its cap instead of searching
+// elsewhere.
 import { cutAt } from "./page.js";
 import type { SearchProvider } from "./providers/registry.js";
 
@@ -233,11 +235,14 @@ const heldWords = (name: string, holding: Holding): string =>
   `${name} is ${holding.kind === "quota" ? "out of quota" : "rate-limited"} ${Number.isFinite(holding.until) ? `until ${new Date(holding.until).toISOString().replace(/\.\d{3}Z$/, "Z")}` : "for the rest of this run"}`;
 
 /** Whether a search's answer holds nothing for the model: no results and no short answer of its own (`text`). */
+/** The code of a paid request the run's cap refused before it was sent (providers' PaidRefused). */
+export const CAP_REFUSED = "CAP_REFUSED";
 const emptyAnswer = (answer: Search): boolean => !("error" in answer) && !answer.results.length && !answer.text;
 
 /** A call's search through `backends` in turn, each behind its breaker, all under one deadline (`boundMs` or `signal`):
  *  the first with results (or a short answer of its own) answers; one answering none passes the call on, and the first
- *  such answers only when no backend after it has results. None starts on a spent deadline: one spent before any was
+ *  such answers only when no backend after it has results. One the run's cap refused (CAP_REFUSED) answers the call: no
+ *  backend after it is asked. None starts on a spent deadline: one spent before any was
  *  asked answers SEARCH_STOPPED, a stopped turn of the first not held. None left: SEARCH_UNAVAILABLE
  *  where every backend is off (a lone backend's own answer where it was asked), else the last failure (one that met a
  *  limit in its breaker's words), else searchBusy for the shortest wait. */
@@ -267,7 +272,7 @@ export async function searchInTurn(backends: readonly Backend[], breakerOf: (nam
     const outcome = "error" in answer ? "error" : emptyAnswer(answer) ? "empty" : "ok";
     // The receipt keeps what the provider said; the model reads the breaker's words for a limit.
     tries?.push({ provider: backend.name, outcome, ...("error" in answer ? { error: "error" in searched.answer ? searched.answer.error : answer.error, ...(searched.failure ? { failure: searched.failure } : {}) } : {}), ...(searched.limit ? { limit: searched.limit } : {}), ms: Math.round(performance.now() - started) });
-    if (outcome === "ok") return answer;
+    if (outcome === "ok" || searched.failure?.code === CAP_REFUSED) return answer;
     if (outcome === "empty") empty ??= answer;
     else last = answer;
   }

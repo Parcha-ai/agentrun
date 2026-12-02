@@ -8,8 +8,8 @@
 // (`provider: "parallel"`); one that names none is answered by Jev.
 //
 // The keys a run gets (decisionKeysFor): its workflow's decision providers' keys, Parallel's where one of its web tools
-// resolves to Parallel and TypeSafe's where its web tools run Jev (tool-plane.ts handsParallel, handsJevWeb), and no
-// other. The runner's claim reads them from the store and lays them on the claim's own environment
+// resolves to Parallel, Firecrawl's where auto's chain of one asks Firecrawl on the server's key, and TypeSafe's where
+// its web tools run Jev (tool-plane.ts handsParallel, handsFirecrawl, handsJevWeb), and no other. The runner's claim reads them from the store and lays them on the claim's own environment
 // (runner/claim-secrets.ts claimSecrets), the `ToolHost.env` its tools and providers read (parallelKeyOf,
 // decisionProvidersIn, web-run.ts jevWebOf), a fresh object per claim, so no run sees another's. The run's shell is
 // never given it (workspace/hands.ts shellEnv is fixed). On the OpenRouter route the Jev key is also the model
@@ -31,6 +31,8 @@ export const JEV_KEY_ENV = "TYPESAFE_API_KEY";
 export const typesafeBase = (env: NodeJS.ProcessEnv) => httpsBase(env.TYPESAFE_BASE_URL?.trim() || "https://api.typesafe.ai", "TYPESAFE_BASE_URL");
 export const JEV_OPENROUTER_KEY_ENV = "OPENROUTER_API_KEY";
 export const PARALLEL_KEY_ENV = "PARALLEL_API_KEY";
+/** Firecrawl's key, for the web tools alone (no decision node runs on it): auto's chain behind Parallel. */
+export const FIRECRAWL_KEY_ENV = "FIRECRAWL_API_KEY";
 /** The provider a decision node that names none is answered by. */
 export const DEFAULT_DECISION_PROVIDER = "jev";
 /** The adapter a workflow's typed questions run through. */
@@ -188,7 +190,7 @@ export function gatewayJevProvider(make: JevFactory, base: string, read: RunKeyR
 
 /** The keys the server hands a workflow run's process, by name: Jev's, as TYPESAFE_API_KEY or, on the OpenRouter route,
  *  as OPENROUTER_API_KEY whichever variable holds it; an OpenRouter key (openRouterKeyEnv) as OPENROUTER_API_KEY for
- *  OpenRouter's Decisions models, on either Jev route; and Parallel's. */
+ *  OpenRouter's Decisions models, on either Jev route; Parallel's; and Firecrawl's, for the web tools. */
 export function decisionKeysOf(env: NodeJS.ProcessEnv): Record<string, string> {
   const jev = jevKey(env);
   const openrouter = openRouterKeyEnv(env);
@@ -196,13 +198,15 @@ export function decisionKeysOf(env: NodeJS.ProcessEnv): Record<string, string> {
     ...(jev ? { [jev.route === "typesafe" ? JEV_KEY_ENV : JEV_OPENROUTER_KEY_ENV]: jev.key } : {}),
     ...(openrouter ? { [JEV_OPENROUTER_KEY_ENV]: env[openrouter]! } : {}),
     ...(isSet(env[PARALLEL_KEY_ENV]) ? { [PARALLEL_KEY_ENV]: env[PARALLEL_KEY_ENV]! } : {}),
+    ...(isSet(env[FIRECRAWL_KEY_ENV]) ? { [FIRECRAWL_KEY_ENV]: env[FIRECRAWL_KEY_ENV]! } : {}),
   };
 }
 
 /** What a run's decision keys are for: the providers of its workflow's typed questions (providersNamed), whether one
  *  of its web tools resolves to Parallel (tool-plane.ts' handsParallel), whose client reads Parallel's key (web-run.ts
- *  webOf), and whether one of them runs with Jev ranking its results (web-run.ts handsJevWeb), on TypeSafe's key. */
-export type DecisionNeeds = { providers: readonly string[]; parallelWeb: boolean; jevWeb?: boolean };
+ *  webOf), whether auto's chain of one asks Firecrawl on the server's key (tool-plane.ts' handsFirecrawl), and whether one
+ *  of them runs with Jev ranking its results (web-run.ts handsJevWeb), on TypeSafe's key. */
+export type DecisionNeeds = { providers: readonly string[]; parallelWeb: boolean; firecrawlWeb?: boolean; jevWeb?: boolean };
 
 /** What capabilities' why says of Jev on `tool` under the server's `env`: on, on TypeSafe's route or the gateway's, naming what the tool
  *  sends TypeSafe (a search: its objective and each result's URL, title, snippet and published date; a fetch given an objective: the
@@ -226,7 +230,7 @@ export function jevWebWhy(env: NodeJS.ProcessEnv, tool: "web_search" | "web_fetc
 
 /** The decision keys the server hands a run's process for `needs`, of those it holds (decisionKeysOf): Jev's by its route
  *  (TypeSafe's, or OpenRouter's), OpenRouter's for an OpenRouter decision node, Parallel's for a Parallel one or for a
- *  web tool that resolves to Parallel, TypeSafe's for web tools Jev ranks (`jevWeb`; on TypeSafe's route only). None
+ *  web tool that resolves to Parallel, Firecrawl's for one whose auto chain asks it (`firecrawlWeb`), TypeSafe's for web tools Jev ranks (`jevWeb`; on TypeSafe's route only). None
  *  else: a run with no decision node, no web tool on Parallel and no web tool Jev ranks gets no descriptor at all. */
 export function decisionKeysFor(env: NodeJS.ProcessEnv, needs: DecisionNeeds): Record<string, string> {
   const names = new Set<string>();
@@ -238,6 +242,7 @@ export function decisionKeysFor(env: NodeJS.ProcessEnv, needs: DecisionNeeds): R
     if (id === "parallel") { const route = parallelRoute(env); if (route) names.add(route === "parallel" ? PARALLEL_KEY_ENV : JEV_OPENROUTER_KEY_ENV); }
   }
   if (needs.parallelWeb) names.add(PARALLEL_KEY_ENV);
+  if (needs.firecrawlWeb) names.add(FIRECRAWL_KEY_ENV);
   if (needs.jevWeb && jevRoute(env) === "typesafe") names.add(JEV_KEY_ENV);
   return Object.fromEntries(Object.entries(decisionKeysOf(env)).filter(([name]) => names.has(name)));
 }
