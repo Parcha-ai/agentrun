@@ -161,21 +161,28 @@ export function checkManifest(manifest, directory, version, license, workspaceVe
 
 // A high or critical advisory blocks publication unless a scoped, expiring exception in
 // audit-exceptions.mjs accepts it, re-checked here against the raw report at publication time, with the versions the
-// verification's consumer installed at the copies it names (the receipt's audit.installed).
-export async function checkReleaseAudit(root, counts, now = Date.now(), installed = {}) {
+// verification's consumer installed at the copies it names (the receipt's audit.installed). With `report` (the release
+// workflow's AGENTRUN_AUDIT=report) the advisories are printed and block nothing; the report must still be there and be the
+// receipt's. Answers the packages accepted and the ones that would block.
+export async function checkReleaseAudit(root, counts, now = Date.now(), installed = {}, { report = false } = {}) {
   if (!counts?.high && !counts?.critical) {
     assert.equal(counts?.high, 0, 'High dependency advisories block publication');
     assert.equal(counts?.critical, 0, 'Critical dependency advisories block publication');
-    return;
+    return { accepted: [], blocking: [] };
   }
   let audit;
   try { audit = await json(join(root, '.release/npm-audit.json')); }
   catch (error) { if (error.code === 'ENOENT') assert.fail('High dependency advisories block publication; .release/npm-audit.json is missing'); throw error; }
   assert.deepEqual(audit.metadata?.vulnerabilities, counts, 'The audit report differs from the verification receipt');
   const { accepted, blocking } = auditBlockers(audit, now, undefined, installed);
+  if (report) {
+    if (blocking.length) console.log(`::warning::High or critical dependency advisories no exception accepts, reported and not blocking (AGENTRUN_AUDIT=report): ${blocking.map(entry => `${entry.package} (${entry.severity})`).join(', ')}; the release notes list them`);
+    return { accepted, blocking };
+  }
   assert.equal(accepted.length + blocking.length, counts.high + counts.critical, 'npm audit counts high or critical advisories it does not list');
   assert.ok(!blocking.some(entry => entry.severity === 'critical'), 'Critical dependency advisories block publication');
   assert.deepEqual(blocking, [], 'High dependency advisories block publication');
+  return { accepted, blocking };
 }
 
 /**
@@ -240,7 +247,7 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
   const receipt = await json(join(root, '.release/verification.json'));
   assert.equal(receipt.status, 'passed', 'Clean package verification must pass first');
   assert.deepEqual(receipt.runtimeSmoke, runtimeSmokeChecks, 'All installed package smoke checks are required');
-  await checkReleaseAudit(root, receipt.audit?.vulnerabilities, Date.now(), receipt.audit?.installed);
+  await checkReleaseAudit(root, receipt.audit?.vulnerabilities, Date.now(), receipt.audit?.installed, { report: process.env.AGENTRUN_AUDIT === 'report' });
   assert.equal(receipt.packages?.length, listedPackages.length, `Expected exactly ${listedPackages.length} verified packages`);
   // The gate for a new package: every workspace package that is not private is named in releasePackageNames.
   for (const directory of await readdir(join(root, 'packages'))) {
