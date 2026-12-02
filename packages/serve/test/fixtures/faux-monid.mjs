@@ -5,7 +5,7 @@
 // and keeps each call in `calls` for a test that calls it in its own process. It lists LISTING (GET /v1/endpoints, paged)
 // and inspects only what it lists (404 otherwise). Its endpoints, by path: /person/enrich answers at once; /tweets answers 202 and completes on its second read; /slow never
 // ends until stopped; /wallet is 402; /budget is BLOCKED; /broken FAILS; /late is a sync 408; /missing is the provider's
-// 404; /huge answers more than the model reads; /person/search is priced per result and charges $1.42; /person/lookup
+// 404; /huge answers more than the model reads (AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS characters of output, 100,000 unless set); /person/search is priced per result and charges $1.42; /person/lookup
 // is $1 a call. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
 // monid refuses it (400 MAX_COST_EXCEEDED, naming the estimate). With AGENTRUN_TEST_FAUX_MONID_DOWN set, every call is filed and then
 // fails as a fetch to a host that can't be reached does; with AGENTRUN_TEST_FAUX_MONID_STATUS, it answers that status;
@@ -127,7 +127,7 @@ export default async function fakeMonid(url, init = {}) {
     case "/budget": return json(200, { runId, status: "BLOCKED", reason: "The workspace's monthly budget is spent.", controls: [{ type: "BUDGET" }] });
     case "/late": return json(408, { runId, status: "TIMED_OUT" });
     case "/missing": return json(404, { runId, status: "COMPLETED", output: null, providerResponse: { httpStatus: 404, error: { status: 404, message: "No match found for the given query" } }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
-    case "/huge": return json(200, done(runId, body.endpoint, "y".repeat(100_000)));
+    case "/huge": return json(200, done(runId, body.endpoint, "y".repeat(Number(process.env.AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS) || 100_000)));
     case "/people/match": return json(200, { ...done(runId, body.endpoint, { person: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 26000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/search": return json(200, { ...done(runId, body.endpoint, [{ full_name: body.input?.body?.name ?? null }]), billing: { reportedCost: { value: 1_420_000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/lookup": return json(200, { ...done(runId, body.endpoint, { full_name: body.input?.body?.name ?? null }), billing: { reportedCost: { value: 1_000_000, unit: "MICRO_DOLLAR", currency: "USD" } } });

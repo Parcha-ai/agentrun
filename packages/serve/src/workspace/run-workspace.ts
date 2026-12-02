@@ -16,6 +16,15 @@ import { localWorkspace } from "./local.js";
 import { runFolder, runKey } from "./paths.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
+/** The mount credential of a Workspace a runner hands a run's own process (held.ts archil): none. Archil's mount tokens
+ *  reach the whole disk (a token user names no folder, and a mount names its folder on the client's side), so a token
+ *  in the run's hands would mount every other run's folder on that disk. The runner mints it for the computer that
+ *  mounts the run's folder, whose root helper alone takes it; this Workspace's mountSpec, and that of any Workspace its
+ *  attach answers, is refused, and nothing is minted. Its file calls, execs and attach need no token. */
+export const noMountCredential = async (): Promise<never> => {
+  throw new WorkspaceError("REFUSED", "a run's own process never holds its disk's mount credential: its runner mints it for the computer that mounts the run's folder");
+};
+
 export type RunWorkspaceOptions = {
   readonly agentId: string;
   readonly runId: string;

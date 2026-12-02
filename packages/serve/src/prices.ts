@@ -10,6 +10,7 @@ import { PROVIDERS } from "@parcha/agentrun-computer";
 import { BROWSER_PRICE_ENV, BROWSER_PRICES, browserPrice, priceEnvOf } from "./browser-cost.js";
 import { COMPUTE_PRICE_ENV, COMPUTE_UNITS, type ComputeResource, computePriceEnvOf, unmetered, unsized } from "./compute-cost.js";
 import { MODEL_KEYS } from "./model.js";
+import { SERVED_PROVIDERS } from "./model-charger.js";
 
 export type PriceSource = "setting" | "list" | "unpriced";
 export type ComputePrice = { provider: string; resource: ComputeResource; gpu_type: string | null; unit: (typeof COMPUTE_UNITS)[ComputeResource]; usd: string | null; source: PriceSource };
@@ -83,9 +84,10 @@ export function browserPrices(env: NodeJS.ProcessEnv): BrowserPrice[] {
 export const pricesInForce = (env: NodeJS.ProcessEnv): { compute: ComputePrice[]; browser: BrowserPrice[] } => ({ compute: computePrices(env), browser: browserPrices(env) });
 
 /** The providers a run's allowance may name (run-limits.ts KnownProviders): each computer and browser provider GET
- *  /settings/prices lists, and each model provider whose key this server takes (model.ts MODEL_KEYS), as their charges
- *  name them. A plan's sign-in (chatgpt, claude-login) bills its owner's plan, never a run, so none names it. */
+ *  /settings/prices lists, each model provider whose key this server takes (model.ts MODEL_KEYS), and each provider a
+ *  gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS: azure), as their charges name them. A plan's
+ *  sign-in (chatgpt, claude-login) bills its owner's plan, never a run, so none names it. */
 export const budgetProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => {
   const prices = pricesInForce(env);
-  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider), ...MODEL_KEYS.map((key) => key.id)]);
+  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider), ...MODEL_KEYS.map((key) => key.id), ...SERVED_PROVIDERS]);
 };

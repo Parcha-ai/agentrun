@@ -3,7 +3,7 @@
 // refusal for room begins CAP_REFUSAL_CODE ("out of budget", which keeps it final to pi-ai's retry whatever digits its
 // words hold); a refusal no cap could fix begins the bare code.
 import { CAP_TOLERANCE, FIT_TOLERANCE } from "./price.js";
-import type { RefusalFigures } from "./types.js";
+import type { AllowanceRoom, RefusalFigures } from "./types.js";
 
 /** What every refusal begins with. */
 export const SPEND_CAP_REACHED = "spend_cap_reached";
@@ -75,6 +75,29 @@ export function paidRefusal(cap: number, spent: number, held: number, name: stri
     text: `${SPEND_CAP_REACHED}: Not sent: this run has ${spentOf(spent, held, cap)}, and the next step, ${name}, could cost up to ${money(holdUsd)} (${basis}). Raise the cap to at least $${leastCapUsd.toFixed(2)} to continue.`,
     figures: { spentUsd: spent, heldUsd: held, needsUsd: holdUsd, leastCapUsd, step: { name, holdUsd, basis } },
   };
+}
+
+/** What a step may draw on a run with allowances: its provider's allowance left and the pool left (AllowanceRoom). */
+export const roomLeftUsd = (room: AllowanceRoom): number => (room.allowanceLeftUsd ?? 0) + room.poolLeftUsd;
+
+/** A step its provider's allowance and the run's pool cannot cover together (AllowanceRoom), on a run with allowances: a
+ *  model request's least (`step` absent) or a paid call's hold (`step`, by name), in the cap's code for each. Its words
+ *  name the provider and what is left of its allowance and of the pool; its least cap is the cap with the pool raised by
+ *  what the step lacks, since a raise of another provider's allowance never sends it. */
+export function allowanceRefusal(cap: number, spent: number, held: number, room: AllowanceRoom, needsUsd: number, step?: { name: string; holdUsd: number; basis: string }): { text: string; figures: RefusalFigures } {
+  const leastCapUsd = raiseFigure(cap, cap - roomLeftUsd(room) + needsUsd);
+  const figures: RefusalFigures = { spentUsd: spent, heldUsd: held, needsUsd, leastCapUsd, ...(step ? { step } : {}), allowance: room };
+  const [code, needs] = step ? [`${SPEND_CAP_REACHED}: `, `the next step, ${step.name}, could cost up to ${money(step.holdUsd)} (${step.basis})`] : [CAP_REFUSAL_CODE, `the next step needs at least ${leastMoney(needsUsd)}`];
+  const pool = centsMoney(Math.max(0, room.poolLeftUsd));
+  // "Raise the cap to at least $X" is the cap words' own phrase: a pause's reader takes its least cap from it.
+  const raise = (through: string) => `Raise the cap to at least $${leastCapUsd.toFixed(2)}, through ${through}, to continue.`;
+  const who = room.provider;
+  const text = who === null
+    ? `Not sent: the run's remaining budget can't cover this request: it has ${pool} left, and ${needs}. ${raise("the run's remaining budget")}`
+    : room.allowanceLeftUsd === null
+      ? `Not sent: ${who} has no allowance, and the run's remaining budget can't cover this request: it has ${pool} left, and ${needs}. ${raise(`the run's remaining budget or an allowance for ${who}`)}`
+      : `Not sent: ${who}'s allowance and the run's remaining budget can't cover this request: ${who}'s allowance has ${centsMoney(Math.max(0, room.allowanceLeftUsd))} left and the run's remaining budget ${pool}, and ${needs}. ${raise(`${who}'s allowance or the run's remaining budget`)}`;
+  return { text: `${code}${text}`, figures };
 }
 
 /** An amount rounded up to the cent, so "at most" holds. */

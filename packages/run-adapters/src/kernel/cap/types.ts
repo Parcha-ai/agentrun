@@ -37,6 +37,10 @@ export interface CapModel {
   /** `local`: a model on the host's own machine (serve's Ollama models), $0 with no provider quota behind it: a free model
    *  whose requests never count toward the run's free-model limit (free.ts limitedFree). */
   readonly local?: boolean;
+  /** Who charges for a request on it: the provider whose invoice it lands on, whose allowance pays it first on a run with
+   *  allowances (RunCapOptions.allowances). Absent: a model no provider bills the run for (a plan's, a local one, the faux
+   *  model), or one whose vendor is not known: it draws the run's pool alone. */
+  readonly chargedBy?: string;
 }
 
 /** A model request about to be sent, from any harness (pi in process, a CLI's through the model proxy). */
@@ -123,6 +127,19 @@ export interface RefusalFigures {
   /** A paid call's refusal: the call (its name, hold and basis), so a pause that lands after the refusal can say it again
    *  with the run's spend as it is then (paidRefusal). */
   readonly step?: { readonly name: string; readonly holdUsd: number; readonly basis: string };
+  /** A refusal under a run's allowances (allowanceRefusal): what the step could draw, which its words say in place of
+   *  the cap's alone. */
+  readonly allowance?: AllowanceRoom;
+}
+
+/** What a step may draw on a run with allowances: what is left of the allowance of the provider its charge names (null:
+ *  that provider has none, or its charge names none), then what is left of the run's pool (the cap less every
+ *  allowance, less every charge that drew it: one past its own allowance, or one with none). Its room is the two
+ *  together; another provider's allowance is never in it. */
+export interface AllowanceRoom {
+  readonly provider: string | null;
+  readonly allowanceLeftUsd: number | null;
+  readonly poolLeftUsd: number;
 }
 
 /** How a step ended, for settle: a model request's as booking.ts reads it; a paid call's charge (null: it did not say). */

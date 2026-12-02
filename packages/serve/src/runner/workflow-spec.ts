@@ -45,8 +45,9 @@ import { capModelOf, PI_WIRES, storeSettings } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
 import { sessionProvider } from "../port-models.js";
 import { journalSessions } from "./sessions.js";
-import { type BudgetData, type EndData, KINDS, NODE_LOG_SESSION, type RaiseData, WORKFLOW_SESSION } from "./journal-kinds.js";
+import { allowancesNowOf, type BudgetData, type EndData, KINDS, NODE_LOG_SESSION, type RaiseData, WORKFLOW_SESSION } from "./journal-kinds.js";
 import type { NodeLine } from "../pause.js";
+import { servedProviderOfHost } from "../model-charger.js";
 import { cutStrings } from "../key-refusal.js";
 import { CLOSE_MS } from "./loop.js";
 import { type CapRefusal, PAUSED_WORDS, type WorkflowCapRule, type WorkflowHostHooks, type WorkflowRunSpec, type WorkflowSpecRun } from "./workflow-loop.js";
@@ -162,10 +163,12 @@ export interface WorkflowSpecDeps {
   readonly loadImage?: LoadImage;
 }
 
-/** The run's decision providers, by id, and the one a node that names none is answered by (decisions.ts). */
+/** The run's decision providers, by id, the one a node that names none is answered by, and who each one's requests are
+ *  charged to (`chargedBy`, by id: decisions.ts DecisionRegistry). A provider it names none for draws the pool alone. */
 interface DecisionProviders {
   readonly providers: Readonly<Record<string, DecisionProvider>>;
   readonly default: string;
+  readonly chargedBy?: Readonly<Record<string, string>>;
 }
 
 /** A claimed run's revision and launch, as the builder reads them. */
@@ -176,6 +179,8 @@ interface Claimed {
   readonly workflow: Workflow;
   readonly input: Record<string, unknown>;
   readonly capUsd: number | undefined;
+  /** The launch's budgets (run-launch.ts RunLaunch.limits): its allowances bind the run's cap. Absent: none given. */
+  readonly limits?: RunLaunch["limits"];
   readonly workRoot: string;
   /** The launch's tool plane (which web tools resolve to Parallel), for scoping the run's decision keys. */
   readonly plane: RunLaunch["plane"];
@@ -186,18 +191,25 @@ interface Claimed {
 }
 
 /** The newest raise's cap on the run's root, else none: the effective cap after takeRaises wrote this claim's raise, read
- *  once the Harness is open. One root scan, oldest-to-newest; the latest `agentrun.raise` entry's capUsd wins. */
-async function raisedCapOf(harness: Harness, context: Context): Promise<number | undefined> {
+ *  once the Harness is open. One root scan, oldest-to-newest; the latest `agentrun.raise` entry's capUsd wins, and its
+ *  allowances, when it names any (journal-kinds.ts allowancesNowOf), hold with it. */
+async function raisedCapOf(harness: Harness, context: Context): Promise<{ capUsd?: number; allowances?: RaiseData["allowances"] }> {
   const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
-  if (!root) return undefined;
+  if (!root) return {};
   let capUsd: number | undefined;
+  const raises: { kind: string; data?: unknown }[] = [];
   for (let cursor: unknown = undefined; ; ) {
     const page = await root.entries({ order: "ascending" }, 500, cursor as never, context);
-    for (const entry of page.items) if (entry.kind === KINDS.raise) capUsd = (entry.data as unknown as RaiseData).capUsd;
+    for (const entry of page.items) {
+      if (entry.kind !== KINDS.raise) continue;
+      capUsd = (entry.data as unknown as RaiseData).capUsd;
+      raises.push({ kind: entry.kind, data: entry.data });
+    }
     if (page.next === undefined) break;
     cursor = page.next;
   }
-  return capUsd;
+  const allowances = allowancesNowOf(raises);
+  return { ...(capUsd === undefined ? {} : { capUsd }), ...(allowances ? { allowances } : {}) };
 }
 
 /** The run's cap rule, handed to the loop so it parks and takes raises by the kernel cap without importing it. A park
@@ -438,8 +450,10 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       },
       harnessReady: async (harness, context) => {
         // The raise this claim took (takeRaises wrote it before the workflow ran) moves the cap in place.
-        const raised = await raisedCapOf(harness, context);
+        const { capUsd: raised, allowances: raisedAllowances } = await raisedCapOf(harness, context);
         if (raised !== undefined && (effectiveCapUsd === undefined || raised > effectiveCapUsd)) effectiveCapUsd = raised;
+        // Its allowances: the raise's, else its launch's, each drawn first by its own provider's charges.
+        const allowances = raisedAllowances ?? claimed.limits?.allowances;
         // The run's ONE cap over the journal's sessions: its model requests and its decisions admit by the one rule and
         // book on one ledger (runCap's runBooking over the sessions), so each is judged on the run's whole spend and a
         // refusal's figures are the run's. Wired now the Harness is open; the proxies' hooks forward to the model booking.
@@ -447,7 +461,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         const writer = await sessions.open(SESSION);
         // Its model nodes' requests on free models count toward the run's limit of them, capped or not. A step waiting for
         // room under it (a map's branch, beside its siblings' holds) leaves at the run's stop or park, unsent.
-        const run = runCap({ sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}) });
+        const run = runCap({ sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy: servedProviderOfHost } : {}) });
         booking = await modelPortFor(writer, {
           key: SESSION,
           label: SESSION,
@@ -950,7 +964,7 @@ function decisionJudging(deps: { getCap: () => RunDecisions | undefined; provide
         if (!provider) return judge(params);
         // The cap is wired at harnessReady, before any node runs; a decision reaching here without it is a bug.
         if (!deps.getCap()) throw new Error(`decision "${params.label}": the run's decision cap was not wired before the workflow ran`);
-        priced.set(params, await decisionRequestOf(provider, params));
+        priced.set(params, chargedTo(await decisionRequestOf(provider, params), Object.hasOwn(deps.providers.chargedBy ?? {}, id) ? deps.providers.chargedBy![id] : undefined));
         try {
           return await judge(params);
         } catch (error) {
@@ -1044,6 +1058,12 @@ async function decisionRequestOf(provider: DecisionProvider, params: JudgeParams
   if (!price) return { ...base, model: openrouterModel(model, null, null) };
   return { ...base, model: openrouterModel(model, { input: price.promptUsd * 1e6, output: price.completionUsd * 1e6 }, price.maxCompletionTokens), requestUsd: price.requestUsd, imageUsd: price.imageUsd };
 }
+
+/** A decision's `request` held against `by`, the account its provider's route charges (DecisionProviders.chargedBy): its
+ *  model names it (CapModel.chargedBy), so on a run with allowances the cap draws that account's allowance before the pool
+ *  and books the decision to it. */
+const chargedTo = (request: DecisionCapRequest, by: string | undefined): DecisionCapRequest =>
+  by === undefined || request.model === "unreadable" ? request : { ...request, model: { ...request.model, chargedBy: by } };
 
 /** An OpenRouter-API model as the kernel cap prices it: a null price is refused as having no price. */
 const openrouterModel = (id: string, price: { input: number; output: number } | null, outputCeiling: number | null): CapModel => ({ id, api: "openrouter", price, outputCeiling });
@@ -1169,7 +1189,7 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const workRoot = typeof launch?.documents === "string" ? launch.documents : "/tmp";
   // The hold as every reader of a launch reads it (a hold whose refusal does not read is still a refusal).
   const read = readLaunchBody(launchRow.body);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
 }
 
 export { BACKGROUND_CONTEXT };

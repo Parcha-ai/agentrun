@@ -483,12 +483,14 @@ export type PendingApproval = {
 // The refusal words (SettingFrom, DenyFrom, NOT_RUN, RAN_UNKNOWN, denyPlace, deniedText, refusedText) live in
 // refusal-words.ts, shared with the runner's loops.
 export { type DenyFrom, deniedText, denyPlace, NOT_RUN, RAN_UNKNOWN, refusedText, type SettingFrom } from "./refusal-words.js";
-/** The refusal of an ask where no one can approve it: a server with accounts off, whose answer route takes no token.
+/** The refusal of an ask where no one can approve it: a server with accounts off (AGENTRUN_ACCOUNTS=0, the API-only
+ *  profile or a share host), whose answer route takes no token. The words name no setting: the caller of a hosted
+ *  server cannot change one, and the fix that is theirs is the tool's setting.
  *  `because`: the tool's own reason (ToolEntry.asks) for a call its setting allows, which no setting lifts. */
 export const noApproverText = (tool: string, ran: "no" | "unknown" = "no", because?: string): string =>
   because === undefined
-    ? `${DENIED_OPENING}${tool} needs the owner's approval, and this server has accounts off (AGENTRUN_ACCOUNTS=0), so no one can give it: set the tool to allow or deny in the agent's Tools. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`
-    : `${DENIED_OPENING}${tool} needs the owner's approval for this call (${because}), and this server has accounts off (AGENTRUN_ACCOUNTS=0), so no one can give it. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
+    ? `${DENIED_OPENING}${tool} needs the owner's approval, and this server has no owner sign-in, so no one can give it: set the tool to allow or deny in the agent's Tools. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`
+    : `${DENIED_OPENING}${tool} needs the owner's approval for this call (${because}), and this server has no owner sign-in, so no one can give it. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
 
 /** The Timeline row of a call that waits for an approval. */
 export const APPROVAL_ROW = "tool_approval_requested" as const;

@@ -1161,17 +1161,19 @@ test("a 16 KB OTLP header value of 900 pairs joined by %20, a 30 KB one of 1,000
     let value = "";
     for (let at = 0; value.length < 16 * 1024; at++) value += `api_key=k${String(at).padStart(4, "0")}xxxxxxxx${kinds[at % kinds.length]}`;
     const env = { ...ON, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Relay=${value}` };
-    const started = performance.now();
+    // CPU time, not wall time: on a loaded runner the wall clock counts other processes' turns (2,150 ms once in CI).
+    const before = process.cpuUsage();
     const lists = [["runnerSecrets", runnerSecrets(env)], ["hostSecrets", hostSecrets(env)]];
     const cut = otlpHeaderCut(env)("401 from relay: key k0500xxxxxxxx refused");
-    const ms = performance.now() - started;
+    const used = process.cpuUsage(before);
+    const ms = (used.user + used.system) / 1000;
     for (const [list, values] of lists) {
       const size = values.reduce((sum, held) => sum + held.length, 0);
       assert.ok(size < bound * 1024, `a 16 KB value rotating ${what}: ${list} holds ${size} characters, under ${bound} KB`);
       assert.ok(values.includes("k0000xxxxxxxx") && values.includes("k0500xxxxxxxx"), `a 16 KB value rotating ${what}: ${list} holds the first and the 501st key alone`);
     }
     assert.equal(cut, "401 from relay: key [redacted] refused", `a 16 KB value rotating ${what}: the [otel] cut takes the 501st key`);
-    assert.ok(ms < 2000, `a 16 KB value rotating ${what}: both held lists and the [otel] cut took ${Math.round(ms)} ms, under 2 s`);
+    assert.ok(ms < 2000, `a 16 KB value rotating ${what}: both held lists and the [otel] cut took ${Math.round(ms)} ms CPU, under 2 s`);
   }
 });
 

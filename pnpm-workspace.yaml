@@ -19,6 +19,18 @@ overrides:
   disk>undici: ^8.14.0
   e2b>undici: ^8.14.0
   eve>undici: ^8.14.0
+  # Patched copies of four packages whose advisories reach the tree through exact or narrow upstream ranges, so this
+  # checkout and the images built from it run none of them. A consumer of the published packages still resolves its own
+  # copies; scripts/audit-exceptions.mjs names what that install keeps, and until when.
+  # cross-spawn before 7.1.0: GHSA-ghv9-86vm-4v8m (pi-coding-agent and pi-mcp pin 7.0.6).
+  cross-spawn@<7.1.0: ^7.1.2
+  # minimatch 7.4.0 through 11.0.7: GHSA-cf2h-pxjq-68xw, GHSA-hqmv-qgp3-jx75, GHSA-c859-jr93-m5j4 (pi-coding-agent pins
+  # 11.0.3; glob 13 takes 10.x, which has no patched release).
+  minimatch@>=7.4.0 <11.0.8: ^11.0.10
+  # tar 7.5.22 up to 8.0.0: GHSA-25mm-r35j-6hgm (e2b requires ^7.5.22, through its latest release).
+  tar@>=7.5.22 <8.0.0: ^8.0.4
+  # ws 8 before 8.23.0: GHSA-37g9-w4hg-h9qr (chord names 8.21.0 as its peer).
+  ws@>=8.0.0 <8.23.0: ^8.23.1
 
 # No dependency runs an install script (npm ci --ignore-scripts before). A new dependency with one fails the install
 # until it is named here: false keeps it off.
