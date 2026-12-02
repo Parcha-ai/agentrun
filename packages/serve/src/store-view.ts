@@ -64,7 +64,13 @@ import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/a
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
 import { journalRecords, recordOf } from "./runner/journal-reader.js";
-import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
+import { agentEntriesOf } from "./runner/loop.js";
+import { builtinHarness } from "./harness-table.js";
+import { wireName } from "./catalog.js";
+import { mcpToolName } from "./tool-names.js";
+import { nameMapOf, pinnedEffect, settingsKeyOf, shellToolOf } from "./tool-gate.js";
+import { quotaCovers, quotaKeysOf, quotasView } from "./tool-quotas.js";
 import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
@@ -994,6 +1000,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     trigger: launch?.trigger ? { id: launch.trigger.id, firing_key: launch.trigger.firing_key } : null,
     // The caller's labels, as given at the start ({} when none): its own strings, never cut.
     labels: runRow.labels,
+    // Its tool quotas, as its start gave them, each with how many covered calls have run (toolQuotasRead); absent for none.
+    ...(launch?.toolQuotas?.length ? { tool_quotas: await toolQuotasRead(store, runId, launch, runRow.revisionId) } : {}),
     // Cut by the run's one cut (the pointers it was handed among them), and none for a withheld run, as its words.
     learning: unshown ? null : learningViewOf(run.learningEnd, secretsShown(values)),
     // Its screen recordings (computer.record), from the files on this machine, where its read asks for them; none for a
@@ -1003,6 +1011,30 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     poll_after_ms: settled ? 0 : 1000,
     last_progress_at: run.lastProgressAt,
   };
+}
+
+/** A run's tool quotas as its read serves them (Run.tool_quotas, tool-quotas.ts): each with `used`, the covered calls its
+ *  journal shows run to a good end in any of its agent's conversations, matched as its gate matches them (adapter-run-
+ *  spec.ts adapterRunGate): a wire name read back to its catalog name by the run's MCP and monid pins, then the settings
+ *  keys its tool is set by. A call let through and not ended yet is the gate's alone; it is counted here once it ends, so
+ *  every read after a turn's end holds that turn's calls. */
+async function toolQuotasRead(store: Store, runId: string, launch: RunLaunch, revisionId: string): Promise<Record<string, unknown>[]> {
+  const quotas = launch.toolQuotas ?? [];
+  const [pinRow, revision, entries] = await Promise.all([store.mcp.pin(runId), store.agents.revision(revisionId), agentEntriesOf(store.readJournal(runId) as never, BACKGROUND_CONTEXT)]);
+  const pin = isObject(pinRow?.body) ? (pinRow.body as Parameters<typeof pinnedEffect>[0]) : undefined;
+  const catalog = new Map<string, string>();
+  for (const [server, held] of Object.entries(pin ?? {})) for (const tool of Array.isArray(held?.tools) ? held.tools : []) catalog.set(wireName(mcpToolName(server, tool.name)), mcpToolName(server, tool.name));
+  for (const name of Object.keys(revision?.monidPin ?? {})) catalog.set(wireName(name), name);
+  const harness = launch.harness ?? harnessOfBody((revision?.body ?? {}) as { harness?: string });
+  const names = nameMapOf(harness, builtinHarness(harness)?.facts);
+  const covered = (i: number) => (recorded: string): boolean => {
+    const name = catalog.get(recorded) ?? recorded;
+    return quotaCovers(quotas[i]!, quotaKeysOf([name, shellToolOf(name) ?? settingsKeyOf(harness, name, names) ?? name]), pin ? pinnedEffect(pin, name) : undefined);
+  };
+  return quotasView(quotas, quotas.map((_, i) => {
+    const calls = toolCalls(entries, covered(i));
+    return calls.ran.size + calls.unnamed;
+  }));
 }
 
 /** The run list's answer from the store, byte-identical to runs.ts's summary: the view's subset a list shows. */
