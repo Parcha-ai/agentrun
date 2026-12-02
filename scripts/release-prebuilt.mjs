@@ -3,9 +3,10 @@
 // and verifies the cut's archives as the verify job does (.github/actions/release-archives), and keeps `.release/` as the artifact
 // `release-archives-<tree>`, named for the cut's tree. A tag cut off main is that main commit plus the release's own files, so when
 // its tree is the tree the queue's run cut, those are its archives, verified.
-//   node scripts/release-prebuilt.mjs   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT; the checkout is the tag)
-// It writes prebuilt=true with prebuilt-run and prebuilt-artifact, or prebuilt=false and why. It never fails a release: a
-// lookup that cannot be read, or finds nothing, leaves the verify job to build the archives itself.
+//   node scripts/release-prebuilt.mjs [--wait-minutes <n>]   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT; the checkout is the tag)
+// It writes prebuilt=true with prebuilt-run and prebuilt-artifact, or prebuilt=false and why, waiting up to n minutes (12 by
+// default) for the queue's job. It never fails a release: a lookup that cannot be read, or finds nothing, leaves the verify job
+// to check and verify its own build. The verify job runs it once its own build is done (.github/actions/release-archives).
 //   node scripts/release-prebuilt.mjs --match   (GITHUB_OUTPUT; the checkout is the tag, built and folded, the queue's .release/ in it)
 // The verify job still builds the tag, on its own runner; it takes the queue's archives only when this build packs every one of
 // them byte for byte (matched=true). Then the queue's verification is of these bytes. Anything else is matched=false: the job
@@ -19,6 +20,15 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { getJson } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
 import { npmSpawnSync } from './npm-command.mjs';
+
+/** The minutes `--wait-minutes <n>` names (a number from 0 to 60), or 12 without it. */
+export function waitMinutes(argv) {
+  const at = argv.indexOf('--wait-minutes');
+  if (at < 0) return 12;
+  const minutes = Number(argv[at + 1]);
+  if (argv[at + 1] === undefined || argv[at + 1] === '' || !Number.isFinite(minutes) || minutes < 0 || minutes > 60) throw new Error(`--wait-minutes takes a number of minutes from 0 to 60, not ${argv[at + 1] ?? 'nothing'}`);
+  return minutes;
+}
 
 /** The artifact name for the archives of a cut whose tree is `tree`. */
 export const artifactName = tree => `release-archives-${tree}`;
@@ -115,7 +125,7 @@ if (isMain(import.meta) && process.argv.includes('--match')) {
   try {
     const tree = git(['rev-parse', 'HEAD^{tree}']);
     const parents = git(['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
-    said = await findPrebuilt({ tree, parents, api: path => getJson(`https://api.github.com/repos/${repository}/${path}`, { token }) });
+    said = await findPrebuilt({ tree, parents, api: path => getJson(`https://api.github.com/repos/${repository}/${path}`, { token }), deadline: Date.now() + waitMinutes(process.argv) * 60_000 });
   } catch (error) {
     said = { found: false, reason: `the queue's archives could not be looked up (${error instanceof Error ? error.message : 'unknown error'})` };
   }

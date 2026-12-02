@@ -309,6 +309,8 @@ test('the archives are built, checked and verified by one composite action, its 
     /^actions\/setup-go@/,
     /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/,
     /^node scripts\/changes\.mjs --fold "\$\{RELEASE_VERSION#v\}"$/,
+    /^node scripts\/release-prebuilt\.mjs --wait-minutes 3$/,
+    /^actions\/download-artifact@[0-9a-f]{40}$/,
     /^node scripts\/release-prebuilt\.mjs --match$/,
     /^rm -rf \.release$/,
     /^node scripts\/generate-author-contract\.mjs --check$/,
@@ -318,18 +320,29 @@ test('the archives are built, checked and verified by one composite action, its 
     /git rev-parse 'HEAD\^\{tree\}' > \.release\/tree/,
   ].map(archiveStep);
   assert.ok(order.every(at => at >= 0), 'every step is there');
-  assert.deepEqual([...order].sort((x, y) => x - y), order, 'in this order: the daemon is built from the tree as it is, before the fold edits it');
+  assert.deepEqual([...order].sort((x, y) => x - y), order, 'in this order: the daemon is built from the tree as it is, before the fold edits it, and the queue\'s archives are looked for once the build is done');
   assert.equal(archives.runs.steps[archiveStep(/--fold/)].env.RELEASE_VERSION, '${{ inputs.version }}');
   assert.equal(archives.runs.steps[archiveStep(/^pnpm run verify:packages --console$/)].env.AGENTRUN_AUDIT, 'report', 'the audit is report only in a release');
   assert.match(archives.runs.steps.at(-1).run, /cp "\$file" "\.release\/changelog\/\$file"/, 'the folded changelogs go with the archives');
   assert.equal(archives.runs.steps[archiveStep(/build:daemon$/)].env.GOFLAGS, '-buildvcs=false', 'the daemon\'s bytes do not depend on the commit holding the tree');
 });
 
-test('with the queue\'s archives, the action still builds the tree, and skips the checks and the verification only when its build packs those archives', () => {
-  assert.deepEqual(archives.inputs.prebuilt, { description: archives.inputs.prebuilt.description, required: false, default: 'false' });
+test('once its build is done, the action looks for the queue\'s archives, and skips the checks and the verification only when its build packs those archives', () => {
+  assert.deepEqual(archives.inputs['find-prebuilt'], { description: archives.inputs['find-prebuilt'].description, required: false, default: 'false' });
+  assert.deepEqual(archives.inputs['github-token'], { description: archives.inputs['github-token'].description, required: false, default: '' });
+  const find = archives.runs.steps[archiveStep(/--wait-minutes 3$/)];
+  assert.equal(find.id, 'find');
+  assert.equal(find.if, "inputs.find-prebuilt == 'true'", 'only where the caller asks: the merge queue\'s own job never looks');
+  assert.equal(find.env.GH_TOKEN, '${{ inputs.github-token }}');
+  assert.equal(find['continue-on-error'], undefined, 'it never fails: a lookup that fails is prebuilt=false');
+  const download = archives.runs.steps[archiveStep(/^actions\/download-artifact@/)];
+  assert.equal(download.id, 'download');
+  assert.equal(download.if, "steps.find.outputs.prebuilt == 'true'");
+  assert.equal(download['continue-on-error'], true, 'an artifact that is gone, on a re-run after its retention, leaves the job to verify its own build');
+  assert.deepEqual(download.with, { name: '${{ steps.find.outputs.prebuilt-artifact }}', 'run-id': '${{ steps.find.outputs.prebuilt-run }}', 'github-token': '${{ inputs.github-token }}', path: '.release' });
   const match = archives.runs.steps[archiveStep(/--match$/)];
   assert.equal(match.id, 'match');
-  assert.equal(match.if, "inputs.prebuilt == 'true'");
+  assert.equal(match.if, "steps.download.outcome == 'success'", 'only archives that downloaded whole');
   assert.equal(archives.runs.steps[archiveStep(/^rm -rf \.release$/)].if, "steps.match.outputs.matched != 'true'", 'whatever is not matched goes, a partial download too');
   const verifying = [
     /^node scripts\/generate-author-contract\.mjs --check$/,
@@ -341,25 +354,19 @@ test('with the queue\'s archives, the action still builds the tree, and skips th
     /^pnpm run verify:packages --console$/,
     /^pnpm run verify:source$/,
   ];
-  for (const pattern of verifying) assert.equal(archives.runs.steps[archiveStep(pattern)].if, "inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'", `${pattern} runs unless the queue's archives matched`);
+  for (const pattern of verifying) assert.equal(archives.runs.steps[archiveStep(pattern)].if, "steps.match.outputs.matched != 'true'", `${pattern} runs unless the queue's archives matched`);
   const always = [/^pnpm install /, /^pnpm run build$/, /^actions\/setup-go@/, /build:daemon$/, /--fold/, /\.release\/tree/];
   for (const pattern of always) assert.equal(archives.runs.steps[archiveStep(pattern)].if, undefined, `${pattern} always runs`);
-  assert.equal(archives.runs.steps.filter(step => step.if !== undefined).length, verifying.length + 2, 'nothing else is conditional');
+  assert.equal(archives.runs.steps.filter(step => step.if !== undefined).length, verifying.length + 4, 'nothing else is conditional');
 });
 
-test('the verify job downloads the queue\'s archives when the gate found them, and builds the tag with the same action either way', () => {
+test('the verify job builds the tag with the same action, which looks for the queue\'s archives after the build', () => {
   const steps = jobs.verify.steps;
   const at = pattern => steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
-  const download = steps[at(/^actions\/download-artifact@[0-9a-f]{40}$/)];
-  assert.ok(download, 'pinned by commit, as every action in a workflow that holds an OIDC token');
-  assert.equal(download.id, 'download');
-  assert.equal(download.if, "needs.gate.outputs.prebuilt == 'true'");
-  assert.equal(download['continue-on-error'], true, 'an artifact that is gone by the approval, or on a re-run, leaves the job to verify its own build');
-  assert.deepEqual(download.with, { name: '${{ needs.gate.outputs.prebuilt-artifact }}', 'run-id': '${{ needs.gate.outputs.prebuilt-run }}', 'github-token': '${{ github.token }}', path: '.release' });
+  assert.equal(at(/^actions\/download-artifact@/), -1, 'nothing is downloaded before the build');
   const built = at(/^\.\/\.github\/actions\/release-archives$/);
-  assert.ok(built > at(/^actions\/download-artifact@/), 'after the download');
   assert.equal(steps[built].if, undefined, 'the tag is built on this runner every time');
-  assert.deepEqual(steps[built].with, { version: '${{ inputs.tag }}', prebuilt: "${{ steps.download.outcome == 'success' }}" }, 'the queue\'s archives only when they downloaded');
+  assert.deepEqual(steps[built].with, { version: '${{ inputs.tag }}', 'find-prebuilt': 'true', 'github-token': '${{ github.token }}' });
   const kept = steps[built + 1];
   assert.match(kept.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'the next step; pinned by commit');
   assert.equal(kept.with.name, 'release-changelog');
@@ -368,18 +375,15 @@ test('the verify job downloads the queue\'s archives when the gate found them, a
   assert.equal(kept.with.overwrite, true, 'a re-run of verify keeps its own fold');
   assert.ok(at(/^node scripts\/release-preflight\.mjs /) > built, 'the preflight repacks this build and checks it against the archives');
   assert.equal(steps.filter(step => /^pnpm run (?:build|verify:packages)/.test(step.run ?? '')).length, 0, 'the job builds nothing outside the action');
-  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read' }, 'actions: read, to download another run\'s artifact; no OIDC token');
+  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read' }, 'actions: read, to read the queue\'s run and download its artifact; no OIDC token');
 });
 
-test('the gate looks up the queue\'s archives last, as its outputs, and has the time to wait for them', () => {
+test('the gate waits for nothing of the queue\'s: its checks only, in 10 minutes', () => {
   const { gate } = jobs;
-  const last = gate.steps.at(-1);
-  assert.equal(last.id, 'prebuilt');
-  assert.equal(last.run, 'node scripts/release-prebuilt.mjs');
-  assert.equal(last.env.GH_TOKEN, '${{ github.token }}');
-  assert.equal(last['continue-on-error'], undefined, 'it never fails: a lookup that fails is prebuilt=false');
-  for (const name of ['prebuilt', 'prebuilt-run', 'prebuilt-artifact']) assert.equal(gate.outputs[name], `\${{ steps.prebuilt.outputs.${name} }}`);
-  assert.ok(gate['timeout-minutes'] >= 10 + 12, 'the checks, and the 12 minute wait for the queue\'s job');
+  assert.equal(gate.outputs, undefined, 'the verify job needs nothing of the queue\'s from it');
+  assert.ok(!gate.steps.some(step => /release-prebuilt/.test(step.run ?? '')), 'the lookup is the verify job\'s, after its build');
+  assert.equal(gate['timeout-minutes'], 10);
+  assert.ok(!JSON.stringify(jobs).includes('needs.gate.outputs'), 'no job reads an output the gate no longer has');
 });
 
 test('the merge queue cuts its own commit and keeps that cut\'s archives, named for its tree, without holding any merge', () => {
