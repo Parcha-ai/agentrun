@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.1.0-beta.82 (2026-12-02)
+
+- A server can pay its own decision and web providers apart from a run's budget. `AGENTRUN_ABSORBED_PROVIDERS` (comma separated, empty by default) names them: a hosted server sets `jev,typesafe,parallel,exa,firecrawl`. A step a named provider charges is never refused for the run's cap or allowances, and what it costs counts against neither; each charge is still booked under its provider, so `GET /runs/{id}/usage` shows it. A run whose only allowances are model and computer offers then reaches its first decision instead of stopping with "jev has no allowance". A keyed web request with no price here is sent and booked at $0 when its provider is named, and refused unsent as before otherwise. With the variable unset, nothing changes: a run's cap holds every provider. <!-- changes/absorbed-providers.md -->
+- Cloud setup directs requested connectors and tool selections to the uploaded agent's existing Settings. It keeps one agent and verifies tool access on a requested run without a separate activation flow. Cloud setup checks the installed CLI supports device sign-in and deployment commands, upgrading without starting a local server when needed. <!-- changes/cloud-settings-handoff.md -->
+- Cloud setup verifies the signed-in workspace with the authenticated caller route. The CLI can use that route even on versions without `whoami`, and setup reuses the workspace returned by the server. <!-- changes/setup-verify-cloud-caller.md -->
+
 ## 0.1.0-beta.81 (2026-12-01)
 
 - When a GitHub release's notes open with the packages' Breaking entries, the root `CHANGELOG.md` section that follows them now gets a **Changes:** label if it starts with bare bullets, so its entries no longer read as more breaking changes. A section that starts with its own label (the fold's **Breaking:**) is left as it is, and a release with no package Breaking entries gets the same notes as before. <!-- changes/release-notes-changes-label.md -->
