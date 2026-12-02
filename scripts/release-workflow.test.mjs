@@ -106,12 +106,16 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const fresh = jobs['fresh-install'].steps.find(step => step.name === 'Verify a fresh installation from the registry');
   assert.equal(fresh.run, 'node scripts/verify-published.mjs --package all', 'every package, the launcher at its exact version among them');
   assert.equal(fresh.env, undefined);
-  const { run } = step('Publish exact verified archives, every package at once');
+  const { run } = step('Publish the release packages');
   assert.match(run, /\n\s*tag=next\n/, 'a held launcher goes out at next');
   assert.match(run, /\n\s*tag=latest\n/, 'any other package as latest');
-  assert.equal(run.split('\n').filter(line => /^\s*(if !\s*)?npm publish\b/.test(line)).length, 1, 'one publish command, for every package');
-  assert.match(run, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//, 'the same flags either way');
-  assert.doesNotMatch(run, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
+  const launcher = step('Publish the launcher once npm lists its pins').run;
+  // One publish command in each publish step: the release packages at once, then the launcher; the same flags either way.
+  for (const each of [run, launcher]) {
+    assert.equal((each.match(/\bnpm publish\b/g) ?? []).length, 1, 'one publish command in each step');
+    assert.match(each, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
+  }
+  for (const { run: each = '' } of publish.steps) assert.doesNotMatch(each, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
   assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install box image image-release chart chart-public');

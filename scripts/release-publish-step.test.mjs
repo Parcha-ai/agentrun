@@ -16,13 +16,18 @@ import { join } from 'node:path';
 
 const exec = promisify(execFile);
 const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
-const stepAt = workflow.indexOf('- name: Publish exact verified archives, every package at once');
-const step = (() => {
+// The publish job's steps that publish and verify, in order: GitHub runs each on its own and skips the rest once one fails. `step` is
+// their scripts together, for the assertions about what they say.
+const STEPS = ['Publish the release packages', 'Publish the launcher once npm lists its pins', 'Verify every package published against the registry'];
+const steps = STEPS.map(name => {
+  const stepAt = workflow.indexOf(`- name: ${name}\n`);
   const start = workflow.indexOf('run: |\n', stepAt) + 'run: |\n'.length;
-  const end = workflow.indexOf('\n      - name:', start);
-  assert.ok(stepAt > 0 && start > stepAt && end > start, 'release.yml has the publish step');
-  return workflow.slice(start, end).split('\n').map(line => line.replace(/^ {10}/, '')).join('\n');
-})();
+  const lines = workflow.slice(start).split('\n');
+  const end = lines.findIndex(line => line !== '' && !line.startsWith(' '.repeat(10)));
+  assert.ok(stepAt > 0 && start > stepAt && end > 0, `release.yml has the step ${name}`);
+  return lines.slice(0, end).map(line => line.replace(/^ {10}/, '')).join('\n');
+});
+const step = steps.join('\n');
 
 // Stub verify-published: --allow-absent exits 3 (absent), 0 (EXISTING, or published by an earlier run: the same bytes are there)
 // or 1 (MISMATCH: other bytes); --pins, the wait for the packages the launcher pins, logs its start and passes once they are
@@ -63,14 +68,23 @@ const { code, line } = await main(process.argv, { root: process.cwd(), wait: asy
 console.log(line);
 process.exitCode = code;
 `;
-// The real dist-tag pick, run from the scratch directory as its root against the local server's dist-tags; waits skipped. A run
+// The real dist-tag pick and read-back, run from the scratch directory as its root against the local server's dist-tags; waits
+// skipped, on a clock of their own. A run
 // that sets DIST_TAG_SAYS gets that on stdout instead, with exit 0, as a pick that names a tag it may not name would.
 const distTag = registry => `import { main } from ${JSON.stringify(new URL('./publish-dist-tag.mjs', import.meta.url).href)};
 if (process.env.DIST_TAG_SAYS !== undefined) { console.log(process.env.DIST_TAG_SAYS); process.exit(0); }
-const { code, tag, line } = await main(process.argv, { root: process.cwd(), registry: ${JSON.stringify(registry)}, wait: async () => {} });
+let clock = 0;
+const { code, tag, line } = await main(process.argv, { root: process.cwd(), registry: ${JSON.stringify(registry)}, wait: async ms => { clock += ms; }, now: () => clock });
 if (tag) console.log(tag);
 console.error(line);
 process.exitCode = code;
+`;
+// Stub of the launcher's wait for older releases' launchers (scripts/release-cut.mjs --wait-for-older-launchers): logs it, and
+// fails for a run that sets OLDER_LAUNCHERS_FAIL, as a wait that can't read the runs would.
+const cut = `import { appendFileSync } from 'node:fs';
+if (process.argv[2] !== '--wait-for-older-launchers') { console.error('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
+appendFileSync('events.log', 'older-launchers\\n');
+if (process.env.OLDER_LAUNCHERS_FAIL) { console.error('the release runs could not be read'); process.exit(1); }
 `;
 const FLOOR = '0.1.0-beta.68';
 const manifests = { a: { name: '@scope/a', version: '0.1.0-beta.99' }, b: { name: '@scope/b', version: '0.1.0-beta.99' }, c: { name: '@scope/launcher', version: '0.4.38', agentrun: { hostedServeFloor: FLOOR } } };
@@ -101,7 +115,17 @@ async function publishRuns(runs) {
       const name = decodeURIComponent(path.slice('/-/package/'.length, -'/dist-tags'.length));
       const directory = Object.keys(manifests).find(key => manifests[key].name === name);
       appendFileSync(join(dir, 'events.log'), `dist-tags ${directory ?? name}\n`);
-      const tags = { ...DIST_TAGS, ...current.distTags }[name];
+      // npm moves the tag a publish names to its version, as each publish lands (the stub npm logs `tagged <directory> <tag>`); a
+      // run's `landed` is npm's dist-tags once the release's publishes have landed, as an older launcher uploaded after this one.
+      // A package npm had no dist-tags for (a status) has them once it is published.
+      let tags = { ...DIST_TAGS, ...current.distTags }[name];
+      if (directory) {
+        for (const line of readFileSync(join(dir, 'events.log'), 'utf8').split('\n')) {
+          const [event, pkg, tag] = line.split(' ');
+          if (event === 'tagged' && pkg === directory) tags = { ...(typeof tags === 'object' ? tags : {}), [tag]: manifests[directory].version };
+        }
+        if (current.landed?.[name] && readFileSync(join(dir, 'events.log'), 'utf8').split('\n').includes(`publish ${directory}`)) tags = { ...tags, ...current.landed[name] };
+      }
       if (tags === undefined || typeof tags === 'number') { response.writeHead(tags ?? 404, { connection: 'close' }); response.end(); return; }
       response.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
       response.end(JSON.stringify(tags));
@@ -127,10 +151,11 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/verify-published.mjs'), verifier);
     await writeFile(join(dir, 'scripts/hosted-serve-floor.mjs'), hold);
     await writeFile(join(dir, 'scripts/publish-dist-tag.mjs'), distTag(`http://127.0.0.1:${server.address().port}${prefix}/`));
+    await writeFile(join(dir, 'scripts/release-cut.mjs'), cut);
     await writeFile(join(dir, '.release/release-plan.json'), JSON.stringify({ packages: ['a', 'b', 'c'].map(directory => ({ directory, filename: `${directory}.tgz` })) }));
     // Stub npm: records every command line, and each publish as it starts and, a moment later, as it ends, so publishes that
     // overlap can be seen to; a package named in PUBLISH_FAILS is refused, as npm refuses a publish it cannot complete.
-    await writeFile(join(dir, 'bin/npm'), '#!/bin/sh\necho "$*" >> npm.log\nfor arg; do case "$arg" in .release/packages/*) pkg=$(echo "${arg#.release/packages/}" | sed "s/\\.tgz$//"); echo "publish-start $pkg" >> events.log; sleep 0.3; case " $PUBLISH_FAILS " in *" $pkg "*) echo "publish-failed $pkg" >> events.log; exit 1;; esac; echo "publish $pkg" >> events.log;; esac; done\n');
+    await writeFile(join(dir, 'bin/npm'), '#!/bin/sh\necho "$*" >> npm.log\nfor arg; do case "$arg" in .release/packages/*) pkg=$(echo "${arg#.release/packages/}" | sed "s/\\.tgz$//"); echo "publish-start $pkg" >> events.log; sleep 0.3; case " $PUBLISH_FAILS " in *" $pkg "*) echo "publish-failed $pkg" >> events.log; exit 1;; esac; echo "publish $pkg" >> events.log;; esac; done\nprev=; for arg; do [ "$prev" = --tag ] && [ -n "$pkg" ] && echo "tagged $pkg $arg" >> events.log; prev="$arg"; done\n');
     await chmod(join(dir, 'bin/npm'), 0o755);
     await writeFile(join(dir, 'events.log'), '');
     await writeFile(join(dir, 'npm.log'), '');
@@ -141,15 +166,20 @@ async function publishRuns(runs) {
       current = run;
       asked.length = 0;
       registryAsked.length = 0;
-      const { hosted, floor = FLOOR, distTags, ...env } = run;
+      const { hosted, floor = FLOOR, distTags, landed, ...env } = run;
       await writeFile(join(dir, 'packages/c/package.json'), JSON.stringify({ ...manifests.c, agentrun: { hostedServeFloor: floor } }));
       const output = join(dir, 'github-output');
       const summary = join(dir, 'step-summary');
       await writeFile(output, '');
       await writeFile(summary, '');
-      const result = await exec('bash', ['-e', '-c', step], { cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RELEASE_TAG: 'v0.1.0-beta.99',
+      const result = { status: 0, stdout: '', stderr: '' };
+      for (const script of steps) {
+        const ran = await exec('bash', ['-e', '-c', script], { cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, RELEASE_TAG: 'v0.1.0-beta.99',
         HOSTED_CAPABILITIES_URL: `http://127.0.0.1:${server.address().port}${prefix}/v2/capabilities`, AGENTRUN_TELEMETRY: '0', GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, ...env } })
-        .then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
+          .then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
+        Object.assign(result, { status: ran.status, stdout: result.stdout + ran.stdout, stderr: result.stderr + ran.stderr });
+        if (ran.status !== 0) break;
+      }
       const receipt = async directory => { try { return JSON.parse(await readFile(join(dir, `.release/published-${directory}.json`), 'utf8')).status; } catch { return undefined; } };
       const events = (await readFile(join(dir, 'events.log'), 'utf8')).trim().split('\n').filter(Boolean);
       const npm = (await readFile(join(dir, 'npm.log'), 'utf8')).trim().split('\n').filter(Boolean);
@@ -197,7 +227,8 @@ test('only the launcher waits for the registry to list the packages it pins, bes
   assert.ok(['a', 'b'].every(pkg => events.indexOf(`publish ${pkg}`) < events.indexOf('pins-listed c')), 'the others are published while the launcher waits');
   assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
   assert.deepEqual(events.filter(event => /^verified /.test(event)).sort(), ['verified a', 'verified b', 'verified c']);
-  assert.match(step, /verify-published\.mjs --package "\$package" --pins && npm publish/);
+  assert.match(step, /verify-published\.mjs --package "\$package" --pins && node scripts\/release-cut\.mjs --wait-for-older-launchers && npm publish/);
+  assert.ok(events.indexOf('pins-listed c') < events.indexOf('older-launchers') && events.indexOf('older-launchers') < events.indexOf('publish-start c'), `then it waits for the older releases' launchers, then goes out: ${events.join(', ')}`);
 });
 
 test('pins npm never lists hold the launcher back as a refused publish: the others are published and verified, and the step fails naming it', async () => {
@@ -261,6 +292,7 @@ const warnings = stdout => stdout.split('\n').filter(line => line.startsWith('::
 const DIST_TAG = 'npm dist-tag add @scope/launcher@0.4.38 latest';
 
 test('the step reads hosted\'s capabilities from the URL the workflow names, api.agentrun.ai', () => {
+  const stepAt = workflow.indexOf(`- name: ${STEPS[0]}\n`);
   const block = workflow.slice(stepAt, workflow.indexOf('run: |\n', stepAt));
   assert.match(block, /\n {8}env:\n {10}HOSTED_CAPABILITIES_URL: https:\/\/api\.agentrun\.ai\/v2\/capabilities\n/);
   assert.match(step, /node scripts\/hosted-serve-floor\.mjs --package "\$package" --hosted "\$HOSTED_CAPABILITIES_URL"/);
@@ -401,12 +433,13 @@ test('the step asks the dist-tag pick for each package, with the tag the hosted 
   assert.ok(at('scripts/publish-dist-tag.mjs --package') < at('npm publish '), 'before npm publish');
 });
 
-test('npm\'s dist-tags older than the release, absent, or at its version: every package as latest, each read once before its publish, nothing warned', async () => {
+test('npm\'s dist-tags older than the release, absent, or at its version: every package as latest, each read once before its publish, the launcher\'s latest read back, nothing warned', async () => {
   for (const distTags of [{}, { '@scope/launcher': 404 }, { '@scope/launcher': {} }, { '@scope/launcher': { latest: '0.4.38' } }]) {
     const { status, stderr, stdout, events, npm, registryAsked, summary } = await publish({ distTags });
     assert.equal(status, 0, stderr);
     assert.deepEqual(sorted(npm), ['a', 'b', 'c'].map(pkg => published(pkg, 'latest')), JSON.stringify(distTags));
-    assert.deepEqual(sorted(registryAsked), sorted(Object.values(manifests).map(manifest => distTagsPath(manifest.name))), 'npm\'s dist-tags for each package, read once, never from registry.npmjs.org');
+    assert.deepEqual(sorted(registryAsked), sorted([...Object.values(manifests).map(manifest => distTagsPath(manifest.name)), distTagsPath('@scope/launcher')]), 'npm\'s dist-tags for each package, read once, and the launcher\'s again once it is out, never from registry.npmjs.org');
+    assert.ok(events.lastIndexOf('dist-tags c') > events.indexOf('publish c'), 'the read-back is after the launcher\'s publish');
     for (const pkg of ['a', 'b', 'c']) assert.ok(events.includes(`dist-tags ${pkg}`) && events.indexOf(`dist-tags ${pkg}`) < events.indexOf(`publish-start ${pkg}`), pkg);
     assert.deepEqual(warnings(stdout), []);
     assert.equal(summary, '');
@@ -502,4 +535,26 @@ test('a re-run after a publish npm refused resumes: what went out is skipped, th
   assert.deepEqual(again.npm, [published('b', 'latest')]);
   assert.ok(again.stdout.includes('Verified existing a') && again.stdout.includes('Verified existing c'));
   assert.deepEqual(again.registryAsked, [distTagsPath('@scope/b')], 'a and c, already published, are not asked about');
+});
+
+// Releases overlap in publish: each launcher waits for the older releases' launcher steps before its upload, then reads npm's latest
+// back. This workflow can't move a dist-tag, so an older version holding latest after that fails the step with the command to run.
+test('an older launcher that lands after this one fails the step after every verification, naming the exact dist-tag command', async () => {
+  const { status, stdout, stderr, events, receipts, summary } = await publish({ landed: { '@scope/launcher': { latest: '0.4.37' } } });
+  assert.equal(status, 1);
+  assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
+  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: 'passed' }, 'every package published is verified first');
+  const line = `npm's latest @scope/launcher is 0.4.37 5 minutes after 0.4.38 went out as latest, so an older version may hold latest. This workflow can't move it (a trusted publisher can only publish); an npm owner runs: ${DIST_TAG}`;
+  assert.ok(stdout.split('\n').includes(`::error::${line}`), stdout);
+  assert.ok(summary.split('\n').includes(`- ${line}`), 'and in the step summary');
+  assert.match(stderr, /npm's latest names an older version than c published as latest\n$/);
+});
+
+test('a launcher whose wait for the older launchers fails is held back as a refused publish; the others are published and verified', async () => {
+  const { status, stderr, events, npm, receipts } = await publish({ OLDER_LAUNCHERS_FAIL: '1' });
+  assert.equal(status, 1);
+  assert.deepEqual(publishes(events), ['publish a', 'publish b']);
+  assert.ok(!npm.some(line => line.includes('packages/c.tgz')), 'the launcher never went out');
+  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
+  assert.match(stderr, /npm refused publishing c; every package published was verified/);
 });

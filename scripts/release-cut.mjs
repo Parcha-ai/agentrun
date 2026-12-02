@@ -15,8 +15,11 @@
 //       Waits until every unfinished run of release.yml has started its uploads (publish, pypi and box in progress or done), up to 40
 //       minutes; nothing is created. GITHUB_REPOSITORY, GH_TOKEN.
 //   node scripts/release-cut.mjs --wait-for-uploads
-//       release.yml's verify job: waits until every older unfinished release run has finished its uploads, up to 40 minutes, then
-//       goes on. GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID.
+//       release.yml's verify job: waits until every older unfinished release run has finished pypi and box and uploaded its release
+//       packages, up to 40 minutes, then goes on. GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID.
+//   node scripts/release-cut.mjs --wait-for-older-launchers
+//       release.yml's launcher step, before the upload: waits until every older unfinished release run has ended its launcher step,
+//       up to 40 minutes, then goes on. GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID.
 //   node scripts/release-cut.mjs --publish --tag <tag>
 //       Creates the local tag's commit and the tag on GitHub, and dispatches release.yml at it. GITHUB_REPOSITORY, GH_TOKEN.
 import { execFile } from 'node:child_process';
@@ -473,11 +476,15 @@ export const UPLOAD_JOBS = ['publish', 'pypi', 'box'];
 
 /** The job statuses that say a job has started: it holds its concurrency group, or is done. */
 const STARTED = ['in_progress', 'completed'];
+// The publish job's two upload steps, by name (release.yml): the release packages first, then the launcher once npm lists its pins.
+// Releases overlap: a newer one uploads once the older ones have uploaded their release packages, and its launcher only after every
+// older launcher's step has ended, so no older launcher lands after a newer one.
+export const PUBLISH_STEPS = { packages: 'Publish the release packages', launcher: 'Publish the launcher once npm lists its pins' };
 
 /**
- * Polls release.yml's runs every 30 seconds until `holds(run, uploads)` is false for every unfinished run that `among` keeps, and
+ * Polls release.yml's runs every 30 seconds until `holds(run, uploads, steps)` is false for every unfinished run that `among` keeps, and
  * returns the milliseconds it waited. `uploads` maps each of UPLOAD_JOBS to its status in the run's newest attempt ('not listed'
- * before the run reaches it). It reads the 20 newest runs, and the runs in each of `statuses` (GitHub's filter finds an old release
+ * before the run reaches it), and `steps` each of PUBLISH_STEPS to its step's status in the publish job ('not listed' likewise). It reads the 20 newest runs, and the runs in each of `statuses` (GitHub's filter finds an old release
  * re-run however many runs are newer; it is not the run's status: beta.90's run, in progress between its jobs, was in no unfinished
  * status's list), then the jobs of each unfinished run. A read that fails, or a body that is not a list, holds the wait. Once
  * `budgetMs` passes it calls `onBudget(why)` and returns what that returns.
@@ -504,7 +511,9 @@ async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, lo
       const jobs = await read(`jobs of run ${run.id}`, `runs/${run.id}/jobs?per_page=100`, 'jobs');
       if (jobs.failed) { failed.push(jobs.failed); continue; }
       const uploads = Object.fromEntries(UPLOAD_JOBS.map(name => [name, jobs.list.find(job => job?.name === name)?.status ?? 'not listed']));
-      if (holds(run, uploads)) held.push(`${run.head_branch} (run ${run.id}, ${UPLOAD_JOBS.map(name => `${name} ${uploads[name]}`).join(', ')})`);
+      const publish = jobs.list.find(job => job?.name === 'publish');
+      const steps = Object.fromEntries(Object.entries(PUBLISH_STEPS).map(([key, name]) => [key, (Array.isArray(publish?.steps) ? publish.steps : []).find(step => step?.name === name)?.status ?? 'not listed']));
+      if (holds(run, uploads, steps)) held.push(`${run.head_branch} (run ${run.id}, ${UPLOAD_JOBS.map(name => `${name} ${uploads[name]}`).join(', ')}${uploads.publish === 'in_progress' ? `; publish's ${Object.keys(PUBLISH_STEPS).map(key => `${key} ${steps[key]}`).join(', ')}` : ''})`);
     }
     if (!failed.length && !held.length) return now() - start;
     const why = [...held, ...(failed.length ? [`the runs could not be read (${failed.join(', ')})`] : [])].join('; ');
@@ -532,18 +541,39 @@ export async function waitForRelease({ repository, token, fetchImpl = fetch, wai
   });
 }
 
+// An older run's publish job has uploaded its release packages once that step ended, or the job did.
+const packagesUploaded = (uploads, steps) => uploads.publish === 'completed' || steps.packages === 'completed';
+
 /**
- * The verify job's last step: until every unfinished release run older than `runId` (run ids grow) has finished its uploads, so this
- * run's upload jobs never wait in a concurrency group behind another run's, and they ask for the npm-release approval together. It
- * reads the runs as the cut does, so an older release re-run is found however many runs are newer. Once `budgetMs` passes it goes on,
- * with a warning: the concurrency groups still let one run upload at a time, and the approval may be asked for more than once.
+ * The verify job's last step: until every unfinished release run older than `runId` (run ids grow) has finished pypi and box, and its
+ * publish job has uploaded the release packages, so this run's pypi and box never wait in their concurrency groups behind another
+ * run's, and its three upload jobs ask for the npm-release approval together. The older publish job may still be waiting for npm to
+ * list its launcher's pins (most of npm's processing time): the publish job has no group, and this run's launcher waits for the older
+ * launchers itself (waitForOlderLaunchers). It reads the runs as the cut does, so an older release re-run is found however many runs
+ * are newer. Once `budgetMs` passes it goes on, with a warning: pypi and box still wait for their groups, and the approval may be asked
+ * for more than once.
  */
 export async function waitForUploads({ repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
   return holdWhile({
     repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: run => Number(run?.id) < Number(runId),
-    holds: (run, uploads) => UPLOAD_JOBS.some(name => uploads[name] !== 'completed'),
+    holds: (run, uploads, steps) => UPLOAD_JOBS.some(name => name === 'publish' ? !packagesUploaded(uploads, steps) : uploads[name] !== 'completed'),
     onBudget: (why, waited) => { log(`::warning::the uploads before this release have not finished after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Going on: each upload job waits for its concurrency group, and the npm-release approval may be asked for again.`); return waited; },
+  });
+}
+
+/**
+ * The publish job's launcher step, right before the launcher's upload: until every unfinished release run older than `runId` has ended
+ * its own launcher step (or its publish job has ended), so an older launcher never lands after this one and moves npm's latest back.
+ * npm can't say: it lists an upload minutes after accepting it, so the order comes from the runs' steps, which GitHub reports at
+ * once. Once `budgetMs` passes it goes on with a warning; the read-back after the upload then says whether latest went back.
+ */
+export async function waitForOlderLaunchers({ repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
+  if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
+  return holdWhile({
+    repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: run => Number(run?.id) < Number(runId),
+    holds: (run, uploads, steps) => uploads.publish !== 'completed' && steps.launcher !== 'completed',
+    onBudget: (why, waited) => { log(`::warning::an older release's launcher has not been uploaded after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Uploading this launcher now; the read-back after it says where latest stands.`); return waited; },
   });
 }
 
@@ -599,6 +629,9 @@ if (isMain(import.meta)) {
     } else if (args.includes('--wait-for-uploads')) {
       const waited = await waitForUploads({ repository, token, runId: process.env.GITHUB_RUN_ID });
       console.log(waited ? `The releases before this one have finished their uploads, after ${Math.round(waited / 1000)} s.` : 'No release before this one is uploading.');
+    } else if (args.includes('--wait-for-older-launchers')) {
+      const waited = await waitForOlderLaunchers({ repository, token, runId: process.env.GITHUB_RUN_ID });
+      console.log(waited ? `The launchers of the releases before this one are uploaded, after ${Math.round(waited / 1000)} s.` : 'No release before this one has a launcher to upload.');
     } else if (args.includes('--publish')) {
       const tag = flag('--tag');
       if (!tag) throw new Error('usage: node scripts/release-cut.mjs --publish --tag <tag>');

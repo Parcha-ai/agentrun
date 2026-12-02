@@ -14,10 +14,11 @@ on:
 permissions:
   contents: read
 
-# No run-wide concurrency group: each upload job (publish, pypi, box) has its own, so a release's gate, verify job and images run
-# while the release before it uploads, and the jobs after its uploads (fresh-install, image-release, chart, github-release, website)
-# hold nothing. The cut tags a release only once every release before it has started its uploads (scripts/release-cut.mjs
-# --wait-for-release), so no more than one run waits for a group, where a newer job would cancel the pending one.
+# No run-wide concurrency group: pypi and box each have their own, and publish keeps its order from the runs' steps instead (its
+# job says how), so a release's gate, verify job and images run while the release before it uploads, and the jobs after its uploads
+# (fresh-install, image-release, chart, github-release, website) hold nothing. The cut tags a release only once every release before
+# it has started its uploads (scripts/release-cut.mjs --wait-for-release), so no more than one run waits for a group, where a newer
+# job would cancel the pending one.
 
 jobs:
   # The release's preconditions, checked once before anything else starts: the tag is a reviewed beta tag, the run was
@@ -184,8 +185,9 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           overwrite: true
-      # Last: until every older release run has finished its uploads (publish, pypi, box), up to 40 minutes, then on. This run's
-      # upload jobs then start together, ask for one approval, and find their concurrency groups free.
+      # Last: until every older release run has finished pypi and box and uploaded its release packages, up to 40 minutes, then on;
+      # not until its launcher is uploaded, which waits minutes for npm (this run's launcher step waits for that). This run's upload
+      # jobs then start together, ask for one approval, and find pypi's and box's groups free.
       - name: Wait until the releases before this one have uploaded
         env:
           GH_TOKEN: ${{ github.token }}
@@ -194,16 +196,18 @@ jobs:
   # Publishes the archives the verify job checked, with the npm OIDC token. It installs no package and runs no code from the
   # registry: npm at an exact version (npm bundles its own dependencies), the repository's scripts, which import nothing but
   # Node's built-ins, and every action pinned by commit.
+  # It holds no concurrency group: releases overlap here. A newer release's verify job waits until every older one has uploaded its
+  # release packages (the first upload step, about 20 s after the approval), not for its launcher, which waits minutes for npm to list
+  # what it pins; its launcher step then waits for every older launcher's step to end, so the uploads keep their order and latest only
+  # moves forward. A group would hold the newer release behind npm's whole processing time (beta.101 waited 564 s for beta.100's).
   publish:
     needs: verify
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
-    concurrency:
-      group: npm-beta-release
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: npm-release
     permissions:
+      actions: read
       contents: read
       id-token: write
     env:
@@ -230,7 +234,7 @@ jobs:
         with:
           name: release-verified
           path: .release
-      - name: Publish exact verified archives, every package at once
+      - name: Publish the release packages
         shell: bash
         # Hosted's capabilities, read with no token: its server.version is the serve hosted runs (scripts/hosted-serve-floor.mjs).
         env:
@@ -243,19 +247,14 @@ jobs:
           packages="$(node --input-type=module -e "import { releasePackages } from './scripts/release-preflight.mjs'; console.log(releasePackages.join(' '))")"
           [ -n "$packages" ] || { echo 'empty publish set' >&2; exit 1; }
           after_pins=" $(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))") "
-          # Every package is checked at once, then every package the checks clear is published at once, then every package published
-          # waits for the registry and is verified at once. npm does not check dependencies at publish, so no other package waits for
-          # the packages it pins: beta.81 spent 18 of this step's 20 minutes in those waits, one dependency layer after another.
-          # The launcher (`ownVersionPackages`) is the exception. It pins serve exactly, `npx @parcha/agentrun` runs whatever its
-          # latest names, and npm lists serve last (about 7 minutes after the upload): published at once, the launcher's latest
-          # named a serve npm did not list yet, and every `npx @parcha/agentrun` failed with ETARGET until it did (beta.67, beta.68,
-          # beta.84). So the launcher's publish runs beside the others but starts only once npm lists, in both packuments, every
-          # release package its install needs: serve, what serve pins, and so on (scripts/verify-published.mjs --pins), in one wait.
-          # Pins npm never lists hold it back, as a refused publish.
+          # Every package is checked at once, then every package the checks clear is published at once; the launcher
+          # (`ownVersionPackages`) in the next step, once npm lists what it pins, and every package published is verified in the step
+          # after. npm does not check dependencies at publish, so no other package waits for the packages it pins: beta.81 spent 18
+          # of its 20 minutes in those waits, one dependency layer after another.
           # The release is complete only once the next step's fresh installation, which waits for npm to list every package, passes.
           # A check that stops (a registry probe that is not an authoritative 404, published bytes that differ, a hosted or dist-tag
           # check that can't run) stops the release before anything is published. A publish npm refuses does not recall the others:
-          # every package published is still verified, so its receipts say what the registry holds, and the step fails.
+          # every package published is still verified, so its receipts say what the registry holds, and the verification fails.
           # A package whose manifest names the oldest hosted serve it needs (the launcher's agentrun.hostedServeFloor) goes out at
           # the `next` dist-tag, not latest, while hosted runs an older serve or its version can't be read: latest would name a CLI
           # whose hosted routes answer 404. It is the same archive with the same flags, verified as every package is, and the
@@ -344,38 +343,73 @@ jobs:
             esac
           done
           [ -z "$stopped" ] || { echo "$stopped; nothing was published" >&2; exit "$status"; }
-          archives=()
-          for package in "${queued[@]}"; do
-            archives+=("$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")")
-          done
+          # What the publishes did, for the launcher's step and the verification: one package per line in .release/publish/.
+          mkdir -p .release/publish
+          : > .release/publish/published
+          : > .release/publish/refused
+          : > .release/publish/held
           # Published as latest: npm's package page shows the README of the publish that carried the latest tag, and moving latest
           # later with dist-tag carries no README. A held launcher goes out at next, and a package whose tag npm already holds at a
-          # newer version under superseded (above). Each publish's output is kept in .release/ and printed once it ends.
+          # newer version under superseded (above). Each publish's output is kept in .release/ and printed once it ends. The
+          # launcher waits for the next step.
           pids=()
-          for index in "${!queued[@]}"; do
-            package="${queued[$index]}"
-            archive="${archives[$index]}"
+          started=()
+          for package in "${queued[@]}"; do
+            [[ "$after_pins" != *" $package "* ]] || continue
+            archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")"
             tag="$(cat ".release/check/$package/tag")"
-            if [[ "$after_pins" == *" $package "* ]]; then
-              { node scripts/verify-published.mjs --package "$package" --pins && npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/; } > ".release/publish-$package.log" 2>&1 &
-            else
-              npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$package.log" 2>&1 &
-            fi
+            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$package.log" 2>&1 &
             pids+=("$!")
+            started+=("$package")
           done
-          published=()
-          refused=()
-          held_lines=()
           for index in "${!pids[@]}"; do
-            package="${queued[$index]}"
+            package="${started[$index]}"
             if wait "${pids[$index]}"; then
-              published+=("$package")
-              [ "$(cat ".release/check/$package/tag")" = latest ] || held_lines+=("$(cat ".release/check/$package/note")")
+              echo "$package" >> .release/publish/published
+              [ "$(cat ".release/check/$package/tag")" = latest ] || { cat ".release/check/$package/note"; echo; } >> .release/publish/held
             else
-              refused+=("$package")
+              echo "$package" >> .release/publish/refused
             fi
             cat ".release/publish-$package.log"
           done
+      # The launcher (`ownVersionPackages`) pins serve exactly, `npx @parcha/agentrun` runs whatever its latest names, and npm lists
+      # serve last (about 7 minutes after the upload): published at once, the launcher's latest named a serve npm did not list yet,
+      # and every `npx @parcha/agentrun` failed with ETARGET until it did (beta.67, beta.68, beta.84). So it is uploaded only once npm
+      # lists, in both packuments, every release package its install needs: serve, what serve pins, and so on
+      # (scripts/verify-published.mjs --pins), in one wait. Pins npm never lists hold it back, as a refused publish; a package npm
+      # refused above that it does not pin does not. Then it waits until every older release's launcher step has ended (release-cut.mjs
+      # --wait-for-older-launchers): npm lists an upload minutes after accepting it, so only GitHub's steps can say that an older
+      # launcher is still to come, and an older launcher uploaded after this one would move latest back.
+      - name: Publish the launcher once npm lists its pins
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          launchers="$(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))")"
+          for package in $launchers; do
+            [ "$(cat ".release/check/$package/action" 2> /dev/null || true)" = publish ] || continue
+            archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")"
+            tag="$(cat ".release/check/$package/tag")"
+            if { node scripts/verify-published.mjs --package "$package" --pins && node scripts/release-cut.mjs --wait-for-older-launchers && npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/; } > ".release/publish-$package.log" 2>&1; then
+              echo "$package" >> .release/publish/published
+              [ "$tag" = latest ] || { cat ".release/check/$package/note"; echo; } >> .release/publish/held
+            else
+              echo "$package" >> .release/publish/refused
+            fi
+            cat ".release/publish-$package.log"
+          done
+      # Every package published waits for the registry and is verified, at once, so its receipts say what the registry holds, even
+      # when npm refused another. Then a launcher published as latest reads npm's latest back: the uploads keep their order, but this
+      # workflow can't move a dist-tag (a trusted publisher can only publish), so an older version holding latest fails the step and
+      # names the `npm dist-tag add` an npm owner runs.
+      - name: Verify every package published against the registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t published < .release/publish/published
+          mapfile -t refused < .release/publish/refused
+          mapfile -t held_lines < <(grep -v '^$' .release/publish/held || true)
           # Each verification writes its own receipt (.release/published-<package>.json), so they run side by side.
           pids=()
           for package in "${published[@]}"; do
@@ -388,8 +422,21 @@ jobs:
             echo "::warning::$line"
             echo "- $line" >> "$GITHUB_STEP_SUMMARY"
           done
+          behind=()
+          launchers="$(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))")"
+          for package in $launchers; do
+            grep -qx "$package" .release/publish/published && [ "$(cat ".release/check/$package/tag")" = latest ] || continue
+            if line="$(node scripts/publish-dist-tag.mjs --package "$package" --tag latest --read-back 2>&1)"; then
+              echo "$line"
+            else
+              echo "::error::$line"
+              echo "- $line" >> "$GITHUB_STEP_SUMMARY"
+              behind+=("$package")
+            fi
+          done
           [ "${#refused[@]}" -eq 0 ] || { echo "npm refused publishing ${refused[*]}; every package published was verified" >&2; exit 1; }
           [ "${#bad[@]}" -eq 0 ] || { echo "a published package failed verification against the registry: ${bad[*]}" >&2; exit 1; }
+          [ "${#behind[@]}" -eq 0 ] || { echo "npm's latest names an older version than ${behind[*]} published as latest" >&2; exit 1; }
       - name: Retain exact release archives and evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
