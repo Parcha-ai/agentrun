@@ -299,13 +299,14 @@ function answerFields(text: string): AnswerFields {
   while (last >= 0 && lines[last]!.trim() === "") last--;
   for (let at = 0; at <= last; at++) {
     const line = lines[at]!;
-    // The line the provider was still writing when the answer ended (no newline after it) was cut: none of it is read.
-    if (at === lines.length - 1) break;
     const data = line.startsWith("data:") ? line.slice(5) : line;
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
     } catch {
+      // The line with no newline after it: one the proxy read whole as it ended (it hands each without its newline) parses,
+      // and one the provider was still writing when the answer ended was cut, and none of it is read, never from its end.
+      if (at === lines.length - 1) break;
       // A line cut where the proxy's kept start ends, or the start of a last line too long to keep whole: only the last
       // is read, from its end.
       if (at === last) {

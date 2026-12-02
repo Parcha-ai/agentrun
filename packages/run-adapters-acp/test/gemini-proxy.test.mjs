@@ -31,8 +31,10 @@ const agyBody = ({ server = 'agentrun', ours = ['echo'], extra = {} } = {}) => (
 const sideBody = () => ({ contents: [{ role: 'user', parts: [{ text: 'Title this.' }] }], systemInstruction: { parts: [{ text: 'Write a title.' }] }, generationConfig: { maxOutputTokens: 256 } });
 
 /** A scripted Gemini origin: records every request and answers a stream (alt=sse) or a whole body. */
-async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0 } = {}) {
+async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false } = {}) {
   const requests = [];
+  /** `hold`: a stream's chunks are sent and the stream is left open, until `release`. */
+  const held = [];
   const server = createServer((req, res) => {
     let raw = '';
     req.setEncoding('utf8');
@@ -47,7 +49,10 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
       const last = { candidates: [{ content: { role: 'model', parts: [{ text: 'z'.repeat(pad) }] }, finishReason: finish }], usageMetadata: usage };
       if (req.url.includes(':streamGenerateContent')) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
-        res.end(chunk(text) + chunk(last));
+        if (hold) {
+          res.write(chunk(text) + chunk(last));
+          held.push(res);
+        } else res.end(chunk(text) + chunk(last));
       } else {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(pad ? last : { ...last, candidates: [{ ...last.candidates[0], content: text.candidates[0].content }] }));
@@ -55,7 +60,7 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${server.address().port}`, requests, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
+  return { url: `http://127.0.0.1:${server.address().port}`, requests, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
 async function started(t, { origin: originOptions, server, tools = ['echo'], auth } = {}) {
@@ -182,6 +187,12 @@ test('the policy: routes, the output clamp, the turn told from a side call, usag
   assert.equal(policy.filtered(stream.replace('STOP', 'SAFETY'), []), true);
   assert.equal(policy.filtered(stream, []), false);
   assert.deepEqual(policy.cut(stream.replace('STOP', 'MAX_TOKENS')), { outputTokens: 10 });
+  // Each line as the proxy reads it while the answer streams: whole, without its newline.
+  const stop = stream.split('\r\n')[2];
+  assert.equal(policy.filtered(stop.replace('STOP', 'SAFETY'), []), true, 'a stop read from its line as it ends');
+  assert.equal(policy.filtered(stop, []), false);
+  assert.deepEqual(policy.cut(stop.replace('STOP', 'MAX_TOKENS'), []), { outputTokens: 10 });
+  assert.equal(policy.filtered(`data: ${JSON.stringify({ promptFeedback: { blockReason: 'SAFETY' } })}`, []), true, 'a blocked prompt, from its line');
   const noted = policy.addNote(out, 'wrap up');
   assert.deepEqual(noted.contents.at(-1).parts.at(-1), { text: '<system-reminder>wrap up</system-reminder>' });
   assert.throws(() => applyGemini({ contents: [], labels: {} }, { model: MODEL, tools: [] }), /client-side/);
@@ -243,6 +254,17 @@ test('media whose billed size has no bound, and a provider-fetched part inside a
   const image = { inlineData: { mimeType: 'image/png', data: png(10, 10) } };
   assert.equal((await post(turn, withParts([image, reply([image])]))).status, 200);
   assert.equal(origin.requests.length, 1);
+});
+
+test("a provider's content-filter stop halts the turn as its chunk arrives, while the answer still streams", async (t) => {
+  const { origin, url, headers, turn, halted } = await started(t, { origin: { finish: 'SAFETY', hold: true } });
+  const answer = fetch(`${url}${turn}`, { method: 'POST', headers: headers(), body: JSON.stringify(agyBody()) }).then((r) => r.text());
+  for (let i = 0; i < 200 && halted.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(halted.length, 1, 'halted before the provider ended the answer');
+  assert.match(String(halted[0]?.message ?? halted[0]), /content_filter/);
+  origin.release();
+  await answer;
+  assert.equal(halted.length, 1, 'once');
 });
 
 test("a long answer keeps its cost: a stream whose last chunk is longer than the window the proxy keeps is booked at the usage it reports", async (t) => {
