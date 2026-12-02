@@ -78,6 +78,13 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
   type Found = { acp: AcpPackage; binary: string; root: string; sha256: string; treeSha256?: string; baked: boolean; refused(error: unknown): OwnerMissing };
   /** Why the image's install of it for `platform` can't run, as the server says it: no path, no command (no install by
    *  hand is used where the image holds one). */
+  /** Why the image's binary was refused, by the check's code alone: the check's own words name the binary's path. An
+   *  exec-only binary is checked unread only under the root the image's build names in its root file (BAKED_ROOT_FILE);
+   *  under a root named by AGENTRUN_BAKED_HARNESSES alone, this server's user can't read it, so it is refused. */
+  const bakedBinaryWhy = (code: unknown): string =>
+    code === "ACP_BINARY_MISMATCH" ? "its binary does not match the pin"
+      : code === "ACP_BINARY_UNREADABLE" ? "its binary can't be read, and only an install under the root the image's root file names is checked unread"
+        : "its binary can't be checked";
   const bakeRefused = (code: string, version: string, platform: string, why: string): OwnerMissing => ({ code, message: `${code}: ${label} ${version} can't run here: its image's install of it for ${platform} can't be used (${why})` });
   /** What is known of it in `env`'s data before its files are read: why it is missing, or its binary, its folder and the
    *  digests they must have, with how a refused check is said. */
@@ -102,7 +109,7 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
         acp, binary, root: baked.at, sha256: release.binarySha256, baked: true,
         refused: (error) => {
           const code = (error as { code?: unknown } | null)?.code;
-          return bakeRefused(typeof code === "string" ? code : notInstalled, version, platform!, `its binary: ${(error as Error).message}`);
+          return bakeRefused(typeof code === "string" ? code : notInstalled, version, platform!, bakedBinaryWhy(code));
         },
       };
     }

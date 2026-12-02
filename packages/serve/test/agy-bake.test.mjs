@@ -153,6 +153,33 @@ test("an image's install that is not the build's is refused, naming no path, and
   assert.match(harness.hidden(env) ?? "", /can't run here: its image's install of it for .*it has no seal/);
 });
 
+test("a refused check of the image's binary names no path: one changed in place, and one exec-only under a root the environment alone names", { skip: existsSync(ROOT_FILE) ? "this machine's image root file would name another root" : false }, async (t) => {
+  const refusal = async (change) => {
+    const { bytes, root, env } = await fixture(t);
+    const harness = probe(bytes);
+    await harness.bake(root, { fetch: fetchOf(bytes).fetch, platform: PLATFORM });
+    change(join(root, `probe@1.0.0-${PLATFORM}`, "probe"));
+    const hidden = harness.hidden(env) ?? "";
+    const missing = await harness.missing(env);
+    const look = await harness.bakedLook(env);
+    for (const message of [hidden, missing.missing?.message ?? "", look?.why ?? ""]) {
+      assert.match(message, /can't run here: its image's install of it for /);
+      assert.ok(!message.includes(root), `names no path: ${message}`);
+    }
+    return hidden;
+  };
+  // Its bytes changed, its size and mode kept: listing checks it against the pin.
+  assert.match(await refusal((binary) => {
+    chmodSync(binary, 0o755);
+    writeFileSync(binary, Buffer.from(BINARY).fill(0x41, 8));
+    chmodSync(binary, 0o711);
+  }), /ACP_BINARY_MISMATCH: .*its binary does not match the pin/);
+  // Unreadable to this server's user, with no root file naming the root: it can't be checked by its seal, so it is refused.
+  if (process.getuid?.() !== 0) {
+    assert.match(await refusal((binary) => chmodSync(binary, 0o111)), /ACP_BINARY_UNREADABLE: .*only an install under the root the image's root file names is checked unread/);
+  }
+});
+
 test("bake refuses a program the pin does not name, an archive off its pin, and a release pinned by its tree", { skip: existsSync(ROOT_FILE) ? "this machine's image root file would name another root" : false }, async (t) => {
   {
     const { bytes, root } = await fixture(t, { probe: { bytes: BINARY, mode: 0o755 }, helper: { bytes: Buffer.concat([BINARY, Buffer.from("helper")]), mode: 0o755 } });

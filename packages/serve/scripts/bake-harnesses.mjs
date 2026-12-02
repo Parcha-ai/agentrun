@@ -1,7 +1,10 @@
 // Lays the CLI harnesses an image runs into the image itself, at its build (the Dockerfile's AGENTRUN_BAKE_HARNESSES):
 // each by the same `npm ci` a first use runs (src/harness-install.ts npmInstall), from the lock serve ships, at the pin
-// its adapter names, into <root>/<harness>@<version>-<platform>. A server given AGENTRUN_BAKED_HARNESSES=<root> links its
-// data's harness folder to that install and fetches nothing at run time. Each install is sealed (sealBake) once laid.
+// its adapter names, into <root>/<harness>@<version>-<platform>. The build then writes <root> into
+// /etc/agentrun/baked-harnesses, root's and read-only (packages/serve/docker/Dockerfile does): a server links its data's
+// harness folder to that install and fetches nothing at run time. Each install is sealed (sealBake) once laid, its
+// programs left exec-only, and a server's user checks them by their seal, unread, only under the root that file names.
+// AGENTRUN_BAKED_HARNESSES=<root> alone serves an image built before that file, whose programs are readable.
 // agy, a pinned native archive its owner installs (harness-owned.ts), is laid by that same checked download and unpack
 // into <root>/agy@<version>-<platform> and sealed with its binary exec-only (sealArchiveBake); a server uses that install
 // in place of its data's. Baked is not served: AGENTRUN_SERVE_HARNESSES still decides whether a server runs it.

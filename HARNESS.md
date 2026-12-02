@@ -647,8 +647,10 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
   install names its sha256, mode and size and the archive it came from. A server whose image's root
   (`/etc/agentrun/baked-harnesses`) holds that install uses it and never its data's install. It checks the install
   without reading the binary, and refuses it, naming no path, when someone other than root or the server's user can
-  write it, its seal is missing or names another archive, or its files differ from the seal. A baked agy is still off
-  until `AGENTRUN_SERVE_HARNESSES` names it.
+  write it, its seal is missing or names another archive, or its files differ from the seal. The image's build writes
+  that file (the agentrun image does): a root named by `AGENTRUN_BAKED_HARNESSES` alone can't vouch for a binary the
+  server's user can't read, so an exec-only agy there is refused. A baked agy is still off until
+  `AGENTRUN_SERVE_HARNESSES` names it.
 
 ### Limits today
 
