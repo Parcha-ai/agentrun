@@ -126,7 +126,14 @@ test("this tree's whole-tree tests are listed, and each is a file here", () => {
     'scripts/store-sql-guard.test.mjs', 'scripts/store-stray-files.test.mjs', 'scripts/commit-observers.test.mjs', 'scripts/watch-events-p5.test.mjs', 'scripts/build-workspaces.test.mjs', 'scripts/pi-ranges.test.mjs']) {
     assert.ok(listed.includes(file), `${file} reads every tracked file of its kind: TREE_WIDE in scripts/test-affected.mjs runs it for any change`);
   }
-  for (const [name, files] of Object.entries(testAffected.TREE_WIDE ?? {})) for (const file of files) assert.ok(existsSync(join(repo, file)), `${name} ${file} is not a file here`);
+  assert.ok((testAffected.TREE_WIDE?.['@parcha/agentrun-serve'] ?? []).includes('test/docker-context.test.mjs'), "docker-context.test.mjs reads what the console imports and other packages' build scripts: TREE_WIDE runs it for any change");
+  // Each file is relative to its suite's directory, and one of that suite's test files.
+  const sets = testAffected.readTestSets(repo);
+  for (const [name, files] of Object.entries(testAffected.TREE_WIDE ?? {})) {
+    const set = sets.find((one) => one.name === name);
+    assert.ok(set, `${name} is not a suite here`);
+    for (const file of files) assert.ok(set.files.includes(file) && existsSync(join(repo, set.dir, file)), `${name} ${file} is not a test file here`);
+  }
 });
 
 test("the changes are the diff from a merge commit's first parent; a base that names no commit runs every test", (t) => {
