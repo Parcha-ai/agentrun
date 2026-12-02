@@ -16,6 +16,16 @@
 // fetch group is held to its own budget alone; and the counters held are bounded (FETCH_COUNTERS_HELD), the least
 // recently used going first.
 // What it refuses is logged, `web_fetch_budget`, with ids and figures only: never the host or the URL asked.
+//
+// A remote MCP server's calls are counted on the same counters, under its pinned URL's host (mcp-gateway.ts `admit`,
+// runner/mcp-run.ts): a run, or a workspace's runs, that calls one host's MCP tools and fetches its pages spends one
+// budget. A call is not a page that can be read again later: one over a budget waits for room (wait) when room comes
+// within the bound its gateway gives (over a minute's budget it does, but for a burst wider than a minute's room), and
+// is refused unsent when it does not (a spent hour).
+// Logged as `mcp_call_budget`, once a counter's lift, as web_fetch's are. A server's listing at a save, and a meter's own
+// read of its prices, are never counted.
+import { setTimeout as sleepFor } from "node:timers/promises";
+import { hostOf } from "@parcha/agentrun-web";
 import { logLine } from "./print.js";
 
 /** A budget of new pages from one host: at most `minute` in any minute and `hour` in any hour. */
@@ -34,6 +44,9 @@ export const WORKSPACE_FETCH_BUDGET: HostBudget = { minute: 1_200, hour: 12_000 
 export const FETCH_COUNTERS_HELD = 50_000;
 /** The event a refusal is logged as, once a refusal (not once a call). */
 export const FETCH_BUDGET_EVENT = "web_fetch_budget";
+/** The event an MCP call over a budget is logged as: once a counter's lift, as it waits (`then=waits`) or is refused at
+ *  once (`then=refused`), and once a minute a counter when calls that waited are refused (`waited_ms`). */
+export const MCP_BUDGET_EVENT = "mcp_call_budget";
 
 const MINUTE_MS = 60_000;
 /** One count a minute, an hour of them. */
@@ -42,7 +55,7 @@ const MINUTES = 60;
 /** One scope's reads of one host: a count for each of the last MINUTES minutes, the newest `last` (in minutes since the
  *  epoch), and when what it last refused lifts (it logs one line a refusal, not one a call). Each minute's count stays at
  *  or under a budget's `minute`, so 16 bits hold it. */
-type Counter = { last: number; counts: Uint16Array; refusing: number };
+type Counter = { last: number; counts: Uint16Array; refusing: number; waitedOut?: number };
 
 /** Who a read is counted for: its run, and the run's workspace (else its fetch group, under the same counters) where it
  *  has one. `grouped`: that name is the run's fetch group, not a workspace, so a refusal says it is its account's runs'
@@ -50,7 +63,16 @@ type Counter = { last: number; counts: Uint16Array; refusing: number };
 export type FetchScope = { run: string; workspace?: string; grouped?: true };
 /** The budgets a process keeps: `admit` counts a read of `host` for `scope` and answers undefined, or refuses it in words
  *  that name the limit and when it lifts, counting nothing. */
-export type FetchBudgets = { admit(scope: FetchScope, host: string): string | undefined };
+export type FetchBudgets = {
+  admit(scope: FetchScope, host: string): string | undefined;
+  /** An MCP call's admission: counted for `scope` once `host` has room, waiting for it (`sleep`) when it comes within
+   *  `mostMs` of the call (over a minute's budget it does), refused at once when it does not (a spent hour). Answers how
+   *  long it waited and, when it is refused, the words that say so; counted only when admitted. A stop (`signal`)
+   *  throws its reason. */
+  wait(scope: FetchScope, host: string, options: { mostMs: number; signal?: AbortSignal }): Promise<BudgetWait>;
+};
+/** How an MCP call's wait (FetchBudgets.wait) ended: `waitedMs` waited, then admitted, or refused in `refused`'s words. */
+export type BudgetWait = { readonly waitedMs: number; readonly refused?: string };
 /** A refusal as admit weighs it: whose budget, which window, its limit, and when a read fits again (epoch ms). */
 type Over = { whose: "run" | "workspace" | "group"; window: "minute" | "hour"; limit: number; lift: number };
 
@@ -95,9 +117,22 @@ function refusalWords(over: Over, host: string, now: number): string {
   return `${WHOSE[over.whose]} reached web_fetch's limit of ${over.limit.toLocaleString("en-US")} new pages a${over.window === "hour" ? "n hour" : " minute"} from ${host}, so this page was not fetched. ${host} can be fetched again in ${inWords(over.lift - now)}. A part of a page this run already holds is still read, and other hosts are fetched as before.`;
 }
 
+/** A refusal's log fields: its run, the workspace's or group's name when that budget refused it, whose, which window,
+ *  its limit and when it lifts. Never the host. */
+function fieldsOf(scope: FetchScope, over: Over): Record<string, string | number> {
+  return { run: scope.run, ...(over.whose !== "run" && scope.workspace !== undefined ? { [over.whose]: scope.workspace } : {}), scope: over.whose, window: over.window, limit: over.limit, until: new Date(over.lift).toISOString() };
+}
+
+/** What an MCP call refused by a budget says: whose limit, its figure and window, the host the call was for and that
+ *  web_fetch's pages count there too, how long it waited, and when the host takes calls again. */
+function callWords(over: Over, host: string, now: number, waitedMs: number): string {
+  const waited = waitedMs > 0 ? ` after waiting ${inWords(waitedMs)} for room` : "";
+  return `${WHOSE[over.whose]} reached the limit of ${over.limit.toLocaleString("en-US")} requests a${over.window === "hour" ? "n hour" : " minute"} to ${host} that MCP tool calls share with web_fetch's new pages, so this call was not sent${waited}. ${host} can be called again in ${inWords(over.lift - now)}; other hosts are called as before.`;
+}
+
 /** Budgets kept in memory: `run` for each run, `workspace` for each workspace's runs together, at most `held` counters,
- *  on the clock `now`; each refusal logged once (`log`), by run, scope, window and limit. */
-export function fetchBudgets({ now = Date.now, run = RUN_FETCH_BUDGET, workspace = WORKSPACE_FETCH_BUDGET, held = FETCH_COUNTERS_HELD, log = (line: string) => void process.stderr.write(`agentrun-serve: ${line}\n`) }: { now?: () => number; run?: HostBudget; workspace?: HostBudget; held?: number; log?: (line: string) => void } = {}): FetchBudgets {
+ *  on the clock `now`, an MCP call's wait on `sleep`; each refusal logged once (`log`), by run, scope, window and limit. */
+export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: AbortSignal) => sleepFor(ms, undefined, signal ? { signal } : {}), run = RUN_FETCH_BUDGET, workspace = WORKSPACE_FETCH_BUDGET, held = FETCH_COUNTERS_HELD, log = (line: string) => void process.stderr.write(`agentrun-serve: ${line}\n`) }: { now?: () => number; sleep?: (ms: number, signal?: AbortSignal) => Promise<unknown>; run?: HostBudget; workspace?: HostBudget; held?: number; log?: (line: string) => void } = {}): FetchBudgets {
   const counters = new Map<string, Counter>();
   /** The counter of `key`, moved to minute `minute` (each minute since its last emptied) and to the end of the map. */
   const counterOf = (key: string, minute: number): Counter => {
@@ -119,30 +154,56 @@ export function fetchBudgets({ now = Date.now, run = RUN_FETCH_BUDGET, workspace
     counters.set(key, counter);
     return counter;
   };
+  /** Who `scope`'s read of `host` at `at` is over, by the latest lift of its windows, or undefined: then it is counted.
+   *  `said(over, fields)` logs a refusal's line, once a counter's lift. */
+  const weigh = (scope: FetchScope, host: string, at: number, said: (over: Over, fields: Record<string, string | number>) => void): (Over & { counter: Counter }) | undefined => {
+    const minute = Math.floor(at / MINUTE_MS);
+    const checks = [
+      { whose: "run" as const, budget: run, counter: counterOf(`run\n${scope.run}\n${host}`, minute) },
+      // A group's runs and the workspace of its name share one counter; only the words differ.
+      ...(scope.workspace === undefined ? [] : [{ whose: scope.grouped ? ("group" as const) : ("workspace" as const), budget: workspace, counter: counterOf(`workspace\n${scope.workspace}\n${host}`, minute) }]),
+    ];
+    let over: (Over & { counter: Counter }) | undefined;
+    for (const { whose, budget, counter } of checks) {
+      for (const [window, lift, limit] of [["minute", minuteLift(counter, at, budget.minute), budget.minute], ["hour", hourLift(counter, budget.hour), budget.hour]] as const) {
+        if (lift !== undefined && (!over || lift > over.lift)) over = { whose, window, limit, lift, counter };
+      }
+    }
+    if (over) {
+      if (at >= over.counter.refusing) said(over, fieldsOf(scope, over));
+      over.counter.refusing = over.lift;
+      return over;
+    }
+    for (const { counter } of checks) counter.counts[counter.last % MINUTES] = counter.counts[counter.last % MINUTES]! + 1;
+    return undefined;
+  };
   return {
     admit(scope, host) {
       const at = now();
-      const minute = Math.floor(at / MINUTE_MS);
-      const checks = [
-        { whose: "run" as const, budget: run, counter: counterOf(`run\n${scope.run}\n${host}`, minute) },
-        // A group's runs and the workspace of its name share one counter; only the words differ.
-        ...(scope.workspace === undefined ? [] : [{ whose: scope.grouped ? ("group" as const) : ("workspace" as const), budget: workspace, counter: counterOf(`workspace\n${scope.workspace}\n${host}`, minute) }]),
-      ];
-      let over: (Over & { counter: Counter }) | undefined;
-      for (const { whose, budget, counter } of checks) {
-        for (const [window, lift, limit] of [["minute", minuteLift(counter, at, budget.minute), budget.minute], ["hour", hourLift(counter, budget.hour), budget.hour]] as const) {
-          if (lift !== undefined && (!over || lift > over.lift)) over = { whose, window, limit, lift, counter };
+      const over = weigh(scope, host, at, (_over, fields) => log(logLine(FETCH_BUDGET_EVENT, fields)));
+      return over ? refusalWords(over, host, at) : undefined;
+    },
+    async wait(scope, host, { mostMs, signal }) {
+      const began = now();
+      const deadline = began + mostMs;
+      for (;;) {
+        signal?.throwIfAborted();
+        const at = now();
+        const over = weigh(scope, host, at, (seen, fields) => log(logLine(MCP_BUDGET_EVENT, { ...fields, then: seen.lift > deadline ? "refused" : "waits" })));
+        if (!over) return { waitedMs: at - began };
+        // Room that comes within the wait's bound is waited for: a minute's does (it is at most a minute and a call's
+        // share of one away), a spent hour's seldom. Room past it refuses the call now, never after a wait that could not
+        // end in it.
+        if (over.lift > deadline) {
+          // One that waited and found the room taken (a map wider than a minute's room) is logged once a minute a counter.
+          if (at > began && at >= (over.counter.waitedOut ?? 0)) {
+            over.counter.waitedOut = at + MINUTE_MS;
+            log(logLine(MCP_BUDGET_EVENT, { ...fieldsOf(scope, over), then: "refused", waited_ms: at - began }));
+          }
+          return { waitedMs: at - began, refused: callWords(over, host, at, at - began) };
         }
+        await sleep(Math.max(1, over.lift - at), signal);
       }
-      if (over) {
-        if (at >= over.counter.refusing) {
-          log(logLine(FETCH_BUDGET_EVENT, { run: scope.run, ...(over.whose !== "run" && scope.workspace !== undefined ? { [over.whose]: scope.workspace } : {}), scope: over.whose, window: over.window, limit: over.limit, until: new Date(over.lift).toISOString() }));
-        }
-        over.counter.refusing = over.lift;
-        return refusalWords(over, host, at);
-      }
-      for (const { counter } of checks) counter.counts[counter.last % MINUTES] = counter.counts[counter.last % MINUTES]! + 1;
-      return undefined;
     },
   };
 }
@@ -171,20 +232,45 @@ export function askBudgetsVia(ask: (host: string) => Promise<unknown>): void {
 /** A run's Web's admission (web's Admit), counting for `run` (webOf: its Web's own id) where this process counts. */
 export const admitFetchOf = (run: string) => (host: string): Promise<string | undefined> => asker(host, run);
 
-/** A runner's answer to its run's process asking for `host` (run-child-host.ts "fetchBudget"): counted for the claim's
- *  run, `runId`, and its workspace, else its fetch group, read once from the store by the runner (`scopeOf`,
- *  Runs.fetchScope: the name and whether a workspace or a group gave it); a run in neither is held to its own budget
- *  alone. A host that is not a hostname's length of text, or a scope that could not be read, throws, and the read is
- *  refused. */
-export function runnerAdmit(runId: string, scopeOf: () => Promise<{ readonly name: string; readonly by: "workspace" | "group" } | null | undefined>): (host: unknown) => Promise<string | undefined> {
-  let read: Promise<{ readonly name: string; readonly by: "workspace" | "group" } | null | undefined> | undefined;
-  return async (host) => {
-    if (typeof host !== "string" || host === "" || host.length > 255) throw new Error("web_fetch's budget was asked for no host");
+/** The name a runner's run is counted under with other runs' (Runs.fetchScope: its workspace, else its fetch group),
+ *  read once from the store (`scopeOf`) for all of the claim's reads and calls; a read that failed is tried again next
+ *  time, and throws now. */
+type RunScopeOf = () => Promise<{ readonly name: string; readonly by: "workspace" | "group" } | null | undefined>;
+function scopeReader(runId: string, scopeOf: RunScopeOf): () => Promise<FetchScope> {
+  let read: ReturnType<RunScopeOf> | undefined;
+  return async () => {
     read ??= scopeOf().catch((error: unknown) => {
       read = undefined;
       throw error;
     });
     const named = await read;
-    return budgets.admit({ run: runId, ...(named ? { workspace: named.name, ...(named.by === "group" ? { grouped: true as const } : {}) } : {}) }, host);
+    return { run: runId, ...(named ? { workspace: named.name, ...(named.by === "group" ? { grouped: true as const } : {}) } : {}) };
   };
+}
+
+/** A runner's answer to its run's process asking for `host` (run-child-host.ts "fetchBudget"): counted for the claim's
+ *  run, `runId`, and its workspace, else its fetch group, read once from the store by the runner (`scopeOf`,
+ *  Runs.fetchScope: the name and whether a workspace or a group gave it); a run in neither is held to its own budget
+ *  alone. A host that is not a hostname's length of text, or a scope that could not be read, throws, and the read is
+ *  refused. */
+export function runnerAdmit(runId: string, scopeOf: RunScopeOf): (host: unknown) => Promise<string | undefined> {
+  const scope = scopeReader(runId, scopeOf);
+  return async (host) => {
+    if (typeof host !== "string" || host === "" || host.length > 255) throw new Error("web_fetch's budget was asked for no host");
+    return budgets.admit(await scope(), host);
+  };
+}
+
+/** The host an MCP server's URL is counted under: web_fetch's own key for a page's URL (web's hostOf: its hostname,
+ *  without a trailing dot), so a server's calls and its site's pages share a counter whatever port either names.
+ *  Undefined for a URL that names no http(s) host. */
+export const budgetHost = (url: string): string | undefined => hostOf(url);
+
+/** A claim's MCP calls' admission on the runner (runner/mcp-run.ts, mcp-gateway.ts `admit`): each call counted for the
+ *  claim's run, `runId`, and its workspace, else its fetch group (`scopeOf`, read once, as runnerAdmit reads it), on the
+ *  same counters as the run's web_fetch reads, waiting for room up to `mostMs` (FetchBudgets.wait). A scope that could
+ *  not be read throws, and the gateway refuses the call unsent. */
+export function runnerWait(runId: string, scopeOf: RunScopeOf): (host: string, options: { mostMs: number; signal?: AbortSignal }) => Promise<BudgetWait> {
+  const scope = scopeReader(runId, scopeOf);
+  return async (host, options) => budgets.wait(await scope(), host, options);
 }
