@@ -362,6 +362,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         ...(provider.refused ? { credentialRefused: provider.refused } : {}),
         ...watchOf(provider),
         ...(provider.local ? { stallMs: LOCAL_MODEL_STALL_MS } : {}),
+        // A provider's words in an error answer pass the runner's one redactor, as pi's do (pi.ts routeProxy): what the
+        // key watch keeps for Settings carries no secret the runner holds.
+        redact,
       }, randomBytes(32).toString("base64url"));
       proxies.push(proxy);
       // pi-ai's client of the provider's wire at its proxy (port-models.ts sessionProvider), as pi's session reaches its own.

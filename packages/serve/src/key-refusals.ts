@@ -26,6 +26,15 @@ export const KEY_REFUSALS_KEY = "model-key-refusals";
 /** The most of a provider's words kept: its first sentence or two, as the harness was sent them. */
 export const REFUSAL_WORDS_MAX = 300;
 
+/** A run's process's words as its runner keeps them (run-child-host.ts `keyHeard`): cut by what the runner holds, which
+ *  the process did not hold. The process cut its words at REFUSAL_WORDS_MAX before it could know them for a secret, so a
+ *  secret that crossed that point reached the runner in part and would escape the cut, which matches whole values: words
+ *  that came at the limit lose their last word, the one the limit split. */
+export function runnerWords(words: string, cut: (text: string) => string): string {
+  const said = words.length >= REFUSAL_WORDS_MAX ? words.replace(/\S*$/, "").trimEnd() : words;
+  return cut(said).slice(0, REFUSAL_WORDS_MAX);
+}
+
 export type RefusalKind = "refused" | "no_credit";
 /** A key's latest refusal as GET /v2/settings/tool-keys gives it: what the provider said (`kind`, its `status`, its
  *  `words`), when, and on which run's request. */
