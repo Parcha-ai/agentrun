@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
-import { FAL_TOOL, falJob } from "../dist/fal-gateway.js";
+import { FAL_ANSWER_MAX_BYTES, FAL_TOOL, falJob } from "../dist/fal-gateway.js";
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";
@@ -153,8 +153,8 @@ test("a model id that could reach another route is refused unsent, even where th
   }
 });
 
-test("the gateway refuses the key for its spent budget: no job, nothing charged, in words, nothing more sent", async () => {
-  const gw = gateway({ [`POST ${BASE}/fal-queue/${MODEL}`]: json({ error: { message: "Budget has been exceeded! Current cost: 2.1, Max budget: 2.0", type: "budget_exceeded" } }, 400) });
+for (const status of [400, 402, 422, 429]) test(`the gateway refuses the key for its spent budget (${status}): no job, nothing charged, in words, nothing more sent`, async () => {
+  const gw = gateway({ [`POST ${BASE}/fal-queue/${MODEL}`]: json({ error: { message: "Budget has been exceeded! Current cost: 2.1, Max budget: 2.0", type: "budget_exceeded" } }, status) });
   const book = ledger();
   const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
   assert.equal(answer.ok, false);
@@ -263,4 +263,53 @@ test("only images, audio and video are saved: any other output is answered with 
   assert.deepEqual(answer.unsaved.map((u) => u.url).sort(), [data, mesh].sort());
   for (const u of answer.unsaved) assert.match(u.refused, /web_save/);
   assert.deepEqual(net.dialled.map((d) => d.url), [CDN], "nothing else is downloaded");
+});
+
+test("an output whose URL does not parse is named unsaved: the answer keeps its request_id and the outputs saved before it", async () => {
+  const gw = gateway(completes({ images: [{ url: CDN, content_type: "image/png" }, { url: "https://[", file_name: "image.png" }] }));
+  const book = ledger();
+  const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.equal(answer.request_id, REQ);
+  assert.equal(answer.files.length, 1, "the parseable output is saved");
+  assert.equal(answer.unsaved.length, 1);
+  assert.equal(answer.unsaved[0].url, "https://[");
+  assert.ok(answer.unsaved[0].error || answer.unsaved[0].refused, "named, with why");
+});
+
+test("collecting a job again keeps the outputs an earlier collection saved and saves the rest, under the job's whole id", async () => {
+  const second = "https://v3.fal.media/files/zebra/out-2.png";
+  const result = { images: [{ url: CDN, content_type: "image/png" }, { url: second, content_type: "image/png" }] };
+  const { dir, ws } = work();
+  // The first collection saves one output; the other's host is down.
+  const first = await run(ledger(), { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gateway(completes(result)).fetch, work: ws, guard: png().guard }));
+  assert.deepEqual(first.files.map((f) => f.path), [`media/fal-${REQ}-1.png`]);
+  assert.equal(first.unsaved.length, 1);
+  const both = network({ [CDN]: () => new Response(PNG, { status: 200, headers: { "content-type": "image/png" } }), [second]: () => new Response(PNG, { status: 200, headers: { "content-type": "image/png" } }) });
+  const again = await run(ledger(), { model: MODEL, request_id: REQ }, deps({ fetch: gateway(completes(result)).fetch, work: ws, guard: both.guard }));
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.deepEqual(again.files.map((f) => [f.path, f.kept === true]), [[`media/fal-${REQ}-1.png`, true], [`media/fal-${REQ}-2.png`, false]]);
+  assert.equal(again.unsaved, undefined, "nothing refused as already there");
+  assert.deepEqual(both.dialled.map((d) => d.url), [second], "the kept output is not fetched again");
+  assert.equal(again.files[0].bytes, PNG.length);
+  assert.deepEqual(new Uint8Array(readFileSync(join(dir, again.files[1].path))), PNG);
+});
+
+test("a gateway answer past the most the tool reads is never read whole: the job's id and words, the charge as it stands", async () => {
+  const huge = "x".repeat(FAL_ANSWER_MAX_BYTES + 1);
+  // Declared too large: refused from its length. Undeclared: cut while it is read.
+  for (const declared of [true, false]) {
+    const answerOf = () => {
+      const body = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(`{"images":[],"pad":"${huge}"}`)); controller.close(); } });
+      return new Response(body, { status: 200, headers: { "content-type": "application/json", ...(declared ? { "content-length": String(huge.length + 30) } : {}) } });
+    };
+    const gw = gateway({ ...completes(), [`GET ${BASE}/fal-queue/fal-ai/flux/requests/${REQ}`]: answerOf });
+    const book = ledger();
+    const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard }));
+    assert.equal(answer.ok, false);
+    assert.equal(answer.request_id, REQ, "the job's id, to find it by");
+    assert.match(answer.error, /MiB/);
+    assert.ok(JSON.stringify(answer).length < 2_000, "none of it in the answer");
+    assert.deepEqual(book.settles.map(([, usd]) => usd), [0.003], "the submit's charge stands");
+  }
 });
