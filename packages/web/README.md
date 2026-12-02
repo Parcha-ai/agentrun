@@ -50,7 +50,9 @@ const page = await web.fetch("https://example.org/", { offset: 0, maxChars: 20_0
 - `admit(host)` is asked before a fetch reads a page the run's pages do not hold, with the host the read would reach
   (`hostOf`: the URL's hostname, lowercase, without a trailing dot). Undefined lets the read go; words refuse it:
   nothing is sent, and the fetch answers a failed page whose `refused` is `refused: ` and those words. An `admit` that
-  throws refuses the read. A part of a page the run already holds is never asked about. A redirect the direct fetch
+  throws, or does not answer within `bounds.admitMs` (`ADMIT_MS`, 10 s), refuses the read. A part of a page the run
+  already holds is never asked about, nor a URL no read sends (a port but 80 or 443, a user name or password, an href
+  past `URL_MAX`), which is refused in the read's own words. A redirect the direct fetch
   would follow to a host the read was not admitted for is asked about before it is followed (the guard's fetch takes
   `beforeRedirect`), each host once a read: refused, its target is never dialled, and the page says the same words.
   AgentRun's server counts each host's new pages against a run's budget and its workspace's through it.

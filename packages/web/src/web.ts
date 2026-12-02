@@ -54,7 +54,7 @@ export type WebConfig = {
   send?: Partial<Record<ProviderId, typeof fetch>>;
   words?: Words;
   now?: () => number;
-  bounds?: SearchBounds & { checkMs?: number; decideMs?: number };
+  bounds?: SearchBounds & { checkMs?: number; decideMs?: number; admitMs?: number };
   log?: WebLog;
   /** Holds known before the Web is made (Hold): each holds its breaker from the start, the Web's and a call's own alike;
    *  one already over holds nothing. */
@@ -361,6 +361,7 @@ export function createWeb(config: WebConfig): Web {
           ...(config.bounds?.checkMs === undefined ? {} : { checkMs: config.bounds.checkMs }),
           ...(config.log ? { log: config.log } : {}),
           ...(config.admit ? { admit: config.admit } : {}),
+          ...(config.bounds?.admitMs === undefined ? {} : { admitMs: config.bounds.admitMs }),
           tries,
         }),
       );
