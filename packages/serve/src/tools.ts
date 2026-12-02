@@ -744,6 +744,23 @@ const browserTool: ToolEntry = {
     });
     host.beforeResume(async (harness) => {
       opened = harness;
+      // A conversation keeps the policy written at its create (onConversation above). One made on an earlier claim of a
+      // run its launch now gives no stealth (a launch from before its server stamped one, claimed under the closed floor:
+      // run-launch.ts launchUnderFloor) is told so here, before anything resumes, so a relaunch asking for Verified or a
+      // place is refused in words and its session kept, as on a conversation made now.
+      if (host.browserStealth === false) {
+        await harness.commit(async (tx) => {
+          for (let cursor: Parameters<Tx["scanConversations"]>[2] | undefined; ; ) {
+            const page = await tx.scanConversations({ order: "ascending" }, 200, cursor);
+            for (const record of page.items) {
+              const config = (await tx.doc(browser.docs.Config, record.id as never)) as { label: string; policy: { stealth?: false } };
+              if (config.label === "run" && config.policy.stealth !== false) Object.assign(config, { policy: { ...config.policy, stealth: false as const } });
+            }
+            if (page.next === undefined) return;
+            cursor = page.next;
+          }
+        }, context);
+      }
       // A hand-over still waiting from an earlier pass or claim (its waiting entry, no answer yet): its answer, in this
       // pass, clears the row's waiting summary too, as the pass that asked would have.
       // A first claim has no root yet (the session creates it): nothing waits then.
