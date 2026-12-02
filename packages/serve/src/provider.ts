@@ -303,6 +303,9 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
     if (!env.AGENT_MODEL_BASE_URL) return { why: `${harness} runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`, host: true };
     if (ref === undefined) return { why: `No model yet for ${harness}: name one of the Gemini models it runs.`, host: false };
     const own = ref.startsWith(`${MODEL_PROVIDER}/`) ? ref.slice(MODEL_PROVIDER.length + 1) : ref;
+    // Bare ids only, unlike the other wires' namespaced gateway ids (kept whole there): on Gemini's API the id is a path
+    // segment (/v1beta/models/<id>:streamGenerateContent), where a slash makes another path, not a namespace. agy, this
+    // wire's one harness, runs only the bare ids of its own list (agyModel); a second harness here asks this again.
     if (!own || own.includes("/")) return { why: `${harness} runs a Gemini model of AgentRun's model gateway, named by its id (gemini-4-neon); ${ref} is not one.`, host: false };
     return { model: { provider: MODEL_PROVIDER, modelId: own } };
   }
