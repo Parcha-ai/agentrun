@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseKey, readLock, snapshotDependencies } from './pnpm-lock.mjs';
-import { AUDIT_EXCEPTIONS, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
+import { AUDIT_EXCEPTIONS, advisoryLines, advisoryReport, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
 
 const advisory = (id, severity) => ({ source: 1, title: id, url: `https://github.com/advisories/${id}`, severity, range: '>=4.0.0 <5.0.12' });
 const shrinkwrapped = 'node_modules/@earendil-works/pi-coding-agent/node_modules/brace-expansion';
@@ -308,4 +308,27 @@ test('minimatch or ws required by any other package, by their pinning package at
   assert.ok(pinnedBlocked(pinnedReport({ minimatch: { ...report.minimatch, via: [...report.minimatch.via, advisory('GHSA-aaaa-bbbb-cccc', 'high')] } })).includes('minimatch'), 'another advisory on minimatch');
   const after = pinnedBlocked(pinnedReport(), pinnedInstalled, Date.parse('2026-12-31T00:00:00Z'));
   for (const name of ['minimatch', 'ws', '@earendil-works/chord']) assert.ok(after.includes(name), `${name} on 2026-12-31`);
+});
+
+test('the advisory report lists each advisory once, at the package that has it, with what the gate makes of it', () => {
+  const advisory = (id, severity, title, range) => ({ url: `https://github.com/advisories/${id}`, severity, title, range });
+  const audit = {
+    metadata: { vulnerabilities: { info: 0, low: 0, moderate: 1, high: 3, critical: 0, total: 4 } },
+    vulnerabilities: {
+      tar: { severity: 'high', via: [advisory('GHSA-aaaa-bbbb-cccc', 'high', 'Symlink\nescape', '<8.0.0'), advisory('GHSA-dddd-eeee-ffff', 'moderate', 'Smuggling', '>=7.0.0 <8.0.0')] },
+      e2b: { severity: 'high', via: ['tar'] },
+      ws: { severity: 'high', via: [advisory('GHSA-1111-2222-3333', 'high', 'Pong flood', '<8.23.0')] },
+      debug: { severity: 'moderate', via: [advisory('GHSA-4444-5555-6666', 'moderate', 'ReDoS', '<4.3.1')] },
+    },
+  };
+  const accepted = [{ package: 'tar', severity: 'high', advisories: [], expires: '2026-12-15' }, { package: 'e2b', severity: 'high', advisories: [], expires: '2026-12-15' }];
+  assert.deepEqual(advisoryLines(audit, accepted), [
+    '- debug (moderate): [GHSA-4444-5555-6666](https://github.com/advisories/GHSA-4444-5555-6666) ReDoS, <4.3.1: moderate, below high',
+    '- tar (high): [GHSA-aaaa-bbbb-cccc](https://github.com/advisories/GHSA-aaaa-bbbb-cccc) Symlink escape, <8.0.0: accepted until 2026-12-15',
+    '- tar (moderate): [GHSA-dddd-eeee-ffff](https://github.com/advisories/GHSA-dddd-eeee-ffff) Smuggling, >=7.0.0 <8.0.0: accepted until 2026-12-15',
+    '- ws (high): [GHSA-1111-2222-3333](https://github.com/advisories/GHSA-1111-2222-3333) Pong flood, <8.23.0: not accepted',
+  ]);
+  const report = advisoryReport(audit, accepted, [{ package: 'ws', severity: 'high' }]);
+  assert.match(report, /^npm audit names 4 advisories in a clean consumer's production dependencies \(critical 0, high 3, moderate 1, low 0\); 1 high or critical package not accepted: ws\.\n\n- debug/);
+  assert.equal(advisoryReport({ metadata: { vulnerabilities: {} }, vulnerabilities: {} }), "npm audit names no advisory in a clean consumer's production dependencies.\n");
 });
