@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { changelogGains, gatedCut, releaseOwn, verdict, versionMoves } from './release-gated-cut.mjs';
+import { changelogGains, cutOffMain, gatedCut, releaseOwn, verdict, versionMoves } from './release-gated-cut.mjs';
 
 const script = join(dirname(fileURLToPath(import.meta.url)), 'release-gated-cut.mjs');
 const A = 'a'.repeat(40);
@@ -184,4 +184,22 @@ test('without a cut or a repository to ask, it stops and says what it needs', t 
   const out = repo.run('--tag', 'v0.1.0-beta.68');
   assert.equal(out.status, 2);
   assert.match(out.stderr, /GITHUB_REPOSITORY/);
+});
+
+test("a tag main does not have is a release cut: its gated cut is its one parent, the main commit it was cut from", () => {
+  assert.equal(cutOffMain({ tag: 'v0.1.0-beta.82', contained: true, parents: [A] }), null, 'a tag on main names its cut in its release pull request');
+  assert.equal(cutOffMain({ tag: 'v0.1.0-beta.82', contained: false, parents: [A] }), A);
+  assert.throws(() => cutOffMain({ tag: 'v0.1.0-beta.82', contained: false, parents: [A, B] }), /v0\.1\.0-beta\.82 is not on main and has 2 parents/);
+  assert.throws(() => cutOffMain({ tag: 'v0.1.0-beta.82', contained: false, parents: [] }), /has 0 parents/);
+});
+
+test("a cut off main holds to the release's own files against its parent, as a gate on main before the bump does", t => {
+  const repo = repository(t);
+  const before = repo.git('rev-parse', 'HEAD');
+  const cut = cutRelease(repo);
+  repo.git('tag', 'v0.1.0-beta.68', cut);
+  const out = repo.run('--tag', 'v0.1.0-beta.68', '--cut', `${cut}^1`);
+  assert.equal(repo.git('rev-parse', `${cut}^1`), before);
+  assert.equal(out.status, 0, out.stdout + out.stderr);
+  assert.match(out.stdout, /only in the release's own files/);
 });

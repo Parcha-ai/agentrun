@@ -94,6 +94,7 @@ import { dockerLimitsOf } from "./workspace/computer-deps.js";
 import { Owner, passwordProblem, SESSION_MS } from "./owner.js";
 import { API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
+import { asCaller, CALLER, CALLER_HEADER, CALLER_NAME, callerNow, keyCaller, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, consoleEntry, heldSessions, isJson, overHttps, ownerCookie, ownerCookieName, ownOrigin, sessionsAtEveryPort, sendHostRefused, sendMoved, sendMovedPage, signedIn } from "./page.js";
 import { hostFix, hostName, isLoopbackName, loopbackNames, movedFix } from "./host-check.js";
 import { movedAddress, publicAddressChanged, readPublicAddress } from "./public-address.js";
@@ -2938,6 +2939,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const key = apiKeys.used(header);
     if (key !== undefined && req) keyUsed.set(req, key);
     return started || key !== undefined;
+  };
+  /** Who a run this request starts is started for (run-caller.ts), read once its credential was checked: the console's
+   *  sessions stand for the server's first token; then a key made in the console; then a server token, with the person
+   *  its AgentRun-Caller header names (checked before routing, on a request a server token opens alone). Undefined for a
+   *  request no credential opened. */
+  const callerOf = (req: IncomingMessage): string | undefined => {
+    if (byOwnerSession(req) || byConsoleSession(req)) return tokenCaller(tokens[0]!.id);
+    const key = keyUsed.get(req);
+    if (key !== undefined) return keyCaller(key);
+    const id = tokenUsed.get(req);
+    if (id === undefined) return undefined;
+    const named = req.headers[CALLER_HEADER];
+    return tokenCaller(id, typeof named === "string" ? named : undefined);
   };
   // The share host's routes (share-host.ts), with its own store under DIR/shares: a token's id owns each share, and the
   // values it holds (its keys, its tokens) refuse an upload that carries one.
@@ -7436,7 +7450,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // learning read cuts them (run-learning-served.ts), and left out when that run's handed values can't be read.
         const shown = await learningShown(id);
         const values = await learningValues(id);
-        const read = await agentLoopOverStore(store, id);
+        // "N of compile_after" for the one who reads it: a run of theirs compiles on their own runs (run-caller.ts).
+        const read = await agentLoopOverStore(store, id, callerNow() ?? null);
         const compiles = await Promise.all(read.compiles.map(async (one) => {
           const cut = await runCutValues({ serverSecrets, signIns, sealKey }, store, one.run_id).catch(() => "unreadable" as const);
           const workflow = one.workflow === null ? null : shown.name(one.workflow);
@@ -7808,7 +7823,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   let names: Set<string> | undefined;
   // The listener: the CLI's, bound early and answering warming until the takeover below (listen-first.ts), or a new one.
   const server = options.listener ?? createServer();
-  const onRequest = (req: IncomingMessage, res: ServerResponse) => {
+  // Every request is served as its caller (run-caller.ts), read when a run is started: a run it starts records it.
+  const onRequest = (req: IncomingMessage, res: ServerResponse) => asCaller(() => callerOf(req), () => serveRequest(req, res));
+  const serveRequest = (req: IncomingMessage, res: ServerResponse) => {
     const requestId = requestIdOf(req);
     res.setHeader("x-request-id", requestId);
     if (log && !quiet) {
@@ -7856,6 +7873,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     }
     // Routed on the path as sent: a parsed URL folds `..` and `%2E%2E` segments away, and a file path must see them.
     const raw = (req.url ?? "/").split("?")[0]!;
+    // The person a backend serves this request for (run-caller.ts), the caller a run it starts is learned for: taken only
+    // from a request a server token opened, as a workspace is.
+    const person = req.headers[CALLER_HEADER];
+    if (person !== undefined) {
+      if (typeof person !== "string" || !CALLER.test(person)) return fail(new ApiError("bad_request", `The ${CALLER_NAME} header is 1 to 128 letters, digits, ':', '.', '_', '@' or '-', sent once.`));
+      if (bearerOf(req.headers.authorization) === undefined) {
+        if (req.headers.authorization !== undefined && !bearer(req.headers.authorization, req)) authFailed(raw, "wrong_token");
+        return fail(new ApiError("bad_request", `The ${CALLER_NAME} header is taken only on a request a server token (AGENTRUN_TOKENS) opens.`));
+      }
+    }
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
     // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
     const named = req.headers[WORKSPACE_HEADER];

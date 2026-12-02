@@ -1,0 +1,87 @@
+name: Cut a release
+
+# A release with no release pull request, on every push to main that carries a changes/ fragment no release shipped. Given a commit
+# on main (the pushed commit, or the dispatch's input, or main's head) whose merge queue run passed every check main requires, this run
+# makes the release commit itself: the next beta version on every version line, read from the newest release tag the commit carries,
+# and the changelog fold of the fragments that tag did not ship (scripts/release-cut.mjs), as one commit whose parent is that main
+# commit. The commit is not on main, and main never needs it: the next cut reads its versions and changelogs from its tag. It is
+# tagged in this checkout first, and the gate's own checks run on that local tag: the version is newer than what is out and is every
+# manifest's (release-version.mjs), and the tag differs from its parent only in the release's own files (release-gated-cut.mjs). Only
+# then are the commit and the tag created on GitHub (the Git Data API; a v* tag is never moved or deleted, ruleset release-tags) and
+# Publish verified beta dispatched at the tag, which runs its gate again and asks for the npm-release approval. The run's summary
+# holds the diff and the folded changelogs for that approval. A commit with nothing to release ends the run after the cut step.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'The 40-hex main commit to release; empty: main''s head. Its merge queue run must have passed.'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: release-cut
+  cancel-in-progress: false
+
+jobs:
+  cut:
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # The commit and the tag (Git Data API), and the release run.
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          # Every tag, for the previous release and the newest version; the history, for the fold and the checks.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - name: The commit to cut
+        id: proven
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          sha="${INPUT_SHA:-$GITHUB_SHA}"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha is a 40-hex commit, or empty for main's head: ${INPUT_SHA}" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # On main and its merge queue run green; then the commit and a tag in this checkout, or skip=true when no fragment is unreleased.
+      - name: Cut the release here, tagged only in this checkout
+        id: cut
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.proven.outputs.sha }}
+        run: node scripts/release-cut.mjs --sha "$SHA" >> "$GITHUB_OUTPUT"
+      # release-version.mjs reads the manifests of the working tree: the tag's.
+      - name: Check out the local tag
+        if: steps.cut.outputs.skip != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+        run: git checkout -q --detach "$RELEASE_TAG"
+      - name: The version is newer than what is out, and is the version at the tag
+        if: steps.cut.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+        run: node scripts/release-version.mjs --tag "$RELEASE_TAG"
+      - name: The tag is its parent plus the release's own files
+        if: steps.cut.outputs.skip != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+          SHA: ${{ steps.proven.outputs.sha }}
+        run: node scripts/release-gated-cut.mjs --tag "$RELEASE_TAG" --cut "$SHA"
+      - name: Create the commit and the tag on GitHub, and dispatch Publish verified beta at it
+        if: steps.cut.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+        run: node scripts/release-cut.mjs --publish --tag "$RELEASE_TAG"

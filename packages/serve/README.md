@@ -4378,6 +4378,12 @@ in a workspace that names one as its computer's provider (or its place's box) is
 `computer_unavailable`, in the same words. `features.computers` in a workspace's `GET /capabilities` counts no kind a
 paired computer alone offers.
 
+A backend that serves many people on one server token names the person each request is for in the `AgentRun-Caller`
+header, 1 to 128 letters, digits, `:`, `.`, `_`, `@` or `-`, an opaque name the server keeps on each run that request
+starts and never checks against anything. A run's learning reads only the runs of the same person (Learning: Whose
+runs a run learns from). The header is taken only on a request a server token opened (`400 bad_request` otherwise, or
+when it is malformed), on any server; a server of an earlier build ignores it.
+
 `GET /capabilities` says what this server does in `features.workspaces`: the header's name, `enforced` (true on an
 API-only server alone), `required_for_tokens` (true when `AGENTRUN_WORKSPACE_TOKENS` names a token, so a request of that
 token without the header is refused, not served every workspace's rows) and the operations a scoped request is served.
@@ -5545,6 +5551,20 @@ are cut short (300 characters, 140 in a list), so a value that became a secret a
 Once it is merged or dropped (`seed_failed` included), the run's timeline has one row of kind `learning` whose summary
 is that detail. Its read also says how many lines its merge added to `corrections.md` (`corrections`) and the workflow
 it wrote (`workflows`, each `pending` while it waits for the owner's OK).
+
+#### Whose runs a run learns from
+
+A run learns only from runs started by the same caller as itself. Its caller is written into its launch when it starts
+and never changes: the server token that started it (`token:<id>`, the console's sessions counting as the server's
+first token), a key made in the console (`key:<id>`), the person a backend names on its server token in the
+`AgentRun-Caller` header (`token:<id>/<name>`, see Workspaces), or the trigger that started it (`trigger:<id>`, whoever
+made or fired it). The compile turn's earlier runs, the runs `compile_after` counts, the inputs a promotion check
+replays and the disagreements a revise is told are all that caller's. So two people who run one agent never see each
+other's inputs, tool results or answers in a prompt made for their own run, and each compiles once they have
+`compile_after` completed runs of their own. What the agent has learned (its corrections and its promoted workflows)
+stays the agent's, and serves everyone who runs it. A run started before callers were kept has none: it is no one's
+earlier run, and its own learning compiles nothing and checks nothing. An owner's replay
+(`POST .../revisions/{digest}/replays`) is no run's and replays the agent's runs of every caller.
 
 `GET /stats` counts the runs that tried to learn under `learning`, over its `from`, `to` and `agent`, from the store
 (each run's kept learning; `in_progress` while its end step runs), never opening a run's files.

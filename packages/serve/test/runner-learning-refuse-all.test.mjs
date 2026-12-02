@@ -19,6 +19,9 @@ import { seal } from "../dist/sealing.js";
 import { closeOpenSessions, MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { mergesOf } from "./learn-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore, sealMcpCredential } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -89,7 +92,7 @@ async function learnedQuoting(t, plant) {
   const values = await plant(server, dir);
   const quoted = values.join(" and ");
   const seed = await seedOf(dir, server, AGENT);
-  const launch = { input: { content: `Use ${quoted} for the call.` }, title: "t", place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5.5" }, learning: { seed: seed.sha, section: "" } };
+  const launch = { input: { content: `Use ${quoted} for the call.` }, title: "t", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: "claude-sonnet-5.5" }, learning: { seed: seed.sha, section: "" } };
   await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: launch });
   await sendCommand(server, RUN, { kind: "steer", body: { text: `Next time call it with ${quoted}.` } });
   await server.flush?.();

@@ -312,6 +312,9 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
     if (gateway) return { model: gateway };
     return { why: `No model yet for ${harness}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}add an OpenRouter or ${label} key in Settings → Model keys, or set OPENROUTER_API_KEY or ${WIRES[wire].key} where AgentRun starts.`, host: true };
   }
+  // A model the run names as the gateway's, behind it: the gateway's own string, sent as given (a namespaced one such as
+  // fireworks/kimi-k3 included), which providerFor sends to the gateway on this wire.
+  if (env.AGENT_MODEL_BASE_URL && named.startsWith(`${MODEL_PROVIDER}/`) && named.length > MODEL_PROVIDER.length + 1) return { model: { provider: MODEL_PROVIDER, modelId: named.slice(MODEL_PROVIDER.length + 1) } };
   const slash = named.indexOf("/");
   if (slash < 1) return { why: modelFormWhy(env, harness, named, ref === undefined), host: ref === undefined };
   const [provider, modelId] = [named.slice(0, slash), named.slice(slash + 1)];
