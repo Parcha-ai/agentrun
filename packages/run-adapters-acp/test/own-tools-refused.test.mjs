@@ -5,26 +5,40 @@
 // whose `work` is "fresh" starts the agent in its session's own work directory, emptied at each start, so nothing a
 // host lends or an earlier start left there is read; and only in a session directory no one else can write.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ACP_CODES, recipeProblems } from '@parcha/agentrun-harness-acp';
 import { fakeEvents, fakeRecipe, openSession, scratch, streamRecords, tool, until } from './helpers.mjs';
 
+/** A long-lived process the fake agent starts on its own: node itself, so the file it runs is node from its first
+ *  instruction (no shell that execs another), with `extra` in its arguments. */
+const daemon = (...extra) => [process.execPath, '-e', 'setTimeout(() => {}, 30_000)', ...extra];
+/** A tag for one test's daemon, in its arguments: the process is found by it in /proc, so nothing depends on a write
+ *  from inside the group a trip ends. */
+const tagOf = () => `agentrun-test-daemon-${randomBytes(6).toString('hex')}`;
+/** The pids of live processes whose arguments hold `tag`. */
+const tagged = (tag) => readdirSync('/proc').filter((d) => /^\d+$/.test(d)).filter((d) => {
+  try {
+    return readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0').includes(tag);
+  } catch {
+    return false;
+  }
+}).map(Number);
+const killTagged = (tag) => () => {
+  for (const pid of tagged(tag)) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {}
+  }
+};
+
 const test = (name, options, fn) => (fn === undefined ? nodeTest(name, { timeout: 60_000 }, options) : nodeTest(name, { timeout: 60_000, ...options }, fn));
 const notices = (events) => events.filter((e) => e.type === 'notice').map((e) => e.text);
 const LINUX = process.platform === 'linux' && existsSync(`/proc/${process.pid}/task/${process.pid}/children`);
 const REFUSED = { ownTools: 'refused' };
-const alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 const dirOf = (sessionsDir) => join(sessionsDir, createHash('sha256').update('s1').digest('hex').slice(0, 32));
 /** A turn's end, failed in its error's words when it throws. */
 const ended = (session) => session.turnEnd().then((e) => e, (error) => ({ status: 'failed', error: String(error) }));
@@ -101,34 +115,26 @@ test('(ownTools refused) a call of the agent\'s own with no effects (a read) tha
 });
 
 test('(ownTools refused) a process the agent starts unasked is seen and ends the run: ACP_OWN_TOOL_RAN, and the process is ended with the agent\'s group', { skip: !LINUX && 'reads /proc/<pid>/task/<tid>/children (Linux)' }, async (t) => {
-  const dir = scratch();
-  const pidFile = join(dir, 'child.pid');
-  const spawn = ['/bin/sh', '-c', `echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30`];
-  const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a daemon', input: {}, spawn, spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
+  const tag = tagOf();
+  const recipe = fakeRecipe(scratch(), { script: [{ native: 'other', title: 'a daemon', input: {}, spawn: daemon(tag), spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
   const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  t.after(killTagged(tag));
   await session.send('go');
   const end = await ended(session);
   assert.equal(end.status, 'failed');
-  assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own`), String(end.error));
-  const pid = Number(readFileSync(pidFile, 'utf8').trim());
-  await until(() => !alive(pid), 'the process it started to end');
+  assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own \\("node"\\)`), String(end.error));
+  await until(() => tagged(tag).length === 0, 'the process it started to end');
 });
 
 test('(control: no ownTools) the same process runs and the turn completes: the red the watch closes', { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
-  const dir = scratch();
-  const pidFile = join(dir, 'child.pid');
-  const spawn = ['/bin/sh', '-c', `echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30`];
-  const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a daemon', input: {}, spawn, spawnWaitMs: 500 }, { say: 'after' }], style: 'antigravity', askNative: [] });
+  const tag = tagOf();
+  const recipe = fakeRecipe(scratch(), { script: [{ native: 'other', title: 'a daemon', input: {}, spawn: daemon(tag), spawnWaitMs: 500 }, { say: 'after' }], style: 'antigravity', askNative: [] });
   const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
-  t.after(() => {
-    try {
-      process.kill(Number(readFileSync(pidFile, 'utf8').trim()), 'SIGKILL');
-    } catch {}
-  });
+  t.after(killTagged(tag));
   await session.send('go');
   const end = await ended(session);
   assert.equal(end.status, 'completed', end.error);
-  assert.ok(alive(Number(readFileSync(pidFile, 'utf8').trim())));
+  assert.equal(tagged(tag).length, 1, 'the process it started still runs');
 });
 
 test('(ownTools refused, MCP over stdio) our stdio bridge, the one process the agent is meant to start, is not a trip: the run stays up with it running', { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
@@ -160,22 +166,15 @@ for (const how of ['shim', 'pdeathsig']) {
   });
 
   test(`(ownTools refused, launched under ${how === 'shim' ? 'the parent-watch shim' : 'setpriv'}) a process the agent starts is a trip, named by the file it runs and never by its arguments`, { skip: (!LINUX && 'reads /proc (Linux)') || (how === 'pdeathsig' && !existsSync('/usr/bin/setpriv') && 'needs setpriv') }, async (t) => {
-    const dir = scratch();
-    const pidFile = join(dir, 'child.pid');
     // A fake canary in its arguments, as a key would be: it must never reach the run's failure.
     const canary = 'FAKE-CANARY-arg-not-a-key-7f3a';
-    const spawn = ['/bin/sh', '-c', `echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30`, canary];
-    const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a daemon', input: {}, spawn, spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
+    const recipe = fakeRecipe(scratch(), { script: [{ native: 'other', title: 'a daemon', input: {}, spawn: daemon(canary), spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
     const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')], options: { parentWatch: how } });
-    t.after(() => {
-      try {
-        process.kill(Number(readFileSync(pidFile, 'utf8').trim()), 'SIGKILL');
-      } catch {}
-    });
+    t.after(killTagged(canary));
     await session.send('go');
     const end = await ended(session);
     assert.equal(end.status, 'failed');
-    assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own \\("sleep"\\)`), String(end.error));
+    assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own \\("node"\\)`), String(end.error));
     assert.doesNotMatch(String(end.error), /FAKE-CANARY|7f3a/);
   });
 }
