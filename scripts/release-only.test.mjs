@@ -10,23 +10,37 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { parse } from 'yaml';
-import { REQUIRED, SKIPPED, anyShards, classify, gitDiff, notReleasePath, releaseOnly, verifyVerdict } from './release-only.mjs';
+import { REQUIRED, SKIPPED, anyShards, classify, notReleasePath, releaseOnly, verifyVerdict } from './release-only.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const script = join(repo, 'scripts/release-only.mjs');
-const RELEASES = { 'beta.81': 'f4aab706e20372acd49abda3abfd25b5fe377b6f', 'beta.80': '80381690ee003d7bb13051cae69d129d96b17476' };
-const LOCKFILE_BUMP = '4c8eec6e0b988b2df964e231ffe1a539c86d4851';
+// The release commits' diffs are fixtures (scripts/fixtures/release-only/), so no test reads history or the network.
+// Each is derived from a commit of this repository's history, every file of the diff kept with its git status and modes,
+// and its text trimmed the same way on both sides, so the diff keeps the release's shape:
+//   release-beta.81.json   f4aab706e20372acd49abda3abfd25b5fe377b6f, the 0.1.0-beta.81 release commit
+//   release-beta.80.json   80381690ee003d7bb13051cae69d129d96b17476, the 0.1.0-beta.80 release commit
+//   lockfile-bump.json     4c8eec6e0b988b2df964e231ffe1a539c86d4851, a lockfile dependency bump with its overrides
+// - a package.json keeps its name, version and dependency sections: every @parcha/* entry, and one other per section
+//   (and undici, which a test moves);
+// - pnpm-lock.yaml keeps both YAML documents, every importer's @parcha/* workspace link, one other importer entry and one
+//   package resolution (the bump: the overrides and the entries it changed, two at most per section);
+// - a CHANGELOG keeps its head to its first entry, and the lines the release added before it, each line cut to 72 characters;
+// - a version pin keeps its changed lines with one line before them (a pyproject.toml from its top);
+// - a deleted changes/ fragment keeps its status alone, and the bump's files other than its lockfile their paths alone:
+//   the classifier reads no more of them.
+const RELEASES = { 'beta.81': 'release-beta.81', 'beta.80': 'release-beta.80' };
+const LOCKFILE_BUMP = 'lockfile-bump';
 
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
-/** The commit's diff from its parent in this checkout, fetched when a shallow or partial clone lacks them. */
+/** A fixture's diff: `{ paths, diffOf }`, as gitDiff gives it for the commit the fixture was derived from. */
 const commits = new Map();
-function commit(sha) {
-  if (!commits.has(sha)) {
-    try { git(repo, 'cat-file', '-e', `${sha}^1^{commit}`); } catch { git(repo, 'fetch', '--no-tags', '--depth=2', 'origin', sha); }
-    commits.set(sha, gitDiff(repo, `${sha}^1`, sha));
+function commit(name) {
+  if (!commits.has(name)) {
+    const { paths, files } = JSON.parse(readFileSync(join(repo, 'scripts/fixtures/release-only', `${name}.json`), 'utf8'));
+    commits.set(name, { paths, diffOf: (path) => structuredClone(files[path]) });
   }
-  return commits.get(sha);
+  return commits.get(name);
 }
 
 /** A commit's diff with some files' text after it replaced, or more paths added. */
@@ -36,8 +50,8 @@ function edited({ paths, diffOf }, edits) {
 }
 
 test('the beta.80 and beta.81 release commits are release-only, at their own version', async () => {
-  for (const [name, sha] of Object.entries(RELEASES)) {
-    const { paths, diffOf } = commit(sha);
+  for (const [name, fixture] of Object.entries(RELEASES)) {
+    const { paths, diffOf } = commit(fixture);
     assert.ok(paths.includes('pnpm-lock.yaml') && paths.includes('packages/serve/package.json') && paths.includes('deploy/helm/agentrun/Chart.yaml'), name);
     assert.deepEqual(await classify(paths, diffOf), { release: true, version: `0.1.0-${name}` }, name);
     assert.equal(await releaseOnly(paths, diffOf), true, name);
@@ -55,7 +69,7 @@ test('a lockfile dependency bump is not release-only', async () => {
   assert.notEqual(resolved, lockfile.after, 'the edit applies');
   const verdict = await classify(...Object.values(edited(release, { 'pnpm-lock.yaml': { after: resolved } })));
   assert.deepEqual(verdict, { release: false, why: "pnpm-lock.yaml changes more than the @parcha/* workspace links' specifiers" });
-  assert.equal(await releaseOnly(['package.json', 'pnpm-lock.yaml'], (path) => (path === 'pnpm-lock.yaml' ? bump : release.diffOf(path))), false);
+  assert.deepEqual(await classify(['package.json', 'pnpm-lock.yaml'], (path) => (path === 'pnpm-lock.yaml' ? bump : release.diffOf(path))), { release: false, why: "pnpm-lock.yaml changes more than the @parcha/* workspace links' specifiers" });
 });
 
 test('a package.json that moves its version and adds a dependency, or moves a specifier outside @parcha/*, is not release-only', async () => {
