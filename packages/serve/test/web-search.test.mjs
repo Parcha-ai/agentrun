@@ -44,7 +44,7 @@ const capRefusal = (what, price, basis, spent, cap, raise) => `spend_cap_reached
  *  charge with its tool, call and figure. */
 const paidRecords = paidCallsOf;
 /** What the model and the timeline read when Exa's free limit holds after the one retry: our words, never Exa's. */
-const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Parallel key in Settings → API Keys to search with a key.";
+const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute, or add a Parallel key in Settings → API Keys → Tool keys to search with a key.";
 /** Exa's own fix, in any of its words: an API key put in its MCP URL, which means nothing to a person here. */
 const EXA_FIX = /exa\.ai|Fix:|MCP URL|exaApiKey|free MCP rate limit/;
 const MODE = "AGENTRUN_TEST_FAUX_PARALLEL_SEARCH";
@@ -321,7 +321,7 @@ test("keyless Exa: one MCP exchange with no key, its text read into results; a 4
   assert.deepEqual(asked, [{ query: "widgets", numResults: 8 }], "at most 8 results asked of Exa");
   // The 429 names Retry-After 30: the limit does not lift within a search, so it is not tried again. Each refusal says
   // which limit it met (limit), for the caller's fallback; the model never reads that field (searchFor drops it).
-  for (const [mode, error, limit] of [["429", /^Free web search is rate-limited right now\. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Parallel key in Settings → API Keys to search with a key\.$/, { limit: "rate_limited", retryAfterS: 30 }], ["403", /refused keyless use from this connection \(403\).*only over IPv4.*not over IPv6 or through a proxy/, { limit: "connection_refused" }], ["500", /^Exa's MCP endpoint answered 500 to the search$/, {}]]) {
+  for (const [mode, error, limit] of [["429", /^Free web search is rate-limited right now\. Try again in a minute, or add a Parallel key in Settings → API Keys → Tool keys to search with a key\.$/, { limit: "rate_limited", retryAfterS: 30 }], ["403", /refused keyless use from this connection \(403\).*only over IPv4.*not over IPv6 or through a proxy/, { limit: "connection_refused" }], ["500", /^Exa's MCP endpoint answered 500 to the search$/, {}]]) {
     sent.length = 0;
     process.env.AGENTRUN_TEST_FAUX_EXA = mode;
     resetFauxExa();
@@ -492,4 +492,9 @@ test("a template eval's faked JSON page lists the URLs its body holds, as the sa
   const fixture = { search: { answers: [], default: { results: [] } }, fetch: { answers: [{ url, text: JSON.stringify({ incidents: [{ name: "Degraded Actions", shortlink: "https://stspg.io/abc" }] }) }], default: { error: "fetch failed" } } };
   const page = await fakeFetch(fixture, url);
   assert.deepEqual([page.ok, page.links], [true, ["https://stspg.io/abc"]], JSON.stringify(page));
+});
+
+test("capabilities say what web_search and web_fetch are first, the built-in search and fetch, and name their vendors only as the engines behind them", () => {
+  assert.match(TOOLS.web_search.summary, /^The built-in web search \(web_search\)\. Its engine: Parallel's Search API where the server holds its key, else Firecrawl's keyless search with Exa's behind it/);
+  assert.match(TOOLS.web_fetch.summary, /^The built-in web fetch \(web_fetch\): one public web page from a public host, a part at a time\. Its engine: /);
 });

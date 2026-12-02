@@ -40,10 +40,11 @@ describe("the browser's provider names and help", () => {
     expect(["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel"].map((p) => providerLabel(p, "web_search"))).toEqual(["auto", "native", "Firecrawl keyless", "Exa keyless", "Parallel"]);
     expect(["auto", "firecrawl-keyless", "kernel", "parallel"].map((p) => providerLabel(p, "web_fetch"))).toEqual(["auto", "Firecrawl keyless", "kernel fetch", "Parallel"]);
     expect(providerHelp("kernel", "web_fetch")).toBe("This server's own fetch, guarded against private addresses.");
-    // auto's order as the server resolves it (tool-plane.ts): Parallel on the server's key, then keyless Firecrawl with
-    // keyless Exa behind it, on every harness; the harness's or provider's own search only as native. Parallel is named,
-    // so a person with its key knows auto uses it.
-    expect(providerHelp("auto", "web_search")).toBe("Parallel where this server holds its key; else keyless Firecrawl, with keyless Exa behind it. The harness's own search, or the model provider's hosted one, only as native.");
+    // auto is the built-in web_search, said first; its engines in the order the server resolves them (tool-plane.ts):
+    // Parallel on the server's key, then keyless Firecrawl with keyless Exa behind it, on every harness. Parallel is
+    // named, so a person with its key knows auto uses it. A native search is never auto.
+    expect(providerHelp("auto", "web_search")).toBe("Built in (our web_search). Its engine: Parallel where this server holds its key; else keyless Firecrawl, with keyless Exa behind it. A native search runs only where native is picked.");
+    expect(providerHelp("auto", "web_fetch")).toBe("Built in (our web_fetch). Its engine: Parallel's extract where this server holds a Parallel key; else keyless Firecrawl, which is sent each URL read. The guarded direct fetch is behind either.");
     // A caller that names no tool reads the shared names, as before.
     expect(providerLabel("kernel")).toBe("kernel fetch");
   });
