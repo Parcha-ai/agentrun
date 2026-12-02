@@ -77,6 +77,7 @@ import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
+import { liveStallMsOf, LoopWatch } from "./liveness.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
@@ -551,6 +552,11 @@ export type ServeOptions = {
   maxRuns?: number;
   /** Free disk under the data directory below which GET /v2/health fails (default 64 MiB, or AGENTRUN_MIN_FREE_MB). */
   minFreeBytes?: number;
+  /** For tests: what GET /v2/live reads (liveness.ts), on a test's clock and ticked by the test. Default: one of the
+   *  server's own, its bound AGENTRUN_LIVE_STALL_MS, started with the server and stopped with it. */
+  loopWatch?: LoopWatch;
+  /** For tests: how the server opens its store (store/open.ts openStore, the default), so a test can hand it a double. */
+  openStore?: typeof openStore;
   /** Where the log lines go (print.ts); none without it. AGENTRUN_LOG=quiet leaves out the request lines. */
   log?: (line: string) => void;
   /** The lines a person reads about a stop on this data root: this server's, as its close begins and runs' processes are
@@ -792,6 +798,7 @@ export const ROUTES: readonly Route[] = [
   // Answered here only with accounts off: with accounts on, the owner's routes answer it before any route (ownerRoute).
   { method: "GET", pattern: /^\/auth\/session$/, name: "getAuthSession" },
   { method: "GET", pattern: /^\/health$/, name: "getHealth" },
+  { method: "GET", pattern: /^\/live$/, name: "getLive" },
   { method: "POST", pattern: /^\/agents$/, name: "createAgent" },
   { method: "GET", pattern: /^\/agents$/, name: "listAgents" },
   { method: "GET", pattern: /^\/agents\/([^/]+)$/, name: "getAgent" },
@@ -1610,13 +1617,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     sayReplaced(`another server holds this data root: waiting up to ${Math.max(1, Math.ceil((until - Date.now()) / 1000))} s for the previous server to stop`);
   };
   const onSqlite = storeTarget(data).kind === "sqlite";
-  const store = await whileReplaced(() => openStore({
+  const store = await whileReplaced(() => (options.openStore ?? openStore)({
     dataDir: data, role: "server",
     warn: (message) => void process.stderr.write(`agentrun-serve: ${message}\n`),
     ...(options.onStoreLost ? { onOwnerLost: options.onStoreLost } : {}),
   }), (error) => onSqlite && error instanceof StoreOwned, replacedUntil, waitingForReplaced);
   let stopObservationRetention: () => Promise<void> = async () => undefined;
   stops.push(async () => { await stopObservationRetention(); await store.close(); });
+  // GET /v2/live's measure of the event loop (liveness.ts), started once this server answers requests: a start's own
+  // holds (loading, the store's open) are no stall of a server that serves.
+  const loopWatch = options.loopWatch ?? new LoopWatch({ stallMs: liveStallMsOf(process.env) });
+  // A start that fails stops it first, before the store closes, as every timer it set is.
+  stops.unshift(async () => loopWatch.stop());
   // The packages served: the bundled ones, read and checked before the start, and those imported here, which the store
   // keeps and are checked again as they load (template-import.ts). One that no longer checks is left out, said in the log.
   const registry = new TemplateRegistry(templates);
@@ -5823,6 +5835,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!matching.length) throw new ApiError("not_found", path.startsWith("/v2/") ? `no route /v2${path}: /v2 is in it twice. A path an answer gives (upload.url, a Location) starts at the server's root: send it to the server's address, not after the /v2 base.` : `no route ${path}`);
     const found = matching.find((r) => r.method === req.method || (req.method === "HEAD" && r.method === "GET"));
     if (!found) throw new ApiError("method_not_allowed", `${req.method} is not a method of ${path}`, {}, { allow: [...new Set(matching.map((r) => r.method))].join(", ") });
+    // Liveness, from memory alone (liveness.ts): first, before anything that may read the store.
+    if (found.name === "getLive") {
+      const live = loopWatch.answer();
+      return send(res, live.status === "ok" ? 200 : 503, live);
+    }
     // On API-only, a login route never gets here: the API-only gate refused it before routing.
     if (CLAUDE_LOGIN_ROUTES.has(found.name) && loginOff) throw new ApiError("not_found", claudeLoginRouteOff(found.name, loginOff));
     if (found.name === "getCapabilities") {
@@ -5919,7 +5936,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (found.name === "getHealth") {
       // The store this server opened (SQLite or Postgres), never a second open of the data directory's file.
       // Degraded (every runner here refused to claim) is 200: a platform's health check never restarts it over a setting.
-      const health = await healthOf(store, data, minFreeBytes, undefined, refusedNow);
+      // Its reads on the store's readiness connection where it has one (Postgres: Store.readiness), never behind the
+      // store's pool, which requests may hold whole while the server is busy.
+      const ready = store.readiness;
+      const health = await healthOf(ready ?? store, data, minFreeBytes, undefined, ready ? () => runnersRefused(ready.runners) : refusedNow);
       return send(res, health.status === "failing" ? 503 : 200, health);
     }
     // Approving a learned workflow held for its owner's OK (a step calls a tool with no price) takes the owner's
@@ -7986,6 +8006,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
   };
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
+  if (!options.loopWatch) loopWatch.start();
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {
     server.on("request", onRequest);
@@ -8264,6 +8285,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     closing = true;
     stopping.abort();
     clearInterval(localSourceTimer);
+    loopWatch.stop();
     // Cancel a pending ChatGPT callback without signing out or changing the saved credential. One past its code's
     // exchange is waited for a short while (planClosed), so its row lands before the store closes.
     const planStopped = planClosed(plan, options.planCloseMs ?? PLAN_CLOSE_MS);

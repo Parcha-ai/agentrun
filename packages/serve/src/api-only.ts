@@ -73,7 +73,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
-  "getCapabilities", "getCaller", "getHealth", "getUsage", "getCapacity", "listMcpServerNames", "getPrices",
+  "getCapabilities", "getCaller", "getHealth", "getLive", "getUsage", "getCapacity", "listMcpServerNames", "getPrices",
   "importTemplate", "applyTemplate", "getAgent", "listRevisions", "setCurrent", "archiveAgent", "unarchiveAgent",
   "saveComposioServer", "deleteMcpServer", "releaseTriggerFiring",
   "listComposioToolkits", "listComposioTools",
@@ -279,7 +279,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "rotateTriggerSecret",
   "listSuggestions", "scanForSuggestions", "getSuggestion", "discardSuggestion", "restoreSuggestion", "createSuggestedAgent",
   "getGitHubConnection", "listGitHubRepositories",
-  "getCapabilities", "getHealth", "getOpenapi",
+  "getCapabilities", "getHealth", "getLive", "getOpenapi",
   // Composio's catalog, read with the server's own key (api_key_env alone: mcp-secret-writes.ts composioListingOwners): no
   // workspace's row in it.
   "listComposioToolkits", "listComposioTools",

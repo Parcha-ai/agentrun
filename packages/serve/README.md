@@ -637,8 +637,18 @@ when the agent store opens for a read and the data directory's disk has at least
 and `503` with `status: "failing"` and which check failed (`store: "does_not_open"`, `disk: "below_floor"`, or
 `disk: "cannot_check"` when the free space cannot be read) otherwise. While the server is still starting it answers `503`
 with `status: "warming"` and `store: "opening"`.
-It names no path, size or version. One route serves as both liveness and readiness: any answer says the server is up,
-and a 200 says it can work, and the platforms here take one path.
+It names no path, size or version. On Postgres its reads take a connection the store keeps for them alone, beside its
+pool, so requests that hold every connection of the pool while the server is busy never make it read as failing.
+
+`GET /v2/health` is the readiness check, and `GET /v2/live` is the liveness check. `GET /v2/live`, with no credential,
+answers from the server's memory alone: it reads no store, file or network, so a full pool or a store that does not
+answer leaves it 200. It answers `200 {status: "ok", checks: {event_loop: "ok"}}` while the server's event loop turns,
+and `503` with `status: "failing"` and `event_loop: "stalled"` while the loop was held for `AGENTRUN_LIVE_STALL_MS`
+(default 2000) or more within the last 5 s, measured by a timer that ticks every 250 ms. While the server is still
+starting it answers `200`. Point a platform's liveness check (the one that restarts the server) at `GET /v2/live`, and its
+readiness or traffic check at `GET /v2/health`: a server whose store stops answering then stops taking traffic, and a
+busy one is not restarted, which would only start it cold under the same load. A platform with one check takes `GET /v2/health`, as
+before.
 
 Every read of a run (a request, the run lister, a webhook's follower) serves its words with held values cut out, and
 the server keeps what it cut so each text is cut once, not on every read. `AGENTRUN_CUT_CACHE_MB` (default 128, read at
@@ -3976,6 +3986,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | Route | Here |
 | --- | --- |
 | `GET /health` | Without a credential: whether the store reads and the disk has room ([capacity and health](#capacity-and-health)). |
+| `GET /live` | This server's own (`live/1`), without a credential: whether its process is up and its event loop turns, read from memory alone ([capacity and health](#capacity-and-health)). |
 | `GET /capacity` | This server's own (`capacity/1`): the runs waiting for a runner and held by one, each live runner's version, slots and free slots, and the hand-backs within `?window=` minutes, read from the store ([capacity and health](#capacity-and-health)). Served under `AGENTRUN_API_ONLY=1` too. |
 | `GET /openapi.json` | Without a credential: this API as an OpenAPI 3.1 document, the `agentrun.v2/0` contract (vendored in `src/openapi/`, its source in `info`) with this server's own routes marked `x-agentrun-serve`, the operations it answers `501` marked `x-agentrun-serve-unsupported`, and a contract operation that takes more than the contract gives marked `x-agentrun-serve-changed` with each change named; `links.openapi` in capabilities points at it. |
 | `GET /capabilities` | Without a credential. `backend: local`, every feature flag present and true only when it works; `tools`, the tools an agentic revision may name; `workflows`, what a workflow revision's model nodes get and, in `workflows.decisions.providers`, the decision providers its typed questions run on; `models`, where models come from and the model of each tier. |
@@ -4151,7 +4162,7 @@ serves these routes alone:
   (`DELETE /agents/{id}/learning`, the agent and its runs kept), its one learning write served here;
 - a run's hosted machine fetching this server's computerd build (`GET /computers/daemon`), with the token its create
   minted;
-- `GET /capabilities`, `GET /health`, `GET /usage` and `GET /capacity`;
+- `GET /capabilities`, `GET /health`, `GET /live`, `GET /usage` and `GET /capacity`;
 - the names of the MCP servers saved here (`GET /settings/mcp-server-names`, `{names}`), never a URL or a credential:
   a backend that builds runs from saved servers holds back a job whose server isn't saved, before its launch is refused;
 - the prices this server meters computer and browser time at (`GET /settings/prices`), each a decimal string with
@@ -4327,7 +4338,7 @@ templates' list, read, import, apply and delete (a bundled package stays `403`);
 (`/marketplace/templates`, each entry's `here` naming only a package the workspace sees); the uploaded files' create,
 upload, list, read and delete (`/files`); the triggers' list, read, firings, create, edit, delete, run now and a
 webhook's new secret (`/triggers`); the MCP servers' list, names, read, preview, save, Composio save, refresh and delete
-(`/settings/mcp-servers`); and `/capabilities`, `/health` and `/openapi.json`. Every other route is `403 forbidden` with
+(`/settings/mcp-servers`); and `/capabilities`, `/health`, `/live` and `/openapi.json`. Every other route is `403 forbidden` with
 `details.reason: "not_scoped"`, a sign-in's removal among them (removing a secret takes the owner's session), and so is
 every other learning route: its writes (the reset `DELETE /agents/{id}/learning` among them) and its other reads. An agent's
 package in a workspace reads the workspace's own MCP servers alone: a shared one is not the workspace's to read, so a
