@@ -36,7 +36,8 @@ import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from 
 import { loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
-import { type DraftDecisions, draftDecisionProviders, draftDryRun, draftFiles, draftMcpTools, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
+import { draftDryRunApart } from "../learn/dry-run-apart.js";
+import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { handedValuesOf } from "../handed-values.js";
 import { excerptShown, MIN_SECRET, redactSecrets } from "../learn/secrets.js";
@@ -414,7 +415,8 @@ async function heldOf(store: Pick<Store, "mcp" | "runs">, runId: string, json: s
  * at). In order: its example, the run's own input, refused for anything that must never be stored; the static checks
  * (check.ts checkDraft: the DSL's validation, caps, the secret and hidden-character refusals, a file a person retired or
  * holds for their OK); then its dry run (workflow-draft.ts draftDryRun: every model and tool answer synthesized, nothing
- * sent, paid or run) and the checks again with it. Its errors, each naming its file; else what is committed: the files
+ * sent, paid or run; in a worker thread held to a deadline and a heap, learn/dry-run-apart.ts) and the checks again
+ * with it. Its errors, each naming its file; else what is committed: the files
  * whole, the README held when a step calls an unpriced tool, the revision's base, and the workflow.json's digest. A
  * draft that is the very text the commit holds passes nothing and keeps nothing.
  */
@@ -453,7 +455,8 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
   });
   const checked = async (text: string): Promise<Problem[]> => {
     const statics = check(text);
-    return statics.length ? statics : check(text, { [jsonPath]: await draftDryRun(dsl, text, example, outputSchema) });
+    // Off this thread (learn/dry-run-apart.ts): the draft and its example are the run's, and a runner holds other runs.
+    return statics.length ? statics : check(text, { [jsonPath]: await draftDryRunApart(text, example, outputSchema) });
   };
   const problems = await checked(json);
   if (problems.length) return refused(problems);

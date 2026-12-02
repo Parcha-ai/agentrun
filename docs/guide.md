@@ -45,7 +45,7 @@ A rejected workflow comes back as `{ ok: false, errors, issues }`. `errors` are 
 | `DOCUMENT_INVALID` | The document is plain JSON data within size and depth bounds | `workflow document contains a cycle` |
 | `SHAPE_INVALID` | A field has the wrong JSON type | `workflow.root.steps[0].instructions must be a string` |
 | `WORKFLOW_FIELD_INVALID` | `v`, `name`, `schemas`, `input` and `output` (a child's too) | `workflow.v must be 2` |
-| `SCHEMA_INVALID` | A schema is an object, its `$ref`s resolve, it compiles, and a question schema is one | `schema "B": unsupported $ref form "https://example.com/x"` |
+| `SCHEMA_INVALID` | A schema is an object, its `$ref`s resolve, it compiles, no `pattern` in it can backtrack exponentially, and a question schema is one | `schema "B": unsupported $ref form "https://example.com/x"` |
 | `SCHEMA_UNKNOWN` | A node's `out` names a schema in `schemas` | `root.steps[1] (b): out schema "Nope" not in workflow.schemas` |
 | `INPUT_INVALID` | The input supplied to validation fits the input schema | `input: #: must have required properties doc` |
 | `NODE_KIND_UNKNOWN` | A node is one of the kinds (a missing body is none) | `root.steps[1]: unknown node kind "teleport"` |
@@ -210,6 +210,9 @@ These are engine rules, not provider capacity guarantees. The numeric knobs belo
 | --- | --- |
 | `loop.maxIters` | Integer >= 1, required |
 | `map.maxConcurrency` | Positive safe integer; default 4 |
+| `map` items | At most 10,000 (`MAP_LIMITS.items`); more fails the map before any item runs (`WorkflowStateError`, reason `map_too_large`). A host changes it with `deps.mapLimits.items` |
+| `map` state copies | Each item runs on its own copy of the state, so items × the state's size as JSON is at most 256 Mi characters (`MAP_LIMITS.copiedChars`); more fails the map the same way. A host changes it with `deps.mapLimits.copiedChars` |
+| Schema `pattern` | At most 4,096 characters and 128 quantifiers, and no shape that backtracks exponentially: a repeat inside a repeat that can match the same text (`(a+)+`, `(\w+\s?)*`), an alternation repeated more than 16 times whose branches start alike (`(a\|ab)*`), or a backreference. Refused at validation (`SCHEMA_INVALID`), before any string is tested |
 | `map.onItemFailure` | `stop` (default) or `collect`; `failedAs` is required with `collect`, refused without it, and differs from `as` |
 | `call.deadline_s` | Required; finite, greater than 0 seconds |
 | `call.retry.attempts` | Integer >= 1 when retry is declared |
