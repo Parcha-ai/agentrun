@@ -192,7 +192,7 @@ test('the GitHub release is published once every publish job passed, from the fo
   const fetched = release.steps[stepAt('github-release', /^actions\/download-artifact@/)];
   assert.equal(fetched.with.name, 'release-changelog', 'the fold\'s own output, not a second fold');
   const notes = release.steps[stepAt('github-release', /^node scripts\/release-notes\.mjs /)];
-  assert.match(notes.run, /--tag "\$RELEASE_TAG" --changelog "\$\{\{ runner\.temp \}\}\/changelog\/CHANGELOG\.md" --changelog-root "\$\{\{ runner\.temp \}\}\/changelog" --image "\$IMAGE:\$RELEASE_TAG" --platforms "\$PLATFORMS" --chart oci:\/\/ghcr\.io\/parcha-ai\/charts\/agentrun --advisories "\$\{\{ runner\.temp \}\}\/release-audit\/audit-advisories\.md" --out "\$\{\{ runner\.temp \}\}\/notes\.md"/);
+  assert.match(notes.run, /--tag "\$RELEASE_TAG" --changelog "\$\{\{ runner\.temp \}\}\/changelog\/CHANGELOG\.md" --changelog-root "\$\{\{ runner\.temp \}\}\/changelog" --image "\$IMAGE:\$RELEASE_TAG" --platforms "\$PLATFORMS" --chart oci:\/\/ghcr\.io\/parcha-ai\/charts\/agentrun --advisories "\$\{\{ runner\.temp \}\}\/release-audit\/audit-advisories\.md" --advisories-url "\$\{\{ github\.server_url \}\}\/\$\{\{ github\.repository \}\}\/actions\/runs\/\$\{\{ github\.run_id \}\}" --out "\$\{\{ runner\.temp \}\}\/notes\.md"/);
   // The advisories are the publish job's audit report (report only there: the release does not stop on them).
   assert.ok(release.steps.some(step => /^actions\/download-artifact@/.test(step.uses ?? '') && step.with?.name === 'release-audit' && step.with.path === '${{ runner.temp }}/release-audit'));
   const gate = jobs.publish.steps;
