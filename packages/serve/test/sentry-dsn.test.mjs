@@ -21,20 +21,21 @@ const { openStore } = await import("../dist/store/open.js");
 const { outLine } = await import("../dist/line-out.js");
 
 const CHILD = fileURLToPath(new URL("./fixtures/sentry-crash-child.mjs", import.meta.url));
+const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 // A dummy key, joined apart so the source holds no DSN: never a project's.
 const KEY = ["dummy", "dsn", "key", "0000"].join("");
 const OTEL_NAMES = ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME", "OTEL_SDK_DISABLED", "OTEL_LOGS_EXPORTER", "SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE"];
 
 /** A Sentry on loopback: every envelope's events, and every OTLP request by signal, as they arrive. */
-async function fakeSentry(t) {
+async function fakeSentry(t, status = 200) {
   const requests = [];
   const server = createServer((req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
       requests.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
-      res.writeHead(200, { "content-type": "application/json" });
+      res.writeHead(status, { "content-type": "application/json" });
       res.end("{}");
     });
   });
@@ -215,4 +216,58 @@ test("a Sentry that is down holds a crash's exit no longer than its bound", { ti
   assert.match(down.stderr, /an error nothing handled, so the runner exits/);
   assert.ok(down.ms < 10_000, `exited in ${down.ms} ms`);
   assert.ok(!down.stderr.includes(KEY), "no line holds the DSN's key");
+});
+
+/** `agentrun-serve sentry-check ARGS` with `env` over this process's environment less every OTEL_ and SENTRY_ variable. */
+function sentryCheck(env, args = []) {
+  const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_") && !name.startsWith("SENTRY_")));
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [CLI, "sentry-check", ...args], { env: { ...base, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.on("data", (chunk) => (stdout += chunk));
+    proc.stderr.on("data", (chunk) => (stderr += chunk));
+    proc.on("error", reject);
+    proc.on("close", (code) => resolve({ code, stdout, stderr, ms: Date.now() - started }));
+  });
+}
+
+test("sentry-check sends one test issue the way a fault goes (where=check, its service, environment and release) and names its event; with no DSN it says so and exits 2", { timeout: 60_000 }, async (t) => {
+  const sentry = await fakeSentry(t);
+  const sent = await sentryCheck({ SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "staging", OTEL_SERVICE_NAME: "agentrun-runner" }, ["--message", `checking (${KEY})`]);
+  assert.equal(sent.code, 0, sent.stderr);
+  const [event] = sentry.events();
+  assert.ok(event, "the test issue reached Sentry");
+  assert.equal(sentry.events().length, 1);
+  assert.equal(event.level, "error");
+  assert.equal(event.environment, "staging");
+  assert.equal(event.release, `agentrun@${VERSION}`);
+  assert.equal(event.tags.service, "agentrun-runner");
+  assert.equal(event.tags.where, "check");
+  assert.match(event.exception.values[0].value, /^checking \(\[redacted\]\)$/);
+  // Its one line names the event, the project and the names it went under, never the key.
+  assert.match(sent.stdout, new RegExp(`^agentrun-serve sentry-check: Sentry took event ${event.event_id} \\(project 42 at 127\\.0\\.0\\.1:${sentry.port}, environment staging, service agentrun-runner\\)\\n$`));
+  assert.ok(!`${sent.stdout}${sent.stderr}`.includes(KEY), "the key is never said");
+
+  const off = await sentryCheck({});
+  assert.equal(off.code, 2);
+  assert.match(off.stderr, /SENTRY_DSN names no DSN/);
+});
+
+test("sentry-check says what Sentry answered when it refuses the issue, and exits 1 within its bound when Sentry is down", { timeout: 60_000 }, async (t) => {
+  const refusing = await fakeSentry(t, 401);
+  const refused = await sentryCheck({ SENTRY_DSN: refusing.dsn });
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /Sentry answered 401/);
+  assert.ok(!`${refused.stdout}${refused.stderr}`.includes(KEY));
+
+  const closed = createServer();
+  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
+  const port = closed.address().port;
+  await new Promise((resolve) => closed.close(resolve));
+  const down = await sentryCheck({ SENTRY_DSN: `http://${KEY}@127.0.0.1:${port}/42` });
+  assert.equal(down.code, 1);
+  assert.match(down.stderr, /no answer from Sentry/);
+  assert.ok(down.ms < 10_000, `exited in ${down.ms} ms`);
 });
