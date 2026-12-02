@@ -746,7 +746,7 @@ jobs:
           name: release-audit
           path: ${{ runner.temp }}/release-audit
       - name: Write the notes
-        run: node scripts/release-notes.mjs --tag "$RELEASE_TAG" --changelog "${{ runner.temp }}/changelog/CHANGELOG.md" --changelog-root "${{ runner.temp }}/changelog" --image "$IMAGE:$RELEASE_TAG" --platforms "$PLATFORMS" --chart oci://ghcr.io/parcha-ai/charts/agentrun --advisories "${{ runner.temp }}/release-audit/audit-advisories.md" --out "${{ runner.temp }}/notes.md"
+        run: node scripts/release-notes.mjs --tag "$RELEASE_TAG" --changelog "${{ runner.temp }}/changelog/CHANGELOG.md" --changelog-root "${{ runner.temp }}/changelog" --image "$IMAGE:$RELEASE_TAG" --platforms "$PLATFORMS" --chart oci://ghcr.io/parcha-ai/charts/agentrun --advisories "${{ runner.temp }}/release-audit/audit-advisories.md" --advisories-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" --out "${{ runner.temp }}/notes.md"
       - name: Publish the release on its tag
         id: publish-release
         env:

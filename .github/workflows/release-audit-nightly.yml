@@ -13,6 +13,12 @@ permissions:
   contents: read
   issues: write
 
+# One run at a time, the scheduled one and a manual one alike: each reads the open issue before it writes, so two at once
+# could both open it. A second run waits for the first; none is cancelled.
+concurrency:
+  group: release-audit-nightly
+  cancel-in-progress: false
+
 jobs:
   verify-packages:
     runs-on: ubuntu-latest
