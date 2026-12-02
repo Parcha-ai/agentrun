@@ -55,6 +55,47 @@ test("a tripwire that fails: every call, the one held and each after, answers re
   assert.deepEqual(stops, [WORDS], "stopped once");
 });
 
+// The provider's delete after a failed tripwire may fail, leaving the sandbox up and its client answering (a live
+// sandbox), or hold, leaving a client whose calls answer gone. Either way a call made after the failure is refused in
+// its words before it is sent: it never reaches the computer, so nothing runs on a sandbox network none was not proved on.
+for (const [deleted, answering] of [
+  ["failed (the sandbox is still up and answers)", (method) => ({ ok: true, value: { method } })],
+  ["held (the connection answers gone)", () => ({ ok: false, error: { code: "gone", message: "the connection to c1 ended" } })],
+]) {
+  test(`after a failed tripwire whose delete ${deleted}, each later call is refused in its words and never sent`, async () => {
+    const wire = deferred();
+    const stops = [];
+    const sent = [];
+    const client = { call: async (method, params) => (sent.push([method, params]), answering(method)), close() {} };
+    const held = tripwireHeld(client, wire.promise, async (words) => void stops.push(words));
+    const first = held.client.call("files.read", { path: "/work/a" });
+    wire.resolve({ ok: false, error: { code: "refused", message: WORDS } });
+    assert.deepEqual(await first, { ok: false, error: { code: "refused", message: WORDS } });
+    assert.deepEqual(await held.settled, { code: "refused", message: WORDS });
+    assert.equal(sent.length, 1, "only the call made before the tripwire settled went out");
+    for (const [method, params] of [["exec.run", { argv: ["curl", "https://example.com"] }], ["files.write", { path: "/work/b", data: "eA==" }]]) {
+      assert.deepEqual(await held.client.call(method, params), { ok: false, error: { code: "refused", message: WORDS } }, `${method} is refused`);
+    }
+    assert.equal(sent.length, 1, "no call after the failure reached the computer");
+    assert.deepEqual(stops, [WORDS], "stopped once");
+  });
+}
+
+test("a call made after a failed tripwire settled but before the run's stop answered is refused unsent too", async () => {
+  const stopping = deferred();
+  const sent = [];
+  const client = { call: async (method) => (sent.push(method), { ok: true, value: { method } }), close() {} };
+  const failure = Promise.resolve({ ok: false, error: { code: "refused", message: WORDS } });
+  const held = tripwireHeld(client, failure, () => stopping.promise);
+  await failure;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await pending(held.settled), true, "the stop has not answered yet");
+  assert.deepEqual(await held.client.call("exec.run", { argv: ["true"] }), { ok: false, error: { code: "refused", message: WORDS } });
+  assert.deepEqual(sent, [], "never sent");
+  stopping.resolve();
+  assert.deepEqual(await held.settled, { code: "refused", message: WORDS });
+});
+
 test("a call cancelled while its answer is held answers aborted at once, without waiting for the tripwire, which still holds its release", async () => {
   const wire = deferred();
   const stops = [];

@@ -22,15 +22,19 @@ import { stepOf, type ComputerCallRow, type ComputerStepRow } from "./timeline/c
  *  each answers refused in its words, never gone or deleted, so the claim never makes the sandbox again in its place
  *  (lostAware), and `stop` is told those words once, whether or not a call was made: the run's end. A tripwire that
  *  throws is a failure, never a pass. A call whose signal aborts while its answer is held answers aborted at once, so a
- *  cancel or a stop never waits on the tripwire. `settled`: undefined once it passed, else its failure, which a release
- *  awaits, so the computer is let go after its tripwire ends, never under it. */
+ *  cancel or a stop never waits on the tripwire. Once it failed, a call made after is refused in its words before it is
+ *  sent, so it never reaches the computer: the provider's delete may have failed and left the sandbox up. `settled`:
+ *  undefined once it passed, else its failure, which a release awaits, so the computer is let go after its tripwire
+ *  ends, never under it. */
 export function tripwireHeld(client: ComputerClient, tripwire: Promise<Result<void>>, stop: (words: string) => Promise<void>): { readonly client: ComputerClient; readonly settled: Promise<ComputerError | undefined> } {
+  let refused: ComputerError | undefined;
   const settled = tripwire
     .then(
       (read): ComputerError | undefined => (read.ok ? undefined : { code: "refused", message: read.error.message }),
       (error: unknown): ComputerError => ({ code: "refused", message: `network none's tripwire did not settle in a result: ${error instanceof Error ? error.message : String(error)}` }),
     )
     .then(async (failed) => {
+      refused = failed;
       if (failed) await stop(failed.message).catch(() => undefined);
       return failed;
     });
@@ -39,6 +43,7 @@ export function tripwireHeld(client: ComputerClient, tripwire: Promise<Result<vo
   return {
     client: {
       call: (async (method: string, params: unknown, options?: { signal?: AbortSignal }) => {
+        if (refused) return { ok: false, error: refused };
         const signal = options?.signal;
         const answer = send(method, params, options);
         // An answer left unread (the tripwire failed, or the call was cancelled) never rejects unhandled.
