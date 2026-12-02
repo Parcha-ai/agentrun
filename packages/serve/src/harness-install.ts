@@ -505,17 +505,20 @@ async function strayProgram(at: string, set: ReadonlySet<string>): Promise<strin
 /** Makes each of `entry`'s exec-only programs in the install at `at` (entry.execOnly) mode 0711 and says what the seal
  *  holds it to: its sha256 (read here, by the build's user), mode and size. Throws when the install holds a program
  *  outside that set, so a harness that grows one fails the build until its set names it. */
-async function sealExecOnly(entry: HarnessInstallEntry, at: string, pins: HarnessPins): Promise<Record<string, SealedExecOnly>> {
-  const set = new Set(entry.execOnly?.(at, pins) ?? []);
+const sealExecOnly = (entry: HarnessInstallEntry, at: string, pins: HarnessPins): Promise<Record<string, SealedExecOnly>> => sealPrograms(entry.id, at, entry.execOnly?.(at, pins) ?? []);
+
+/** sealExecOnly for harness `id`'s install at `at`, its exec-only programs `programs` (paths inside it). */
+async function sealPrograms(id: string, at: string, programs: readonly string[]): Promise<Record<string, SealedExecOnly>> {
+  const set = new Set(programs);
   const stray = await strayProgram(at, set);
-  if (stray) throw new Error(`the install of ${entry.id} at ${at} holds a program its exec-only set does not name: ${stray}`);
+  if (stray) throw new Error(`the install of ${id} at ${at} holds a program its exec-only set does not name: ${stray}`);
   const sealed: Record<string, SealedExecOnly> = {};
   for (const rel of [...set].sort()) {
     const path = join(at, ...rel.split("/"));
     await chmod(path, 0o711);
     const sha256 = await sha256Of(path);
     const st = await lstat(path);
-    if (!st.isFile() || (st.mode & 0o7777) !== 0o711) throw new Error(`the install of ${entry.id} at ${at} could not make ${rel} exec-only`);
+    if (!st.isFile() || (st.mode & 0o7777) !== 0o711) throw new Error(`the install of ${id} at ${at} could not make ${rel} exec-only`);
     sealed[rel] = { sha256, mode: st.mode & 0o7777, size: st.size };
   }
   return sealed;
@@ -571,14 +574,20 @@ export async function sealBake(entry: HarnessInstallEntry, at: string, pins: Har
 }
 
 /** The seal at `path` when it is a file held alone (heldBy, no group or world write, no link) of the seal's shape. */
-async function readSeal(path: string): Promise<BakeSeal | undefined> {
-  const st = await lstat(path).catch(() => undefined);
-  if (!st?.isFile() || !heldBy(st) || (st.mode & 0o022) !== 0) return undefined;
-  // A seal that can't be read or isn't JSON (cut short) is no seal: undefined, so the caller says why the install can't
-  // be used, never throws.
-  const seal = await readFile(path, "utf8").then((text) => JSON.parse(text) as Partial<BakeSeal>).catch(() => undefined);
+function readSealSync(path: string): BakeSeal | undefined {
+  let seal: Partial<BakeSeal> | undefined;
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || !heldBy(st) || (st.mode & 0o022) !== 0) return undefined;
+    seal = JSON.parse(readFileSync(path, "utf8")) as Partial<BakeSeal>;
+  } catch {
+    // A seal that can't be read or isn't JSON (cut short) is no seal: undefined, so the caller says why the install can't
+    // be used, never throws.
+    return undefined;
+  }
   return typeof seal?.tree === "string" && typeof seal.lock === "string" ? { tree: seal.tree, lock: seal.lock } : undefined;
 }
+const readSeal = async (path: string): Promise<BakeSeal | undefined> => readSealSync(path);
 
 /** Where the image keeps its installs: the one root its build wrote into BAKED_ROOT_FILE (root's alone, bakedRoot), when
  *  that file is there, whatever the environment says; why not, when that file is there and does not hold; else
@@ -621,6 +630,50 @@ async function bakedLook(entry: HarnessInstallEntry, pins: HarnessPins, env: Nod
 export async function bakedInstall(entry: HarnessInstallEntry, pins: HarnessPins, env: NodeJS.ProcessEnv, lock: string = entry.lock): Promise<string | undefined> {
   const look = await bakedLook(entry, pins, env, lock);
   return look && "at" in look ? look.at : undefined;
+}
+
+// ---- an image's install of a harness laid from a pinned archive (an owner-installed one: agy, harness-owned.ts) ----------
+
+/** Seals the install of harness `id` an image's build laid at `at` from its pinned archive (harness-owned.ts bake): its
+ *  programs made exec-only (`programs`, by their paths inside it; any other program in it fails the build), the install
+ *  held alone, then the seal written beside it, the archive's pinned sha256 standing for the lock an npm install's seal
+ *  names. */
+export async function sealArchiveBake(id: string, at: string, programs: readonly string[], archive: string): Promise<void> {
+  const execOnly = await sealPrograms(id, at, programs);
+  const tree = await heldTreeDigest(at);
+  if (tree === undefined) throw new Error(`the install of ${id} at ${at} is not held alone (someone other than root or this user can write to it, or it holds a link out of it)`);
+  const seal: BakeSeal = { tree, lock: archive, execOnly };
+  await rm(bakedSealOf(at), { force: true });
+  await writeFile(bakedSealOf(at), `${JSON.stringify(seal)}\n`, { mode: 0o444, flag: "wx" });
+}
+
+/** The image's install of harness `id` at `version` for `platform`, laid from the archive whose pinned sha256 is
+ *  `archive`, looked at without reading its files: none when the image names no root (as bakedLook finds it) or holds no
+ *  folder at the pin; else the folder, when it, its root and every folder above it are held alone and its seal is the
+ *  build's for that archive; else why not, in words that name no path. Its files are held to the seal by
+ *  archiveBakeChanged. */
+export function archiveBakeAt(env: NodeJS.ProcessEnv, id: string, version: string, platform: string, archive: string): { at: string } | { why: string } | undefined {
+  const named = bakedRootOf(env);
+  if (named && "why" in named) return named;
+  const root = named?.root;
+  if (!root || !isAbsolute(root)) return undefined;
+  const at = bakedDirOf(root, id, { version, platform });
+  if (!lstatSync(at, { throwIfNoEntry: false })) return undefined;
+  if (!heldAlone(root) || !heldAlone(at) || !aboveHeld(at)) return { why: "someone other than root or this server's user can write to it or to a folder above it, or it is a link" };
+  const seal = readSealSync(bakedSealOf(at));
+  if (!seal) return { why: "it has no seal from the image's build" };
+  if (seal.lock !== archive) return { why: "it was not laid from the archive this server pins" };
+  return { at };
+}
+
+/** Why the files of the image's install at `at` (archiveBakeAt's) are not the ones its seal names, read as bakedLook
+ *  reads them (an exec-only program by its seal, unread); undefined when they are. */
+export async function archiveBakeChanged(at: string): Promise<string | undefined> {
+  const seal = await readSeal(bakedSealOf(at));
+  if (!seal) return "it has no seal from the image's build";
+  const tree = await heldTreeDigest(at);
+  if (tree === undefined) return "something in it can be written by someone other than root or this server's user, or links out of it";
+  return tree === seal.tree ? undefined : "its files are not the ones its seal names";
 }
 
 /** What `dir` lacks to be `entry` installed whole at `pins`, undefined when nothing. Where the image holds an install
