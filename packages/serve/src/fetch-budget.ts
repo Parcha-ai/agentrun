@@ -22,8 +22,8 @@
 // budget. A call is not a page that can be read again later: one over a budget waits for room (wait) when room comes
 // within the bound its gateway gives (over a minute's budget it does, but for a burst wider than a minute's room), and
 // is refused unsent when it does not (a spent hour).
-// Logged as `mcp_call_budget`, once a counter's lift, as web_fetch's are. A server's listing at a save, and a meter's own
-// read of its prices, are never counted.
+// Logged as `mcp_call_budget`, once a counter's lift, as web_fetch's are, and apart from them: neither event's line hides
+// the other's. A server's listing at a save, and a meter's own read of its prices, are never counted.
 import { setTimeout as sleepFor } from "node:timers/promises";
 import { hostOf } from "@parcha/agentrun-web";
 import { logLine } from "./print.js";
@@ -53,9 +53,10 @@ const MINUTE_MS = 60_000;
 const MINUTES = 60;
 
 /** One scope's reads of one host: a count for each of the last MINUTES minutes, the newest `last` (in minutes since the
- *  epoch), and when what it last refused lifts (it logs one line a refusal, not one a call). Each minute's count stays at
- *  or under a budget's `minute`, so 16 bits hold it. */
-type Counter = { last: number; counts: Uint16Array; refusing: number; waitedOut?: number };
+ *  epoch), and when what it last refused lifts, one for each event (it logs one line a refusal, not one a call): a web_fetch
+ *  read's (`refusing`) and an MCP call's (`holding`), so a line of the one never hides the other's. Each minute's count
+ *  stays at or under a budget's `minute`, so 16 bits hold it. */
+type Counter = { last: number; counts: Uint16Array; refusing: number; holding: number; waitedOut?: number };
 
 /** Who a read is counted for: its run, and the run's workspace (else its fetch group, under the same counters) where it
  *  has one. `grouped`: that name is the run's fetch group, not a workspace, so a refusal says it is its account's runs'
@@ -146,7 +147,7 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
           counters.delete(old);
         }
       }
-      counter = { last: minute, counts: new Uint16Array(MINUTES), refusing: 0 };
+      counter = { last: minute, counts: new Uint16Array(MINUTES), refusing: 0, holding: 0 };
     }
     // A clock that went back counts in the newest minute it saw.
     for (let next = counter.last + 1; next <= minute && next <= counter.last + MINUTES; next++) counter.counts[next % MINUTES] = 0;
@@ -155,8 +156,9 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
     return counter;
   };
   /** Who `scope`'s read of `host` at `at` is over, by the latest lift of its windows, or undefined: then it is counted.
-   *  `said(over, fields)` logs a refusal's line, once a counter's lift. */
-  const weigh = (scope: FetchScope, host: string, at: number, said: (over: Over, fields: Record<string, string | number>) => void): (Over & { counter: Counter }) | undefined => {
+   *  `said(over, fields)` logs a refusal's line, once a counter's lift for its event: `lifting` names the counter's mark
+   *  of that event's lift (web_fetch's `refusing`, an MCP call's `holding`). */
+  const weigh = (scope: FetchScope, host: string, at: number, lifting: "refusing" | "holding", said: (over: Over, fields: Record<string, string | number>) => void): (Over & { counter: Counter }) | undefined => {
     const minute = Math.floor(at / MINUTE_MS);
     const checks = [
       { whose: "run" as const, budget: run, counter: counterOf(`run\n${scope.run}\n${host}`, minute) },
@@ -170,8 +172,8 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
       }
     }
     if (over) {
-      if (at >= over.counter.refusing) said(over, fieldsOf(scope, over));
-      over.counter.refusing = over.lift;
+      if (at >= over.counter[lifting]) said(over, fieldsOf(scope, over));
+      over.counter[lifting] = over.lift;
       return over;
     }
     for (const { counter } of checks) counter.counts[counter.last % MINUTES] = counter.counts[counter.last % MINUTES]! + 1;
@@ -180,7 +182,7 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
   return {
     admit(scope, host) {
       const at = now();
-      const over = weigh(scope, host, at, (_over, fields) => log(logLine(FETCH_BUDGET_EVENT, fields)));
+      const over = weigh(scope, host, at, "refusing", (_over, fields) => log(logLine(FETCH_BUDGET_EVENT, fields)));
       return over ? refusalWords(over, host, at) : undefined;
     },
     async wait(scope, host, { mostMs, signal }) {
@@ -189,7 +191,7 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
       for (;;) {
         signal?.throwIfAborted();
         const at = now();
-        const over = weigh(scope, host, at, (seen, fields) => log(logLine(MCP_BUDGET_EVENT, { ...fields, then: seen.lift > deadline ? "refused" : "waits" })));
+        const over = weigh(scope, host, at, "holding", (seen, fields) => log(logLine(MCP_BUDGET_EVENT, { ...fields, then: seen.lift > deadline ? "refused" : "waits" })));
         if (!over) return { waitedMs: at - began };
         // Room that comes within the wait's bound is waited for: a minute's does (it is at most a minute and a call's
         // share of one away), a spent hour's seldom. Room past it refuses the call now, never after a wait that could not

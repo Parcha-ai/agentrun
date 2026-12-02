@@ -7,4 +7,4 @@ A remote MCP server's tool calls now count on `web_fetch`'s per-host budget, und
 - A workflow that maps or loops over one server's tool faster than its budget slows down instead of failing.
 - Listing a server's tools when an agent is saved, and the meter's own price read, are not counted.
 - On the runner, a run's calls are counted under the claim's run and the scope the store gives it, the same as its `web_fetch` reads. When the scope can't be read, the call is refused unsent, and the scope is read again on the next call.
-- A wait or refusal is logged once per lift as `mcp_call_budget`, with the run, the scope, the window, the limit, when it lifts and whether the call `waits` or was `refused`. The host is never logged.
+- A wait or refusal is logged once per lift as `mcp_call_budget`, with the run, the scope, the window, the limit, when it lifts and whether the call `waits` or was `refused`. The host is never logged. It is kept apart from `web_fetch_budget`: on a counter the two share, each event still logs its first line per lift, whichever came first.

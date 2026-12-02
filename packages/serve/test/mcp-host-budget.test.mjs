@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { EffectFailure, runWorkflow } from "@parcha/agentrun-dsl";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { hostOf } from "@parcha/agentrun-web";
-import { budgetHost, fetchBudgets, forgetFetchBudgets, MCP_BUDGET_EVENT, runnerAdmit, runnerWait } from "../dist/fetch-budget.js";
+import { budgetHost, FETCH_BUDGET_EVENT, fetchBudgets, forgetFetchBudgets, MCP_BUDGET_EVENT, runnerAdmit, runnerWait } from "../dist/fetch-budget.js";
 import { ADMIT_WAIT_MS, mcpGateway } from "../dist/mcp-gateway.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { keepText } from "../dist/runner/redact.js";
@@ -77,6 +77,22 @@ test("an MCP call over a minute's budget waits for the minute's room and goes; r
   const stop = new AbortController();
   stop.abort(new Error("stopped by its run"));
   await assert.rejects(stopped.wait({ run: "r2" }, HOST, { mostMs: ADMIT_WAIT_MS, signal: stop.signal }), /stopped by its run/);
+});
+
+test("web_fetch's refusals and MCP calls' are logged apart, once a lift each: on the counter they share, neither event's line hides the other's", async () => {
+  for (const first of ["call", "read"]) {
+    const lines = [];
+    const budgets = fetchBudgets({ now: () => T0, sleep: async () => assert.fail("nothing waits: no room comes within a wait of 0"), run: { minute: 1, hour: 100 }, workspace: { minute: 100, hour: 100 }, log: (line) => lines.push(line) });
+    const scope = { run: "r1" };
+    assert.equal(budgets.admit(scope, HOST), undefined);
+    // Over the minute: a call refused at once and a read refused, the one before the other; then each again, before the
+    // lift, which logs nothing more.
+    const call = async () => assert.notEqual((await budgets.wait(scope, HOST, { mostMs: 0 })).refused, undefined, "the call is refused");
+    const read = async () => assert.notEqual(budgets.admit(scope, HOST), undefined, "the read is refused");
+    for (const each of first === "call" ? [call, read, call, read] : [read, call, read, call]) await each();
+    const events = lines.map((line) => /event=(\S+)/.exec(line)?.[1]);
+    assert.deepEqual(events, first === "call" ? [MCP_BUDGET_EVENT, FETCH_BUDGET_EVENT] : [FETCH_BUDGET_EVENT, MCP_BUDGET_EVENT], `${first} first:\n${lines.join("\n")}`);
+  }
 });
 
 test("on the runner, a run's web_fetch reads and its MCP calls to one host share its counter and its workspace's; another workspace's run is not held", async (t) => {
