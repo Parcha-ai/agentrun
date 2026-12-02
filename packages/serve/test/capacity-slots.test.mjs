@@ -152,6 +152,36 @@ test("a run's own browser limit: past it the open is refused, and the account sl
   assert.equal(await slots.takeBrowserSlots(at, { scope: WS, runId: "run-1", tag: "s2", capacity }), true, "s1 closed: s2 opens");
 });
 
+/** The slot store over `store` whose insert of run `runId`'s own browser slots throws, as a store that is away does; the
+ *  account's go through. */
+const refusingOwn = (store, clock, runId) => ({
+  ...over(store, clock),
+  settings: new Proxy(store.settings, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (key === "putIfAbsent") return async (rowKey, ...rest) => (rowKey.startsWith(slots.runBrowserPrefix(runId)) ? Promise.reject(new Error("the database is away")) : value.call(target, rowKey, ...rest));
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }),
+});
+
+test("a run's own slot that can't be taken (the store away) opens nothing, and the account slot taken for it is let go again", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await claimed(store, ["run-1"]);
+  const capacity = { browsers: 4, browsersPerRun: 1 };
+  await assert.rejects(slots.takeBrowserSlots(refusingOwn(store, clock, "run-1"), { scope: WS, runId: "run-1", tag: "s1", capacity }), /the database is away/);
+  assert.deepEqual(await store.settings.all({ prefix: "capacity:" }), [], "no slot left behind for a session the vendor was never asked for");
+});
+
+test("a run's own slot that can't be taken leaves an account slot the session already held in place", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await claimed(store, ["run-1"]);
+  const capacity = { browsers: 4, browsersPerRun: 1 };
+  assert.equal(await slots.takeBrowserSlots(over(store, clock), { scope: WS, runId: "run-1", tag: "s1", capacity: { browsers: 4 } }), true);
+  await assert.rejects(slots.takeBrowserSlots(refusingOwn(store, clock, "run-1"), { scope: WS, runId: "run-1", tag: "s1", capacity }), /the database is away/);
+  assert.deepEqual((await store.settings.all({ prefix: "capacity:" })).map((row) => row.key), [slots.browserSlotKey(WS, "run-1", "s1")], "the take that failed took none of it");
+});
+
 test("a batch's capacities are one read of the launches' capacity and place members and each run's account: a run whose launch names none is absent, a corrupt one comes back as it is", async (t) => {
   const { store } = await storeOn(t);
   await queued(store, "seed");

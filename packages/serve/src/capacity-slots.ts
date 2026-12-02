@@ -163,7 +163,7 @@ export async function takeComputerSlot(store: SlotStore, { scope, runId, capacit
 
 /** Takes the slots of run `runId`'s browser session `tag`: its account's (with `browsers` and an account) and its own
  *  (with `browsersPerRun`). True when it may open; false when either is full, and then a slot it took now for the other
- *  is let go again. */
+ *  is let go again, as it is when the second take throws. */
 export async function takeBrowserSlots(store: SlotStore & { readonly settings: Pick<Settings, "remove"> }, { scope, runId, tag, capacity }: { readonly scope: string | null | undefined; readonly runId: string; readonly tag: string; readonly capacity: RunCapacity | undefined }): Promise<boolean> {
   const live = browserLive(store);
   let tookAccount = false;
@@ -173,7 +173,15 @@ export async function takeBrowserSlots(store: SlotStore & { readonly settings: P
     tookAccount = account === "taken";
   }
   if (capacity?.browsersPerRun) {
-    const own = await takeSlot(store, runBrowserKey(runId, tag), runBrowserPrefix(runId), capacity.browsersPerRun, runId, live);
+    let own: "taken" | "held" | "full";
+    try {
+      own = await takeSlot(store, runBrowserKey(runId, tag), runBrowserPrefix(runId), capacity.browsersPerRun, runId, live);
+    } catch (error) {
+      // A take that failed (the store away) opens nothing, so the account slot taken for it now is let go again, as a
+      // full one's is: kept, it would count a session the vendor was never asked for until the run's claim is released.
+      if (tookAccount && scope) await store.settings.remove(browserSlotKey(scope, runId, tag)).catch(() => undefined);
+      throw error;
+    }
     if (own === "full") {
       if (tookAccount && scope) await store.settings.remove(browserSlotKey(scope, runId, tag));
       return false;
