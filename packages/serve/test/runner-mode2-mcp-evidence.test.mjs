@@ -1,6 +1,7 @@
 // A Mode 2 run's MCP files its answers in the run's own files, on its Archil disk, never in a folder of this machine.
 // Every place a claim makes its MCP is tested: pi's spec (adapter-run-spec.ts), the CLI spec (cli-run-spec.ts), and a
-// run's own process, whose MCP is its runner's (run-child-host.ts heldFor). Where the run's computer mounts the folder,
+// run's own process, whose MCP is its runner's (run-child-host.ts heldFor). Where the run's computer mounts the folder
+// (a sandbox, once the run's first tool call that uses it has made it),
 // its mount holds the disk's write delegation and a write over the disk's file API is refused (409): the gateway files
 // through the computer then, and a fal job's result is filed at evidence/fal/<request_id>.json (the attached Workspace
 // makes a file without the chance of replacing one). Where nothing mounts the folder, the gateway files over the disk's
@@ -13,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
-import { AGENT, KEY as RUN_KEY, mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
+import { AGENT, firstToolCall, KEY as RUN_KEY, mode2Run, RUN } from "./fixtures/mode2-mounted-run.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const { sealMcpCredential } = await import("../dist/store/index.js");
@@ -108,6 +109,8 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     const run = await mode2Run(t, { harness, disk, mcp: MCP(fake, register) });
     strayFolder(run.data, AGENT, RUN);
     const { spec } = await run.claimNext(build);
+    assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await firstToolCall(spec);
     assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
     const tool = spec.mcp.tools.find((one) => spec.mcp.catalogOf(one.name) === "mcp:fal/wait_for_jobs");
     assert.ok(tool, "the run's wait_for_jobs");
@@ -142,7 +145,10 @@ test("Mode 2, a run's own process (its runner's MCP, heldFor), its computer moun
   t.after(() => side.release());
   const mcp = await side.held.mcp({ appendRoot: async () => {} });
   const got = await side.held.computer({ hadComputer: async () => false });
-  assert.equal(got?.computer?.kind, "sandbox", "the runner made the run's computer");
+  assert.equal(got?.computer?.kind, "sandbox", "the runner claimed the run's computer");
+  assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+  // The run's first tool call that uses it, in the run's process, makes it through its runner.
+  await bookedIn({ call: "toolu_first", pause: async () => {} }, () => got.computer.lazy.make());
   assert.equal(run.mounts.length, 1, "it mounts the run's folder");
   const tool = mcp?.tools.find((one) => one.catalog === "mcp:fal/wait_for_jobs");
   assert.ok(tool, "the run's wait_for_jobs");
