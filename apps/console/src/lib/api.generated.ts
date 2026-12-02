@@ -685,6 +685,7 @@ export interface components {
       header: "AgentRun-Workspace";
       enforced: boolean;
       required_for_tokens: boolean;
+      echoed: boolean;
       routes: string[];
     };
     api_keys?: {

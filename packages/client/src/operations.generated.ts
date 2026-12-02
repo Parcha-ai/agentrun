@@ -1475,6 +1475,7 @@ export type Features = {
     header: "AgentRun-Workspace";
     enforced: boolean;
     required_for_tokens: boolean;
+    echoed: boolean;
     routes: Array<string>;
   };
   api_keys?: {
