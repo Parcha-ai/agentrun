@@ -27,6 +27,7 @@ import { keyBase } from "@parcha/agentrun-computer";
 import type { Ended, ModelUsage } from "@parcha/agentrun-kernel";
 import { runnerSecrets, secretRedactor } from "../runner/redact.js";
 import { keyValues, otlpHeaderCut } from "../secrets.js";
+import { otelEnv } from "./sentry-env.js";
 import { agentAttributes, chatAttributes, spanName, toolAttributes, tracedAgent, written, type AgentOfRun, type RouteTrace, type TraceEvent, type TracedRun } from "./genai.js";
 
 /** The most often a collector that keeps failing is said in the log: the failures between are counted in the next line. */
@@ -258,7 +259,7 @@ let shared: Promise<GenAiTracing | undefined> | undefined;
 
 /** This process's tracing, or undefined while `env` leaves it off or its endpoint is refused (made): then no
  *  @opentelemetry module is ever loaded. Made once per process; a test's (`test`) is its own. */
-export function genAiTracing(env: NodeJS.ProcessEnv = process.env, test?: TracingTest): Promise<GenAiTracing | undefined> {
+export function genAiTracing(env: NodeJS.ProcessEnv = otelEnv(process.env), test?: TracingTest): Promise<GenAiTracing | undefined> {
   if (!otelOn(env)) return Promise.resolve(undefined);
   if (test) return made(env, test);
   shared ??= made(env).catch((error: unknown) => {

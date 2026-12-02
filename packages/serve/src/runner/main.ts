@@ -33,6 +33,7 @@ import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARN
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
 import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { captureCrash } from "../sentry.js";
 import { durationMs, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, SECRET_NAMES, secret, withSecrets } from "../secrets.js";
@@ -176,7 +177,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
  *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
  *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
  *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_");
+const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name
@@ -645,10 +646,17 @@ export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & 
  *  next epoch, and the fence refuses the dead loop's late writes. The line is written to stderr synchronously
  *  (writeSync), so a pipe's slow reader still gets the whole stack before the exit. Exported for its test. */
 export function lastResort(name: string, write: (line: string) => void = (line) => void writeSync(2, line), exit: (code: number) => void = (code) => process.exit(code)): (reason: unknown) => void {
+  // With SENTRY_DSN set, the error is a fatal issue first (sentry.ts captureCrash), and the exit waits for it at most
+  // SENTRY_FLUSH_MS; a second error in that wait is said, and waits for the same exit. With none, the exit is at once.
+  let reporting = false;
   return (reason) => {
     const said = reason instanceof Error ? (reason.stack ?? `${reason.name}: ${reason.message}`) : String(reason);
     write(`agentrun-serve runner: Runner ${name}: an error nothing handled, so the runner exits (its claims lapse, and are taken back): ${said}\n`);
-    exit(1);
+    if (reporting) return;
+    const reported = captureCrash(reason, { runner: name });
+    if (!reported) return exit(1);
+    reporting = true;
+    void reported.finally(() => exit(1));
   };
 }
 

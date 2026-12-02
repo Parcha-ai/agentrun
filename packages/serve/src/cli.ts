@@ -8,13 +8,14 @@ import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 import "./quiet-sqlite-warning.js";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
-import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./server-fs.js";
 import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
 import { errLine, flushLogRecords, LINES_FLUSH_MS, outLine } from "./line-out.js";
+import { crashExit, sentryOn } from "./sentry.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
@@ -676,6 +677,13 @@ if (process.argv[2] === "eval-template") {
     process.exit(1);
   }
   if (early) console.log(`Starting ${publicUrl ?? urlOf(early, values.listen ?? DEFAULT_HOST)}/ (warming: health says so and the API answers 503 until the server is ready)`);
+  // With SENTRY_DSN set, an error nothing handled is a fatal Sentry issue before the exit (sentry.ts crashExit), as Node
+  // would exit on it anyway; with none, no handler is added and Node's own end stands.
+  if (sentryOn(process.env)) {
+    const crashed = crashExit((line) => void writeSync(2, line), (code) => process.exit(code));
+    process.on("uncaughtException", crashed);
+    process.on("unhandledRejection", crashed);
+  }
   const [{ fauxEnvOf, startServe }, { besideRunnerOptions, besideStopping, runnerBeside }, { earlierDataRefusal, startedWith }, { canOpen }] = await Promise.all([import("./server.js"), import("./runner/beside.js"), import("./adapters.js"), import("./host.js")]);
   // How it was started, for the hints that start it again (adapters.ts npxLine): itself and its runs read it.
   Object.assign(process.env, startedWith({ ...(values.port !== undefined ? { port: values.port } : {}), open: values.open === true }));

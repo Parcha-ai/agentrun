@@ -12,6 +12,13 @@ receives them: no `OTEL_*` variable reaches a run's harness, tools or computer, 
 
 ## Sentry
 
+The short way: set `SENTRY_DSN` (and `SENTRY_ENVIRONMENT`) where the server and its runners start. Errors become
+issues, and the traces and log lines go to the same project over OTLP, with no other variable
+([AgentRun Server](../packages/serve/README.md#sentry-sentry_dsn)). To filter by service, set `OTEL_SERVICE_NAME`
+(for example `agentrun-server` and `agentrun-runner` when they run apart). Issues carry it as the `service` tag;
+traces and logs carry it as `resource.service.name`. The rest of this section sets the OTLP variables by hand, which
+is what to do for traces and logs without the issues.
+
 Sentry takes OTLP traces directly ([Sentry: OTLP traces][sentry-otlp]). In Sentry, open your project's
 **Settings → Client Keys (DSN) → OpenTelemetry (OTLP)**. It shows the OTLP endpoint and the auth header. Set two
 variables:
