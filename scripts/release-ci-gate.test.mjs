@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ciVerdict, onMain, readCiVerdict, requiredChecks } from './release-ci-gate.mjs';
+import { ciVerdict, gateSubject, onMain, readCiVerdict, requiredChecks } from './release-ci-gate.mjs';
 
 const sha = 'a'.repeat(40);
 const required = ['verify', 'lean'];
@@ -157,4 +157,22 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   // Main's required checks are not the queue's: a failed read of them still stops the release.
   await assert.rejects(readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([502, 502, 502]), wait: async () => {} }), /GitHub answered 502/);
   assert.equal(calls.length, 3);
+});
+
+test('a tag main has is its own subject; a release cut off main is vouched for by its one parent, when main has that; anything else stops', async () => {
+  const parent = 'b'.repeat(40);
+  const calls = [];
+  const answers = (sequence) => async (url) => { calls.push(url); const next = sequence.shift(); return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next }; };
+  const subject = sequence => gateSubject({ repository: 'o/r', sha, token: 't', fetchImpl: answers(sequence), wait: async () => {} });
+  for (const status of ['identical', 'ahead']) assert.deepEqual(await subject([{ status }]), { sha, cut: false }, status);
+  calls.length = 0;
+  assert.deepEqual(await subject([{ status: 'diverged' }, { parents: [{ sha: parent }] }, { status: 'ahead' }]), { sha: parent, cut: true });
+  assert.match(calls[0], /compare\/a{40}\.\.\.main$/);
+  assert.match(calls[1], /repos\/o\/r\/commits\/a{40}$/);
+  assert.match(calls[2], /compare\/b{40}\.\.\.main$/);
+  await assert.rejects(subject([{ status: 'diverged' }, { parents: [{ sha: parent }] }, { status: 'diverged' }]), /a{40} is not on main, and it is not a release cut of a main commit/, 'a parent main never had');
+  await assert.rejects(subject([{ status: 'diverged' }, { parents: [{ sha: parent }, { sha: 'c'.repeat(40) }] }, { status: 'ahead' }]), /not a release cut/, 'a merge is not a cut, though main has its first parent');
+  await assert.rejects(subject([{ status: 'behind' }, { parents: [] }]), /not a release cut/, 'nor a root commit');
+  await assert.rejects(subject([{ status: 'diverged' }, {}]), /not a release cut/, 'an answer with no parents');
+  await assert.rejects(subject([404, 404, 404]), /GitHub answered 404/, 'a comparison that cannot be read stops the release');
 });

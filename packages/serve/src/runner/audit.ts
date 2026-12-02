@@ -259,6 +259,9 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
       ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
       ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
+      // The served run's caller (run-caller.ts): its input is that caller's, so a check that reads the shadow as an
+      // input (runner/promotion.ts checkInputs) reads it as that caller's run.
+      ...(launch.caller !== undefined ? { caller: launch.caller } : {}),
       // The served run's own loop numbers, when it asked to learn with them: its grade compares on their agree_on
       // (runner/child-learning.ts), read from this launch, as its process reads no other run's.
       audit: { of: runId, workflow: serve.name, digest: serve.digest, deadlineAt: at + LEARNING_CHILD_MS, ...(launch.learning?.settings ? { settings: launch.learning.settings } : {}) },

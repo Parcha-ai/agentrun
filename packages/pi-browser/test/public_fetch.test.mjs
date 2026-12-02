@@ -438,3 +438,20 @@ test("a body refused for its size is never joined: nothing read is copied before
   await assert.rejects(publicFetch("http://public.example/big.txt", { ...net, maxBytes: 4096 }), refused(/^refused: the page is over 4096 bytes$/));
   assert.equal(joined, 0);
 });
+
+test("every hop sends the User-Agent asked, a redirect's as the first's, and pi-browser when none is asked", async () => {
+  const sent = [];
+  const answers = { "https://public.example/go": () => new Response(null, { status: 302, headers: { location: "https://public.example/page" } }) };
+  const net = network({ answers });
+  const fetchImpl = (url, init) => (sent.push([url.href, init.headers["user-agent"]]), net.fetchImpl(url, init));
+  await publicFetch("https://public.example/go", { lookup: net.lookup, fetchImpl, userAgent: "AgentRun/1.2.3 (+https://example.org/agentrun)" });
+  await publicDownload("https://public.example/go", { lookup: net.lookup, fetchImpl, userAgent: "AgentRun/1.2.3 (+https://example.org/agentrun)" });
+  await publicFetch("https://public.example/page", { lookup: net.lookup, fetchImpl });
+  assert.deepEqual(sent, [
+    ["https://public.example/go", "AgentRun/1.2.3 (+https://example.org/agentrun)"],
+    ["https://public.example/page", "AgentRun/1.2.3 (+https://example.org/agentrun)"],
+    ["https://public.example/go", "AgentRun/1.2.3 (+https://example.org/agentrun)"],
+    ["https://public.example/page", "AgentRun/1.2.3 (+https://example.org/agentrun)"],
+    ["https://public.example/page", "pi-browser"],
+  ]);
+});

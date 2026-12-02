@@ -216,11 +216,11 @@ export const agentRun = (run: { readonly id: string; readonly state: string; rea
 const OWN_PAGE_MIN = 200;
 const OWN_PAGE_GROWTH = 4;
 
-/** The agent's newest `n` runs that `keep` keeps (of those the store lists by `listed`: e.g. only ended, not archived),
- *  newest first, picked before anything else limits them: runs it does not keep, however many, never push them out of the
- *  read (it reads more of the agent's runs until it has `n`, or there are no more). Only runs on no named disk: a run on
- *  one learns nothing (learn/learning-of.ts), so learning never reads it. */
-export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, listed: { readonly state?: "ended"; readonly archived?: false } = {}): Promise<RunRow[]> {
+/** The agent's newest `n` runs that `keep` keeps (of those the store lists by `listed`: e.g. only ended, not archived,
+ *  or only one caller's, run-caller.ts), newest first, picked before anything else limits them: runs it does not keep,
+ *  however many, never push them out of the read (it reads more of the agent's runs until it has `n`, or there are no
+ *  more). Only runs on no named disk: a run on one learns nothing (learn/learning-of.ts), so learning never reads it. */
+export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, listed: { readonly state?: "ended"; readonly archived?: false; readonly caller?: string } = {}): Promise<RunRow[]> {
   for (let limit = Math.max(OWN_PAGE_MIN, 3 * n); ; limit *= OWN_PAGE_GROWTH) {
     const page = await store.runs.list({ agentId, disk: null, ...listed, limit });
     const found = page.filter(keep).slice(0, n);
@@ -244,10 +244,13 @@ export async function sinceReset(store: Pick<Store, "runs" | "settings">, agentI
 /** The agent's last `n` completed runs of its own (agentRun: not one its learned workflow answered alone, not a replay
  *  nor a shadow audit; never `exceptRunId`, an archived run or an imported one) since its learning's reset (sinceReset),
  *  newest first (lastRunsOf: runs its workflow served since never push them out of the read). The one read of what
- *  compile_after counts and of a check's inputs. */
-export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string): Promise<RunRow[]> => {
+ *  compile_after counts and of a check's inputs. `caller`: only the runs started for that caller (run-caller.ts), as a
+ *  run's own learning reads them; none when it is null (a run no caller started reads no other run); undefined: every
+ *  caller's (an agent-wide count). */
+export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null): Promise<RunRow[]> => {
+  if (caller === null) return [];
   const since = await sinceReset(store, agentId);
-  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row), { state: "ended", archived: false });
+  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) });
 };
 
 /** Whether a run's look-back compiles its agent's job: the run completed, the agent has no learned workflow (active or

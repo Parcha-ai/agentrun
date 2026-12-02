@@ -8,6 +8,7 @@ import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { createWeb, destinationsWords, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
+import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { webJevOff } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
@@ -17,9 +18,10 @@ import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
 import { activeHolds, type HeldView, heldViewOf, holdsFromEnv, reportHold } from "./web-holds.js";
 import { admitFetchOf, fetchRunOf } from "./fetch-budget.js";
 
-/** pi-browser's guard and reader, loaded at the first fetch, so a run that never fetches never loads pi-browser. */
+/** pi-browser's guard and reader, loaded at the first fetch, so a run that never fetches never loads pi-browser. Its
+ *  fetch sends serve's User-Agent (FETCH_USER_AGENT). */
 export const GUARD: Guard = {
-  fetch: async (url, options) => (await import("@parcha/pi-browser")).publicFetch(url, options),
+  fetch: async (url, options) => (await import("@parcha/pi-browser")).publicFetch(url, { ...options, userAgent: FETCH_USER_AGENT }),
   check: async (url, options) => (await import("@parcha/pi-browser")).publicCheck(url, options),
   html: async (html, url, options) => (await import("@parcha/pi-browser")).readPage(html, url, options),
 };

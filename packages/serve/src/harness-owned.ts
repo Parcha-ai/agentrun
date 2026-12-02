@@ -1,13 +1,14 @@
-// A harness its owner installs from a pinned archive (`agentrun harness install <id>`, harness-archive.ts): Goose and
-// Cursor, from the ACP package's pins. One shape for each: where it is installed, the command that installs it, why it
-// is not listed or cannot run, and its install. Nothing here downloads: a run, a save and the start's probe only look at
-// what is installed, and say the command where it is not.
+// A harness its owner installs from a pinned archive (`agentrun harness install <id>`, harness-archive.ts): Goose,
+// Cursor and agy, from the ACP package's pins. One shape for each: where it is installed, the command that installs it,
+// why it is not listed or cannot run, and its install. Nothing here downloads: a run, a save and the start's probe only
+// look at what is installed, and say the command where it is not. An image's build may bake one pinned by its binary
+// (bake, from scripts/bake-harnesses.mjs); a server whose image holds that install uses it alone, never its data's.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { type AcpPackage, type AcpPin, acpPackage } from "./acp-package.js";
 import { type ArchiveInstallOptions, installArchive } from "./harness-archive.js";
-import { installDirOf, shellWord } from "./harness-install.js";
+import { archiveBakeAt, archiveBakeChanged, bakedDirOf, installDirOf, sealArchiveBake, shellWord } from "./harness-install.js";
 import { DATA_ENV, defaultData } from "./server-fs.js";
 
 /** Why an owner-installed harness does not run here: a code (HARNESS_NOT_INSTALLED, ACP_BINARY_MISMATCH,
@@ -50,6 +51,18 @@ export interface OwnerInstalled {
   missing(env: NodeJS.ProcessEnv): Promise<{ missing: OwnerMissing } | { binary: string; sha256: string }>;
   /** Installs its pinned release into `data` (agentrun-serve install-harness <id>). */
   install(data: string, options?: ArchiveInstallOptions, env?: NodeJS.ProcessEnv): Promise<{ version: string } & Awaited<ReturnType<typeof installArchive>>>;
+  /** Lays its pinned release into an image's root `root` at the image's build (scripts/bake-harnesses.mjs), at
+   *  `<root>/<id>@<version>-<platform>`, by the same checked download and unpack as install, then seals it
+   *  (sealArchiveBake): its binary root's and exec-only, its archive's sha256 in the seal. A release pinned by its tree
+   *  is refused: only one pinned by its binary is baked. */
+  bake(root: string, options?: ArchiveInstallOptions): Promise<{ version: string; platform: string; at: string }>;
+  /** What the image's install of it finds under `env` (the image's root, as a server finds it): none, the folder when it
+   *  holds (its seal, its files and its binary's pin), or why not. The image's build reads its bake back by it. */
+  bakedLook(env: NodeJS.ProcessEnv): Promise<{ at: string } | { why: string } | undefined>;
+  /** The folder's name an image's bake of it lays for this host's platform (`<id>@<version>-<platform>`), the root's
+   *  only other entry its seal beside it; none where it bakes none (no package, no platform, no release for it, or a
+   *  release pinned by its tree). */
+  bakedName(): string | undefined;
 }
 
 /** The data directory `env` names (the server's own, else the default one). */
@@ -62,7 +75,17 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
   const installLine = (acp: AcpPackage, data: string, env: NodeJS.ProcessEnv = process.env): string =>
     resolve(data) === commandData(env) ? spec.installLine(acp) : `${spec.installLine(acp)} --data ${shellWord(data)}`;
 
-  type Found = { acp: AcpPackage; binary: string; root: string; sha256: string; treeSha256?: string; refused(error: unknown): OwnerMissing };
+  type Found = { acp: AcpPackage; binary: string; root: string; sha256: string; treeSha256?: string; baked: boolean; refused(error: unknown): OwnerMissing };
+  /** Why the image's install of it for `platform` can't run, as the server says it: no path, no command (no install by
+   *  hand is used where the image holds one). */
+  /** Why the image's binary was refused, by the check's code alone: the check's own words name the binary's path. An
+   *  exec-only binary is checked unread only under the root the image's build names in its root file (BAKED_ROOT_FILE);
+   *  under a root named by AGENTRUN_BAKED_HARNESSES alone, this server's user can't read it, so it is refused. */
+  const bakedBinaryWhy = (code: unknown): string =>
+    code === "ACP_BINARY_MISMATCH" ? "its binary does not match the pin"
+      : code === "ACP_BINARY_UNREADABLE" ? "its binary can't be read, and only an install under the root the image's root file names is checked unread"
+        : "its binary can't be checked";
+  const bakeRefused = (code: string, version: string, platform: string, why: string): OwnerMissing => ({ code, message: `${code}: ${label} ${version} can't run here: its image's install of it for ${platform} can't be used (${why})` });
   /** What is known of it in `env`'s data before its files are read: why it is missing, or its binary, its folder and the
    *  digests they must have, with how a refused check is said. */
   const lookup = (env: NodeJS.ProcessEnv): { missing: OwnerMissing } | Found => {
@@ -77,10 +100,23 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
     const platform = acp.acpPlatform();
     const release = acp.pinnedRelease(spec.pin(acp), platform, tree);
     if (!release) return { missing: { code: "ACP_BINARY_UNPINNED", message: `ACP_BINARY_UNPINNED: ${label} ${version} has no release pinned for ${platform ?? `${process.platform}-${process.arch}`}, so it does not run here` } };
+    // The image's own install at the pin, where it holds one, is the only one: the data's is never looked at.
+    const baked = platform && !tree ? archiveBakeAt(env, id, version, platform, release.sha256) : undefined;
+    if (baked && "why" in baked) return { missing: bakeRefused(notInstalled, version, platform!, baked.why) };
+    if (baked) {
+      const binary = join(baked.at, release.cmd);
+      return {
+        acp, binary, root: baked.at, sha256: release.binarySha256, baked: true,
+        refused: (error) => {
+          const code = (error as { code?: unknown } | null)?.code;
+          return bakeRefused(typeof code === "string" ? code : notInstalled, version, platform!, bakedBinaryWhy(code));
+        },
+      };
+    }
     const binary = join(root, release.cmd);
     if (!existsSync(binary)) return { missing: { code: notInstalled, message: `${notInstalled}: ${label} ${version} is not installed in ${root}. Install it with: ${line}` } };
     return {
-      acp, binary, root, sha256: release.binarySha256, ...(tree && release.treeSha256 ? { treeSha256: release.treeSha256 } : {}),
+      acp, binary, root, sha256: release.binarySha256, ...(tree && release.treeSha256 ? { treeSha256: release.treeSha256 } : {}), baked: false,
       refused: (error) => {
         const code = (error as { code?: unknown } | null)?.code;
         return { code: typeof code === "string" ? code : notInstalled, message: `${(error as Error).message}. Install ${label} ${version} again with: ${line}` };
@@ -88,8 +124,24 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
     };
   };
 
+  const missing = async (env: NodeJS.ProcessEnv): Promise<{ missing: OwnerMissing } | { binary: string; sha256: string }> => {
+    const found = lookup(env);
+    if ("missing" in found) return found;
+    try {
+      // The image's install: its files as its seal names them, each read (its exec-only binary by its seal, unread).
+      const changed = found.baked ? await archiveBakeChanged(found.root) : undefined;
+      if (changed) return { missing: bakeRefused(spec.notInstalled(found.acp), spec.pin(found.acp).version, found.acp.acpPlatform()!, changed) };
+      // A tree's digest covers its launcher: its own check is the binary's alone.
+      if (found.treeSha256) await found.acp.verifyPinnedTree(found.root, found.treeSha256);
+      else await found.acp.verifyPinnedBinaryAsync(found.binary, found.sha256);
+    } catch (error) {
+      return { missing: found.refused(error) };
+    }
+    return { binary: found.binary, sha256: found.sha256 };
+  };
+
   return {
-    id, label, dirOf, installLine,
+    id, label, dirOf, installLine, missing,
     verified: tree ? "its launcher's sha256 and every file's tree digest match the pin" : "the binary's sha256 matches the pin",
     hidden: (env) => {
       const found = lookup(env);
@@ -104,24 +156,41 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
       }
       return missing && `${missing.message}; then restart AgentRun.`;
     },
-    missing: async (env) => {
-      const found = lookup(env);
-      if ("missing" in found) return found;
-      try {
-        // A tree's digest covers its launcher: its own check is the binary's alone.
-        if (found.treeSha256) await found.acp.verifyPinnedTree(found.root, found.treeSha256);
-        else await found.acp.verifyPinnedBinaryAsync(found.binary, found.sha256);
-      } catch (error) {
-        return { missing: found.refused(error) };
-      }
-      return { binary: found.binary, sha256: found.sha256 };
-    },
     install: async (data, options = {}, env = process.env) => {
       const acp = acpPackage();
       if (!acp) throw new Error(`${label}'s adapter (@parcha/agentrun-harness-acp) is not installed beside this server, so it has no pin to install from`);
       const { version, archives } = spec.pin(acp);
       const platform = acp.acpPlatform();
       return { version, ...(await installArchive({ id, label, retry: installLine(acp, data, env), pin: { version, archives }, ...(tree ? { tree: (root: string) => acp.treeDigest(root) } : {}) }, dirOf(data), { ...(platform ? { platform } : {}), ...options })) };
+    },
+    bake: async (root, options = {}) => {
+      const acp = acpPackage();
+      if (!acp) throw new Error(`${label}'s adapter (@parcha/agentrun-harness-acp) is not installed beside this build, so it has no pin to bake from`);
+      const { version, archives } = spec.pin(acp);
+      const platform = options.platform ?? acp.acpPlatform();
+      if (tree) throw new Error(`${label} ${version} is pinned by its tree; an image bakes only a release pinned by its binary`);
+      const release = platform ? acp.pinnedRelease(spec.pin(acp), platform) : undefined;
+      if (!platform || !release) throw new Error(`${label} ${version} has no release pinned by its binary for ${platform ?? `${process.platform}-${process.arch}`}, so it is not baked`);
+      const at = bakedDirOf(root, id, { version, platform });
+      await installArchive({ id, label, retry: `node scripts/bake-harnesses.mjs ${shellWord(root)} ${id}`, pin: { version, archives } }, at, { ...options, platform });
+      // Its one program, by its path inside the install: the pin's command.
+      await sealArchiveBake(id, at, [posix.normalize(release.cmd.split("\\").join("/"))], release.sha256);
+      return { version, platform, at };
+    },
+    bakedName: () => {
+      const acp = acpPackage();
+      const platform = acp?.acpPlatform();
+      if (!acp || !platform || tree || !acp.pinnedRelease(spec.pin(acp), platform)) return undefined;
+      return posix.basename(bakedDirOf("/", id, { version: spec.pin(acp).version, platform }));
+    },
+    bakedLook: async (env) => {
+      const acp = acpPackage();
+      const platform = acp?.acpPlatform();
+      const release = acp && platform && !tree ? acp.pinnedRelease(spec.pin(acp), platform) : undefined;
+      const baked = acp && platform && release ? archiveBakeAt(env, id, spec.pin(acp).version, platform, release.sha256) : undefined;
+      if (!baked || "why" in baked) return baked;
+      const found = await missing(env);
+      return "missing" in found ? { why: found.missing.message } : { at: baked.at };
     },
   };
 }

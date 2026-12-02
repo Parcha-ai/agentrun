@@ -18,4 +18,8 @@ export const GOOSE_FACTS: AdapterFacts | undefined = acpPackage()?.gooseFacts;
  *  owner has installed it; billed to the owner's Cursor plan (its wire `plan`), never to a model key of ours. */
 export const CURSOR_FACTS: AdapterFacts | undefined = acpPackage()?.cursorFacts;
 
+/** Antigravity's agy facts (the same package's), or undefined where it is not beside serve or is older than agy. Listed,
+ *  as Goose is, only while its owner has installed it; its model a Gemini model of serve's gateway alone. */
+export const AGY_FACTS: AdapterFacts | undefined = acpPackage()?.agyFacts;
+
 // A harness's facts by id are its table entry's (harness-table.ts factsOf), so a module's harness is read as a built-in is.

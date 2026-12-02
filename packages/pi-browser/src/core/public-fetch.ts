@@ -128,6 +128,8 @@ export type PublicFetchOptions = {
   /** Asked with each redirect's target (its href) once that hop's checks pass, before it is dialled; never with the
    *  first hop. What it throws ends the fetch there, the target unsent, as it was thrown. The signal bounds it. */
   beforeRedirect?: (url: string) => void | Promise<void>;
+  /** The User-Agent every hop sends, the first and each redirect's. Default `pi-browser`. */
+  userAgent?: string;
 };
 
 /** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. `cut` when
@@ -265,7 +267,7 @@ async function publicHops<T>(url: string, options: PublicFetchOptions, accept: s
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
     let res: Response | undefined;
     try {
-      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": "pi-browser" } });
+      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": options.userAgent ?? "pi-browser" } });
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
         if (hop >= most) throw refusedError(most === 0 ? "refused: a redirect, and this download follows none" : "refused: too many redirects");
         target = new URL(res.headers.get("location")!, target);

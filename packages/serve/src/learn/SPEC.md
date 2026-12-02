@@ -519,6 +519,14 @@ A run on a disk its launch named learns nothing (`learning-of.ts`): its start re
 drops any seed and workflow from its launch, and with no seed it stops before its compile. So the agent's records are
 its own, and every learning read of its runs reads only runs on no named disk (`runs.disk` null).
 
+A run learns only from runs of its own caller (`run-caller.ts`: the credential that started it, the person a backend
+named in `AgentRun-Caller`, or its trigger), written into its launch at its start (`RunLaunch.caller`) and read with
+`runs.list({ caller })`. The compile turn's traces and the runs compile_after counts (`compileAskOf`, `lastOwnRuns`),
+the inputs a claim's check replays (`promotion.ts` checkInputs) and the check and audit disagreements a revise is told
+are that caller's alone; the agent's corrections and promoted workflows stay the agent's. A run with no caller is no
+run's history, and its own end compiles nothing and its claim starts no check. An owner's replay is no run's: it reads
+every caller's runs.
+
 Before anything goes, the reset sets the agent's watermark (`learning.reset-at.<agent>`, beside the ledger; the agent's
 delete removes both): when it began. Learning reads only the
 runs after it (`compile.ts` sinceReset): a run that started at or before it, or whose seed was read at or before it
