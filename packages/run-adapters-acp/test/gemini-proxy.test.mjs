@@ -35,8 +35,23 @@ const sideBody = () => ({ contents: [{ role: 'user', parts: [{ text: 'Title this
 const seenBy = (origin) => JSON.stringify(origin.requests.map((r) => [r.method, r.path, r.headers.authorization === `Bearer ${PROVIDER_KEY}`, r.headers['user-agent'] ?? '', (r.body?.contents ?? []).length]));
 
 /** A scripted Gemini origin: records every request and answers a stream (alt=sse) or a whole body. */
-async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false } = {}) {
+/** LiteLLM 1.106.12's budget reservation (litellm/proxy/spend_tracking/budget_reservation.py and input_tokens.py), on a
+ *  run key of `budget` USD at gemini-4-neon's gateway prices ($3.30 and $16.50 a million): before a request runs it holds
+ *  the request's worst case, its input counted from `messages`, `prompt` or `input` alone (none: the model's whole context
+ *  window, 1,048,576 tokens) and 16,384 output tokens. A hold past what is left is cut to what is left; a request that
+ *  finds nothing left is refused 422 `budget_exceeded`. Held until its answer ends. Counted at one token a character,
+ *  more than any tokenizer counts. */
+const NEON_GATEWAY = { input: 3.3e-6, output: 1.65e-5, context: 1_048_576, outputFallback: 16_384 };
+const reservationOf = (body) => {
+  const text = ['messages', 'prompt', 'input'].map((key) => body[key]).find((value) => value !== undefined);
+  const input = text === undefined ? NEON_GATEWAY.context : (typeof text === 'string' ? text : JSON.stringify(text)).length;
+  return input * NEON_GATEWAY.input + NEON_GATEWAY.outputFallback * NEON_GATEWAY.output;
+};
+
+async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget } = {}) {
   const requests = [];
+  /** `budget`: the gateway's reservation on the run key (reservationOf): what it holds now, and the requests it refused. */
+  const gate = { held: 0, refused: 0 };
   /** `hold`: a stream's chunks are sent and the stream is left open, until `release`. */
   const held = [];
   const server = createServer((req, res) => {
@@ -53,6 +68,18 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
         return;
       }
       requests.push({ method: req.method, path: req.url, headers: { ...req.headers }, body });
+      if (budget !== undefined) {
+        const left = budget - gate.held;
+        if (left <= 1e-12) {
+          gate.refused++;
+          res.writeHead(422, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: `Budget has been exceeded! Key=agentrun:test Current cost: ${gate.held}, Max budget: ${budget}`, type: 'budget_exceeded', param: null, code: '422' } }));
+          return;
+        }
+        const reserved = Math.min(reservationOf(body), left);
+        gate.held += reserved;
+        res.on('close', () => (gate.held -= reserved));
+      }
 
       const chunk = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
       const text = { candidates: [{ content: { role: 'model', parts: [{ text: 'hi' }] } }] };
@@ -71,10 +98,10 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${server.address().port}`, requests, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
+  return { url: `http://127.0.0.1:${server.address().port}`, requests, gate, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function started(t, { origin: originOptions, server, tools = ['echo'], auth } = {}) {
+async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks } = {}) {
   const origin = await fakeGemini(originOptions);
   t.after(() => origin.close());
   const store = memorySessionStore();
@@ -83,7 +110,9 @@ async function started(t, { origin: originOptions, server, tools = ['echo'], aut
   const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); } });
   const halted = [];
   const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price });
-  const proxy = await factory({ models: booking.models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
+  // `asks`: each request the proxy asks the session's booking to admit (its input bound, its output), as it asked.
+  const models = asks ? new Proxy(booking.models, { get: (target, name) => (name === 'beforeRequest' ? (request) => { asks.push(request); return target.beforeRequest(request); } : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) : booking.models;
+  const proxy = await factory({ models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
   t.after(() => proxy.close());
   const url = proxy.env.GOOGLE_GEMINI_BASE_URL;
   const key = proxy.env.GEMINI_API_KEY;
@@ -371,4 +400,77 @@ test("the usage, stop and cut of an answer are read by their place in it, from t
   const words = sse({ candidates: [{ content: { parts: [{ text: `${big} "finishReason": "STOP", "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}, "promptFeedback": {"blockReason": "SAFETY"}` }] } }] });
   assert.equal(geminiUsage(keep(early + words)), undefined);
   assert.equal(policy.filtered(keep(early + words), []), false);
+});
+
+/** Until `ready()` holds, for at most 5 s. */
+const until = async (ready) => {
+  for (let i = 0; i < 500 && !ready(); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(ready(), 'timed out');
+};
+
+test("a gateway reads the request's prompt from `input`: the text it sends, never an image's bytes or a thought's signature, and Gemini's own fields leave as they were", async (t) => {
+  const { origin, post, turn } = await started(t);
+  const image = 'A'.repeat(4000);
+  const body = agyBody();
+  body.contents.push({ role: 'model', parts: [{ functionCall: { name: 'mcp_agentrun_echo', args: { say: 'ECHO-ARG' } }, thoughtSignature: 'SIG'.repeat(500) }] });
+  body.contents.push({ role: 'user', parts: [{ functionResponse: { name: 'mcp_agentrun_echo', response: { said: 'ECHO-SAID' } } }, { inlineData: { mimeType: 'image/png', data: image } }] });
+  assert.equal((await post(turn, body)).status, 200, seenBy(origin));
+  const [sent] = origin.requests;
+  assert.equal(typeof sent.body.input, 'string', 'the gateway gets the prompt it can count');
+  for (const said of ['SAY hi', 'You are agy.', 'mcp_agentrun_echo', 'ECHO-ARG', 'ECHO-SAID']) assert.ok(sent.body.input.includes(said), said);
+  assert.ok(!sent.body.input.includes('AAAA'), "an image's bytes are not text the gateway should count");
+  assert.ok(!sent.body.input.includes('SIGSIG'), "a thought's signature is not text the gateway should count");
+  assert.ok(!sent.body.input.includes('run_command'), "agy's own tools were never offered, so they are not counted");
+  assert.ok(sent.body.input.includes(JSON.stringify(sent.body.tools)), 'the tools offered are part of the prompt the gateway counts');
+  assert.ok(sent.body.contents.at(-1).parts.some((p) => p.inlineData?.data === image), 'Gemini still gets the image');
+});
+
+test("the gateway's `input` holds nothing for the run: the request's input bound and hold are the same as a provider's that never gets it", async (t) => {
+  const viaGateway = [];
+  const viaGoogle = [];
+  const gateway = await started(t, { asks: viaGateway });
+  const google = await started(t, { asks: viaGoogle, auth: 'x-goog-api-key' });
+  assert.equal((await gateway.post(gateway.turn, agyBody())).status, 200);
+  assert.equal((await google.post(google.turn, agyBody())).status, 200);
+  assert.equal(typeof gateway.origin.requests[0].body.input, 'string');
+  assert.equal(google.origin.requests[0].body.input, undefined, "Google's own API is never sent a field it does not take");
+  const { input: _input, ...sentToGateway } = gateway.origin.requests[0].body;
+  assert.deepEqual(sentToGateway, google.origin.requests[0].body, "what Gemini reads is the same either way");
+  assert.ok(viaGateway[0].inputTokensMax > 0);
+  assert.deepEqual([viaGateway[0].inputTokensMax, viaGateway[0].outputTokensAsked], [viaGoogle[0].inputTokensMax, viaGoogle[0].outputTokensAsked]);
+});
+
+test("a gateway's budget reservation (LiteLLM's) holds a native request at its prompt: agy's turn and its side call beside it both fit a $1 run key", async (t) => {
+  const { origin, post, turn } = await started(t, { origin: { budget: 1, hold: true } });
+  const first = post(turn, agyBody());
+  await until(() => origin.requests.length === 1);
+  const side = post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody());
+  await until(() => origin.requests.length === 2);
+  assert.equal(origin.gate.refused, 0, `the gateway holds ${origin.gate.held.toFixed(4)} of $1 for the turn alone`);
+  assert.ok(origin.gate.held < 1, 'both are held at their prompts, with room left');
+  origin.release();
+  assert.deepEqual([(await first).status, (await side).status], [200, 200]);
+});
+
+test("the gateway refusing the run key's spent budget ends the run in those words: agy never writes the error as its answer", async (t) => {
+  const { origin, post, turn, halted } = await started(t, { origin: { budget: 0 } });
+  const answer = await post(turn, agyBody());
+  assert.equal(origin.gate.refused, 1);
+  assert.notEqual(answer.status, 422, 'agy is not handed the gateway\'s error to retry or write up');
+  assert.match(answer.text, /model_budget_spent/);
+  assert.equal(halted.length, 1, 'the turn ends');
+  assert.match(String(halted[0]?.message ?? halted[0]), /budget/i);
+});
+
+test("only a gateway's spent-budget refusal ends the run: another error answer goes to agy as it came, and Google's own API has no gateway rules", () => {
+  const gateway = geminiPolicy({ model: MODEL, tools: ['echo'] });
+  const spent = JSON.stringify({ error: { message: 'Budget has been exceeded!', type: 'budget_exceeded', code: '422' } });
+  assert.equal(gateway.finalError(422, spent)?.code, 'model_budget_spent');
+  assert.equal(gateway.finalError(429, JSON.stringify({ error: { type: 'rate_limit_error' } })), undefined, 'a rate limit is retried');
+  assert.equal(gateway.finalError(400, JSON.stringify({ error: { type: 'invalid_request_error' } })), undefined);
+  assert.equal(gateway.finalError(500, spent), undefined, 'a 5xx is the provider failing, not the budget');
+  assert.equal(gateway.finalError(422, 'not json'), undefined);
+  const google = geminiPolicy({ model: MODEL, tools: ['echo'], auth: 'x-goog-api-key' });
+  assert.equal(google.finalError, undefined);
+  assert.equal(google.gatewayFields, undefined);
 });
