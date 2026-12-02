@@ -27,6 +27,13 @@ import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
 
+/** Web provider credentials available to this run's resolved tool plane. */
+const webKeyForPlane = (name: string, plane: RunLaunch["plane"] | undefined, needs: RunNeeds): boolean => {
+  if (name === "PARALLEL_API_KEY") return needs.decisionProviders.includes("parallel") || (plane !== undefined && handsParallel(plane));
+  if (name === "FIRECRAWL_API_KEY") return plane !== undefined && (plane.web_search === "firecrawl" || plane.web_fetch === "firecrawl");
+  return true;
+};
+
 /** Every server secret a run might be handed (runs.ts RUN_SECRETS is the tool and model keys; the decision keys go beside
  *  them). Read from the store into a working environment, then scoped to the run below. */
 const CANDIDATES: readonly string[] = [...new Set([...RUN_SECRETS, ...DECISION_KEYS])];
@@ -108,7 +115,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const savedGateway = savedGatewayIn(deps.env ?? {});
   // A model key is never enumerable, as withModelKeys lays a route's, but unlike a route's it stays writable and deletable
   // (withoutModelKeys drops it); a tool key is a plain value, which its tools read and hand on.
-  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
+  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && webKeyForPlane(name, launch.plane, needs) && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
   // TypeSafe's key is a model key: a run whose model sends none (keyless) is not handed it for Jev's web ranking either,
   // and its web tools answer unranked.
   const decision = decisionKeysFor(working, { providers: needs.decisionProviders, parallelWeb: launch.plane ? handsParallel(launch.plane) : false, jevWeb: launch.plane && !keyless ? handsJevWeb(launch.plane, working, needs.harness) : false });
@@ -119,7 +126,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   if (runId !== undefined && deps.sealKey && deps.store.runs) {
     const carried = await openRunKeys({ runs: deps.store.runs, sealKey: deps.sealKey }, runId);
     const declared = carried ? declaredFrom(needs, revision) : [];
-    const laid = Object.entries(carried ?? {}).filter(([name]) => declared.includes(name));
+    const laid = Object.entries(carried ?? {}).filter(([name]) => declared.includes(name) && webKeyForPlane(name, launch.plane, needs));
     if (laid.length) {
       if (!deps.redact) throw new Error(`Run ${runId} carries its own tool keys (${laid.map(([name]) => name).join(", ")}), and this claim has no redactor to cut them from what the run writes: none is laid.`);
       deps.redact.carry(runId, laid.map(([, value]) => value));
