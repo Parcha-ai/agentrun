@@ -16,8 +16,9 @@ export type PublicAnswer = { url: string; status: number; contentType: string; b
 export type PublicFetch = (url: string, options: GuardOptions & { maxBytes?: number; cut?: boolean }) => Promise<PublicAnswer>;
 /** An HTML page read as text: its title, its text (markdown), its links; `truncated` with `html_chars` (the page's whole
  *  length) when its HTML was cut before it was read (HTML_READ_CHARS), `converted: "text"` when its conversion to
- *  markdown ran out of time and the text is the page's plain text. */
-export type HtmlRead = { title: string; text: string; links: string[]; converted?: "markdown" | "text"; truncated?: true; html_chars?: number };
+ *  markdown ran out of time and the text is the page's plain text, `links_truncated` when the reader stopped resolving the
+ *  page's links at its own caps (its links are then the page's first ones). */
+export type HtmlRead = { title: string; text: string; links: string[]; links_truncated?: true; converted?: "markdown" | "text"; truncated?: true; html_chars?: number };
 /** The HTML reader the direct fetch hands an HTML page to; `signal` ends the read. */
 export type HtmlReader = (html: string, url: string, options: { signal?: AbortSignal }) => Promise<HtmlRead>;
 /** The guard's check of a URL's first hop with nothing sent: resolves when the guarded fetch would dial it, throws its
