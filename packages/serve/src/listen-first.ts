@@ -25,7 +25,7 @@ const CALLER_REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** The id of request `req`, set as its X-Request-Id and named in its error's `request_id`: the caller's own X-Request-Id
  *  when it sent one, once, that CALLER_REQUEST_ID takes; else a new one, `req_` and 16 hex digits. A header sent twice
- *  (node gives an array), or one with any other character, is never adopted. */
+ *  (node joins its values into one, `first, second`), or one with any other character, is never adopted. */
 export function requestIdOf(req: IncomingMessage): string {
   const sent = req.headers["x-request-id"];
   return typeof sent === "string" && CALLER_REQUEST_ID.test(sent) ? sent : `req_${randomBytes(8).toString("hex")}`;
