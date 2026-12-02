@@ -51,7 +51,8 @@ const until = async (done, what, ms = 60_000) => {
  *  and "create" in the shared `order` beside the model's requests; `atCreate()`, when set, is read at each create. */
 function sandboxes(order) {
   const held = new Map();
-  const docker = { made: [], requests: [], released: [], atCreate: undefined, seenAtCreate: [] };
+  // `unmounted`: the provider reads back no mount in what it made (the run's folder not held in it).
+  const docker = { made: [], requests: [], released: [], atCreate: undefined, seenAtCreate: [], unmounted: false };
   docker.provider = {
     id: "fake",
     version: "0",
@@ -76,7 +77,7 @@ function sandboxes(order) {
       const one = held.get(ref.id);
       if (!one) return { ok: false, error: { code: "not_found", message: `no fake computer has the id ${ref.id}` } };
       const read = await one.readBack();
-      return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
+      return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok && !docker.unmounted ? { mount: read.value } : {}) } } };
     },
     async release(ref) {
       docker.released.push(ref.id);
@@ -172,6 +173,28 @@ test("the first bash call starts the sandbox, once, after the model's first requ
   assert.deepEqual(results.map((block) => block.is_error === true), [false, false], `both calls ran, the second on the same sandbox: ${JSON.stringify(results)}`);
   assert.deepEqual(run.docker.released, ["c1"], "let go at the run's end");
   assert.equal((await run.served()).error, null);
+});
+
+// The start's error carries code computer_unavailable (workspace-computer-lost.test.mjs); the run's read serves a failed
+// start's words as it serves a start at the claim that fails (store-view.ts errorOfRow: run_failed, but for capacity).
+test("a first bash whose sandbox does not read back the run's folder ends the run in those words, as a start at the claim that fails: the sandbox let go, its time ended, and the next call makes no second one", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t, { tools: ["read", "write", "bash"] }, PI);
+  run.docker.unmounted = true;
+  const requests = [];
+  const origin = scriptedOrigin([{ call: "bash", args: { command: "echo first" } }, { call: "bash", args: { command: "echo second" } }, { say: "done" }], requests);
+  const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: origin };
+  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps: run.computerDeps };
+  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
+  const row = await run.settled();
+  const rows = await run.timeline();
+  const served = await run.served();
+  assert.equal(row.state, "failed", said(rows));
+  assert.match(String(row.summary), /could not start a sandbox computer: the computer c1 did not say what it mounts/, String(row.summary));
+  assert.equal(served.error?.message, row.summary, JSON.stringify(served.error));
+  assert.deepEqual(run.docker.requests, [`${RUN}#1`], "one create: no second one");
+  assert.deepEqual(run.docker.released, ["c1"], "the sandbox let go");
+  const intervals = await run.server.computerIntervals.forRun(RUN);
+  assert.deepEqual(intervals.map((one) => [one.providerId, one.endedAt !== null]), [["c1", true]], "its time ended");
 });
 
 /** Codex's launch on the faux harness's gateway (as runner-browser-computer.test.mjs runs it). */
