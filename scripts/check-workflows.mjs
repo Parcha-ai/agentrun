@@ -75,17 +75,26 @@ function usesOf(doc, lineCounter) {
   return found;
 }
 
-/** The base images of a Dockerfile not pinned to a digest, with their lines: every `FROM` but `scratch` and a stage an earlier
- *  `FROM ... AS <stage>` named. */
+/** The images a Dockerfile pulls that are not pinned to a digest, with their lines: each `FROM` base, and each image an
+ *  instruction copies or mounts from (`COPY --from=<image>`, `RUN --mount=...,from=<image>`). A stage an earlier
+ *  `FROM ... AS <stage>` named, a stage's index, and `scratch` pull nothing. */
 function unpinnedBases(text) {
   const stages = new Set();
   const found = [];
+  const pulls = (image) => image !== 'scratch' && !stages.has(image.toLowerCase()) && !/^\d+$/.test(image) && !DIGEST.test(image);
   text.split('\n').forEach((line, index) => {
-    const match = /^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i.exec(line);
-    if (!match) return;
-    const [, image, stage] = match;
-    if (image !== 'scratch' && !stages.has(image.toLowerCase()) && !DIGEST.test(image)) found.push({ image, line: index + 1 });
-    if (stage) stages.add(stage.toLowerCase());
+    const from = /^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i.exec(line);
+    if (from) {
+      const [, image, stage] = from;
+      if (pulls(image)) found.push({ image, line: index + 1, how: 'FROM' });
+      if (stage) stages.add(stage.toLowerCase());
+      return;
+    }
+    for (const [, image] of line.matchAll(/--from=([^\s,]+)/gi)) if (pulls(image)) found.push({ image, line: index + 1, how: '--from' });
+    for (const [, mount] of line.matchAll(/--mount=(\S+)/gi)) {
+      const image = /(?:^|,)from=([^,]+)/i.exec(mount)?.[1];
+      if (image && pulls(image)) found.push({ image, line: index + 1, how: '--mount from' });
+    }
   });
   return found;
 }
@@ -106,7 +115,7 @@ export function unpinnedActionProblems(text, file, { root, name = file } = {}) {
         if (typeof uses === 'string' && !uses.startsWith('docker://')) {
           const file = resolve(dirname(source), uses);
           if (!existsSync(file)) { problems.push(`${where}:${line}:${col}: ${uses} is not in the repository, so its base images cannot be checked`); continue; }
-          for (const base of unpinnedBases(readFileSync(file, 'utf8'))) problems.push(`${relative(process.cwd(), file) || file}:${base.line}:1: FROM ${base.image} is a base image by tag: pin it to its digest (@sha256:...); ${name} holds id-token: write`);
+          for (const base of unpinnedBases(readFileSync(file, 'utf8'))) problems.push(`${relative(process.cwd(), file) || file}:${base.line}:1: ${base.how} ${base.image} is an image by tag: pin it to its digest (@sha256:...); ${name} holds id-token: write`);
           continue;
         }
         const why = unpinned(uses);

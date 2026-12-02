@@ -139,21 +139,23 @@ test('a pinned action reused by a YAML alias passes, and one by tag is refused a
   assert.deepEqual(unpinnedActionProblems(tagged, 'release.yml').map((problem) => problem.split(' is ')[0]), ['release.yml:12:25: actions/checkout@v4', 'release.yml:13:15: actions/checkout@v4'], 'the anchored value and the alias, each at its own place');
 });
 
-test('a local Docker action runs its image by digest, and a Dockerfile it builds names each base image by digest', () => {
+test('a local Docker action runs its image by digest, and a Dockerfile it builds names by digest each image it starts from, copies from or mounts', () => {
   const root = join(ROOT, 'docker');
   const digest = `@sha256:${'b'.repeat(64)}`;
   const action = (dir, image) => { mkdirSync(join(root, '.github', 'actions', dir), { recursive: true }); writeFileSync(join(root, '.github', 'actions', dir, 'action.yml'), `name: ${dir}\nruns:\n  using: docker\n  image: ${image}\n`); };
   action('tagged', 'docker://ghcr.io/owner/image:latest');
   action('digest', `docker://ghcr.io/owner/image${digest}`);
   action('built', 'Dockerfile');
-  writeFileSync(join(root, '.github', 'actions', 'built', 'Dockerfile'), `FROM node:24 AS build\nRUN true\nFROM --platform=linux/amd64 alpine${digest}\nCOPY --from=build /a /a\nFROM build\nFROM scratch\n`);
+  writeFileSync(join(root, '.github', 'actions', 'built', 'Dockerfile'), `FROM node:24 AS build\nRUN true\nFROM --platform=linux/amd64 alpine${digest}\nCOPY --from=build /a /a\nCOPY --from=0 /b /b\nCOPY --from=ghcr.io/owner/tools:1 /t /t\nCOPY --from=ghcr.io/owner/tools${digest} /u /u\nRUN --mount=type=bind,from=busybox:latest,target=/m true\nFROM build\nFROM scratch\n`);
   action('missing', 'Dockerfile.gone');
   const text = PUBLISH.replace('      - uses: actions/setup-node@v4\n', ['tagged', 'digest', 'built', 'missing'].map((dir) => `      - uses: ./.github/actions/${dir}\n`).join(''));
   const problems = unpinnedActionProblems(text, 'release.yml', { root })
     .map((problem) => problem.replace(/^[^:]*?\/(\.github\/)/, '$1'));
   assert.deepEqual(problems, [
     '.github/actions/tagged/action.yml:4:10: docker://ghcr.io/owner/image:latest is a Docker image by tag: pin it to its digest (@sha256:...); release.yml holds id-token: write',
-    '.github/actions/built/Dockerfile:1:1: FROM node:24 is a base image by tag: pin it to its digest (@sha256:...); release.yml holds id-token: write',
+    '.github/actions/built/Dockerfile:1:1: FROM node:24 is an image by tag: pin it to its digest (@sha256:...); release.yml holds id-token: write',
+    '.github/actions/built/Dockerfile:6:1: --from ghcr.io/owner/tools:1 is an image by tag: pin it to its digest (@sha256:...); release.yml holds id-token: write',
+    '.github/actions/built/Dockerfile:8:1: --mount from busybox:latest is an image by tag: pin it to its digest (@sha256:...); release.yml holds id-token: write',
     '.github/actions/missing/action.yml:4:10: Dockerfile.gone is not in the repository, so its base images cannot be checked',
   ]);
 });
