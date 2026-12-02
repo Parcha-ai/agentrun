@@ -298,28 +298,44 @@ export async function writeCut({ root = defaultRoot, sha, files, message, who = 
 }
 
 /**
- * The cut, start to finish but for GitHub: resolve `sha`, refuse what `cutVerdict` refuses (reading main and the CI runs through
- * `readMain` and `readCi`, release-ci-gate's by default), then the files, the commit and a local tag `v<version>`. Returns
+ * The cut in this checkout, with nothing read from GitHub: resolve `sha`, the files, the commit and a local tag `v<version>`. Returns
  * `{ tag, commit, tree, parent, version, previous, files, folded }`, or `{ skip: true, reason }` when no fragment at `sha` is unreleased:
- * nothing is written or tagged then.
+ * nothing is written or tagged then. `check(full)` runs once there is something to cut, before anything is written, and throws to
+ * refuse it. ci.yml's merge queue run cuts its own commit this way (`--local`), to build the archives of the cut release-cut.yml will make.
  */
-export async function prepareCut({ root = defaultRoot, sha, date, when, repository, token, fetchImpl = fetch, wait, readMain = onMain, readCi = readCiVerdict }) {
+export async function cutHere({ root = defaultRoot, sha, date, when, check = async () => {} }) {
   const git = gitIn(root);
   let full;
   try { full = (await git(['rev-parse', '--verify', '--quiet', `${sha}^{commit}`])).trim(); } catch { throw new Error(`${JSON.stringify(sha)} is not a commit here: fetch main first`); }
-  // The cut is local and reads nothing from GitHub: a commit with nothing to release ends here, before main or CI are asked.
   const cut = await cutFiles({ root, sha: full, date });
   if (!cut.folded.length) return { skip: true, reason: `${full} has no changes/ fragment that ${cut.previous ?? 'a release'} did not ship: nothing to release` };
-  const contained = await readMain({ repository, sha: full, token, fetchImpl, wait });
-  const ci = contained ? await readCi({ repository, sha: full, token, fetchImpl, wait }) : undefined;
-  const said = cutVerdict({ sha: full, onMain: contained, ci });
-  if (!said.pass) throw new Error(said.reason);
+  await check(full);
   const tag = `v${cut.version}`;
   try { await git(['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`]); throw new Error(`${tag} exists already`); } catch (error) { if (error.message === `${tag} exists already`) throw error; }
   const { commit, tree } = await writeCut({ root, sha: full, files: cut.files, message: cutMessage(cut.version, full), when });
   await git(['tag', tag, commit]);
   return { tag, commit, tree, parent: full, ...cut };
 }
+
+/**
+ * The cut, start to finish but for GitHub: `cutHere`, refusing what `cutVerdict` refuses (reading main and the CI runs through
+ * `readMain` and `readCi`, release-ci-gate's by default). The cut is local and reads nothing from GitHub until there is something to
+ * cut: a commit with nothing to release is skipped before main or CI are asked.
+ */
+export async function prepareCut({ root = defaultRoot, sha, date, when, repository, token, fetchImpl = fetch, wait, readMain = onMain, readCi = readCiVerdict }) {
+  return cutHere({
+    root, sha, date, when,
+    check: async full => {
+      const contained = await readMain({ repository, sha: full, token, fetchImpl, wait });
+      const ci = contained ? await readCi({ repository, sha: full, token, fetchImpl, wait }) : undefined;
+      const said = cutVerdict({ sha: full, onMain: contained, ci });
+      if (!said.pass) throw new Error(said.reason);
+    },
+  });
+}
+
+/** The step outputs of a cut (GITHUB_OUTPUT lines): release-cut.yml's tag, and the tree ci.yml's release-archives job names its artifact for. */
+export const cutOutputs = cut => `tag=${cut.tag}\ncommit=${cut.commit}\nparent=${cut.parent}\ntree=${cut.tree}`;
 
 /** What the npm-release approver reads in the run's summary: the cut's parent, the diff, and each changelog's new section. */
 export async function summary({ root = defaultRoot, tag, parent, version }) {
@@ -456,17 +472,19 @@ if (isMain(import.meta)) {
       if (stepSummary) await appendFile(stepSummary, `\nCreated ${tag} at ${commit} and dispatched Publish verified beta at it; its npm-release approval is next.\n`);
     } else {
       const sha = flag('--sha');
-      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD]');
+      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local]');
       const now = new Date();
       const when = `${now.toISOString().slice(0, 19)}Z`;
-      const cut = await prepareCut({ sha, date: flag('--date') ?? when.slice(0, 10), when, repository, token });
+      const date = flag('--date') ?? when.slice(0, 10);
+      // --local: no check of main or CI, for the merge queue's run of the commit, which is that check.
+      const cut = args.includes('--local') ? await cutHere({ sha, date, when }) : await prepareCut({ sha, date, when, repository, token });
       if (cut.skip) {
         console.log('skip=true');
         console.error(cut.reason);
         if (stepSummary) await appendFile(stepSummary, `${cut.reason}.\n`);
         process.exit(0);
       }
-      console.log(`tag=${cut.tag}\ncommit=${cut.commit}\nparent=${cut.parent}`);
+      console.log(cutOutputs(cut));
       console.error(`${cut.tag}: ${cut.commit} (tree ${cut.tree}) on ${cut.parent}, ${cut.files.size} files; the previous release is ${cut.previous ?? 'none'}. Tagged here only.`);
       if (stepSummary) await appendFile(stepSummary, await summary({ tag: cut.tag, parent: cut.parent, version: cut.version }));
     }

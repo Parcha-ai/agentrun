@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, cutFiles, cutMessage, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, summary, withReleasedSections, writeCut } from './release-cut.mjs';
+import { bumpText, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, summary, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -168,6 +168,23 @@ test('a main commit with no fragment is not cut', async t => {
   assert.equal(said.skip, true);
   assert.match(said.reason, /has no changes\/ fragment that v0\.1\.0-beta\.13 did not ship/);
   assert.deepEqual(repo.git('tag', '--list').split('\n'), ['v0.1.0-beta.13']);
+});
+
+test('the merge queue\'s local cut is the tree release-cut.yml\'s checked cut makes, read from nothing on GitHub, and says its tree', async t => {
+  const repo = repository(t);
+  const here = await cutHere({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T09:00:00Z' });
+  assert.equal(here.tag, 'v0.1.0-beta.14');
+  assert.equal(repo.git('rev-parse', 'v0.1.0-beta.14^{tree}'), here.tree);
+  repo.git('tag', '-d', 'v0.1.0-beta.14');
+  const asked = [];
+  const checked = await prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', readMain: async () => { asked.push('main'); return true; }, readCi: async () => { asked.push('ci'); return green; } });
+  assert.deepEqual(asked, ['main', 'ci']);
+  assert.equal(checked.tree, here.tree, 'the same tree: the queue\'s archives are the release\'s');
+  assert.notEqual(checked.commit, here.commit, 'another time, another commit: the artifact is named for the tree');
+  assert.equal(cutOutputs(here), `tag=v0.1.0-beta.14\ncommit=${here.commit}\nparent=${repo.sha}\ntree=${here.tree}`);
+  repo.git('tag', '-d', 'v0.1.0-beta.14');
+  await assert.rejects(cutHere({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T09:00:00Z', check: async () => { throw new Error('refused'); } }), /refused/);
+  assert.deepEqual(repo.git('tag', '--list').split('\n'), ['v0.1.0-beta.13'], 'a refused cut tags nothing');
 });
 
 test('consecutive cuts off main: main never has a release commit, and each cut moves on from the last tag', async t => {
