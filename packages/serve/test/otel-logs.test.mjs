@@ -113,6 +113,13 @@ test("a line as a record: its fields (logLine) as attributes under agentrun., it
   assert.deepEqual(words.attributes, {});
   assert.equal(words.severityNumber, 17);
   assert.equal(words.severityText, "ERROR");
+  assert.equal(words.run, undefined);
+  // The same line with the run its caller names: in the run's trace, its run an attribute.
+  const ofRun = logRecordOf("Runner r1: renew run_9: the store said no", "error", 1_000, "run_9");
+  assert.deepEqual(ofRun.attributes, { "agentrun.run": "run_9" });
+  assert.equal(ofRun.run, "run_9");
+  // A line's own run field is its run, whatever its caller names.
+  assert.equal(logRecordOf(logLine("run_started", { run: "run_own" }), "info", 1_000, "run_other").run, "run_own");
 });
 
 test("on: each log line the process writes is a record at the logs endpoint, with the headers, the resource, its level and a run's trace id; a line that is no record (the gauge) and every header value stay off it", async (t) => {
@@ -133,7 +140,7 @@ test("on: each log line the process writes is a record at the logs endpoint, wit
     [
       { to: "out", line: started },
       { to: "err", line: swept },
-      { to: "err", line: failed, level: "error" },
+      { to: "err", line: failed, level: "error", run: "run_logs_1" },
       { to: "out", line: gauge, level: null },
       { to: "out", line: leaky },
     ],
@@ -169,6 +176,8 @@ test("on: each log line the process writes is a record at the logs endpoint, wit
   assert.equal(runner.eventName, "scratch_swept");
   assert.ok(!runner.traceId, "a line of no run is in no trace");
   assert.equal(error.severityNumber, 17);
+  assert.equal(attrs(error.attributes)["agentrun.run"], "run_logs_1", "a line in words names the run its caller says");
+  assert.equal(error.traceId, traceIdOf("run_logs_1"), "and is in the run's trace");
   assert.ok(result.err.some((line) => line === `[otel] logs are on: records export to http://127.0.0.1:${port}`), result.err.join("\n"));
 });
 
