@@ -2789,7 +2789,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // By the name the gate before the intent asks it by: an MCP tool by its catalog name.
               const name = mcp?.catalogOf(tool.name) ?? tool.name;
               const asked = spec.gate.askedAs?.(name) ?? name;
-              const given = await spec.gate({ callId: toolContext.callId, tool: name as never, args: (args ?? {}) as Record<string, unknown> }, { replayed: true });
+              // With the person's approval as answerOf below reads it (approvedOf), as the gate before the intent is asked: an
+              // approved rerun is one that runs now, so a tool quota's check puts it to the host before it runs.
+              const given = await spec.gate({ callId: toolContext.callId, tool: name as never, args: (args ?? {}) as Record<string, unknown> }, { replayed: true, approved: approvedOf });
               if (given === "deny") return { text: setToDenyText(asked, undefined, "server", "unknown"), isError: true };
               if (typeof given === "object" && "deny" in given) return { text: given.deny, isError: true };
               // An ask with its card's own fields is an ask, its card as the gate shows it.
