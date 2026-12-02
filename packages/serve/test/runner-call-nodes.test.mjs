@@ -20,7 +20,9 @@ const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
 const { callNodeAskText, deniedText } = await import("../dist/refusal-words.js");
 const { TOOL_SETTINGS_KEY } = await import("../dist/tool-plane.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { parallelSearchFee } = await import("@parcha/agentrun-web");
+const { FIRECRAWL_CREDIT_USD, parallelSearchFee } = await import("@parcha/agentrun-web");
+const { FAUX_FIRECRAWL_API_ENV } = await import("../dist/web-run.js");
+const { FIRECRAWL_HITS, firecrawlResults, keyedServer, refused } = await import("../../web/test/fixtures/fake-keyed.mjs");
 const { FAUX_PARALLEL_ENV } = await import("../dist/decisions.js");
 const { FAUX_ENV } = await import("../dist/model.js");
 const { paidRequestsOf } = await import("./fixtures/paid-requests.mjs");
@@ -224,6 +226,69 @@ test("a paid web_search call node on Parallel: its search sent once, and booked 
   for (const request of paid) assert.equal(request.charged_by, "parallel", `charged by Parallel: ${JSON.stringify(request)}`);
   // Its one charge row, as main's: who charged and what.
   assert.deepEqual(chargeRows(await row.timeline()), [`Tool cost: parallel charged $${parallelSearchFee(3).usd.toFixed(4)} for ${paid[0].model.slice("paid:".length)}`], "one charge row, Parallel's");
+});
+
+/** One web_search call node asking `args`. */
+const searchCall = (args) => ({
+  v: 2, name: "search",
+  schemas: { In: { type: "object", additionalProperties: true }, Any: {} },
+  input: { schemaId: "In" },
+  output: { schemaId: "Any", path: "found" },
+  root: { node: "call", label: "search-0", via: "tool", tool: "web_search", args, out: "Any", as: "found", deadline_s: 120 },
+});
+/** The plane of a run whose web_search auto resolved to Firecrawl on the server's Firecrawl key. */
+const FIRECRAWL_AUTO = { web_search: "firecrawl", auto: ["web_search"] };
+/** A call node's env on a server holding Firecrawl's key (its keyed API at `firecrawl`'s fake), and Parallel's when `parallel`. */
+const firecrawlEnv = (firecrawl, parallel = false) => ({
+  [FAUX_ENV]: "1", [FAUX_FIRECRAWL_API_ENV]: firecrawl.url, FIRECRAWL_API_KEY: `not-a-secret-${"f"}`,
+  ...(parallel ? { [FAUX_PARALLEL_ENV]: FAUX_PARALLEL, PARALLEL_API_KEY: `not-a-secret-${"p"}` } : {}),
+});
+
+test("a web_search call node on auto's Firecrawl: its three queries go at once under the call's one hold, booked at the credits Firecrawl reports, charged by Firecrawl", async (t) => {
+  const firecrawl = await keyedServer(t, (path) => (path === "/v2/search" ? firecrawlResults(FIRECRAWL_HITS, 2) : undefined));
+  const row = await runOn(t, {
+    workflow: searchCall({ objective: "widgets", queries: ["widgets a", "widgets b", "widgets c"], n: 9 }), tools: ["web_search"], fetch: wordsOrigin([]).fetch,
+    plane: FIRECRAWL_AUTO, env: firecrawlEnv(firecrawl),
+  });
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary, why: whyIn(await row.journalText()) }));
+  assert.equal(firecrawl.calls("/v2/search"), 3, "one request per query");
+  assert.equal(eight(row.costUsd), eight(3 * 2 * FIRECRAWL_CREDIT_USD), `booked at the credits reported, 2 a query: ${row.costUsd}`);
+  const paid = await row.paidRequests();
+  assert.ok(paid.length > 0, "the search's paid request is in the run's records");
+  for (const request of paid) assert.equal(request.charged_by, "firecrawl", `charged by Firecrawl: ${JSON.stringify(request)}`);
+});
+
+test("past the cap, a web_search call node on auto's Firecrawl is held before anything is sent: the run parks, and a raise sends it once", async (t) => {
+  const firecrawl = await keyedServer(t, (path) => (path === "/v2/search" ? firecrawlResults(FIRECRAWL_HITS, 2) : undefined));
+  let atPark;
+  // Its hold: one query's 2 credits ($0.00198), over a $0.001 cap.
+  const row = await runOn(t, {
+    workflow: searchCall({ query: "widgets", n: 3 }), tools: ["web_search"], fetch: wordsOrigin([]).fetch, capUsd: 0.001,
+    plane: FIRECRAWL_AUTO, env: firecrawlEnv(firecrawl),
+    during: async (server, parked) => {
+      atPark = { sent: firecrawl.calls("/v2/search"), summary: parked.summary };
+      await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: 1 } });
+    },
+  });
+  assert.deepEqual(atPark?.sent, 0, `parked before anything was sent: ${JSON.stringify(atPark)}`);
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary, why: whyIn(await row.journalText()) }));
+  assert.equal(firecrawl.calls("/v2/search"), 1, "the raise sent it once");
+  assert.equal(eight(row.costUsd), eight(2 * FIRECRAWL_CREDIT_USD), `booked once: ${row.costUsd}`);
+});
+
+test("a web_search call node whose Firecrawl fails goes on to Parallel, booked as a record of its own charged by Parallel, as auto's chain does in a run", async (t) => {
+  globalThis.fauxParallelSearches = 0;
+  const firecrawl = await keyedServer(t, (path) => (path === "/v2/search" ? refused(503) : undefined));
+  const row = await runOn(t, {
+    workflow: searchCall({ query: "widgets", n: 3 }), tools: ["web_search"], fetch: wordsOrigin([]).fetch,
+    plane: FIRECRAWL_AUTO, env: firecrawlEnv(firecrawl, true),
+  });
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary, why: whyIn(await row.journalText()) }));
+  assert.equal(firecrawl.calls("/v2/search"), 1, "Firecrawl asked once");
+  assert.equal(globalThis.fauxParallelSearches, 1, "then Parallel, once");
+  const paid = await row.paidRequests();
+  assert.deepEqual([...new Set(paid.map((request) => request.charged_by))].sort(), ["firecrawl", "parallel"], `each under its own name: ${JSON.stringify(paid)}`);
+  assert.ok(row.costUsd >= parallelSearchFee(3).usd - 1e-9, `Parallel's search booked: ${row.costUsd}`);
 });
 
 test("past the cap, an llm call node's hold is refused: its effect ends held with nothing sent, the run parks, and a raise sends the call once", async (t) => {

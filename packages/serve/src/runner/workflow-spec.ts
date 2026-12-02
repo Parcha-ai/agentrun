@@ -36,7 +36,7 @@ import { runGate } from "../tool-gate.js";
 import { callNodeAskText, deniedText, modelNodeAskText } from "../refusal-words.js";
 import { loadToolSettings, planeOf, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { parallelExtractFee, parallelSearchFee, searchArgs } from "@parcha/agentrun-web";
+import { type Fee, firecrawlFeeOf, firecrawlQueries, firecrawlScrapeBody, firecrawlSearchBody, parallelExtractFee, parallelSearchFee, searchArgs } from "@parcha/agentrun-web";
 import { bookedIn, type PaidBooking } from "../paid-calls.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { money, pricingOf, requestPrice, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
@@ -662,10 +662,22 @@ export const LLM_FRAMING_BYTES = 2_048;
 export const LLM_DEFAULT_OUTPUT = 32_000;
 const NO_HOLD = (tool: string): CallHold => ({ usd: 0, name: tool, basis: "nothing paid" });
 
+/** Firecrawl's most for a call node's `tool` on the server's Firecrawl key, as its provider sends it (default settings): a
+ *  search's one /v2/search request per query it sends (firecrawlQueries), together; a fetch's one /v2/scrape. */
+function firecrawlHoldOf(tool: "web_search" | "web_fetch", input: Record<string, unknown>): Fee | undefined {
+  if (tool === "web_fetch") return firecrawlFeeOf("/v2/scrape", firecrawlScrapeBody(typeof input.url === "string" ? input.url : ""));
+  const { queries, limit } = firecrawlQueries(searchArgs(input));
+  const fees = (queries.length ? queries : [""]).map((query) => firecrawlFeeOf("/v2/search", firecrawlSearchBody(query, limit)));
+  if (fees.some((one) => one === undefined)) return undefined;
+  const usd = fees.reduce((sum, one) => sum + one!.usd, 0);
+  return { name: "Firecrawl's search", by: "firecrawl", usd, basis: `${fees.length} of ${fees[0]!.basis}` };
+}
+
 export function callHoldOf(tool: string, input: Record<string, unknown>, env: NodeJS.ProcessEnv, modelOfTier: (tier: string | undefined) => CapModel | undefined): CallHold {
   if (tool === "web_search" || tool === "web_fetch") {
-    if (planeOf(env)[tool] !== "parallel") return NO_HOLD(tool);
-    const fee = tool === "web_search" ? parallelSearchFee(searchArgs(input).n) : parallelExtractFee(1);
+    const provider = planeOf(env)[tool];
+    const fee = provider === "parallel" ? (tool === "web_search" ? parallelSearchFee(searchArgs(input).n) : parallelExtractFee(1)) : provider === "firecrawl" ? firecrawlHoldOf(tool, input) : undefined;
+    if (!fee) return NO_HOLD(tool);
     // Who charges for it (main's charge row's charged_by), as paidRequest names it: the hold is the record its request books under.
     return { usd: fee.usd, name: fee.name, basis: fee.basis, chargedBy: fee.by };
   }
@@ -684,7 +696,20 @@ export function callHoldOf(tool: string, input: Record<string, unknown>, env: No
 /** A call node's hold on the run's one ledger, taken once its effect is admitted (holdAtEffects): the effect's paid
  *  request takes it over (reservedBooking), and an `llm` call gives it back the moment its own request is held by the
  *  cap (the model booking's beforeRequest). */
-type Reservation = { readonly id: string; readonly call: string; readonly hold: CallHold; readonly paid: RunTools; taken: boolean; settled: boolean };
+type Reservation = {
+  readonly id: string;
+  readonly call: string;
+  readonly hold: CallHold;
+  readonly paid: RunTools;
+  taken: boolean;
+  settled: boolean;
+  /** What the requests it took held, together (a Firecrawl search's queries, sent at once, share the one hold). */
+  takenUsd: number;
+  /** Each request it took, by id: what it held, until it is settled; then what it charged (null: at its hold). */
+  readonly requests: Map<string, { readonly heldUsd: number; charged?: number | null }>;
+  /** Requests another provider than the hold's charges (an auto chain's next), each booked on the run's ledger itself. */
+  readonly own: Set<string>;
+};
 const reservations = new AsyncLocalStorage<Reservation>();
 const settleReservation = async (held: Reservation, usd: number | null): Promise<void> => {
   if (held.settled) return;
@@ -699,27 +724,58 @@ const giveBack = async (held: Reservation): Promise<void> => {
   await held.paid.settle(held.id, 0, { givenBack: true }).catch(() => undefined);
 };
 
-/** The run's one ledger as a call node's paid request books on it (Ledger.paid) under its call's reservation: its
- *  request is admitted on the hold taken before the call (never a second hold), and settled there at what it charged. A
- *  request priced above that hold is refused unsent (the net: a provider pricing above its own bound), in the cap's
- *  words; the call fails with it. */
+/** The run's one ledger as a call node's paid request books on it (Ledger.paid) under its call's reservation:
+ *   - a request the hold's provider charges is admitted on the hold taken before the call (never a second hold), its
+ *     requests together within it (a Firecrawl search sends one per query, at once), and the hold is settled at what
+ *     they charged together once the call ends (holdAtEffects). One that would take the requests past the hold is
+ *     refused unsent (the net: a provider pricing above its own bound), in the cap's words; the call fails with it.
+ *   - a request another provider charges, where the hold names its provider: an auto chain's next (Firecrawl failed or
+ *     was held, so Parallel is asked), booked on the run's ledger as a record of its own, under its own name, the cap
+ *     judging it as it does any paid request; a refusal there fails the call, never parks the run. A hold nothing was
+ *     sent under is given back first.
+ *   - any other (a request naming no one, or one under a hold that names no one, an `llm` call's) is refused unsent: it
+ *     would book under the wrong name. */
 function reservedBooking(held: Reservation): PaidBooking {
   return {
     admit: async (request) => {
-      if (held.taken || request.holdUsd > held.hold.usd + 1e-12) {
-        throw new CapRefused(`Not sent: ${request.name} would cost ${money(request.holdUsd)}, above the ${money(held.hold.usd)} this call held before it ran.`, { forGood: true, spentUsd: null });
+      const by = request.chargedBy ?? undefined;
+      const holds = held.hold.chargedBy ?? undefined;
+      if (holds !== undefined && by !== undefined && by !== holds) {
+        if (!held.taken) await giveBack(held);
+        held.own.add(request.id);
+        return held.paid.admit({ ...request, call: held.call });
       }
-      // The hold's record names who charges (its admit's chargedBy); a request charged by anyone else would book under the
-      // wrong name, so it is refused unsent (a plane that sent the call to another provider than the hold priced).
-      if ((request.chargedBy ?? undefined) !== (held.hold.chargedBy ?? undefined)) {
+      if (by !== holds) {
         throw new CapRefused(`Not sent: ${request.name} is charged by ${request.chargedBy ?? "no one named"}, not ${held.hold.chargedBy ?? "no one named"}, whom this call's hold was taken for.`, { forGood: true, spentUsd: null });
       }
+      if (held.settled || held.takenUsd + request.holdUsd > held.hold.usd + 1e-12) {
+        const left = held.settled ? 0 : held.hold.usd - held.takenUsd;
+        throw new CapRefused(`Not sent: ${request.name} would cost ${money(request.holdUsd)}, above the ${held.taken ? `${money(left)} left of the ` : ""}${money(held.hold.usd)} this call held before it ran.`, { forGood: true, spentUsd: null });
+      }
       held.taken = true;
+      held.takenUsd += request.holdUsd;
+      held.requests.set(request.id, { heldUsd: request.holdUsd });
       return undefined;
     },
-    settle: async (_id, usd) => settleReservation(held, usd),
+    settle: async (id, usd, options) => {
+      if (held.own.has(id)) return held.paid.settle(id, usd, options);
+      const request = held.requests.get(id);
+      if (request) request.charged = options?.givenBack ? 0 : usd;
+      return undefined;
+    },
   };
 }
+
+/** What the requests a hold took charged together, settled at the call's end: null (at its hold) when any was never
+ *  settled or settled at its own hold, its charge unknown. */
+const chargedUnder = (held: Reservation): number | null => {
+  let usd = 0;
+  for (const request of held.requests.values()) {
+    if (request.charged === undefined || request.charged === null) return null;
+    usd += request.charged;
+  }
+  return usd;
+};
 
 /** `cap` with each call node's most cost held on the run's one ledger, in two halves around the DSL driver's admission of
  *  its effect (dsl recovery/driver.ts wrapEffect: the effect is committed admitted before it is dispatched, and one
@@ -796,7 +852,7 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
           }
           return failed(params.node.label, (error as Error)?.message ?? String(error));
         }
-        const held: Reservation = { id, call, hold, paid, taken: false, settled: false };
+        const held: Reservation = { id, call, hold, paid, taken: false, settled: false, takenUsd: 0, requests: new Map(), own: new Set() };
         try {
           const value = await reservations.run(held, () => inner(params));
           // The net: an `llm` answer priced at its own usage above what was held for it.
@@ -807,8 +863,9 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
           }
           return value;
         } finally {
-          // Taken and left unsettled: at its hold (the request went, its charge unknown). Never taken: given back unused.
-          if (held.taken) await settleReservation(held, null);
+          // Taken: at what its requests charged together, or at its hold where one's charge is unknown. Never taken:
+          // given back unused.
+          if (held.taken) await settleReservation(held, chargedUnder(held));
           else await giveBack(held);
         }
       }) as unknown as F;

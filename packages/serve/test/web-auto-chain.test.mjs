@@ -15,11 +15,11 @@ import { FIRECRAWL_CANARY as FIRECRAWL_KEY, FIRECRAWL_HITS, firecrawlPage, firec
 import { firecrawlServer } from "./fixtures/fake-firecrawl.mjs";
 import { toolLedger } from "./support.mjs";
 
-const { fetchOptions, webOf } = await import("../dist/web-run.js");
+const { fetchOptions, webOf, withHeld } = await import("../dist/web-run.js");
 const { claimPlane, explainCapability, explainsView, handsFirecrawl, handsParallel, NO_PARALLEL_KEY, planeFor, recheckPlane, TOOL_PLANE_ENV } = await import("../dist/tool-plane.js");
 const { decisionKeysFor } = await import("../dist/decisions.js");
 const { bookedIn } = await import("../dist/paid-calls.js");
-const { forgetHolds } = await import("../dist/web-holds.js");
+const { forgetHolds, noteHold } = await import("../dist/web-holds.js");
 const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
@@ -234,4 +234,15 @@ test("a kept auto plane follows the server's keys at a later launch; a kept pick
   // A ceiling the server sets (web_fetch kernel) keeps a kept auto Firecrawl from the run, as it keeps Parallel.
   const ceiled = claimPlane({ web_fetch: "firecrawl", auto: ["web_fetch"] }, { FIRECRAWL_API_KEY: FIRECRAWL_KEY }, { tools: ["web_fetch"] }, { web_fetch: { provider: "kernel" } });
   assert.deepEqual(ceiled, { web_fetch: "kernel" }, "past the ceiling: the direct fetch, no auto chain");
+});
+
+test("capabilities' held names the holds on the chain the server's choice asks: keyless on auto with no Firecrawl key, none on auto with it or on a pick of Parallel", () => {
+  const now = Date.now();
+  noteHold({ provider: "firecrawl-keyless", tool: "search", kind: "rate", until: now + 60_000 }, now);
+  const view = (provider, resolved) => ({ name: "web_search", provider, resolves: { pi: resolved, codex: resolved } });
+  const heldOn = (tool) => (withHeld([tool], now)[0].held ?? []).map((one) => one.provider);
+  assert.deepEqual(heldOn(view("auto", "parallel")), ["firecrawl-keyless"], "auto on Parallel's key alone: keyless is behind it, so its hold shows");
+  assert.deepEqual(heldOn(view("auto", "firecrawl-keyless")), ["firecrawl-keyless"], "auto on no key: keyless first");
+  assert.deepEqual(heldOn(view("auto", "firecrawl")), [], "auto on Firecrawl's key: keyless is never asked, so its hold does not show");
+  assert.deepEqual(heldOn(view("parallel", "parallel")), [], "a pick of Parallel: Parallel alone");
 });

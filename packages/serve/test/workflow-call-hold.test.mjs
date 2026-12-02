@@ -2,8 +2,10 @@
 // its effect, before it runs,
 // taken over by the effect's paid request (heldBooking, reservedBooking), and given back when nothing took it. A hold given
 // back is settled marked so (RunTools.settle's givenBack): its record is never a $0 charge or an unpriced one, so the run's
-// timeline shows no row for it. A request charged by anyone but whom the hold was taken for is refused unsent: it would
-// book under the wrong name.
+// timeline shows no row for it. The hold's provider's requests share it (a Firecrawl search's queries), settled once at
+// what they charged together. A request another provider charges (auto's chain's next) books on the run's ledger as a
+// record of its own, under its own name, the hold given back first when nothing was sent under it; one naming no one
+// under a hold that names its provider is refused unsent, as it would book under the wrong name.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -57,16 +59,56 @@ test("a hold its effect's paid request took is settled at what it charged, never
   assert.deepEqual(log.map(([op, , ...rest]) => [op, ...rest]), [["admit", "parallel"], ["settle", 0, false]], JSON.stringify(log));
 });
 
-test("a paid request charged by another than whom the hold was taken for is refused unsent, in words", async () => {
+test("a request another provider charges (auto's chain's next) books on the run's ledger under its own name, the hold nothing was sent under given back first", async () => {
+  const { log, call } = fixture({ chargedBy: "firecrawl" });
+  await call(async () => {
+    const held = heldBooking();
+    await held.paid.admit({ id: "inner", name: "Parallel's search", holdUsd: 0.005, basis: "list", call: held.call, chargedBy: "parallel" });
+    await held.paid.settle("inner", 0.005);
+    return "Firecrawl held, Parallel answered";
+  });
+  assert.deepEqual(log.map(([op, id, ...rest]) => [op, id === "inner" ? "inner" : "hold", ...rest]), [["admit", "hold", "firecrawl"], ["settle", "hold", 0, true], ["admit", "inner", "parallel"], ["settle", "inner", 0.005, false]], JSON.stringify(log));
+});
+
+test("after the hold's own request went, the chain's next books beside it: the hold settled at what its request charged, the next at its own", async () => {
+  const { log, call } = fixture({ chargedBy: "firecrawl" });
+  await call(async () => {
+    const held = heldBooking();
+    await held.paid.admit({ id: "first", name: "Firecrawl's search", holdUsd: 0.005, basis: "list", call: held.call, chargedBy: "firecrawl" });
+    await held.paid.settle("first", 0);
+    await held.paid.admit({ id: "next", name: "Parallel's search", holdUsd: 0.005, basis: "list", call: held.call, chargedBy: "parallel" });
+    await held.paid.settle("next", 0.005);
+    return "Firecrawl failed unbilled, Parallel answered";
+  });
+  assert.deepEqual(log.map(([op, id, ...rest]) => [op, id === "next" ? "next" : "hold", ...rest]), [["admit", "hold", "firecrawl"], ["admit", "next", "parallel"], ["settle", "next", 0.005, false], ["settle", "hold", 0, false]], JSON.stringify(log));
+});
+
+test("a paid request naming no one under a hold taken for its provider is refused unsent, in words", async () => {
   const { call } = fixture();
   let refused;
   await call(async () => {
     const held = heldBooking();
-    refused = await held.paid.admit({ id: "inner", name: "Exa's search", holdUsd: 0.001, basis: "list", call: held.call, chargedBy: "exa" }).then(() => undefined, (error) => error);
+    refused = await held.paid.admit({ id: "inner", name: "A search", holdUsd: 0.001, basis: "list", call: held.call }).then(() => undefined, (error) => error);
     return "not sent";
   });
   assert.ok(refused, "refused");
-  assert.match(refused.message, /^Not sent: Exa's search is charged by exa, not parallel, whom this call's hold was taken for\.$/);
+  assert.match(refused.message, /^Not sent: A search is charged by no one named, not parallel, whom this call's hold was taken for\.$/);
+});
+
+test("the hold's provider's requests share it, sent at once, and it is settled once at what they charged together; one past what is left is refused unsent", async () => {
+  const { log, call } = fixture();
+  let refused;
+  await call(async () => {
+    const held = heldBooking();
+    const each = { name: "Parallel's search", holdUsd: 0.002, basis: "list", call: held.call, chargedBy: "parallel" };
+    await Promise.all([held.paid.admit({ id: "q1", ...each }), held.paid.admit({ id: "q2", ...each })]);
+    refused = await held.paid.admit({ id: "q3", ...each }).then(() => undefined, (error) => error);
+    await held.paid.settle("q1", 0.002);
+    await held.paid.settle("q2", 0.001);
+    return "two queries searched";
+  });
+  assert.match(refused?.message ?? "", /^Not sent: Parallel's search would cost \$0\.002\d*, above the \$0\.001\d* left of the \$0\.005\d* this call held before it ran\.$/, refused?.message);
+  assert.deepEqual(log.map(([op, , ...rest]) => [op, ...rest]), [["admit", "parallel"], ["settle", 0.003, false]], JSON.stringify(log));
 });
 
 /** The two halves with a stand-in for the driver between them: each call of the outer half is one admission, answered

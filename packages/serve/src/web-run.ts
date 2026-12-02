@@ -95,14 +95,20 @@ export const logReceipt = (receipt: Receipt): void => serverLog(receiptLine(rece
 const FAUX_FAKES: Readonly<Partial<Record<string, string>>> = { "firecrawl-keyless": FAUX_FIRECRAWL_ENV, "exa-keyless": FAUX_EXA_ENV, firecrawl: FAUX_FIRECRAWL_API_ENV };
 
 /** `tools`, GET /capabilities' (cached), each web tool with `held`, read live: the server's holds at `now` on any provider
- *  it asks where it resolves on some harness, or on that provider's key (web-holds.ts). None held, no field. */
-export function withHeld<T extends { name: string; resolves?: Readonly<Record<string, string>> }>(tools: readonly T[], now: number = Date.now()): (T | (T & { held: HeldView[] }))[] {
+ *  its chain asks where it resolves on some harness, or on that provider's key (web-holds.ts). None held, no field. The
+ *  chain is the server's choice's: a pick's own (tool-plane.ts SEARCH_CHAINS), or auto's, whose first provider says which
+ *  keys the server holds: Firecrawl first holds Firecrawl's key, so no keyless provider is asked; Parallel first, none.
+ *  Parallel counts as held behind Firecrawl, since a hold on Parallel is only ever met on Parallel's key. */
+export function withHeld<T extends { name: string; resolves?: Readonly<Record<string, string>>; provider?: string }>(tools: readonly T[], now: number = Date.now()): (T | (T & { held: HeldView[] }))[] {
   return tools.map((tool) => {
     const op = tool.name === "web_search" ? "search" : tool.name === "web_fetch" ? "fetch" : undefined;
     if (!op || !tool.resolves) return tool;
-    // Picked or on auto's chain, with Firecrawl's key or without: every provider a run resolved so may ask.
-    const chains = (resolved: string): readonly string[] => [false, true].flatMap((auto) => [false, true].flatMap((firecrawl) => (op === "search" ? searchChainOf(resolved, auto, { firecrawl, parallel: true }) : fetchChainOf(resolved, auto, { firecrawl, parallel: true }))));
-    const asked = new Set(Object.values(tool.resolves).flatMap(chains));
+    const auto = tool.provider === "auto";
+    const chain = (resolved: string): readonly string[] => {
+      const keys = { firecrawl: resolved === "firecrawl", parallel: true };
+      return op === "search" ? searchChainOf(resolved, auto, keys) : fetchChainOf(resolved, auto, keys);
+    };
+    const asked = new Set(Object.values(tool.resolves).flatMap(chain));
     const held = heldViewOf(op, asked, now);
     return held.length ? { ...tool, held } : tool;
   });
