@@ -168,6 +168,8 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     sealKey: undefined,
     routeOf,
     log: (line) => channel.post("runner", "log", [line]),
+    // What its provider said of the server's own model key: told to its runner, which keeps it (run-child-host.ts keyHeard).
+    keyHeardFor: () => (key, heard) => channel.post("runner", "keyHeard", [key, heard]),
     computerForClaim,
     computerDeps: {} as AdapterSpecDeps["computerDeps"],
     installForClaim: heldInstall as AdapterSpecDeps["installForClaim"],

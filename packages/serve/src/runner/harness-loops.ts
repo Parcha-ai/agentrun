@@ -176,7 +176,7 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // store-secrets.ts), and every one the server keeps is held by the run's one redactor.
     // Its code nodes run in a sandbox of the run's, claimed through the same claim-time computer the agent specs use.
     // The run's trace as the adapter loop's: in a run's own process, posted to its runner (deps.tracing).
-    return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), codeSandbox: { computerForClaim: deps.computerForClaim, computerDeps: deps.computerDeps, store: deps.store } }), deps.tracing ? { tracing: deps.tracing } : {});
+    return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}), codeSandbox: { computerForClaim: deps.computerForClaim, computerDeps: deps.computerDeps, store: deps.store } }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
   // start's), its key from the runner's environment, else the one saved in Settings → Model keys, read at each ask.

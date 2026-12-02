@@ -29,6 +29,7 @@ import { CALL_REFUSED } from "../../timeline/index.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
 import { TOOL_VALUE } from "../../result.js";
 import { type HeldRedact, mustHold } from "../redact.js";
+import type { KeyWatch } from "../../key-refusals.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
 export interface PiRun {
@@ -141,7 +142,7 @@ export interface PiAdapterOptions {
    *  Messages or OpenAI's Responses) at `origin`, its credential, sent as `auth` says (Messages' default x-api-key;
    *  Responses' is always a bearer token). `api` is the one source of the session's wire: its policy, pi-ai's client and
    *  its port all read it. */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void> };
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly watch?: KeyWatch };
   /** The model pi asks for. */
   readonly model: string;
   /** The catalog's entry for the model: whether it reasons, its window and its output ceiling, as pi-ai's model of it. */
@@ -264,6 +265,8 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
     origin: route.provider.origin,
     credential: async () => (await route.provider.credential()) ?? "",
     ...(route.provider.refused ? { credentialRefused: route.provider.refused } : {}),
+    // What its provider says of the server's own key the route sends (model-route.ts watchedRoute): a refusal, a request taken.
+    ...(route.provider.watch ? { providerError: route.provider.watch.providerError, onResponse: route.provider.watch.onResponse } : {}),
     ...(price ? { price: price as never } : {}),
     ...(route.provider.headers ? { headers: route.provider.headers } : {}),
     ...(route.fetch ? { fetch: route.fetch } : {}),

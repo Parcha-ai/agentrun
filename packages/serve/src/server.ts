@@ -146,6 +146,7 @@ import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type LaunchSealed, openRunLaunch, type RunMcpAuth, RUNNER_STALE_MS, type RunRow, sealRunLaunch, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, logged, purgedAgent } from "./agents.js";
+import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow, notAuditableOf } from "./runner/audit.js";
 import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf, shadowRunId } from "./learn/audit.js";
@@ -192,6 +193,7 @@ import { agentCostOverStore, agentLearningOverStore, costStopOverStore, learning
 import { costCsv, learningCostQuery, RUN_PATHS } from "./learning-cost.js";
 import { keyOf, SEAL_KEY_ENV, TOOL_FIELDS } from "./tool-keys.js";
 import { toolKeysOverStore } from "./tool-keys-store.js";
+import { KEY_REFUSALS_KEY, keyRefusalsOf } from "./key-refusals.js";
 import { HarnessKeysOverStore, harnessKeysSavedHere } from "./harness-keys.js";
 import { SIGN_INS_DIR, vendorsOver } from "./sign-ins.js";
 import { signInsOverStore } from "./sign-ins-store.js";
@@ -7088,7 +7090,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, 200, pricesInForce(process.env));
       case "listToolKeys":
         // The offers the server holds, not capabilities': a model key's row names the harnesses its key would run too.
-        return send(res, 200, toolKeys.view(offers));
+        // With what runs last heard each model key's provider say of it (key-refusals.ts), from its one store row.
+        return send(res, 200, toolKeys.view(offers, keyRefusalsOf(await store.settings.get(KEY_REFUSALS_KEY))));
       case "saveToolKey": {
         // Never through `idempotent`: its record keeps the body, and this body is the values. Checked against its
         // provider before it is kept: a key the provider refuses is 422, and nothing is kept.
@@ -7914,7 +7917,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A store still busy past a request's wait, or a write still open at its deadline, is home_busy, whichever read or
       // write met it: the request may be sent again, never a 500 (agents.ts answerOf, as an MCP tool's call answers).
       const known = answerOf(error);
-      if (logged(error)) process.stderr.write(`agentrun-serve: ${(error as Error)?.stack ?? String(error)}\n`);
+      if (logged(error)) {
+        process.stderr.write(`agentrun-serve: ${(error as Error)?.stack ?? String(error)}\n`);
+        // A Sentry issue too, with SENTRY_DSN set (sentry.ts), when its answer is a 5xx: a store past its deadline is
+        // said here but answers home_busy (409, retryable), no issue. Tagged with its route, method and request id.
+        if (known.status >= 500) void captureFault(error, { where: "request", tags: { method: req.method ?? "GET", route: routeTag(req.url ?? "/"), request_id: requestId } });
+      }
       send(res, known.status, known.body(requestId), known.headers);
     };
     let url: URL;

@@ -18,6 +18,7 @@
 import fs from "node:fs";
 import type { LogShipper } from "./otel/logs.js";
 import { logsOn } from "./otel/logs-on.js";
+import { otelEnv } from "./otel/sentry-env.js";
 import { logLine } from "./print.js";
 
 /** The most bytes a fd's queue holds, the write in flight included. */
@@ -218,7 +219,7 @@ let shipping: { ready?: LogShipper; loading: Promise<LogShipper | undefined>; wa
 /** `line` as a log record at `level`, when logs are on: never throws, never waits. */
 function ship(line: string, level: LineLevel, run?: string): void {
   try {
-    if (shipping === undefined) shipping = logsOn(process.env) ? startShipping() : null;
+    if (shipping === undefined) shipping = logsOn(otelEnv(process.env)) ? startShipping() : null;
     if (!shipping) return;
     if (shipping.ready) return shipping.ready.ship(line, level, Date.now(), run);
     if (shipping.waiting.length < SHIP_WAITING) shipping.waiting.push([line, level, Date.now(), run]);
@@ -231,7 +232,7 @@ function ship(line: string, level: LineLevel, run?: string): void {
 function startShipping(): NonNullable<typeof shipping> {
   const state: NonNullable<typeof shipping> = { waiting: [], left: 0, loading: Promise.resolve(undefined) };
   state.loading = import("./otel/logs.js")
-    .then(({ otlpLogs }) => otlpLogs(process.env))
+    .then(({ otlpLogs }) => otlpLogs(otelEnv(process.env)))
     .catch(() => {
       // Its words go to the console, never back through a line here; the module's own error may hold a path, no key.
       console.warn("[otel] logs are off: their module did not load");
