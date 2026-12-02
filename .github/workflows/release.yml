@@ -58,7 +58,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-version.mjs --tag "$RELEASE_TAG"
-      # The push run on main of this exact commit: every check main's ruleset requires concluded success.
+      # The merge queue's run of this exact commit, once main holds it, or else its push run on main: every check main's
+      # ruleset requires concluded success.
       - name: The tagged commit passed CI on main
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,9 +106,9 @@ jobs:
       - name: Install OIDC-capable npm and the repository's pnpm
         run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       - name: The tagged commit passed CI on main
-        # The merge queue ran every suite on this tree and ci.yml ran again on the commit when it reached main. The release
-        # trusts that run's verify gate instead of running the suites a third time; scripts/release-ci-gate.mjs stops the release
-        # unless it passed. The checks below build the archives the release publishes, and still run.
+        # The merge queue ran ci.yml on this exact commit before main moved to it, and ci.yml ran again on its push. The release
+        # trusts the queue's run (or, failing it, the push run) instead of running the suites again; scripts/release-ci-gate.mjs
+        # stops the release unless one passed. The checks below build the archives the release publishes, and still run.
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-ci-gate.mjs
