@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.0-beta.85 (2026-12-02)
+
+- The merge queue builds and verifies the archives of the release its commit will be cut into, and a release whose tree matches publishes those instead of building them again after the merge. <!-- changes/release-prebuilt-archives.md -->
+
+## 0.1.0-beta.84 (2026-12-02)
+
+- A push to `main` that carries a change fragment cuts the next beta itself, with no release pull request. The release commit holds only the version bump and the changelog fold, on the `main` commit the merge queue tested. It reads its versions from the newest release tag. The release gate holds that commit to its parent. <!-- changes/release-cut-off-main.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - `AGENT_MODEL_PI` names pi's own default model, the way `AGENT_MODEL_CODEX` names codex's: a pi agent that names no model runs on it, priced by `AGENT_MODEL_PI_PRICE`, and capabilities list it as pi's `default_model`. claude-agent keeps `AGENT_MODEL` and codex keeps `AGENT_MODEL_CODEX`. Behind a gateway claude-agent runs any id, so setting `AGENT_MODEL` to a pi model would move claude-agent with it; set `AGENT_MODEL_PI` instead. Unset, pi runs on `AGENT_MODEL` as before. `agentrun service install --env` takes both names, and a separate runner is handed them with the server's other model settings. <!-- changes/serve-pi-own-default-model.md -->

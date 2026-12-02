@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.85 (2026-12-02)
+
+- Behind serve's model gateway (`AGENT_MODEL_BASE_URL`), `claude-agent` runs any model the run names as the gateway's, `agent-model/<id>`, not only a Claude one: a GPT or Gemini model, or a namespaced one such as `agent-model/fireworks/kimi-k3`, is sent to the gateway's `/v1/messages` as the gateway's own string, and the gateway translates it. Its tool calls go through unchanged. Its default is still the gateway's Claude model, and outside a gateway it still runs Anthropic's models only, with the same refusal. <!-- changes/claude-agent-gateway-any-model.md -->
+
+## 0.1.0-beta.84 (2026-12-02)
+
+- An apply of a package whose computer is a sandbox shell, but none of whose tools runs in one, now warns under `computer`. Before, a package listing `computer: [shell]` with `tools: [web_search, web_fetch]` applied with no warning, and every run then started a sandbox the agent could not use. The warning names the package's tools and says how to fix it: add `bash` to `tools`, or set `computer` to `[none]`. A package naming no tools gets the shell's own and is not warned, nor is one on Archil's serverless exec, which starts nothing until a command asks. <!-- changes/warn-idle-shell.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - `AGENT_MODEL_PI` names pi's own default model, the way `AGENT_MODEL_CODEX` names codex's: a pi agent that names no model runs on it, priced by `AGENT_MODEL_PI_PRICE`, and capabilities list it as pi's `default_model`. claude-agent keeps `AGENT_MODEL` and codex keeps `AGENT_MODEL_CODEX`. Behind a gateway claude-agent runs any id, so setting `AGENT_MODEL` to a pi model would move claude-agent with it; set `AGENT_MODEL_PI` instead. Unset, pi runs on `AGENT_MODEL` as before. `agentrun service install --env` takes both names, and a separate runner is handed them with the server's other model settings. <!-- changes/serve-pi-own-default-model.md -->
