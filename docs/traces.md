@@ -55,6 +55,20 @@ Two attributes Sentry reads are filled in by Sentry rather than sent:
 
 Reasoning tokens are not on chat spans yet.
 
+### Logs
+
+The same two variables send the server's and the runner's log lines to Sentry's **Logs** too ([Sentry: OTLP
+logs][sentry-otlp-logs]): the exporter adds `/v1/logs` to the combined endpoint. Sentry's page names the logs-only
+variables, and those work as written: `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (the one ending in
+`/integration/otlp/v1/logs`) and `OTEL_EXPORTER_OTLP_LOGS_HEADERS`. Each line is one log, its fields searchable as
+`agentrun.run`, `agentrun.agent`, `agentrun.status` and so on, and a run's lines show in its trace. Set
+`OTEL_LOGS_EXPORTER=none` to send traces alone. What a record holds is in
+[AgentRun Server](../packages/serve/README.md#logs-over-otlp).
+
+The service is `resource.service.name` in Sentry (`agentrun` unless `OTEL_SERVICE_NAME` says otherwise), and the
+environment is `deployment.environment.name` from `OTEL_RESOURCE_ATTRIBUTES`: set it to the environment your other
+projects' alerts read (`OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production`).
+
 ## Any other backend, through a Collector
 
 Point the server at an [OpenTelemetry Collector][collector] and let the Collector forward to your backend. A minimal
@@ -103,6 +117,7 @@ https://collector.example:4318`). The server and its runs carry on. Put the cred
 [genai-agent]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-agent-spans.md#L213-L272
 [otlp-env]: https://github.com/open-telemetry/opentelemetry-specification/blob/v1.62.0/specification/protocol/exporter.md
 [sentry-otlp]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/concepts/otlp/direct/traces.mdx
+[sentry-otlp-logs]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/concepts/otlp/direct/logs.mdx
 [sentry-agents]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/product/agents/index.mdx
 [sentry-costs]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/product/agents/costs.mdx
 [sentry-collector]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/concepts/otlp/forwarding/pipelines/collector.mdx

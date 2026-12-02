@@ -139,7 +139,13 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { sayLoginRunner } = await import("../claude-login-token.js");
   sayLoginRunner(dataDir, name, isolation?.kind === "uid" ? "uid" : "process");
   const said = (event: RunnerEvent) => {
-    for (const { line, error } of besideLines(name, event, { metricLine, troubleLine, runLine })) (onLine ?? (error ? errLine : outLine))(line);
+    // Each a log record too (line-out.ts): an error at `error`, a lost claim or a refusal at `warn`.
+    const trouble = troubleLine(name, event);
+    for (const { line, error } of besideLines(name, event, { metricLine, troubleLine, runLine })) {
+      if (onLine) onLine(line);
+      else if (error) errLine(line, "error");
+      else outLine(line, line === trouble ? "warn" : "info");
+    }
     // The server's anonymous counts (telemetry.ts) hear a run's end: its state alone, never which run or agent.
     if (event.type === "ended") onRunEnded?.(event.status);
   };
@@ -161,7 +167,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // The janitor's sweep is cut and waited for on a bound of its own, beside the runner's close, never before it.
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
-  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ?? outLine)(line) });
+  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line) : outLine(line, null)) });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains
   // the ones out, within the window the close hands, before the store closes: a refresh token OpenAI spent leaves its

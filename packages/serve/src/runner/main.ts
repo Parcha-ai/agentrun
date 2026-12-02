@@ -772,9 +772,10 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       janitor: true,
       onEvent: (event) => {
         // Off the event loop when stdout or stderr is a file (line-out.ts): a disk that stalls never holds its renews.
-        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "");
+        // Each a log record too (line-out.ts): an error at `error`, a refusal and a lost claim at `warn`.
+        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "", event.type === "error" ? "error" : "warn");
         const line = said(runnerOf, event);
-        if (line) outLine(line);
+        if (line) outLine(line, event.type === "claim-lost" ? "warn" : "info");
         // Its metric line beside it (runner-metrics.ts): claims, hand-backs by cause, the drain.
         const metric = metricLine(runnerOf, event);
         if (metric) outLine(metric);
@@ -797,7 +798,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return 0;
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: outLine });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null) });
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.
