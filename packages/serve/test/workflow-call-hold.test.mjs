@@ -13,17 +13,18 @@ const { holdAtEffects, heldBooking, releaseCallHold } = await import("../dist/ru
 const { CapRefused } = await import("@parcha/agentrun-kernel/kernel/cap");
 
 /** A cap whose effect wrapper passes through, and a ledger that records each admit and settle. */
-function fixture({ chargedBy = "parallel" } = {}) {
+function fixture({ chargedBy = "parallel", hold = { usd: 0.005, name: "Parallel's search", basis: "Parallel's list price" }, fitUsd } = {}) {
   const log = [];
   const paid = {
-    admit: async (request) => (log.push(["admit", request.id, request.chargedBy ?? null]), { id: request.id, heldUsd: request.holdUsd, stoppedUsd: () => request.holdUsd }),
+    // `fitUsd`: what a cap with less left than a request's price holds for one with a `least` (runner-ledger's answer).
+    admit: async (request) => (log.push(["admit", request.id, request.chargedBy ?? null]), { id: request.id, heldUsd: request.holdUsd, stoppedUsd: () => request.holdUsd, ...(request.least && fitUsd !== undefined ? { fitUsd } : {}) }),
     settle: async (id, usd, options) => (log.push(["settle", id, usd, options?.givenBack === true]), usd),
     spentUsd: () => 0,
     heldUsd: () => 0,
   };
   const cap = holdAtEffects({ effect: (fn) => fn }, {
     paid: () => paid,
-    holdOf: () => ({ usd: 0.005, name: "Parallel's search", basis: "Parallel's list price", ...(chargedBy ? { chargedBy } : {}) }),
+    holdOf: () => ({ ...hold, ...(chargedBy ? { chargedBy } : {}) }),
     park: () => { throw new Error("no park here"); },
     flush: async () => {},
   });
@@ -70,7 +71,7 @@ test("a request another provider charges (auto's chain's next) books on the run'
   assert.deepEqual(log.map(([op, id, ...rest]) => [op, id === "inner" ? "inner" : "hold", ...rest]), [["admit", "hold", "firecrawl"], ["settle", "hold", 0, true], ["admit", "inner", "parallel"], ["settle", "inner", 0.005, false]], JSON.stringify(log));
 });
 
-test("after the hold's own request went, the chain's next books beside it: the hold settled at what its request charged, the next at its own", async () => {
+test("after the hold's own request went, the chain's next books on its own: the hold settled first at what its request charged (a $0 failure holds nothing more), the next at its own", async () => {
   const { log, call } = fixture({ chargedBy: "firecrawl" });
   await call(async () => {
     const held = heldBooking();
@@ -80,7 +81,7 @@ test("after the hold's own request went, the chain's next books beside it: the h
     await held.paid.settle("next", 0.005);
     return "Firecrawl failed unbilled, Parallel answered";
   });
-  assert.deepEqual(log.map(([op, id, ...rest]) => [op, id === "next" ? "next" : "hold", ...rest]), [["admit", "hold", "firecrawl"], ["admit", "next", "parallel"], ["settle", "next", 0.005, false], ["settle", "hold", 0, false]], JSON.stringify(log));
+  assert.deepEqual(log.map(([op, id, ...rest]) => [op, id === "next" ? "next" : "hold", ...rest]), [["admit", "hold", "firecrawl"], ["settle", "hold", 0, false], ["admit", "next", "parallel"], ["settle", "next", 0.005, false]], JSON.stringify(log));
 });
 
 test("a paid request naming no one under a hold taken for its provider is refused unsent, in words", async () => {
@@ -109,6 +110,24 @@ test("the hold's provider's requests share it, sent at once, and it is settled o
   });
   assert.match(refused?.message ?? "", /^Not sent: Parallel's search would cost \$0\.002\d*, above the \$0\.001\d* left of the \$0\.005\d* this call held before it ran\.$/, refused?.message);
   assert.deepEqual(log.map(([op, , ...rest]) => [op, ...rest]), [["admit", "parallel"], ["settle", 0.003, false]], JSON.stringify(log));
+});
+
+test("a hold with a least the cap held less for: a request with a least is sent for what the hold has, one without is refused unsent", async () => {
+  const scrape = { usd: 0.198, name: "Firecrawl's scrape", basis: "200 PDF pages", least: { usd: 0.00099, basis: "one page" } };
+  const { log, call } = fixture({ chargedBy: "firecrawl", hold: scrape, fitUsd: 0.01 });
+  let refused;
+  let answered;
+  await call(async () => {
+    const held = heldBooking();
+    const { least: _least, ...priced } = scrape;
+    refused = await held.paid.admit({ id: "whole", ...priced, holdUsd: scrape.usd, call: held.call, chargedBy: "firecrawl" }).then(() => undefined, (error) => error);
+    answered = await held.paid.admit({ id: "fitted", ...scrape, holdUsd: scrape.usd, call: held.call, chargedBy: "firecrawl" });
+    await held.paid.settle("fitted", 0.00099);
+    return "read one page";
+  });
+  assert.match(refused?.message ?? "", /^Not sent: Firecrawl's scrape would cost \$0\.198\d*, above the \$0\.01\d* this call held before it ran\.$/, refused?.message);
+  assert.deepEqual(answered, { fitUsd: 0.01 }, "sent for what the hold has");
+  assert.deepEqual(log.map(([op, , ...rest]) => [op, ...rest]), [["admit", "firecrawl"], ["settle", 0.00099, false]], JSON.stringify(log));
 });
 
 /** The two halves with a stand-in for the driver between them: each call of the outer half is one admission, answered

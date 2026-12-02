@@ -22,7 +22,7 @@ const { TOOL_SETTINGS_KEY } = await import("../dist/tool-plane.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { FIRECRAWL_CREDIT_USD, parallelSearchFee } = await import("@parcha/agentrun-web");
 const { FAUX_FIRECRAWL_API_ENV } = await import("../dist/web-run.js");
-const { FIRECRAWL_HITS, firecrawlResults, keyedServer, refused } = await import("../../web/test/fixtures/fake-keyed.mjs");
+const { FIRECRAWL_HITS, firecrawlResults, keyedServer, ok, refused } = await import("../../web/test/fixtures/fake-keyed.mjs");
 const { FAUX_PARALLEL_ENV } = await import("../dist/decisions.js");
 const { FAUX_ENV } = await import("../dist/model.js");
 const { paidRequestsOf } = await import("./fixtures/paid-requests.mjs");
@@ -289,6 +289,42 @@ test("a web_search call node whose Firecrawl fails goes on to Parallel, booked a
   const paid = await row.paidRequests();
   assert.deepEqual([...new Set(paid.map((request) => request.charged_by))].sort(), ["firecrawl", "parallel"], `each under its own name: ${JSON.stringify(paid)}`);
   assert.ok(row.costUsd >= parallelSearchFee(3).usd - 1e-9, `Parallel's search booked: ${row.costUsd}`);
+});
+
+test("a web_search call node whose Firecrawl is refused unbilled goes on to Parallel within what is left: the hold is settled at its $0 before Parallel is judged", async (t) => {
+  globalThis.fauxParallelSearches = 0;
+  const firecrawl = await keyedServer(t, (path) => (path === "/v2/search" ? refused(402) : undefined));
+  // Firecrawl's hold (one query's 2 credits, $0.00198) and Parallel's fee ($0.001) together are over the $0.002 cap;
+  // Parallel's fee alone is not.
+  const row = await runOn(t, {
+    workflow: searchCall({ query: "widgets", n: 3 }), tools: ["web_search"], fetch: wordsOrigin([]).fetch, capUsd: 0.002,
+    plane: FIRECRAWL_AUTO, env: firecrawlEnv(firecrawl, true),
+  });
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary, why: whyIn(await row.journalText()) }));
+  assert.equal(firecrawl.calls("/v2/search"), 1, "Firecrawl asked once");
+  assert.equal(globalThis.fauxParallelSearches, 1, "then Parallel, once");
+  assert.equal(eight(row.costUsd), eight(parallelSearchFee(3).usd), `Parallel's fee alone, Firecrawl's 402 at $0: ${row.costUsd}`);
+});
+
+/** One web_fetch call node reading `url`. */
+const fetchCall = (url) => ({ ...searchCall({}), name: "read", root: { node: "call", label: "read-0", via: "tool", tool: "web_fetch", args: { url }, out: "Any", as: "found", deadline_s: 120 } });
+const PAGE_URL = "http://public.example/";
+/** The fetch's guard and network under --faux: a fake that resolves public.example to a public address. */
+const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
+
+test("a web_fetch call node on auto's Firecrawl with less left than a scrape's most: held at what is left, its PDF pages capped to fit, never parked", async (t) => {
+  const firecrawl = await keyedServer(t, (path) => (path === "/v2/scrape" ? ok({ success: true, data: { markdown: "# Widgets\n\nRead by keyed Firecrawl.", metadata: { title: "Widgets", sourceURL: PAGE_URL, url: PAGE_URL, statusCode: 200, creditsUsed: 1 } } }) : undefined));
+  // A scrape's most is its PDF pages' (200 by default, $0.198); the cap's $0.01 buys 10.
+  const row = await runOn(t, {
+    workflow: fetchCall(PAGE_URL), tools: ["web_fetch"], fetch: wordsOrigin([]).fetch, capUsd: 0.01,
+    plane: { web_fetch: "firecrawl", auto: ["web_fetch"] }, env: { ...firecrawlEnv(firecrawl), AGENTRUN_SERVE_FAUX_WEB: FAUX_WEB },
+  });
+  assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary, why: whyIn(await row.journalText()) }));
+  const sent = firecrawl.got.filter((one) => one.path === "/v2/scrape");
+  assert.equal(sent.length, 1, "scraped once");
+  const pages = sent[0].body.parsers?.find((parser) => parser.type === "pdf")?.maxPages;
+  assert.ok(Number.isInteger(pages) && pages >= 1 && pages * FIRECRAWL_CREDIT_USD <= 0.01 + 1e-12, `its PDF pages capped to what the cap has left: ${pages}`);
+  assert.equal(eight(row.costUsd), eight(FIRECRAWL_CREDIT_USD), `booked at the 1 credit reported: ${row.costUsd}`);
 });
 
 test("past the cap, an llm call node's hold is refused: its effect ends held with nothing sent, the run parks, and a raise sends the call once", async (t) => {

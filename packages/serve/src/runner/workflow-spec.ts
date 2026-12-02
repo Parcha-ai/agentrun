@@ -655,7 +655,9 @@ function identityWorkflowCap(): WorkflowCap {
  *  system plus LLM_FRAMING_BYTES for the request's own framing, and the output it asks for, else its model's most);
  *  nothing for a call that pays no one (pdf_pages, a search the plane sends elsewhere). `pricing` and `bound` for `llm`:
  *  what its answer's own usage is priced at after (the net, holdAtEffects). */
-export type CallHold = { readonly usd: number; readonly name: string; readonly basis: string; readonly chargedBy?: string; readonly llm?: { readonly price: CapModel["price"] } };
+/** `least`: the least its request can be sent at (Fee.least: a Firecrawl scrape with its PDF pages capped), so a cap that
+ *  does not hold `usd` but holds that holds what it has left, and the request is sent for that (reservedBooking). */
+export type CallHold = { readonly usd: number; readonly name: string; readonly basis: string; readonly chargedBy?: string; readonly least?: { readonly usd: number; readonly basis: string }; readonly llm?: { readonly price: CapModel["price"] } };
 /** The request's own framing beside its prompt and system (its JSON, the model, its limits), in bytes: a bound. */
 export const LLM_FRAMING_BYTES = 2_048;
 /** The output an `llm` call that names none is sent asking for at most (port-models.ts sessionModel's maxTokens). */
@@ -679,7 +681,7 @@ export function callHoldOf(tool: string, input: Record<string, unknown>, env: No
     const fee = provider === "parallel" ? (tool === "web_search" ? parallelSearchFee(searchArgs(input).n) : parallelExtractFee(1)) : provider === "firecrawl" ? firecrawlHoldOf(tool, input) : undefined;
     if (!fee) return NO_HOLD(tool);
     // Who charges for it (main's charge row's charged_by), as paidRequest names it: the hold is the record its request books under.
-    return { usd: fee.usd, name: fee.name, basis: fee.basis, chargedBy: fee.by };
+    return { usd: fee.usd, name: fee.name, basis: fee.basis, chargedBy: fee.by, ...(fee.least ? { least: fee.least } : {}) };
   }
   if (tool === "llm") {
     const model = modelOfTier(typeof input.tier === "string" ? input.tier : undefined);
@@ -701,6 +703,8 @@ type Reservation = {
   readonly call: string;
   readonly hold: CallHold;
   readonly paid: RunTools;
+  /** What the run's ledger held for it: the hold's `usd`, or less for a hold with a `least` (the cap's fitUsd). */
+  readonly heldUsd: number;
   taken: boolean;
   settled: boolean;
   /** What the requests it took held, together (a Firecrawl search's queries, sent at once, share the one hold). */
@@ -727,12 +731,14 @@ const giveBack = async (held: Reservation): Promise<void> => {
 /** The run's one ledger as a call node's paid request books on it (Ledger.paid) under its call's reservation:
  *   - a request the hold's provider charges is admitted on the hold taken before the call (never a second hold), its
  *     requests together within it (a Firecrawl search sends one per query, at once), and the hold is settled at what
- *     they charged together once the call ends (holdAtEffects). One that would take the requests past the hold is
- *     refused unsent (the net: a provider pricing above its own bound), in the cap's words; the call fails with it.
+ *     they charged together once the call ends (holdAtEffects). One with a `least` (a Firecrawl scrape) that the hold's
+ *     rest buys only at that least is sent for the rest (its answer's fitUsd), as the run's ledger sends it. One that
+ *     would take the requests past the hold is refused unsent (the net: a provider pricing above its own bound), in the
+ *     cap's words; the call fails with it.
  *   - a request another provider charges, where the hold names its provider: an auto chain's next (Firecrawl failed or
  *     was held, so Parallel is asked), booked on the run's ledger as a record of its own, under its own name, the cap
- *     judging it as it does any paid request; a refusal there fails the call, never parks the run. A hold nothing was
- *     sent under is given back first.
+ *     judging it as it does any paid request; a refusal there fails the call, never parks the run. The hold is settled
+ *     first: given back when nothing was sent under it, else at what its requests charged.
  *   - any other (a request naming no one, or one under a hold that names no one, an `llm` call's) is refused unsent: it
  *     would book under the wrong name. */
 function reservedBooking(held: Reservation): PaidBooking {
@@ -741,21 +747,27 @@ function reservedBooking(held: Reservation): PaidBooking {
       const by = request.chargedBy ?? undefined;
       const holds = held.hold.chargedBy ?? undefined;
       if (holds !== undefined && by !== undefined && by !== holds) {
+        // Its hold settled first, at what the requests under it charged (a Firecrawl failure at $0 holds nothing more),
+        // so the next is judged on what the run has left after them, never beside a hold no request still uses.
         if (!held.taken) await giveBack(held);
+        else await settleReservation(held, chargedUnder(held));
         held.own.add(request.id);
         return held.paid.admit({ ...request, call: held.call });
       }
       if (by !== holds) {
         throw new CapRefused(`Not sent: ${request.name} is charged by ${request.chargedBy ?? "no one named"}, not ${held.hold.chargedBy ?? "no one named"}, whom this call's hold was taken for.`, { forGood: true, spentUsd: null });
       }
-      if (held.settled || held.takenUsd + request.holdUsd > held.hold.usd + 1e-12) {
-        const left = held.settled ? 0 : held.hold.usd - held.takenUsd;
-        throw new CapRefused(`Not sent: ${request.name} would cost ${money(request.holdUsd)}, above the ${held.taken ? `${money(left)} left of the ` : ""}${money(held.hold.usd)} this call held before it ran.`, { forGood: true, spentUsd: null });
+      const left = held.settled ? 0 : held.heldUsd - held.takenUsd;
+      // A request with a `least` that the hold's rest does not buy at its price but buys at that least: sent for the rest.
+      const fit = request.holdUsd > left + 1e-12 && request.least && request.least.usd <= left + 1e-12 ? left : undefined;
+      if (fit === undefined && request.holdUsd > left + 1e-12) {
+        throw new CapRefused(`Not sent: ${request.name} would cost ${money(request.holdUsd)}, above the ${held.taken ? `${money(left)} left of the ` : ""}${money(held.heldUsd)} this call held before it ran.`, { forGood: true, spentUsd: null });
       }
+      const takes = fit ?? request.holdUsd;
       held.taken = true;
-      held.takenUsd += request.holdUsd;
-      held.requests.set(request.id, { heldUsd: request.holdUsd });
-      return undefined;
+      held.takenUsd += takes;
+      held.requests.set(request.id, { heldUsd: takes });
+      return fit === undefined ? undefined : { fitUsd: fit };
     },
     settle: async (id, usd, options) => {
       if (held.own.has(id)) return held.paid.settle(id, usd, options);
@@ -841,8 +853,12 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
         const call = `${params.node.label}@${params.executionPath ?? ""}`;
         // Keyed by the effect the driver admitted, so a later claim never writes a second hold under the same id.
         const id = `${call}#${params.effect?.id ?? `hold${(seq += 1)}`}`;
+        let heldUsd = hold.usd;
         try {
-          await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}) });
+          const admitted = await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}), ...(hold.least ? { least: hold.least } : {}) });
+          // A hold with a `least` the cap held less for (what it had left): the call's requests are sent within that.
+          const fit = (admitted as { fitUsd?: unknown } | undefined)?.fitUsd;
+          if (hold.least && typeof fit === "number" && Number.isFinite(fit) && fit >= hold.least.usd - 1e-12) heldUsd = Math.min(fit, hold.usd);
         } catch (error) {
           if (error instanceof CapRefused && !error.forGood) {
             // Held, nothing sent: an outcome a continuation never answers a call from (`ok: false`, a returned failure).
@@ -852,7 +868,7 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
           }
           return failed(params.node.label, (error as Error)?.message ?? String(error));
         }
-        const held: Reservation = { id, call, hold, paid, taken: false, settled: false, takenUsd: 0, requests: new Map(), own: new Set() };
+        const held: Reservation = { id, call, hold, paid, heldUsd, taken: false, settled: false, takenUsd: 0, requests: new Map(), own: new Set() };
         try {
           const value = await reservations.run(held, () => inner(params));
           // The net: an `llm` answer priced at its own usage above what was held for it.
