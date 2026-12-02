@@ -72,6 +72,11 @@ test("a server alone traces each API request it answers: one server span per req
   assert.equal((await server.api("GET", "/runs/run-boom")).status, 500);
   assert.equal((await server.api("GET", "/health")).status, 200);
   assert.equal((await server.api("GET", "/live")).status, 200);
+  // The MCP endpoint, answered before the route table: its span too, by its documented operation.
+  assert.equal((await server.api("POST", "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }, { accept: "application/json, text/event-stream" })).status, 200);
+  const mcp = await until(() => sentry.spans().find((span) => span.name === "POST /v2/mcp"), "the MCP call's span", 30_000);
+  assert.equal(mcp.attrs["agentrun.operation"], "callMcp");
+  assert.equal(mcp.attrs["http.route"], "/v2/mcp");
   const runs = await until(() => {
     const found = sentry.spans().filter((span) => span.attrs["http.route"] === "/v2/runs/{run_id}");
     return found.length >= 2 ? found : undefined;
@@ -99,6 +104,42 @@ test("a server alone traces each API request it answers: one server span per req
   assert.equal(missing.attrs["error.type"], undefined, "a 4xx is no error of the server's");
   assert.notEqual(missing.status?.code, ERROR);
   assert.ok(Number(failed.endTimeUnixNano) >= Number(failed.startTimeUnixNano));
+});
+
+test("the owner's session read and a share host's API, answered before the route table, trace too; the share host's probe and pages make none", { timeout: 90_000 }, async (t) => {
+  const sentry = await collector(t);
+  withEnv(t, { SENTRY_DSN: sentry.dsn, OTEL_SERVICE_NAME: "agentrun-server" }, OTEL_NAMES);
+  const call = (port, path, { method = "GET", token, body } = {}) =>
+    fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }).then(async (res) => (await res.arrayBuffer(), res.status));
+  const named = (name) => sentry.spans().find((span) => span.name === name);
+
+  // With accounts on, GET /v2/auth/session is the owner's route (pre-routes.ts), not the route table's.
+  const accounts = await serve(t, { runner: false, accounts: true, openSetup: true });
+  const session = await until(async () => {
+    assert.equal(await call(accounts.port, "/v2/auth/session"), 200);
+    return named("GET /v2/auth/session");
+  }, "the session read's span", 30_000);
+  assert.equal(session.attrs["agentrun.operation"], "getAuthSession");
+  assert.equal(session.attrs["http.route"], "/v2/auth/session");
+
+  // A share host answers everything before the route table: its API by its own four routes (share-host.ts).
+  const alice = { id: "alice", token: ["share", "spans", "alice", "0123456789abcdef"].join("-") };
+  const host = await serve(t, { runner: false, shareHost: true, tokens: [alice], publicUrl: "https://share.example.test" });
+  const share = "abcdefghijklmnopqrstuvwxyz";
+  assert.equal(await call(host.port, "/r/v2/health"), 200);
+  assert.notEqual(await call(host.port, `/r/${share}`), 500);
+  assert.equal(await call(host.port, "/r/v2/shares", { method: "POST", body: {} }), 401);
+  assert.equal(await call(host.port, "/r/v2/shares", { token: alice.token }), 200);
+  assert.equal(await call(host.port, `/r/v2/shares/${share}`, { method: "DELETE", token: alice.token }), 404);
+  const listed = await until(() => named("GET /r/v2/shares"), "the share list's span", 30_000);
+  assert.equal(listed.attrs["agentrun.operation"], "listShares");
+  assert.equal(listed.attrs["http.route"], "/r/v2/shares");
+  assert.equal(named("POST /r/v2/shares")?.attrs["http.response.status_code"], 401);
+  assert.equal(named("DELETE /r/v2/shares/{id}")?.attrs["agentrun.operation"], "deleteShare");
+  const all = sentry.spans();
+  assert.ok(!all.some((span) => span.attrs["agentrun.operation"] === "getShareHealth"), "no span for the share host's probe");
+  assert.ok(!JSON.stringify(all).includes(share), "no share id in any span");
+  assert.deepEqual(all.filter((span) => span.name.includes(" /r/")).map((span) => span.name).sort(), ["DELETE /r/v2/shares/{id}", "GET /r/v2/shares", "POST /r/v2/shares"]);
 });
 
 test("with tracing off (no endpoint, no DSN, or the SDK disabled) there are no request spans", async () => {
