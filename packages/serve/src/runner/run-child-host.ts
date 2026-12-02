@@ -1115,6 +1115,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
           ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
           ...(typeof ask.onComputerNote === "function" ? { onComputerNote: ask.onComputerNote } : {}),
+          ...(typeof ask.onMade === "function" ? { onMade: async (kind: string) => void (await ask.onMade!(String(kind))) } : {}),
+          ...(ask.startNow === true ? { startNow: true as const } : {}),
         } as never,
       );
       // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then

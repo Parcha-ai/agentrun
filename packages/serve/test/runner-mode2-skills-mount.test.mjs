@@ -4,7 +4,8 @@
 // The run's Workspace at the claim writes over that file API, so a lay after the mount is refused, the Workspace retries
 // the 409 for its queue time, and the run fails ("mkdir .agents/skills: ... 409"). Both spec builders, pi's
 // (adapterRunSpecFromLaunch) and the CLI harnesses' (cliRunSpecFromLaunch), are built here over the Archil fake, whose
-// `delegate` stands in for the mount's delegation, taken by the run's computerForClaim and let go at its release:
+// `delegate` stands in for the mount's delegation, taken by the run's sandbox (made at its first tool call that uses it)
+// and let go at its release:
 //   - the claim lays the revision's skills, and the build writes nothing the delegation refuses;
 //   - a second claim (epoch 2) of the same run, its folder already holding the skills (one edited by the run since),
 //     writes back the edited file alone, before the new mount takes the delegation, and the folder is the revision's.
@@ -19,13 +20,15 @@ import { test } from "node:test";
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
-const { KEY, mode2Run, putsOf, SKILL, SKILL_KEY } = await import("./fixtures/mode2-mounted-run.mjs");
+const { firstToolCall, KEY, mode2Run, putsOf, SKILL, SKILL_KEY } = await import("./fixtures/mode2-mounted-run.mjs");
 
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
   test(`${name} in Mode 2: a revision's skills are laid on the disk before the computer's mount takes the write delegation`, async (t) => {
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk });
-    await run.claimNext(build);
+    const { spec } = await run.claimNext(build);
+    assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await firstToolCall(spec);
     assert.deepEqual(disk.refusedByDelegation, [], "no write to the run's folder was refused by the mount's delegation");
     assert.equal(Buffer.from(disk.files.get(SKILL_KEY) ?? []).toString("utf8"), SKILL, "the skill is on the disk");
     assert.equal(run.mounts.length, 1, "the computer mounted the run's folder once");
@@ -40,6 +43,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     // as a runner that lets a claim go does.
     const first = await run.claimNext(build, { leaseMs: 1 });
     assert.equal(first.claim.epoch, 1);
+    await firstToolCall(first.spec);
     const firstPuts = putsOf(disk, `${KEY}/.agents/skills`).length;
     assert.ok(firstPuts > 0, "the first claim laid the skill");
     // The run's computer's edit of its skill, which the next claim writes back to the revision's.
@@ -48,6 +52,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     await new Promise((resolve) => setTimeout(resolve, 20));
     const second = await run.claimNext(build);
     assert.equal(second.claim.epoch, 2, "the run is claimed again, at epoch 2");
+    await firstToolCall(second.spec);
     assert.equal(run.mounts.length, 2, "each claim's computer mounted the run's folder");
     assert.deepEqual(disk.refusedByDelegation, [], "no write to the run's folder was refused by a mount's delegation");
     const puts = putsOf(disk, `${KEY}/.agents/skills`);
@@ -60,6 +65,7 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk, learns: true });
     const { spec } = await run.claimNext(build);
+    await firstToolCall(spec);
     assert.deepEqual(disk.refusedByDelegation, [], "no write to the run's folder was refused by the mount's delegation");
     assert.deepEqual(spec.learningLaid, { workflows: [] }, "the spec says what the claim handed the run: no learned workflow");
     assert.deepEqual(putsOf(disk, `${KEY}/.learning`), [], "nothing of the seed is put in the run's folder");
