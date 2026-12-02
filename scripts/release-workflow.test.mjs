@@ -157,7 +157,21 @@ test('the server image is built natively per architecture from the start, pushed
   assert.equal(fetched.with['merge-multiple'], true);
   const tag = release.steps.find(step => /imagetools create/.test(step.run ?? ''));
   assert.match(tag.run, /\[ "\$#" -eq 2 \] \|\|/, 'exactly the two architectures');
-  assert.match(tag.run, /--tag "\$IMAGE:\$RELEASE_TAG" --tag "\$IMAGE:beta"/, 'the release tag and beta, as before');
+  assert.match(tag.run, /docker buildx imagetools create --tag "\$IMAGE:\$RELEASE_TAG" "\$\{beta\[@\]\}" "\$\{refs\[@\]\}"/, 'the release tag always');
+  assert.match(tag.run, /if \[ "\$MOVE_BETA" = true \]; then beta=\(--tag "\$IMAGE:beta"\); else /, 'beta only when it moves forward');
+  assert.match(tag.run, /^\s*beta=\(\)$/m, 'no beta tag unless it moves');
+  assert.equal(tag.env.MOVE_BETA, '${{ steps.beta.outputs.move }}');
+  // :beta moves forward only, as npm's latest does: an older release's run that ends late never takes it back.
+  assert.deepEqual(release.concurrency, { group: 'image-beta-release', 'cancel-in-progress': false }, 'each read and move is one step');
+  const steps = release.steps;
+  const tagged = steps.findIndex(step => /^actions\/checkout@/.test(step.uses ?? ''));
+  const beta = steps.findIndex(step => step.id === 'beta');
+  assert.ok(tagged >= 0 && tagged < beta && beta < steps.indexOf(tag), 'read at the tag, before the tag step');
+  assert.equal(steps[tagged].with.ref, '${{ inputs.tag }}');
+  assert.equal(steps[tagged].with['persist-credentials'], false);
+  assert.ok(steps.some(step => step.run === 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'), 'the checkout is the provenance commit');
+  assert.match(steps[beta].run, /picked="\$\(node scripts\/publish-dist-tag\.mjs --package serve --tag latest\)"/, 'npm\'s forward-only rule, for the server');
+  assert.match(steps[beta].run, /if \[ "\$picked" = latest \]; then echo move=true >> "\$GITHUB_OUTPUT"; else echo move=false >> "\$GITHUB_OUTPUT"; fi/);
 });
 
 test('the Helm chart is packaged from Chart.yaml as it stands and pushed once its image is tagged, with this run\'s token; its logged-out read holds nothing', () => {

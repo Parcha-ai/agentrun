@@ -496,14 +496,14 @@ export async function waitForRelease({ repository, token, fetchImpl = fetch, wai
 
 /**
  * The verify job's last step: until every unfinished release run older than `runId` (run ids grow) has finished its uploads, so this
- * run's upload jobs never wait in a concurrency group behind another run's, and they ask for the npm-release approval together. Only
- * the 20 newest runs: the cut tags a release only once every one before it has started uploading. Once `budgetMs` passes it goes on,
+ * run's upload jobs never wait in a concurrency group behind another run's, and they ask for the npm-release approval together. It
+ * reads the runs as the cut does, so an older release re-run is found however many runs are newer. Once `budgetMs` passes it goes on,
  * with a warning: the concurrency groups still let one run upload at a time, and the approval may be asked for more than once.
  */
 export async function waitForUploads({ repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
   return holdWhile({
-    repository, token, fetchImpl, wait, now, budgetMs, log, statuses: [], among: run => Number(run?.id) < Number(runId),
+    repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: run => Number(run?.id) < Number(runId),
     holds: (run, uploads) => UPLOAD_JOBS.some(name => uploads[name] !== 'completed'),
     onBudget: (why, waited) => { log(`::warning::the uploads before this release have not finished after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Going on: each upload job waits for its concurrency group, and the npm-release approval may be asked for again.`); return waited; },
   });

@@ -462,13 +462,13 @@ test('a release that has not started its uploads when the budget runs out fails 
 
 // The verify job's last step: the release's upload jobs start once every older release's have ended, so they find their groups free
 // and ask for one approval together.
-test('the verify job waits until every older release has finished its uploads, reading the newest runs alone', async () => {
+test('the verify job waits until every older release has finished its uploads, reading the runs as the cut does', async () => {
   const older = status => run(92, 'v0.1.0-beta.92', 'in_progress', uploads('completed', { publish: status }));
   const runs = releaseRuns([[run(93, 'v0.1.0-beta.93', 'in_progress', uploads('not listed')), older('in_progress'), ...done(1)], [run(93, 'v0.1.0-beta.93', 'in_progress'), older('completed'), ...done(1)]]);
   const lines = [];
   assert.equal(await waitForUploads({ repository: 'o/r', token: 't', runId: '93', ...runs, log: line => lines.push(line) }), 30_000);
   assert.deepEqual(lines, ['Waiting for the release before this one: v0.1.0-beta.92 (run 92, publish in_progress, pypi completed, box completed).']);
-  assert.deepEqual([...new Set(runs.asked.map(each => each.url).filter(url => !url.includes('/jobs')))], ['https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?per_page=20']);
+  assert.deepEqual([...new Set(runs.asked.map(each => each.url).filter(url => !url.includes('/jobs')))].sort(), ['https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?per_page=20', ...UNFINISHED_RUN_STATUSES.map(status => `https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?status=${status}&per_page=100`)].sort());
   assert.deepEqual([...new Set(jobsAsked(runs))], ['https://api.github.com/repos/o/r/actions/runs/92/jobs?per_page=100'], 'neither its own run nor a newer one');
   assert.ok(runs.asked.every(each => each.auth === 'Bearer t'));
 });
@@ -483,6 +483,14 @@ test('the verify job holds for any older upload job not ended, and never for its
   const newer = releaseRuns([[run(94, 'v0.1.0-beta.94', 'in_progress', uploads('queued')), run(93, 'v0.1.0-beta.93', 'in_progress', uploads('queued'))]]);
   assert.equal(await waitForUploads({ repository: 'o/r', runId: 93, ...newer, log: () => {} }), 0);
   assert.deepEqual(jobsAsked(newer), []);
+});
+
+test('the verify job finds an older release re-run however many runs are newer, and holds for its uploads', async () => {
+  const rerun = [run(141, 'v0.1.0-beta.141', 'in_progress', uploads('queued')), ...done(40), run(60, 'v0.1.0-beta.60', 'in_progress', uploads('completed', { pypi: 'in_progress' }))];
+  const runs = releaseRuns([rerun, [run(141, 'v0.1.0-beta.141', 'in_progress', uploads('queued')), ...done(40), run(60, 'v0.1.0-beta.60', 'completed')]]);
+  const lines = [];
+  assert.equal(await waitForUploads({ repository: 'o/r', runId: 141, ...runs, log: line => lines.push(line) }), 30_000);
+  assert.deepEqual(lines, ['Waiting for the release before this one: v0.1.0-beta.60 (run 60, publish completed, pypi in_progress, box completed).']);
 });
 
 test('the verify job goes on with a warning once the budget runs out, and refuses a run id that is not one', async () => {
