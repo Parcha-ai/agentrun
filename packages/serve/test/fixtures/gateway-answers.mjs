@@ -57,7 +57,8 @@ export function responsesCall(res, body, call, usage, stream) {
 /** A Messages answer that is one tool_use block: `call.name` with `call.input`. */
 export function messagesCall(res, body, call, usage, stream) {
   const counts = messagesCounts(usage);
-  const block = { type: "tool_use", id: "toolu_faux_1", name: call.name, input: call.input ?? {} };
+  // A call may name its id: the CLI answers each id once, so a second call in a run needs its own.
+  const block = { type: "tool_use", id: call.id ?? "toolu_faux_1", name: call.name, input: call.input ?? {} };
   const message = { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [block], stop_reason: "tool_use", stop_sequence: null, usage: counts };
   if (!stream) return json(res, message);
   sse(res, [
