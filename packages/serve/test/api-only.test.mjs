@@ -18,7 +18,7 @@ import { ended } from "./learn-support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { follow, serve, startRun, WINDOW, withEnv } from "./support.mjs";
 
-const { API_ONLY_ROUTES, servedApiOnly } = await import("../dist/api-only.js");
+const { API_ONLY_ROUTES, servedApiOnly, WORKSPACE_ROUTES } = await import("../dist/api-only.js");
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { API_ONLY_ENV, switchFrom } = await import("../dist/env-switch.js");
 const { ROUTES } = await import("../dist/server.js");
@@ -69,6 +69,8 @@ test("with the operator's MCP origins named, the profile also serves the generic
     ["POST", "/v2/settings/mcp-servers/x/refresh"], ["POST", "/v2/settings/mcp-servers/x/oauth/start"], ["GET", "/v2/settings/mcp-servers/preview"],
   ]) assert.equal(served(method, raw, true), false, `${method} ${raw}`);
 });
+
+const SDK_ROUTES = [["POST", "/v2/agents/a1/sdk-runs"], ["GET", "/v2/sdk-runs/s1"], ["POST", "/v2/sdk-runs/s1/events"], ["POST", "/v2/sdk-runs/s1/complete"]];
 
 test("the profile serves a run's routes by method and path, and nothing else", () => {
   const served = (method, raw) => servedApiOnly(ROUTES, method, raw);
@@ -127,7 +129,12 @@ test("the profile serves a run's routes by method and path, and nothing else", (
     ["GET", "/share/run_1"], ["GET", "/share/run_1/"], ["POST", "/v2/runs/run_1/export"], ["GET", "/v2/runs/run_1/export/x"],
     ["GET", "/v2/runs/run_1/graph"], ["GET", "/v2/runs/run_1/trace"],
     ...LEARNING_REFUSED.map(([method, path]) => [method, at(path, "a1", "run_1")]),
+    // An SDK start and its inbox, scoped or not: its receipt hands the agent's learned text to its caller with no
+    // learning_served ask (runner/learning-served.ts), which an API-only server's runs are given only through.
+    ...SDK_ROUTES.map(([method, raw]) => [method, raw]),
   ]) assert.equal(served(method, raw), false, `${method} ${raw}`);
+  for (const route of ROUTES.filter(({ name }) => /sdk/i.test(name))) assert.equal(WORKSPACE_ROUTES.has(route.name), false, `${route.name} is not served to a scoped request`);
+  assert.equal(ROUTES.filter(({ name }) => /sdk/i.test(name)).length, SDK_ROUTES.length, "every SDK route is listed");
 });
 
 test("with the launch hook the profile serves a POST to one trigger's hook as well, and no path under a hook", () => {
