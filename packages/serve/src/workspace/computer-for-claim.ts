@@ -56,6 +56,7 @@
 // A persistent setting (the agent's own computer, agent-computer.ts) is made once under the agent's owner (this server's
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels } from "@parcha/agentrun-computer";
@@ -363,6 +364,9 @@ const claimLost = (words: string): Error => Object.assign(new Error(words), { co
  *  nothing (lostAware). */
 export const NO_COMPUTER_YET = "there is no computer yet: the run's sandbox starts at its first tool call that uses it";
 const noop = async (): Promise<void> => {};
+/** The sandbox a lazy start sets up, inside that set-up's own calls (lostAware's setUpIn): only they reach it before it
+ *  is the claim's current one. */
+const setUpScope = new AsyncLocalStorage<ProviderComputer>();
 
 /** A claim's create request: the run and its claim epoch, so a retry of the claim's create finds the computer it made.
  *  Each claim takes the run's next epoch, so two claims of one run never share a request, and so never a computer's
@@ -802,16 +806,19 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   /** What makes the first one ready for the run once it is up (run-tools.ts: the run's folder attached to it and its
    *  scratch folder made), each part of its start (lazy.setUp). */
   const setUps: ((id: string) => Promise<void>)[] = [];
-  /** The first one is up and set up: what `lazy.made` says. One handed in made is. */
-  let ready = first !== undefined;
-  /** `fresh`, the first one up, set up (setUps), its calls going to it while they run; none current again if one fails. */
+  /** The first one while it is set up: the set-up's own calls (made inside setUpScope's run of it) reach it, and no
+   *  other: it is current only once the set-up is done, so any other call waits for the start or answers as before it. */
+  let settingUp: ProviderComputer | undefined;
+  const inSetUp = (): ProviderComputer | undefined => (settingUp !== undefined && setUpScope.getStore() === settingUp ? settingUp : undefined);
+  /** `fresh`, the first one up, set up (setUps) through its own calls alone. */
   const setUpIn = async (fresh: ProviderComputer): Promise<void> => {
-    current = fresh;
+    settingUp = fresh;
     try {
-      for (const setUp of setUps) await setUp(fresh.id);
-    } catch (error) {
-      current = undefined;
-      throw error;
+      await setUpScope.run(fresh, async () => {
+        for (const setUp of setUps) await setUp(fresh.id);
+      });
+    } finally {
+      settingUp = undefined;
     }
   };
   /** Whether `error`, answered by `held`, says its provider no longer has it. */
@@ -871,7 +878,6 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       return { code: "refused", message: NO_COMPUTER_YET };
     }
     current = fresh;
-    ready = true;
     return undefined;
   };
   /** A new one in place of the lost one, or why the run has none now. */
@@ -905,6 +911,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
       if (spent) return { ok: false, error: spent };
       if (current === undefined) {
+        // The set-up's own call reaches the one it sets up; any other waits for the start (or, outside a tool call, has none).
+        const setting = inSetUp();
+        if (setting) return setting.client.call(method, params, options);
         const failed = await firstMade();
         if (failed) return { ok: false, error: failed };
       }
@@ -954,7 +963,10 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     get own() {
       return current ? ownOf(current) : client;
     },
-    readBack: (options) => (current ? current.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } })),
+    readBack: (options) => {
+      const held = current ?? inSetUp();
+      return held ? held.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } });
+    },
     close: async () => {
       await current?.close();
     },
@@ -965,16 +977,15 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     ...(first === undefined
       ? {
           lazy: {
-            made: () => ready,
+            made: () => current !== undefined,
             async make() {
-              // A call made while it is set up waits for that, as part of its start.
-              const failed = spent ?? (ready ? undefined : await firstMade());
+              const failed = spent ?? (current === undefined ? await firstMade() : undefined);
               if (startError !== undefined) throw startError;
               if (failed) throw ownWords(failed.message);
               return current!.id;
             },
             async starting() {
-              if (!ready) await renewing;
+              if (current === undefined) await renewing;
             },
             setUp(step) {
               setUps.push(step);
