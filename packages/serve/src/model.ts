@@ -158,20 +158,24 @@ export const ollamaWouldRun = (env: NodeJS.ProcessEnv, harness: string): boolean
 export const harnessRuns = (env: NodeJS.ProcessEnv, id: string, harness: string): boolean => harnessOf(env, harness)?.runs(env, id) ?? true;
 
 /** The model a revision that names none runs on with `harness`, for `tier`: the tier's own variable, else the harness's
- *  own (harnessModelOf: AGENT_MODEL_CODEX), else AGENT_MODEL,
+ *  own (harnessModelOf: AGENT_MODEL_CODEX, AGENT_MODEL_PI), else AGENT_MODEL,
  *  each only when `harness` runs it (harnessRuns; one it can't is skipped, never an error), else that of the first of
  *  MODEL_KEYS whose key is here (a placeholder behind a base URL counts) and that `harness` runs on, else, in a run's
  *  process that holds none of those keys, the one the server's keys gave it (DEFAULT_MODEL_ENV), else, where `harness`
  *  runs it (pi, a harness on a wire the route translates it onto), the first model of the Ollama here that calls tools
  *  (localDefault). Undefined when none is: the harness has no default here. */
-export function hostModel(env: NodeJS.ProcessEnv, tier: Tier = "default", harness: string = DEFAULT_HARNESS): string | undefined {
-  return settingsModel(env, tier, harness) ?? localDefault(env, harness);
+export function hostModel(env: NodeJS.ProcessEnv, tier: Tier = "default", harness?: string): string | undefined {
+  return settingsModel(env, tier, harness) ?? localDefault(env, harness ?? DEFAULT_HARNESS);
 }
 
 /** hostModel's choice from this host's own settings (a tier variable, the harness's own, AGENT_MODEL, the plan, Claude Code's login, a key,
  *  the server's default): undefined where none names one, and only then is the Ollama here asked (localDefault). */
-function settingsModel(env: NodeJS.ProcessEnv, tier: Tier, harness: string): string | undefined {
-  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], harnessModelOf(env, harness), env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
+function settingsModel(env: NodeJS.ProcessEnv, tier: Tier, named: string | undefined): string | undefined {
+  // No harness named is the host's own default (a workflow's nodes, the host's tiers, capabilities' models): it runs as
+  // pi runs, but no harness's own variable applies to it, pi's included.
+  const harness = named ?? DEFAULT_HARNESS;
+  const own = named === undefined ? undefined : harnessModelOf(env, named);
+  for (const id of [tier === "default" ? undefined : env[TIER_ENV[tier]], own, env.AGENT_MODEL]) if (id && harnessRuns(env, id, harness)) return id;
   // Signed in to a ChatGPT plan, codex and pi run on it by default: a key's model is then named (`openai/<id>`).
   if (PLAN_HARNESSES.includes(harness) && signedIn(env) && !env.AGENT_MODEL_BASE_URL) return `${PLAN_PROVIDER}/${planModel(env)}`;
   // On Claude Code's login on this machine, claude-agent runs Anthropic's model on it by default (provider.ts).
@@ -267,20 +271,22 @@ type Choice = { model: ModelRef; namedProvider?: string } | { why: string; host:
  * (none names a model, or the model's provider has no key here), or another model. `harness` picks the host's model
  * when `ref` is absent (hostModel). A PinnedModel is the pin itself, never chosen again (pinnedChoice).
  */
-export async function chooseModel(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined, tier: Tier = "default", harness: string = DEFAULT_HARNESS): Promise<Choice> {
+export async function chooseModel(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined, tier: Tier = "default", harness?: string): Promise<Choice> {
   return choose(env, ref, tier, harness, false);
 }
 
 /** chooseModel, `relisted` once the Ollama here was listed again for the host's default (below): never a second time. */
-async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined, tier: Tier, harness: string, relisted: boolean): Promise<Choice> {
-  if (typeof ref === "object") return pinnedChoice(env, ref, tier, harness);
+async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined, tier: Tier, asked: string | undefined, relisted: boolean): Promise<Choice> {
+  if (typeof ref === "object") return pinnedChoice(env, ref, tier, asked);
+  // `asked` undefined: the host's own default, which runs as pi runs (hostModel).
+  const harness = asked ?? DEFAULT_HARNESS;
   if (env[FAUX_ENV]) return { model: { provider: FAUX_PROVIDER, modelId: fauxModel(env, tier) } };
   // A host whose own settings name no model reads its default from the Ollama here (hostModel's localDefault): its
   // listing first (ollamaModels: kept while fresh, asked now where none is, and a stale one asked again behind this
   // choice), so a tag it took is never the last listing's for good. A ref, a key, a default or a plan never waits on it.
-  const local = ref === undefined && settingsModel(env, tier, harness) === undefined && asksOllama(env);
+  const local = ref === undefined && settingsModel(env, tier, asked) === undefined && asksOllama(env);
   if (local && !relisted) await ollamaModels(env);
-  const named = ref ?? hostModel(env, tier, harness);
+  const named = ref ?? hostModel(env, tier, asked);
   // In a person's words (a first run from npx sees them): what to add and where. Operator detail is the README's.
   const none = tier === "default" ? "No model yet" : `No model yet for this workflow's ${tier} tier`;
   if (named?.startsWith(`${PLAN_PROVIDER}/`)) return planChoice(env, named.slice(PLAN_PROVIDER.length + 1));
@@ -314,7 +320,7 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
   // tools, else the no-model words). Once: a tag the fresh listing still names and /api/show refuses is said as it is.
   if (!model && local && !relisted) {
     await ollamaRelisted(env);
-    return choose(env, ref, tier, harness, true);
+    return choose(env, ref, tier, asked, true);
   }
   if (!model) return { why: modelFormWhy(env, harness, named, ref === undefined), host: ref === undefined, needs: "model" };
   // A gateway ANTHROPIC_BASE_URL names that a key may not go to (gatewayBase): no Anthropic model runs, by its words.
@@ -342,7 +348,7 @@ function planChoice(env: NodeJS.ProcessEnv, modelId: string): Choice {
  *  is the id the gateway was sent then, which no ref chooses back (joined to its provider it names no gateway model, and
  *  bare ids would cut it again), so it goes exactly as pinned, priced as main prices it (its namedProvider) while the
  *  revision's ref still chooses that id here. Any other pin is its own provider/model-id. */
-async function pinnedChoice(env: NodeJS.ProcessEnv, { pinned, ref }: PinnedModel, tier: Tier, harness: string): Promise<Choice> {
+async function pinnedChoice(env: NodeJS.ProcessEnv, { pinned, ref }: PinnedModel, tier: Tier, harness: string | undefined): Promise<Choice> {
   if (pinned.provider !== MODEL_PROVIDER || env[FAUX_ENV]) return chooseModel(env, `${pinned.provider}/${pinned.modelId}`, tier, harness);
   if (!env.AGENT_MODEL_BASE_URL) return { why: "This run started on the model gateway, and AGENT_MODEL_BASE_URL names none here.", host: true, needs: "key" };
   // The one base rule (gatewayBase) holds for a pinned run as for any: its key never goes to a gateway it may not.
@@ -421,9 +427,9 @@ export const GATEWAY_KEY_ENV = "AGENT_MODEL_API_KEY";
  *  (a revision's model_tiers, as runModels takes them) else the host's model of that tier; through a gateway
  *  (`AGENT_MODEL_BASE_URL`), where every model is the gateway's, its key alone. Asked as chooseModel is, faux or not, so a
  *  run on the faux model is handed what a run on its model would be. */
-export function modelKeys(env: NodeJS.ProcessEnv, ref: string | undefined, tiers: readonly Tier[] = ["default"], tierRefs: Readonly<Partial<Record<Tier, string>>> = {}): string[] {
+export function modelKeys(env: NodeJS.ProcessEnv, ref: string | undefined, tiers: readonly Tier[] = ["default"], tierRefs: Readonly<Partial<Record<Tier, string>>> = {}, harness?: string): string[] {
   if (env.AGENT_MODEL_BASE_URL) return [GATEWAY_KEY_ENV];
-  const named = tiers.map((tier) => (tier === "default" ? ref : tierRefs[tier]) ?? hostModel(env, tier));
+  const named = tiers.map((tier) => (tier === "default" ? ref : tierRefs[tier]) ?? hostModel(env, tier, harness));
   const providers = named.flatMap((name) => (name && name.indexOf("/") > 0 ? [name.slice(0, name.indexOf("/"))] : []));
   return [...new Set(providers.flatMap((provider) => PROVIDER_KEYS[provider] ?? []))];
 }
@@ -452,7 +458,7 @@ export type FauxHelpers = {
  *  serve has no price for (a gateway model the catalog does not list, with no price set; an OpenRouter router), which a
  *  cap cannot be kept on.
  *  `tierRefs`: a model named for another tier (a subagent's model_tiers), chosen for it in place of the host's. */
-export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined, tiers: readonly Tier[] = ["default"], harness: string = DEFAULT_HARNESS, tierRefs: Readonly<Partial<Record<Tier, string>>> = {}) {
+export async function runModels(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined, tiers: readonly Tier[] = ["default"], harness?: string, tierRefs: Readonly<Partial<Record<Tier, string>>> = {}) {
   const ai = await import("@earendil-works/pi-ai");
   const { createModels, createProvider } = await import("@earendil-works/pi-ai/models");
   const faux = env[FAUX_ENV];
@@ -609,7 +615,7 @@ export async function gatewayClaudeModel(env: NodeJS.ProcessEnv): Promise<ModelR
   return gatewayWire(await catalogPrices(), id, undefined) === "anthropic-messages" ? { provider: MODEL_PROVIDER, modelId: id } : undefined;
 }
 
-/** The price set for `id` as a harness's own model (`AGENT_MODEL_CODEX_PRICE` where AGENT_MODEL_CODEX is `id`), or undefined. */
+/** The price set for `id` as a harness's own model (`AGENT_MODEL_CODEX_PRICE` where AGENT_MODEL_CODEX is `id`, `AGENT_MODEL_PI_PRICE` where AGENT_MODEL_PI is), or undefined. */
 const harnessPrice = (env: NodeJS.ProcessEnv, id: string): string | undefined => Object.values(HARNESS_MODEL_ENV).map((name) => (env[name] === id ? env[`${name}_PRICE`] : undefined)).find(Boolean);
 
 /** The price of each gateway model of `byTier` (its tiers' models, `namedBy` the provider a ref named), in USD per million
@@ -671,7 +677,7 @@ export async function runModelRef(env: NodeJS.ProcessEnv, revision: Revision): P
     return (await runModels(env, undefined, llmTiers(nodes, nodeTiers(nodes)))).model;
   }
   const entry = harnessOf(env, revision.body.harness);
-  const chosen = entry?.onWire(env) ? await wireModels(entry, env, revision.body.model) : await runModels(env, revision.body.model, ["default"], revision.body.harness);
+  const chosen = entry?.onWire(env) ? await wireModels(entry, env, revision.body.model) : await runModels(env, revision.body.model, ["default"], revision.body.harness ?? DEFAULT_HARNESS);
   return chosen.model;
 }
 
@@ -682,13 +688,15 @@ export async function runModelRef(env: NodeJS.ProcessEnv, revision: Revision): P
  *  (Anthropic's Messages: provider.ts WIRES) prices by its catalog entry unless its own base sends it to the gateway
  *  (ANTHROPIC_BASE_URL naming it: a hosted server's `agent-model/<id>`), and a ChatGPT plan's model costs no dollars. One a cap cannot be kept on: capabilities' `models.priced`, and blockersOf's refusal of a capped
  *  run. A model chooseModel cannot give is not this one's to say (its own blocker says why). */
-export async function unpricedModels(env: NodeJS.ProcessEnv, ref: string | undefined, tiers: readonly Tier[] = ["default"], harness: string = DEFAULT_HARNESS): Promise<string[]> {
+export async function unpricedModels(env: NodeJS.ProcessEnv, ref: string | undefined, tiers: readonly Tier[] = ["default"], named?: string): Promise<string[]> {
+  // `named` undefined: the host's own default (hostModel), on pi.
+  const harness = named ?? DEFAULT_HARNESS;
   const facts = harnessOf(env, harness)?.facts;
   if (env[FAUX_ENV]) return [];
   const byTier = new Map<Tier, ModelRef>();
   const namedBy = new Map<Tier, string>();
   for (const tier of new Set(tiers)) {
-    const chosen = await chooseModel(env, tier === "default" ? ref : undefined, tier, harness);
+    const chosen = await chooseModel(env, tier === "default" ? ref : undefined, tier, named);
     // A ChatGPT plan's model is billed to the plan: it costs a run no dollars, so a cap is kept on it (CapModel.plan).
     if ("why" in chosen || chosen.model.provider === PLAN_PROVIDER) continue;
     byTier.set(tier, chosen.model);
