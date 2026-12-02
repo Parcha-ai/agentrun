@@ -1053,6 +1053,7 @@ test("pickComputer takes the first entry this server meets: shell where it has o
   assert.equal(idle.note, "The web-brief template takes a shell, but none of its tools (web_search and web_fetch) runs in one, so each run starts the docker sandbox and leaves it unused. Add bash to tools to use it, or set computer to [none].");
   assert.equal(pickComputer({ name: "web-brief", computer: ["shell", "none"], tools: ["read", "web_fetch", "bash"] }, docker).note, null, "bash runs in it");
   assert.equal(pickComputer({ name: "web-brief", computer: ["shell"] }, docker).note, null, "no tools named: it gets the shell's own");
+  assert.equal(pickComputer({ name: "web-brief", computer: ["shell"], tools: ["web_search", "web_fetch"] }, exec).note, null, "Archil's exec starts nothing until a command asks");
   // A runner-only tool (browser) cannot run in a box: where the shell is a sandbox, the list falls to its next entry, in words.
   const browsing = pickComputer({ name: "surfer", computer: ["shell", "none"], tools: ["browser", "read", "bash"] }, docker);
   assert.equal(browsing.entry, "none");

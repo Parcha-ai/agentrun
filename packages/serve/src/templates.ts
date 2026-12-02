@@ -1313,7 +1313,8 @@ export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run Ag
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;
 
-/** The words an apply says of a package that takes a shell none of its tools runs in: each run would start it unused. */
+/** The words an apply says of a package that takes a sandbox none of its tools runs in: each run would start it unused.
+ *  Archil's serverless exec starts nothing until a command asks, so a package on it is told nothing. */
 function idleShell(name: string, tools: readonly string[], words: string): string {
   const named = new Intl.ListFormat("en", { type: "conjunction" }).format(tools);
   return `The ${name} template takes a shell, but none of its tools (${named}) runs in one, so each run starts ${words} and leaves it unused. Add bash to tools to use it, or set computer to [none].`;
@@ -1349,7 +1350,7 @@ export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "n
   const note = entry === "none" && p.computer[0] === "shell" && !shell
     ? `${lack.charAt(0).toUpperCase()}${lack.slice(1)}, so the agent was made with the template's next choice, no computer${dropped.length ? `, and without ${without}` : ""}. ${fix}`
     : dropped.length && shell ? `The shell here is ${shell.words}, which runs ${runs.join(", ")} alone, so the agent was made without ${without}.`
-    : entry === "shell" && shell && p.tools && !p.tools.some((tool) => runs.includes(tool)) ? idleShell(p.name, p.tools, shell.words)
+    : entry === "shell" && shell?.computer.kind === "sandbox" && p.tools && !p.tools.some((tool) => runs.includes(tool)) ? idleShell(p.name, p.tools, shell.words)
     : null;
   return entry === "shell" && shell
     ? { entry, computer: { ...shell.computer, ...(p.needs ? { needs: [...p.needs] } : {}) }, shell: shell.words, dropped, defaults: [...shell.tools], note }
