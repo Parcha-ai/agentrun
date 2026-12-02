@@ -122,12 +122,18 @@ function agentsOwn(computer: RunComputer | undefined): RunComputer | undefined {
  *  (its mount's read-back) so a provider that never answers holds no runner's close. A sandbox made at the run's first
  *  call of it: the folder as it is then, the run's own until it is made and through it after, never making it. */
 export async function attachedIn(workspace: Workspace, claimed: RunComputer | undefined, signal?: AbortSignal): Promise<Workspace | undefined> {
+  // A sandbox made at the run's first call of it: the folder as it is (lazyAttached's `following`), never making it. Its
+  // attach comes once a call has made it, cut then by the claim's `signal` as an eager one's is here.
+  if (claimed?.kind === "sandbox" && claimed.lazy) {
+    return lazyAttached(workspace, () => {
+      const cut = claimCut(claimed, signal);
+      return { mounted: cut.computer as typeof claimed, release: cut.release };
+    }, claimed.lazy).following;
+  }
   // The attach cut by the claim's `signal` (claimCut), its read-back among it; what the Workspace does after it is not.
   const cut = claimCut(claimed, signal);
   try {
     const mounted = mountedIn(cut.computer);
-    // A sandbox made at the run's first call of it: the folder as it is (lazyAttached's `following`), never making it.
-    if (mounted !== undefined && cut.computer?.kind === "sandbox" && cut.computer.lazy) return lazyAttached(workspace, mounted, cut.computer.lazy).following;
     return mounted === undefined ? undefined : await workspace.attach(mounted.computer, mounted.check);
   } finally {
     cut.release();
@@ -178,16 +184,22 @@ function mountedIn(computer: RunComputer | undefined): { readonly computer: Atta
  * list answers none while nothing is made (no program can run on it), so the run's end lists without making one.
  * `following`: the folder as it is now, never making it: `workspace` itself until it is made, the attached one after
  * (Mode 2's filing, which a computer's mount holds the disk's write delegation for once it is there). `isMade`: whether
- * it is.
+ * it is. `mountedNow`: the computer to attach and its check, read when it is made, with what lets go of the claim's cut
+ * of them once the attach and the scratch folder are done.
  */
-function lazyAttached(workspace: Workspace, mounted: { readonly computer: AttachableComputer; readonly check: MountCheck }, lazy: LazySandbox): { readonly made: Workspace; readonly following: Workspace; isMade(): Promise<boolean> } {
+function lazyAttached(workspace: Workspace, mountedNow: () => { readonly mounted: { readonly computer: AttachableComputer; readonly check: MountCheck }; release(): void }, lazy: LazySandbox): { readonly made: Workspace; readonly following: Workspace; isMade(): Promise<boolean> } {
   let live: Promise<Workspace> | undefined;
   const ensure = (): Promise<Workspace> =>
     (live ??= (async () => {
       const id = await lazy.make();
-      const attached = await workspace.attach({ ...mounted.computer, id }, mounted.check);
-      await attached.mkdir(TMP_DIR);
-      return attached;
+      const { mounted, release } = mountedNow();
+      try {
+        const attached = await workspace.attach({ ...mounted.computer, id }, mounted.check);
+        await attached.mkdir(TMP_DIR);
+        return attached;
+      } finally {
+        release();
+      }
     })().catch((error: unknown) => {
       live = undefined;
       throw error;
@@ -369,7 +381,8 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const mounted = mountedIn(cut.computer);
   const shell = noPrograms(computer) ? "none" : shellPlaceOf(mounted !== undefined, options.mode, options.noExec);
   // A sandbox made at the run's first call of it is attached then (lazyAttached); any other now.
-  const lazy = cut.computer?.kind === "sandbox" && cut.computer.lazy && mounted ? lazyAttached(workspace, mounted, cut.computer.lazy) : undefined;
+  // Its calls are cut by the run's own cut (above) until its end, so making it lets go of nothing.
+  const lazy = cut.computer?.kind === "sandbox" && cut.computer.lazy && mounted ? lazyAttached(workspace, () => ({ mounted, release: () => {} }), cut.computer.lazy) : undefined;
   const attached = lazy ? lazy.made : mounted === undefined ? workspace : await workspace.attach(mounted.computer, mounted.check);
   // The folder's name: /workspace in a computer (and on Archil's exec, which has no path of this machine), its own path here.
   const cwd = mounted === undefined && here !== undefined ? here : COMPUTER_ROOT;
