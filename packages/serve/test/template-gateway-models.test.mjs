@@ -1,0 +1,97 @@
+// A package's model on a server whose models go through a gateway (AGENT_MODEL_BASE_URL): the gateway is asked what it
+// serves (GET <base>/v1/models), and a preferred model, a model choice and a tier's model are kept where it lists the id
+// the harness's route sends it, and skipped with a warning where it does not, or where the list can't be read. A model
+// the harness does not run is never taken because the gateway lists it.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import { choiceUnrunnable, packageModel, packageTiers } from "../dist/templates.js";
+import { forgetGatewayLists } from "../dist/model-gateway.js";
+
+const KEY = "fake-test-key";
+
+/** A gateway on this machine that lists `models()` at GET /v1/models to a request with KEY (401 to any other), and
+ *  counts the reads. */
+async function gateway(t, models, { status } = {}) {
+  const reads = [];
+  const server = createServer((request, response) => {
+    reads.push({ url: request.url, authorization: request.headers.authorization });
+    if (request.url !== "/v1/models") return response.writeHead(404).end();
+    if (status) return response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "no" } }));
+    if (request.headers.authorization !== `Bearer ${KEY}`) return response.writeHead(401).end();
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ object: "list", data: models().map((id) => ({ id, object: "model" })) }));
+  });
+  await new Promise((listening) => server.listen(0, "127.0.0.1", listening));
+  t.after(() => server.close());
+  forgetGatewayLists();
+  t.after(forgetGatewayLists);
+  const env = { AGENT_MODEL_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`, AGENT_MODEL_API_KEY: KEY, AGENT_MODEL: "claude-sonnet-5-5" };
+  return { env, bare: { ...env, AGENT_MODEL_GATEWAY_IDS: "bare" }, reads };
+}
+
+const SERVED = ["claude-sonnet-5-5", "gpt-6.1-terra", "particle-1"];
+
+test("a gateway that lists the preferred model, as the harness sends it, keeps model.prefer, with no warning", async (t) => {
+  const { bare, reads } = await gateway(t, () => SERVED);
+  assert.deepEqual(await packageModel(bare, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi"), { model: "agent-model/particle-1" });
+  assert.deepEqual(await packageModel(bare, { tier: "balanced", prefer: "openai/gpt-6.1-terra" }, "codex"), { model: "openai/gpt-6.1-terra" }, "a vendor's ref, sent bare");
+  assert.deepEqual(reads.map(({ url, authorization }) => [url, authorization]), [["/v1/models", `Bearer ${KEY}`]], "read once, with the gateway's key, and kept");
+});
+
+test("a gateway that names its models whole keeps a preferred model it lists whole", async (t) => {
+  const { env } = await gateway(t, () => ["openai/gpt-6.1-terra", "particle-ai/particle-1"]);
+  assert.deepEqual(await packageModel(env, { tier: "balanced", prefer: "openai/gpt-6.1-terra" }, "pi"), { model: "openai/gpt-6.1-terra" });
+});
+
+test("a gateway that does not list the preferred model still skips it, saying the gateway does not list it", async (t) => {
+  const { bare } = await gateway(t, () => ["claude-sonnet-5-5"]);
+  const skipped = await packageModel(bare, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi");
+  assert.equal(skipped.model, undefined, "the agent runs on the server's default");
+  assert.match(skipped.warning ?? "", /^model\.prefer agent-model\/particle-1 is not used: this server reaches its models through a gateway, and the gateway does not list particle-1 at GET http:\/\/127\.0\.0\.1:\d+\/v1\/models\. .*overrides\.model picks another the gateway serves\.$/);
+});
+
+test("a gateway whose list can't be read skips the preferred model, saying so", async (t) => {
+  const { bare } = await gateway(t, () => SERVED, { status: 500 });
+  const skipped = await packageModel(bare, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi");
+  assert.equal(skipped.model, undefined);
+  assert.match(skipped.warning ?? "", /through a gateway, and the gateway's list of models could not be read: The gateway answered 500/);
+  const refused = await gateway(t, () => SERVED);
+  const wrongKey = await packageModel({ ...refused.bare, AGENT_MODEL_API_KEY: "fake-other-key" }, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi");
+  assert.match(wrongKey.warning ?? "", /could not be read: The gateway refused the key \(401\)/);
+  assert.doesNotMatch(wrongKey.warning ?? "", /fake-other-key/);
+});
+
+test("a model the harness does not run is not kept, though the gateway lists it", async (t) => {
+  const { bare } = await gateway(t, () => SERVED);
+  const skipped = await packageModel(bare, { tier: "balanced", prefer: "openai/gpt-6.1-terra" }, "claude-agent");
+  assert.notEqual(skipped.model, "openai/gpt-6.1-terra");
+  assert.match(skipped.warning ?? "", /is not used: this server reaches its models through a gateway, and claude-agent does not run that model/);
+});
+
+test("a model the gateway lists since its list was read is found: a miss reads the list again", async (t) => {
+  let served = ["claude-sonnet-5-5"];
+  const { bare, reads } = await gateway(t, () => served);
+  assert.match((await packageModel(bare, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi")).warning ?? "", /does not list particle-1/);
+  served = SERVED;
+  assert.deepEqual(await packageModel(bare, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi"), { model: "agent-model/particle-1" });
+  const before = reads.length;
+  assert.deepEqual(await packageModel(bare, { tier: "balanced", prefer: "agent-model/gpt-6.1-terra" }, "codex"), { model: "agent-model/gpt-6.1-terra" });
+  assert.equal(reads.length, before, "a hit reads nothing");
+});
+
+test("a model choice runs through a gateway that lists its model, and is refused where it does not", async (t) => {
+  const { bare } = await gateway(t, () => SERVED);
+  const up = { available: true };
+  const choice = { id: "particle", label: "Particle", model: "agent-model/particle-1", harness: "pi", secrets: [] };
+  assert.equal(await choiceUnrunnable(bare, choice, up), undefined);
+  assert.equal(await choiceUnrunnable(bare, { ...choice, id: "terra", model: "agent-model/gpt-6.1-terra", harness: "codex" }, up), undefined);
+  assert.match(await choiceUnrunnable(bare, { ...choice, model: "agent-model/particle-2" }, up), /^this server reaches its models through a gateway, and the gateway does not list particle-2 at GET .*; overrides\.model picks one it serves$/);
+  assert.equal(await choiceUnrunnable(bare, choice, { available: false }), "pi is not available here");
+});
+
+test("a tier's model the gateway lists is the subagents' model; one it does not list is skipped, saying so", async (t) => {
+  const { bare } = await gateway(t, () => SERVED);
+  const tiers = await packageTiers(bare, { tier: "balanced", fast: "agent-model/particle-1", strong: "agent-model/particle-9" }, "pi");
+  assert.deepEqual(tiers.modelTiers, { fast: "agent-model/particle-1" });
+  assert.match(tiers.warning ?? "", /model\.strong agent-model\/particle-9 is not used: this server reaches its models through a gateway, and the gateway does not list particle-9/);
+});
