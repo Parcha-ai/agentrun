@@ -30,6 +30,10 @@ const agyBody = ({ server = 'agentrun', ours = ['echo'], extra = {} } = {}) => (
 /** agy's side call (a title): no tools, no toolConfig. */
 const sideBody = () => ({ contents: [{ role: 'user', parts: [{ text: 'Title this.' }] }], systemInstruction: { parts: [{ text: 'Write a title.' }] }, generationConfig: { maxOutputTokens: 256 } });
 
+/** What reached a fake origin, for a failure's message: each request's method, path and model, and whether it carried the
+ *  provider's credential (never the credential itself). */
+const seenBy = (origin) => JSON.stringify(origin.requests.map((r) => [r.method, r.path, r.headers.authorization === `Bearer ${PROVIDER_KEY}`, r.headers['user-agent'] ?? '', (r.body?.contents ?? []).length]));
+
 /** A scripted Gemini origin: records every request and answers a stream (alt=sse) or a whole body. */
 async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false } = {}) {
   const requests = [];
@@ -42,7 +46,14 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
     req.on('end', () => {
       let body = {};
       try { body = raw ? JSON.parse(raw) : {}; } catch { /* kept raw */ }
+      // Only what this test's proxy sends, with the provider's credential: another process on the host may reach this
+      // loopback port (a prober's GET /), and is neither counted nor answered as the provider.
+      if (req.headers.authorization !== `Bearer ${PROVIDER_KEY}` && req.headers['x-goog-api-key'] !== PROVIDER_KEY) {
+        res.writeHead(404).end();
+        return;
+      }
       requests.push({ method: req.method, path: req.url, headers: { ...req.headers }, body });
+
       const chunk = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
       const text = { candidates: [{ content: { role: 'model', parts: [{ text: 'hi' }] } }] };
       // `pad`: the last chunk carries that many characters of the answer, so its line is longer than the proxy keeps.
@@ -149,7 +160,7 @@ test('what agy may not send is refused before the provider is asked: another mod
     [`/v1beta/files`, {}, headers(), 403],
   ];
   for (const [path, body, h, status] of refused) assert.equal((await post(path, body, h)).status, status, `${path} ${JSON.stringify(body).slice(0, 140)}`);
-  assert.equal(origin.requests.length, 0);
+  assert.equal(origin.requests.length, 0, seenBy(origin));
   assert.equal(booking.turns(), 0);
 });
 
@@ -248,7 +259,7 @@ test('media whose billed size has no bound, and a provider-fetched part inside a
     const answer = await post(turn, body);
     assert.ok(answer.status === 403 || answer.status === 400, `${answer.status} ${JSON.stringify(body.contents).slice(0, 160)}`);
   }
-  assert.equal(origin.requests.length, 0);
+  assert.equal(origin.requests.length, 0, seenBy(origin));
   assert.equal(booking.turns(), 0);
   // An image, in a content or a function's response, goes on.
   const image = { inlineData: { mimeType: 'image/png', data: png(10, 10) } };
