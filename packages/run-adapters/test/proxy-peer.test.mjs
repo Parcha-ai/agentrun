@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as host from '@parcha/agentrun-kernel/host';
-import { addressBytes, peerModeOf, peerOf, pinOf, socketInodeNow, PEER_CHECK_ENV } from '../dist/host/peer.js';
+import { addressBytes, midExec, peerModeOf, peerOf, pinOf, socketInodeNow, PEER_CHECK_ENV } from '../dist/host/peer.js';
 
 const { startModelProxy } = host;
 // Fake canaries, made here so no literal of them sits in the source: the session's key, another session's, the provider's.
@@ -372,6 +372,39 @@ test("a socket the pinned process's child keeps across exec is refused at the fi
   assert.equal(sent.length, 0);
   assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
   assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
+});
+
+/** Whether `pid`'s descriptor `fd` is close-on-exec, from its flags in /proc. */
+const cloexecOf = (pid, fd) => { try { return (Number.parseInt(/^flags:\s+([0-7]+)$/m.exec(readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8'))[1], 8) & 0o2000000) !== 0; } catch { return false; } };
+
+test("a socket the pinned process's child keeps across exec and marks close-on-exec again is still refused at the first look: only a child in the middle of its exec, whose words are not laid out yet, is waited for", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  // The child execs into another program at once, keeps the socket, marks it close-on-exec as a child's copy is marked
+  // in the middle of its exec, and lets go of it 400 ms later, inside the wait.
+  const child = Number((await harness.run('exec-keep-cloexec 400')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  for (let i = 0; i < 400 && !cloexecOf(child, 9); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(cloexecOf(child, 9), "the exec'd child holds the socket close-on-exec before the request goes");
+  assert.notEqual(readFileSync(`/proc/${child}/cmdline`).length, 0, 'its words are laid out: it is past its exec');
+  assert.equal(await status(harness), '403', "the pinned process asks while its exec'd child holds the socket");
+  assert.equal(sent.length, 0);
+  assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
+  assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
+});
+
+test("a holder that runs another program than its pin is waited for only in the middle of its exec: no words laid out yet, every copy of the socket close-on-exec, in the proxy's own user namespace", () => {
+  const mid = { cmdline: 0, cloexec: [true], userNs: true };
+  assert.equal(midExec(mid), true, 'the kernel gave it the new program and has not closed its close-on-exec copies yet');
+  assert.equal(midExec({ ...mid, cloexec: [true, true] }), true, 'every copy close-on-exec');
+  assert.equal(midExec({ ...mid, cmdline: 24 }), false, "its words are laid out: the new program runs, and kept the socket");
+  assert.equal(midExec({ ...mid, cmdline: undefined }), false, 'its words could not be read');
+  assert.equal(midExec({ ...mid, cloexec: [false] }), false, 'a copy that is not close-on-exec survives the exec');
+  assert.equal(midExec({ ...mid, cloexec: [true, false] }), false, 'one copy that survives is enough');
+  assert.equal(midExec({ ...mid, cloexec: [] }), false, 'it holds no copy that could be read');
+  assert.equal(midExec({ ...mid, userNs: false }), false, 'in a user namespace of its own, a process can empty its own words');
 });
 
 test("a socket the pinned process hands to another process (SCM_RIGHTS) is refused from it", { skip: skipPy }, async (t) => {
