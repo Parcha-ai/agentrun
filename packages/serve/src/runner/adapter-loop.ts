@@ -137,7 +137,7 @@ function cardOf<A extends Record<string, unknown> | undefined>(tool: string, sho
  *  now (a tool's own ask counts by it, with the calls its gate let through that have no result yet). `approved`: whether
  *  a person has approved the call by its id (its answer in the journal an allow, or their approve for it waiting to be
  *  taken), so a call its tool asks about that a person approved is counted with those let through before it runs. */
-export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean; readonly ran?: (tool: string) => Promise<ToolCalls>; readonly approved?: (callId: string) => Promise<boolean> }) => GateAnswer | Promise<GateAnswer>) & {
+export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean; readonly ran?: (tool: string | ((name: string) => boolean)) => Promise<ToolCalls>; readonly approved?: (callId: string) => Promise<boolean> }) => GateAnswer | Promise<GateAnswer>) & {
   readonly askedAs?: (tool: string, args?: unknown) => string;
   /** A tool's setting now, by any name a call reaches the gate by (a harness's own, Codex's `web_search`), read again at
    *  each ask: what the session reads (SessionIO.permission) for a tool no call of which reaches the gate before it runs. */
@@ -486,6 +486,12 @@ export type AdapterRun = PiRun & {
    *  said. Said while the spec is built (before the loop makes the run's root), it is written in the root's creating
    *  commit; said after, at once. Absent where no loop gave one (a spec built alone). */
   readonly phase?: (summary: string) => void;
+  /** Records that the claim made the run's own computer, of `kind` (computer-for-claim.ts ComputerForClaimDeps.onMade):
+   *  its kind in the run's journal (KINDS.computerMade), once per claim, so a later claim knows the run had one
+   *  (computer-journal.ts hadComputer) however this one ends. Told while the spec is built, before the run's root exists,
+   *  it is written in the root's creating commit, before any request of the claim; told after (a sandbox made at the
+   *  run's first call of it), at once. Absent where no loop gave one. */
+  readonly computerMade?: (kind: string) => Promise<void>;
 };
 
 /** What the adapter loop hands a run's tool host: the run's decisions, paid calls and proxied models, on its one cap. */
@@ -2010,6 +2016,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (deps.signal.aborted) ledgerAbort.abort(deps.signal.reason);
     deps.signal.addEventListener("abort", signalAbort, { once: true });
     let fault: KernelFault | undefined;
+    /** The run's own computer was recorded in its journal on this claim (AdapterRun.computerMade): once per claim. */
+    let computerTold = false;
     try {
       passes: for (let restarts = 0; ; restarts += 1) {
         fault = undefined;
@@ -2017,8 +2025,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (deps.signal.aborted) gate.seal(new Interrupted("its claim's signal aborted"));
         const registry = createRegistry();
         let models: Models = createModels();
-        // The spec's phases said before the run's root exists (AdapterRun.phase), written in the root's creating commit.
-        const phasesBeforeRoot: { summary: string; at: number }[] = [];
+        // The root entries told before the run's root exists (AdapterRun.phase, computerMade), written in the root's
+        // creating commit.
+        const beforeRoot: { kind: string; data: JsonValue }[] = [];
         let rootMade = false;
         // A root made by a phase while the spec was built (below), before the spec's own lifecycle was known: its
         // onConversation writes for the root are owed (RootWritesOwed, on the root), made once the spec is (after specOf).
@@ -2036,7 +2045,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (!agentConversation(record)) return;
             if (Number(record.id) === Number(ROOT_CONVERSATION_ID)) {
               rootMade = true;
-              for (const data of phasesBeforeRoot.splice(0)) await tx.appendEntry(record.id, { kind: HOST_PHASE, data });
+              for (const entry of beforeRoot.splice(0)) await tx.appendEntry(record.id, entry);
               if (!specKnown) {
                 (await tx.doc(RootWritesOwed, record.id)).owed = true;
                 return;
@@ -2134,14 +2143,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const data = { summary, at: Date.now() };
           const write = (async () => {
             if (!rootMade && !(await phasing.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
-              phasesBeforeRoot.push(data);
+              beforeRoot.push({ kind: HOST_PHASE, data });
               rootMaking = phasing.root(context);
               await rootMaking;
               // The root was made by another write meanwhile (its creating commit took none of these): written now.
-              const left = phasesBeforeRoot.splice(0);
+              const left = beforeRoot.splice(0);
               if (left.length === 0) return;
               await phasing.commit(async (tx) => {
-                for (const one of left) await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: one });
+                for (const one of left) await tx.appendEntry(ROOT_CONVERSATION_ID, one);
               }, context);
               return;
             }
@@ -2150,6 +2159,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           phaseWrites.add(write);
           void write.finally(() => phaseWrites.delete(write));
         };
+        // The claim's own computer, recorded once per claim (AdapterRun.computerMade): in the root's creating commit when
+        // there is no root yet (each request's flush makes it durable first), else at once.
+        const computerMade = async (kind: string): Promise<void> => {
+          if (computerTold) return;
+          computerTold = true;
+          const entry = { kind: KINDS.computerMade, data: { computer: kind } };
+          if (!rootMade && !(await phasing.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
+            beforeRoot.push(entry);
+            return;
+          }
+          await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), context);
+        };
         phaseNow = phase;
         leftForNextTurn = false;
         const passGate = gate;
@@ -2157,7 +2178,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, rowSummaryOn, ...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
+        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -3135,13 +3156,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             for (const entry of entries) await tx.appendEntry(rootOf.id, { kind: entry.kind, data: entry.data as unknown as JsonValue });
           }, context) };
         }
-        // The run's own computer, made by this claim: its kind recorded once per claim, before any request of the claim
-        // (each request's flush makes it durable first), so a later claim knows the run had one (computer-journal.ts
-        // hadComputer) however this one ends.
-        if (restarts === 0 && spec.computer?.own) {
-          const [rootOf, kind] = [root, spec.computer.kind];
-          await harness.commit((tx) => tx.appendEntry(rootOf.id, { kind: KINDS.computerMade, data: { computer: kind } }), context);
-        }
         if (spec.computer?.hold && spec.computer.kind !== "sandbox") {
           const [journalOf, rootOf] = [harness, root];
           computerNow = journalHold(claim.runId, { kind: spec.computer.kind, hold: spec.computer.hold }, (entries) => journalOf.commit(async (tx) => {
@@ -3368,7 +3382,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const callId = `${outer}/${key}`;
             const catalog = mcp?.catalogOf(name) ?? name;
             const asked = spec.gate?.askedAs?.(catalog) ?? catalog;
-            const given = (await spec.gate?.({ callId, tool: catalog as never, args })) ?? "allow";
+            // Counted as any call of the run is (ranOf, approvedOf): a tool quota's `most` holds a served workflow's calls too.
+            const given = (await spec.gate?.({ callId, tool: catalog as never, args }, { ran: ranOf, approved: approvedOf })) ?? "allow";
             if (given === "deny") return { text: setToDenyText(asked, undefined, "server", "no"), isError: true, refused: true, fresh: true };
             if (typeof given === "object" && "deny" in given) return { text: given.deny, isError: true, refused: true, fresh: true };
             if (given !== "allow" && !learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(catalog)) {
@@ -3987,7 +4002,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The calls of `tool` the run's journal shows now (toolCalls): run to a good end, and every one with a result. Read
    *  over every agent conversation of the run (agentEntriesOf): the root's and each subagent's, so a child's calls count
    *  on the claim after a pause as on the one they ran in. */
-  async function ranOf(tool: string): Promise<ToolCalls> {
+  async function ranOf(tool: string | ((name: string) => boolean)): Promise<ToolCalls> {
     return toolCalls(await agentEntriesOf(gate!.journal, context), tool);
   }
 

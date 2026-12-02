@@ -40,6 +40,9 @@ export interface AgentProcessOptions {
 export interface AgentProcess {
   readonly connection: ClientConnection;
   readonly pid: number | undefined;
+  /** The launch's layers, each by its exact arguments, outermost first: what the process spawned ran, and the parent
+   *  watch inside it. The agent's own process is found below them (own-processes.ts agentWay). */
+  readonly layers: readonly (readonly string[])[];
   readonly exited: Promise<{ code: number | null; signal: string | null }>;
   alive(): boolean;
   stderrTail(): string;
@@ -50,7 +53,11 @@ export interface AgentProcess {
 
 /** Start the agent and open the client connection over its stdio. */
 export function startAgent(options: AgentProcessOptions): AgentProcess {
-  const run = confined(parentWatched({ command: options.command, args: [...options.args] }, options.parentWatch), options.confine);
+  const watched = parentWatched({ command: options.command, args: [...options.args] }, options.parentWatch);
+  const run = confined(watched, options.confine);
+  // Each layer of the launch by its exact arguments: the command spawned (the confinement's, or the parent watch's
+  // where there is none) and the parent watch's inside it.
+  const layers = [[run.command, ...run.args], [watched.command, ...watched.args]].filter((layer, i, all) => all.findIndex((other) => other.length === layer.length && other.every((arg, j) => arg === layer[j])) === i);
   const quiet = options.stderr === "none";
   const errTo = quiet ? "ignore" : "pipe";
   const child = spawn(run.command, run.args, { cwd: options.cwd, env: childEnv(options.from ?? process.env, options.env), detached: true, stdio: ["pipe", "pipe", errTo] });
@@ -113,5 +120,5 @@ export function startAgent(options: AgentProcessOptions): AgentProcess {
     connection.close(new Error(quiet
       ? `the agent's process ended (${end}); what it printed is kept nowhere`
       : `the agent's process ended: ${stderrTail().trim().slice(-300) || "it printed nothing"}`)));
-  return { connection, pid: child.pid, exited, alive: () => !done, stderrTail: quiet ? () => "" : stderrTail, ended: () => end, kill };
+  return { connection, pid: child.pid, layers, exited, alive: () => !done, stderrTail: quiet ? () => "" : stderrTail, ended: () => end, kill };
 }

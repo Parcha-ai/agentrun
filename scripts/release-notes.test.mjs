@@ -62,7 +62,7 @@ const changelog = `# Changelog
 test('the section is the version\'s, as the fold left it: every line under its heading up to the next version, and nothing of the others', () => {
   const beta43 = changelogSection(changelog, '0.1.0-beta.43');
   assert.match(beta43, /^- The old learning promotion loop is gone/);
-  assert.match(beta43, /- A tag carried this one past the release pull request's fold\.$/, 'the bullet the publish job\'s fold added is in it');
+  assert.match(beta43, /- A tag carried this one past the release pull request's fold\.$/, 'the bullet the verify job\'s fold added is in it');
   assert.doesNotMatch(beta43, /beta\.42|compiled once/);
   const beta41 = changelogSection(changelog, '0.1.0-beta.41');
   assert.match(beta41, /^\*\*Upgrading and going back:\*\*\n\n- Keep the same data folder/);

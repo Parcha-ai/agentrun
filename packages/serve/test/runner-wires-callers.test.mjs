@@ -5,7 +5,7 @@
 // Responses wire, never through the Messages translation (model-route.ts messagesFetch). The workflow's route is asked on
 // both of pi's wires (PI_WIRES, routeProviderOf).
 //
-// Table-driven over WIRES, through the loopback gateway stand-in: on each wire the ask and a model node land on that
+// Table-driven over pi's wires (PI_WIRES), through the loopback gateway stand-in: on each wire the ask and a model node land on that
 // wire's path and are booked on the run's own ledger; a model node past the cap is refused before it is sent.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -27,7 +27,6 @@ const { bookedAsk } = await import("../dist/runner/sdk-ask.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
-const { WIRES } = await import("../dist/wires.js");
 
 const KEY = `not-a-secret-${"w"}`;
 const TIMING = { leaseMs: 1_000, renewEveryMs: 250, stopMarginMs: 300, pollMs: 20, commandPollMs: 30 };
@@ -174,8 +173,8 @@ test("a workflow model node whose route tells a refused credential (a ChatGPT pl
   assert.ok(told.length >= 1 && told.every((credential) => credential === KEY), `told the refused credential: ${told.length}`);
 });
 
-test("the table names every wire", () => {
-  assert.deepEqual(Object.keys(SOURCES).sort(), Object.keys(WIRES).sort());
+test("the table names every wire pi speaks", () => {
+  assert.deepEqual(Object.keys(SOURCES).sort(), [...PI_WIRES].sort());
 });
 
 test("a workflow's model route is asked on both of pi's wires: on serve's gateway its model node gets the gateway's own Responses route, not the Messages translation", async () => {

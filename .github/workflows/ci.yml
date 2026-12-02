@@ -226,6 +226,14 @@ jobs:
       # TypeScript 5.4.5, the consumers' TypeScript floor.
       - if: matrix.shard == 'checks'
         run: node scripts/check-typescript-floor.mjs
+      # A release cut (scripts/release-cut.mjs) of the main commits beta.80 and beta.81 were released from gives their release
+      # commits' trees, byte for byte. It reads the release history, which only this shard's checkout has: the other shards
+      # skip the test, and here a missing history fails it.
+      - name: A cut of beta.80's and beta.81's main commits is their release trees
+        if: matrix.shard == 'checks'
+        env:
+          AGENTRUN_RELEASE_GOLDEN_REQUIRED: '1'
+        run: node --test --test-name-pattern="release commit, tree" scripts/release-cut.test.mjs
       # The Codex pins for every platform, not only this runner's: each platform package fetched from the registry at its
       # pinned integrity, and its binary and code-mode host hashed against the pins. The adapter checks both at every Codex
       # start, so a wrong pin refuses every Codex start on its platform. Run when a change reaches the pins or the check;
@@ -1009,3 +1017,50 @@ jobs:
           spec/lean/.lake/validator-corpus.json
       - name: The Lean validator accepts everything the TypeScript validator accepts
         run: lake exe validator-sweep .lake/validator-corpus.json
+
+  release-archives:
+    # The release's archives, made in the merge queue so the release need not make them after the merge. The queue's commit is
+    # the commit main moves to, and release-cut.yml cuts each release off it: this job cuts it the same way, in this checkout only
+    # (scripts/release-cut.mjs --local: the same files, so the same tree, for a cut on the same day with the same previous
+    # release), then builds and verifies the cut's archives as release.yml's verify job would (.github/actions/release-archives), and keeps
+    # .release/ as release-archives-<tree>. release.yml's gate waits for this job and takes the artifact only when its tree is the
+    # tag's (scripts/release-prebuilt.mjs); a cut with another tree builds its own. A commit with no fragment to release is not
+    # cut. Not in verify's needs nor a required check: a failure here costs a release the time to build, and stops no merge.
+    # Set up as release.yml's verify job is (npm and the repository's pnpm from npm, no dependency cache), since its archives are the
+    # ones npm gets.
+    if: github.event_name == 'merge_group'
+    runs-on: *own-runner
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Every tag, for the previous release and the version; main, for which of them are off it; the history, for the fold.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      - name: Cut this commit as release-cut.yml will, tagged in this checkout only
+        id: cut
+        run: node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - name: Check out the cut
+        if: steps.cut.outputs.skip != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.cut.outputs.tag }}
+        run: git checkout -q --detach "$RELEASE_TAG"
+      - name: Build and verify the cut's archives
+        if: steps.cut.outputs.skip != 'true'
+        uses: ./.github/actions/release-archives
+        with:
+          version: ${{ steps.cut.outputs.tag }}
+      - name: Keep the archives for the release
+        if: steps.cut.outputs.skip != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-archives-${{ steps.cut.outputs.tree }}
+          path: .release
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true

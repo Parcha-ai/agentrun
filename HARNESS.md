@@ -1,7 +1,7 @@
 # Adding a harness
 
 A harness is the loop that runs an AgentRun agent: it sends the model the conversation and runs the tool calls that
-come back. AgentRun ships pi, Claude Code, Codex, OpenCode, Goose and Cursor. There are two ways to add another one
+come back. AgentRun ships pi, Claude Code, Codex, OpenCode, Goose, Cursor and agy (Antigravity's CLI). There are two ways to add another one
 without changing AgentRun:
 
 - **A recipe** ([below](#a-recipe)): a JSON file that says how to run an [Agent Client Protocol](https://agentclientprotocol.com)
@@ -213,7 +213,7 @@ refused (`RECIPE_INVALID`, or the code of the rule it would break).
 
 | Field | Required | What it holds |
 | --- | --- | --- |
-| `id` | yes | The harness's id: lowercase letters, digits and `-`, starting with a letter, at most 40 characters. Not an id the server's harness table already has (`pi`, `claude-agent`, `codex`, `opencode`, `goose`, `cursor`) nor a name serve reserves: one its own runs carry (`learning`, `sdk`, `cli`, `codex-cli`, `claude-code-cli`, `workflow`, `claude-agent-sdk`, `codex-sdk`, `eve`, `external`) or every object has (`constructor`). |
+| `id` | yes | The harness's id: lowercase letters, digits and `-`, starting with a letter, at most 40 characters. Not an id the server's harness table already has (`pi`, `claude-agent`, `codex`, `opencode`, `goose`, `cursor`, `agy`) nor a name serve reserves: one its own runs carry (`learning`, `sdk`, `cli`, `codex-cli`, `claude-code-cli`, `workflow`, `claude-agent-sdk`, `codex-sdk`, `eve`, `external`) or every object has (`constructor`). |
 | `label` | yes | The harness's name in a sentence, 1 to 80 characters, none a control character. |
 | `release` | yes | Where the binary comes from: `{ "registry"?: ID, "version": VERSION, "archives": { PLATFORM: ARCHIVE } }`. `registry` is the agent's id in the ACP registry, when it comes from there; `version` its version there, or the vendor's own release's. |
 | `release.archives.PLATFORM` | at least one | `PLATFORM` as the registry names it: `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, `darwin-x86_64`. `ARCHIVE` is `{ "url", "format", "sha256" \| "sha512", "cmd", "binarySha256"?, "treeSha256"?, "args"? }`: `url` the registry's `archive` (https), `format` `"tar.bz2"`, `"tar.gz"` or `"zip"` (the formats the installer unpacks), and one digest of the archive: `sha256` the registry's `sha256` (64 lowercase hex digits; when the registry lists none, the sha256 of the archive you downloaded and checked yourself), or `sha512` (128) where the vendor's own manifest lists that, as Google's agy CLI manifests do. `cmd` the registry's `cmd` (the binary's path inside the archive, `./agent`). `binarySha256`, when you know it, is the sha256 of the unpacked binary, and `treeSha256` the digest of every file the archive unpacks to; leave either out and the first install records it (rule 2). `args`, when the registry lists them for this platform alone (Antigravity's linux `["--uid="]`), start the agent on this platform in place of the top-level `args`. |
@@ -229,7 +229,9 @@ refused (`RECIPE_INVALID`, or the code of the rule it would break).
 | `state` | no | Folders in the private HOME where the agent keeps its sessions (`.local/share/agent/sessions`). AgentRun copies them into the session's records after each turn, so a session survives a crash and moves to another runner. It keeps only the bytes that changed since the last copy, never SQLite's `-shm` file, and at most 8 MiB per session. Past that, the run says so and a resume starts the agent fresh with the conversation so far. |
 | `mcpConfigs` | no | MCP config files the agent reads, each JSON with an `mcpServers` object: `~/path` or `$HOME/path` in the session's private HOME, any other path in its work directory (Cursor's recipe: `~/.cursor/mcp.json` and `.cursor/mcp.json`). Under a per-start name for AgentRun's MCP server (see `quirks`), a recipe that lists at least one keeps the first start's name for the whole run; one that lists none names the server afresh at each start. One that declares a server under the kept name has it refused at the start, as `quirks` says; so does one that is no regular file, is over 1 MiB or fails to read, or does not parse but names it or holds a `\u` escape. The file is never edited, and one that does not parse and names nothing declares nothing. |
 | `declares` | yes | What the agent says it can do at ACP `initialize`: `{ "load": true \| false, "mcp": "http" \| "stdio" }`. `load` is whether it resumes a session with `session/load`; `mcp` is how it takes AgentRun's tools (an MCP server over HTTP, or over stdio). A run is refused (`ACP_CAPABILITY_MISMATCH`) when the agent says otherwise. |
-| `quirks` | no | `{ "mcpCall": "match" \| "mint", "permissionTie": "title" }`. `mcpCall`: how an MCP call is tied to the agent's tool call, for an agent that announces its calls late (`mint`). `permissionTie`: for an agent that asks permission before every MCP call whatever its config says (Cursor's allowlist with an empty `allow`; agy), the adapter answers its request for an AgentRun tool that `announces` named `allow_once` when the request's title names the same tool, and the server's gate asks at the MCP call. Under it AgentRun's MCP server always goes by a name of the run's own (`ar` and 6 random hex digits; the default prefix reads `ar3f…__`, and Goose's permission file names that), so a second server named exactly `agentrun` never passes for it. The name is minted at the run's first start and given again at each later one: an agent may keep, with its session, the name it was first given and title a resumed run's calls under it (Cursor does). A file in `mcpConfigs` that declares a server under that name has it refused at the start: AgentRun's server gets a fresh name, kept from then on, and the run gets a notice naming the file. The name is the run's own, not secret from the agent: its model reads it in its tool list. The server's gate asks about a request for a call the `announces` server field names as another server's with that server's name beside the title (`server`). Without it, every permission request goes to the server's gate. Most agents need neither. |
+| `quirks` | no | `{ "mcpCall": "match" \| "mint", "permissionTie": "title", "mcpHttp": "unadvertised" }`. `mcpHttp`: on `declares.mcp` `"http"` alone, for an agent that takes AgentRun's MCP server over http though its `initialize` does not advertise `mcpCapabilities.http` (agy 1.5.14 advertises no `mcpCapabilities` and connects to the http server `session/new` names); without it such an agent is refused `ACP_CAPABILITY_MISMATCH`. `mcpCall`: how an MCP call is tied to the agent's tool call, for an agent that announces its calls late (`mint`). `permissionTie`: for an agent that asks permission before every MCP call whatever its config says (Cursor's allowlist with an empty `allow`; agy), the adapter answers its request for an AgentRun tool that `announces` named `allow_once` when the request's title names the same tool, and the server's gate asks at the MCP call. Under it AgentRun's MCP server always goes by a name of the run's own (`ar` and 6 random hex digits; the default prefix reads `ar3f…__`, and Goose's permission file names that), so a second server named exactly `agentrun` never passes for it. The name is minted at the run's first start and given again at each later one: an agent may keep, with its session, the name it was first given and title a resumed run's calls under it (Cursor does). A file in `mcpConfigs` that declares a server under that name has it refused at the start: AgentRun's server gets a fresh name, kept from then on, and the run gets a notice naming the file. The name is the run's own, not secret from the agent: its model reads it in its tool list. The server's gate asks about a request for a call the `announces` server field names as another server's with that server's name beside the title (`server`). Without it, every permission request goes to the server's gate. Most agents need neither. |
+| `ownTools` | no | `"refused"`: the agent's own tools (its shell, its file edits and fetches, anything its subagents run) never run on the host that runs it. Every permission request that is not for an AgentRun tool is answered `reject_once` at once: the server's gate is not asked, whatever the run's approvals say, nothing is journaled, and the run gets one notice a turn. A request a parked run left waiting is refused on the resume the same way. If the agent runs something of its own anyway (a call of a kind with effects, `execute`, `edit`, `delete` or `move`, that it reports completed, or, on Linux, any process it starts other than AgentRun's stdio MCP bridge, read from `/proc` every 100 ms; on MCP over http the agent is given no bridge, so no process it starts is let be), the run fails `ACP_OWN_TOOL_RAN`, the agent's process group is ended, and no agent is started again for it. The agent's own process is found below the adapter's own launch layers (the confinement's command, the parent watch), by the recipe's `command` and `args`; a script run by its `#!` line (its interpreter before them) is found too. A `command` that runs another program (a launcher script that execs a different binary) leaves no process the launch can name as the agent's, so under `ownTools` its start is refused with `ACP_OWN_TOOL_RAN` before any session opens: point `command` at the agent's own binary or script. For an agent whose own tools have no switch that holds over ACP (agy 1.5.14: its `settings.json` deny rules are not applied to an ACP client's requests). The bridge is told by the file its process runs (`/proc/<pid>/exe`), which a host denies where `node` carries file capabilities (its processes are then not dumpable) and the server runs without them: there a recipe on MCP over stdio fails `ACP_OWN_TOOL_RAN` at its bridge's start, closed. Put such an agent on MCP over http. The process watch is a second line: a process that leaves the agent's tree before it is read is not seen; the refusal is the guard. |
+| `work` | no | `"fresh"`: the agent's working directory is the session's own `work` folder, removed and made again (mode 0700) at each start, whatever directory the host lends; and the session folder must be a real directory (no link), the server user's own, that no one else and no group can write (`ACP_WORK_NOT_PRIVATE` otherwise, and the agent is not started). For an agent that reads code or config from its working directory at start (agy 1.5.14 starts every server `.agents/mcp_config.json` lists there, unasked). Its HOME and temp folder are emptied at each start already. |
 | `description` | no | A sentence about the agent. |
 
 An example, for an agent called Acme that bills through AgentRun's proxy:
@@ -616,6 +618,30 @@ Studio saved for the harness alone (`keys`, `keyMethod` `gemini-api-key`).
 The built-in Cursor recipe in `packages/run-adapters-acp/recipes/cursor.json` is the ACP adapter's own, not this file's
 format, and runs on Cursor's key alone.
 
+### agy, built in
+
+The built-in `agy` harness runs the same CLI as the Antigravity recipe, version 1.5.14 (`AGY_PIN`), on Gemini models of
+the server's model gateway rather than a key or a sign-in of its owner's. Its owner installs it with
+`agentrun harness install agy`, which puts the pinned binary in `<data>/harnesses/agy/antigravity`; it is listed once
+that binary is there and its digest matches. Its recipe is `packages/run-adapters-acp/recipes/agy.json`.
+
+- **Its models**: one of `agent-model/gemini-4-neon` (the default), `gemini-4-argon`, `gemini-4-carbon`,
+  `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.7-flash` and `gemini-3.6-flash`, each run at agy's `high` level,
+  on the gateway at `AGENT_MODEL_BASE_URL` with its key. No Google key of the host's is read. Any other model is
+  refused before anything starts.
+- **Its proxy**: agy gets the proxy's address in `GOOGLE_GEMINI_BASE_URL` and a key that only opens the proxy in
+  `GEMINI_API_KEY`. The proxy forwards the run's model's `streamGenerateContent` and `generateContent` alone. agy's side
+  call on `gemini-3.1-flash-lite-preview` (a title) is sent on the run's model. Every request is booked against the
+  run's cap. A hosted tool (`googleSearch`, `codeExecution`, ...), a part the provider would fetch (`fileData`) and a
+  cached context are refused.
+- **Its own tools are never offered**: agy declares its own tools (`run_command`, `write_file`, `edit_file`,
+  `invoke_subagent`, `swarm`, `run_workflow`, ...) beside AgentRun's. The proxy takes out every function declaration
+  but AgentRun's, by the name agy gives them at that start (`mcp_<server>_<tool>`). With none of AgentRun's left, it
+  turns function calling off. The recipe's `"ownTools": "refused"` refuses any own call that is asked anyway, and
+  `"work": "fresh"` starts agy in an emptied folder of its own.
+- **Off where the server serves others** until `AGENTRUN_SERVE_HARNESSES` names it, as Goose, OpenCode, Cursor and the
+  Antigravity recipe are.
+
 ### Limits today
 
 - A saved harness key carries no stamp of the seal key it was sealed under. A key that no longer opens, after the seal
@@ -624,7 +650,8 @@ format, and runs on Cursor's key alone.
   tree, plus `homeArg` and the folder, with nothing the agent prints kept.
 - The installer unpacks archives alone; some registry agents ship an npm or uv package with no archive at all. See
   [HARNESS-SCORECARD.md](HARNESS-SCORECARD.md).
-- Proxy billing takes Anthropic's Messages API as Goose speaks it (tool names, betas). An agent on another wire is
-  plan-billed, or needs a harness module.
+- A recipe's proxy billing takes Anthropic's Messages API as Goose speaks it (tool names, betas). An agent on another
+  wire is plan-billed, or needs a harness module. The built-in agy is the one harness on Gemini's API, and only on the
+  server's gateway.
 - The environment check reads `/proc` (Linux). Side requests beyond loopback are seen for an agent that honors
   `HTTPS_PROXY`.

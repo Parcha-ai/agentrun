@@ -318,7 +318,9 @@ run's claim from the kernel. It gives back:
 - The run's computer at the claim (`computerForClaim` in `workspace/computer-for-claim.ts`): the setting is resolved in the
   server's mode against the computer package's kind registry (`resolve-computer.ts`), started for the run under its
   claim (labels `agentrun.run` and `agentrun.epoch`; the run's folder mounted only where the provider mounts it), and
-  released once at the run's end. A computer that cannot be had is refused in words with `computer_unavailable`; kind
+  released once at the run's end. A sandbox starts at the run's first tool call that uses it, not at the claim, so a
+  run whose model never calls it rents none; a held run, a checkout, `computer.needs`, a persistent setting, a paired
+  computer and one kept at a park start at the claim, as a desktop or a phone does. A computer that cannot be had is refused in words with `computer_unavailable`; kind
   `none` is no computer. Providers are made from `@parcha/agentrun-computer` with the keys the store holds
   (`workspace/computer-providers.ts`). A desktop or phone has a hold on who drives it, the agent or its owner
   (`workspace/computer-hold.ts`).

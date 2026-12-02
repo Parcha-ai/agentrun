@@ -19,6 +19,8 @@ import { SAMPLES } from "./fixtures/media-samples.mjs";
 import { follow, runDir, scratch, serve, startRun } from "./support.mjs";
 
 const FAUX_WEB_FILES = new URL("./fixtures/faux-web-files.mjs", import.meta.url).pathname;
+/** The User-Agent serve's fetches of a run's URLs send: `AgentRun/<serve's version> (+<the public repository>)`. */
+const AGENTRUN_UA = `AgentRun/${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version} (+https://github.com/Parcha-ai/agentrun)`;
 const MiB = 1024 * 1024;
 const PRIVATE = "10.0.0.5"; // key-gate: denylist an address web_save must refuse
 const LINK_LOCAL = "169.254.169.254"; // key-gate: denylist the metadata address web_save must refuse
@@ -989,4 +991,19 @@ test("web_save's description tells the model where untyped and XML text saves: .
   assert.match(description, /no type \(application\/octet-stream or none\)[^.]*\.txt or a \.csv/, description);
   assert.match(description, /declares XML[^.]*\.txt alone/, description);
   assert.match(description, /UTF-8 text with no NUL/, description);
+});
+
+test("web_save sends AgentRun's User-Agent on every hop, a redirect's too", async (t) => {
+  const { ws } = await folders(t);
+  const net = network({ answers: {
+    "https://fal.example/r/1": () => new Response(null, { status: 302, headers: { location: "https://v3.cdn.example/files/a.png" } }),
+    "https://v3.cdn.example/files/a.png": () => new Response(BODY.png, { status: 200, headers: { "content-type": "image/png" } }),
+  } });
+  const sent = [];
+  const fetchImpl = (url, init) => (sent.push([url.href, init.headers["user-agent"]]), net.fetchImpl(url, init));
+
+  const saved = await webSave({ url: "https://fal.example/r/1", path: "media/a.png" }, ws, { lookup: net.lookup, fetchImpl });
+
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+  assert.deepEqual(sent, [["https://fal.example/r/1", AGENTRUN_UA], ["https://v3.cdn.example/files/a.png", AGENTRUN_UA]]);
 });

@@ -141,6 +141,10 @@ test("only the policy's routes, by their exact text: an absolute URL, a foreign 
   assert.ok(refusals.some((l) => l.path === '/v1/files' && l.method === 'POST'));
   assert.ok(!JSON.stringify(hooks.logged).includes(KEY), 'a report never carries the session key');
   assert.throws(() => matchRoute(policy.routes, 'POST', 'v1/test'), /not one the table can match/);
+  // A colon in a route's path (Gemini's `models/<m>:generateContent`) matches by its exact text; a scheme never does.
+  const colon = [{ method: 'POST', path: '/v1beta/models/m:generateContent' }];
+  assert.equal(matchRoute(colon, 'POST', '/v1beta/models/m:generateContent').route, colon[0]);
+  for (const path of ['/v1beta/models/m:countTokens', '/v1beta/models/m:generateContent:x', 'http:/v1beta/models/m:generateContent', 'http://h/v1beta/models/m:generateContent']) assert.throws(() => matchRoute(colon, 'POST', path), /not in the table|not one the table can match/, path);
   // A query the route lists exactly passes, and is forwarded as the table has it; any other is refused.
   for (const path of ['/v1/test?beta=false', '/v1/test?beta=true&x=1', '/v1/test?beta=true?', '/v1/count?beta=true']) assert.equal((await send(p.url, { path })).status, 403, path);
   assert.equal(forwarded.length, 0);
