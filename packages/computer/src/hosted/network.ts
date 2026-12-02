@@ -16,6 +16,9 @@ import type { AllowCapability, NetworkForm, NetworkPolicy, NetworkSpec } from ".
 
 /** The label a computer whose network is open or a list carries: its form, as init was given it. None carries none. */
 export const NETWORK_LABEL = `${COMPUTER_LABEL}.network`;
+/** "1" on a machine whose vendor holds it to its list too (NetworkSpec's vendor): a retry of its request that asks the
+ *  vendor to hold it is refused unless the machine carries it (provider.ts #labelDiffer). */
+export const VENDOR_LABEL = `${COMPUTER_LABEL}.vendor`;
 
 const EGRESS_DIR = `${DAEMON_IN_COMPUTER.slice(0, DAEMON_IN_COMPUTER.lastIndexOf("/"))}/egress`;
 /** Where init's proxy listens, and where it writes the form it serves (daemon/internal/egress/serve.go). */

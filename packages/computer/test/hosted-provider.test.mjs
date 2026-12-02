@@ -1690,6 +1690,24 @@ test("a list the vendor holds too (network vendor): where the vendor keeps a hos
 	assert.equal("egressOnly" in only(plain.fake).request, false, "open at the vendor");
 });
 
+test("a retry that asks the vendor to hold its computer to the list is refused as exists when the computer of its request is open at the vendor; one asking for the list alone takes a computer the vendor holds (#4577 review)", async () => {
+	const VENDOR_LABEL = "agentrun.computer.vendor";
+	const { provider, fake } = setup(OPEN, { facts: DOMAIN_LISTS });
+	const first = made(await provider.create({ ...SPEC, network: { allow: REGISTRIES } }, { requestId: "vendor-retry" }));
+	assert.equal(VENDOR_LABEL in only(fake).request.labels, false, "open at the vendor");
+	const stronger = await provider.create({ ...SPEC, network: VENDOR_LIST }, { requestId: "vendor-retry" });
+	assert.equal(stronger.error?.code, "exists");
+	assert.match(stronger.error.message, /agentrun\.computer\.vendor/);
+	assert.equal(fake.machines.size, 1, "no second machine");
+	assert.equal(made(await provider.create({ ...SPEC, network: { allow: REGISTRIES } }, { requestId: "vendor-retry" })).id, first.id, "the same create still answers");
+	const held = setup(OPEN, { facts: DOMAIN_LISTS });
+	const kept = made(await held.provider.create({ ...SPEC, network: VENDOR_LIST }, { requestId: "vendor-held" }));
+	assert.equal(only(held.fake).request.labels[VENDOR_LABEL], "1");
+	assert.equal(made(await held.provider.create({ ...SPEC, network: VENDOR_LIST }, { requestId: "vendor-held" })).id, kept.id);
+	assert.equal(made(await held.provider.create({ ...SPEC, network: { allow: REGISTRIES } }, { requestId: "vendor-held" })).id, kept.id, "held at the vendor too: more than the retry asks");
+	assert.equal(held.fake.machines.size, 1);
+});
+
 test("a list the vendor holds too is refused in words, nothing made, where the vendor can't hold the machine to it: no host list at the vendor, the operator's public egress, a *. name or an address, more than 100 names, a vendor that is not true", async () => {
 	const words = (options, facts, network) => setup({ ...OPEN, ...options }, { facts }).provider.check({ ...SPEC, network }).map(({ field, message }) => `${field}: ${message}`);
 	const cant = (why) => `network: Fakehost can't hold the machine itself to the list: ${why}; ask for the list without vendor (init's proxy holds its programs to it), or none`;
