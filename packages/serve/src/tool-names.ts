@@ -81,6 +81,39 @@ export function monidNameOf(name: string): { provider: string; endpoint: string 
   return parsed?.kind === "monid" ? { provider: parsed.provider, endpoint: parsed.endpoint } : undefined;
 }
 
+/** The monid endpoints that do what the built-in web_search and web_fetch do (search the web, answer from a search,
+ *  read a page), each `<provider>/<endpoint>` with what it does in words. A named list, kept here alone: the save's
+ *  warning (monid.ts pinMonid) and the console's monid cards read it. A data product (a person's or a company's
+ *  enrichment, a company's news) is not on it. */
+export const MONID_WEB_ENDPOINTS: Readonly<Record<string, string>> = Object.freeze({
+  "exa/search": "searches the web",
+  "exa/answer": "answers a question from a web search",
+  "exa/contents": "reads web pages",
+  "exa/find_similar": "searches the web for pages like a given one",
+  "keenable/v1/search": "searches the web",
+});
+/** The built-in web tools a MONID_WEB_ENDPOINTS endpoint duplicates. */
+const BUILT_IN_WEB = ["web_search", "web_fetch"];
+/** The reason of a save's warning for such an endpoint (builtInWebWords). */
+export const BUILT_IN_WEB_REASON = "built_in_web";
+/** The warning for the monid grant `grant` among the agent's `tools`: an endpoint on MONID_WEB_ENDPOINTS, or a provider's
+ *  wildcard holding any, granted beside web_search or web_fetch. A warning, never a refusal: the grant saves and runs.
+ *  Undefined for any other grant, or when neither built-in web tool is granted. */
+export function builtInWebWords(grant: string, tools: readonly string[]): string | undefined {
+  if (!tools.some((tool) => BUILT_IN_WEB.includes(tool))) return undefined;
+  const parsed = parseToolName(grant);
+  const tail = "web_search and web_fetch are built in, so the agent doesn't need";
+  if (parsed?.kind === "monid") {
+    const does = MONID_WEB_ENDPOINTS[`${parsed.provider}/${parsed.endpoint}`];
+    return does === undefined ? undefined : `${grant} ${does}; ${tail} it.`;
+  }
+  if (parsed?.kind !== "monid-provider") return undefined;
+  const held = Object.keys(MONID_WEB_ENDPOINTS).filter((endpoint) => endpoint.startsWith(`${parsed.provider}/`));
+  if (!held.length) return undefined;
+  const named = held.length === 1 ? held[0] : `${held.slice(0, -1).join(", ")} and ${held.at(-1)}`;
+  return `${grant} grants ${named}, which search the web or read its pages; ${tail} them.`;
+}
+
 /** One MCP tool's catalog name, `mcp:<server>/<tool>`: what the gate, the pin and the timeline key its calls by. */
 export const mcpToolName = (server: string, tool: string): string => formatToolName({ kind: "mcp", server, tool });
 

@@ -23,7 +23,9 @@ export const GUARD: Guard = {
   html: async (html, url, options) => (await import("@parcha/pi-browser")).readPage(html, url, options),
 };
 
-export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Parallel key in Settings → API Keys to search with a key.";
+/** Serve's words for the keyless search's limit: retry, or a Parallel key where the console saves it (the keys page's
+ *  Tool keys group: key-words.ts' parallel row). */
+export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute, or add a Parallel key in Settings → API Keys → Tool keys to search with a key.";
 
 /** Under `--faux` only: a module whose default export gives `{ lookup, fetchImpl }` for the fetch. */
 export const FAUX_WEB_ENV = "AGENTRUN_SERVE_FAUX_WEB";

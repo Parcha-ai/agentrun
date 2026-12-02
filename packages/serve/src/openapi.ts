@@ -49,7 +49,7 @@ import { PLACE_MODES } from "./place.js";
 import { TOOL_FIELDS, TOOL_KEYS, UNREADABLE } from "./tool-keys.js";
 import { MAX_KEY as MAX_RUN_KEY } from "./run-keys.js";
 import { MCP_AUTH_TYPES } from "./mcp-probe.js";
-import { CATALOG_KEY_PATTERN, MCP_SERVER_NAME } from "./tool-names.js";
+import { BUILT_IN_WEB_REASON, CATALOG_KEY_PATTERN, MCP_SERVER_NAME } from "./tool-names.js";
 import { MAX_PRIVATE_HOSTS } from "./mcp-private-hosts.js";
 import { COMPOSIO_KEY_ENVS, COMPOSIO_ORIGIN } from "./composio-made.js";
 import { COMPOSIO_AUTH_CONFIG_ID, COMPOSIO_USER_ID } from "./composio-preset.js";
@@ -5552,6 +5552,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(PRICED_BY_USAGE)) {
     issueReason.enum = [...issueReason.enum, PRICED_BY_USAGE];
     fields.push(`InputIssue.reason.${PRICED_BY_USAGE}`);
+  }
+  // A save's warning for each monid endpoint the built-in web_search or web_fetch granted beside it already covers
+  // (tool-names.ts builtInWebWords).
+  if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(BUILT_IN_WEB_REASON)) {
+    issueReason.enum = [...issueReason.enum, BUILT_IN_WEB_REASON];
+    fields.push(`InputIssue.reason.${BUILT_IN_WEB_REASON}`);
   }
   // template-plan/2: an apply's warning, and its plan's, for MCP tools of its package it leaves ungranted (server.ts prepareApply).
   if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(NOT_GRANTED)) {
