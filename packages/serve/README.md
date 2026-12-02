@@ -414,7 +414,8 @@ a run; a run in a process of its own is told by its runner, and posts its conten
 harness, whose trace is made from its session's events. On pi, the model's text is each turn's answer as pi keeps it
 in its own record (read as the turn ends), so text pi's model says before a tool call in the same turn is not among
 the output messages; a pi-native tool's result (the browser's, a subagent's) is kept as a host tool's is. Codex's own
-built-in tools report no result text, so their spans carry none.
+built-in tools report no result text, so their spans carry none. A workflow's run, a backend SDK run and a native
+job carry no content yet: their spans are as they are with capture off.
 
 | Span | Attribute | Value |
 | --- | --- | --- |
