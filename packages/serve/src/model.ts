@@ -724,7 +724,7 @@ export async function unpricedModels(env: NodeJS.ProcessEnv, ref: string | undef
   // The models sent to the gateway, each priced as the gateway's (gatewayPrices): every one on a wire the gateway serves,
   // and on another wire one its harness's base sends there too (claude-agent's Messages where ANTHROPIC_BASE_URL names
   // the gateway: providerFor's priceModel is the gateway's), as the claimed run prices it (runModels).
-  const sent = facts && !wireOf(facts.wire)?.gateway ? new Map([...byTier].filter(([, model]) => priceModelFor(facts.wire, env, model, harness).provider === MODEL_PROVIDER)) : byTier;
+  const sent = facts && !wireOf(facts.wire)?.gateway ? new Map([...byTier].filter(([, model]) => priceModelFor(facts.wire, env, model, harness ?? DEFAULT_HARNESS).provider === MODEL_PROVIDER)) : byTier;
   if (!sent.size) return routers;
   const priced = await gatewayPrices(env, sent, namedBy);
   return [...new Set([...routers, ...[...sent.values()].map((model) => model.modelId).filter((id) => !priced.has(id))])];
