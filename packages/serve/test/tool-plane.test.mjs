@@ -371,7 +371,7 @@ test("settings are checked before anything is kept: an unknown tool, a provider 
 });
 
 test("GET and PUT /v2/settings/tools: the defaults, a PUT that replaces them, kept as the store's tool-settings row across a restart; refusals by field; capabilities, the one catalog, and an agent's projection of it say what they resolve to at once", async (t) => {
-  withEnv(t, { AGENT_MODEL: "anthropic/claude-sonnet-5-5" }, ["PARALLEL_API_KEY", "AGENT_MODEL_BASE_URL"]);
+  withEnv(t, { AGENT_MODEL: "anthropic/claude-sonnet-5-5", FIRECRAWL_API_KEY: "test-firecrawl-key" }, ["PARALLEL_API_KEY", "AGENT_MODEL_BASE_URL"]);
   const first = await serve(t);
   const { api } = first;
   const doc = (await api("GET", "/openapi.json")).body;
@@ -385,6 +385,17 @@ test("GET and PUT /v2/settings/tools: the defaults, a PUT that replaces them, ke
     ["web_fetch", ["auto", "firecrawl", "firecrawl-keyless", "kernel", "parallel"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
     ["web_search", ["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"], "auto", "auto", { pi: "firecrawl-keyless", "claude-agent": "firecrawl-keyless", codex: "firecrawl-keyless", opencode: "firecrawl-keyless" }],
   ]);
+
+  assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "firecrawl" }, web_fetch: { provider: "firecrawl" } })).status, 200);
+  const firecrawlCaps = (await api("GET", "/capabilities")).body;
+  for (const name of ["web_search", "web_fetch"]) assert.equal(firecrawlCaps.tools.find((tool) => tool.name === name).resolves.pi, "firecrawl");
+  meets("/capabilities", "get", firecrawlCaps);
+  const firecrawlAgent = await api("POST", "/agents", agent("keyed-firecrawl", { tools: ["web_search", "web_fetch"] }));
+  assert.equal(firecrawlAgent.status, 201, JSON.stringify(firecrawlAgent.body));
+  const firecrawlView = (await api("GET", "/agents/keyed-firecrawl")).body;
+  for (const name of ["web_search", "web_fetch"]) assert.equal(firecrawlView.tools.find((tool) => tool.name === name).resolved, "firecrawl");
+  meets("/agents/{agent_id}", "get", firecrawlView);
+  assert.equal((await api("PUT", "/settings/tools", {})).status, 200);
 
   for (const [body, fields] of [
     [{ ask_person: { provider: "native" } }, [["ask_person.provider", "not_allowed"]]],
