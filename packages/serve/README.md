@@ -369,7 +369,10 @@ its traces only when its own environment opts in, as the [GenAI conventions][ote
 
 Set it where the runner starts (the server, or `agentrun-serve runner`). Like every `OTEL_*` variable it never reaches
 a run; a run in a process of its own is told by its runner, and posts its content to it. It covers a run on a pi or CLI
-harness, whose trace is made from its session's events.
+harness, whose trace is made from its session's events. On pi, the model's text is each turn's answer as pi keeps it
+in its own record (read as the turn ends), so text pi's model says before a tool call in the same turn is not among
+the output messages; a pi-native tool's result (the browser's, a subagent's) is kept as a host tool's is. Codex's own
+built-in tools report no result text, so their spans carry none.
 
 | Span | Attribute | Value |
 | --- | --- | --- |

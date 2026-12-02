@@ -66,7 +66,7 @@ OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
 
 or the pinned conventions' own, `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`, which decides whenever it is
 set (`NO_CONTENT` or `EVENT_ONLY` keep content off). A run never receives either. It covers a run on a pi or CLI
-harness. The run's `invoke_agent` span then
+harness (on pi, the model's text is each turn's answer). The run's `invoke_agent` span then
 carries its system prompt (`gen_ai.system_instructions`), the messages its model was given (`gen_ai.input.messages`)
 and the model's text (`gen_ai.output.messages`), and each `execute_tool` span the call's arguments
 (`gen_ai.tool.call.arguments`) and, for a call that succeeded, its result (`gen_ai.tool.call.result`). Every string goes
