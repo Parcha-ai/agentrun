@@ -261,8 +261,10 @@ provider.
   `CreatedComputer.tripwire`. The claim sends each call at once and holds its answer until the tripwire settles. On
   any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
   deletes the computer and the tripwire fails `refused` in words; every held and later answer is that refusal, the run
-  ends failed in the same words, and the claim never makes the computer again in its place. A computer is released
-  only after its tripwire settled. A tripwire that passes says its accepted-with-no-answer targets on `onNote`, not in
+  ends failed in the same words, and the claim never makes the computer again in its place. A call cancelled while
+  its answer is held answers `aborted` at once, but a computer is released only after its tripwire settled, so a run
+  cancelled under it ends once the probe does (its bounds, below: milliseconds where every target is refused, up to
+  the 10 s read bound where a firewall accepts first). A tripwire that passes says its accepted-with-no-answer targets on `onNote`, not in
   create's `notes`.
 
 - **Targets.** `host:port` is tried over TCP; `host:port/udp` (the `/udp` suffix, on `--connect` and in a provider's

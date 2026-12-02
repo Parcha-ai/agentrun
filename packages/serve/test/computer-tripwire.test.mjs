@@ -55,6 +55,29 @@ test("a tripwire that fails: every call, the one held and each after, answers re
   assert.deepEqual(stops, [WORDS], "stopped once");
 });
 
+test("a call cancelled while its answer is held answers aborted at once, without waiting for the tripwire, which still holds its release", async () => {
+  const wire = deferred();
+  const stops = [];
+  const { sent, client } = echoing();
+  const held = tripwireHeld(client, wire.promise, async (words) => void stops.push(words));
+  const cancel = new AbortController();
+  const answer = held.client.call("files.read", { path: "/work/a" }, { signal: cancel.signal });
+  assert.equal(await pending(answer), true);
+  cancel.abort();
+  const read = await answer;
+  assert.equal(read.ok, false);
+  assert.equal(read.error.code, "aborted");
+  assert.match(read.error.message, /cancelled while network none's tripwire was still out/);
+  const late = new AbortController();
+  late.abort();
+  assert.equal((await held.client.call("exec.run", { argv: ["true"] }, { signal: late.signal })).error.code, "aborted", "a call already cancelled answers aborted too");
+  assert.equal(sent.length, 2, "both went out");
+  assert.equal(await pending(held.settled), true, "the tripwire is still out");
+  wire.resolve({ ok: false, error: { code: "refused", message: WORDS } });
+  assert.deepEqual(await held.settled, { code: "refused", message: WORDS });
+  assert.deepEqual(stops, [WORDS]);
+});
+
 test("the run is stopped on a failed tripwire with no call made; a tripwire that throws is a failure in words, never a pass; a stop that throws holds nothing", async () => {
   const stops = [];
   const quiet = tripwireHeld(echoing().client, Promise.resolve({ ok: false, error: { code: "refused", message: WORDS } }), async (words) => void stops.push(words));

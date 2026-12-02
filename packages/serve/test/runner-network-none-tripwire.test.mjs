@@ -19,6 +19,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { computerForClaim } = await import("../dist/workspace/index.js");
 const { viewOverStore } = await import("../dist/store-view.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -160,4 +161,18 @@ test("a tripwire that fails: the run ends failed in its words, the held call ans
   const order = run.docker.events;
   assert.ok(order.includes("release c1"), `let go: ${JSON.stringify(order)}`);
   assert.ok(order.indexOf("tripwire failed") < order.indexOf("release c1"), JSON.stringify(order));
+});
+
+test("a person's cancel while an answer is held: the computer is let go only once the tripwire settled (the provider's probe bound), then the run stops", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t);
+  await run.start(scriptedOrigin([WRITE, READ, { say: "done" }]));
+  await until(() => run.docker.events.some((event) => event.startsWith("call ")), "a call reached the sandbox");
+  await sendCommand(run.server, RUN, { kind: "cancel", body: {} });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.ok(!run.docker.events.includes("release c1"), `not let go under its tripwire: ${JSON.stringify(run.docker.events)}`);
+  run.docker.settle({ ok: true, value: undefined });
+  const row = await run.settled(["stopped"]);
+  assert.equal(row.state, "stopped");
+  const order = run.docker.events;
+  assert.ok(order.indexOf("tripwire passed") < order.indexOf("release c1"), JSON.stringify(order));
 });

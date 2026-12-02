@@ -21,8 +21,9 @@ import { stepOf, type ComputerCallRow, type ComputerStepRow } from "./timeline/c
  *  its answer is held until the tripwire settles: once it passed, each answers as the computer gave it; once it failed,
  *  each answers refused in its words, never gone or deleted, so the claim never makes the sandbox again in its place
  *  (lostAware), and `stop` is told those words once, whether or not a call was made: the run's end. A tripwire that
- *  throws is a failure, never a pass. `settled`: undefined once it passed, else its failure, which a release awaits, so
- *  the computer is let go after its tripwire ends, never under it. */
+ *  throws is a failure, never a pass. A call whose signal aborts while its answer is held answers aborted at once, so a
+ *  cancel or a stop never waits on the tripwire. `settled`: undefined once it passed, else its failure, which a release
+ *  awaits, so the computer is let go after its tripwire ends, never under it. */
 export function tripwireHeld(client: ComputerClient, tripwire: Promise<Result<void>>, stop: (words: string) => Promise<void>): { readonly client: ComputerClient; readonly settled: Promise<ComputerError | undefined> } {
   const settled = tripwire
     .then(
@@ -38,8 +39,25 @@ export function tripwireHeld(client: ComputerClient, tripwire: Promise<Result<vo
   return {
     client: {
       call: (async (method: string, params: unknown, options?: { signal?: AbortSignal }) => {
-        const [answer, failed] = await Promise.all([send(method, params, options), settled]);
-        return failed ? { ok: false, error: failed } : answer;
+        const signal = options?.signal;
+        const answer = send(method, params, options);
+        // An answer left unread (the tripwire failed, or the call was cancelled) never rejects unhandled.
+        answer.catch(() => undefined);
+        const aborted = { code: "aborted", message: "the call was cancelled while network none's tripwire was still out" } as const;
+        let quit: (() => void) | undefined;
+        const cancelled = new Promise<"aborted">((resolve) => {
+          if (signal?.aborted) return resolve("aborted");
+          quit = () => resolve("aborted");
+          signal?.addEventListener("abort", quit, { once: true });
+        });
+        try {
+          const failed = await Promise.race([settled, cancelled]);
+          if (failed === "aborted") return { ok: false, error: aborted };
+          if (failed) return { ok: false, error: failed };
+          return await answer;
+        } finally {
+          if (quit) signal?.removeEventListener("abort", quit);
+        }
       }) as ComputerClient["call"],
       close: () => client.close(),
     },
