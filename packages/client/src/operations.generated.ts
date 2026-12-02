@@ -1276,6 +1276,9 @@ export type Capabilities = {
     pending: true;
     approve: boolean;
     approve_needs?: "password";
+    kept?: boolean;
+    judged_by?: "host" | null;
+    not_kept?: "no_launch_hook";
   };
   places: {
     modes: Array<"runner" | "sandbox">;

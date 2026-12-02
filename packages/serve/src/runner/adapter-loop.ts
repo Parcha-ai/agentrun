@@ -30,7 +30,8 @@ import { absorbedProviders } from "../prices.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { genAiTracing, type GenAiTracing, type RunTrace } from "../otel/tracer.js";
-import { tracedAgent, tracedEvent, tracedModel, type AgentOfRun, type RouteTrace } from "../otel/genai.js";
+import { inputSaid } from "../otel/content.js";
+import { requestModel, type SpecTrace, tracedAgent, tracedEvent } from "../otel/genai.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made): read past when a claim asks
@@ -318,7 +319,7 @@ export interface AdapterRunSpec {
    *  model is named by, the host its requests go to, its model. Each where the spec knows it; absent, its spans name none.
    *  `routes`: the session's other routes (a subagent's tier), by the name its requests carry (ModelRequest.route).
    *  `agent`: the agent the run is of, its id and its name as its row has them (the loop cuts them: tracedAgent). */
-  readonly trace?: RouteTrace & { readonly routes?: ReadonlyMap<string, RouteTrace>; readonly agent?: AgentOfRun };
+  readonly trace?: SpecTrace;
 }
 
 /** A tool host's lifecycle, as its bindings registered it: run by the adapter loop (AdapterRunSpec.lifecycle). */
@@ -2212,10 +2213,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         // The run's trace, from its claim's start, once its spec says what runs (a restart's spec changes nothing of it).
         // The tracing is made long before (as the loop is): waited for only on the rare claim whose spec beat it.
-        trace ??= (tracing ?? (await tracingMade)).now?.open({ startedAt: claimedAt });
+        // Its content (otel/content.ts, where the runner captures it) goes through the runner's redactor first.
+        const traceOn = (tracing ?? (await tracingMade)).now;
+        trace ??= traceOn?.open({ startedAt: claimedAt, redact: deps.redact });
         // Its agent, as the spec read it from the store, cut by the runner's redactor and of every secret shape (tracedAgent).
         const { agent, ...route } = spec.trace ?? {};
         trace?.known({ runId: claim.runId, ...(agent ? { agent: tracedAgent(agent, deps.redact) } : {}), harness: spec.adapter.id, ...(spec.facts?.wire === "plan" ? { plan: true } : {}), ...route });
+        if (traceOn?.content && spec.session.system.length) trace?.event({ type: "instructions", parts: spec.session.system });
         mcp = spec.mcp;
         specNow = spec;
         specKnown = true;
@@ -2933,12 +2937,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             unbooked += 1;
             // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
             // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
-            // body's model is the client's words), else its route's model; whichever, cut (genai.ts tracedModel).
+            // body's model is the client's words), else its route's model; whichever, cut (genai.ts requestModel).
             if (ticket && trace && request.paid === undefined) {
-              const traced = specNow?.trace;
-              const routed = request.route === undefined ? traced?.model : traced?.routes?.get(request.route)?.model;
-              const known = (asked: string) => asked === traced?.model || [...(traced?.routes?.values() ?? [])].some((via) => via.model === asked) || specNow?.runCap.modelOf(asked)?.id === asked;
-              const model = tracedModel(request.model, { known, ...(routed ? { routed } : {}), redact: deps.redact });
+              const model = requestModel(request.model, request.route, { ...(specNow?.trace ? { trace: specNow.trace } : {}), priced: (asked) => specNow?.runCap.modelOf(asked)?.id, redact: deps.redact });
               chats.set(ticket.turn, trace.request(model, request.route));
             }
             // The conversation that asked, as its client named it (pi's, one of several asking at once): whose answer reads
@@ -3123,10 +3124,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Every harness's events reach its trace first (its tool calls, a plan harness's turns), with a record or without.
         const recorded = record ? onEvent(record) : undefined;
         const traceAnd = (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
-          trace?.event(tracedEvent(event, { mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined, redact: deps.redact }));
+          trace?.event(tracedEvent(event, { mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined, redact: deps.redact, ...(tracing?.now?.content ? { content: true } : {}) }));
           recorded?.(event);
         };
-        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent: traceAnd, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }) };
+        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent: traceAnd, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }), ...(tracing?.now?.content ? { content: true as const } : {}) };
         // The end-of-run turn an earlier claim asked and never saw end (its runner lost mid look-back or mid compile): the
         // root's newest input still in flight is that turn's (end-of-run.ts REFLECT_PREFIX), which pi picks up again as its
         // session opens. The job's turn ended before it, answered: this pass runs no job turn (no recovery as the job's, no
@@ -3145,7 +3146,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
-        session = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
+        // Where the runner captures content, each message the model is given (its input, a follow-up, a steer) is its trace's.
+        const sessionOpened = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
+        session = tracing?.now?.content ? inputSaid(sessionOpened, (text) => trace?.event({ type: "input", text })) : sessionOpened;
         root = await harness.root(context);
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.

@@ -12,8 +12,10 @@
 //   - whether the job gave nothing new (onlyLearnedWorkflows over its timeline): a run whose only tool work was its
 //     learned workflows, each answering;
 //   - each compile draft's checks (checkDraftOf): the workflow checks, its dry run, the secret and hidden-character
-//     refusals, against the commit the run started from (a revision's against the commit its text was read at);
-//   - the round's one merge (commitDirect): a passing draft and the owner's line, committed by the run;
+//     refusals, against the commit the run started from (a revision's against the commit its text was read at); on an
+//     API-only server the host's judge last (learning-judge.ts);
+//   - the round's one merge (commitDirect): a passing draft and the owner's line, committed by the run, the line left
+//     out where the host's judge refuses corrections.md with it;
 //   - what the run must never learn (the server's serverSecrets as far as the runner reads them): every secret the server
 //     keeps sealed (store-secrets.ts storeSecrets), the runner's secrets, the keys its claim handed it, and the sign-in
 //     pointers its row says it was handed, read back from the store (handed-values.ts handedValuesOf). A run whose
@@ -26,7 +28,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type EntryLike, isMessageRow, type TimelineEvent } from "../timeline/index.js";
 import { shownMessage } from "../timeline/timeline.js";
 import type { AgentLearning } from "../learn/rows.js";
-import { correctionRefused, learningCommit, type LearningChange, type LearningCommitResult } from "../learn/commit.js";
+import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult } from "../learn/commit.js";
+import { type LearningJudge, learningJudgeOf, type LearningQuestion } from "../learning-judge.js";
 import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Problem, unstorable } from "../learn/index.js";
 import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
@@ -37,7 +40,7 @@ import { loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
 import { draftDryRunApart } from "../learn/dry-run-apart.js";
-import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
+import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, held as heldReadme, isHeld, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { handedValuesOf } from "../handed-values.js";
 import { excerptShown, MIN_SECRET, redactSecrets } from "../learn/secrets.js";
@@ -89,6 +92,25 @@ export interface LearningEndDeps {
   readonly decisionProviders?: () => Promise<{ readonly providers: Readonly<Record<string, unknown>>; readonly default: string } | undefined>;
   /** The runner's log: what the compile turn left out for holding a secret, by name and count, never a value. */
   readonly log?: (line: string) => void;
+  /** The host's judge of what the run keeps (learning-judge.ts): asked last, of a draft every other check passed and of
+   *  corrections.md as the merge would save it. Default: the server's, as its row in the store says (learningJudgeOf). */
+  readonly judge?: LearningJudge;
+}
+
+/** The host's judge of `question`, as the problems it refuses the learned text at `path` with: none when it keeps it or
+ *  the server judges nothing; one `host_refused`, or `host_unjudged` (no answer, none in time, no hook), which keeps
+ *  nothing either. Never a strike or a stop of the run: what it refuses is left out, and the run stands. */
+async function judgedProblems(deps: Pick<LearningEndDeps, "store" | "data" | "judge" | "log">, question: LearningQuestion, path: string): Promise<Problem[]> {
+  const judge = deps.judge ?? learningJudgeOf(deps.store.settings, deps.data);
+  const verdict = await judge(question).catch(() => ({ unjudged: "the ask failed" }));
+  if (!verdict || "keep" in verdict) return [];
+  const what = question.kind === "learning_correction" ? "its correction" : `workflow ${question.workflow.name}`;
+  if ("refused" in verdict) {
+    deps.log?.(`learning: run ${question.run_id}: the host refused ${what}${verdict.category ? ` (${verdict.category})` : ""}; it is not kept`);
+    return [{ rule: "host_refused", path, detail: `the host refused ${what}${verdict.category ? ` (${verdict.category})` : ""}` }];
+  }
+  deps.log?.(`learning: run ${question.run_id}: the host did not judge ${what} (${verdict.unjudged}); it is not kept`);
+  return [{ rule: "host_unjudged", path, detail: `the host could not check ${what}: ${verdict.unjudged}` }];
 }
 
 /** The end-of-run step for a run launched with `launch`: undefined when its launch records no learning start (a run that
@@ -161,10 +183,12 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     // A draft is checked against the seed the run was laid from (its conflict base: the merge refuses a file main changed
     // since); a workflow the compile turn revised from main's text (`revised`) against the commit its first ask read it
     // at (kept with that ask, so a restart that replays its answer never reads main again).
-    checkDraft: ({ runId, agentId, draft, refuse, revised }) => checkDraftOf(deps, { runId, agentId, seed, draft, refuse, ...(revised ? { revised } : {}) }),
+    checkDraft: ({ runId, agentId, draft, refuse, revised }) => checkDraftOf(deps, { runId, agentId, round, seed, draft, refuse, ...(revised ? { revised } : {}) }),
     commit: async ({ runId, agentId, round: at, draft, correction, refuse }) => {
       const reason = draft ? `Compiled the job as workflow ${draft.name}${correction !== undefined ? ", with its owner's correction" : ""}.` : "Its owner's correction.";
-      const done = await commitDirect({ learning: learningOf(deps.store, agentId), log: deps.log ?? (() => undefined) }, {
+      // corrections.md as the merge would save it, the host's to judge (judgedProblems) on each try of the save.
+      const judge: CorrectionJudge = ({ line, file }) => judgedProblems(deps, { kind: "learning_correction", agent_id: agentId, run_id: runId, round: at, correction: { line, file } }, CORRECTIONS_FILE);
+      const done = await commitDirect({ learning: learningOf(deps.store, agentId), log: deps.log ?? (() => undefined), judge }, {
         runId, round: at, reason, seed, ...(mustHold ? { mustHold } : {}), files: draft ? draft.files.map((file) => ({ ...file })) : [],
         ...(draft?.held?.length ? { held: [...draft.held] } : {}), ...(draft?.bases ? { bases: draft.bases } : {}),
         ...(correction !== undefined ? { correction, refuseValues: refuse } : {}),
@@ -270,8 +294,8 @@ export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId:
  * would take corrections.md past its cap, is refused (past the cap beside a draft, it is left out alone and the draft
  * merges). Any failure is logged by its reason alone.
  */
-export async function commitDirect(deps: { readonly learning: AgentLearning; readonly log: (line: string) => void }, change: LearningChange): Promise<LearningCommitResult> {
-  const done = await learningCommit(deps.learning, change);
+export async function commitDirect(deps: { readonly learning: AgentLearning; readonly log: (line: string) => void; readonly judge?: CorrectionJudge }, change: LearningChange): Promise<LearningCommitResult> {
+  const done = await learningCommit(deps.learning, change, deps.judge ? { judge: deps.judge } : {});
   if (!done.ok) deps.log(`learning: run ${change.runId}: its merge could not be written (${done.reason})`);
   return done;
 }
@@ -416,11 +440,12 @@ async function heldOf(store: Pick<Store, "mcp" | "runs">, runId: string, json: s
  * (check.ts checkDraft: the DSL's validation, caps, the secret and hidden-character refusals, a file a person retired or
  * holds for their OK); then its dry run (workflow-draft.ts draftDryRun: every model and tool answer synthesized, nothing
  * sent, paid or run; in a worker thread held to a deadline and a heap, learn/dry-run-apart.ts) and the checks again
- * with it. Its errors, each naming its file; else what is committed: the files
+ * with it; last, on an API-only server, the host's judge (judgedProblems), whose refusal is `final`. Its errors, each
+ * naming its file; else what is committed: the files
  * whole, the README held when a step calls an unpriced tool, the revision's base, and the workflow.json's digest. A
  * draft that is the very text the commit holds passes nothing and keeps nothing.
  */
-export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string; agentId: string; seed: string; draft: { name: string; text: string }; refuse: readonly string[]; revised?: { readonly workflow: string; readonly base: string } }): Promise<DraftChecked<DraftCommit>> {
+export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string; agentId: string; round?: number; seed: string; draft: { name: string; text: string }; refuse: readonly string[]; revised?: { readonly workflow: string; readonly base: string } }): Promise<DraftChecked<DraftCommit>> {
   const { name } = input.draft;
   const { json, readme, example } = draftFiles(name, input.draft.text);
   const jsonPath = `${WORKFLOWS_DIR}/${name}/workflow.json`;
@@ -476,10 +501,18 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
     else deps.log?.(`learning.repick: workflow ${name} is kept as compiled; its re-pick over the run's pages failed the checks (${[...new Set(again.map((problem) => problem.rule))].join(", ")})`);
   }
   if (text !== json && at.text(jsonPath) === text && at.text(readmePath) === readme) return { errors: [] };
-  const files = [{ path: jsonPath, text }, { path: readmePath, text: readme }];
+  // Held for its owner's OK when a step calls an unpriced tool: its README carries `status: pending` as committed
+  // (learn/commit.ts), so the host judges that text.
+  const pending = await heldOf(deps.store, input.runId, text, manifest);
+  const committed = pending && !isHeld(readme) ? heldReadme(readme) : readme;
+  // Last, the host's judge of the draft as it would be committed: one it refuses, or could not judge, is never committed,
+  // and no attempt follows (`final`), so the compile model is never asked to write around it.
+  const judged = await judgedProblems(deps, { kind: "learning_workflow", agent_id: input.agentId, run_id: input.runId, round: input.round ?? 1, workflow: { name, workflow: text, readme: committed } }, jsonPath);
+  if (judged.length) return { ...refused(judged), final: true };
+  const files = [{ path: jsonPath, text }, { path: readmePath, text: committed }];
   return {
     errors: [],
-    kept: { name, files, ...((await heldOf(deps.store, input.runId, text, manifest)) ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
+    kept: { name, files, ...(pending ? { held: [readmePath] } : {}), ...(revised ? { bases: { [jsonPath]: revised.base, [readmePath]: revised.base } } : {}) },
     digest: workflowDigest({ workflow: text }),
   };
 }

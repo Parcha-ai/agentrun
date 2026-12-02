@@ -27,8 +27,9 @@ import { keyBase } from "@parcha/agentrun-computer";
 import type { Ended, ModelUsage } from "@parcha/agentrun-kernel";
 import { runnerSecrets, secretRedactor } from "../runner/redact.js";
 import { keyValues, otlpHeaderCut } from "../secrets.js";
+import { capturedValue, claimContent, contentOn, held, MESSAGES_MAX } from "./content.js";
+import { agentAttributes, chatAttributes, contentEvent, spanName, toolAttributes, tracedAgent, written, type AgentOfRun, type RouteTrace, type TraceEvent, type TracedRun } from "./genai.js";
 import { otelEnv } from "./sentry-env.js";
-import { agentAttributes, chatAttributes, spanName, toolAttributes, tracedAgent, written, type AgentOfRun, type RouteTrace, type TraceEvent, type TracedRun } from "./genai.js";
 
 /** The most often a collector that keeps failing is said in the log: the failures between are counted in the next line. */
 export const FAILURE_LINE_MS = 60_000;
@@ -97,46 +98,87 @@ export interface RunTrace {
    *  restart's spec), nothing changes. */
   known(run: TracedRun): void;
   /** A model request admitted (`route`: the session's route it came by, where it names one): its chat span starts now,
-   *  and the function it returns ends it with how it ended. One the claim's end finds still open ends interrupted. */
-  request(model: string | undefined, route?: string): (usage: ModelUsage, ended?: Ended) => void;
-  /** An event of the session (genai.ts tracedEvent): a tool call's start and end; on a plan-billed harness, its turns. */
+   *  and the function it returns ends it with how it ended and, where its harness reports it, the model that answered
+   *  (`answered`, cut as any name is). One the claim's end finds still open ends interrupted. */
+  request(model: string | undefined, route?: string): (usage: ModelUsage, ended?: Ended, answered?: string) => void;
+  /** An event of the session (genai.ts tracedEvent): a tool call's start and end; on a plan-billed harness, its turns.
+   *  Content (the model's text, a call's arguments and result, the input and the system prompt) only where the tracing
+   *  captures it (GenAiTracing.content); else it is dropped. */
   event(event: TraceEvent): void;
   /** The claim ended (`failed`: why, when it failed): every span still open ends, and is handed to the exporter, which
    *  sends it in the background; this never waits on an export. Never throws. */
   end(failed?: string): Promise<void>;
 }
 
-/** The tracing of one process: each claim of a run opens its trace. */
+/** The tracing of one process: each claim of a run opens its trace (`redact`: the run's redactor, which every piece of
+ *  content its trace keeps goes through first). */
 export interface GenAiTracing {
-  open(options?: { readonly startedAt?: number }): RunTrace;
+  /** Whether its traces keep content (content.ts contentOn, of the runner's environment): absent, they keep none. */
+  readonly content?: boolean;
+  open(options?: { readonly startedAt?: number; readonly redact?: (text: string) => string }): RunTrace;
   /** Every ended span sent, waited for at most FLUSH_MS: once, as the runner closes. Never throws. */
   flush(): Promise<void>;
 }
 
+/** The most characters of the model's text a run's process posts at once: its deltas are posted as one event per
+ *  message, or per TEXT_POST of it. */
+const TEXT_POST = 65_536;
+
 /** A run's own process's tracing (run-child.ts): each call of its claim's trace posted to its runner (`post`, in order
  *  with the rest of its channel), whose tracing makes the spans and exports them (tracePosts). The process loads no
- *  OpenTelemetry module, holds no OTLP setting and never flushes: its end waits on no collector. */
-export function postedTracing(post: (method: string, args: unknown[]) => void): GenAiTracing {
+ *  OpenTelemetry module, holds no OTLP setting and never flushes: its end waits on no collector. `content`: its runner
+ *  captures content (run-child-host.ts), so its loop gives it and this posts it, unredacted and held to HELD_MAX (the
+ *  runner redacts and cuts it); else none is ever posted. */
+export function postedTracing(post: (method: string, args: unknown[]) => void, content = false): GenAiTracing {
   return {
+    content,
     flush: async () => {},
     open: ({ startedAt = Date.now() } = {}) => {
       post("open", [startedAt]);
       let requests = 0;
       // An event that is no tool's or turn's end is read only as the first of its turn (a plan turn's start): one post.
       let heard = false;
+      // The model's text not yet posted: one post per message, sent before any other post.
+      let saying = "";
+      const said = () => {
+        if (saying) post("event", [{ type: "text", delta: saying }]);
+        saying = "";
+      };
+      const posted = (method: string, args: unknown[]) => {
+        said();
+        post(method, args);
+      };
       return {
-        known: (run) => post("known", [run]),
+        known: (run) => posted("known", [run]),
         request: (model, route) => {
           const id = requests++;
-          post("request", [id, model, route]);
-          return (usage, ended) => post("ended", [id, usage, ended]);
+          posted("request", [id, model, route]);
+          return (usage, ended, answered) => posted("ended", answered === undefined ? [id, usage, ended] : [id, usage, ended, answered]);
         },
         event: (event) => {
-          if (event.type === "other" && heard) return;
+          if (!content) {
+            // Content is never posted: the input and the system prompt are no event of the model's, and its text is only
+            // the fact that it came, as with every other event.
+            if (event.type === "input" || event.type === "instructions") return;
+            if (contentEvent(event)) event = { type: "other" };
+            else if (event.type === "tool_start" && event.args !== undefined) event = (({ args: _, ...rest }) => rest)(event);
+            else if (event.type === "tool_end" && event.result !== undefined) event = (({ result: _, ...rest }) => rest)(event);
+          }
+          if (event.type === "text") {
+            // A plan turn's start, as any first event of its turn is, before its text.
+            if (!heard) posted("event", [{ type: "other" }]);
+            heard = true;
+            saying += event.delta;
+            if (saying.length >= TEXT_POST) said();
+            return;
+          }
+          if (event.type === "input") return posted("event", [{ type: "input", text: held(event.text) }]);
+          if (event.type === "instructions") return posted("event", [{ type: "instructions", parts: event.parts.slice(-MESSAGES_MAX).map(held) }]);
+          if (event.type === "other" && heard) return said();
           heard = event.type !== "turn_end";
-          post("event", [event]);
+          posted("event", [event]);
         },
-        end: async (failed) => post("end", [failed]),
+        end: async (failed) => posted("end", [failed]),
       };
     },
   };
@@ -200,11 +242,13 @@ function usageOf(value: unknown): ModelUsage {
  *    open, has no span.
  *  - the run's agent is the one its runner read (`agent`: its id and name, cut as tracedAgent cuts them), never one a
  *    post names;
+ *  - content (a call's arguments and result, the model's text, the input, the system prompt) is kept only by a tracing
+ *    that captures it, each piece a string held to HELD_MAX, redacted and cut by the trace (opened with `redact`);
  *  `end`: the claim's end, for a process that is gone without ending its trace (after its own end, nothing is left). */
 export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text: string) => string, agent?: AgentOfRun): { post(method: string, args: readonly unknown[]): void; end(failed: string): Promise<void> } {
   let trace: RunTrace | undefined;
   const ofRun = agent ? { agent: tracedAgent(agent, redact) } : {};
-  const requests = new Map<number, (usage: ModelUsage, ended?: Ended) => void>();
+  const requests = new Map<number, (usage: ModelUsage, ended?: Ended, answered?: string) => void>();
   const name = (value: unknown): string | undefined => (typeof value === "string" ? written(value, redact) : undefined);
   const shaped = (value: unknown, shape: RegExp): string | undefined => {
     const cut = name(value);
@@ -217,7 +261,7 @@ export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text:
   };
   return {
     post(method, args) {
-      if (method === "open") trace ??= tracing.open(figure(args[0]) === undefined ? {} : { startedAt: figure(args[0])! });
+      if (method === "open") trace ??= tracing.open({ ...(figure(args[0]) === undefined ? {} : { startedAt: figure(args[0])! }), ...(redact ? { redact } : {}) });
       if (!trace) return;
       if (method === "known") {
         const run = fields(args[0]);
@@ -228,7 +272,7 @@ export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text:
         if (!requests.has(args[0]) && requests.size < OPEN_MAX) requests.set(args[0], trace.request(name(args[1]), route === undefined ? undefined : keptId(route)));
       }
       else if (method === "ended" && typeof args[0] === "number") {
-        requests.get(args[0])?.(usageOf(args[1]), endedOf(args[2]));
+        requests.get(args[0])?.(usageOf(args[1]), endedOf(args[2]), name(args[3]));
         requests.delete(args[0]);
       } else if (method === "event") {
         const event = fields(args[0]);
@@ -236,11 +280,18 @@ export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text:
         const [callId, shownId] = [keptId(given), written(given, redact)];
         const parentId = text(event.parent);
         const parent = parentId ? { parent: keptId(parentId) } : {};
+        // Content, only where this runner captures it: each piece a string, held, and redacted and cut by the trace.
+        const kept = (value: unknown): string | undefined => (tracing.content && typeof value === "string" ? held(value) : undefined);
+        const [callArgs, callResult] = [kept(event.args), kept(event.result)];
         if (event.type === "tool_start" && event.refused === true) trace.event({ type: "tool_start", callId, shownId, refused: true, ...parent });
-        else if (event.type === "tool_start") trace.event({ type: "tool_start", callId, shownId, ...(name(event.name) ? { name: name(event.name) } : {}), ...(event.mcp === true ? { mcp: true } : {}), ...parent });
-        else if (event.type === "tool_end") trace.event({ type: "tool_end", callId, isError: event.isError === true });
+        else if (event.type === "tool_start") trace.event({ type: "tool_start", callId, shownId, ...(name(event.name) ? { name: name(event.name) } : {}), ...(event.mcp === true ? { mcp: true } : {}), ...parent, ...(callArgs === undefined ? {} : { args: callArgs }) });
+        else if (event.type === "tool_end") trace.event({ type: "tool_end", callId, isError: event.isError === true, ...(callResult === undefined ? {} : { result: callResult }) });
         else if (event.type === "turn_end") trace.event({ type: "turn_end", status: typeof event.status === "string" && TURN_STATUSES.has(event.status) ? event.status : "failed" });
-        else trace.event({ type: "other" });
+        else if (tracing.content && event.type === "text" && kept(event.delta) !== undefined) trace.event({ type: "text", delta: kept(event.delta)! });
+        else if (tracing.content && event.type === "text_end") trace.event({ type: "text_end" });
+        else if (tracing.content && event.type === "input" && kept(event.text) !== undefined) trace.event({ type: "input", text: kept(event.text)! });
+        else if (tracing.content && event.type === "instructions" && Array.isArray(event.parts)) trace.event({ type: "instructions", parts: event.parts.slice(-MESSAGES_MAX).flatMap((part) => kept(part) ?? []) });
+        else if (event.type !== "input" && event.type !== "instructions") trace.event({ type: "other" });
       } else if (method === "end") void trace.end(args[0] === undefined || args[0] === null ? undefined : (shaped(args[0], FAILURE_CODE) ?? "run-error"));
     },
     end: async (failed) => trace?.end(failed),
@@ -360,10 +411,16 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
   if (!test) process.once("beforeExit", () => void flush());
   // Said once, as the tracing is made: that it is on, and where its spans go (the endpoint's origin; no header).
   log(`[otel] tracing is on: spans export to ${where}`);
+  // Content on spans (content.ts), only where the runner's environment opts in: read once, here.
+  const content = contentOn(env);
   return {
+    content,
     flush,
-    open: ({ startedAt = Date.now() } = {}) => {
+    open: ({ startedAt = Date.now(), redact } = {}) => {
       let run: TracedRun | undefined;
+      // The claim's content, kept for its invoke_agent span: none unless the tracing captures it.
+      const words = content ? claimContent(redact) : undefined;
+      const valueOf = (text: string) => capturedValue(text, redact);
       let root: Span | undefined;
       let rootContext: Context | undefined;
       // Each open tool call's span, and the turn it started in (`turns`, the turns ended so far): a turn that did not
@@ -411,10 +468,12 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
           const asked = { ...(model ? { model } : {}), ...(route === undefined ? {} : { route }) };
           const span = child(spanName.chat(model ?? on.model), api.SpanKind.CLIENT, chatAttributes(on, asked));
           chats.add(span);
-          return guarded((usage: ModelUsage, ended?: Ended) => {
+          return guarded((usage: ModelUsage, ended?: Ended, answered?: string) => {
             if (!chats.delete(span)) return;
-            const attributes = chatAttributes(on, asked, usage, ended);
+            const attributes = chatAttributes(on, asked, usage, ended, answered);
             span.setAttributes(attributes);
+            // A request a plan billed: the run's own span says the run is billed to a plan, as the request's does.
+            if (attributes["agentrun.billing"] === "plan") root?.setAttribute("agentrun.billing", "plan");
             if (attributes["error.type"] !== undefined) span.setStatus({ code: api.SpanStatusCode.ERROR });
             span.end();
           }, undefined);
@@ -422,24 +481,35 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
         event: (event) => {
           if (!run) return;
           const on = run;
+          // The input and the system prompt are no event of the model's: kept where content is, and nothing else.
+          if (event.type === "input") return void words?.input(event.text);
+          if (event.type === "instructions") return void words?.instructions(event.parts);
           // A plan-billed harness's turn is its model's: a chat span from its first event to its end, with no usage. A turn
           // that ends with no event before (its drive failed at once) has one too, from its end.
           if (on.plan && !turn) turn = child(spanName.chat(on.model), api.SpanKind.CLIENT, chatAttributes(on, {}));
-          if (event.type === "tool_start") {
+          if (event.type === "text") words?.text(event.delta);
+          else if (event.type === "text_end") words?.said();
+          else if (event.type === "tool_start") {
+            // The model's text before a call is a message of its own.
+            words?.said();
             if (tools.has(event.callId) || tools.size >= OPEN_MAX) return;
             const parent = event.parent ? tools.get(event.parent)?.span : undefined;
             // A call its harness refused (a tool the session does not have) is never named: the name is the model's words.
             const name = event.refused ? undefined : event.name;
             const span = child(spanName.tool(name), api.SpanKind.INTERNAL, toolAttributes(on, { ...(name ? { name } : {}), callId: event.shownId ?? event.callId, ...(event.mcp ? { mcp: true } : {}) }), parent ? api.trace.setSpan(api.ROOT_CONTEXT, parent) : undefined);
             if (event.refused) failed(span, "tool_refused");
+            else if (words && event.args !== undefined) span.setAttribute("gen_ai.tool.call.arguments", valueOf(event.args));
             tools.set(event.callId, { span, turn: turns, refused: event.refused === true });
           } else if (event.type === "tool_end") {
             const call = tools.get(event.callId);
             if (!call) return;
             tools.delete(event.callId);
             if (event.isError && !call.refused) failed(call.span, "tool_error");
+            // The conventions keep a call's result where it succeeded.
+            else if (words && !event.isError && !call.refused && event.result !== undefined) call.span.setAttribute("gen_ai.tool.call.result", valueOf(event.result));
             call.span.end();
           } else if (event.type === "turn_end") {
+            words?.said();
             // A call its own turn ended with no end of its own was cut with the turn. One an earlier turn left going (a
             // call that outlived its turn) ends by its own end, or the claim's.
             if (event.status !== "completed") for (const [id, call] of tools) {
@@ -476,6 +546,7 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
               turn = undefined;
             }
             if (!root) return;
+            if (words) root.setAttributes(words.attributes());
             if (why !== undefined) failed(root, why);
             root.end();
             root = undefined;
