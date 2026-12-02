@@ -139,8 +139,19 @@ test("a server with SENTRY_DSN alone: a fault it did not answer on purpose is on
   // it is no issue.
   const late = await server.api("GET", "/runs/run-late");
   assert.equal(late.status, 409, JSON.stringify(late.body));
+  // The same fault through the MCP endpoint's tool call: its own issue, where=mcp, the route this server dispatched.
+  const mcp = await server.api("POST", "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "runs_get", arguments: { run_id: "run-boom" } } }, { accept: "application/json, text/event-stream" });
+  assert.equal(mcp.status, 200, JSON.stringify(mcp.body));
+  assert.equal(mcp.body.result?.isError, true, JSON.stringify(mcp.body));
 
-  const [event] = await until(() => (sentry.events().length ? sentry.events() : undefined), "the fault's issue reached Sentry", 20_000);
+  const issues = await until(() => (sentry.events().length >= 2 ? sentry.events() : undefined), "both faults' issues reached Sentry", 20_000);
+  const event = issues.find((each) => each.tags.where === "request");
+  const viaMcp = issues.find((each) => each.tags.where === "mcp");
+  assert.ok(event && viaMcp, JSON.stringify(issues.map((each) => each.tags)));
+  assert.equal(viaMcp.tags.method, "GET");
+  assert.equal(viaMcp.tags.route, "/v2/runs/run-boom");
+  assert.equal(viaMcp.tags.service, "agentrun-server");
+  assert.ok(viaMcp.tags.request_id, "the MCP request's id");
   assert.equal(event.level, "error");
   assert.equal(event.environment, "development");
   assert.equal(event.release, `agentrun@${VERSION}`);
@@ -159,7 +170,7 @@ test("a server with SENTRY_DSN alone: a fault it did not answer on purpose is on
   assert.equal(resource["service.name"], "agentrun-server");
   assert.equal(resource["deployment.environment.name"], "development");
   await new Promise((resolve) => setTimeout(resolve, 500));
-  assert.equal(sentry.events().length, 1, "the 404 and the 409 are no issue");
+  assert.equal(sentry.events().length, 2, "the 404 and the 409 are no issue");
   assert.equal(process.env.OTEL_EXPORTER_OTLP_ENDPOINT, undefined, "the environment was never written");
 });
 
