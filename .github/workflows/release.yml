@@ -177,11 +177,16 @@ jobs:
           # does not apply to a command substitution in a for-list, so a failed import there would run the loop zero times and pass.
           packages="$(node --input-type=module -e "import { releasePackages } from './scripts/release-preflight.mjs'; console.log(releasePackages.join(' '))")"
           [ -n "$packages" ] || { echo 'empty publish set' >&2; exit 1; }
+          after_pins=" $(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))") "
           # Every package is checked at once, then every package the checks clear is published at once, then every package published
-          # waits for the registry and is verified at once. npm does not check dependencies at publish, so no package waits for the
-          # packages it pins: beta.81 spent 18 of this step's 20 minutes in those waits, one dependency layer after another. A fresh
-          # `npm i @parcha/agentrun` can meet ETARGET in the minutes npm lists the launcher before the serve it pins (beta.67, beta.68):
-          # the release is complete only once the next step's fresh installation, which waits for npm to list every package, passes.
+          # waits for the registry and is verified at once. npm does not check dependencies at publish, so no other package waits for
+          # the packages it pins: beta.81 spent 18 of this step's 20 minutes in those waits, one dependency layer after another.
+          # The launcher (`ownVersionPackages`) is the exception. It pins serve exactly, `npx @parcha/agentrun` runs whatever its
+          # latest names, and npm lists serve last (about 7 minutes after the upload): published at once, the launcher's latest
+          # named a serve npm did not list yet, and every `npx @parcha/agentrun` failed with ETARGET until it did (beta.67, beta.68,
+          # beta.84). So the launcher's publish runs beside the others but starts only once npm lists, in both packuments, every
+          # release package it pins (scripts/verify-published.mjs --pins); pins npm never lists hold it back, as a refused publish.
+          # The release is complete only once the next step's fresh installation, which waits for npm to list every package, passes.
           # A check that stops (a registry probe that is not an authoritative 404, published bytes that differ, a hosted or dist-tag
           # check that can't run) stops the release before anything is published. A publish npm refuses does not recall the others:
           # every package published is still verified, so its receipts say what the registry holds, and the step fails.
@@ -285,7 +290,11 @@ jobs:
             package="${queued[$index]}"
             archive="${archives[$index]}"
             tag="$(cat ".release/check/$package/tag")"
-            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$package.log" 2>&1 &
+            if [[ "$after_pins" == *" $package "* ]]; then
+              { node scripts/verify-published.mjs --package "$package" --pins && npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/; } > ".release/publish-$package.log" 2>&1 &
+            else
+              npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$package.log" 2>&1 &
+            fi
             pids+=("$!")
           done
           published=()
