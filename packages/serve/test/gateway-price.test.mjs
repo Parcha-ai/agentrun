@@ -224,11 +224,12 @@ test("a plan's $0 listing never prices a metered model (a stub catalog): the bar
 // refused ("has no price here, so a run's spend cap cannot be kept on it") while the bare id ran.
 test("a namespaced gateway id on the route prefix (agent-model/fireworks/kimi-k3) is priced as its vendor's model, as the bare id is", async () => {
   const { catalogPrice, unpricedModels, MODEL_PROVIDER } = modelModule;
-  const stub = new Map([
-    ["kimi-k3", [{ provider: "moonshotai", cost: METERED }]],
-    ["accounts/fireworks/models/kimi-k3", [{ provider: "fireworks", cost: METERED_HIGH }]],
-  ]);
-  for (const id of ["agent-model/kimi-k3", "agent-model/fireworks/kimi-k3", "fireworks/kimi-k3", "kimi-k3"]) assert.deepEqual(catalogPrice(stub, id, MODEL_PROVIDER), METERED, id);
+  // Two providers list kimi-k3: the namespaced id takes its vendor's (fireworks, the lower price), the bare id the
+  // highest, as an id that names no vendor always has. A fix that dropped the vendor would price both the same.
+  const stub = new Map([["kimi-k3", [{ provider: "moonshotai", cost: METERED_HIGH }, { provider: "fireworks", cost: METERED }]]]);
+  for (const id of ["agent-model/fireworks/kimi-k3", "fireworks/kimi-k3"]) assert.deepEqual(catalogPrice(stub, id, MODEL_PROVIDER), METERED, `${id}: its vendor's price`);
+  for (const id of ["agent-model/kimi-k3", "kimi-k3"]) assert.deepEqual(catalogPrice(stub, id, MODEL_PROVIDER), METERED_HIGH, `${id}: the highest, as before`);
+  assert.deepEqual(catalogPrice(stub, "agent-model/cerebras/kimi-k3", MODEL_PROVIDER), METERED_HIGH, "a vendor with no entry of its own: the highest");
   assert.equal(catalogPrice(stub, "agent-model/fireworks/not-listed", MODEL_PROVIDER), undefined, "an id the catalog does not list stays unpriced");
   // Through a gateway, on each harness that sends the run there (claude-agent's Messages where ANTHROPIC_BASE_URL names it).
   const env = { ...GATEWAY, AGENT_MODEL: "gpt-6-luna", AGENT_MODEL_API_KEY: "test", ANTHROPIC_BASE_URL: GATEWAY.AGENT_MODEL_BASE_URL, ANTHROPIC_API_KEY: "test" };
