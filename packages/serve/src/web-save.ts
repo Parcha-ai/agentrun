@@ -45,6 +45,21 @@ export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { maxBytes?: nu
 /** What `admit` refused a redirect's target with, thrown to end the download there (publicDownload beforeRedirect). */
 class AdmitRefused extends Error {}
 
+/** What `ask()` answers, or a rejection with `signal`'s reason as soon as it aborts: a save stopped or out of time waits
+ *  on nothing, and one stopped already asks nothing. What `ask` started goes on for its other waiters (a robots.txt
+ *  read the run's Robots shares). */
+function unlessAborted<T>(signal: AbortSignal, ask: () => Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    ask().then(
+      (value) => (signal.removeEventListener("abort", stop), resolve(value)),
+      (error: unknown) => (signal.removeEventListener("abort", stop), reject(error)),
+    );
+  });
+}
+
 /** The most web_save downloads at once per runner, across its runs (SERVER_SLOTS); the rest wait under their own
  *  deadline. Each holds its file in memory until its one write: its size when its host states its length, about twice
  *  that at the peak when it does not (publicDownload). So a runner's downloads hold at most 800 MiB at 200 MiB a file,
@@ -148,8 +163,20 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
     return failed(error);
   }
   const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, ...guard } = options;
+  // The save's time runs from here: its waits on robots.txt, on a slot and on the download all count against it.
+  const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(guard.signal ? [guard.signal] : [])]);
+  const cut = (error: unknown, waited: string): Unsaved => {
+    const name = (error as Error)?.name;
+    if (name === "TimeoutError" && !guard.signal?.aborted) return { ok: false, url: shown, path: at, error: `the download did not finish in ${timeoutMs / 1000} s${waited}` };
+    return { ok: false, url: shown, path: at, error: wordsOf(error) };
+  };
   // Before a slot is taken or a byte sent: a URL its host's robots.txt does not allow waits for nothing.
-  const said = await admit?.(url);
+  let said: string | undefined;
+  try {
+    said = admit ? await unlessAborted(signal, () => admit(url)) : undefined;
+  } catch (error) {
+    return cut(error, ": it waited all that time for the host's robots.txt");
+  }
   if (said !== undefined) return { ok: false, url: shown, path: at, refused: clip(`refused: ${said}`, WORDS_MAX_CHARS) };
   const asked = new Set([hostOf(url)]);
   const beforeRedirect = admit
@@ -157,18 +184,12 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
         await guard.beforeRedirect?.(target);
         const host = hostOf(target);
         if (asked.has(host)) return;
-        const refused = await admit(target);
+        const refused = await unlessAborted(signal, () => admit(target));
         if (refused !== undefined) throw new AdmitRefused(refused);
         asked.add(host);
       }
     : guard.beforeRedirect;
   const { BrowserFailureError, publicDownload } = await import("@parcha/pi-browser");
-  const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(guard.signal ? [guard.signal] : [])]);
-  const cut = (error: unknown, waited: string): Unsaved => {
-    const name = (error as Error)?.name;
-    if (name === "TimeoutError" && !guard.signal?.aborted) return { ok: false, url: shown, path: at, error: `the download did not finish in ${timeoutMs / 1000} s${waited}` };
-    return { ok: false, url: shown, path: at, error: wordsOf(error) };
-  };
   let release: () => void;
   try {
     release = await slots.take(signal);

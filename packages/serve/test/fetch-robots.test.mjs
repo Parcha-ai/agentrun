@@ -37,6 +37,7 @@ test("robots.txt is read for AgentRun as RFC 9309 says: its own group over '*', 
     ["a rule before any user-agent line is no rule", "Disallow: /\nUser-agent: *\nDisallow: /tmp", { "/": true, "/tmp": false }],
     ["comments, CRLF and a byte-order mark", "﻿User-agent: * # everyone\r\nDisallow: /cgi-bin/ # scripts\r\nSitemap: https://robots.example/sitemap.xml\r\n", { "/cgi-bin/x": false, "/": true }],
     ["a path outside ASCII, as a URL encodes it", "User-agent: *\nDisallow: /café", { "/caf%C3%A9/menu": false, "/cafe": true }],
+    ["an escaped unreserved character is that character; an escaped reserved one is not", "User-agent: *\nDisallow: /private/\nDisallow: /%7Euser/\nDisallow: /a%2fb", { "/%70rivate/notes": false, "/%70%72ivate/": false, "/~user/x": false, "/a%2Fb": false, "/a/b": true }],
     ["empty or not robots.txt at all", "<html><body>Not found</body></html>", { "/": true, "/private": true }],
   ];
   for (const [name, text, paths] of rows) {

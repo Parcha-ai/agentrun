@@ -540,6 +540,30 @@ test("a caller's abort while waiting for a slot leaves the queue without taking 
   assert.deepEqual([slots.busy, slots.waiting], [0, 0]);
 });
 
+test("a save waiting on its host's robots.txt stops at its caller's abort or its deadline, never dials, holds no slot; one stopped already asks nothing", async (t) => {
+  const { ws } = await folders(t);
+  const slots = saveSlots(1);
+  const net = held();
+  const asked = [];
+  let answered = 0;
+  // A robots.txt read that answers (allowing the URL) only after a second.
+  const admit = (url) => (asked.push(url), new Promise((resolve) => setTimeout(() => (answered++, resolve(undefined)), 1_000)));
+  const caller = new AbortController();
+  const stopped = webSave({ url: "https://cdn.example/a.png", path: "media/a.png" }, ws, { ...net, slots, admit, signal: caller.signal });
+  await until(() => asked.length === 1, "it asks about robots.txt");
+  caller.abort();
+  assert.deepEqual(await stopped, { ok: false, url: "https://cdn.example/a.png", path: "media/a.png", error: "This operation was aborted" });
+  assert.equal(answered, 0, "it stopped waiting before robots.txt answered");
+  const late = await webSave({ url: "https://cdn.example/b.png", path: "media/b.png" }, ws, { ...net, slots, admit, timeoutMs: 50 });
+  assert.deepEqual(late, { ok: false, url: "https://cdn.example/b.png", path: "media/b.png", error: "the download did not finish in 0.05 s: it waited all that time for the host's robots.txt" });
+  const gone = new AbortController();
+  gone.abort();
+  assert.equal((await webSave({ url: "https://cdn.example/c.png", path: "media/c.png" }, ws, { ...net, slots, admit, signal: gone.signal })).ok, false);
+  assert.deepEqual(asked, ["https://cdn.example/a.png", "https://cdn.example/b.png"], "a save stopped already asks nothing");
+  assert.deepEqual(net.started, [], "none dialled");
+  assert.deepEqual([slots.busy, slots.waiting], [0, 0]);
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The runner's one gate, shared by its runs' own processes over their channels (runner/save-slots.ts). Each "run" here is
 // a channel pair over a real Unix socket: the runner's side is the runner's own (run-child-host.ts runChannel, on a gate of

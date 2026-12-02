@@ -33,15 +33,20 @@ const PATH_SHOWN = 200;
 /** One Allow or Disallow line of the group a robots.txt holds for a crawler: its path pattern, as normalised. */
 export type RobotsRule = { readonly allow: boolean; readonly pattern: string };
 
-/** `text`, percent-encoded as a URL's path is (each byte outside ASCII's printable range as %XX), its escapes in
- *  uppercase: a pattern and a path compare alike. */
+/** `text`, percent-encoded as a URL's path is (each byte outside ASCII's printable range as %XX), as RFC 9309 compares
+ *  paths: an escape of an unreserved character (a letter, a digit, `-`, `.`, `_` or `~`) read as that character, every
+ *  other escape kept, in uppercase. A pattern and a path compare alike: `/%70rivate/` is `/private/`, `/a%2Fb` is not
+ *  `/a/b`. */
 function encodedPath(text: string): string {
   let out = "";
   for (const char of text) {
     const code = char.codePointAt(0)!;
     out += code > 0x20 && code < 0x7f ? char : [...new TextEncoder().encode(char)].map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`).join("");
   }
-  return out.replace(/%[0-9a-f]{2}/gi, (escape) => escape.toUpperCase());
+  return out.replace(/%[0-9a-f]{2}/gi, (escape) => {
+    const char = String.fromCharCode(Number.parseInt(escape.slice(1), 16));
+    return /^[A-Za-z0-9._~-]$/.test(char) ? char : escape.toUpperCase();
+  });
 }
 
 /** The rules of `text`, a robots.txt, for the crawler `token`: the groups whose user-agent line names it (its leading
