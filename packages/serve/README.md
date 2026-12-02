@@ -4153,8 +4153,9 @@ serves these routes alone:
   package's schedule and feed triggers, and every firing that starts a run goes to the backend, which starts it through
   the API with the keys and budget it sends, a trigger the agent had before the profile included; the unarchive turns
   them on again. Without the hook it makes neither (`not_set_up_here`: set the hook, or start those runs through the
-  API), and a trigger the agent already had stays as it was: an enabled one still fires here, on this server's keys,
-  until it is turned off (below) or the agent is archived, and the skip's warning says so. An apply makes no webhook
+  API), and a trigger the agent already had stays as it was. An enabled one that starts runs stays on, but with no hook
+  each of its firings fails (`unsupported_here`, naming the hook's settings) and starts no run here, so it turns itself
+  off after five in a row; the skip's warning says so. An apply makes no webhook
   trigger, in a workspace or not (`not_an_option`), since its answer shows no signing secret: one is made with
   `POST /triggers` in a workspace (`AgentRun-Workspace`) alone, whose first answer shows it once
   ([Workspaces](#workspaces)). It fires on a signed request to its own hook (`POST /hooks/{trigger_id}`, no token),
