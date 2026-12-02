@@ -6,7 +6,12 @@
 //    taken again by another connection is not it.
 //  - Every process of the user that holds the client's socket must be a pin of the session: the exact process the host
 //    named (its pid and its start time, /proc/<pid>/stat field 22, so a later process with the same pid is not it). A
-//    child of a pin is not a pin: the harness's own tools don't call the provider with the session's key.
+//    child of a pin is not a pin: the harness's own tools don't call the provider with the session's key. But a child a
+//    pin starts holds a copy of every descriptor of the pin's, the socket's too, from fork until exec closes it (it is
+//    close-on-exec): a scan that lands in that window looks again, a little later each time, for about a second, while
+//    every holder that is no pin is a pin's own child still running the pin's own program (not exec'd yet, so only the
+//    pin's code has run in it). A child that still holds it then (a fork that keeps it) is refused, and a holder that is
+//    anything else, a child that has exec'd and kept it included, is refused at once.
 //  - A process can hide its open files (not dumpable: an unreadable binary, or prctl). When no holder can be read, the
 //    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files
 //    (this process and its parents aside). A pin of another session that hides its files counts: it could be the caller.
@@ -277,6 +282,12 @@ async function hostChain(): Promise<ProcessPin[]> {
   return chain;
 }
 
+/** The waits, in milliseconds, before each look again at a socket a pin's own child holds too: about a second in all, for
+ *  a child between fork and exec on a loaded host. */
+const SETTLE_MS = [1, 2, 5, 10, 25, 50, 100, 200, 300, 500];
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 /** Why the check admitted or refused a connection, by its step. */
 export type PeerStep =
   /** Every holder is a pin of the session. */
@@ -309,6 +320,18 @@ export interface PeerVerdict {
   readonly holders: readonly ProcessPin[];
   /** The processes of the user that hide their files and are no pin and not the host (step unreadable-unknown-pid). */
   readonly unknown: readonly ProcessPin[];
+  /** How many times the check looked again while a pin's own child held the socket too (none: absent). */
+  readonly rescans?: number;
+}
+
+/** The program `pid` runs and the words it was started with. A child forked and not yet exec'd shows its parent's both. */
+async function imageOf(pid: number): Promise<string | undefined> {
+  try {
+    const [exe, cmdline] = await Promise.all([readlink(`/proc/${pid}/exe`), readFile(`/proc/${pid}/cmdline`, "latin1")]);
+    return `${exe}\0\0${cmdline}`;
+  } catch {
+    return undefined;
+  }
 }
 
 const samePin = (a: ProcessPin, b: ProcessPin): boolean => a.pid === b.pid && a.start === b.start;
@@ -335,21 +358,48 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     const held = (await Promise.all(found.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined);
     return { held, stranger: held.length < found.length || held.some((pin) => !live.some((own) => samePin(own, pin))) };
   };
-  const seen = await holdersOf(uid, inode, false);
-  let { held, stranger } = await judge(seen.holders);
-  if (stranger) return { ok: false, step: "pid-chain", inode, uid, holders: held, unknown: [] };
-  if (held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: held, unknown: [] };
+  /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
+   *  exec'd yet: only the pin's code has run in it), or has let go of the socket since, or is gone. A child that runs
+   *  another program and still holds the socket kept it across exec: it is refused at once, even if it lets go later. One
+   *  that runs another program and holds it no more exec'd after the scan read it, and its exec closed it. */
+  const pinsChildren = async (found: number[]): Promise<boolean> => {
+    for (const pid of found) {
+      const stat = await statOf(pid);
+      if (!stat) continue;
+      if (live.some((own) => samePin(own, { pid, start: stat.start }))) continue;
+      if (!live.some((own) => own.pid === stat.ppid)) return false;
+      const [its, parents] = await Promise.all([imageOf(pid), imageOf(stat.ppid)]);
+      if (its !== undefined && its === parents) continue;
+      const holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      if (holds === null || (holds === undefined && exited(pid))) continue;
+      if (holds !== false) return false;
+    }
+    return true;
+  };
+  let rescans = 0;
+  /** The holders of the socket, looked at again while the only ones that are no pin are pins' own children. */
+  const scan = async (threads: boolean) => {
+    for (;;) {
+      const seen = await holdersOf(uid, inode, threads);
+      const judged = await judge(seen.holders);
+      if (!judged.stranger || rescans >= SETTLE_MS.length || !(await pinsChildren(seen.holders))) return { seen, ...judged };
+      await pause(SETTLE_MS[rescans++]!);
+    }
+  };
+  const looked = () => (rescans > 0 ? { rescans } : {});
+  const seen = await scan(false);
+  if (seen.stranger) return { ok: false, step: "pid-chain", inode, uid, holders: seen.held, unknown: [], ...looked() };
+  if (seen.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: seen.held, unknown: [], ...looked() };
   // No holder can be read. Only a pin that hides its files can hold it, and only if nothing else of the user hides them.
-  const hidden = live.filter((pin) => seen.unreadable.includes(pin.pid));
-  if (hidden.length === 0) return { ok: false, step: "no-holder", inode, uid, holders: [], unknown: [] };
-  const close = await holdersOf(uid, inode, true);
-  ({ held, stranger } = await judge(close.holders));
-  if (stranger) return { ok: false, step: "pid-chain", inode, uid, holders: held, unknown: [] };
-  if (held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: held, unknown: [] };
+  const hidden = live.filter((pin) => seen.seen.unreadable.includes(pin.pid));
+  if (hidden.length === 0) return { ok: false, step: "no-holder", inode, uid, holders: [], unknown: [], ...looked() };
+  const close = await scan(true);
+  if (close.stranger) return { ok: false, step: "pid-chain", inode, uid, holders: close.held, unknown: [], ...looked() };
+  if (close.held.length > 0) return { ok: true, step: "pinned", inode, uid, holders: close.held, unknown: [], ...looked() };
   const trusted = [...live, ...(await hostChain())];
-  const unknown = (await Promise.all(close.unreadable.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined && !trusted.some((ok) => samePin(ok, pin)));
-  if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown };
-  return { ok: true, step: "pinned-unreadable", inode, uid, holders: [], unknown: [] };
+  const unknown = (await Promise.all(close.seen.unreadable.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined && !trusted.some((ok) => samePin(ok, pin)));
+  if (unknown.length > 0) return { ok: false, step: "unreadable-unknown-pid", inode, uid, holders: [], unknown, ...looked() };
+  return { ok: true, step: "pinned-unreadable", inode, uid, holders: [], unknown: [], ...looked() };
 }
 
 /** The variable that turns the check from logging what it would refuse (`log`, the default) to refusing it (`enforce`). */
