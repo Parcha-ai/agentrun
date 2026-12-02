@@ -13,9 +13,11 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { folderFiles, memoryFiles, readPackage } from "../dist/templates.js";
 import { schemaProblems } from "./schema-support.mjs";
+import { KEY as FAUX_MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const enc = encodeURIComponent;
+const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
 
 /** A check of an answer against the served document's schema for it. */
 async function documented(api) {
@@ -308,8 +310,9 @@ test("a plan lists the monid key as missing where a monid grant is pinned when t
   assert.match(JSON.stringify(applied.body), /no monid key here/);
   assert.equal((await api("GET", "/agents")).body.agents.length, 0, "nothing made");
 
-  withEnv(t, { MONID_API_KEY: "fake-test-key" });
-  const keyed = await serve(t, { runner: false });
+  // With the key here the plan pins the grant as the apply's save does (saveRefusals), through faux Monid's listing.
+  withEnv(t, { MONID_API_KEY: FAUX_MONID_KEY });
+  const keyed = await serve(t, { runner: false, fauxMonid: FAUX_MONID });
   assert.deepEqual((await planOf(keyed.api)).plan.missing_secrets, []);
 });
 

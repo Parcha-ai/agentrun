@@ -61,8 +61,10 @@ export default {
 
     // Let go, the run asks and parks: its desktop is released, and nothing is going.
     writeFileSync(join(hold, "go"), "");
-    const parked = await until(`/runs/${runId}`, (run) => run.status === "input_required", "the run did not come to input_required");
-    check(parked.computer?.state === "released", `a parked run whose desktop was let go reads released: ${JSON.stringify(parked.computer)}`);
+    // Parking and the desktop's release are two writes: a read between them shows the run parked, its desktop still
+    // ready. Both must come within the wait's 30 s; a desktop never released fails it, with the run as last read.
+    await until(`/runs/${runId}`, (run) => run.status === "input_required", "the run did not come to input_required");
+    await until(`/runs/${runId}`, (run) => run.status === "input_required" && run.computer?.state === "released", "a parked run whose desktop was let go never read released");
     check((await api("GET", "/computers/running")).body.runs?.length === 0, "a parked run whose desktop was let go is still listed");
     await page.goto(`${origin}/#/settings/computers`);
     await none.waitFor();
