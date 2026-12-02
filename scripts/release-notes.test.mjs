@@ -354,3 +354,13 @@ test('an entry the tag still carries as a fragment, folded at the tag after the 
     '- [`@parcha/agentrun-serve`](https://github.com/o/r/blob/v0.1.0-beta.79/changes/serve-harnesses.md): A server that serves others drops opencode by default. Setting `AGENTRUN_SERVE_HARNESSES` restores it.',
   ].join('\n'));
 });
+
+test("the notes list the release audit's advisories before the install lines, and a cut keeps them", () => {
+  const section = '- #1: a change.';
+  const install = '## Install\n\n- x';
+  const advisories = "npm audit names 1 advisory in a clean consumer's production dependencies.\n\n- tar (high): [GHSA-aaaa-bbbb-cccc](u) t, <8.0.0: accepted until 2026-12-15\n";
+  assert.equal(releaseNotes({ section, install, advisories, tag: 'v0.1.0-beta.43', repository: 'o/r' }), `${section}\n\n## Dependency advisories\n\n${advisories.trim()}\n\n${install}\n`);
+  assert.equal(releaseNotes({ section, install, advisories: '  \n', tag: 'v0.1.0-beta.43', repository: 'o/r' }), `${section}\n\n${install}\n`);
+  const cut = releaseNotes({ section: `${'- a long entry.\n'.repeat(MAX_BODY / 8)}`, install, advisories, tag: 'v0.1.0-beta.43', repository: 'o/r' });
+  assert.ok(cut.length <= MAX_BODY && cut.endsWith(`## Dependency advisories\n\n${advisories.trim()}\n\n${install}\n`));
+});

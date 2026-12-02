@@ -165,8 +165,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # A pull request's any shards also fetch the merge commit's parents: the first is the base its changes are
-          # read from.
-          fetch-depth: ${{ matrix.shard == 'checks' && '0' || (github.event_name == 'pull_request' && startsWith(matrix.shard, 'any-')) && '2' || '1' }}
+          # read from. So does the packages shard of a pull request or merge-queue candidate (its audit mode).
+          fetch-depth: ${{ matrix.shard == 'checks' && '0' || ((github.event_name == 'pull_request' && startsWith(matrix.shard, 'any-')) || (github.event_name != 'push' && matrix.shard == 'packages')) && '2' || '1' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
@@ -241,7 +241,20 @@ jobs:
         if: matrix.shard == 'checks' && steps.codex-pins.outputs.run == 'true'
         run: node scripts/check-codex-pins.mjs
       # verify-packages --console then checks the packed server carries the console, its files scanned like every packed file.
+      # The audit blocks only a change to the dependencies: a pull request or merge-queue candidate whose merge commit
+      # changes a package.json, pnpm-lock.yaml or pnpm-workspace.yaml against its first parent (the base). Everything else,
+      # and main, runs it report only: an advisory published today is not the change's to fix, and the nightly release
+      # audit files it in its issue.
       - if: matrix.shard == 'packages'
+        id: audit-mode
+        run: |
+          mode=report
+          if [ "$GITHUB_EVENT_NAME" != push ] && git diff --name-only HEAD^1 HEAD | grep -qE '(^|/)package\.json$|^pnpm-lock\.yaml$|^pnpm-workspace\.yaml$'; then mode=block; fi
+          echo "The dependency audit: $mode"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - if: matrix.shard == 'packages'
+        env:
+          AGENTRUN_AUDIT: ${{ steps.audit-mode.outputs.mode }}
         run: node scripts/verify-packages.mjs --console
       - if: matrix.shard == 'source'
         run: pnpm run verify:source
