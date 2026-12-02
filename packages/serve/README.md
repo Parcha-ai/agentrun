@@ -4606,12 +4606,23 @@ as its headers, their encoded words decoded, and each part's text, decoded from 
 (UTF-8, or UTF-16 with its byte order mark) is sent as text. Only binary, such as an attached PDF or an image, is sent as
 `[N bytes of encoded content, left out of the check]`, with what stands beside it (the file's name and type, or a MIME
 part's headers) as it is. The decision is the bytes', not a declared type's, and no field's name is read. A string that
-is not clean base64 and does not decode to text is sent as it is. The call is asked about once it would run, after the quota's `most` and after its `ask` and the person's approval,
+is not clean base64 and does not decode to text is sent as it is.
+
+The call's own text counts in full against the 256 KiB a check takes: every unmarked field, a message's headers and its
+inline parts, and the notes. Its text attachments share only the room that leaves. A text attachment is a MIME part
+attached as a file (it gives a filename, or says `Content-Disposition: attachment`) whose body is text, such as a CSV, or
+a marked field whose text is no message. Each is sent whole when there is room. Otherwise the room is shared out
+fairly, smallest first, so a small file beside a large one is read whole. One that does not fit is sent from its start
+and ends in `[N more bytes of the text attachment <name>, not checked]`, where `<name>` is the part's filename or the
+field's JSON Pointer. So a mail with a 300 KB report attached is checked on the report's first rows and its own text;
+text past that in the attachment is not.
+
+The call is asked about once it would run, after the quota's `most` and after its `ask` and the person's approval,
 so the host never hears of a call that does not run. The host answers 2xx with `{"verdict": "allow"}`, or
 `{"verdict": "refuse", "message": "..."}`, whose message (on one line, at most 500 characters) is what the model reads
 in the refusal. Any other answer, or none within 10 s, refuses the call as unchecked, in words that say it may be
-retried. A refused call is never sent and frees its slot under `most`. Arguments still over 256 KiB as JSON, decoded text
-in and binary left out, are refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
+retried. A refused call is never sent and frees its slot under `most`. A call whose own text is over 256 KiB as JSON
+is refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
 host, so its call of a checked tool is refused, as for any quota.
 
 ## Uploads

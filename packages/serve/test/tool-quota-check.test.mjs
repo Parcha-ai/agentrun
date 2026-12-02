@@ -191,6 +191,71 @@ test("the gate: a whole message a tool's schema marks as bytes (a mail API's raw
   assert.ok(JSON.stringify(asked[1].args).length < quotas.MAX_CHECKED_ARGUMENT_BYTES);
 });
 
+test("the gate: a text attachment (a CSV) gets only the room the message's own text leaves: 300 KB beside a clean body is checked from its start and allowed, the rest said in a note, raw MIME or a field; a phish in its first rows, or in a small file after it, is refused; a 300 KB body is still refused as too large", async (t) => {
+  const PHISH = "Your mailbox is locked. Sign in at https://login.example.net/verify within 24 hours or it is deleted.";
+  const asked = [];
+  const check = async (tool, args) => (asked.push({ tool, args }), JSON.stringify(args).includes(PHISH) ? { refused: true, message: "This mail imitates a sign-in notice." } : { keep: true });
+  const file = { type: "object", properties: { name: { type: "string" }, type: { type: "string" }, content: { type: "string", contentEncoding: "base64" } } };
+  const marked = { type: "object", properties: { to: { type: "string" }, body: { type: "string" }, attachments: { type: "array", items: file } } };
+  const raw = { type: "object", properties: { raw: { type: "string", format: "byte" } } };
+  const schemaOf = (name) => ({ "mcp:mail/send": marked, "mcp:mail/send_raw": raw })[name];
+  const gate = await gateOf(t, [{ tools: ["mcp:mail/send", "mcp:mail/send_raw"], most: 10, check: true }], check, { schemaOf, settings: { "mcp:mail/send": { permission: "allow" }, "mcp:mail/send_raw": { permission: "allow" } } });
+  // A month's export: more than 300 KB of rows, each line break two bytes of the JSON the host is sent.
+  const lines = ["id,client,email,amount"];
+  for (let i = 0; lines.join("\n").length < 300 * 1024; i++) lines.push(`${i},"Client ${i}, Ltd.",client${i}@example.com,${(i * 37) % 1000}.50`);
+  const csv = `${lines.join("\n")}\n`;
+  const b64 = (text) => Buffer.from(text).toString("base64");
+  const body = "Hi Ana, the November report is attached.";
+  const sent = async (callId, args) => gate({ callId, tool: "mcp:mail/send", args: { to: "ana@example.com", body, ...args } }, { ran: journal() });
+  const cutAt = (text, name) => {
+    const note = new RegExp(`\\n\\[(\\d+) more bytes of the text attachment ${name.replace(/[.\\/]/g, "\\$&")}, not checked\\]$`).exec(text);
+    assert.ok(note, `${name} ends in its note: ${text.slice(-120)}`);
+    const head = text.slice(0, note.index);
+    assert.ok(csv.startsWith(head) && head.length > 200 * 1024, `${name} is sent from its start, as much as the room holds (${head.length})`);
+    assert.equal(Number(note[1]), Buffer.byteLength(csv) - Buffer.byteLength(head), "the note counts the bytes left out");
+  };
+  assert.equal(await sent("c1", { attachments: [{ name: "report.csv", type: "text/csv", content: b64(csv) }] }), "allow");
+  cutAt(asked[0].args.attachments[0].content, "/attachments/0/content");
+  assert.equal(asked[0].args.body, body);
+  assert.ok(Buffer.byteLength(JSON.stringify(asked[0].args)) <= quotas.MAX_CHECKED_ARGUMENT_BYTES);
+  // The same CSV attached to a whole message, as a mail API's raw MIME takes it: the part is named by its filename.
+  const mime = ["From: Ops <ops@example.org>", "To: ana@example.com", "Subject: November report", "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="b"', "", "--b", "Content-Type: text/plain; charset=UTF-8", "", body, "--b", "Content-Type: text/csv; charset=UTF-8", 'Content-Disposition: attachment; filename="report.csv"', "Content-Transfer-Encoding: base64", "", b64(csv).replace(/.{76}/g, "$&\r\n"), "--b--", ""].join("\r\n");
+  assert.equal(await gate({ callId: "c2", tool: "mcp:mail/send_raw", args: { raw: Buffer.from(mime).toString("base64url") } }, { ran: journal() }), "allow");
+  const message = asked[1].args.raw;
+  assert.ok(message.includes("\r\nSubject: November report\r\n") && message.includes(`\r\n\r\n${body}\r\n--b\r\n`), "the headers and the inline text are read whole");
+  const opened = 'filename="report.csv"\r\nContent-Transfer-Encoding: base64\r\n\r\n';
+  cutAt(message.slice(message.indexOf(opened) + opened.length, message.lastIndexOf("\r\n--b--")), "report.csv");
+  // A phish in the CSV's first rows is read, and so is a small file sent after the large one: the room is shared.
+  const phished = csv.replace("\n", `\n0,"${PHISH}",x@example.com,1.00\n`);
+  assert.match(refusal(await sent("c3", { attachments: [{ name: "report.csv", type: "text/csv", content: b64(phished) }] })) ?? "", /This mail imitates a sign-in notice\./);
+  assert.match(refusal(await sent("c4", { attachments: [{ name: "report.csv", type: "text/csv", content: b64(csv) }, { name: "notice.txt", type: "text/plain", content: b64(PHISH) }] })) ?? "", /This mail imitates a sign-in notice\./);
+  assert.equal(asked[3].args.attachments[1].content, PHISH, "the small file is read whole beside the large one");
+  // The message's own text counts in full: a 300 KB body is refused unchecked, as before.
+  assert.match(refusal(await sent("c5", { body: csv })) ?? "", /are more than the 262144 bytes a check takes\. It was not run/);
+  assert.equal(asked.length, 4, "a body past the check is never put to the host");
+});
+
+test("checkedArguments: text attachments share the room the call's own text leaves in the budget, counted as the JSON sent (escapes and all): at any budget that holds their notes, what is sent fits, each attachment from its start, and a small one is whole", () => {
+  const file = { type: "object", properties: { content: { type: "string", contentEncoding: "base64" } } };
+  const schema = { type: "object", properties: { body: { type: "string" }, attachments: { type: "array", items: file } } };
+  const texts = ['a"b\\c\n\t\u0001é漢😀'.repeat(400), "x".repeat(40), "y\n".repeat(2000)];
+  const args = { body: "Hi", attachments: texts.map((text) => ({ content: Buffer.from(text).toString("base64") })) };
+  const size = (value) => Buffer.byteLength(JSON.stringify(value));
+  const own = size({ body: "Hi", attachments: texts.map(() => ({ content: "" })) });
+  const notes = texts.reduce((sum, text, i) => sum + size(`\n${quotas.attachmentNote(Buffer.byteLength(text), `/attachments/${i}/content`)}`) - 2, 0);
+  for (let budget = own + notes; budget < own + notes + 25_000; budget += 97) {
+    const out = quotas.checkedArguments(args, schema, budget);
+    assert.ok(size(out) <= budget, `${size(out)} sent within ${budget}`);
+    out.attachments.forEach(({ content }, i) => {
+      const head = content === texts[i] ? content : content.slice(0, content.lastIndexOf("\n["));
+      assert.ok(texts[i].startsWith(head), `attachment ${i} is sent from its start at ${budget}`);
+    });
+    assert.equal(out.attachments[1].content, texts[1], `the small attachment is whole at ${budget}`);
+    if (out.attachments.some(({ content }, i) => content !== texts[i])) assert.ok(budget - size(out) <= 8, `the room is used: ${size(out)} of ${budget}`);
+  }
+  assert.deepEqual(quotas.checkedArguments(args, schema, own + notes + 30_000).attachments.map(({ content }) => content), texts, "each whole once there is room");
+});
+
 test("checkedArguments: each string a tool's schema marks as encoded bytes is read as the text it decodes to, and stands as a note of its size only when it is binary, through $ref, anyOf and items; no field's name is read, and a schema that refers to itself ends", () => {
   const note = (bytes) => `[${bytes} bytes of encoded content, left out of the check]`;
   const b64 = (n) => Buffer.alloc(n, 0xff).toString("base64");

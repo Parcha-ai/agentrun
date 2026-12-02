@@ -8,7 +8,7 @@
 // arguments (learning-judge.ts, kind `tool_check`), and a call the host refuses, or that it does not answer, is refused.
 // A workflow's nodes can neither count nor wait, so a node's call of a covered tool is refused (runner/workflow-spec.ts).
 // Nothing here names a tool: what a quota covers, and what its host lets through, is the operator's.
-import { binaryNote, encodingOf, heldContent } from "./encoded-content.js";
+import { binaryNote, encodingOf, heldContent, type Pieces, type TextAttachment } from "./encoded-content.js";
 import type { InputIssue } from "./errors.js";
 import { DENIED_OPENING, NOT_RUN, RAN_UNKNOWN } from "./refusal-words.js";
 import { LONE_SURROGATE } from "./run-labels.js";
@@ -42,7 +42,8 @@ export const MAX_QUOTA_CALLS = 100_000;
 export const MAX_QUOTA_REASON = 300;
 
 const QUOTA_FIELDS: readonly string[] = ["tools", "writes", "most", "ask", "check", "reason"];
-/** The most bytes of a checked call's arguments (as JSON) put to the host: a call with more is refused unchecked. */
+/** The most bytes of a checked call's arguments (as JSON) put to the host: a call whose own text (its text attachments
+ *  aside, checkedArguments) is more is refused unchecked. */
 export const MAX_CHECKED_ARGUMENT_BYTES = 256 * 1024;
 /** No control character in a reason: it is said on one line, in a refusal and on a card. */
 const CONTROL = /[\u0000-\u001f\u007f]/;
@@ -173,14 +174,20 @@ const ENCODED_FORMATS: ReadonlySet<string> = new Set(["byte", "binary", "base64"
 const STRIP_DEPTH = 32;
 type Schema = Record<string, unknown>;
 
-/** A checked call's arguments as the host is sent them, and measured against MAX_CHECKED_ARGUMENT_BYTES: each string the
- *  tool's own input schema (`schema`, as the run's pin holds it) marks as encoded bytes (a `contentEncoding`, or a
- *  `format` of byte, binary, base64 or data-url) is decoded and sent as the text it holds (encoded-content.ts
- *  heldContent): a whole message (a mail API's `raw` MIME) as its headers and its parts' text, text as text. Only binary, such as
- *  an attached PDF's content, stands as a note of its size, and what stands beside it (a file's name and type) is sent as
- *  it is. No field's name is read: a call of a tool with no schema, or whose schema marks no bytes, is sent whole. */
-export function checkedArguments(args: unknown, schema: unknown): unknown {
-  return isObject(schema) ? stripped(args, expanded(schema, schema, new Set()), schema, 0) : args;
+/** A checked call's arguments as the host is sent them, and measured against `budget` (MAX_CHECKED_ARGUMENT_BYTES, as
+ *  JSON in UTF-8): each string the tool's own input schema (`schema`, as the run's pin holds it) marks as encoded bytes (a
+ *  `contentEncoding`, or a `format` of byte, binary, base64 or data-url) is decoded and sent as the text it holds
+ *  (encoded-content.ts heldContent): a whole message (a mail API's `raw` MIME) as its headers and its parts' text, text as
+ *  text. Only binary, such as an attached PDF's content, stands as a note of its size, and what stands beside it (a file's
+ *  name and type) is sent as it is. No field's name is read: a call of a tool with no schema, or whose schema marks no
+ *  bytes, is sent whole.
+ *
+ *  The call's own text (every unmarked field, a message's headers and inline parts, the notes) counts in full. Its text
+ *  attachments (a part attached as a file whose body is text, or a marked field whose text is no message) share only what
+ *  room that leaves (fitted): one that does not fit is sent from its start, the rest said in a note. So a call whose own
+ *  text is past `budget` is still past it, and refused as too large; one with a large CSV attached is checked. */
+export function checkedArguments(args: unknown, schema: unknown, budget: number = MAX_CHECKED_ARGUMENT_BYTES): unknown {
+  return isObject(schema) ? fitted(stripped(args, expanded(schema, schema, new Set()), schema, 0, ""), budget) : args;
 }
 
 /** The schemas a value under `schema` meets: itself, its local `$ref`'s target, and each anyOf, oneOf and allOf branch's,
@@ -231,22 +238,117 @@ function itemSchema(schema: Schema, i: number): unknown {
 
 const encodes = (schema: Schema): boolean => typeof schema.contentEncoding === "string" || (typeof schema.format === "string" && ENCODED_FORMATS.has(schema.format));
 
-/** `value` under `schemas` (each already expanded), each string they mark as bytes read as heldContent reads it. */
-function stripped(value: unknown, schemas: readonly Schema[], root: Schema, depth: number): unknown {
+/** A marked string that holds text attachments: its pieces, put together once their room is known (fitted). */
+class Held {
+  constructor(readonly pieces: Pieces) {}
+}
+
+/** `value` under `schemas` (each already expanded), each string they mark as bytes read as heldContent reads it, a text
+ *  that is no message named for where it stands (`at`, a JSON Pointer into the call's arguments). */
+function stripped(value: unknown, schemas: readonly Schema[], root: Schema, depth: number, at: string): unknown {
   if (!schemas.length || depth > STRIP_DEPTH) return value;
   if (typeof value === "string") {
     const marking = schemas.find(encodes);
     if (!marking) return value;
-    const held = heldContent(value, encodingOf(marking));
-    return "text" in held ? held.text : binaryNote(held.bytes);
+    const held = heldContent(value, encodingOf(marking), at || "/");
+    if ("bytes" in held) return binaryNote(held.bytes);
+    return held.text.every((piece) => typeof piece === "string") ? held.text.join("") : new Held(held.text);
   }
   const under = (pick: (schema: Schema) => unknown): Schema[] => {
     const seen = new Set<Schema>();
     return schemas.flatMap((schema) => expanded(pick(schema), root, seen));
   };
-  if (Array.isArray(value)) return value.map((item, i) => stripped(item, under((schema) => itemSchema(schema, i)), root, depth + 1));
-  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stripped(item, under((schema) => propertySchema(schema, key)), root, depth + 1)]));
+  if (Array.isArray(value)) return value.map((item, i) => stripped(item, under((schema) => itemSchema(schema, i)), root, depth + 1, `${at}/${i}`));
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stripped(item, under((schema) => propertySchema(schema, key)), root, depth + 1, `${at}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`)]));
   return value;
+}
+
+/** The note that ends a text attachment cut short: how many of its bytes (UTF-8) were left out, and its name. */
+export const attachmentNote = (bytes: number, name: string | undefined): string => {
+  const shown = name === undefined ? "" : [...name.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").trim()].slice(0, 120).join("");
+  return `[${bytes} more bytes of the text attachment${shown ? ` ${shown}` : ""}, not checked]`;
+};
+
+/** What the character from code unit `i` of `s` adds to JSON.stringify's output, in UTF-8 bytes, and its length in code
+ *  units: an escape (\", \\, \n, \u0001, a lone surrogate's \udXXX) its own, else the character's UTF-8. */
+function jsonCharAt(s: string, i: number): { readonly bytes: number; readonly units: number } {
+  const c = s.charCodeAt(i);
+  if (c === 0x22 || c === 0x5c || c === 0x08 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d) return { bytes: 2, units: 1 };
+  if (c < 0x20) return { bytes: 6, units: 1 };
+  if (c < 0x80) return { bytes: 1, units: 1 };
+  if (c < 0x800) return { bytes: 2, units: 1 };
+  if (c >= 0xd800 && c <= 0xdbff) {
+    const next = s.charCodeAt(i + 1);
+    return next >= 0xdc00 && next <= 0xdfff ? { bytes: 4, units: 2 } : { bytes: 6, units: 1 };
+  }
+  return { bytes: c >= 0xdc00 && c <= 0xdfff ? 6 : 3, units: 1 };
+}
+
+/** What `s` adds to the JSON a string holding it is sent as, in UTF-8 bytes. */
+function jsonBytes(s: string): number {
+  let bytes = 0;
+  for (let i = 0; i < s.length; ) {
+    const one = jsonCharAt(s, i);
+    bytes += one.bytes;
+    i += one.units;
+  }
+  return bytes;
+}
+
+/** The longest start of `s`, in whole characters, that adds at most `most` bytes to the JSON. */
+function headOf(s: string, most: number): string {
+  let bytes = 0;
+  let i = 0;
+  while (i < s.length) {
+    const one = jsonCharAt(s, i);
+    if (bytes + one.bytes > most) break;
+    bytes += one.bytes;
+    i += one.units;
+  }
+  return s.slice(0, i);
+}
+
+/** `value` with each Held string put together: every text attachment whole when the call's own text leaves it room in
+ *  `budget`, else the room shared out fairly, smallest first. Each attachment's note is set aside first; one whose text
+ *  takes no more than its share and its note's room is sent whole, and the room it leaves goes to the rest; each of the
+ *  rest is sent from its start, as much as its equal share holds, then its note. So a small attachment beside a large
+ *  one is read whole, whichever comes first. With no room left, an attachment is its note alone. */
+function fitted(value: unknown, budget: number): unknown {
+  const attachments: TextAttachment[] = [];
+  const found = (one: unknown): void => {
+    if (one instanceof Held) for (const piece of one.pieces) if (typeof piece !== "string") attachments.push(piece);
+    if (Array.isArray(one)) one.forEach(found);
+    else if (isObject(one)) Object.values(one).forEach(found);
+  };
+  found(value);
+  const sent = new Map<TextAttachment, string>();
+  const rendered = (one: unknown): unknown => {
+    if (one instanceof Held) return one.pieces.map((piece) => (typeof piece === "string" ? piece : (sent.get(piece) ?? ""))).join("");
+    if (Array.isArray(one)) return one.map(rendered);
+    if (isObject(one)) return Object.fromEntries(Object.entries(one).map(([key, item]) => [key, rendered(item)]));
+    return one;
+  };
+  if (!attachments.length) return rendered(value);
+  const own = Buffer.byteLength(JSON.stringify(rendered(value)) ?? "", "utf8");
+  const sized = attachments.map((one) => ({ one, bytes: jsonBytes(one.text), note: jsonBytes(`\n${attachmentNote(Buffer.byteLength(one.text, "utf8"), one.attachment)}`) }));
+  let room = budget - own - sized.reduce((sum, { note }) => sum + note, 0);
+  let left = sized.length;
+  const cut: typeof sized = [];
+  for (const one of [...sized].sort((a, b) => a.bytes - b.bytes)) {
+    if (cut.length || one.bytes > Math.floor(room / left) + one.note) {
+      cut.push(one);
+      continue;
+    }
+    sent.set(one.one, one.one.text);
+    room += one.note - one.bytes;
+    left -= 1;
+  }
+  const share = Math.max(0, Math.floor(room / Math.max(left, 1)));
+  for (const { one } of cut) {
+    const head = headOf(one.text, share);
+    sent.set(one, `${head}\n${attachmentNote(Buffer.byteLength(one.text.slice(head.length), "utf8"), one.attachment)}`);
+  }
+  return rendered(value);
 }
 
 /** The quotas as a run's read serves them (Run.tool_quotas), each with `used`: the covered calls its journal shows run to a

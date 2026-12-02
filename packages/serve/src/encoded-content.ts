@@ -3,16 +3,26 @@
 // URL), and then:
 // - a message (a header block, then a body: RFC 5322, its MIME parts at any depth) is read as its text: its headers,
 //   their encoded words decoded, and each part's body decoded from its transfer encoding and charset. A part that holds
-//   binary (an attached PDF, an image) stands as a note of its size, under its own headers (its name and type);
-// - text (valid UTF-8, or UTF-16 that opens with a byte order mark) is read as that text;
+//   binary (an attached PDF, an image) stands as a note of its size, under its own headers (its name and type). A part
+//   attached as a file (it gives a filename, or says Content-Disposition: attachment) whose body is text (a CSV) is a
+//   text attachment, apart from the message's own text;
+// - text that is not a message (valid UTF-8, or UTF-16 that opens with a byte order mark) is a text attachment;
 // - anything else is binary, and stands as a note of its size.
 // A string marked with any other encoding (7bit, 8bit, binary, base32), or whose base64 or base16 is not clean and does
-// not decode to text, is read as it was sent. So the host is sent the text a call carries, and only binary is left out.
-// Nothing here reads a field's name or a word of the text.
+// not decode to text, is read as it was sent. So the host is sent the text a call carries, and only binary is left out;
+// tool-quotas.ts gives the text attachments what room the message leaves. Nothing here reads a field's name or a word
+// of the text.
 import { isUtf8 } from "node:buffer";
 
+/** A text attachment as the check holds it: its name (a part's filename, or what the caller names a field by; undefined
+ *  when it gives none) and its whole text, which tool-quotas.ts cuts to the room the message leaves. */
+export type TextAttachment = { readonly attachment: string | undefined; readonly text: string };
+/** Text as the check holds it, in order: runs of the message's own text, and its text attachments where they stand. */
+export type Pieces = readonly (string | TextAttachment)[];
 /** What a marked string holds for the check: `text` to be checked, or the count of binary `bytes` left out. */
-export type HeldContent = { readonly text: string } | { readonly bytes: number };
+export type HeldContent = { readonly text: Pieces } | { readonly bytes: number };
+/** What bytes hold: a message as its pieces, text that is no message, or binary's count. */
+type Content = { readonly message: Pieces } | { readonly text: string } | { readonly bytes: number };
 
 /** How a schema marks a string's bytes as encoded (encodingOf); `as-sent` is read as the string itself. */
 export type ContentEncoding = "base64" | "base16" | "quoted-printable" | "data-url" | "as-sent";
@@ -36,15 +46,19 @@ export function encodingOf(schema: Readonly<Record<string, unknown>>): ContentEn
   return "as-sent";
 }
 
-/** What `value`, marked `encoding`, holds: its text, a message's as messageText reads it, or the count of its binary
- *  bytes. A value its encoding does not decode, or binary decoded from base64 or base16 that is not clean, is its own
- *  text, as sent. */
-export function heldContent(value: string, encoding: ContentEncoding): HeldContent {
+/** What `value`, marked `encoding`, holds: a message's pieces as messageText reads them, text that is no message as a
+ *  text attachment named `name`, or the count of its binary bytes. A value its encoding does not decode, or binary
+ *  decoded from base64 or base16 that is not clean, is its own text, as sent. */
+export function heldContent(value: string, encoding: ContentEncoding, name?: string): HeldContent {
   const decoded = decodedOf(value, encoding);
-  if (!decoded) return { text: value };
+  if (!decoded) return { text: [value] };
   const held = contentOf(decoded.bytes, { parts: MESSAGE_PARTS }, 0);
-  return "bytes" in held && !decoded.clean ? { text: value } : held;
+  if ("bytes" in held) return decoded.clean ? held : { text: [value] };
+  return { text: "message" in held ? held.message : [{ attachment: name, text: held.text }] };
 }
+
+/** Pieces as one text, each attachment whole. */
+export const piecesText = (pieces: Pieces): string => pieces.map((piece) => (typeof piece === "string" ? piece : piece.text)).join("");
 
 type Decoded = { readonly bytes: Buffer; readonly clean: boolean };
 /** The parts of a message still to be read. */
@@ -71,11 +85,11 @@ function base64Of(value: string): Decoded {
   return { bytes: Buffer.from(bare, "base64"), clean: /^[A-Za-z0-9+/_-]*={0,2}$/.test(bare) && bare.replace(/=+$/, "").length % 4 !== 1 };
 }
 
-/** `bytes` as a check reads them, `depth` parts deep in a message: a message's text, text, or binary's count. */
-function contentOf(bytes: Buffer, left: Left, depth: number): HeldContent {
+/** `bytes` as a check reads them, `depth` parts deep in a message: a message's pieces, text, or binary's count. */
+function contentOf(bytes: Buffer, left: Left, depth: number): Content {
   if (depth < MESSAGE_DEPTH) {
     const message = messageText(bytes.toString("latin1"), left, depth);
-    if (message !== undefined) return { text: message };
+    if (message !== undefined) return { message };
   }
   const text = textOf(bytes);
   return text === undefined ? { bytes: bytes.length } : { text };
@@ -126,34 +140,53 @@ function entityOf(s: string, bare: boolean): Entity | undefined {
   return fields.size ? { head: s, gap: "", body: "", fields } : undefined;
 }
 
-/** `s` (bytes as latin1) read as a message's text, or undefined when it does not open with a header block. */
-function messageText(s: string, left: Left, depth: number): string | undefined {
+/** `s` (bytes as latin1) read as a message's pieces, or undefined when it does not open with a header block. */
+function messageText(s: string, left: Left, depth: number): Pieces | undefined {
   const entity = entityOf(s, false);
-  return entity && entityText(entity, left, depth);
+  return entity && entityText(entity, left, depth, false);
 }
 
-function entityText({ head, gap, body, fields }: Entity, left: Left, depth: number): string {
-  return `${wordsDecoded(head)}${gap}${bodyText(body, fields, left, depth)}`;
+/** An entity's pieces: its header block, then its body. `part`: it is a part of a multipart, which may be attached. */
+function entityText({ head, gap, body, fields }: Entity, left: Left, depth: number, part: boolean): Pieces {
+  return [`${wordsDecoded(head)}${gap}`, ...bodyText(body, fields, left, depth, part ? attachedAs(fields) : undefined)];
 }
 
-/** An entity's body as text, by its Content-Type (text/plain when it has none) and Content-Transfer-Encoding. */
-function bodyText(body: string, fields: ReadonlyMap<string, string>, left: Left, depth: number): string {
-  if (depth >= MESSAGE_DEPTH || left.parts <= 0) return looseText(body);
+/** How a part is attached as a file: its name, when it gives a filename (Content-Disposition's, else Content-Type's
+ *  `name`) or says Content-Disposition: attachment; undefined for a part of the message's own text. */
+function attachedAs(fields: ReadonlyMap<string, string>): { readonly name: string | undefined } | undefined {
+  const disposition = contentTypeOf(fields.get("content-disposition"));
+  const named = disposition.params.get("filename*") ?? disposition.params.get("filename") ?? contentTypeOf(fields.get("content-type")).params.get("name");
+  if (named === undefined && !(fields.has("content-disposition") && disposition.type === "attachment")) return undefined;
+  return { name: named === undefined ? undefined : nameOf(named, disposition.params.has("filename*")) };
+}
+
+/** A part's filename as text: RFC 2231's charset'language'percent form (`extended`), else its encoded words decoded. */
+function nameOf(raw: string, extended: boolean): string {
+  const quoted = extended ? /^([^']*)'[^']*'(.*)$/.exec(raw) : null;
+  return quoted ? charsetText(percentDecoded(quoted[2]!), quoted[1] || undefined) : wordsDecoded(raw);
+}
+
+/** An entity's body as pieces, by its Content-Type (text/plain when it has none) and Content-Transfer-Encoding: text
+ *  that is the message's own, or one attachment (`attached`, a part attached as a file) that holds text; binary stands
+ *  as its note either way. */
+function bodyText(body: string, fields: ReadonlyMap<string, string>, left: Left, depth: number, attached?: { readonly name: string | undefined }): Pieces {
+  if (depth >= MESSAGE_DEPTH || left.parts <= 0) return [looseText(body)];
   const { type, params } = contentTypeOf(fields.get("content-type"));
   const encoding = fields.get("content-transfer-encoding");
   const boundary = params.get("boundary");
   if (type.startsWith("multipart/") && boundary) return multipartText(transferDecoded(body, encoding).toString("latin1"), boundary, left, depth);
   left.parts -= 1;
   const bytes = transferDecoded(body, encoding);
-  if (type.startsWith("text/")) return charsetText(bytes, params.get("charset"));
-  const held = contentOf(bytes, left, depth + 1);
-  return "text" in held ? held.text : binaryNote(held.bytes);
+  const held: Content = type.startsWith("text/") ? { text: charsetText(bytes, params.get("charset")) } : contentOf(bytes, left, depth + 1);
+  if ("bytes" in held) return [binaryNote(held.bytes)];
+  if (!attached) return "message" in held ? held.message : [held.text];
+  return [{ attachment: attached.name, text: "message" in held ? piecesText(held.message) : held.text }];
 }
 
-/** A multipart body as text: its preamble and epilogue as they are, each part read as an entity, the delimiters kept. */
-function multipartText(body: string, boundary: string, left: Left, depth: number): string {
+/** A multipart body as pieces: its preamble and epilogue as they are, each part read as an entity, the delimiters kept. */
+function multipartText(body: string, boundary: string, left: Left, depth: number): Pieces {
   const dash = `--${boundary}`;
-  const out: string[] = [];
+  const out: (string | TextAttachment)[] = [];
   let at = 0;
   let parts = 0;
   let closed = false;
@@ -161,17 +194,17 @@ function multipartText(body: string, boundary: string, left: Left, depth: number
     // The line break before a delimiter is the delimiter's.
     const cut = Math.max(at, found - (found >= 2 && body[found - 2] === "\r" ? 2 : found >= 1 ? 1 : 0));
     const segment = body.slice(at, cut);
-    out.push(parts ? partText(segment, left, depth) : looseText(segment), body.slice(cut, found));
+    out.push(...(parts ? partText(segment, left, depth) : [looseText(segment)]), body.slice(cut, found));
     const end = body.indexOf("\n", found);
     at = end < 0 ? body.length : end + 1;
     closed = body.startsWith(`${dash}--`, found);
     out.push(body.slice(found, at));
     parts += 1;
   }
-  if (!parts) return looseText(body);
+  if (!parts) return [looseText(body)];
   // After the last delimiter: the epilogue once closed, else a part that runs to the end.
-  out.push(closed ? looseText(body.slice(at)) : partText(body.slice(at), left, depth));
-  return out.join("");
+  out.push(...(closed ? [looseText(body.slice(at))] : partText(body.slice(at), left, depth)));
+  return out;
 }
 
 /** Where the next line from `from` that is `dash` (a boundary's delimiter, or its close) starts; -1 for none. */
@@ -184,9 +217,9 @@ function delimiterAt(body: string, dash: string, from: number): number {
   return -1;
 }
 
-function partText(segment: string, left: Left, depth: number): string {
+function partText(segment: string, left: Left, depth: number): Pieces {
   const entity = entityOf(segment, true);
-  return entity ? entityText(entity, left, depth + 1) : looseText(segment);
+  return entity ? entityText(entity, left, depth + 1, true) : [looseText(segment)];
 }
 
 /** A Content-Type's type (text/plain when there is none) and its parameters (each name lowercased, quotes taken off). */
