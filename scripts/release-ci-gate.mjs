@@ -108,11 +108,12 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
   // GitHub's filtered run listings lag behind the runs: at 16:42Z on 2026-12-02 every filter (head_sha, event, branch, created)
   // still ended at a run of 16:12Z, while the unfiltered listing held one of 16:40Z, and a cut started on its push was refused for a
   // commit whose queue run had passed. A filtered listing without the run is therefore followed by the newest 100 runs (about five
-  // hours of them), newest first, in which ciVerdict finds the runs of `sha` as it does in a filtered listing.
+  // hours of them), newest first, kept to the runs the filter asked for: the queue's fallback holds the commit's push run too, and
+  // a second copy of it, one whose jobs were never read, would come first in ciVerdict's search and refuse a passing push run.
   const runsOf = async (query, matches) => {
     const runs = await listing(`head_sha=${sha}&${query}&per_page=20`);
     if (runs === undefined || runs.some(run => matches(run, sha))) return runs;
-    return (await listing('per_page=100')) ?? runs;
+    return (await listing('per_page=100'))?.filter(run => matches(run, sha)) ?? runs;
   };
   const withJobs = async (run) => {
     if (run) run.jobs = (await api(`repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, token, fetchImpl, wait)).jobs;

@@ -109,7 +109,7 @@ test('anything that is not a pass of every required check on this commit, pushed
 
 test('the reader reads main\'s required checks, the push runs of the exact sha and the newest run\'s latest jobs, retries, and gives up closed after three', async () => {
   const calls = [];
-  const answers = (sequence) => async (url) => { calls.push(url); const next = sequence.shift(); return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next }; };
+  const answers = (sequence) => async (url) => { calls.push(url); const next = sequence.shift(); return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => structuredClone(next) }; };
   const listed = { workflow_runs: [run({ jobs: undefined })] };
   const none = { workflow_runs: [] };
   const verdict = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, none, listed, { jobs: run().jobs }]), wait: async () => {} });
@@ -169,6 +169,8 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   const strayed = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ id: 3, head_sha: other })] }, recent, { jobs: run().jobs }, { status: 'ahead' }]), wait: async () => {} });
   assert.deepEqual(strayed, { pass: true, run: 10, event: 'merge_group', checks: ['verify', 'lean'] });
   calls.length = 0;
+  // The newest runs hold the commit's push run for the queue's fallback too; only the push listing's copy has its jobs read, and it
+  // is the one the verdict reads (each answer is an object of its own, as each response is).
   const pushOnly = { workflow_runs: [run({ id: 13, head_sha: other }), run({ id: 9, jobs: undefined }), run({ id: 8, jobs: undefined })] };
   const lateQueue = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, pushOnly, none, pushOnly, { jobs: run().jobs }]), wait: async () => {} });
   assert.deepEqual(lateQueue, { pass: true, run: 9, event: 'push', checks: ['verify', 'lean'] });
