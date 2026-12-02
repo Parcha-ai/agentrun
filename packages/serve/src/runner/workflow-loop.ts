@@ -30,7 +30,7 @@ import { type Claim, type Command, type CommandOutcome, type Journal, type Loop,
 import { type HeldRedact, mustHold } from "./redact.js";
 import type { RunOutcome, RunPatch } from "../store/store.js";
 import { END_PATCH_MS, END_PATCH_UNKNOWN, readAgain } from "./loop.js";
-import { codeNodesOffEnd } from "./code-nodes-off.js";
+import { type CodeNodeEndCode, codeNodeEnd } from "./code-nodes-off.js";
 import { type SpecTrace, tracedAgent } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
 import { claimTrace, endingTrace, type LoopTracing } from "./loop-trace.js";
@@ -121,9 +121,10 @@ export interface WorkflowHostHooks {
   /** Parks the run for its pause where it stands, as park does for a refusal: the loop writes the pause entry and lets the
    *  claim go, and the resume's claim goes on from the journal. The caller must let the node's signal end the step's wait. */
   pause(): void;
-  /** A code node refused at its step (code nodes off on this runner), in the refusal's words: once the workflow fails,
-   *  the run ends `code_nodes_off` in these words (codeNodesOffEnd), the first refusal's. */
-  codeNodesOff(words: string): void;
+  /** A code node that did not run, in its words: refused at its step (`code_nodes_off`: no sandbox for it, or code nodes
+   *  off on this runner), or stopped short of an outcome on its sandbox (`code_node_failed`). Once the workflow fails,
+   *  the run ends with the first one's code, in its words (codeNodeEnd). */
+  codeNodeFailed(code: CodeNodeEndCode, words: string): void;
   /** The claim's GenAI trace (loop-trace.ts), none when tracing is off: the host's model requests are its chat spans,
    *  and its call nodes and its model nodes' tool calls its execute_tool spans. */
   readonly trace?: RunTrace;
@@ -340,7 +341,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // writes the run parked instead of interrupted. The claim's own signal (a lost claim, a shutdown) aborts it too.
     const parkController = new AbortController();
     let heldRefusal: CapRefusal | undefined;
-    let codeNodesOff: string | undefined;
+    let codeFailed: { readonly code: CodeNodeEndCode; readonly words: string } | undefined;
     const context = withAbortSignal(AbortSignal.any([deps.signal, parkController.signal]), BACKGROUND_CONTEXT);
     spec = await specOf(claim, { redact: deps.redact, journal: () => deps.journal(claim), signal: deps.signal, ...(deps.handBack ? { handBack: deps.handBack } : {}) });
     claimNow = claim;
@@ -373,7 +374,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       park: (refusal) => { heldRefusal ??= refusal; parkController.abort(); },
       paused: pauseInForce,
       pause: () => { heldPause = true; parkController.abort(); },
-      codeNodesOff: (words) => { codeNodesOff ??= words; },
+      codeNodeFailed: (code, words) => { codeFailed ??= { code, words }; },
       ...(trace ? { trace } : {}),
     };
     const { extensions, host } = spec.build(hooks);
@@ -419,9 +420,10 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // which (stopEnd), with the stop row taken in the end commit. A workflow run is never reopened, either way.
     if (stopReason?.kind === "command") return await writeEnd(endJournal, context, stopEnd(stopReason.cancel));
     const carry = await workflowCarry({ runId: claim.runId, storage: endJournal, revision }, outcome, { context });
-    // A run failed where a code node was refused ends in the refusal's words: which step did not run, and how to turn code
-    // nodes on. A run that went on past one (a map that collects its items' failures) ends as its workflow did.
-    if (carry.state === "failed" && codeNodesOff !== undefined) return await writeEnd(endJournal, context, { state: "failed", summary: codeNodesOffEnd(codeNodesOff) });
+    // A run failed where a code node did not run ends in that node's words: which step did not run, and why (how to give
+    // code nodes a sandbox, or what stopped it on its sandbox). A run that went on past one (a map that collects its
+    // items' failures) ends as its workflow did.
+    if (carry.state === "failed" && codeFailed !== undefined) return await writeEnd(endJournal, context, { state: "failed", summary: codeNodeEnd(codeFailed.code, codeFailed.words) });
     // A completed run's output, read as main's server read it once the workflow completed (runs.ts workflowEnd:
     // readWorkflowRun's `output`, null when it has none), kept on its end for result.output.
     if (carry.state === "completed") {

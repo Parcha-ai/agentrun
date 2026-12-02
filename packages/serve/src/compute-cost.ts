@@ -133,7 +133,10 @@ const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
  *  own ledger beside a run's process whose cap cannot judge yet (its spec still built), whose own meter holds nothing
  *  ahead then either. The computer is made, its first stretch held owed once it is (madeFirstStretch), and the run
  *  pauses at its cap rather than failing. */
-export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean };
+/** `pauseAtCreate`: a refusal of the hold before a computer's create pauses the run too (`pause`), not only refuses the
+ *  create: a computer made at one of the run's steps (a workflow's code sandbox, runner/code-sandbox.ts) waits for a raise
+ *  there, as a later stretch's refusal does. */
+export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean; readonly pauseAtCreate?: true };
 
 /** A hold-only step on the ledger, given back by `drop` (answered once the ledger has it back). */
 type Hold = { drop(): Promise<void> };
@@ -288,7 +291,10 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // the computer's first stretch is held, owed, once it can (start), before the run's first request is judged.
       if (!ledger.paid || usd === 0 || ledger.judges?.() === false || ledger.holdsAhead?.() === false) return undefined;
       const held = await holdOf(provider, usd, basisOf(provider, priced));
-      if ("refused" in held) throw new ComputeRefused(held.refused);
+      if ("refused" in held) {
+        if (ledger.pauseAtCreate && held.refusal && ledger.pause) await ledger.pause(held.refusal).catch(() => undefined);
+        throw new ComputeRefused(held.refused);
+      }
       return held.hold;
     },
     start(provider, providerId, figures, ahead) {

@@ -186,12 +186,19 @@ export interface ProviderPolicy {
    *  carrying no cache marker of its own, so the prefix the client built, and cached, stays byte for byte as sent. Absent:
    *  the policy cannot place one, and a note waits for a request whose policy can. */
   addNote?(body: Record<string, unknown>, text: string): Record<string, unknown>;
+  /** Fields a gateway reads off a request and does not send on to its provider, added to the body as it leaves: after its
+   *  input bound, its hold and its output limit were fixed on the body without them, so they bill nothing and hold
+   *  nothing here. Read from the body as it leaves (a note and an output limit in it); a key the body has is never
+   *  replaced. A LiteLLM gateway's budget reservation reads a native Gemini request's prompt from `input`
+   *  (gemini-proxy.ts). Absent or undefined: the body leaves as it is. */
+  gatewayFields?(body: Record<string, unknown>): Record<string, unknown> | undefined;
   /** The status a request the runner refused gets: one the client does not retry. Default 400. */
   readonly refusedStatus?: number;
   /** An error answer of the provider's that no retry can mend (a subscription plan's limit reached), read from its status
    *  and its body: the words and code its client is answered with instead, at `refusedStatus`, so the client never asks
-   *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. */
-  finalError?(status: number, body: string): { message: string; code: string } | undefined;
+   *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. `request.answering`:
+   *  whether the request is the turn's answer request (`answers`) or a side call beside it. */
+  finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string } | undefined;
 }
 
 export interface ModelUsageReport extends ProxyUsage {
@@ -1413,6 +1420,24 @@ function capCutOf(value: unknown): CapCut | undefined {
 }
 
 /** Start a session's model proxy on the loopback interface, admitting `key`. */
+
+/** `sent` with the policy's gateway fields (ProviderPolicy.gatewayFields) added beside the body's own, read from the body
+ *  as it leaves; `sent` itself when the policy has none for it, or they cannot be read (reported), so a gateway's hint
+ *  never stops a request. A key the body has already is never replaced. */
+export function withGatewayFields(policy: ProviderPolicy, sent: string, say: (message: string, detail?: Record<string, unknown>) => void = () => {}): string {
+  if (!policy.gatewayFields) return sent;
+  try {
+    const body: unknown = JSON.parse(sent);
+    if (typeof body !== "object" || body === null || Array.isArray(body)) return sent;
+    const fields = policy.gatewayFields(body as Record<string, unknown>);
+    if (fields === undefined) return sent;
+    const added = Object.entries(fields).filter(([key]) => !Object.prototype.hasOwnProperty.call(body, key));
+    return added.length ? JSON.stringify({ ...(body as Record<string, unknown>), ...Object.fromEntries(added) }) : sent;
+  } catch (error) {
+    say(`model proxy (${policy.id}): the gateway's fields could not be added; the body leaves without them`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    return sent;
+  }
+}
 /**
  * The most input tokens a request with body `sent` (the body `apply` returned, as it is sent) can be billed for: its UTF-8
  * byte count, plus the input the policy says the provider adds that the body does not carry. A provider's tokenizer is a
@@ -2073,7 +2098,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // The turn's answer is read from here: a tool call the client makes on it waits for its facts.
       if (answering && host === undefined && !route.free && options.turn) turnSpan = options.turn.begin();
       waitProvider();
-      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: sent, signal: controller.signal, heard } as RequestInit);
+      // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
+      let upstream = await forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard } as RequestInit);
       waitProvider();
       // The provider answered (and a paid request was paid): a host callback that throws must not lose the answer or
       // its booking.
@@ -2098,7 +2124,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const text = await upstream.text();
         let final: { message: string; code: string } | undefined;
         try {
-          final = policy.finalError?.(upstream.status, text);
+          final = policy.finalError?.(upstream.status, text, { answering });
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }

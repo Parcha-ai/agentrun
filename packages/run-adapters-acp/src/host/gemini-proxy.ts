@@ -24,6 +24,10 @@
 // answer (a long stream's last chunk walked back from its end), never from a function call's arguments: the prompt, less what the provider read from its cache, as input; the answer and its
 // thoughts as output.
 //
+// Behind a gateway (a bearer key), each request leaves with the text it sends as `input` too (gatewayInputOf): LiteLLM's
+// budget reservation counts a request's prompt from it, and drops it before it builds Gemini's request. A gateway's
+// refusal for a spent key budget (`budget_exceeded`) ends the run in its own words (gatewayFinal).
+//
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
@@ -390,6 +394,53 @@ function addNote(body: Record<string, unknown>, text: string): Record<string, un
   return { ...body, contents: [...contents, { role: "user", parts: [note] }] };
 }
 
+/** The text a request sends, for a gateway's budget reservation to count (the policy's `gatewayFields`, as `input`): its
+ *  system instruction's and contents' text, their function calls and responses, and the tools it offers, as JSON. Not an
+ *  image's bytes (Gemini bills an image by its size, a few hundred tokens, never its bytes) nor a thought's signature,
+ *  which no tokenizer counts as the prompt.
+ *
+ *  LiteLLM (1.106.12, the gateway's) holds each request's worst case against its key before the request runs, its input
+ *  counted from `messages`, `prompt` or `input` alone. A native Gemini body has none of them (`contents`), so it holds the
+ *  model's whole context window as input: 1,048,576 tokens, $3.46 on gemini-4-neon, more than a run key's budget, which
+ *  the hold then takes whole, so agy's next request, or its side call beside the turn, is refused (`budget_exceeded`).
+ *  The gateway builds Gemini's request from the API's own fields and drops `input`: Gemini reads, and bills, the request
+ *  as it was. */
+export function gatewayInputOf(body: Record<string, unknown>): string {
+  const out: string[] = [];
+  const contents = [body.systemInstruction, ...(Array.isArray(body.contents) ? body.contents : [])];
+  for (const content of contents) {
+    if (!isPlain(content) || !Array.isArray(content.parts)) continue;
+    for (const part of content.parts as unknown[]) {
+      if (!isPlain(part)) continue;
+      if (typeof part.text === "string") out.push(part.text);
+      if (isPlain(part.functionCall)) out.push(JSON.stringify(part.functionCall));
+      if (isPlain(part.functionResponse)) {
+        const { parts: _media, ...response } = part.functionResponse;
+        out.push(JSON.stringify(response));
+      }
+    }
+  }
+  if (body.tools !== undefined) out.push(JSON.stringify(body.tools));
+  return out.join("\n");
+}
+
+/** The words and code a gateway's refusal for the run key's budget ends the run in: LiteLLM's `budget_exceeded` (a 4xx).
+ *  No retry mends it while the run's requests hold the key, and agy would write the error up as its answer. Only on the
+ *  turn's own request: a side call (a title) refused beside a turn whose hold took most of the key goes to agy as it came,
+ *  and agy finishes its turn without it; a key that is spent ends the run on the turn's next request. */
+export function gatewayFinal(status: number, text: string, request: { answering: boolean } = { answering: true }): { message: string; code: string } | undefined {
+  if (!request.answering) return undefined;
+  if (status < 400 || status >= 500) return undefined;
+  let error: unknown;
+  try {
+    error = (JSON.parse(text) as Record<string, unknown> | null)?.error;
+  } catch {
+    return undefined;
+  }
+  if (!isPlain(error) || error.type !== "budget_exceeded") return undefined;
+  return { message: "The model gateway refused the run's request: the run's model budget there is spent.", code: "model_budget_spent" };
+}
+
 /** agy's provider policy for one session. */
 export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
   return {
@@ -411,6 +462,8 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     usageOf: geminiUsage,
     filtered,
     cut,
+    // A gateway (a bearer key) counts the prompt from `input` and drops it; Google's own API takes no field of its own.
+    ...(options.auth === "x-goog-api-key" ? {} : { gatewayFields: (body: Record<string, unknown>) => ({ input: gatewayInputOf(body) }), finalError: gatewayFinal }),
   };
 }
 

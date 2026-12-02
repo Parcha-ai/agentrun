@@ -107,9 +107,10 @@ An edit is a new revision: `PUT $AGENTRUN_BASE_URL/agents/calc/definition` with
 | `--allow-host NAME` | none | Another `Host` name to accept on a loopback address, on any port. Repeat it. |
 | `--max-runs N` | `AGENTRUN_MAX_RUNS`, else as many pi runs as fit | The most runs the runner beside the server holds at once ([capacity](#capacity-and-health)); a run past that waits `queued` until one ends. Capabilities report the same number (`limits.max_concurrent_runs`), capped by each harness's memory. |
 | `--documents DIR` | `AGENTRUN_SERVE_DOCUMENTS` | A read-only directory of documents a workflow's `pdf_pages` calls read by file name, confined to it. |
-| `--allow-code-nodes` | off (`AGENTRUN_SERVE_CODE_NODES=1` turns it on) | Run workflows' `code` nodes. They run in the run's process through the DSL's `new Function` transform, which is no sandbox, so only turn it on for workflows you wrote. Off, a workflow with a code node saves with a `not_set_up_here` warning and its runs are `409 agent_not_runnable` with `details.code: true`. A call `via: "shell"` or `"executor"` is refused either way. |
+| `--allow-code-nodes` | off (`AGENTRUN_SERVE_CODE_NODES=1` turns it on) | An unsafe escape hatch for a self-hosted server: run workflows' `code` nodes in the runner's own process, through the DSL's `new Function` transform. That is not a security boundary, and the server says so in its log at every start: turn it on only where every workflow's author is trusted with the machine. Off, as by default, each code node runs in a sandbox of its run's own ([Code nodes run in a sandbox](#code-nodes-run-in-a-sandbox)). A hosted (Mode 2) server ignores it. A call `via: "shell"` or `"executor"` is refused either way. |
 | `--learning on\|off` | on (`AGENTRUN_SERVE_LEARNING`) | Whether runs [learn](#learning). On, a run of an agent whose definition says `learning: true` starts from what that agent learned and adds to it; off, no run does, whatever its agent says. Any other value refuses the start. Capabilities report it as `features.learning`. |
 | `--drain-timeout D` | `30s` (the image: `6s`) | How long the runner beside the server lets each busy run finish its turn when the server stops (`8s`, `500ms`, `1m`): a turn that ends within it keeps its outcome, and its model request is never sent again. A run still busy at the bound is stopped where it can resume, and the next claim carries on from its journal (that turn's model request sent again). The stop says how long it waits and for how many runs. A runner of its own (`agentrun-serve runner`) takes `--drain-timeout` too, default `AGENTRUN_DRAIN_TIMEOUT`, else `6s`. |
+
 
 `AGENTRUN_TOKEN`, when set, is the token (32 characters or more), and the server prints `$AGENTRUN_TOKEN` in its
 place: a token from the environment stays out of the logs. `DIR/.token`'s token is printed only by the start that made
@@ -139,6 +140,23 @@ entry in constant time. Each request line names the id of the token used (`token
 An id or a secret given twice, or an entry that is not `id:secret`, stops the start. The list is a secret like the token:
 the launcher hands it over its pipe, and no run's process or runner loop gets it. A rotation adds the new token, moves
 callers, then removes the old one ([deploy/README.md](../../deploy/README.md#rotating-the-api-token)).
+
+### Code nodes run in a sandbox
+
+A workflow's `code` node never runs in the server's or the runner's process unless the operator turns on
+`--allow-code-nodes`. The first code node a run reaches starts a sandbox of the run's own, as an agent's sandbox computer
+starts, holding no folder of the run's; a run that reaches none starts nothing. Each node's function runs there with
+`node`, given its state as JSON and the same globals the DSL's own executor gives it, and its value comes back as JSON.
+A value JSON can't carry (a `BigInt`, a function) fails the node. So does a node that runs past 30 s, a state or result
+over 8 MiB, or a sandbox image with no `node`. The run's end, or its park, lets the sandbox go.
+
+- Which sandbox: the provider `AGENTRUN_CODE_NODES_SANDBOX` names (`docker`, or a sandbox provider's id), else on a
+  self-hosted (Mode 1) server the first provider whose sandbox binds this machine's folders (Docker). A hosted (Mode 2)
+  server has no such default: its operator names the provider agent runs use. With none, a run of a workflow with a code
+  node is refused before it starts: `409 agent_not_runnable` with `details.code_nodes_need_sandbox: true`, in words that
+  name the setting.
+- What it costs: the sandbox's time is booked and priced as an agent run's sandbox time is (its `compute_time` lines in
+  the run's usage), on the run's cap.
 
 ### API keys for your apps
 
@@ -444,6 +462,66 @@ backend may hold what your runs see.
 [otel-agent-spans]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-agent-spans.md#L213-L272
 [otel-content]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-spans.md#L531-L569
 [sentry-membership]: https://docs.sentry.io/organization/membership/
+
+### Sentry: `SENTRY_DSN`
+
+`SENTRY_DSN` alone sends all three to one Sentry project: errors as issues, and the traces and log lines over OTLP.
+
+- **Errors.** A fault the server did not answer on purpose becomes an issue: a request's or an MCP call's error that the
+  log already prints with its stack (`agentrun-serve: Error: ...`) and answers with a 5xx. A store past its deadline is
+  printed too, but its answer is `home_busy` (409, retryable), so it is no issue. So does a crash, meaning an error nothing handled in
+  the runner process (its last resort) or in the server process. A crash's issue is fatal, and the exit waits for it at
+  most 2 s; a Sentry that is down costs that wait, never the exit. A run's own failure, a 4xx, and every other answer
+  given on purpose are no issue. An issue is tagged `service` (`OTEL_SERVICE_NAME`, else `agentrun`) and `where`
+  (`request`, `mcp` or `crash`), with the request's `method`, `route` (its path, no query, a share's id in it as
+  `<share>`, since a share's URL is its capability) and `request_id`, or the crash's `runner` or `process`.
+- **Environment and release.** The environment is `SENTRY_ENVIRONMENT`, else the resource's
+  `deployment.environment.name`, else `production`, Sentry's default. The release is `SENTRY_RELEASE`, else
+  `agentrun@<version>`.
+- **What is cut.** Before an issue leaves, every string in it is cut by the runner's redactor and of every OTLP
+  credential, the DSN's key among them. A share's id (26 base32 letters) is cut to `<share>` there and in every log
+  record, since a share's URL is its capability. The DSN's key is cut from the runner's logs and from what runs write,
+  as an OTLP header value is. A stop waits up to 2 s for the issues of faults it met just before.
+- **How it is sent.** The errors go through `@sentry/core` alone, with no integration: no global handler (the server's
+  crash handler is added only with a DSN), no instrumentation and no OpenTelemetry provider of its own.
+- **Traces and logs.** With no OTLP endpoint of its own (`OTEL_EXPORTER_OTLP_ENDPOINT`, `_TRACES_ENDPOINT` or
+  `_LOGS_ENDPOINT`), the server reads the DSN's OTLP endpoint and header from it. `https://<key>@<host>/<project>` gives
+  `https://<host>/api/<project>/integration/otlp` and `x-sentry-auth=sentry sentry_key=<key>`; a path before the project
+  stays before `/api`. The resource's `deployment.environment.name` is the same environment, unless
+  `OTEL_RESOURCE_ATTRIBUTES` names one. These are read into a view of the environment and never written to it, so no
+  process the server starts is handed the header. An OTLP endpoint of the operator's wins, and `OTEL_SDK_DISABLED=true`
+  keeps traces and logs off with errors on.
+- **Unset.** Nothing of Sentry loads and no handler is added.
+- **Check a DSN.** `agentrun-serve sentry-check [--message TEXT]` (or `agentrun sentry-check`, whose `--data` it takes and does not read) sends one test issue the way a fault goes
+  (`where=check`), from the environment it runs in, and names its event, project, environment and service. It exits 0
+  once Sentry took it, 1 when Sentry refused it (it says the status) or gave no answer within 2 s, and 2 when
+  `SENTRY_DSN` names no DSN. Run it where the server or a runner runs, to prove that place reports.
+
+`SENTRY_*` is the runner's own, as `OTEL_*` is: no run's harness, tool or computer is handed a `SENTRY_` variable, so a
+Sentry SDK inside a run never reports to the operator's project.
+
+### The server's requests
+
+With tracing on, the server also traces each API request it answers, so a server with no runner beside it (`serve
+--no-runner`, or a hosted server role) sends traces of its own. Each is one root span, made once the answer is sent,
+from the request's start to its end, as the [HTTP server conventions][otel-http-spans] name it:
+
+| Attribute | Value |
+| --- | --- |
+| span name | The method and the route's template: `GET /v2/runs/{run_id}`. Never the path, so a span holds no id, no query and no share's capability. |
+| `http.request.method`, `http.route`, `http.response.status_code` | The request's method, the route's template as served (`/v2/...`, or a share host's `/r/v2/...`), the answer's status. |
+| `agentrun.operation` | The operation's id in the OpenAPI document (`getRun`). |
+| `agentrun.request_id` | The request's `x-request-id`, as its log line and any issue of it name it. |
+| `error.type` | The status of a 5xx, whose span is an error. A 4xx is no error of the server's. |
+
+The requests the server answers before its route table are traced the same way: the MCP endpoint (`POST /v2/mcp`), the
+owner's session read (`GET /v2/auth/session`) and a share host's API (`/r/v2/shares`). A request no route matched (the
+console's page and assets, a shared run's page, a 404 for no route) has no span, and neither does `GET /v2/health`,
+`GET /v2/live` or a share host's `GET /r/v2/health`, which a platform's probes send every few seconds. Each span is a root, so
+`OTEL_TRACES_SAMPLER=traceidratio` with `OTEL_TRACES_SAMPLER_ARG` keeps that share of requests. A stop waits for the
+spans still batched within the traces' bound.
+
+[otel-http-spans]: https://github.com/open-telemetry/semantic-conventions/blob/v1.37.0/docs/http/http-spans.md#http-server
 
 ### Sentry: `SENTRY_DSN`
 
