@@ -15,7 +15,7 @@ import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
 import { errLine, flushLogRecords, LINES_FLUSH_MS, outLine } from "./line-out.js";
-import { crashExit, sentryOn } from "./sentry.js";
+import { crashExit, sentryCheck, sentryOn } from "./sentry.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
@@ -43,6 +43,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
        agentrun-serve install-harness --recipe FILE [--data DIR]
        agentrun-serve sign-in-harness --recipe FILE [--data DIR]
+       agentrun-serve sentry-check [--message TEXT]
        agentrun-serve check-harness --recipe FILE [--model PROVIDER/MODEL] [--data DIR] [--report FILE] [--cap USD]
        agentrun-serve eval-template DIR [--case NAME ...] [--runs N] [--server URL | --on-data DIR] [--grader-model PROVIDER/MODEL] [--report FILE] [--faux MODULE]
        agentrun-serve import [--data DIR] [--from claude-code,codex,pi,opencode,copilot,cursor] [--dry-run] [--include-deleted] [--all] [--verbose] [--port N]
@@ -354,6 +355,24 @@ if (process.argv[2] === "sign-in-harness") {
 // (resume, tool_gate, billing) printed. 0 when every stage passed, 1 when the recipe was refused, its binary is not the
 // installed and pinned one, or a stage failed, 2 for usage. It spends: four short turns on --model, under --cap.
 // `agentrun harness-check` runs it; its own word is check-harness, as install-harness is `agentrun harness install`'s.
+// SENTRY_DSN checked the way a fault goes (sentry.ts sentryCheck): one test issue, where=check, from this environment.
+// 0 once Sentry took it, 1 when Sentry refused it or did not answer within 2 s, 2 when SENTRY_DSN names no DSN.
+if (process.argv[2] === "sentry-check") {
+  const usage = (message: string): never => (console.error(`agentrun-serve sentry-check: ${message}\n\n${USAGE}`), process.exit(2));
+  const read = () => {
+    try {
+      return parseArgs({ args: process.argv.slice(3), options: { message: { type: "string" } } });
+    } catch (error) {
+      return usage((error as Error).message);
+    }
+  };
+  const { values } = read();
+  const { code, line } = await sentryCheck(values.message ?? "agentrun-serve sentry-check: a test issue, sent on purpose");
+  if (code === 0) console.log(line);
+  else console.error(line);
+  process.exit(code);
+}
+
 if (process.argv[2] === "check-harness") {
   const usage = (message: string): never => (console.error(`agentrun-serve check-harness: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {

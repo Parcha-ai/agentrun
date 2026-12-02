@@ -20,7 +20,7 @@ export const SENTRY_FLUSH_MS = 2_000;
 
 /** A fault, as its issue is tagged. */
 export interface Fault {
-  readonly where: "request" | "mcp" | "crash";
+  readonly where: "request" | "mcp" | "crash" | "check";
   /** A crash: the issue's level is fatal, else error. */
   readonly fatal?: boolean;
   readonly tags?: Readonly<Record<string, string | undefined>>;
@@ -32,6 +32,11 @@ export const sentryOn = (env: NodeJS.ProcessEnv): boolean => Boolean(env.SENTRY_
 type Client = import("@sentry/core").Client;
 /** This process's client: undefined until its first fault, null when Sentry is off. */
 let client: Promise<Client | undefined> | null | undefined;
+/** What Sentry last answered a request of this process's: its status, "none" for a request that got no answer. */
+let answered: number | "none" | undefined;
+
+/** The service an issue is tagged with: OTEL_SERVICE_NAME, the name the traces and logs carry, else `agentrun`. */
+const serviceOf = (env: NodeJS.ProcessEnv): string => env.OTEL_SERVICE_NAME?.trim() || "agentrun";
 
 /** The deepest an issue's strings are cut to; past it a value is left out. */
 const CUT_DEPTH = 32;
@@ -60,7 +65,11 @@ async function made(env: NodeJS.ProcessEnv): Promise<Client | undefined> {
     // Node's fetch, each request bounded: no transport module of Sentry's, and none of its http instrumentation.
     transport: (options) =>
       core.createTransport(options, async (request) => {
-        const answer = await fetch(options.url, { method: "POST", body: request.body as BodyInit, signal: AbortSignal.timeout(SENTRY_FLUSH_MS) });
+        const answer = await fetch(options.url, { method: "POST", body: request.body as BodyInit, signal: AbortSignal.timeout(SENTRY_FLUSH_MS) }).catch((error: unknown) => {
+          answered = "none";
+          throw error;
+        });
+        answered = answer.status;
         return { statusCode: answer.status, headers: { "x-sentry-rate-limits": answer.headers.get("x-sentry-rate-limits"), "retry-after": answer.headers.get("retry-after") } };
       }),
     beforeSend: (event) => cutAll(event) as typeof event,
@@ -76,8 +85,9 @@ function clientOf(env: NodeJS.ProcessEnv): Promise<Client | undefined> | null {
 }
 
 /** `error` as an issue (Fault), sent in the background; undefined at once when Sentry is off. Never throws: what it
- *  returns resolves once the issue is handed to the client, never rejects. */
-export function captureFault(error: unknown, fault: Fault): Promise<void> | undefined {
+ *  returns resolves with the issue's event id once it is handed to the client (undefined if the client could not
+ *  start), never rejects. */
+export function captureFault(error: unknown, fault: Fault): Promise<string | undefined> | undefined {
   try {
     const made = clientOf(process.env);
     if (!made) return undefined;
@@ -87,10 +97,10 @@ export function captureFault(error: unknown, fault: Fault): Promise<void> | unde
         const core = await import("@sentry/core");
         const scope = new core.Scope();
         scope.setLevel(fault.fatal ? "fatal" : "error");
-        const tags: Record<string, string> = { service: process.env.OTEL_SERVICE_NAME?.trim() || "agentrun", where: fault.where };
+        const tags: Record<string, string> = { service: serviceOf(process.env), where: fault.where };
         for (const [name, value] of Object.entries(fault.tags ?? {})) if (value !== undefined) tags[name] = value;
         scope.setTags(tags);
-        sent.captureException(error, { mechanism: { type: `agentrun.${fault.where}`, handled: !fault.fatal } }, scope);
+        return sent.captureException(error, { mechanism: { type: `agentrun.${fault.where}`, handled: !fault.fatal } }, scope);
       })
       .catch(() => undefined);
   } catch {
@@ -130,4 +140,21 @@ export function crashExit(write: (line: string) => void, exit: (code: number) =>
     reporting = true;
     void reported.finally(() => exit(1));
   };
+}
+
+/** `agentrun-serve sentry-check`: one test issue, `message`, sent as a fault is (where=check) from this process's
+ *  environment, and the line that says how it went. Code 0 once Sentry took it; 1 when Sentry refused it or gave no
+ *  answer within SENTRY_FLUSH_MS; 2 when SENTRY_DSN names no DSN. The line names the event, the project, its host, the
+ *  environment and the service, never the key. */
+export async function sentryCheck(message: string): Promise<{ code: 0 | 1 | 2; line: string }> {
+  const env = process.env;
+  const dsn = env.SENTRY_DSN?.trim() ?? "";
+  if (!otlpOfDsn(dsn)) return { code: 2, line: "agentrun-serve sentry-check: SENTRY_DSN names no DSN (https://<key>@<host>/<project>), so nothing was sent" };
+  const url = new URL(dsn);
+  const said = `project ${url.pathname.split("/").filter(Boolean).pop()} at ${url.host}, environment ${sentryEnvironment(env)}, service ${serviceOf(env)}`;
+  const event = await captureFault(new Error(message), { where: "check" });
+  await flushFaults(SENTRY_FLUSH_MS);
+  if (typeof answered === "number" && answered >= 200 && answered < 300) return { code: 0, line: `agentrun-serve sentry-check: Sentry took event ${event} (${said})` };
+  if (typeof answered === "number") return { code: 1, line: `agentrun-serve sentry-check: Sentry answered ${answered} to event ${event} (${said}): check the DSN's key and project` };
+  return { code: 1, line: `agentrun-serve sentry-check: no answer from Sentry at ${url.host} within ${SENTRY_FLUSH_MS / 1000} s (${said})` };
 }
