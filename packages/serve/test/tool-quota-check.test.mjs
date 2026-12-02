@@ -13,6 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { agent, call, clientOwnerSession, follow, serve, whenFree, withEnv } from "./support.mjs";
 import { stores } from "./runner-support.mjs";
@@ -144,11 +145,26 @@ const refusal = (one) => (typeof one === "object" && "deny" in one ? one.deny : 
 
 test("the gate: checks of calls made at once are asked at once; a refused call frees its slot for the next; a call too large for the host is refused unchecked; a gate with no host refuses every checked call", async (t) => {
   const waiting = [];
-  const check = (tool, args) => new Promise((resolve) => waiting.push({ tool, args, resolve }));
+  const listeners = new Set();
+  const check = (tool, args) => new Promise((resolve) => {
+    waiting.push({ tool, args, resolve });
+    for (const heard of listeners) heard();
+  });
+  /** Resolves once `n` checks are out: the gate's store reads come first, so no count of event-loop turns bounds this. */
+  const asked = (n) => new Promise((done) => {
+    const heard = () => {
+      if (waiting.length < n) return;
+      listeners.delete(heard);
+      done();
+    };
+    listeners.add(heard);
+    heard();
+  });
   const gate = await gateOf(t, [{ tools: ["web_fetch"], most: 2, check: true }], check);
   const empty = journal();
   const two = [gate(fetchCall("c1", "https://a.example/"), { ran: empty }), gate(fetchCall("c2", "https://b.example/"), { ran: empty })];
-  for (let i = 0; i < 50 && waiting.length < 2; i++) await new Promise((done) => setImmediate(done));
+  // A gate that asked one check at a time would never have two out, however long it ran; the bound only ends that run.
+  await Promise.race([asked(2), delay(60_000, undefined, { ref: false })]);
   assert.equal(waiting.length, 2, "both checks out at once, neither waiting on the other's answer");
   assert.deepEqual(waiting.map((one) => [one.tool, one.args.url]), [["web_fetch", "https://a.example/"], ["web_fetch", "https://b.example/"]]);
   waiting[0].resolve({ keep: true });
@@ -157,8 +173,8 @@ test("the gate: checks of calls made at once are asked at once; a refused call f
   assert.equal(first, "allow");
   assert.match(refusal(second) ?? "", /was refused by the check this run's tool quota on web_fetch puts every call to, which says: not that host\./);
   const third = gate(fetchCall("c3"), { ran: empty });
-  for (let i = 0; i < 50 && waiting.length < 3; i++) await new Promise((done) => setImmediate(done));
-  assert.equal(waiting.length, 3, "the refused call's slot is free: the third is checked, not refused past most");
+  const firstOut = await Promise.race([asked(3).then(() => "checked"), third.then((answer) => `answered ${JSON.stringify(answer)}`)]);
+  assert.equal(firstOut, "checked", "the refused call's slot is free: the third is checked, not refused past most");
   waiting[2].resolve({ keep: true });
   assert.equal(await third, "allow");
   const fourth = await gate(fetchCall("c4"), { ran: empty });
