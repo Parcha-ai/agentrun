@@ -115,7 +115,7 @@ test("a Modal sandbox under none holds the run's folder synced, with its network
 
 test("a Daytona sandbox with its Archil relay under none mounts Archil, held to the relay's /32 alone", async (t) => {
   const { store } = await storeOn(t);
-  const keys = { DAYTONA_API_KEY: "fake-test-daytona-key-0001", DAYTONA_ARCHIL_EGRESS: EGRESS, AGENTRUN_DAYTONA_SNAPSHOT: SNAPSHOT };
+  const keys = { DAYTONA_API_KEY: "fake-test-key", DAYTONA_ARCHIL_EGRESS: EGRESS, AGENTRUN_DAYTONA_SNAPSHOT: SNAPSHOT };
   const api = daytonaRecorder();
   const { workspace, asked } = folder();
   await assert.rejects(
