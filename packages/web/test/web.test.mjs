@@ -187,11 +187,11 @@ test("a search the cap refuses is never sent: it answers the cap's words, at no 
   await run(f, w, [{ query: "widgets", asks: [], tries: [["parallel", "error"]], by: null, usd: 0, check: (answer) => assert.deepEqual(answer, { error: f.cap.refuse }) }], "refused");
 });
 
-test("Parallel's client sends an endpoint with no price here, booked at $0 under parallel", async (t) => {
+test("Parallel's client hands an endpoint with no price here to its Pay at $0 under parallel, marked unpriced", async (t) => {
   const f = await fakes(t);
   const client = web.parallelExtract(CANARY, fakeParallel, f.config.pay);
   await client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" });
-  assert.deepEqual(f.cap.fees.map(({ by, usd }) => ({ by, usd })), [{ by: "parallel", usd: 0 }], "booked at $0 under its provider");
+  assert.deepEqual(f.cap.fees.map(({ by, usd, unpriced }) => ({ by, usd, unpriced })), [{ by: "parallel", usd: 0, unpriced: true }], "handed to the Pay at $0 under its provider");
   assert.match(f.cap.fees[0].basis, /no price here/);
 });
 
