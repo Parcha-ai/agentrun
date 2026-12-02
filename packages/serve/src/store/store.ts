@@ -273,6 +273,10 @@ export interface RunOrigin {
  *  filtered on). Bounds: run-labels.ts. */
 export type RunLabels = Readonly<Record<string, string>>;
 
+/** The name a run's web_fetch reads are counted under with other runs' (Runs.fetchScope), and what gave it: the run's
+ *  workspace, or the fetch group its start named (fetch-group.ts), which counts its account's runs together. */
+export type RunFetchScope = { readonly name: string; readonly by: "workspace" | "group" };
+
 export interface RunRow {
   readonly id: string;
   readonly agentId: string;
@@ -1194,10 +1198,11 @@ export interface Runs {
   /** The run's workspace: its own, else its agent's (null: neither has one), or undefined when there is no such run. A run
    *  started unscoped of an agent in a workspace is in that workspace. */
   workspace(id: string): Promise<string | null | undefined>;
-  /** The name the run's web_fetch reads are counted under with other runs' (fetch-budget.ts): its workspace
-   *  (Runs.workspace), else the fetch group its start named (create's `fetchGroup`); null for neither, or undefined when
-   *  there is no such run. A runner reads it at each claim. */
-  fetchScope(id: string): Promise<string | null | undefined>;
+  /** The name the run's web_fetch reads are counted under with other runs' (fetch-budget.ts), and what gave it: its
+   *  workspace (Runs.workspace, `by` workspace), else the fetch group its start named (create's `fetchGroup`, `by`
+   *  group: its account's runs on a backend's own agents); null for neither, or undefined when there is no such run. A
+   *  runner reads it at each claim. */
+  fetchScope(id: string): Promise<RunFetchScope | null | undefined>;
   /** The run's launch row (the runner reads it at its claim; the server for views). StoreLaunchMissing when the run has
    *  none (it was not started with one), never a default. */
   launch(runId: string): Promise<RunLaunchRow>;

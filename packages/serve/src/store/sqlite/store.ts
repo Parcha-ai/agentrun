@@ -1663,8 +1663,11 @@ class SqliteStore implements Store {
         return row && row.workspace;
       },
       fetchScope: async (id) => {
-        const row = await db.get<{ scope: string | null }>("SELECT COALESCE(runs.workspace, agents.workspace, runs.fetch_group) AS scope FROM runs JOIN agents ON agents.id = runs.agent_id WHERE runs.id = ?", id);
-        return row && row.scope;
+        const row = await db.get<{ workspace: string | null; fetch_group: string | null }>("SELECT COALESCE(runs.workspace, agents.workspace) AS workspace, runs.fetch_group AS fetch_group FROM runs JOIN agents ON agents.id = runs.agent_id WHERE runs.id = ?", id);
+        if (!row) return undefined;
+        // A workspace wins over a group: COALESCE(runs.workspace, agents.workspace, runs.fetch_group).
+        if (row.workspace !== null) return { name: row.workspace, by: "workspace" as const };
+        return row.fetch_group !== null ? { name: row.fetch_group, by: "group" as const } : null;
       },
       launch: (runId) => readLaunch(db, runId),
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),

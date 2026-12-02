@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { forgetFetchBudgets } from "../dist/fetch-budget.js";
+import { fetchBudgets, forgetFetchBudgets, runnerAdmit } from "../dist/fetch-budget.js";
 import { FETCH_GROUP_HEADER, FETCH_GROUP_NAME, fetchGroupRefusal } from "../dist/fetch-group.js";
 import { client, follow, journalOf, scratch, serve, withEnv } from "./support.mjs";
 
@@ -38,6 +38,40 @@ test("the header's refusals, in order: a route but a run's start, then a workspa
   assert.equal(refusal({ ...group("x".repeat(128)) }), undefined, "128 is the most");
 });
 
+test("a refusal names whose budget it was: the run's, its workspace's runs', or a grouped run's account's runs'; a group and the workspace of its name count on one counter, each said in its own words", async (t) => {
+  const HOST = "public.example";
+  const at = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const lines = [];
+  const budgets = fetchBudgets({ now: () => at, run: { minute: 2, hour: 100 }, workspace: { minute: 3, hour: 100 }, log: (line) => lines.push(line) });
+  const words = (whose, limit) => new RegExp(`^${whose} reached web_fetch's limit of ${limit} new pages a minute from public\\.example, so this page was not fetched\\. public\\.example can be fetched again in about `);
+  const reads = (scope, n) => Array.from({ length: n }, () => budgets.admit(scope, HOST));
+  // A run's own budget.
+  assert.deepEqual(reads({ run: "r1" }, 2), [undefined, undefined]);
+  assert.match(budgets.admit({ run: "r1" }, HOST) ?? "", words("this run", 2));
+  // A workspace's runs together.
+  assert.deepEqual([...reads({ run: "w1", workspace: "team:a" }, 2), ...reads({ run: "w2", workspace: "team:a" }, 1)], [undefined, undefined, undefined]);
+  assert.match(budgets.admit({ run: "w2", workspace: "team:a" }, HOST) ?? "", words("this workspace's runs together", 3));
+  // A group's runs together: the account's, never a workspace's.
+  assert.deepEqual([...reads({ run: "g1", workspace: "team:b", grouped: true }, 2), ...reads({ run: "g2", workspace: "team:b", grouped: true }, 1)], [undefined, undefined, undefined]);
+  assert.match(budgets.admit({ run: "g2", workspace: "team:b", grouped: true }, HOST) ?? "", words("this account's runs together", 3));
+  // One counter: team:b's workspace run is held by its group's reads, team:a's grouped run by its workspace's, each in
+  // its own words.
+  assert.match(budgets.admit({ run: "w3", workspace: "team:b" }, HOST) ?? "", words("this workspace's runs together", 3));
+  assert.match(budgets.admit({ run: "g3", workspace: "team:a", grouped: true }, HOST) ?? "", words("this account's runs together", 3));
+  // Logged by run and scope: a group's name as a group, a workspace's as a workspace.
+  assert.match(lines.find((line) => line.includes("run=g2")) ?? "", /event=web_fetch_budget run=g2 group=team:b scope=group window=minute limit=3 until=/);
+  assert.match(lines.find((line) => line.includes("run=w2")) ?? "", /event=web_fetch_budget run=w2 workspace=team:a scope=workspace window=minute limit=3 until=/);
+  // A runner's run reads its scope from the store (Runs.fetchScope): a group's run is refused in the account's words.
+  forgetFetchBudgets({ run: { minute: 5, hour: 100 }, workspace: { minute: 2, hour: 100 }, now: () => at, log: () => undefined });
+  t.after(() => forgetFetchBudgets());
+  const grouped = runnerAdmit("g9", async () => ({ name: "user:7", by: "group" }));
+  const scoped = runnerAdmit("w9", async () => ({ name: "user:7", by: "workspace" }));
+  assert.equal(await grouped(HOST), undefined);
+  assert.equal(await scoped(HOST), undefined);
+  assert.match((await grouped(HOST)) ?? "", words("this account's runs together", 2));
+  assert.match((await scoped(HOST)) ?? "", words("this workspace's runs together", 2));
+});
+
 test("a run's start keeps the group it names, of a stored agent or an inline one; a start without one keeps none; capabilities say the header is taken", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t);
   assert.deepEqual((await api("GET", "/capabilities")).body.features.fetch_budget, { header: "AgentRun-Fetch-Group", groups: true });
@@ -48,8 +82,8 @@ test("a run's start keeps the group it names, of a stored agent or an inline one
   assert.equal(inlined.status, 202, JSON.stringify(inlined.body));
   const plain = await api("POST", "/agents/reader/runs", { input: { content: "hi" } });
   assert.equal(plain.status, 202, JSON.stringify(plain.body));
-  assert.equal(await store.runs.fetchScope(stored.body.run_id), "team:one");
-  assert.equal(await store.runs.fetchScope(inlined.body.run_id), "user:42");
+  assert.deepEqual(await store.runs.fetchScope(stored.body.run_id), { name: "team:one", by: "group" });
+  assert.deepEqual(await store.runs.fetchScope(inlined.body.run_id), { name: "user:42", by: "group" });
   assert.equal(await store.runs.fetchScope(plain.body.run_id), null, "a run of no workspace and no group is counted alone");
   assert.equal(await store.runs.fetchScope("run_missing"), undefined);
   for (const started of [stored, inlined, plain]) await follow(api, started.body.run_id, ["completed"], { deadlineMs: 60_000 });
@@ -75,8 +109,8 @@ test("an Idempotency-Key's replay answers the first run whatever group it names:
   assert.equal(inlined.status, 202, JSON.stringify(inlined.body));
   const inlineAgain = await api("POST", "/runs", inline("hi"), inlineKey);
   assert.deepEqual([inlineAgain.status, inlineAgain.body.run_id, inlineAgain.headers.get("idempotent-replayed")], [202, inlined.body.run_id, "true"]);
-  assert.equal(await store.runs.fetchScope(first.body.run_id), "team:one");
-  assert.equal(await store.runs.fetchScope(inlined.body.run_id), "team:one");
+  assert.deepEqual(await store.runs.fetchScope(first.body.run_id), { name: "team:one", by: "group" });
+  assert.deepEqual(await store.runs.fetchScope(inlined.body.run_id), { name: "team:one", by: "group" });
 });
 
 test("the header is refused, 400 and unserved, on any route but a run's start, from a request no server token opened, and malformed", { timeout: 120_000 }, async (t) => {
@@ -121,7 +155,7 @@ test("on an API-only server, the header beside AgentRun-Workspace is 400 from an
   // The backend's own start of an inline run, unscoped, keeps it; the run is in no workspace for it.
   const started = await backend("POST", "/runs", inline("hi"), group("team:one"));
   assert.equal(started.status, 202, JSON.stringify(started.body));
-  assert.equal(await store.runs.fetchScope(started.body.run_id), "team:one");
+  assert.deepEqual(await store.runs.fetchScope(started.body.run_id), { name: "team:one", by: "group" });
   assert.equal((await caller("GET", `/runs/${started.body.run_id}`, undefined, scoped)).status, 404, "the workspace of the same name does not reach it");
 });
 
@@ -141,7 +175,7 @@ test("a tenant's runs the backend starts under its group and the runs of its wor
   const dialled = async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean);
   const grep = randomBytes(24).toString("hex");
   const v2 = randomBytes(24).toString("hex");
-  const { baseUrl, data } = await serve(t, { fauxWeb: FAUX_WEB, apiOnly: true, tokens: [{ id: "grep", token: grep }, { id: "v2", token: v2 }], workspaceTokens: ["v2"], childRuns: {} });
+  const { baseUrl, data, store } = await serve(t, { fauxWeb: FAUX_WEB, apiOnly: true, tokens: [{ id: "grep", token: grep }, { id: "v2", token: v2 }], workspaceTokens: ["v2"], childRuns: {} });
   const backend = client(baseUrl, grep);
   const caller = client(baseUrl, v2);
   const read = (urls) => `Fetch these pages: ${JSON.stringify(urls)}`;
@@ -161,9 +195,14 @@ test("a tenant's runs the backend starts under its group and the runs of its wor
   const scoped = { "agentrun-workspace": "team:one" };
   const agent = await caller("POST", "/agents", { definition: { version: 1, name: "reader", instructions: "Read.", skills: [], tools: ["web_fetch"] } }, scoped);
   assert.equal(agent.status, 201, JSON.stringify(agent.body));
-  const own = await finished(caller, await caller("POST", `/agents/${agent.body.agent_id}/runs`, { input: { content: read(["http://public.example/", "http://public.example/notes.txt"]) } }, scoped), scoped);
+  const ownStart = await caller("POST", `/agents/${agent.body.agent_id}/runs`, { input: { content: read(["http://public.example/", "http://public.example/notes.txt"]) } }, scoped);
+  const own = await finished(caller, ownStart, scoped);
+  assert.deepEqual(await store.runs.fetchScope(ownStart.body.run_id), { name: "team:one", by: "workspace" });
   assert.equal(own[0].ok, true, `the workspace's fourth page: ${JSON.stringify(own)}`);
   assert.match(own[1].refused ?? "", /^refused: this workspace's runs together reached web_fetch's limit of 4 new pages a minute from public\.example/, JSON.stringify(own[1]));
+  // A third console run of team:one is refused on the same counter, in its account's words: it is in no workspace.
+  const third = await finished(backend, await backend("POST", "/runs", inline(read(["http://public.example/"]), { id: "13", tools: ["web_fetch"] }), group("team:one")));
+  assert.match(third[0].refused ?? "", /^refused: this account's runs together reached web_fetch's limit of 4 new pages a minute from public\.example/, JSON.stringify(third[0]));
   // Another tenant's group, and a run of no group, are counted apart.
   const other = await finished(backend, await backend("POST", "/runs", inline(read(["http://public.example/"]), { id: "11", tools: ["web_fetch"] }), group("team:two")));
   assert.deepEqual(other.map((page) => page.ok), [true], "another tenant");

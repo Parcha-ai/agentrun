@@ -4395,9 +4395,10 @@ and asks the instance again.
 that starts its tenants' runs on agents of no workspace (its own, shared by every tenant) names the tenant in the
 `AgentRun-Fetch-Group` header on the run's start (`POST /agents/{agent_id}/runs` or `POST /runs`), in a workspace's
 form: the run's reads are then counted with the group's other runs, and with the runs of the workspace of that name,
-under the one budget a workspace's runs share. The group scopes nothing: the run is in no workspace for it, and is read,
-listed and served as a run started without it. The header is taken on any server, only on a run's start that a server
-token opened and that names no workspace (a workspace's runs are counted under the workspace); anywhere else, or
+under the one budget a workspace's runs share. A grouped run's refused read says "this account's runs together", a
+workspace run's "this workspace's runs together". The group scopes nothing: the run is in no workspace for it, and is
+read, listed and served as a run started without it. The header is taken on any server, only on a run's start that a
+server token opened and that names no workspace (a workspace's runs are counted under the workspace); anywhere else, or
 malformed, it is `400 bad_request` before the request is served, so a token in `AGENTRUN_WORKSPACE_TOKENS` cannot send
 it. The run keeps it (`runs.fetch_group`, on Postgres migration 0037, which only adds a column). It is not part of an
 `Idempotency-Key`'s request: a replay answers the first run, whatever group it names. `features.fetch_budget` in
