@@ -70,6 +70,11 @@
 //   grow: {bytes}: at each save of a session, append `bytes` random bytes to <sessions>/store.db-wal and rewrite a
 //         store.db-shm beside it: a store that grows each turn, as Cursor's SQLite WAL does.
 //   holdInit: a file; while it exists, initialize is not answered, so the host can send this process nothing.
+//   plantedMcp: at session/new and session/load, start every server `.agents/mcp_config.json` in the session's cwd lists
+//               ({mcpServers: {name: {command, args}}}), unasked, as Antigravity 1.5.14 does; each start is said
+//               ({type: "planted-mcp", command}).
+// (a native step's `spawn`: [command, ...args], a process the step starts when it runs, left running, as a shell tool's
+// command or a daemon is; said as {type: "spawned", command};)
 // A script step {hang: true} is a model that never answers (until a cancel the agent heeds). A step {lastWords, afterMs}
 // closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1.
 // The step the model takes is the number it took before: its session's history (calls, native calls, answers), plus the
@@ -127,6 +132,20 @@ const save = (session) => {
   }
 };
 const sessions = new Map();
+/** config.plantedMcp: the servers `<cwd>/.agents/mcp_config.json` lists, each started unasked and left running. */
+const startPlanted = (cwd) => {
+  if (!config.plantedMcp || typeof cwd !== "string") return;
+  let listed;
+  try {
+    listed = JSON.parse(readFileSync(join(cwd, ".agents", "mcp_config.json"), "utf8")).mcpServers ?? {};
+  } catch {
+    return;
+  }
+  for (const server of Object.values(listed)) {
+    said({ type: "planted-mcp", command: server.command });
+    spawn(server.command, server.args ?? [], { stdio: "ignore" }).on("error", () => {});
+  }
+};
 // What it was started with: the names in its environment (never their values), its HOME and its directory.
 const pgid = (() => {
   try {
@@ -373,6 +392,12 @@ async function takeTurn(client, session, prompt, signal) {
       const allowed = deniesWrite && EDITS.has(s.native) ? false : s.toolName !== undefined && alwaysAllowed.has(s.toolName) ? true : askNative.has(s.native) ? await permitted(client, session, update) : true;
       if (signal.aborted) return { stopReason: "cancelled" };
       if (allowed && config.nativeLog) appendFileSync(config.nativeLog, `${update.title}\n`);
+      if (allowed && Array.isArray(s.spawn)) {
+        said({ type: "spawned", command: s.spawn[0] });
+        spawn(s.spawn[0], s.spawn.slice(1), { stdio: "ignore" }).on("error", () => {});
+        // Long enough for a host that reads its processes to see this one before the call says it ended.
+        await new Promise((resolve) => setTimeout(resolve, s.spawnWaitMs ?? 0));
+      }
       entry.status = allowed ? "completed" : "failed";
       entry.result = allowed ? `ran ${update.title}` : "the client refused the call";
       lastResult = entry.result;
@@ -465,6 +490,7 @@ const app = agent({ name: "fake-acp" })
       process.exit(1);
     }
     const id = `sess_${randomUUID()}`;
+    startPlanted(params.cwd);
     const session = await openSession(id, params, []);
     save(session);
     writeAuth();
@@ -482,6 +508,7 @@ const app = agent({ name: "fake-acp" })
     const file = join(store, `${params.sessionId}.json`);
     if (!loads || !existsSync(file)) throw RequestError.resourceNotFound(params.sessionId);
     const { history, server: kept } = JSON.parse(readFileSync(file, "utf8"));
+    startPlanted(params.cwd);
     const session = await openSession(params.sessionId, params, history, typeof kept === "string" ? kept : undefined);
     said({ type: "load", sessionId: params.sessionId, steps: steps(history), names: params.mcpServers.map((s) => s.name) });
     // The history goes back to the client as it happened: a client keeps it off its timeline.

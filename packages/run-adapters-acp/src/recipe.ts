@@ -129,7 +129,26 @@ export interface AcpRecipe {
      *  it from writing files unasked, asks for each). Absent: every permission request goes to the host's gate. */
     readonly permissionTie?: "title";
   };
+  /** `refused`: the agent's own tools never run. Every permission request it makes that is not for one of our tools
+   *  (the title tie, quirks.permissionTie) is answered reject_once at once: never put to the host's gate, whatever the
+   *  run's approvals say, and nothing is journaled for a resume to ask again. The run is told once a turn. A tripwire
+   *  stands behind it: a call of the agent's own of a kind with effects (OWN_EFFECTS) that it reports completed, or a
+   *  process it starts that is not our MCP bridge (on Linux, read from /proc), ends the run with ACP_CODES.ownToolRan
+   *  and ends the agent's process group. For an agent that runs its own tools on the host it runs on (Antigravity 1.5.14:
+   *  its shell, file, workflow and subagent tools), whose settings cannot turn them off over ACP (its permissions.deny
+   *  is not held there). Absent: the host's gate answers each request. */
+  readonly ownTools?: "refused";
+  /** `fresh`: the work directory is the session's own (`<dir>/work`), never one the host lends, and each start empties
+   *  it as it empties HOME and tmp, so the agent finds nothing there it was not given at this start (Antigravity 1.5.14
+   *  starts, unasked, every MCP server a `.agents/mcp_config.json` in its work directory lists). The session's directory
+   *  must then be this user's own, a real directory no one else can write. The agent works through our tools. Absent:
+   *  the host's directory, kept across starts. */
+  readonly work?: "fresh";
 }
+
+/** The kinds of an agent's own call that change something (ACP ToolKind): one of these the agent reports completed under
+ *  ownTools "refused" ran though it was refused, or never asked. */
+export const OWN_EFFECTS: ReadonlySet<string> = new Set(["execute", "edit", "delete", "move"]);
 
 /** Where an mcpConfigs entry is: `home` (a `~/` or `$HOME/` path, as `files` spells one, made relative to HOME) or
  *  `work` (relative to the work directory); undefined when it leaves either or is no path. */
@@ -194,6 +213,9 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
   const quirks = recipe.quirks as { mcpCall?: unknown; permissionTie?: unknown } | undefined;
   problems.push(...announcesProblems(recipe.announces, quirks?.permissionTie));
   if (quirks?.permissionTie !== undefined && quirks.permissionTie !== "title") problems.push(`the quirk permissionTie ${JSON.stringify(quirks.permissionTie)} is not "title"`);
+  const { ownTools, work } = recipe as { ownTools?: unknown; work?: unknown };
+  if (ownTools !== undefined && ownTools !== "refused") problems.push(`ownTools ${JSON.stringify(ownTools)} is not "refused"`);
+  if (work !== undefined && work !== "fresh") problems.push(`work ${JSON.stringify(work)} is not "fresh"`);
   const reserved = Object.keys(recipe.env ?? {}).filter((name) => RESERVED_ENV.has(name));
   if (reserved.length) problems.push(`the env names ${reserved.join(", ")}, which the adapter sets`);
   const launching = Object.keys(recipe.env ?? {}).filter((name) => !RESERVED_ENV.has(name) && launchEnv(name));

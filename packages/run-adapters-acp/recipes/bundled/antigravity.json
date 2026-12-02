@@ -40,5 +40,7 @@
   "announces": { "tool": "name", "prefix": "mcp_agentrun_", "extras": ["toolSummary"] },
   "state": [".gemini/antigravity-cli/conversations"],
   "declares": { "load": true, "mcp": "stdio" },
-  "quirks": { "permissionTie": "title" }
+  "quirks": { "permissionTie": "title" },
+  "ownTools": "refused",
+  "work": "fresh"
 }

@@ -137,6 +137,21 @@ test("the loader passes a recipe's allowFile and its title tie through, to the a
   assert.deepEqual(acpRecipeFor(tied, "/opt/agent", tied.release.archives[PLATFORM], route).quirks, { permissionTie: "title" });
 });
 
+test("the loader passes a recipe's ownTools \"refused\" and work \"fresh\" through to the adapter's recipe, and leaves both out when the recipe does", async () => {
+  const { acpRecipeFor } = await import("../dist/harness-recipe-entry.js");
+  const route = { on: "keys" };
+  const closed = parseRecipe(JSON.stringify(recipeOf(undefined, { ownTools: "refused", work: "fresh" })));
+  assert.equal(closed.ownTools, "refused");
+  assert.equal(closed.work, "fresh");
+  const made = acpRecipeFor(closed, "/opt/agent", closed.release.archives[PLATFORM], route);
+  assert.equal(made.ownTools, "refused");
+  assert.equal(made.work, "fresh");
+  const open = parseRecipe(JSON.stringify(recipeOf()));
+  const plain = acpRecipeFor(open, "/opt/agent", open.release.archives[PLATFORM], route);
+  assert.equal("ownTools" in plain, false);
+  assert.equal("work" in plain, false);
+});
+
 test("the loader passes a recipe's MCP configs through to the adapter's recipe as they are: ~/ in HOME, any other in the work directory", async () => {
   const { acpRecipeFor } = await import("../dist/harness-recipe-entry.js");
   const recipe = parseRecipe(JSON.stringify(recipeOf(undefined, { ...TIED, mcpConfigs: ["~/.agent/mcp.json", ".agent/mcp.json"] })));
@@ -219,6 +234,8 @@ const BROKEN = [
   ["an allowFile in a form no agent reads", RECIPE_CODES.invalid, () => recipeOf(undefined, { allowFile: { path: ".config/goose/permission.yaml", form: "yaml" } })],
   ["an allowFile at a path its files also write", RECIPE_CODES.invalid, () => recipeOf(undefined, { files: { ".config/goose/permission.yaml": "{}" } })],
   ["a title tie other than \"title\"", RECIPE_CODES.invalid, () => recipeOf(undefined, { quirks: { permissionTie: "name" } })],
+  ["own tools other than \"refused\"", RECIPE_CODES.invalid, () => recipeOf(undefined, { ownTools: "allowed" })],
+  ["a work directory other than \"fresh\"", RECIPE_CODES.invalid, () => recipeOf(undefined, { work: "kept" })],
   ["rule 4, the owner installs it: an install step of its own", RECIPE_CODES.install, () => recipeOf(undefined, { install: "curl -fsSL https://example.invalid/install.sh | sh" })],
   ["rule 5, an allowlist environment: the host's environment passed through", RECIPE_CODES.env, () => recipeOf(undefined, { passEnv: true })],
   ["rule 5, an allowlist environment: a value read from the host's environment", RECIPE_CODES.env, () => recipeOf(undefined, { env: { MODEL_AGENT_CACHE: "$HOME/.cache" } })],
@@ -1151,6 +1168,11 @@ test("the Antigravity recipe loads under the five rules: agy CLI 1.5.14, each pl
   // arguments, and asks permission for every MCP call, ours included: the title tie answers those.
   assert.deepEqual(recipe.announces, { tool: "name", prefix: "mcp_agentrun_", extras: ["toolSummary"] });
   assert.deepEqual(recipe.quirks, { permissionTie: "title" });
+  // agy's own tools (its shell, its file edits, its subagents' shells) run on the host that runs it once a request is
+  // allowed, and settings.json's deny rules do not hold over ACP (agy 1.5.14, measured): every request is refused. It
+  // starts servers listed in <cwd>/.agents/mcp_config.json unasked: its work directory is its own, emptied each start.
+  assert.equal(recipe.ownTools, "refused");
+  assert.equal(recipe.work, "fresh");
 });
 
 test("AgentRun never reads, refreshes or sends an agent's sign-in, and has no usage reader: no harness source or ACP adapter source names a credential file or Google's account and quota APIs", () => {

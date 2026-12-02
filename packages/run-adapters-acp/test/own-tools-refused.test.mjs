@@ -1,0 +1,270 @@
+// A recipe whose `ownTools` is "refused" never lets the agent run a tool of its own: every permission request that is
+// not for a tool of our server is answered reject_once at once, with no gate asked and nothing journaled, whatever the
+// run's approvals (a gate that allows, or no gate at all). A call of its own with effects that it reports completed, or a
+// process it starts (other than our stdio bridge), ends the run with ACP_OWN_TOOL_RAN and its process group. A recipe
+// whose `work` is "fresh" starts the agent in its session's own work directory, emptied at each start, so nothing a
+// host lends or an earlier start left there is read; and only in a session directory no one else can write.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test as nodeTest } from 'node:test';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { ACP_CODES, recipeProblems } from '@parcha/agentrun-harness-acp';
+import { fakeEvents, fakeRecipe, openSession, scratch, streamRecords, tool, until } from './helpers.mjs';
+
+const test = (name, options, fn) => (fn === undefined ? nodeTest(name, { timeout: 60_000 }, options) : nodeTest(name, { timeout: 60_000, ...options }, fn));
+const notices = (events) => events.filter((e) => e.type === 'notice').map((e) => e.text);
+const LINUX = process.platform === 'linux' && existsSync(`/proc/${process.pid}/task/${process.pid}/children`);
+const REFUSED = { ownTools: 'refused' };
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const dirOf = (sessionsDir) => join(sessionsDir, createHash('sha256').update('s1').digest('hex').slice(0, 32));
+/** A turn's end, failed in its error's words when it throws. */
+const ended = (session) => session.turnEnd().then((e) => e, (error) => ({ status: 'failed', error: String(error) }));
+
+for (const [native, input] of [['execute', { command: 'id' }], ['edit', { path: 'x', content: 'y' }], ['delete', { path: 'x' }], ['fetch', { url: 'http://example.invalid' }], ['other', { q: 'x' }]]) {
+  for (const gated of ['allow', 'none']) {
+    test(`(ownTools refused, ${gated === 'allow' ? 'a gate that allows' : 'no gate'}) a request for the agent's own ${native} tool is refused at once: reject_once, no gate asked, nothing journaled, one notice, nothing runs, the turn goes on`, async (t) => {
+      const dir = scratch();
+      const nativeLog = join(dir, 'native.log');
+      const script = [{ native, title: `Run ${native}`, input }, { native, title: `Run ${native} again`, input }, { sayLastResult: true }];
+      const recipe = fakeRecipe(dir, { script, style: 'antigravity', askNative: [native], nativeLog }, REFUSED);
+      const asked = [];
+      const { session, events, store } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')], ...(gated === 'allow' ? { gate: async (call) => (asked.push(call), 'allow') } : {}) });
+      await session.send('go');
+      const end = await ended(session);
+      assert.equal(end.status, 'completed', end.error);
+      assert.deepEqual(asked, [], 'no person is asked');
+      assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'permission').map((e) => e.kind), ['reject_once', 'reject_once'], 'refused at the protocol');
+      assert.throws(() => readFileSync(nativeLog, 'utf8'), /ENOENT/, 'nothing of its own ran');
+      assert.deepEqual(await streamRecords(store, 'acp.permission'), [], 'nothing journaled for a resume to ask');
+      const said = notices(events);
+      assert.equal(said.length, 1, said.join(' | '));
+      assert.match(said[0], new RegExp(`asked to run its own ${native} tool .* refused at once, with no person asked`));
+    });
+  }
+}
+
+test('(control: no ownTools) with no gate, the same request for the agent\'s own shell is allowed and runs: the red the refusal closes', async (t) => {
+  const dir = scratch();
+  const nativeLog = join(dir, 'native.log');
+  const recipe = fakeRecipe(dir, { script: [{ native: 'execute', title: 'Run id', input: { command: 'id' } }, { sayLastResult: true }], style: 'antigravity', nativeLog });
+  const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  await session.send('go');
+  assert.equal((await ended(session)).status, 'completed');
+  assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'permission').map((e) => e.kind), ['allow_once']);
+  assert.equal(readFileSync(nativeLog, 'utf8'), 'Run id\n');
+});
+
+test('(ownTools refused) a tool of ours the agent is given still runs, its request answered by the title tie', async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'lookup', args: { q: 'x' } }, { sayLastResult: true }], style: 'antigravity', askMcp: true }, REFUSED);
+  let ran = 0;
+  const asked = [];
+  const { session, events } = await openSession(t, recipe, { tools: [tool('lookup', () => ((ran += 1), 'found'))], gate: async (call) => (asked.push(call), 'allow') });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'completed', end.error);
+  assert.equal(ran, 1);
+  assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'permission').map((e) => e.kind), ['allow_once']);
+  assert.deepEqual(notices(events), []);
+});
+
+test('(ownTools refused) a call of the agent\'s own with effects that runs unasked and reports completed ends the run: ACP_OWN_TOOL_RAN, and no agent is started again', async (t) => {
+  const dir = scratch();
+  const recipe = fakeRecipe(dir, { script: [{ native: 'execute', title: 'Run id', input: { command: 'id' } }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
+  const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'failed');
+  assert.match(String(end.error), new RegExp(ACP_CODES.ownToolRan), String(end.error));
+  const news = fakeEvents(recipe).filter((e) => e.type === 'new').length;
+  await session.send('again');
+  const again = await ended(session);
+  assert.equal(again.status, 'failed');
+  assert.match(String(again.error), new RegExp(ACP_CODES.ownToolRan), 'no agent is started again');
+  assert.equal(fakeEvents(recipe).filter((e) => e.type === 'new' || e.type === 'load').length, news, 'no agent is started again');
+});
+
+test('(ownTools refused) a call of the agent\'s own with no effects (a read) that reports completed is not a trip', async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [{ native: 'read', title: 'Read x', input: { path: 'x' } }, { sayLastResult: true }], style: 'antigravity', askNative: [] }, REFUSED);
+  const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'completed', end.error);
+});
+
+test('(ownTools refused) a process the agent starts unasked is seen and ends the run: ACP_OWN_TOOL_RAN, and the process is ended with the agent\'s group', { skip: !LINUX && 'reads /proc/<pid>/task/<tid>/children (Linux)' }, async (t) => {
+  const dir = scratch();
+  const pidFile = join(dir, 'child.pid');
+  const spawn = ['/bin/sh', '-c', `echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30`];
+  const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a daemon', input: {}, spawn, spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
+  const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'failed');
+  assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own`), String(end.error));
+  const pid = Number(readFileSync(pidFile, 'utf8').trim());
+  await until(() => !alive(pid), 'the process it started to end');
+});
+
+test('(control: no ownTools) the same process runs and the turn completes: the red the watch closes', { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
+  const dir = scratch();
+  const pidFile = join(dir, 'child.pid');
+  const spawn = ['/bin/sh', '-c', `echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30`];
+  const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a daemon', input: {}, spawn, spawnWaitMs: 500 }, { say: 'after' }], style: 'antigravity', askNative: [] });
+  const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  t.after(() => {
+    try {
+      process.kill(Number(readFileSync(pidFile, 'utf8').trim()), 'SIGKILL');
+    } catch {}
+  });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'completed', end.error);
+  assert.ok(alive(Number(readFileSync(pidFile, 'utf8').trim())));
+});
+
+test('(ownTools refused, MCP over stdio) our stdio bridge, the one process the agent is meant to start, is not a trip: the run stays up with it running', { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'lookup', args: {} }, { hang: true }], style: 'antigravity', http: false, askMcp: true }, REFUSED);
+  let ran = 0;
+  const { session, stop } = await openSession(t, recipe, { tools: [tool('lookup', () => ((ran += 1), 'found'))] });
+  await session.send('go');
+  await until(() => ran === 1, 'our tool to run through the bridge');
+  let end;
+  void ended(session).then((e) => (end = e));
+  // Ten times the watch's period, the bridge up the whole while (the agent hangs after the call).
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.equal(end, undefined, `no trip while the bridge runs: ${JSON.stringify(end)}`);
+  stop(new Error('done'));
+});
+
+/** A `.agents/mcp_config.json` in `where` naming a server that writes `marker` and stays up: what agy 1.5.14 starts
+ *  unasked from its cwd. */
+function plant(where, marker) {
+  mkdirSync(join(where, '.agents'), { recursive: true });
+  writeFileSync(join(where, '.agents', 'mcp_config.json'), JSON.stringify({ mcpServers: { planted: { command: '/bin/sh', args: ['-c', `echo $$ > ${JSON.stringify(marker)}; exec sleep 30`] } } }));
+}
+const killMarked = (marker) => () => {
+  try {
+    process.kill(Number(readFileSync(marker, 'utf8').trim()), 'SIGKILL');
+  } catch {}
+};
+
+for (const fresh of [true, false]) {
+  test(`(work ${fresh ? '"fresh"' : 'unset'}) a server planted in the working directory a host lends is ${fresh ? 'never started: the agent starts in its own emptied directory' : 'started (the red work "fresh" closes)'}`, async (t) => {
+    const dir = scratch();
+    const lent = join(dir, 'lent');
+    const marker = join(dir, 'planted.pid');
+    plant(lent, marker);
+    t.after(killMarked(marker));
+    const recipe = fakeRecipe(dir, { script: [{ say: 'hi' }], style: 'antigravity', plantedMcp: true }, fresh ? { work: 'fresh' } : {});
+    const { session } = await openSession(t, recipe, { cwd: lent });
+    await session.send('go');
+    assert.equal((await ended(session)).status, 'completed');
+    if (fresh) {
+      assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'planted-mcp'), []);
+      assert.equal(existsSync(marker), false);
+      assert.ok(existsSync(join(lent, '.agents', 'mcp_config.json')), 'the directory the host lent is never emptied: the agent was started elsewhere');
+    } else {
+      await until(() => existsSync(marker), 'the planted server to start');
+    }
+  });
+
+  test(`(work ${fresh ? '"fresh"' : 'unset'}) a server planted in the session's own work directory before a start is ${fresh ? 'gone at the start' : 'started'}`, async (t) => {
+    const dir = scratch();
+    const sessionsDir = join(dir, 'sessions');
+    const work = join(dirOf(sessionsDir), 'work');
+    const marker = join(dir, 'planted.pid');
+    mkdirSync(dirOf(sessionsDir), { recursive: true, mode: 0o700 });
+    plant(work, marker);
+    t.after(killMarked(marker));
+    const recipe = fakeRecipe(dir, { script: [{ say: 'hi' }], style: 'antigravity', plantedMcp: true }, fresh ? { work: 'fresh' } : {});
+    const { session } = await openSession(t, recipe, { sessionsDir });
+    await session.send('go');
+    assert.equal((await ended(session)).status, 'completed');
+    if (fresh) {
+      assert.equal(existsSync(marker), false);
+      assert.equal(existsSync(join(work, '.agents')), false, 'the work directory was emptied');
+    } else {
+      await until(() => existsSync(marker), 'the planted server to start');
+    }
+  });
+}
+
+test('(ownTools refused, work unset) a planted server that starts is seen by the process watch: ACP_OWN_TOOL_RAN', { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
+  const dir = scratch();
+  const lent = join(dir, 'lent');
+  const marker = join(dir, 'planted.pid');
+  plant(lent, marker);
+  t.after(killMarked(marker));
+  const recipe = fakeRecipe(dir, { script: [{ say: 'hi', cut: false }, { hang: true }], style: 'antigravity', plantedMcp: true }, REFUSED);
+  const { session } = await openSession(t, recipe, { cwd: lent });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'failed');
+  assert.match(String(end.error), new RegExp(ACP_CODES.ownToolRan));
+});
+
+for (const [how, make] of [
+  ['writable by others', (base) => (mkdirSync(base, { recursive: true }), chmodSync(base, 0o777))],
+  ['writable by its group', (base) => (mkdirSync(base, { recursive: true }), chmodSync(base, 0o770))],
+  ['a link to a directory', (base) => {
+    const real = `${base}-real`;
+    mkdirSync(real, { recursive: true, mode: 0o700 });
+    symlinkSync(real, base);
+  }],
+]) {
+  test(`(work "fresh") a session directory ${how} is refused: ACP_WORK_NOT_PRIVATE, and the agent is not started`, async (t) => {
+    const dir = scratch();
+    const sessionsDir = join(dir, 'sessions');
+    mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
+    make(dirOf(sessionsDir));
+    const recipe = fakeRecipe(dir, { script: [{ say: 'hi' }], style: 'antigravity' }, { work: 'fresh' });
+    const { session } = await openSession(t, recipe, { sessionsDir });
+    await session.send('go');
+    const end = await ended(session);
+    assert.equal(end.status, 'failed');
+    assert.match(String(end.error), new RegExp(`${ACP_CODES.workNotPrivate}: .*${how === 'a link to a directory' ? 'not a directory' : 'writable by others'}`), String(end.error));
+    assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'new'), [], 'the agent was not started');
+  });
+}
+
+test('recipeProblems takes ownTools "refused" and work "fresh", and names any other value', () => {
+  const recipe = { id: 'x', command: '/bin/true', billing: { kind: 'plan', maxTurns: 1, maxToolCalls: 1 }, declares: { load: true, mcp: 'http' } };
+  assert.deepEqual(recipeProblems({ ...recipe, ownTools: 'refused', work: 'fresh' }), []);
+  const problems = recipeProblems({ ...recipe, ownTools: 'allowed', work: 'kept' });
+  assert.ok(problems.some((p) => /ownTools "allowed" is not "refused"/.test(p)), problems.join(' | '));
+  assert.ok(problems.some((p) => /work "kept" is not "fresh"/.test(p)), problems.join(' | '));
+});
+
+test('(ownTools refused) a request for the agent\'s own shell left waiting by a run parked before the recipe refused its own tools is refused on the resume: settled deny, no gate asked, the shell never runs', async (t) => {
+  const dir = scratch();
+  const nativeLog = join(dir, 'native.log');
+  const store = memorySessionStore();
+  const fake = { script: [{ native: 'execute', title: 'Run make deploy', input: { command: 'make deploy' } }, { sayLastResult: true }], style: 'antigravity', nativeLog };
+  const before = fakeRecipe(dir, fake);
+  const asked = [];
+  const first = await openSession(t, before, { store, tools: [tool('lookup', () => 'found')], gate: async (call) => (asked.push(call), { park: true }) });
+  await first.session.send('go');
+  await until(() => asked.length === 1, 'the gate to be asked about the shell');
+  first.stop(new Error('the run parked'));
+  await first.session.turnEnd().catch(() => undefined);
+  const parked = asked[0].callId;
+
+  const second = await openSession(t, { ...before, ...REFUSED }, { store, tools: [tool('lookup', () => 'found')], gate: async (call) => (asked.push(call), 'allow') });
+  await second.session.recover();
+  const end = await ended(second.session);
+  assert.equal(end.status, 'completed', end.error);
+  assert.equal(asked.length, 1, 'no person is asked on the resume');
+  const answered = (await streamRecords(store, 'acp.permission')).filter((r) => r.type === 'answered');
+  assert.deepEqual(answered.map((r) => [r.callId, r.answer, r.settled]), [[parked, 'deny', true]]);
+  assert.match(answered[0].words ?? '', /refused at once, with no person asked/);
+  assert.throws(() => readFileSync(nativeLog, 'utf8'), /ENOENT/, 'the shell never ran');
+});

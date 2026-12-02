@@ -113,6 +113,12 @@ export interface Recipe {
   /** `permissionTie: "title"`: the adapter answers the agent's permission request for one of our announced calls
    *  allow_once (Cursor's way); absent, every request goes to the server's gate. */
   readonly quirks: { readonly mcpCall?: "match" | "mint"; readonly permissionTie?: "title" };
+  /** `"refused"`: the agent's own tools never run. The adapter refuses every permission request that is not for one of
+   *  our tools without asking the server's gate, and ends the run if the agent runs something of its own anyway (the
+   *  adapter's ownTools). */
+  readonly ownTools?: "refused";
+  /** `"fresh"`: the agent's work directory is the session's own, emptied at each start (the adapter's work). */
+  readonly work?: "fresh";
   readonly signIn?: RecipeSignIn;
 }
 
@@ -125,7 +131,7 @@ export class RecipeRefused extends Error {
 }
 
 /** The fields a recipe has. */
-const FIELDS = new Set(["id", "label", "release", "args", "keys", "keyMethod", "env", "model", "files", "allowFile", "announces", "state", "mcpConfigs", "declares", "quirks", "signIn", "description", "$schema"]);
+const FIELDS = new Set(["id", "label", "release", "args", "keys", "keyMethod", "env", "model", "files", "allowFile", "announces", "state", "mcpConfigs", "declares", "quirks", "ownTools", "work", "signIn", "description", "$schema"]);
 /** Fields that would run something of the recipe's own at install or start (rule 4). */
 const INSTALL_FIELDS = new Set(["install", "installCommand", "postinstall", "preinstall", "setup", "script", "scripts", "run", "hooks", "update"]);
 /** Fields that would name a binary other than the release's archive (rule 2). */
@@ -345,6 +351,8 @@ export function recipeProblems(parsed: unknown): { code: RecipeCode; words: stri
   // Without that package no recipe runs.
   for (const words of acpPackage()?.announcesProblems(r.announces, isPlain(r.quirks) ? r.quirks.permissionTie : undefined) ?? []) say(RECIPE_CODES.invalid, words);
   if (r.quirks !== undefined && (!isPlain(r.quirks) || Object.keys(r.quirks).some((k) => k !== "mcpCall" && k !== "permissionTie") || (r.quirks.mcpCall !== undefined && r.quirks.mcpCall !== "match" && r.quirks.mcpCall !== "mint") || (r.quirks.permissionTie !== undefined && r.quirks.permissionTie !== "title"))) say(RECIPE_CODES.invalid, 'quirks is { "mcpCall": "match" or "mint", "permissionTie": "title" }');
+  if (r.ownTools !== undefined && r.ownTools !== "refused") say(RECIPE_CODES.invalid, 'ownTools is "refused"');
+  if (r.work !== undefined && r.work !== "fresh") say(RECIPE_CODES.invalid, 'work is "fresh"');
   if (r.description !== undefined && typeof r.description !== "string") say(RECIPE_CODES.invalid, "description is a string");
   return problems;
 }
@@ -378,6 +386,8 @@ export function parseRecipe(text: string): Recipe {
     ...(r.mcpConfigs?.length ? { mcpConfigs: Object.freeze([...r.mcpConfigs]) } : {}),
     declares: r.declares,
     quirks: r.quirks ?? {},
+    ...(r.ownTools === "refused" ? { ownTools: "refused" as const } : {}),
+    ...(r.work === "fresh" ? { work: "fresh" as const } : {}),
     ...(r.signIn ? { signIn: Object.freeze({ args: Object.freeze([...r.signIn.args]), homeArg: r.signIn.homeArg, ...(r.signIn.terms ? { terms: r.signIn.terms } : {}) }) } : {}),
   });
 }
