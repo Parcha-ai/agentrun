@@ -1,9 +1,9 @@
 // The GitHub release's notes: the Breaking entries of the version's package changelogs, then the version's section of CHANGELOG.md
 // as the release workflow's fold left it (the publish job keeps CHANGELOG.md and packages/*/CHANGELOG.md as the release-changelog
-// artifact, so the notes say what the published archives' changelogs say), then how to install the release: the npm version, the
+// artifact, so the notes say what the published archives' changelogs say), then the dependency advisories the release's audit reported (report only: they did not stop it), then how to install the release: the npm version, the
 // launcher's, the Python client's, and the server image with its platforms.
 //   node scripts/release-notes.mjs --tag v0.1.0-beta.44 --changelog <folded CHANGELOG.md> [--changelog-root <folder holding packages/*/CHANGELOG.md>]
-//     --image <ref> --platforms linux/amd64,linux/arm64 --out <file>
+//     --image <ref> --platforms linux/amd64,linux/arm64 [--advisories <the gate's audit-advisories.md>] --out <file>
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -161,7 +161,10 @@ export function installLines({ version, launcher, python, connector, image, plat
  * MAX_BODY is cut after a whole line of the block and the section and links the rest: the tag's changes/ fragments, which are what the
  * section was folded from (the fold is not committed at the tag, so CHANGELOG.md there has no section for this version).
  */
-export function releaseNotes({ breaking = '', section, install, tag, repository }) {
+export function releaseNotes({ breaking = '', section, install: installOnly, advisories = '', tag, repository }) {
+  // The release's dependency advisories (the gate's .release/audit-advisories.md), kept with the install lines so a cut
+  // never drops them.
+  const install = advisories.trim() ? `## Dependency advisories\n\n${advisories.trim()}\n\n${installOnly}` : installOnly;
   const labelled = blockLabel.test(section.split('\n', 1)[0]) ? section : `**Changes:**\n\n${section}`;
   const notes = breaking ? `${breaking}\n\n${labelled}` : section;
   const whole = `${notes}\n\n${install}\n`;
@@ -184,7 +187,9 @@ if (isMain(import.meta)) {
     const changelogRoot = option('--changelog-root');
     const breaking = changelogRoot ? packageBreaking({ packages: packageChangelogs(changelogRoot), root, version: versions.version, tag, repository, late: lateFragments() }) : '';
     const install = installLines({ ...versions, image: option('--image'), platforms: (option('--platforms') ?? '').split(',').filter(Boolean), chart: option('--chart') });
-    writeFileSync(option('--out'), releaseNotes({ breaking, section, install, tag, repository }));
+    // --advisories: the gate's report (verify-packages' .release/audit-advisories.md, the publish job's release-audit artifact).
+    const advisories = option('--advisories') ? readFileSync(option('--advisories'), 'utf8') : '';
+    writeFileSync(option('--out'), releaseNotes({ breaking, section, install, advisories, tag, repository }));
     console.log(`Wrote the notes of ${tag}: ${breaking ? `${breaking.split('\n').length - 2} package Breaking entries, ` : ''}its CHANGELOG.md section (${section.split('\n').length} lines) and the install lines.`);
   } catch (error) {
     console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
