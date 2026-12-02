@@ -56,6 +56,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve store-schema [--data DIR]
        agentrun-serve store-schema --build
        agentrun-serve scrub RUN [--data DIR] [--json]
+       agentrun-serve recensus RUN [--data DIR] [--values FILE] [--timeout-ms N]
        agentrun-serve workspace-backfill FILE [--data DIR] [--apply]
        agentrun-serve native discover|connect --project PATH [--runtime claude-code|codex] [--agent NAME|--profile NAME] [--url URL] [--data DIR] [--no-sync]
 
@@ -180,6 +181,17 @@ on it: for a deploy's check before it starts a build, which must not be older th
 nothing (no lock, no migration). The store is the server's: AGENTRUN_STORE_URL's Postgres, else SQLite in --data. Exit 0
 once read, 1 when the store could not be read, 2 for bad arguments. --build reads no store and prints only the versions
 this build knows. A running server says the same in GET /v2/capabilities (store_schema).
+
+\`agentrun-serve recensus RUN\` counts the files of run RUN again when its end wrote "unscanned" (its census came too late
+or failed, and the runner's one retry did too), so its files read again with ?cut=run, in a share and in an export. Its end
+erased what the run was handed, so hand it again as JSON on stdin or in --values FILE, by the run's start's and messages'
+names: {"model_key": ..., "keys": {...}, "mcp_auth": {...}, "values": [...]} (values: any other value it was handed),
+never on the command line. They are used in this process alone, never written, and a count is made only when they hold
+every value the end recorded (by keyed MAC, never the value). A run that ended "unscanned" before this build kept no
+such record and can't be counted again. The server may be running; the census is written only while the run's launch
+still holds the marker it counted over and no sealed secrets. Prints one line (event=recensus run ms files bytes capped).
+Exit 0 once written, 1 when refused (in words) or the count failed (default --timeout-ms 60000), 2 for bad arguments or
+a run the store does not hold.
 
 \`agentrun-serve scrub RUN\` counts what a share of run RUN would cut, read from the data directory's store: an imported
 session or a run this server ran, the server stopped or running. It reads the text a share would carry (the run's title,
@@ -525,6 +537,11 @@ if (process.argv[2] === "eval-template") {
   if (process.argv[2] === "workspace-backfill") {
     const { workspaceBackfillMain } = await import("./workspace-backfill.js");
     process.exit(await workspaceBackfillMain(process.argv.slice(3), defaultData(), USAGE));
+  }
+
+  if (process.argv[2] === "recensus") {
+    const { recensusMain } = await import("./recensus-command.js");
+    process.exit(await recensusMain(process.argv.slice(3), commandUsage));
   }
 
   if (process.argv[2] === "scrub") {

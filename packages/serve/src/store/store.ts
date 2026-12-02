@@ -1201,6 +1201,12 @@ export interface Runs {
    *  written only while the run's epoch is still `epoch` and its lease has not run out, else nothing (false: the claim
    *  was lost or lapsed). StoreLaunchMissing when the run has no launch. */
   reseedLearning(runId: string, learning: unknown, epoch: number): Promise<boolean>;
+  /** Writes `census` as run `runId`'s launch census in the place of a marker an end wrote (run-census.ts CensusMarker),
+   *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
+   *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
+   *  marker has not landed yet); "moved" otherwise (a message sealed secrets again, a later end or another count wrote
+   *  the census, the run is gone): a count made for one marker never replaces another census. */
+  recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
    *  that member alone: what a runner reads for a whole batch of claims before any loop starts on them. A run that is no
