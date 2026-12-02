@@ -14,7 +14,7 @@ import { isMain } from './is-main.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 
 const exec = promisify(execFile);
-// The packages a release may publish, by directory, in publication order: dependencies first (dsl, then jev, which uses it), the
+// The packages a release may publish, by directory, in dependency order (the order the release logs them in; it publishes them at once): dependencies first (dsl, then jev, which uses it), the
 // packages after them that depend on none of them (pi-browser; import, the session readers behind serve's import; web, serve's web_search and web_fetch machinery; the computer protocol, computer, and the TypeScript client, client, depend on no package at all), serve (@parcha/agentrun-serve), which uses the packages before it,
 // and agentrun (`npx @parcha/agentrun`, on its own version line), which depends on serve at its exact version, last. This list is the gate for a new package: a workspace package that is not private and not
 // named here fails the preflight, so a package is never published (or half-released, on a missing trusted publisher) by accident.
