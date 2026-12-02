@@ -79,18 +79,27 @@ export async function waitForRegistryVersions(registry, packages, { fetchImpl = 
   throw new Error(`Registry packuments never listed ${missing.join(', ')}`);
 }
 
-/** Waits until the registry lists, in both packuments, every release package that `selected`'s manifest names in its dependencies,
- *  peers or optional dependencies (the edges `releaseLayers` orders by), at the plan's version. The publish step runs it before each
- *  publish: npm accepts a package whose pins it does not list yet, and an install of it then fails with ETARGET. A package that pins
- *  no release package asks the registry nothing. Returns the packages it waited for. */
+/** Waits until the registry lists, in both packuments, every release package an install of `selected` needs at the plan's version:
+ *  the ones its manifest names in its dependencies, peers or optional dependencies (the edges `releaseLayers` orders by), the ones
+ *  their manifests name, and so on. The publish step runs it before the launcher's publish: npm accepts a package whose pins it does
+ *  not list yet, and an install of it then fails with ETARGET, at any depth (the launcher pins serve, which pins dsl, the kernel and
+ *  the rest). It is one wait for all of them at once. A package that pins no release package asks the registry nothing. Returns the
+ *  packages it waited for, in the plan's order. */
 export async function waitForPins(root, selected, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
   assert.ok(releasePackages.includes(selected), `--pins selects one release package, not ${selected}`);
   const plan = JSON.parse(await readFile(join(root, '.release/release-plan.json'), 'utf8'));
   assert.equal(plan.status, 'passed');
   assert.equal(plan.registry, 'https://registry.npmjs.org/');
-  const { dependencies, peerDependencies, optionalDependencies } = JSON.parse(await readFile(join(root, 'packages', selected, 'package.json'), 'utf8'));
-  const named = new Set(Object.keys({ ...dependencies, ...peerDependencies, ...optionalDependencies }));
-  const pins = plan.packages.filter(pkg => pkg.directory !== selected && named.has(pkg.name));
+  const byName = new Map(plan.packages.map(pkg => [pkg.name, pkg]));
+  const needed = new Set();
+  for (const queue = [selected]; queue.length;) {
+    const { dependencies, peerDependencies, optionalDependencies } = JSON.parse(await readFile(join(root, 'packages', queue.shift(), 'package.json'), 'utf8'));
+    for (const name of Object.keys({ ...dependencies, ...peerDependencies, ...optionalDependencies })) {
+      const pkg = byName.get(name);
+      if (pkg && pkg.directory !== selected && !needed.has(pkg)) { needed.add(pkg); queue.push(pkg.directory); }
+    }
+  }
+  const pins = plan.packages.filter(pkg => needed.has(pkg));
   if (pins.length) await waitForRegistryVersions(plan.registry, pins, { fetchImpl, wait, now, budgetMs });
   return pins.map(pkg => `${pkg.name}@${pkg.version}`);
 }

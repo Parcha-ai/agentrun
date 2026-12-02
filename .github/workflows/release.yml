@@ -185,7 +185,8 @@ jobs:
           # latest names, and npm lists serve last (about 7 minutes after the upload): published at once, the launcher's latest
           # named a serve npm did not list yet, and every `npx @parcha/agentrun` failed with ETARGET until it did (beta.67, beta.68,
           # beta.84). So the launcher's publish runs beside the others but starts only once npm lists, in both packuments, every
-          # release package it pins (scripts/verify-published.mjs --pins); pins npm never lists hold it back, as a refused publish.
+          # release package its install needs: serve, what serve pins, and so on (scripts/verify-published.mjs --pins), in one wait.
+          # Pins npm never lists hold it back, as a refused publish.
           # The release is complete only once the next step's fresh installation, which waits for npm to list every package, passes.
           # A check that stops (a registry probe that is not an authoritative 404, published bytes that differ, a hosted or dist-tag
           # check that can't run) stops the release before anything is published. A publish npm refuses does not recall the others:
