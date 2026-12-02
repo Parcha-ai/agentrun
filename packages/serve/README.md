@@ -267,10 +267,34 @@ whose stored cost was unknown that it read, those whose priced booking it wrote 
 heals on its next read). The rest stay unknown: a charge of no known cost, or a booking with no request to read. It
 names no run, and a store with no such run says nothing; quiet keeps it too.
 
+### Logs over OTLP
+
+With an OTLP endpoint set (`OTEL_EXPORTER_OTLP_ENDPOINT`, or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`), every one of these
+lines, and every line of a runner's log, is also sent (a notice the server writes straight to stderr outside this
+format, such as a start's notice or a fault's stack, is not) as an OpenTelemetry log record over OTLP/HTTP, to the logs endpoint
+as given or to the endpoint's `/v1/logs`. This is a change for a server that sets the endpoint for its traces: its log
+lines go to the same backend from this release on, and `OTEL_LOGS_EXPORTER=none` keeps them off while traces stay on.
+`OTEL_SDK_DISABLED=true` turns both off. The records take the traces' headers (`OTEL_EXPORTER_OTLP_HEADERS`, with
+`OTEL_EXPORTER_OTLP_LOGS_HEADERS` over them), resource (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`) and endpoint
+rule ([Traces](#traces-opentelemetry)). A record is the line itself, its time the line's `at`, its event name the line's
+`event`, and each of its fields an attribute under `agentrun.` (`agentrun.run`, `agentrun.status`); a line with a run
+carries the run's trace id, so a backend shows a run's lines in its trace. A runner's line in words about a run (a lost
+claim, an error while it held the run) carries `agentrun.run` and the run's trace id too. Its severity is INFO, WARN for a runner that
+lost a claim or refuses to claim, and ERROR for a runner's error, whichever stream the line is on. The runner's gauge
+line (`runner_gauge`, once a minute) is not sent, and `AGENTRUN_LOG=quiet` leaves the request lines out of the records
+as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
+on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
+that stops waits at most 2 s to send what is left, and a process that exits at once (a fatal error) loses what it held.
+The first log line says that logs are on and where they go (`[otel] logs are on: records export to
+https://collector.example:4318`, the origin alone). A collector that is down costs the dropped records and the same
+lines as a trace export's (`[otel] a log export to ... failed at ...; its records were dropped: ...`, then at most one a
+minute), and an endpoint the rule refuses leaves logs off with one line (`[otel] logs are off: ...`). Unset, nothing of
+OpenTelemetry loads for them.
+
 ## Traces (OpenTelemetry)
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and every run on a pi or CLI harness
-exports a GenAI trace over OTLP/HTTP to any backend that takes one, with the official OpenTelemetry SDK: an
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and each run on a pi or CLI harness, each
+workflow's run, backend SDK run and native job exports a GenAI trace over OTLP/HTTP to any backend that takes one, with the official OpenTelemetry SDK: an
 `invoke_agent {agent name}` span per claim of the run, under it a `chat {model}` span per model request (provider, model,
 `server.address` (the host the request goes to, OpenRouter's for a model reached through it; none where not known),
 and tokens with the cache: `gen_ai.usage.input_tokens` includes the cache read and write, which are also given on their
@@ -281,9 +305,26 @@ own) and an `execute_tool {tool}` span per tool call. Every span says which agen
 | --- | --- |
 | `gen_ai.agent.name` | The agent's name as you gave it (`billing-helper`). An agent with no name has none, never the harness in its place, and its span is `invoke_agent` alone. |
 | `gen_ai.agent.id` | The agent's id, the one its API routes take. |
-| `agentrun.harness` | The harness that ran it (`pi`, `claude-agent`, `codex`). The conventions have no attribute for it. |
+| `agentrun.harness` | The harness that ran it (`pi`, `claude-agent`, `codex`); `workflow` for a workflow's run; a backend SDK run's runtime (`claude-agent-sdk`, `codex-sdk`, `eve`, `external`, `claude-code-cli`, `codex-cli`) and a native job's (`claude-code`, `codex`), as the stats file them. The conventions have no attribute for it. |
 | `gen_ai.conversation.id`, `agentrun.run.id`, `session.id` | The run's id. |
 | `gen_ai.operation.name` | `invoke_agent`, `chat` or `execute_tool`. |
+
+What a span stands for depends on what the server sees of the run:
+
+- A workflow's run: a `chat` span per request its model nodes and `llm` call nodes send, on its tier's route, and an
+  `execute_tool` span per call node (named by its tool) and per tool call its model nodes make. Its decisions are not
+  `chat` spans: their providers price a decision per request, with no token counts.
+- A backend SDK run (and a coding CLI's captured prompt): its backend sends its own model requests, which the server
+  never sees, so the job is one `chat` span, named by the model its start named and carrying the usage its completion
+  reports (and, as `gen_ai.response.model`, the model it says answered). A job its backend reports failed ends in
+  error with `error.type=error_after`, one cancelled with `stopped`, and neither has token counts (a request that did
+  not answer never has). Each call the backend reports is an `execute_tool` span, timed as the runner reads it, not as it ran. Each
+  end-of-run ask the runner sends (its learning's compile) is a `chat` span of its own.
+- A native job: its CLI sends its own requests, so each turn is one `chat` span, named by the model its connection
+  asks for (none when the connection leaves the model to the CLI) and carrying the usage its CLI reports for the turn
+  and, as `gen_ai.response.model`, the model it says answered. A turn its CLI failed ends in error with
+  `error.type=error_after`, one its claim stopped with `stopped`, with no token counts. Each call its CLI reports is an
+  `execute_tool` span.
 
 An inline run (`POST /runs` with its definition) names its agent too, since it writes the agent's row first. The
 agent's name and id are cut as any other name is (below), and a name written like a key (a GitHub token's shape, an
@@ -292,10 +333,12 @@ harness refused (a tool the session does not have) is `execute_tool` with `error
 model the run does not know is named by its route's model, and any other name is cut of every secret the runner holds
 and at 64 characters. A run is one trace, sampled whole or not at
 all (`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`). A request billed to a plan, and every turn of a plan harness,
-has `agentrun.billing=plan` and no token counts. No span holds content (a prompt, a message, a tool's arguments or
+has `agentrun.billing=plan` and no token counts, and so does the run's `invoke_agent` span: a plan harness's from its
+start, any other run's once a request a plan billed ends. No span holds content (a prompt, a message, a tool's arguments or
 result), whatever `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` says; content capture comes later. Reasoning tokens are
 not on chat spans yet: the usage a run's requests are booked with does not count them apart. Nor is
-`gen_ai.response.model`: the model asked for is `gen_ai.request.model`. The exporter takes the standard
+`gen_ai.response.model`, but on a native job's turn and a backend SDK run's job, whose harness says which model
+answered: the model asked for is `gen_ai.request.model`. The exporter takes the standard
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT`, and the resource `OTEL_SERVICE_NAME` and
 `OTEL_RESOURCE_ATTRIBUTES` (put `deployment.environment.name` there); `service.name` is `agentrun` unless set. Runs never
 receive these settings: no `OTEL_*` variable reaches a run's harness, tools or computer, and a run in a process of its

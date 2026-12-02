@@ -48,7 +48,7 @@ import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { money, pricingOf, requestPrice, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, layJevRunKey, withoutModelKeys } from "./claim-secrets.js";
 import { type ModelRoute, routeOf } from "./model-route.js";
-import { capModelOf, PI_WIRES, storeSettings } from "./adapter-run-spec.js";
+import { capModelOf, PI_WIRES, storeSettings, traceOfRoute } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
 import { sessionProvider } from "../port-models.js";
 import { journalSessions } from "./sessions.js";
@@ -67,6 +67,9 @@ import { SUBMIT_TOOL } from "../workflow/host-tools.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { warnHoldShort } from "../print.js";
+import { agentOfRun, routeTrace, type RouteTrace, type SpecTrace, written } from "../otel/genai.js";
+import type { RunTrace } from "../otel/tracer.js";
+import { chatTraced, tracedCall } from "./loop-trace.js";
 
 /** The one session key the workflow's model requests book under (the run's one booking sums it, runBooking). */
 const SESSION = WORKFLOW_SESSION;
@@ -107,6 +110,8 @@ export interface WorkflowProvider {
   /** A model on the host's own machine (the route's `local`: an Ollama model), which says nothing while it loads: its
    *  proxy waits LOCAL_MODEL_STALL_MS, and pi-ai's client of it as long, as a pi session's on one does. */
   readonly local?: boolean;
+  /** The route as the run's GenAI trace names it (adapter-run-spec.ts traceOfRoute). Absent: read from the fields above. */
+  readonly trace?: RouteTrace;
   /** Told the credential an upstream 401 refused, so the next one is renewed (a ChatGPT plan's route). */
   readonly refused?: (credential: string) => Promise<void>;
 }
@@ -141,6 +146,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
     ...(route.provider.plan ? { plan: true } : {}),
     ...(route.local ? { local: true } : {}),
     ...(route.provider.refused ? { refused: route.provider.refused } : {}),
+    trace: traceOfRoute(route),
   };
 }
 
@@ -300,6 +306,15 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
 
     const models = createModels();
     const hooks = deferredHooks();
+    // What the run's trace names: its default tier's route, each tier's route by the name its proxy gives its requests
+    // (ModelRequest.route), and the agent it is a run of. Its requests' chat spans are named by these (requestModel).
+    const traceOf = (provider: WorkflowProvider): RouteTrace => provider.trace ?? routeTrace({ ...(provider.named ? { named: provider.named } : {}), origin: provider.origin, model: provider.modelId });
+    const runDefault = providers.get("default");
+    const specTrace: SpecTrace = {
+      ...(runDefault ? traceOf(runDefault) : {}),
+      routes: new Map([...providers].map(([tier, provider]) => [providerId(tier), traceOf(provider)])),
+      agent: await agentOfRun(deps.store.agents, claimed.agentId),
+    };
     // The call nodes' effects in flight: a model request inside one is not where a pause lands (pauseAtEffects).
     const flight: EffectsInFlight = { count: 0 };
     // The workflow's steps under way, by label: a model request the cap holds names its node when one step alone is open.
@@ -320,7 +335,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         // on one model id (a plan's and a paid one) are held apart, never at the other's price (capModelOf).
         route: providerId(tier),
         policy: await policyFor({ api: provider.api, origin: provider.origin, credential: provider.credential, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.plan ? { plan: true } : {}) }, provider.modelId, offered),
-        hooks: hooks.port,
+        // Each request the booking admits is a chat span of the claim's trace (loop-trace.ts chatTraced).
+        hooks: chatTraced(hooks.port as never, () => hooks.trace(), () => ({ trace: specTrace, redact })) as never,
         model: provider.modelId,
         origin: provider.origin,
         credential: async () => (await provider.credential()) ?? "",
@@ -454,6 +470,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       revisionId: claimed.revisionId,
       ...(claimed.capUsd !== undefined ? { cap: capRuleOf(() => effectiveCapUsd ?? claimed.capUsd!) } : {}),
       endPatch: async () => endPatchOf(booking, run?.journal),
+      trace: specTrace,
       build: (loopHooks: WorkflowHostHooks) => {
         hooks.setPark(loopHooks);
         codeEnded = (code, words) => loopHooks.codeNodeFailed(code, words);
@@ -468,9 +485,9 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           steps,
           // The nodes' tools as the registry holds them (their booked registrations, never their bindings' own raw ones, which
           // would book beside the run's ledger), and the run's gate over them by name (main's registry.install).
-          sharedExtensions: [nodeToolGate(nodeNames, nodePolicy), ...[...nodeTools.values()].flatMap((binding) => binding.extensions)],
+          sharedExtensions: [nodeToolGate(nodeNames, nodePolicy, { trace: () => loopHooks.trace, redact, ...(run?.signal ? { claim: run.signal } : {}) }), ...[...nodeTools.values()].flatMap((binding) => binding.extensions)],
           nodeTool: (name) => nodeTools.get(name),
-          runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve()),
+          runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve(), { trace: () => loopHooks.trace, redact, ...(run?.signal ? { claim: run.signal } : {}) }),
           workRoot: claimed.workRoot,
           // Code nodes run in the run's sandbox (code), or in this process only where this runner's own environment and
           // mode allow it, read at its claim: the run-start check (runnable.ts) is the server's, and this one holds at the
@@ -687,6 +704,8 @@ function deferredHooks() {
     paused: (): boolean => loop?.paused() ?? false,
     pause: (): void => loop?.pause(),
     setPark: (hooks: WorkflowHostHooks) => { loop = hooks; },
+    /** The claim's trace, once the loop hands its hooks over (none when tracing is off). */
+    trace: (): RunTrace | undefined => loop?.trace,
   };
 }
 const missing = (): never => { throw new Error("a workflow model request left before its run's booking was wired"); };
@@ -931,7 +950,14 @@ export function failingEffects(cap: WorkflowCap): WorkflowCap {
   };
 }
 
-function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
+/** How a call node's call, and a model node's tool call, is traced: the claim's trace (none when tracing is off), the
+ *  runner's redactor its names are cut by, and the claim's signal (a call cut by the claim is the claim's end's). */
+type CallTracing = { readonly trace: () => RunTrace | undefined; readonly redact: (text: string) => string; readonly claim?: AbortSignal };
+
+/** Whether a call node's answer is its tool's failure, as runEffectOf gives one back (TOOL_FAILED). */
+const toolFailed = (output: unknown): boolean => output !== null && typeof output === "object" && Object.hasOwn(output, TOOL_FAILED);
+
+function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing?: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
   // An `llm` call gives its call's hold back as its own model request is judged (the cap holds that request itself).
   const completeHeld: typeof complete = async (args, signal) => {
     await releaseCallHold();
@@ -949,25 +975,33 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
     if (!effect) throw new Error(`call node "${node.label}": agentrun-serve runs no tool ${node.tool ?? `via ${node.via}`}`);
     // Its start and its end on the run's node log (main's app.ts), which the run's graph lists as its effects.
     const at = { path: executionPath ?? null, item: item?.index ?? null, tool: node.tool!, label: node.label };
-    await logged({ t: "effect.start", ...at, input, at: new Date().toISOString() });
-    // Its tool's permission now (main's app.ts:382-384): a deny set since the run started is refused in the gate's words,
-    // and an ask too, since a call node cannot wait for an approval. Neither runs.
-    try {
-      const { permission, denyFrom, quota } = await policy(node.tool!);
-      if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
-      if (quota) throw new Error(quotaNodeText(node.tool!, quota));
-      if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
-      const output = await effect(input, { signal, env, work: claimed.workRoot, complete: completeHeld, ...(ledger ? { ledger } : {}) });
-      await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
-      return output;
-    } catch (error) {
-      const message = String((error as Error)?.message ?? error);
-      // Whole up to 64 KB, so the server redacts it before it cuts it for the graph (graph-served.ts); a longer one is
-      // marked cut.
-      await logged({ t: "effect.end", ...at, status: "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
-      if (signal.aborted || (error as Error)?.name === "AbortError") throw error;
-      return { ok: false, [TOOL_FAILED]: `call node "${node.label}": ${node.tool} failed: ${message.slice(0, 500)}` };
-    }
+    const call = async (): Promise<unknown> => {
+      await logged({ t: "effect.start", ...at, input, at: new Date().toISOString() });
+      // Its tool's permission now (main's app.ts:382-384): a deny set since the run started is refused in the gate's words,
+      // and an ask too, since a call node cannot wait for an approval. Neither runs.
+      try {
+        const { permission, denyFrom, quota } = await policy(node.tool!);
+        if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
+        if (quota) throw new Error(quotaNodeText(node.tool!, quota));
+        if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
+        const output = await effect(input, { signal, env, work: claimed.workRoot, complete: completeHeld, ...(ledger ? { ledger } : {}) });
+        await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
+        return output;
+      } catch (error) {
+        const message = String((error as Error)?.message ?? error);
+        // Whole up to 64 KB, so the server redacts it before it cuts it for the graph (graph-served.ts); a longer one is
+        // marked cut.
+        await logged({ t: "effect.end", ...at, status: "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
+        if (signal.aborted || (error as Error)?.name === "AbortError") throw error;
+        return { ok: false, [TOOL_FAILED]: `call node "${node.label}": ${node.tool} failed: ${message.slice(0, 500)}` };
+      }
+    };
+    // Its execute_tool span, from its start to its end (loop-trace.ts tracedCall): named by its tool, its id its execution's
+    // path, each cut by the runner's redactor; an error when it fails. Its input and output are on no span.
+    const on = tracing?.trace();
+    if (!on) return call();
+    const callId = `${executionPath ?? node.label}${item ? `#${item.index}` : ""}`;
+    return tracedCall(on, { callId, shownId: written(callId, tracing!.redact), name: written(node.tool!, tracing!.redact) }, call, toolFailed, tracing!.claim);
   }) as never;
 }
 
@@ -1168,14 +1202,27 @@ async function bindNodeTools(names: readonly string[], host: ToolHost): Promise<
  *  rule: a tool set to deny is refused in deniedText's words, one set to ask in the model-node words (a workflow's node
  *  cannot wait for a person: the gate parks no workflow call), neither run. Read through the gate's policy here rather
  *  than RunGate.extension, whose barrier is main's per-run store's: on the runner the journal's commit is the barrier. */
-function nodeToolGate(names: readonly string[], policy: CallPolicy): Extension {
+function nodeToolGate(names: readonly string[], policy: CallPolicy, tracing?: CallTracing): Extension {
   return defineExtension({
     name: "tool-gate",
     wraps: [...names].map((name) => wrapTool({ name } as ToolRegistration, (inner: ToolRegistration) => ({
       ...inner,
-      execute: gatedNodeCall(inner.name, policy, inner.execute as GatedExecute),
+      execute: tracedNodeCall(inner.name, tracing, gatedNodeCall(inner.name, policy, inner.execute as GatedExecute)),
     } as ToolRegistration))),
   });
+}
+
+/** A model node's tool call, the gate's answer included (a refusal is the call's error), as an execute_tool span of the
+ *  claim's trace (loop-trace.ts tracedCall): named by the tool (one the runner binds: RUNNER_NODE_TOOLS), its id the
+ *  call's (pi-durable's ToolExecutionApi.callId), an error when its result is one. Its arguments and result are on no
+ *  span. */
+function tracedNodeCall(name: string, tracing: CallTracing | undefined, execute: GatedExecute): GatedExecute {
+  return (args, api, context) => {
+    const on = tracing?.trace();
+    const callId = (api as unknown as { callId?: unknown }).callId;
+    if (!on || typeof callId !== "string") return execute(args, api, context);
+    return tracedCall(on, { callId, shownId: written(callId, tracing!.redact), name: written(name, tracing!.redact) }, () => execute(args, api, context), (result) => (result as { isError?: unknown } | null)?.isError === true, tracing!.claim);
+  };
 }
 
 /** A model node's tool call as its pi-durable task runs it: its args, the task's api and the call's context. */

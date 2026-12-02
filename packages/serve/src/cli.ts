@@ -14,7 +14,7 @@ import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./s
 import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
-import { errLine, outLine } from "./line-out.js";
+import { errLine, flushLogRecords, LINES_FLUSH_MS, outLine } from "./line-out.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
@@ -790,7 +790,9 @@ if (process.argv[2] === "eval-template") {
       const busy = runnerProc?.runner.held().length ?? 0;
       if (busy > 0 && drainMs > 0) console.error(`agentrun-serve: stopping: waiting up to ${Math.ceil(drainMs / 1000)} s for ${busy} ${busy === 1 ? "run" : "runs"} to finish ${busy === 1 ? "its turn" : "their turns"}`);
       // The counts' last write (telemetry.ts) is waited for once the runner has said its last run's end.
-      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()]).then(() => undefined);
+      // Then the log records still batched (line-out.ts), within the lines' own bound: a server alone (no runner beside
+      // it) flushes nothing else at its stop.
+      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()]).then(() => flushLogRecords(LINES_FLUSH_MS)).then(() => undefined);
     },
     // The stop's deadline waits out the runner's whole close: its drain, then the stop of the loops left, so a run's end
     // and release are never cut short (besideStopping).

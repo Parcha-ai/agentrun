@@ -159,6 +159,29 @@ export function tracedModel(asked: string | undefined, rule: { readonly known: (
   return written(rule.known(asked) ? asked : (rule.routed ?? asked), rule.redact);
 }
 
+/** What a run's spec says its trace names (AdapterRunSpec.trace, WorkflowRunSpec.trace): its route (the provider id its
+ *  model is named by, its host, its model), its other routes by the name its requests carry (ModelRequest.route), and the
+ *  agent it is a run of (its id and name as its row has them; the loop cuts them: tracedAgent). */
+export type SpecTrace = RouteTrace & { readonly routes?: ReadonlyMap<string, RouteTrace>; readonly agent?: AgentOfRun };
+
+/** How a loop names its requests' models: by its spec's trace (`trace`), its price table's model of an id (`priced`:
+ *  the id it prices a model by, where it has one), and the runner's redactor. */
+export interface RequestNaming {
+  readonly trace?: SpecTrace;
+  readonly priced?: (model: string) => string | undefined;
+  readonly redact?: (text: string) => string;
+}
+
+/** The model a request's chat span names (tracedModel): the one asked (`asked`, its body's) when the run knows it (its
+ *  route's model, another route's, or one its price table names by that same id: a CLI's table prices every id as the
+ *  session's model, so a priced id alone proves nothing), else the model of the route it came by (`route`: its name). */
+export function requestModel(asked: string | undefined, route: string | undefined, naming: RequestNaming): string | undefined {
+  const traced = naming.trace;
+  const routed = route === undefined ? traced?.model : traced?.routes?.get(route)?.model;
+  const known = (model: string) => model === traced?.model || [...(traced?.routes?.values() ?? [])].some((via) => via.model === model) || naming.priced?.(model) === model;
+  return tracedModel(asked, { known, ...(routed ? { routed } : {}), ...(naming.redact ? { redact: naming.redact } : {}) });
+}
+
 /** Span names: low-cardinality, never an id, a command or an argument. The run's span is named by its agent's name, else
  *  `invoke_agent` alone (the conventions' span name). */
 export const spanName = {
@@ -182,7 +205,9 @@ function common(run: TracedRun, operation: "invoke_agent" | "chat" | "execute_to
   };
 }
 
-export const agentAttributes = (run: TracedRun): Attributes => common(run, "invoke_agent");
+/** The run's own span (invoke_agent): what every span carries, and `agentrun.billing=plan` when its harness is billed to
+ *  a plan (its wire `plan`). A run whose request a plan billed says so too, once that request ends (tracer.ts). */
+export const agentAttributes = (run: TracedRun): Attributes => ({ ...common(run, "invoke_agent"), ...(run.plan ? { "agentrun.billing": "plan" } : {}) });
 
 /** A request's counts on its span, by the rename table: gen_ai.usage.input_tokens INCLUSIVE of the cache (otelUsage, the
  *  import package's one reading of usage), never Anthropic's raw input. A request whose counts are not all counts has
@@ -208,9 +233,10 @@ export function requestError(ended: Ended | undefined, usage: Pick<ModelUsage, "
 }
 
 /** A model request's span: its route (the run's, or the one it came by: `route`, a name the run does not know naming
- *  none), the model asked, how it ended and, when it answered and is billed by the token, its counts. A plan's request
+ *  none), the model asked, the model that answered where its harness reports it (`answered`: a native job's turn, a
+ *  backend SDK run's job), how it ended and, when it answered and is billed by the token, its counts. A plan's request
  *  has no counts at all, and says it is the plan's. */
-export function chatAttributes(run: TracedRun, request: { readonly model?: string; readonly route?: string }, usage?: ModelUsage, ended?: Ended): Attributes {
+export function chatAttributes(run: TracedRun, request: { readonly model?: string; readonly route?: string }, usage?: ModelUsage, ended?: Ended, answered?: string): Attributes {
   const model = request.model ?? run.model;
   const via: RouteTrace = request.route === undefined ? run : (run.routes?.get(request.route) ?? {});
   const plan = run.plan === true || usage?.billing === "plan";
@@ -218,8 +244,9 @@ export function chatAttributes(run: TracedRun, request: { readonly model?: strin
   return {
     ...common(run, "chat"),
     ...(via.provider ? { "gen_ai.provider.name": providerName(via.provider) } : {}),
-    // The model asked for. gen_ai.response.model is never set: no usage the host reads names the model that answered.
+    // The model asked for; and the model that answered only where the harness says it (no usage the host reads names it).
     ...(model ? { "gen_ai.request.model": model } : {}),
+    ...(answered ? { "gen_ai.response.model": answered } : {}),
     ...(via.serverAddress ? { "server.address": via.serverAddress } : {}),
     ...(ended?.end === "answered" && ended.label === "filtered" ? { "gen_ai.response.finish_reasons": ["content_filter"] } : {}),
     ...(plan ? { "agentrun.billing": "plan" } : usage && error === undefined ? usageAttributes(usage) : {}),

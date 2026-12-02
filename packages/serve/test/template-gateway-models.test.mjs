@@ -15,15 +15,15 @@ const KEY = "fake-test-key";
 /** A key the gateway refuses. */
 const WRONG = "fake-other-key";
 
-/** A gateway on this machine that lists `models()` at GET /v1/models to a request with KEY (401 to any other), and
- *  counts the reads. */
-async function gateway(t, models, { status } = {}) {
+/** A gateway on this machine that lists `models()` at GET /v1/models to a request with KEY (401 to any other; to any
+ *  request when `open`), and counts the reads. */
+async function gateway(t, models, { status, open } = {}) {
   const reads = [];
   const server = createServer((request, response) => {
     reads.push({ url: request.url, authorization: request.headers.authorization });
     if (request.url !== "/v1/models") return response.writeHead(404).end();
     if (status) return response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "no" } }));
-    if (request.headers.authorization !== `Bearer ${KEY}`) return response.writeHead(401).end();
+    if (!open && request.headers.authorization !== `Bearer ${KEY}`) return response.writeHead(401).end();
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ object: "list", data: models().map((id) => ({ id, object: "model" })) }));
   });
   await new Promise((listening) => server.listen(0, "127.0.0.1", listening));
@@ -64,6 +64,18 @@ test("a gateway whose list can't be read skips the preferred model, saying so", 
   const wrongKey = await packageModel({ ...refused.bare, AGENT_MODEL_API_KEY: WRONG }, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi");
   assert.match(wrongKey.warning ?? "", /could not be read: The gateway refused the key \(401\)/);
   assert.ok(!(wrongKey.warning ?? "").includes(WRONG), "the words never hold the key");
+});
+
+test("a server with no gateway key, whose runs bring their own, keeps the preferred model its gateway won't list to it", async (t) => {
+  const { bare, reads } = await gateway(t, () => SERVED);
+  const { AGENT_MODEL_API_KEY: _, ...keyless } = bare;
+  assert.deepEqual(await packageModel(keyless, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi"), { model: "agent-model/particle-1" });
+  assert.deepEqual(await packageModel(keyless, { tier: "balanced", prefer: "openai/gpt-6.1-terra" }, "codex"), { model: "openai/gpt-6.1-terra" });
+  assert.ok(reads.length > 0 && reads.every(({ authorization }) => authorization === undefined), "asked with no key");
+  // A key the server holds and the gateway refuses is still the owner's to fix, and says so (the test above).
+  const open = await gateway(t, () => ["claude-sonnet-5-5"], { open: true });
+  const { AGENT_MODEL_API_KEY: __, ...keylessOpen } = open.bare;
+  assert.match((await packageModel(keylessOpen, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi")).warning ?? "", /the gateway does not list particle-1/, "a gateway that lists with no key is still asked");
 });
 
 test("a model the harness does not run is not kept, though the gateway lists it", async (t) => {

@@ -85,6 +85,7 @@
   "@opentelemetry/api@1.9.1": "Apache-2.0",
   "@opentelemetry/core@2.9.0": "Apache-2.0",
   "@opentelemetry/core@3.1.1": "Apache-2.0",
+  "@opentelemetry/exporter-logs-otlp-http@0.301.2": "Apache-2.0",
   "@opentelemetry/exporter-trace-otlp-http@0.301.2": "Apache-2.0",
   "@opentelemetry/otlp-exporter-base@0.301.2": "Apache-2.0",
   "@opentelemetry/otlp-transformer@0.301.2": "Apache-2.0",
