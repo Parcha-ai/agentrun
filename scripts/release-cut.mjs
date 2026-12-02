@@ -7,6 +7,10 @@
 //       The refusals, then the commit and a local tag. Prints tag=, commit= and parent= for $GITHUB_OUTPUT, and writes the diff
 //       and the folded changelog to $GITHUB_STEP_SUMMARY; with no fragment to release, prints skip=true and cuts nothing. Reads
 //       GitHub through GITHUB_REPOSITORY and GH_TOKEN.
+//   node scripts/release-cut.mjs --sha <sha> --local [--alone]
+//       The merge queue's cuts: no refusals and nothing read from GitHub. The cut release-cut.yml makes of <sha> when it releases every
+//       commit since the last release with it (cutHere), or, with --alone, when it has released each of them alone first (cutAlone);
+//       skip=true when there is nothing to release, or no such commit has a fragment of its own.
 //   node scripts/release-cut.mjs --wait-for-release
 //       Waits until every unfinished run of release.yml has started its uploads (publish, pypi and box in progress or done), up to 40
 //       minutes; nothing is created. GITHUB_REPOSITORY, GH_TOKEN.
@@ -324,6 +328,40 @@ export async function cutHere({ root = defaultRoot, sha, date, when, check = asy
 }
 
 /**
+ * The main commits since the last release that `sha` carries, oldest first and `sha` last, along first parents: those the newest
+ * release tag under it (releaseTagUnder) does not hold, so after its commit (a tag on main) or the commit it was cut from (a tag off
+ * main, whose parent that is). Just `sha` when it carries no release tag, or is the commit the tag was cut from.
+ */
+export async function commitsSinceRelease({ root = defaultRoot, sha }) {
+  const git = gitIn(root);
+  let full;
+  try { full = (await git(['rev-parse', '--verify', '--quiet', `${sha}^{commit}`])).trim(); } catch { throw new Error(`${JSON.stringify(sha)} is not a commit here: fetch main first`); }
+  const under = await releaseTagUnder(root, full);
+  if (!under) return [full];
+  const commits = (await git(['rev-list', '--first-parent', '--reverse', `refs/tags/${under.tag}..${full}`])).split('\n').filter(Boolean);
+  return commits.length ? commits : [full];
+}
+
+/**
+ * The merge queue's second cut of `sha`, tagged in this checkout only: each commit before it since the last release
+ * (commitsSinceRelease) that has a fragment to release is cut first, alone and in order, then `sha` on their tags. release-cut.yml cuts
+ * each push, and a pushed commit whose cut run had not started when the next push came is folded into that push's release, as are the
+ * commits of one push; so whether the commits before `sha` are released with it (cutHere's cut) or alone depends on when they were
+ * pushed, and the queue builds the archives of both. Returns `sha`'s cut with `before`, the tags cut first, or `{ skip: true, reason }`
+ * when none was: then the cut is cutHere's.
+ */
+export async function cutAlone({ root = defaultRoot, sha, date, when }) {
+  const commits = await commitsSinceRelease({ root, sha });
+  const before = [];
+  for (const commit of commits.slice(0, -1)) {
+    const cut = await cutHere({ root, sha: commit, date, when });
+    if (!cut.skip) before.push(cut.tag);
+  }
+  if (!before.length) return { skip: true, reason: `no commit before ${commits.at(-1)} since the last release has a fragment to release: its cut is the one with every commit` };
+  return { ...await cutHere({ root, sha: commits.at(-1), date, when }), before };
+}
+
+/**
  * The cut, start to finish but for GitHub: `cutHere`, refusing what `cutVerdict` refuses (reading main and the CI runs through
  * `readMain` and `readCi`, release-ci-gate's by default). The cut is local and reads nothing from GitHub until there is something to
  * cut: a commit with nothing to release is skipped before main or CI are asked.
@@ -569,12 +607,14 @@ if (isMain(import.meta)) {
       if (stepSummary) await appendFile(stepSummary, `\nCreated ${tag} at ${commit} and dispatched Publish verified beta at it; its npm-release approval is next.\n`);
     } else {
       const sha = flag('--sha');
-      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local]');
+      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local [--alone]]');
       const now = new Date();
       const when = `${now.toISOString().slice(0, 19)}Z`;
       const date = flag('--date') ?? when.slice(0, 10);
       // --local: no check of main or CI, for the merge queue's run of the commit, which is that check.
-      const cut = args.includes('--local') ? await cutHere({ sha, date, when }) : await prepareCut({ sha, date, when, repository, token });
+      // --alone: the cut after each commit before it since the last release has been released alone (cutAlone).
+      const local = () => args.includes('--alone') ? cutAlone({ sha, date, when }) : cutHere({ sha, date, when });
+      const cut = args.includes('--local') ? await local() : await prepareCut({ sha, date, when, repository, token });
       if (cut.skip) {
         console.log('skip=true');
         console.error(cut.reason);
@@ -582,7 +622,7 @@ if (isMain(import.meta)) {
         process.exit(0);
       }
       console.log(cutOutputs(cut));
-      console.error(`${cut.tag}: ${cut.commit} (tree ${cut.tree}) on ${cut.parent}, ${cut.files.size} files; the previous release is ${cut.previous ?? 'none'}. Tagged here only.`);
+      console.error(`${cut.tag}: ${cut.commit} (tree ${cut.tree}) on ${cut.parent}, ${cut.files.size} files; the previous release is ${cut.previous ?? 'none'}${cut.before ? `, cut here first: ${cut.before.join(', ')}` : ''}. Tagged here only.`);
       if (stepSummary) await appendFile(stepSummary, await summary({ tag: cut.tag, parent: cut.parent, version: cut.version }));
     }
   } catch (error) {
