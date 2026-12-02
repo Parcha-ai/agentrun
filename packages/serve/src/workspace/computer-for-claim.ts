@@ -56,7 +56,6 @@
 // A persistent setting (the agent's own computer, agent-computer.ts) is made once under the agent's owner (this server's
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
-import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels } from "@parcha/agentrun-computer";
@@ -70,7 +69,8 @@ import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
 import { type AgentComputerHold, agentComputerOf, forgetAgentComputer, holdAgentComputer, keepAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
-import type { MountCheck } from "./attach.js";
+import { claimCutClient } from "../computer-calls.js";
+import type { AttachableComputer, MountCheck } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
@@ -364,9 +364,6 @@ const claimLost = (words: string): Error => Object.assign(new Error(words), { co
  *  nothing (lostAware). */
 export const NO_COMPUTER_YET = "there is no computer yet: the run's sandbox starts at its first tool call that uses it";
 const noop = async (): Promise<void> => {};
-/** The sandbox a lazy start sets up, inside that set-up's own calls (lostAware's setUpIn): only they reach it before it
- *  is the claim's current one. */
-const setUpScope = new AsyncLocalStorage<ProviderComputer>();
 
 /** A claim's create request: the run and its claim epoch, so a retry of the claim's create finds the computer it made.
  *  Each claim takes the run's next epoch, so two claims of one run never share a request, and so never a computer's
@@ -805,20 +802,25 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   let startError: unknown;
   /** What makes the first one ready for the run once it is up (run-tools.ts: the run's folder attached to it and its
    *  scratch folder made), each part of its start (lazy.setUp). */
-  const setUps: ((id: string) => Promise<void>)[] = [];
-  /** The first one while it is set up: the set-up's own calls (made inside setUpScope's run of it) reach it, and no
-   *  other: it is current only once the set-up is done, so any other call waits for the start or answers as before it. */
-  let settingUp: ProviderComputer | undefined;
-  const inSetUp = (): ProviderComputer | undefined => (settingUp !== undefined && setUpScope.getStore() === settingUp ? settingUp : undefined);
-  /** `fresh`, the first one up, set up (setUps) through its own calls alone. */
+  const setUps: ((computer: AttachableComputer) => Promise<void>)[] = [];
+  /** `fresh`, the first one up, set up (setUps) through a computer of its own handed to the set-up alone: it is current
+   *  only once the set-up is done, so any other call waits for the start (or, outside a tool call, has none yet), as it
+   *  does while it is created. That computer reaches `fresh` while the set-up runs, and the claim's after (the current
+   *  one, through `client`). */
   const setUpIn = async (fresh: ProviderComputer): Promise<void> => {
-    settingUp = fresh;
+    let running = true;
+    const own: AttachableComputer = {
+      id: fresh.id,
+      client: {
+        call: ((method, params, options) => (running ? fresh.client : client).call(method, params, options)) as ComputerClient["call"],
+        close() {},
+      },
+      readBack: (options) => (running ? fresh.readBack(options) : readBack(options)),
+    };
     try {
-      await setUpScope.run(fresh, async () => {
-        for (const setUp of setUps) await setUp(fresh.id);
-      });
+      for (const setUp of setUps) await setUp(own);
     } finally {
-      settingUp = undefined;
+      running = false;
     }
   };
   /** Whether `error`, answered by `held`, says its provider no longer has it. */
@@ -907,13 +909,12 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   /** The first one made, inside one of the run's tool calls, or why there is none: outside one, none yet. */
   const firstMade = (): Promise<ComputerError | undefined> =>
     renewal.may() ? (renewing ??= begin().finally(() => (renewing = undefined))) : Promise.resolve({ code: "refused", message: NO_COMPUTER_YET });
+  const readBack = (options?: { readonly signal?: AbortSignal }): Promise<Result<MountReadBack>> =>
+    current ? current.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } });
   const client: ComputerClient = {
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
       if (spent) return { ok: false, error: spent };
       if (current === undefined) {
-        // The set-up's own call reaches the one it sets up; any other waits for the start (or, outside a tool call, has none).
-        const setting = inSetUp();
-        if (setting) return setting.client.call(method, params, options);
         const failed = await firstMade();
         if (failed) return { ok: false, error: failed };
       }
@@ -963,10 +964,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     get own() {
       return current ? ownOf(current) : client;
     },
-    readBack: (options) => {
-      const held = current ?? inSetUp();
-      return held ? held.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } });
-    },
+    readBack,
     close: async () => {
       await current?.close();
     },
@@ -1438,9 +1436,16 @@ export async function computerForClaim(
             await lazy.hold(own(fresh));
             // The run's own steps on it (its folder attached and read back, its scratch folder made): a failure is the
             // start's, said as one at the claim is (code computer_unavailable), never a tool's error on a sandbox kept.
-            await setUp(fresh).catch((error: unknown) => {
+            // Its calls cut by the claim's signal, as the create's are: a daemon that never answers holds no runner's close.
+            const cut = signal ? claimCutClient(fresh.client, signal) : undefined;
+            const cutFresh: ProviderComputer = cut ? { ...fresh, client: cut.client, readBack: (options) => fresh.readBack({ signal: options?.signal ? AbortSignal.any([options.signal, cut.signal]) : cut.signal }) } : fresh;
+            try {
+              await setUp(cutFresh);
+            } catch (error) {
               throw unavailable(`${entry.label} could not start a sandbox computer: ${error instanceof Error ? error.message : String(error)}`);
-            });
+            } finally {
+              cut?.release();
+            }
             await deps.onMade?.("sandbox");
           } catch (error) {
             await fresh.release().catch(() => undefined);

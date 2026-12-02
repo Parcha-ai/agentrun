@@ -92,14 +92,15 @@ export type RunComputer =
  *  is inside one of the run's tool calls. `made`: whether it is now. `make`: it made as such a call makes it, its id
  *  answered; its words thrown when it can't be (the run ends in them), or outside a tool call (there is none yet). Its
  *  computer has no id until then: the run's folder is attached to it once it is made. `starting`: settled once no start
- *  of it is underway (at once when none is), never starting one. `setUp`: `step` run on it, by its id, as part of its
- *  start, before any call that asks for it goes on: a step that throws fails the start (the run ends in its words, code
+ *  of it is underway (at once when none is), never starting one. `setUp`: `step` run on it as part of its start, handed
+ *  a computer of its own (the new one while the step runs): no other call reaches it until the step is done, each
+ *  waiting for the start as it does for the create. A step that throws fails the start (the run ends in its words, code
  *  computer_unavailable, the sandbox let go). */
 export type LazySandbox = {
   made(): boolean | Promise<boolean>;
   make(): Promise<string>;
   starting(): Promise<void>;
-  setUp(step: (id: string) => Promise<void>): void | Promise<void>;
+  setUp(step: (computer: AttachableComputer) => Promise<void>): void | Promise<void>;
 };
 
 /** What a desktop's or a phone's agent may do with it, as its computer setting says (computer-setting.ts): `surface`,
@@ -197,19 +198,28 @@ function mountedIn(computer: RunComputer | undefined): { readonly computer: Atta
  * once it is made.
  */
 async function lazyAttached(workspace: Workspace, mountedNow: () => { readonly mounted: { readonly computer: AttachableComputer; readonly check: MountCheck }; release(): void }, lazy: LazySandbox, start?: true): Promise<{ readonly made: Workspace; readonly following: Workspace; isMade(): Promise<boolean> }> {
-  const attachTo = async (id: string): Promise<Workspace> => {
+  /** Attached to it, by `id`: through `during` (the set-up's own computer) while the attach and the scratch folder are
+   *  made, through the run's after. */
+  const attachTo = async (id: string, during?: AttachableComputer): Promise<Workspace> => {
     const { mounted, release } = mountedNow();
+    let setting = during !== undefined;
+    const now = (): AttachableComputer => (setting ? during! : mounted.computer);
+    const client: ComputerClient = {
+      call: ((method, params, options) => now().client.call(method, params, options)) as ComputerClient["call"],
+      close: () => mounted.computer.client.close(),
+    };
     try {
-      const attached = await workspace.attach({ ...mounted.computer, id }, mounted.check);
+      const attached = await workspace.attach({ id, client, readBack: (options) => now().readBack(options) }, mounted.check);
       await attached.mkdir(TMP_DIR);
       return attached;
     } finally {
+      setting = false;
       release();
     }
   };
   /** Attached as part of its start (`start`). */
   let setUp: Workspace | undefined;
-  if (start) await lazy.setUp(async (id) => void (setUp = await attachTo(id)));
+  if (start) await lazy.setUp(async (computer) => void (setUp = await attachTo(computer.id, computer)));
   let live: Promise<Workspace> | undefined;
   const ensure = (): Promise<Workspace> =>
     (live ??= (async () => {
