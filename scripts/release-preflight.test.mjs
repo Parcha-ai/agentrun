@@ -222,6 +222,17 @@ test('a high advisory blocks publication, with no exception to admit it: missing
   await assert.rejects(checkReleaseAudit(root, counts, before), /npm audit counts high or critical advisories it does not list/);
 }));
 
+test('with report (AGENTRUN_AUDIT=report) an advisory no exception accepts is answered, not thrown; a missing or mismatched report still stops publication', () => fixture(async root => {
+  const entry = { severity: 'critical', nodes: ['node_modules/brace-expansion'], via: [{ url: 'https://github.com/advisories/GHSA-qhr7-859c-m2p7', severity: 'critical' }] };
+  const counts = { info: 0, low: 0, moderate: 0, high: 0, critical: 1, total: 1 };
+  const report = { report: true };
+  await assert.rejects(checkReleaseAudit(root, counts, Date.now(), {}, report), /.release\/npm-audit.json is missing/);
+  await putJson(join(root, '.release/npm-audit.json'), { vulnerabilities: { 'brace-expansion': entry }, metadata: { vulnerabilities: counts } });
+  await assert.rejects(checkReleaseAudit(root, { ...counts, critical: 2, total: 2 }, Date.now(), {}, report), /differs from the verification receipt/);
+  assert.deepEqual(await checkReleaseAudit(root, counts, Date.now(), {}, report), { accepted: [], blocking: [{ package: 'brace-expansion', severity: 'critical' }] });
+  await assert.rejects(checkReleaseAudit(root, counts, Date.now()), /Critical dependency advisories block publication/, 'without report it blocks');
+}));
+
 test("publication reads the consumer's installed versions from the receipt for a requiredBy exception", () => fixture(async root => {
   const crossSpawn = { severity: 'critical', isDirect: false, effects: ['@earendil-works/pi-mcp'], nodes: ['node_modules/cross-spawn'],
     via: [{ url: 'https://github.com/advisories/GHSA-ghv9-86vm-4v8m', severity: 'critical' }] };
