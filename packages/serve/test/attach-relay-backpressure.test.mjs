@@ -13,7 +13,12 @@ const { joinSockets } = await import("../dist/computer-attach.js");
 const MIB = 1024 * 1024;
 /** The most the relay may hold toward one side: chosen here, not read from the module. */
 const RELAY_MEMORY_LIMIT = 16 * MIB;
-const FRAME = "x".repeat(64 * 1024);
+const FRAME_BYTES = 64 * 1024;
+/** Frame number `n`: its number, then a letter of its own repeated, so a frame lost, repeated, reordered or cut differs. */
+const frame = (n) => {
+  const head = `${String(n).padStart(10, "0")}:`;
+  return head + String.fromCharCode(97 + (n % 26)).repeat(FRAME_BYTES - head.length);
+};
 
 /** A loopback WebSocket server and one client of it: the client and the server's side of that socket. */
 async function socketPair(t) {
@@ -40,24 +45,26 @@ async function relayed(t, limits) {
   return { writer: left.client, reader: right.server, relay };
 }
 
-/** Writes FRAME to `writer` while its own socket takes it (under 1 MiB of its own queue), until `total` bytes are sent
- *  or no frame went for `stallMs`; samples `queue()` after each step and keeps its largest. */
-async function pump(writer, total, queue, stallMs = 1_500) {
+/** Writes numbered frames (frame(n), from `first`) to `writer` while its own socket takes them (under 1 MiB of its own
+ *  queue), until `total` bytes are sent or no frame went for `stallMs`; samples `queue()` after each step and keeps its
+ *  largest. */
+async function pump(writer, total, queue, stallMs = 1_500, first = 0) {
   let sent = 0;
+  let n = first;
   let most = 0;
   let progressed = Date.now();
   while (sent < total && Date.now() - progressed < stallMs && writer.readyState === WebSocket.OPEN) {
     if (writer.bufferedAmount < MIB) {
-      writer.send(FRAME);
-      sent += FRAME.length;
+      writer.send(frame(n++));
+      sent += FRAME_BYTES;
       progressed = Date.now();
     } else {
       await sleep(5);
     }
     most = Math.max(most, queue());
-    if (sent % (16 * FRAME.length) === 0) await new Promise((resolve) => setImmediate(resolve));
+    if (sent % (16 * FRAME_BYTES) === 0) await new Promise((resolve) => setImmediate(resolve));
   }
-  return { sent, most };
+  return { sent, most, next: n };
 }
 
 test("a writer that keeps writing to a relayed socket whose reader stopped reading is held on its own socket: the relay's queue toward the reader stays under 16 MiB, and once the reader reads again every byte arrives, in order, the sockets open", { timeout: 60_000 }, async (t) => {
@@ -73,23 +80,26 @@ test("a writer that keeps writing to a relayed socket whose reader stopped readi
 
   // The reader stops reading its socket; the writer writes 64 MiB as fast as its socket takes it.
   let received = 0;
-  let intact = true;
+  let expected = 0;
+  let wrong;
   reader.on("message", (data) => {
     received += data.length;
-    if (data.length !== FRAME.length || data[0] !== 0x78 || data[data.length - 1] !== 0x78) intact = false;
+    if (wrong === undefined && String(data) !== frame(expected)) wrong = `frame ${expected} arrived as ${String(data).slice(0, 11)}… (${data.length} bytes)`;
+    expected += 1;
   });
   reader.pause();
-  const { sent, most } = await pump(writer, 64 * MIB, () => relay.far.bufferedAmount);
+  const { sent, most, next } = await pump(writer, 64 * MIB, () => relay.far.bufferedAmount);
   assert.ok(most <= RELAY_MEMORY_LIMIT, `the relay held ${(most / MIB).toFixed(1)} MiB toward a reader that does not read (at most ${RELAY_MEMORY_LIMIT / MIB} MiB); the writer had sent ${(sent / MIB).toFixed(1)} MiB`);
   assert.ok(sent < 64 * MIB, `the writer was held before it sent all 64 MiB (it sent ${(sent / MIB).toFixed(1)} MiB)`);
 
   // The reader reads again: everything the writer sent arrives, and the writer then finishes its 64 MiB.
   reader.resume();
-  const rest = await pump(writer, 64 * MIB - sent, () => relay.far.bufferedAmount, 10_000);
+  const rest = await pump(writer, 64 * MIB - sent, () => relay.far.bufferedAmount, 10_000, next);
   const deadline = Date.now() + 30_000;
   while (received < sent + rest.sent && Date.now() < deadline) await sleep(20);
   assert.equal(received, 64 * MIB, "every byte the writer sent arrived");
-  assert.ok(intact, "each frame arrived whole");
+  assert.equal(wrong, undefined, "each frame arrived whole, once, in order");
+  assert.equal(expected, (64 * MIB) / FRAME_BYTES, "as many frames arrived as were sent");
   assert.ok(rest.most <= RELAY_MEMORY_LIMIT, `the relay held ${(rest.most / MIB).toFixed(1)} MiB during the steady transfer`);
   assert.equal(writer.readyState, WebSocket.OPEN);
   assert.equal(reader.readyState, WebSocket.OPEN);
