@@ -14,7 +14,8 @@
 //  - its sessions in `$HOME/.gemini/antigravity-cli/conversations`, mirrored so another runner's agy loads them, on
 //    file storage (AGY_ACP_FORCE_FILE_STORAGE), its own update check off (AGY_CLI_DISABLE_AUTO_UPDATE), and every other
 //    request it would send through HTTP(S)_PROXY to a dead loopback port, loopback exempt;
-//  - session/load and MCP over stdio declared; our MCP calls tied to its permission asks by their title.
+//  - session/load and MCP over http declared (agy takes it unadvertised: quirks.mcpHttp), so it starts no bridge; our MCP
+//    calls tied to its permission asks by their title.
 // The run's model is set with session/set_model as `<model>-high` (AGY_LEVEL); its requests name the model alone.
 import type { AgentAdapter } from "@parcha/agentrun-kernel";
 import { acpAdapter, type AcpAdapterOptions } from "./adapter.js";

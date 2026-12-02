@@ -19,8 +19,9 @@ test("the recipe file runs `<binary> acp --disable-telemetry`, refuses agy's own
   assert.equal(file.ownTools, 'refused');
   assert.equal(file.work, 'fresh');
   assert.equal(file.authMethod, 'gemini-api-key');
-  assert.deepEqual(file.declares, { load: true, mcp: 'stdio' });
-  assert.deepEqual(file.quirks, { permissionTie: 'title' });
+  // Our tools over http (agy takes an http server unadvertised): it is given no bridge to start, so every process it starts is its own.
+  assert.deepEqual(file.declares, { load: true, mcp: 'http' });
+  assert.deepEqual(file.quirks, { permissionTie: 'title', mcpHttp: 'unadvertised' });
   assert.deepEqual(file.billing, { kind: 'proxy' });
   assert.deepEqual(file.state, ['.gemini/antigravity-cli/conversations']);
   assert.equal(file.files, undefined, 'no settings file: its allow list is the one path that runs a command unasked');
