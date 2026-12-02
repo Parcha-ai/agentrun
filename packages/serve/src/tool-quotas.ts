@@ -1,11 +1,13 @@
 // A run's tool quotas (RunCreate `tool_quotas`, toolquotas/1): an operator's limits on some of the run's tools, given at its
 // start and kept in its launch (run-launch.ts toolQuotas). Each quota names its tools by their settings keys (a tool's own,
 // `mcp:<server>/<tool>`, a server's `mcp:<server>/*`, a monid endpoint's or provider's) and holds every call of them to at
-// most `most` calls that run, to a person's approval of each (`ask`), or both. The run's gate keeps them
-// (runner/adapter-run-spec.ts adapterRunGate): a deny still refuses first; then a call past `most` is refused before it
-// runs, never parked; then an `ask` puts the call to a person whatever its setting and the agent's approvals say. A
-// workflow's nodes can neither count nor wait, so a node's call of a covered tool is refused (runner/workflow-spec.ts).
-// Nothing here names a tool: what a quota covers is the operator's.
+// most `most` calls that run, to a person's approval of each (`ask`), to the launch hook's host's check of each (`check`),
+// or to any of them. The run's gate keeps them (runner/adapter-run-spec.ts adapterRunGate): a deny still refuses first;
+// then a call past `most` is refused before it runs, never parked; then an `ask` puts the call to a person whatever its
+// setting and the agent's approvals say; then, once the call would run, a `check` asks the host about it with its
+// arguments (learning-judge.ts, kind `tool_check`), and a call the host refuses, or that it does not answer, is refused.
+// A workflow's nodes can neither count nor wait, so a node's call of a covered tool is refused (runner/workflow-spec.ts).
+// Nothing here names a tool: what a quota covers, and what its host lets through, is the operator's.
 import type { InputIssue } from "./errors.js";
 import { DENIED_OPENING, NOT_RUN, RAN_UNKNOWN } from "./refusal-words.js";
 import { LONE_SURROGATE } from "./run-labels.js";
@@ -22,6 +24,9 @@ export type ToolQuota = {
   readonly most?: number;
   /** Every covered call needs a person's approval, which no setting and no `approvals: "never"` lifts. */
   readonly ask?: boolean;
+  /** Every covered call is put to the launch hook's host, with its arguments, once it would run: it runs only on the
+   *  host's allow. Only on a server with a launch hook (capabilities.features.tool_quota_check). */
+  readonly check?: boolean;
   /** The operator's words for why: in a refusal, and on an asked call's card (`because`). */
   readonly reason?: string;
 };
@@ -35,7 +40,9 @@ export const MAX_QUOTA_CALLS = 100_000;
 /** A reason's length, in characters (Unicode code points, as JSON Schema's maxLength counts them). */
 export const MAX_QUOTA_REASON = 300;
 
-const QUOTA_FIELDS: readonly string[] = ["tools", "writes", "most", "ask", "reason"];
+const QUOTA_FIELDS: readonly string[] = ["tools", "writes", "most", "ask", "check", "reason"];
+/** The most bytes of a checked call's arguments (as JSON) put to the host: a call with more is refused unchecked. */
+export const MAX_CHECKED_ARGUMENT_BYTES = 256 * 1024;
 /** No control character in a reason: it is said on one line, in a refusal and on a card. */
 const CONTROL = /[\u0000-\u001f\u007f]/;
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -49,15 +56,16 @@ export function toolQuotasIssues(value: unknown): InputIssue[] {
 }
 
 function quotaIssues(quota: unknown, at: string): InputIssue[] {
-  if (!isObject(quota)) return [{ field: at, reason: "wrong_type", message: `${at} is an object: { tools, writes?, most?, ask?, reason? }` }];
+  if (!isObject(quota)) return [{ field: at, reason: "wrong_type", message: `${at} is an object: { tools, writes?, most?, ask?, check?, reason? }` }];
   const issues: InputIssue[] = Object.keys(quota).filter((key) => !QUOTA_FIELDS.includes(key)).map((key) => ({ field: `${at}.${key}`, reason: "not_allowed", message: `A quota takes ${QUOTA_FIELDS.join(", ")}; it takes no ${key}.`, fix: `Remove ${at}.${key}.` }));
   issues.push(...toolsIssues(quota.tools, `${at}.tools`));
   if (quota.writes !== undefined && typeof quota.writes !== "boolean") issues.push({ field: `${at}.writes`, reason: "wrong_type", message: `${at}.writes is true or false.` });
   if (quota.ask !== undefined && typeof quota.ask !== "boolean") issues.push({ field: `${at}.ask`, reason: "wrong_type", message: `${at}.ask is true or false.` });
+  if (quota.check !== undefined && typeof quota.check !== "boolean") issues.push({ field: `${at}.check`, reason: "wrong_type", message: `${at}.check is true or false.` });
   if (quota.most !== undefined && !(typeof quota.most === "number" && Number.isInteger(quota.most) && quota.most >= 0 && quota.most <= MAX_QUOTA_CALLS)) {
     issues.push({ field: `${at}.most`, reason: typeof quota.most === "number" ? "invalid" : "wrong_type", message: `${at}.most is a whole number from 0 to ${MAX_QUOTA_CALLS}.` });
   }
-  if (quota.most === undefined && quota.ask !== true) issues.push({ field: `${at}.most`, reason: "missing", message: `${at} limits its tools by most, by ask: true, or by both; it gives neither.`, fix: `Give ${at}.most, or ${at}.ask true.` });
+  if (quota.most === undefined && quota.ask !== true && quota.check !== true) issues.push({ field: `${at}.most`, reason: "missing", message: `${at} limits its tools by most, by ask: true, by check: true, or by any of them; it gives none.`, fix: `Give ${at}.most, ${at}.ask true, or ${at}.check true.` });
   if (quota.reason !== undefined) {
     const problem = reasonProblem(quota.reason);
     if (problem) issues.push({ field: `${at}.reason`, reason: typeof quota.reason !== "string" ? "wrong_type" : [...quota.reason].length < 1 ? "too_short" : [...quota.reason].length > MAX_QUOTA_REASON ? "too_long" : "bad_format", message: `${at}.reason ${problem}.` });
@@ -100,6 +108,7 @@ export function toolQuotasOf(value: unknown): readonly ToolQuota[] | undefined {
     ...(quota.writes === true ? { writes: true } : {}),
     ...(typeof quota.most === "number" ? { most: quota.most } : {}),
     ...(quota.ask === true ? { ask: true } : {}),
+    ...(quota.check === true ? { check: true } : {}),
     ...(typeof quota.reason === "string" ? { reason: quota.reason } : {}),
   }));
 }
@@ -136,9 +145,24 @@ export const quotaUncountedText = (tool: string, quota: ToolQuota): string =>
  *  the quota asks about every call of its tools. */
 export const quotaBecause = (quota: ToolQuota): string => quota.reason ?? `this run's tool quota asks a person about every call of ${toolsWords(quota)}`;
 
-/** A workflow node's call of `tool` a quota covers: a node counts no call and waits for no person, so none runs. */
+/** A workflow node's call of `tool` a quota covers: a node counts no call, waits for no person and asks no host, so none
+ *  runs. */
 export const quotaNodeText = (tool: string, quota: ToolQuota, ran: "no" | "unknown" = "no"): string =>
-  `${DENIED_OPENING}${tool} is held to this run's tool quota on ${toolsWords(quota)}${why(quota)}, which a workflow's node cannot keep: it neither counts calls nor waits for a person's approval. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} Don't retry it.`;
+  `${DENIED_OPENING}${tool} is held to this run's tool quota on ${toolsWords(quota)}${why(quota)}, which a workflow's node cannot keep: it neither counts calls nor waits for a person's approval${quota.check === true ? " or the host's check" : ""}. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} Don't retry it.`;
+
+/** The refusal of a call of `tool` a quota checks that the host refused, in the host's words when it gave some (on one
+ *  line, learning-judge.ts hostWordsOf). */
+export const checkRefusedText = (tool: string, quota: ToolQuota, message: string | undefined, ran: "no" | "unknown" = "no"): string =>
+  `${DENIED_OPENING}${tool} was refused by the check this run's tool quota on ${toolsWords(quota)}${why(quota)} puts every call to${message === undefined ? "." : `, which says: ${/[.!?…]$/.test(message) ? message : `${message}.`}`} ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} Don't retry it as it is.`;
+
+/** The refusal of a call of `tool` a quota checks that could not be checked (`unjudged`: why): never run unchecked. A
+ *  check that failed may pass when tried again. */
+export const checkUnjudgedText = (tool: string, quota: ToolQuota, unjudged: string, ran: "no" | "unknown" = "no"): string =>
+  `${DENIED_OPENING}${tool} is held to the check this run's tool quota on ${toolsWords(quota)}${why(quota)} puts every call to, and this call could not be checked: ${unjudged}. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} It may be retried in a minute.`;
+
+/** The refusal of a call of `tool` a quota checks whose arguments are more than the check takes. */
+export const checkTooLargeText = (tool: string, quota: ToolQuota, bytes: number, ran: "no" | "unknown" = "no"): string =>
+  `${DENIED_OPENING}${tool} is held to the check this run's tool quota on ${toolsWords(quota)}${why(quota)} puts every call to, and its arguments (${bytes} bytes) are more than the ${MAX_CHECKED_ARGUMENT_BYTES} bytes a check takes. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} Make the call with less.`;
 
 /** The quotas as a run's read serves them (Run.tool_quotas), each with `used`: the covered calls its journal shows run to a
  *  good end. */

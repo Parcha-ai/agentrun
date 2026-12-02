@@ -4586,6 +4586,28 @@ An API-only server with no hook says so twice: one `learning_judge_unavailable` 
 empty learning tab. With the hook set it answers `kept: true, judged_by: "host"`; a server that is not API-only answers
 `kept: true, judged_by: null`. An older server sends none of the three.
 
+#### A run's tool calls a quota checks
+
+A run's tool quota (RunCreate `tool_quotas[i]`) with `check: true` puts each call it covers to the same host, over the
+same hook, on any server with one (`capabilities.features.tool_quota_check`; a server with no hook refuses `check` with
+422):
+
+```json
+{ "kind": "tool_check", "event_id": "chk_...", "agent_id": "outreach", "run_id": "run_...",
+  "labels": { "job": "job_123" }, "tool": "email_send",
+  "arguments": { "to": ["ana@example.com"], "subject": "Our call", "text": "..." } }
+```
+
+`tool` is the settings key the call is asked as (`email_send`, `mcp:<server>/<tool>`), `arguments` the call's as the
+model made it, and `labels` the run's as its start gave them: the host's own names for whose run it is. The call is
+asked about once it would run, after the quota's `most` and after its `ask` and the person's approval, so the host
+never hears of a call that does not run. The host answers 2xx with `{"verdict": "allow"}`, or
+`{"verdict": "refuse", "message": "..."}`, whose message (on one line, at most 500 characters) is what the model reads
+in the refusal. Any other answer, or none within 10 s, refuses the call as unchecked, in words that say it may be
+retried. A refused call is never sent and frees its slot under `most`. Arguments over 256 KiB as JSON are refused
+unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the host, so its call of a
+checked tool is refused, as for any quota.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:

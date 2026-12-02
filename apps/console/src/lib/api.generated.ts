@@ -650,6 +650,7 @@ export interface components {
     caller?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
+    tool_quota_check?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -1038,6 +1039,7 @@ export interface components {
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
       used: number;
     }[];
@@ -1221,6 +1223,7 @@ export interface components {
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
     }[];
     trigger_firing?: {
@@ -1266,6 +1269,7 @@ export interface components {
       writes?: boolean;
       most?: number;
       ask?: boolean;
+      check?: boolean;
       reason?: string;
     }[];
   };

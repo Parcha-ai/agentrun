@@ -357,9 +357,9 @@ function readToolQuotas(value: unknown): readonly ToolQuota[] | null | undefined
     if (!isObject(quota) || !Array.isArray(quota.tools) || quota.tools.length === 0 || !quota.tools.every((tool) => typeof tool === "string")) return null;
     const most = quota.most;
     if (most !== undefined && !(typeof most === "number" && Number.isInteger(most) && most >= 0)) return null;
-    if ((quota.writes !== undefined && typeof quota.writes !== "boolean") || (quota.ask !== undefined && typeof quota.ask !== "boolean") || (quota.reason !== undefined && typeof quota.reason !== "string")) return null;
-    if (most === undefined && quota.ask !== true) return null;
-    quotas.push({ tools: [...(quota.tools as string[])], ...(quota.writes === true ? { writes: true } : {}), ...(most !== undefined ? { most } : {}), ...(quota.ask === true ? { ask: true } : {}), ...(typeof quota.reason === "string" ? { reason: quota.reason } : {}) });
+    if ((quota.writes !== undefined && typeof quota.writes !== "boolean") || (quota.ask !== undefined && typeof quota.ask !== "boolean") || (quota.check !== undefined && typeof quota.check !== "boolean") || (quota.reason !== undefined && typeof quota.reason !== "string")) return null;
+    if (most === undefined && quota.ask !== true && quota.check !== true) return null;
+    quotas.push({ tools: [...(quota.tools as string[])], ...(quota.writes === true ? { writes: true } : {}), ...(most !== undefined ? { most } : {}), ...(quota.ask === true ? { ask: true } : {}), ...(quota.check === true ? { check: true } : {}), ...(typeof quota.reason === "string" ? { reason: quota.reason } : {}) });
   }
   return quotas;
 }
