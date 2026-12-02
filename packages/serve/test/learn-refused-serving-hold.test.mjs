@@ -36,6 +36,9 @@ const { readAudits, servingLinesOf } = await import("../dist/learn/audit.js");
 const { AUDIT_DEFAULTS } = await import("../dist/learning-setting.js");
 const { openapiDocument } = await import("../dist/openapi.js");
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const SEAL_KEY = Buffer.alloc(32, 7);
 const MODEL = "claude-sonnet-5-5";
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -120,7 +123,7 @@ async function world(t, { learning = true, flow, submit, revise = "broken" }) {
     const row = await server.runs.get(id);
     return FINAL.includes(row?.state) && row.runner === null && row;
   }, `run ${id} ended`);
-  const launchOf = async (question) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, learning: startAt((await server.learning.seed("agent-1")).save.id) });
+  const launchOf = async (question) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, learning: startAt((await server.learning.seed("agent-1")).save.id) });
   const shadows = async () => {
     const out = [];
     for (const row of await server.runs.list({ agentId: "agent-1" })) {

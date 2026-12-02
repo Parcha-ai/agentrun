@@ -1670,7 +1670,7 @@ class SqliteStore implements Store {
       projectCheckpoints: (filter) => readProjectCheckpoints(db, filter),
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
       seededBefore: (agentId, at) => readSeededBefore(db, agentId, at),
-      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace }) => {
+      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace, caller }) => {
         // A built-in learning run (a run's grade and merge, queued with its kept learning) is no run of a person's: no list,
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
@@ -1687,6 +1687,8 @@ class SqliteStore implements Store {
         for (const [key, value] of Object.entries(labels ?? {})) (where.push(d.jsonObjectHas("labels")), params.push(key, value));
         if (disk === null) where.push("disk IS NULL");
         else if (disk !== undefined) (where.push("disk = ?"), params.push(disk));
+        // The caller its launch was written with, once, in the run's own transaction (run-caller.ts): bound, never spliced.
+        if (caller !== undefined) (where.push(`EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText("run_launch.body", ["caller"])} = ?)`), params.push(caller));
         // Factory visibility is selected before the page limit: an old parked run must not disappear behind newer
         // history. A person's stopped agentic turn remains continuable; an imported session never executes here.
         if (scope !== undefined) {

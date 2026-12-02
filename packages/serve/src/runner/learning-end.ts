@@ -138,7 +138,7 @@ export function learningEndOfRun(launch: RunLaunch, deps: LearningEndDeps): EndO
     correctionRefused: async ({ text, refuse }) => correctionRefused(text, refuse),
     // A run with no workflow binding (an SDK run's `noWorkflows`) compiles nothing.
     ...(start.noWorkflows ? {} : {
-      compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
+      compileFacts: (input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round: number; correction?: string }) => compileAskOf(deps, { ...input, input: launch.input, ...(launch.caller !== undefined ? { caller: launch.caller } : {}), ...(launch.sdk ? { sdkTask: sdkInputText(launch) } : {}), seedWorkflows: start.workflows?.length ?? 0, corrections: start.section }),
       compileFailed: (input: { runId: string; agentId: string; compile: CompileAsk; workflow: string; errors: readonly string[] }) => recordDraftFailed(deps, input),
       // A connected agent's run is offered its workflows at its start (sdk/runs.ts), which no correction holds: unsaid.
       ...(launch.sdk ? {} : { correctionApplies: ({ agentId, refuse, compiled }: { runId: string; agentId: string; refuse: readonly string[]; compiled?: "kept" | "revise_unkept" }) => correctionAppliesOf(deps, { agentId, launch, refuse, ...(compiled ? { compiled } : {}) }) }),
@@ -705,8 +705,14 @@ export async function correctionAppliesOf(deps: Pick<LearningEndDeps, "store">, 
  *  start reserves a check). Every compile carries the correction its round takes (`correction`, a grade's words, say:
  *  checked already) as their next line, since no session was laid with it. Undefined when it compiles nothing, or when
  *  the folder can't be read. */
-export async function compileAskOf(deps: LearningEndDeps, input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round?: number; input?: unknown; sdkTask?: string; seedWorkflows?: number; corrections?: string; correction?: string }): Promise<CompileAsk | undefined> {
-  const { agentId } = input;
+export async function compileAskOf(deps: LearningEndDeps, input: { runId: string; agentId: string; outcome: "completed" | "failed"; refuse: readonly string[]; round?: number; input?: unknown; caller?: string; sdkTask?: string; seedWorkflows?: number; corrections?: string; correction?: string }): Promise<CompileAsk | undefined> {
+  const { agentId, caller } = input;
+  // Every run it reads is one started for the same caller as this one (run-caller.ts): its traces, the runs it counts
+  // and the disagreements a revise is told. A run no caller started reads none, and compiles nothing.
+  if (caller === undefined) {
+    deps.log?.(`learning: run ${input.runId}: no workflow is compiled: the run names no caller, so no earlier run is its own`);
+    return undefined;
+  }
   // A revision is asked only of a workflow its promotion holds, once per hold. The workflows whose newest revision other
   // than their champion (learn/promote.ts championOf: it serves while that one is held) is held: the run's own may be one.
   const records: PromotionRecord[] = await promotionsOf(deps.store.learning, agentId).catch(() => []);
@@ -717,12 +723,12 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   // The agent's latest runs, newest first: those after the ending one in the list started before it, and after its
   // learning's reset (sinceReset): a run before the reset is never a compile's trace. None on a named disk: it learns
   // nothing (learn/learning-of.ts).
-  const listed = await deps.store.runs.list({ agentId, disk: null, limit: Math.max(200, 2 * compileAfter) });
+  const listed = await deps.store.runs.list({ agentId, disk: null, caller, limit: Math.max(200, 2 * compileAfter) });
   const at = listed.findIndex((run) => run.id === input.runId);
   const since = await sinceReset(deps.store, agentId);
   const earlier = (at < 0 ? listed : listed.slice(at + 1)).filter((run) => run.agentId === agentId && since(run));
   const done = earlier.filter(completedRun);
-  const own = await lastOwnRuns(deps.store, agentId, compileAfter, input.runId);
+  const own = await lastOwnRuns(deps.store, agentId, compileAfter, input.runId, caller);
   // Due on the agent's own completed runs, the ending one counted.
   const ending = input.outcome === "completed" ? 1 : 0;
   const dueWith = (workflows: number) => compileDue({ completed: ending === 1, runs: own.length + ending, workflows, compileAfter });
@@ -818,11 +824,14 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     const from = restarted.has(read.held.workflow) ? stops.get(read.held.workflow)!.at : read.held.at;
     if ((await reviseAskedOf(deps.store, agentId, records, read.held, from)) !== false) return sayLeftOut(), undefined;
     const { workflow, digest, reason, check, audit } = read.held;
-    // A check's or an audit's disagreements are the agent's own inputs and answers: cut of the run's secrets as a trace is
-    // (traceFrom).
+    // A check's or an audit's disagreements are the agent's own inputs and answers: only those of runs started for this
+    // run's caller (sameCallerRuns; the held revision serves every caller, and its check or audit may have read another's),
+    // each cut of the run's secrets as a trace is (traceFrom).
+    // An audit's row is by the run its workflow served (`served`; `run` is its shadow).
+    const mine = await sameCallerRuns(deps.store, caller, [...(check?.disagreements ?? []).map((one) => one.run), ...(audit?.disagreements ?? []).map((one) => one.served)]);
     const cut = (text: string) => redactSecrets(text, input.refuse, Number.POSITIVE_INFINITY);
-    const checked = check ? { ...check, ...(check.disagreements ? { disagreements: check.disagreements.map((one) => ({ ...one, input: cut(one.input), agent: one.agent === null ? null : cut(one.agent), ...(one.draft !== undefined ? { draft: cut(one.draft) } : {}), ...(one.escalated !== undefined ? { escalated: cut(one.escalated) } : {}) })) } : {}) } : undefined;
-    const audited = audit ? { ...audit, disagreements: audit.disagreements.map((one) => ({ ...one, input: cut(one.input), agent: one.agent === null ? null : cut(one.agent), draft: one.draft === null ? null : cut(one.draft) })) } : undefined;
+    const checked = check ? { ...check, ...(check.disagreements ? { disagreements: check.disagreements.filter((one) => mine.has(one.run)).map((one) => ({ ...one, input: cut(one.input), agent: one.agent === null ? null : cut(one.agent), ...(one.draft !== undefined ? { draft: cut(one.draft) } : {}), ...(one.escalated !== undefined ? { escalated: cut(one.escalated) } : {}) })) } : {}) } : undefined;
+    const audited = audit ? { ...audit, disagreements: audit.disagreements.filter((one) => mine.has(one.served)).map((one) => ({ ...one, input: cut(one.input), agent: one.agent === null ? null : cut(one.agent), draft: one.draft === null ? null : cut(one.draft) })) } : undefined;
     held = { workflow, digest, reason, ...(checked ? { check: checked } : {}), ...(audited ? { audit: audited } : {}) };
   }
   if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), undefined;
@@ -860,6 +869,14 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     return undefined;
   }
   return ask;
+}
+
+/** Of runs `ids`, those whose launch names `caller` (run-caller.ts): what a compile may be told of a check's or an audit's
+ *  rows. A run whose launch can't be read is none of them. */
+async function sameCallerRuns(store: Pick<Store, "runs">, caller: string, ids: readonly string[]): Promise<Set<string>> {
+  const unique = [...new Set(ids)];
+  const callers = await Promise.all(unique.map((id) => store.runs.launch(id).then((one) => readLaunchBody(one?.body)?.caller, () => undefined)));
+  return new Set(unique.filter((_, at) => callers[at] === caller));
 }
 
 /** The tools a workflow draft may name: the revision's own, as its run's gate reads them with the server's settings
