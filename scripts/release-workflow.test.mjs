@@ -70,7 +70,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const fresh = step('Verify a fresh installation from the registry');
   assert.equal(fresh.run, 'node scripts/verify-published.mjs --package all', 'every package, the launcher at its exact version among them');
   assert.equal(fresh.env, undefined);
-  const { run } = step('Publish exact verified archives in dependency order');
+  const { run } = step('Publish exact verified archives, every package at once');
   assert.match(run, /\n\s*tag=next\n/, 'a held launcher goes out at next');
   assert.match(run, /\n\s*tag=latest\n/, 'any other package as latest');
   assert.equal(run.split('\n').filter(line => /^\s*(if !\s*)?npm publish\b/.test(line)).length, 1, 'one publish command, for every package');
