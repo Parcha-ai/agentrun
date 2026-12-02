@@ -4351,6 +4351,13 @@ const RUN_TOOL_KEYS: Json = {
 };
 
 const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
+  "Features/files": {
+    content: {
+      type: "boolean",
+      description: "Whether a ready upload's bytes are read at `GET /v2/files/{file_id}/content` with a server token (`AGENTRUN_TOKENS`), streamed, at most its `size_bytes` (the answer's Content-Length): the read a backend in front of this server makes of the files a run names before it admits the run. Not an operation of this document: a key made in the console is `403 forbidden` there, and a request in a workspace (`AgentRun-Workspace`) reads that workspace's files alone, another's and a pending one `404 not_found`. A server of an earlier build leaves this out and has no such address.",
+      "x-agentrun-serve": "filecontent/1",
+    },
+  },
   RunList: {
     scope: { enum: ["active", "review"], description: "Present only for a scoped factory list.", "x-agentrun-serve": "factory/1" },
     observed_at: { type: "string", format: "date-time", description: "When this scoped read began. Each run is a consistent snapshot; pages are not one frozen snapshot. Re-read from the first page to discover newer admissions.", "x-agentrun-serve": "factory/1" },

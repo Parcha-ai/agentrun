@@ -15,6 +15,7 @@ import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
 import { outOfScope, workspaceNow } from "./workspace-scope.js";
 import { INPUTS_DIR } from "./inputs-dir.js";
+import { Readable } from "node:stream";
 
 export { INPUTS_DIR };
 
@@ -32,6 +33,8 @@ export const MESSAGE_FILE = "message.md";
 export const UPLOADS_DIR = "files";
 const RECORD = "file.json";
 const BYTES = "bytes";
+/** The most of a file's bytes one read takes while its content is streamed (file-content.ts). */
+export const CONTENT_PIECE = 4 * 2 ** 20;
 /** Under the root: each started run's hold of its files until its claim copies them (Uploads.hold). A dot-name, never a
  *  file id (ID starts with a letter or digit), so the files' list and the sweep pass it by. */
 const HELD_DIR = ".held";
@@ -175,6 +178,21 @@ export class Uploads {
   /** The file `id`, or null when there is none. */
   async get(id: string): Promise<UploadedFile | null> {
     return fileSeen(await this.kept(id));
+  }
+
+  /** Ready file `file`'s bytes, streamed from its upload and never past its `size_bytes`; null when they are gone. Opened
+   *  here, before an answer starts. */
+  async content(file: UploadedFile): Promise<Readable | null> {
+    const handle = await open(join(this.root, file.file_id, BYTES), "r").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!handle) return null;
+    if (file.size_bytes === 0) {
+      await handle.close();
+      return Readable.from([]);
+    }
+    return handle.createReadStream({ start: 0, end: file.size_bytes - 1, highWaterMark: CONTENT_PIECE });
   }
 
   private async kept(id: string): Promise<FileRecord | null> {
@@ -442,6 +460,21 @@ export interface UploadStore {
   reserve(body: Json): Promise<FileUploadAnswer>;
   receive(id: string, body: AsyncIterable<Buffer>): Promise<UploadedFile>;
   readyFiles(ids: readonly unknown[]): Promise<UploadedFile[]>;
+  /** Ready file `file`'s bytes (file-content.ts): streamed, at most its `size_bytes`; null when they are gone. */
+  content(file: UploadedFile): Promise<Readable | null>;
+}
+
+/** The first `size` bytes `read` gives from offset 0, CONTENT_PIECE at a time, `first` (the read at 0) already made: a
+ *  read that gives none ends it early, and the answer's Content-Length then says it was cut. */
+export async function* piecesOf(first: Uint8Array, read: (offset: number, length: number) => Promise<Uint8Array>, size: number): AsyncGenerator<Uint8Array> {
+  let offset = 0;
+  let piece = first;
+  while (offset < size && piece.length) {
+    const kept = piece.subarray(0, size - offset);
+    yield kept;
+    offset += kept.length;
+    if (offset < size) piece = await read(offset, Math.min(CONTENT_PIECE, size - offset));
+  }
 }
 
 /** The answer to a reservation, and to a file sent in one call. `upload.expires_at` is advisory (UPLOAD_WINDOW_MS). */
