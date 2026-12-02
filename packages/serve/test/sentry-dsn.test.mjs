@@ -24,12 +24,15 @@ const { routeTag } = await import("../dist/sentry.js");
 const { runEnv } = await import("../dist/runner/main.js");
 const { traceIdOf } = await import("../dist/otel/tracer.js");
 const { SHARE_ID } = await import("../dist/share-host.js");
+const { cutOf } = await import("../dist/otel/tracer.js");
 
 const CHILD = fileURLToPath(new URL("./fixtures/sentry-crash-child.mjs", import.meta.url));
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 // A dummy key, joined apart so the source holds no DSN: never a project's.
 const KEY = ["dummy", "dsn", "key", "0000"].join("");
+/** A share's id as share-host.ts makes one (26 base32 letters): its URL is the capability. */
+const SHARE = "abcdefghijklmnopqrstuvwxyz";
 const OTEL_NAMES = ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME", "OTEL_SDK_DISABLED", "OTEL_LOGS_EXPORTER", "SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE"];
 
 /** A Sentry on loopback: every envelope's events, and every OTLP request by signal, as they arrive. */
@@ -69,7 +72,7 @@ const attrs = (list = []) => Object.fromEntries(list.map(({ key, value }) => [ke
 test("a DSN's OTLP endpoint and header: https://<key>@<host>/<project> is https://<host>/api/<project>/integration/otlp and x-sentry-auth=sentry sentry_key=<key>; a path before the project stays before /api; anything else is none", () => {
   assert.deepEqual(otlpOfDsn(`https://${KEY}@o1.ingest.us.sentry.invalid/42`), { endpoint: "https://o1.ingest.us.sentry.invalid/api/42/integration/otlp", headers: `x-sentry-auth=sentry sentry_key=${KEY}` });
   assert.deepEqual(otlpOfDsn(`http://${KEY}@127.0.0.1:9000/prefix/7`), { endpoint: "http://127.0.0.1:9000/prefix/api/7/integration/otlp", headers: `x-sentry-auth=sentry sentry_key=${KEY}` });
-  for (const bad of ["", "not a url", "https://o1.ingest.sentry.invalid/42", `https://${KEY}@o1.ingest.sentry.invalid/`, `https://${KEY}@o1.ingest.sentry.invalid/42?x=1`, `ftp://${KEY}@o1.ingest.sentry.invalid/42`, `https://${KEY}@o1.ingest.sentry.invalid/abc`]) {
+  for (const bad of ["", "not a url", "https://o1.ingest.sentry.invalid/42", `https://${KEY}@o1.ingest.sentry.invalid/`, `https://${KEY}@o1.ingest.sentry.invalid/42?x=1`, `ftp://${KEY}@o1.ingest.sentry.invalid/42`, `https://${KEY}@o1.ingest.sentry.invalid/abc`, "https://key%zz@o1.ingest.sentry.invalid/42"]) {
     assert.equal(otlpOfDsn(bad), undefined, bad);
   }
 });
@@ -115,7 +118,7 @@ test("a server with SENTRY_DSN alone: a fault it did not answer on purpose is on
         const inner = Reflect.get(target, key);
         if (key === "get")
           return (id, ...rest) =>
-            id === "run-boom" ? Promise.reject(new Error(`the store broke reading run-boom (${KEY})`))
+            id === "run-boom" ? Promise.reject(new Error(`the store broke reading run-boom (${KEY}) at /data/shares/${SHARE}.json`))
             : id === "run-late" ? Promise.reject(new StoreDeadline(5_000))
             : inner.call(target, id, ...rest);
         return typeof inner === "function" ? inner.bind(target) : inner;
@@ -160,9 +163,10 @@ test("a server with SENTRY_DSN alone: a fault it did not answer on purpose is on
   assert.equal(event.tags.method, "GET");
   assert.equal(event.tags.route, "/v2/runs/run-boom");
   assert.equal(event.exception.values[0].type, "Error");
-  assert.match(event.exception.values[0].value, /^the store broke reading run-boom \(\[redacted\]\)$/);
+  assert.match(event.exception.values[0].value, /^the store broke reading run-boom \(\[redacted\]\) at \/data\/shares\/<share>\.json$/);
   assert.ok(event.exception.values[0].stacktrace.frames.length > 0, "its stack is parsed");
   assert.ok(!JSON.stringify(sentry.requests.map(({ body }) => body)).includes(KEY), "no request body holds the DSN's key");
+  assert.ok(!JSON.stringify(sentry.events()).includes(SHARE), "no issue holds a share's id");
 
   const logs = await until(() => (sentry.otlp("logs").length ? sentry.otlp("logs") : undefined), "the log lines reached the DSN's OTLP logs endpoint", 20_000);
   assert.equal(logs[0].headers["x-sentry-auth"], `sentry sentry_key=${KEY}`);
@@ -332,4 +336,30 @@ test("SENTRY_DSN alone traces: the tracing a runner makes with no argument sends
   assert.equal(resource["deployment.environment.name"], "staging");
   const spans = body.resourceSpans.flatMap((each) => each.scopeSpans.flatMap((scope) => scope.spans));
   assert.ok(spans.some((span) => span.traceId === traceIdOf("run-dsn-1")), "the run's own trace");
+});
+
+test("a share's id is cut from every line a log record or an issue takes (cutOf), not only from a route tag", () => {
+  assert.match(SHARE, SHARE_ID);
+  const cut = cutOf({});
+  assert.equal(cut(`at=t event=request method=GET path=/r/${SHARE} status=200`), "at=t event=request method=GET path=/r/<share> status=200");
+  assert.equal(cut(`EACCES: permission denied, unlink '/data/shares/${SHARE}.json'`), "EACCES: permission denied, unlink '/data/shares/<share>.json'");
+  // Not a share's id: longer, shorter, or within a longer word.
+  for (const kept of [`${SHARE}a`, SHARE.slice(1), `x${SHARE}`, `${SHARE.toUpperCase()}`]) assert.equal(cut(kept), kept);
+});
+
+test("a stop's flush waits for an issue still being handed over: captured just before it, sent before the exit", { timeout: 60_000 }, async (t) => {
+  const sentry = await fakeSentry(t);
+  const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_") && !name.startsWith("SENTRY_")));
+  const child = fileURLToPath(new URL("./fixtures/sentry-flush-child.mjs", import.meta.url));
+  const out = await new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [child], { env: { ...base, SENTRY_DSN: sentry.dsn, OTEL_SDK_DISABLED: "true" }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    proc.stdout.on("data", (chunk) => (stdout += chunk));
+    proc.on("error", reject);
+    proc.on("close", (code) => resolve({ code, stdout }));
+  });
+  assert.equal(out.code, 0);
+  assert.match(out.stdout, /REPORT \{"captured":true,"flushed":true\}/);
+  assert.equal(sentry.events().length, 1, "the issue was sent before the process exited");
+  assert.equal(sentry.events()[0].tags.route, "/v2/runs/run-stop");
 });
