@@ -123,13 +123,14 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     const toolSpent = options.spentUsd ? options.spentUsd() : 0;
     // What the providers the host absorbs spent is not the run's to cap.
     const absorbedUsd = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0);
+    const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !absorbed(by)));
     const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
     const toolHeld = options.heldUsd ? options.heldUsd() : 0;
     const heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
     // On a run with allowances, what the step may draw: its provider's allowance (the one its charge names: a paid call's
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
     const allowances = options.allowances?.();
-    const room: AllowanceRoom | undefined = allowances?.length && spentUsd !== null && heldUsd !== null ? allowanceRoomOf(allowances, capUsd, provider, spentUsd, heldUsd, request.spentByUsd, flights) : undefined;
+    const room: AllowanceRoom | undefined = allowances?.length && spentUsd !== null && heldUsd !== null ? allowanceRoomOf(allowances, capUsd, provider, spentUsd, heldUsd, ownSpentBy, flights) : undefined;
     const within = room ? { room } : {};
     // A paid tool call (a web search's request, a monid call): held at its price, by the rule's tool judgement (main's
     // paidCall), its words naming it, beside the run's spend and holds.

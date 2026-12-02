@@ -602,6 +602,17 @@ const cliErrorAnswer = (harness: string, error: string, at: number) => ({
 });
 
 /** The turns a session's records booked (its runner.turn records), in order. */
+/** `records` less the requests a provider the server absorbs charged (prices.ts absorbedProviders) and their turns: what
+ *  the run's own cap counts, as the kernel cap's `absorbs` leaves them out of its figures. */
+export function withoutAbsorbed(records: readonly SessionRecord[], absorbed: ReadonlySet<string>): readonly SessionRecord[] {
+  const turns = new Set<unknown>();
+  for (const record of records) {
+    const data = (record.data ?? {}) as { turn?: unknown; charged_by?: unknown };
+    if (record.kind === RUNNER_RECORDS.request && typeof data.charged_by === "string" && absorbed.has(data.charged_by)) turns.add(data.turn);
+  }
+  return turns.size === 0 ? records : records.filter((record) => !((record.kind === RUNNER_RECORDS.request || record.kind === RUNNER_RECORDS.turn) && turns.has((record.data as { turn?: unknown } | undefined)?.turn)));
+}
+
 export function turnsOf(records: readonly SessionRecord[]): number[] {
   return records.filter((record) => record.kind === RUNNER_RECORDS.turn).map((record) => (record.data as { turn?: unknown }).turn).filter((turn): turn is number => typeof turn === "number");
 }
@@ -2258,20 +2269,21 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await besideNow();
           if (beside === null) return undefined;
           let others = beside;
+          const absorbed = absorbedProviders(process.env);
           for (const key of await sessions.keys()) {
             if (key === spec.session.key) continue;
-            const read = sessionSpendOf(await sessions.read(key));
+            const read = sessionSpendOf(withoutAbsorbed(await sessions.read(key), absorbed));
             const spent = settled ? read.chargedUsd : read.spentUsd;
             if (spent === null) return undefined;
             others += spent;
           }
           if (settled) {
-            const own = sessionSpendOf(await sessions.read(spec.session.key)).chargedUsd;
+            const own = sessionSpendOf(withoutAbsorbed(await sessions.read(spec.session.key), absorbed)).chargedUsd;
             return own === null ? undefined : overCapEnd(others + own, cap);
           }
           // Its model session read as the cap reads it (the kernel's overCapOf: a request cut by a crash at its hold plus its
           // bound, and that bound kept, so a possible cache miss pauses the run, never fails it).
-          return overCapOf(await sessions.read(spec.session.key), others, cap);
+          return overCapOf(withoutAbsorbed(await sessions.read(spec.session.key), absorbed), others, cap);
         };
         /** A paid call's pending pause as it lands, at the model's next request: said again with the run's spend as it is
          *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
@@ -2406,9 +2418,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await besideNow();
           if (beside === null) return null;
           let rest = beside;
+          const absorbed = absorbedProviders(process.env);
           for (const key of await sessions.keys()) {
-            if (key === spec.session.key || key === DECISION_SESSION || key === TOOL_SESSION) continue;
-            const spent = sessionSpendOf(await sessions.read(key)).spentUsd;
+            const records = await sessions.read(key);
+            if (key === DECISION_SESSION || key === TOOL_SESSION) {
+              // Their ledgers' spend is added beside this; what an absorbed provider charged there is not the cap's.
+              const all = sessionSpendOf(records).spentUsd;
+              const own = sessionSpendOf(withoutAbsorbed(records, absorbed)).spentUsd;
+              if (all === null || own === null) return null;
+              rest -= all - own;
+              continue;
+            }
+            if (key === spec.session.key) continue;
+            const spent = sessionSpendOf(withoutAbsorbed(records, absorbed)).spentUsd;
             if (spent === null) return null;
             rest += spent;
           }
