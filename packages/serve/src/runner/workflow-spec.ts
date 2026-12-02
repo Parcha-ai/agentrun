@@ -33,6 +33,7 @@ import { forModel } from "../result.js";
 import { WEB_FETCH_TOOL } from "../web-fetch.js";
 import { runGate } from "../tool-gate.js";
 import { callNodeAskText, deniedText, modelNodeAskText } from "../refusal-words.js";
+import { quotaCovers, quotaKeysOf, quotaNodeText } from "../tool-quotas.js";
 import { loadToolSettings, planeOf, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parallelExtractFee, parallelSearchFee, searchArgs } from "@parcha/agentrun-web";
@@ -188,6 +189,8 @@ interface Claimed {
    *  (claim-secrets.ts sendsNoModelKey): a held run, its model kept from running, is laid none. Its pinned model is not
    *  read: the nodes route by tier as the runner's (routeProviderOf), whatever model the launch pins. */
   readonly hold: RunLaunch["hold"];
+  /** The launch's tool quotas (run-launch.ts RunLaunch.toolQuotas): a node's call of a tool one covers is refused. */
+  readonly toolQuotas?: RunLaunch["toolQuotas"];
 }
 
 /** The newest raise's cap on the run's root, else none: the effective cap after takeRaises wrote this claim's raise, read
@@ -834,16 +837,21 @@ export const releaseCallHold = async (): Promise<void> => {
  *  gate's is (adapter-run-spec.ts storeSettings): with no good read before it every tool asks, so a call node is refused
  *  (the revision's own allow never stands alone over settings no read has seen); after one, the gate holds to that read
  *  marked unread (RunGate.serverSettings), so its denies still refuse. */
-type CallPolicy = (tool: string) => Promise<{ permission: "allow" | "ask" | "deny"; denyFrom: Parameters<typeof deniedText>[2] }>;
+/** `quota`: a tool quota of the run's covers the tool (tool-quotas.ts), which a workflow's node cannot keep (it counts no
+ *  call and waits for no person): the call is refused after a deny, in that quota's words (quotaNodeText). */
+type CallPolicy = (tool: string) => Promise<{ permission: "allow" | "ask" | "deny"; denyFrom: Parameters<typeof deniedText>[2]; quota?: NonNullable<RunLaunch["toolQuotas"]>[number] }>;
 function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Claimed): CallPolicy {
   // Nothing read yet: unread, so a policy asked before the first read fails closed too.
   let current: Awaited<ReturnType<typeof loadToolSettings>> = { settings: {}, problems: [], unreadable: true };
   // Only the permission is read here: a workflow never parks, so whether anyone can answer an ask plays no part. A
   // workflow runs on no harness's adapter, so no facts name its tools.
   const gate = runGate({ root: claimed.workRoot, work: claimed.workRoot, facts: undefined }, runId, claimed.revision as never, () => current, true);
+  const quotas = claimed.toolQuotas ?? [];
   return async (tool) => {
     current = await storeSettings(store);
-    return { permission: gate.policy(tool), denyFrom: gate.denyFrom(tool) };
+    const keys = quotas.length ? quotaKeysOf([tool, gate.askedAs(tool)]) : undefined;
+    const quota = keys && quotas.find((one) => quotaCovers(one, keys, undefined));
+    return { permission: gate.policy(tool), denyFrom: gate.denyFrom(tool), ...(quota ? { quota } : {}) };
   };
 }
 
@@ -894,8 +902,9 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
     // Its tool's permission now (main's app.ts:382-384): a deny set since the run started is refused in the gate's words,
     // and an ask too, since a call node cannot wait for an approval. Neither runs.
     try {
-      const { permission, denyFrom } = await policy(node.tool!);
+      const { permission, denyFrom, quota } = await policy(node.tool!);
       if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
+      if (quota) throw new Error(quotaNodeText(node.tool!, quota));
       if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
       const output = await effect(input, { signal, env, work: claimed.workRoot, complete: completeHeld, ...(ledger ? { ledger } : {}) });
       await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
@@ -1134,12 +1143,12 @@ type MemoApi = { memo(name: string, context: Context): Promise<unknown>; memo(na
 export function gatedNodeCall(name: string, policy: CallPolicy, execute: GatedExecute): GatedExecute {
   return async (args, api, context) => {
     const task = api as unknown as MemoApi;
-    const { permission, denyFrom } = await policy(name);
-    if (permission !== "allow") {
+    const { permission, denyFrom, quota } = await policy(name);
+    if (permission !== "allow" || quota) {
       // A call an earlier attempt of which this gate let through may have reached its host: whatever refuses it now, its
       // effect is not known, never "not run".
       const ran = (await task.memo(LET_THROUGH, context as unknown as Context)) === true ? "unknown" : "no";
-      return forModel(permission === "deny" ? deniedText(name, undefined, denyFrom, ran) : modelNodeAskText(name, ran), { isError: true });
+      return forModel(permission === "deny" ? deniedText(name, undefined, denyFrom, ran) : quota ? quotaNodeText(name, quota, ran) : modelNodeAskText(name, ran), { isError: true });
     }
     await task.memo(LET_THROUGH, true, context as unknown as Context);
     return execute(args, api, context);
@@ -1189,7 +1198,9 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const workRoot = typeof launch?.documents === "string" ? launch.documents : "/tmp";
   // The hold as every reader of a launch reads it (a hold whose refusal does not read is still a refusal).
   const read = readLaunchBody(launchRow.body);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
+  // Tool quotas that can't be read (the whole launch then unread) fail the claim: read as none, a node would call its tools unheld.
+  if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}) };
 }
 
 export { BACKGROUND_CONTEXT };

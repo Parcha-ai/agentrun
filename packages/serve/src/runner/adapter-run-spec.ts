@@ -34,6 +34,7 @@ import { launchAllowancesOf } from "../run-limits.js";
 import type { Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
+import { quotaBecause, quotaCovers, quotaKeysOf, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
 import { ASK_TOOL, askPerson, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
@@ -473,7 +474,7 @@ export type RunPermissions = {
   readonly filed: (tool: string, args: unknown) => string | undefined;
 };
 
-export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void> }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
+export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
   let current = await storeSettings(store);
   const approvers = await readApprovers(store.settings);
   // A Workspace's paths are in the run's folder: its folder named as a computer names it, for the gate's path checks.
@@ -530,6 +531,66 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
     asking.set(call.tool, turn.catch(() => undefined));
     return turn;
   };
+  // The run's tool quotas (tool-quotas.ts), kept after the settings' deny and before a tool's own ask. A call is covered by
+  // a quota when a settings key its tool is set by (its own name's, and the key the gate asks it as) is one of the quota's
+  // tools, an MCP tool a `writes` quota counts only where its pin does not mark it read-only. A quota's `most` counts the
+  // covered calls the run's journal shows run to a good end, in every agent conversation (ran, with a test of the names
+  // it records), and those this claim's gate let through with no result yet (quotaHeld, by quota); the call asked about is
+  // never counted against itself (a call run again is not counted twice). Every covered call is decided one at a time
+  // (quotaTurn): the count read and the slot taken with nothing between, so two calls at once for one last slot never
+  // both run. A slot is taken only for a call that runs now: an allow, or an ask a person has approved. A held call whose
+  // result is in the journal leaves quotaHeld: counted there, or its slot freed (an error, a refusal, a deny).
+  const quotas = options.quotas ?? [];
+  const quotaHeld = new Map<number, Set<string>>();
+  let quotaChain: Promise<unknown> = Promise.resolve();
+  const quotaTurn = <T>(work: () => Promise<T>): Promise<T> => {
+    const turn = quotaChain.then(work);
+    quotaChain = turn.catch(() => undefined);
+    return turn;
+  };
+  /** The quotas (by index) covering a call of `name` (a catalog name for an MCP tool) made with `args`. */
+  const coveringOf = (name: string, args?: unknown): number[] => {
+    if (!quotas.length) return [];
+    const keys = quotaKeysOf([name, gate.askedAs(name, args)]);
+    const effect = options.effectOf?.(name);
+    return quotas.flatMap((quota, i) => (quotaCovers(quota, keys, effect) ? [i] : []));
+  };
+  /** Whether quota `i` covers a call the journal records under `name` (a wire name for an MCP tool). */
+  const recordedUnder = (i: number) => (name: string): boolean => coveringOf(options.catalogOf?.(name) ?? name).includes(i);
+  /** How many covered calls quota `i` holds now, `own` (the call asked about) not among them. */
+  const quotaUsed = async (i: number, ran: Ran, own: string | undefined): Promise<number> => {
+    const calls = await ran(recordedUnder(i));
+    const held = quotaHeld.get(i);
+    for (const id of [...(held ?? [])]) if (calls.ran.has(id) || calls.ended.has(id)) held!.delete(id);
+    const others = (ids: Iterable<string>) => [...ids].filter((id) => id !== own).length;
+    return others(calls.ran) + calls.unnamed + others(held ?? []);
+  };
+  type Answer = Awaited<ReturnType<NonNullable<AdapterRunSpec["gate"]>>>;
+  const denies = (answer: Answer): boolean => answer === "deny" || (typeof answer === "object" && "deny" in answer);
+  /** A covered call's answer: past a quota's `most`, refused (never parked); else `rest` (the settings' and the tool's own
+   *  answer), put to a person when a quota asks (whatever the setting or the approvals say), its card saying why. */
+  const quotaDecide = (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], options: GateOptions, covering: readonly number[], rest: () => Promise<Answer>): Promise<Answer> => quotaTurn(async () => {
+    const asked = gate.askedAs(call.tool, call.args);
+    const ran = options.replayed ? "unknown" : "no";
+    const counting = covering.filter((i) => quotas[i]!.most !== undefined);
+    // A call no count reaches (a gate asked with no journal read) is never let through uncounted; a call run again after
+    // a crash was let through once already, and is not counted again.
+    if (counting.length && !options.ran && !options.replayed) return { deny: quotaUncountedText(asked, quotas[counting[0]!]!) };
+    const counted = options.ran ? counting : [];
+    for (const i of counted) {
+      const used = await quotaUsed(i, options.ran!, call.callId);
+      if (used >= quotas[i]!.most!) return { deny: quotaSpentText(asked, quotas[i]!, used, ran) };
+    }
+    const asking = covering.find((i) => quotas[i]!.ask === true);
+    const because = asking === undefined ? undefined : quotaBecause(quotas[asking]!);
+    if (because !== undefined && !approvers) return { deny: noApproverText(asked, ran, because) };
+    let answer = await rest();
+    if (denies(answer)) return answer;
+    if (because !== undefined) answer = typeof answer === "object" && "ask" in answer ? { ask: answer.ask, because: answer.because === undefined ? because : `${because}; ${answer.because}` } : { ask: {}, because };
+    const runsNow = answer === "allow" || (call.callId !== undefined && (await options.approved?.(call.callId)) === true);
+    if (call.callId && runsNow) for (const i of counted) quotaHeld.set(i, (quotaHeld.get(i) ?? new Set()).add(call.callId));
+    return answer;
+  });
   // The computer off, written to the run's journal once. A write that fails (a fenced claim, a journal error) never fails
   // the call, whose refusal stands: the claim's next refusal of the computer's tools writes it again.
   const sayOff = async (): Promise<void> => {
@@ -551,6 +612,14 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
     current = await storeSettings(store);
     const decision = await gate.decide(call.tool, call.args, options);
     await sayOff();
+    // A tool quota's call: a deny still refuses first, then the quota (quotaDecide), then the rest below.
+    const covering = coveringOf(call.tool, call.args);
+    if (!covering.length) return afterSettings(call, options, decision);
+    if (typeof decision === "object") return decision;
+    return quotaDecide(call, options, covering, () => afterSettings(call, options, decision));
+  };
+  /** A call's answer once its settings have decided (`decision`): the tool's own ask, then a learned workflow's actions. */
+  const afterSettings = async (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], options: GateOptions, decision: Awaited<ReturnType<typeof gate.decide>>) => {
     // A call its setting allows that its tool asks about itself (ToolEntry.asks: email_send past its cap, or to someone
     // outside the run's thread): put to a person with the tool's reason on its card, whatever the setting; where no one
     // can approve, refused in those words. No tool's name is read here: the reason is the tool's.
@@ -898,7 +967,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // are its entry's on the owner's table (factsOf): none for pi, nor for a module's harness on a runner of its own.
   const facts = factsOf(deps.env, revision.body.harness);
   // The run's computer off for the run (its first deny's, this claim's or an earlier one's) is on the run's journal.
-  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name) } : {}), facts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind) });
+  // The run's tool quotas are kept at its gate, which reads the journal's calls by their catalog names: the run's MCP and
+  // monid tools' (`catalog`, made below, before any call reaches the gate).
+  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name) } : {}), facts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind), ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}), catalogOf: (wire: string) => catalog?.catalogOf(wire) ?? mcp?.catalogOf(wire) });
   // A park lets a computer the gate turned off go rather than keep it (SpecHolds Held.computerOff).
   holds.hold({ computerOff: gate.computerOff });
 

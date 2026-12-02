@@ -15,6 +15,7 @@ import { HOLD_MINUTES } from "./computer-held.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
+import type { ToolQuota } from "./tool-quotas.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { ID, isObject, type Json } from "./validate.js";
@@ -114,6 +115,10 @@ export interface RunLaunch {
    *  running when it was created (a key, the harness, a price), which a held run's create does not refuse: its computer is
    *  the owner's to call, and its agent never starts, every start and message refused in these words. */
   readonly hold?: { readonly minutes: number; readonly refused?: HeldRefusal };
+  /** The run's tool quotas as its start gave them (RunCreate `tool_quotas`, tool-quotas.ts), which its gate keeps at
+   *  every call. Absent: none. Kept as `tool_quotas`; one kept that can't be read makes the whole launch unreadable, so
+   *  its claim fails rather than run its tools unheld. */
+  readonly toolQuotas?: readonly ToolQuota[];
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
@@ -255,6 +260,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.followUp ? { follow_up: true } : {}),
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
     ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}) } } : {}),
+    ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
   };
 }
 
@@ -304,6 +310,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const archilDisk = readDisk(stored.archil_disk);
   const hold = readHold(stored.hold);
   const limits = runLimitsOf(stored.limits);
+  const toolQuotas = readToolQuotas(stored.tool_quotas);
+  if (toolQuotas === null) return undefined;
   return {
     input: stored.input,
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -334,7 +342,26 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.follow_up === true ? { followUp: true } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
+    ...(toolQuotas?.length ? { toolQuotas } : {}),
   };
+}
+
+/** A launch's tool quotas as it keeps them (launchBody), else undefined (none kept), or null for ones that can't be read
+ *  (a corrupt row, another version's): read as none, the run would call its tools unheld. Checked for shape alone: their
+ *  start checked them whole (tool-quotas.ts toolQuotasIssues). */
+function readToolQuotas(value: unknown): readonly ToolQuota[] | null | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return null;
+  const quotas: ToolQuota[] = [];
+  for (const quota of value) {
+    if (!isObject(quota) || !Array.isArray(quota.tools) || quota.tools.length === 0 || !quota.tools.every((tool) => typeof tool === "string")) return null;
+    const most = quota.most;
+    if (most !== undefined && !(typeof most === "number" && Number.isInteger(most) && most >= 0)) return null;
+    if ((quota.writes !== undefined && typeof quota.writes !== "boolean") || (quota.ask !== undefined && typeof quota.ask !== "boolean") || (quota.reason !== undefined && typeof quota.reason !== "string")) return null;
+    if (most === undefined && quota.ask !== true) return null;
+    quotas.push({ tools: [...(quota.tools as string[])], ...(quota.writes === true ? { writes: true } : {}), ...(most !== undefined ? { most } : {}), ...(quota.ask === true ? { ask: true } : {}), ...(typeof quota.reason === "string" ? { reason: quota.reason } : {}) });
+  }
+  return quotas;
 }
 
 /** A launch's hold as it keeps it, else undefined (none kept). A minutes that isn't a number waits HOLD_MINUTES. A hold
