@@ -301,13 +301,13 @@ test("the contract's operations are as vendored; this server's own are added and
       continue;
     }
     if (op.operationId === "createRun") {
-      // How long a run create's key replays (its description, after the contract's), and replayonly/1: the create read as
-      // what its key holds, a header parameter after the contract's own.
-      assert.deepEqual(Object.keys(changes).sort(), ["description", "parameters"]);
-      assert.deepEqual([changes.description, changes.parameters], ["runorigin/1", "replayonly/1"]);
+      // How long a run create's key replays (its description, after the contract's), replayonly/1: the create read as
+      // what its key holds, a header parameter after the contract's own, and fetchgroup/1: the run's fetch group, after it.
+      assert.deepEqual(Object.keys(changes).sort(), ["AgentRun-Fetch-Group", "description", "parameters"]);
+      assert.deepEqual([changes.description, changes.parameters, changes["AgentRun-Fetch-Group"]], ["runorigin/1", "replayonly/1", "fetchgroup/1"]);
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       assert.deepEqual(op.parameters.slice(0, original.parameters.length), original.parameters, "the contract's parameters come first");
-      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"]]);
+      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"], ["AgentRun-Fetch-Group", "header", "fetchgroup/1"]]);
       const { description: _a, parameters: _p, ...same } = rest;
       const { description: _b, parameters: _q, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description and its added header");

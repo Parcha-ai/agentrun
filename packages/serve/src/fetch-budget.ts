@@ -1,6 +1,9 @@
 // web_fetch's budget of new pages from one host: how many reads one run, and one workspace's runs together, may send to
-// a destination host in a minute and in an hour. It bounds a fan-out shaped like a flood (a script or a wide map
-// fetching one host as fast as it can) and a crawl of one site, while sitting far above what a run reading the web does.
+// a destination host in a minute and in an hour. A run in no workspace whose start named a fetch group (fetch-group.ts)
+// is counted with that group's runs as a workspace's are, under the same name: a backend names there the tenant whose
+// run it starts on its own agent, and the tenant's runs and its workspace's share one budget. It bounds a fan-out shaped
+// like a flood (a script or a wide map fetching one host as fast as it can) and a crawl of one site, while sitting far
+// above what a run reading the web does.
 // Only a read that would be sent counts: a part of a page the run's pages hold sends nothing and is never counted (web's
 // Admit). Past a budget the read is refused unsent, and web_fetch answers a failed page whose words name the limit and
 // when it lifts; the run goes on, and other hosts are fetched as before.
@@ -8,8 +11,9 @@
 // The counts are this process's: the server's, for a run whose tools run in it; the runner's, for each run's own process,
 // which asks its runner (askBudgetsVia, run-child.ts) and is never told its workspace, so a run cannot name another.
 // Known limits: a runner in a process of its own counts its own runs alone, as its keyless holds are its own
-// (web-holds.ts); a host is its whole hostname, so a site's subdomains are counted apart; a run in no workspace is held
-// to its own budget alone; and the counters held are bounded (FETCH_COUNTERS_HELD), the least recently used going first.
+// (web-holds.ts); a host is its whole hostname, so a site's subdomains are counted apart; a run in no workspace and no
+// fetch group is held to its own budget alone; and the counters held are bounded (FETCH_COUNTERS_HELD), the least
+// recently used going first.
 // What it refuses is logged, `web_fetch_budget`, with ids and figures only: never the host or the URL asked.
 import { logLine } from "./print.js";
 
@@ -39,7 +43,8 @@ const MINUTES = 60;
  *  or under a budget's `minute`, so 16 bits hold it. */
 type Counter = { last: number; counts: Uint16Array; refusing: number };
 
-/** Who a read is counted for: its run, and the run's workspace where it has one. */
+/** Who a read is counted for: its run, and the run's workspace (else its fetch group, under the same counters) where it
+ *  has one. */
 export type FetchScope = { run: string; workspace?: string };
 /** The budgets a process keeps: `admit` counts a read of `host` for `scope` and answers undefined, or refuses it in words
  *  that name the limit and when it lifts, counting nothing. */
@@ -162,9 +167,9 @@ export function askBudgetsVia(ask: (host: string) => Promise<unknown>): void {
 export const admitFetchOf = (run: string) => (host: string): Promise<string | undefined> => asker(host, run);
 
 /** A runner's answer to its run's process asking for `host` (run-child-host.ts "fetchBudget"): counted for the claim's
- *  run, `runId`, and its workspace, read once from the store by the runner (`workspace`); a run in none is held to its
- *  own budget alone. A host that is not a hostname's length of text, or a workspace that could not be read, throws, and
- *  the read is refused. */
+ *  run, `runId`, and its workspace, else its fetch group, read once from the store by the runner (`workspace`,
+ *  Runs.fetchScope); a run in neither is held to its own budget alone. A host that is not a hostname's length of text,
+ *  or a workspace that could not be read, throws, and the read is refused. */
 export function runnerAdmit(runId: string, workspace: () => Promise<string | null | undefined>): (host: unknown) => Promise<string | undefined> {
   let read: Promise<string | null | undefined> | undefined;
   return async (host) => {

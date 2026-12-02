@@ -4391,10 +4391,24 @@ caches what `GET /capabilities` said can then check each answer instead of trust
 request in its workspace (an earlier build reached during a rollback or a mixed-version deploy), so the proxy drops it
 and asks the instance again.
 
+`web_fetch` counts the new pages a run reads from one host, for the run and for its workspace's runs together. A backend
+that starts its tenants' runs on agents of no workspace (its own, shared by every tenant) names the tenant in the
+`AgentRun-Fetch-Group` header on the run's start (`POST /agents/{agent_id}/runs` or `POST /runs`), in a workspace's
+form: the run's reads are then counted with the group's other runs, and with the runs of the workspace of that name,
+under the one budget a workspace's runs share. The group scopes nothing: the run is in no workspace for it, and is read,
+listed and served as a run started without it. The header is taken on any server, only on a run's start that a server
+token opened and that names no workspace (a workspace's runs are counted under the workspace); anywhere else, or
+malformed, it is `400 bad_request` before the request is served, so a token in `AGENTRUN_WORKSPACE_TOKENS` cannot send
+it. The run keeps it (`runs.fetch_group`, on Postgres migration 0037, which only adds a column). It is not part of an
+`Idempotency-Key`'s request: a replay answers the first run, whatever group it names. `features.fetch_budget` in
+`GET /capabilities` names the header and says `groups: true`; a server of an earlier build ignores the header and counts
+the run alone, so a backend sends it only where the capability says so. Only a run in a process of its own is counted
+with its group or workspace, by its runner (a run whose tools run in the server's own process is held to its own budget).
+
 `agentrun-serve workspace-backfill FILE [--apply]` puts agents made before the backend sent the header in a workspace:
 FILE is `{"<agent id>": "<workspace>"}`. It sets an agent with none, refuses one in another workspace and keeps it, and
 without `--apply` writes nothing and prints what it would do. On SQLite it adds the workspace columns first when a server
-of this build has not yet opened the store. A store behind this build (on Postgres, below migration 0036) is refused with
+of this build has not yet opened the store. A store behind this build (on Postgres, below migration 0037) is refused with
 exit 2 and never migrated: start a server of this build once, then run it again.
 
 Known limits:

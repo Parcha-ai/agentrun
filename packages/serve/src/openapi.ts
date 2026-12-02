@@ -131,6 +131,14 @@ const LABEL_PARAMETER: Json = {
   "x-agentrun-serve": "runlabels/1",
 };
 
+/** fetchgroup/1: a run start's fetch group (fetch-group.ts), which its web_fetch reads are counted under with other runs'. */
+const FETCH_GROUP_PARAMETER: Json = {
+  name: "AgentRun-Fetch-Group", in: "header", required: false,
+  description: "The run's fetch group: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, which its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together (`capabilities.features.fetch_budget`): a backend that starts its tenants' runs on agents of no workspace names the tenant, and the same name as the tenant's workspace (`AgentRun-Workspace`) counts those runs with the workspace's. It scopes nothing: the run is read, listed and steered as one without it, and is in no workspace for it. Taken only from a server token (`AGENTRUN_TOKENS`) and only on a start that names no workspace (a workspace's runs are counted under the workspace): otherwise, or malformed, `400 bad_request` and nothing starts. It is not part of the `Idempotency-Key`'s body: a replay under the key answers the run the first create made, in the group that create named. A server without `capabilities.features.fetch_budget` ignores the header.",
+  schema: { type: "string", pattern: "^[A-Za-z0-9:._-]{1,128}$" },
+  "x-agentrun-serve": "fetchgroup/1",
+};
+
 /** replayonly/1: a run create sent as a read of the answer its Idempotency-Key holds. */
 const REPLAY_ONLY_PARAMETER: Json = {
   name: "AgentRun-Replay-Only", in: "header", required: false,
@@ -2625,7 +2633,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "createInlineRun", tags: ["runs"], summary: "Start a run of an agent another system owns, given inline",
       description: "Starts a run as POST /agents/{agent_id}/runs does, with that route's run fields, checks and answer, of an agent given inline: `definition` (with `skills` and `note`) as POST /agents takes one and checked as it checks one, in its words, and `external`, the agent's reference in the system that owns it. The agent here is one per `external` source, kind and id, made by its first run; its revision is one per `external.version`, made by that version's first run and made current then, which also brings the agent's name and description up to it. A later run of a version reuses its revision and changes nothing. A version's definition never changes here: another definition under a version already run is `409 external_body_conflict`, nothing written, and the source publishes a new version. Two first runs at once make one agent and one revision. The agent is read-only here (its edits, current revision and archive are `403 forbidden`); it is read, run, learns and is triggered as any agent. `revision` is not taken: the run runs its version's. The run reads, on every read route, as a run of an agent made with POST /agents.",
-      parameters: [ref("parameters/IdempotencyKey"), REPLAY_ONLY_PARAMETER],
+      parameters: [ref("parameters/IdempotencyKey"), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER],
       requestBody: { required: true, content: { "application/json": { schema: ref("schemas/RunCreateInline") } } },
       responses: {
         "202": { description: "The run, accepted, as POST /agents/{agent_id}/runs answers it. Follow it on its timeline. With `AgentRun-Replay-Only: true`, the run the key holds.", headers: { Location: ref("headers/Location"), "Idempotent-Replayed": ref("headers/IdempotentReplayed") }, content: { "application/json": { schema: ref("schemas/Run") } } },
@@ -5042,6 +5050,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Workspaces: how a backend in front of this server keeps each of its tenants to its own rows.",
       "x-agentrun-serve": "workspaces/1",
     },
+    fetch_budget: {
+      type: "object", additionalProperties: false, required: ["header", "groups"],
+      properties: {
+        header: { const: "AgentRun-Fetch-Group", description: "The request header a run's start names its fetch group in." },
+        groups: { const: true, description: "Whether a run's start takes a fetch group (`header`) from a server token: an opaque name its `web_fetch` reads are counted under with every other run that names it, per host, as a workspace's runs are counted together, and under the same counter as the workspace of that name. A run in a workspace is counted under the workspace. A server of an earlier build leaves this feature out and ignores the header: its runs in no workspace are each counted alone." },
+      },
+      description: "web_fetch's budget of new pages from one host, a run's and a workspace's (or fetch group's) runs' together: how a backend that starts its tenants' runs on agents of no workspace has each tenant's runs share one.",
+      "x-agentrun-serve": "fetchgroup/1",
+    },
     api_keys: {
       type: "object", additionalProperties: false, required: ["routes", "limit", "at_rest"],
       properties: { routes: { type: "boolean", description: "Whether this server serves the keys' routes: false on an API-only server, which has no owner to make one and takes no key." }, limit: { type: "integer", minimum: 1, description: "The most keys the server keeps at once." }, at_rest: { const: "hashed" } },
@@ -5457,9 +5474,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // A run create's key is kept with its run in the agent store (its origin), so it replays that run past the key's day.
   const createRun = (doc.paths["/agents/{agent_id}/runs"] as Json).post as Json;
   createRun.description = `${String(createRun.description).trimEnd()}\nHere a create's \`Idempotency-Key\` is also kept with the run it started, written in the agent store with the run itself: the same key and body replays that run, as it reads now, for as long as the run exists (after any restart, and past \`limits.idempotency_ttl_s\`, which bounds the other creates' keys); another body under the key is \`409 idempotency_mismatch\`.\n`;
-  // replayonly/1: the create read as what its key holds, with `AgentRun-Replay-Only: true` (its 404 is the contract's own).
-  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER];
-  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1" };
+  // replayonly/1: the create read as what its key holds, with `AgentRun-Replay-Only: true` (its 404 is the contract's own);
+  // fetchgroup/1: the run's fetch group, a header after it.
+  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER, FETCH_GROUP_PARAMETER];
+  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1", "AgentRun-Fetch-Group": "fetchgroup/1" };
   changed.push("POST /agents/{agent_id}/runs");
   // models/2: capabilities' `models.source` takes on the values this server answers with that the contract's enum (managed,
   // chatgpt, env, faux) lacks, `gateway` and `providers`. A client that validates against the contract's enum refuses them,

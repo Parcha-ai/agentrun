@@ -1173,9 +1173,11 @@ export interface Runs {
    *  started with the run in the same transaction, its trigger's last run and failure streak as a started firing's
    *  are, only while it has no run and is still due or sent with a start_by: any other (released, failed, settled) is
    *  refused (FiringMoved), and nothing is written. `workspace`: the run's own, written only when given. The server's
-   *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it. */
+   *  start gives none: a run is its agent's workspace's (Runs.workspace), never the request's that started it.
+   *  `fetchGroup`: the name its start's AgentRun-Fetch-Group header gave (fetch-group.ts), written only when given, which
+   *  its web_fetch reads are counted under with other runs' (Runs.fetchScope); it scopes nothing. */
   create(run:{ id: string; agentId: string; revisionId: string; origin?: RunOrigin; labels?: RunLabels;
-    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string }, launch?: RunLaunchInput): Promise<RunRow>;
+    expectedCurrent?: string | null; settingsGuards?: readonly SettingsGuard[]; startedAt?: number; firing?: { triggerId: string; key: string }; workspace?: string; fetchGroup?: string }, launch?: RunLaunchInput): Promise<RunRow>;
   /** A run whose agent is given inline and mapped to a source system by `agent.ref` and `revision.version`. In one
    *  transaction: the agent (one per `ref`, written on its first run, its name and description brought up to the version
    *  whose first use this is) and the revision (one per `version`, made current on its first use) are written or read, then
@@ -1185,13 +1187,17 @@ export interface Runs {
   createInline(input: {
     agent: { id: string; name: string; description?: string | null; ref: string };
     revision: { id: string; version: string; kind: string; body: unknown; skills?: unknown; note?: string; mcpPin?: unknown; monidPin?: MonidPinBody };
-    run: { id: string; origin?: RunOrigin; labels?: RunLabels };
+    run: { id: string; origin?: RunOrigin; labels?: RunLabels; fetchGroup?: string };
     launch: RunLaunchInput;
   }): Promise<RunRow>;
   get(id: string): Promise<RunRow | undefined>;
   /** The run's workspace: its own, else its agent's (null: neither has one), or undefined when there is no such run. A run
    *  started unscoped of an agent in a workspace is in that workspace. */
   workspace(id: string): Promise<string | null | undefined>;
+  /** The name the run's web_fetch reads are counted under with other runs' (fetch-budget.ts): its workspace
+   *  (Runs.workspace), else the fetch group its start named (create's `fetchGroup`); null for neither, or undefined when
+   *  there is no such run. A runner reads it at each claim. */
+  fetchScope(id: string): Promise<string | null | undefined>;
   /** The run's launch row (the runner reads it at its claim; the server for views). StoreLaunchMissing when the run has
    *  none (it was not started with one), never a default. */
   launch(runId: string): Promise<RunLaunchRow>;
