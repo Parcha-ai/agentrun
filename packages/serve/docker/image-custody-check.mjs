@@ -1,7 +1,7 @@
 // image-custody.sh's check, run inside the container (`docker exec -i ... node --input-type=module -`), as the server's
 // user: one agent on the faux model (image-custody-faux.mjs), its revision on an OpenAI model and granted web_search, then
-//   - a run that reports what its process holds (Parallel's key alone, its web_search's: the faux model sends no key, so
-//     no model provider's) and reaches, and the status the helper left it (its uid, its groups, its
+//   - a run that reports what its process holds (Firecrawl's and Parallel's keys alone, its web_search's auto chain's: the
+//     faux model sends no key, so no model provider's) and reaches, and the status the helper left it (its uid, its groups, its
 //     capabilities, no_new_privs);
 //   - two live runs at once: one holding its turn (the beacon: a file in its folder, a program in a session of its own),
 //     the other reaching for it (its folder, its file, its process's environment, memory and descriptors, and a socket of
@@ -103,10 +103,10 @@ const report = await finished(run);
 const held = Object.entries(report.handed).filter(([, has]) => has).map(([name]) => name);
 console.log(`REPORT handed=${held.join(",")} inEnv=${report.inEnv.join(",")}`);
 console.log(`REPORT dataOwner=${report.dataOwner} run=${JSON.stringify(report.run)} child=${JSON.stringify(report.child)}`);
-if (!held.includes("PARALLEL_API_KEY")) fail("the run's process was not handed the key of the tool it is given (Parallel's, for web_search)");
+if (!held.includes("PARALLEL_API_KEY") || !held.includes("FIRECRAWL_API_KEY")) fail("the run's process was not handed the keys of the tool it is given (Firecrawl's and Parallel's, for web_search's auto chain)");
 const modelKeys = held.filter((name) => MODEL_KEYS.includes(name));
 if (modelKeys.length) fail(`the run's process was handed ${modelKeys.join(", ")}: a faux run's model sends no key`);
-if (held.join() !== "PARALLEL_API_KEY") fail(`the run's process was handed ${held.join(", ")}, not its tool's key alone`);
+if (held.toSorted().join() !== "FIRECRAWL_API_KEY,PARALLEL_API_KEY") fail(`the run's process was handed ${held.join(", ")}, not its tool's keys alone`);
 if (report.inEnv.length) fail(`the run's process has ${report.inEnv.join(", ")} in its environment`);
 for (const [who, seen] of [["the run's process", report.run], ["a program the run starts", report.child]]) {
   if (seen.error) {
