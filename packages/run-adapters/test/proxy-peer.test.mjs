@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createConnection, createServer } from 'node:net';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -324,10 +324,58 @@ test("a socket the pinned process shares with its forked child is refused: every
   assert.equal(await status(harness), '403', 'the pinned process asks, but its child holds the socket too');
   assert.equal(sent.length, 0);
   assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
+  // A pin's own child may be between fork and exec, so the check looked again, every time it may, before it refused.
+  assert.equal(peerLines()[0][1].rescans, 10);
+});
+
+/** What `pid` runs: a child forked and not yet exec'd runs its parent's program. */
+const exeOf = (pid) => { try { return readlinkSync(`/proc/${pid}/exe`); } catch { return undefined; } };
+
+test("a socket the pinned process's child holds only between fork and exec (a CLI starting a tool) is admitted once the child has exec'd: the check looks again", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  // The request goes while the child still holds the copy it forked with; it lets go 600 ms later, as it execs.
+  const child = Number((await harness.run('spawn 600')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  assert.equal(await status(harness), '200', "the pinned process asks; its child held the socket only until exec");
+  assert.equal(sent.length, 1);
+  assert.deepEqual(peerLines(), []);
+});
+
+test("the check admits a socket the pin's child holds between fork and exec only after looking again: the wait is what admits it", { skip: skipPy }, async (t) => {
+  const server = await serverFor(t);
+  const harness = await connected(t, server.port);
+  const { inode, ends } = await server.next(1);
+  const child = Number((await harness.run('spawn 600')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  assert.equal(exeOf(child), exeOf(harness.pid), 'the child has not exec\'d yet when the check starts');
+  const verdict = await peerOf({ socket: inode, ...ends }, [await pinned(harness.pid)], uid);
+  assert.deepEqual([verdict.ok, verdict.step], [true, 'pinned'], JSON.stringify(verdict));
+  assert.ok(verdict.rescans > 0, `the check looked again (rescans: ${verdict.rescans})`);
+  assert.notEqual(exeOf(child), exeOf(harness.pid), 'the child had exec\'d by the time it was admitted');
+});
+
+test("a socket the pinned process's child keeps across exec is refused at the first look, though the child lets go of it later: only a child that has not exec'd is waited for", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  // The child execs into another program at once, keeps the socket, and lets go of it 400 ms later, inside the wait.
+  const child = Number((await harness.run('exec-keep 400')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  const parent = exeOf(harness.pid);
+  for (let i = 0; i < 200 && exeOf(child) === parent; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.notEqual(exeOf(child), parent, 'the child has exec\'d before the request goes');
+  assert.equal(await status(harness), '403', "the pinned process asks while its exec'd child holds the socket");
+  assert.equal(sent.length, 0);
+  assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
+  assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
 });
 
 test("a socket the pinned process hands to another process (SCM_RIGHTS) is refused from it", { skip: skipPy }, async (t) => {
-  const { p, port, sent } = await proxyFor(t);
+  const { p, port, sent, peerLines } = await proxyFor(t);
   const harness = proc(t);
   p.admitProcess(harness.pid);
   await harness.run(`connect ${port}`);
@@ -339,6 +387,8 @@ test("a socket the pinned process hands to another process (SCM_RIGHTS) is refus
   assert.equal(await gave, 'GAVE');
   assert.equal(await status(outsider), '403');
   assert.equal(sent.length, 0);
+  // The outsider is no pin's child: refused at the first look, with no wait.
+  assert.equal(peerLines()[0][1].rescans, undefined);
 });
 
 test("a connection whose client reset it, and whose ends a pinned process then took, is not the pinned process's: the match is on the proxy's own socket", { skip: skipPy }, async (t) => {

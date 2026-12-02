@@ -35,6 +35,8 @@ const SEAL_KEY = Buffer.alloc(32, 7);
 const TOKEN = `not-a-secret-${"mode2-mcp-evidence-bearer"}`;
 const WAIT = { name: "wait_for_jobs", description: "Wait for fal jobs.", inputSchema: { type: "object", properties: {} } };
 const GRANTS = ["mcp:fal/wait_for_jobs"];
+/** Set to allow: a run's own process calls it with no person asked, and its runner holds each call to its setting. */
+const ALLOWED = Object.fromEntries(GRANTS.map((name) => [name, { permission: "allow" }]));
 const PIN = (url) => ({ fal: { url, tools: [WAIT], meter: "fal" } });
 const ID = "01a1fb43-5e6f-7a8b-9c0d-1e2f3a4b5c6d";
 const RESULT = { audio: { url: "https://v3.fal.media/files/voice.mp3", content_type: "audio/mpeg" }, timestamps: [{ text: "Hi ", start: 0.1, end: 0.4 }] };
@@ -134,7 +136,7 @@ test("Mode 2, a run's own process (its runner's MCP, heldFor), its computer moun
   const disk = new FakeArchilDisk();
   const run = await mode2Run(t, { disk, mcp: MCP(fake, register) });
   strayFolder(run.data, AGENT, RUN);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write", ...GRANTS], computer: { kind: "sandbox", provider: "e2b" } }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: ["read", "write", ...GRANTS], computer: { kind: "sandbox", provider: "e2b" }, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   const reads = { claim: { runId: RUN, epoch: 1 }, run: { agentId: AGENT, revisionId: "rev-1", signInHanded: null }, launch: { input: { content: "Do the thing." } }, revision, claimed: {} };
   const side = host.heldFor(run.deps, reads, heldRedactor((text) => text), () => {});
   t.after(() => side.release());
@@ -158,7 +160,7 @@ test("Mode 2, a run's own process (its runner's MCP, heldFor), no computer: the 
   await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   await register(store);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
   const disk = new FakeArchilDisk();
@@ -181,7 +183,7 @@ test("Mode 1, a run's own process (its runner's MCP, heldFor): the MCP files in 
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "mode1-mcp-evidence-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   await register(store);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
   const deps = { store, sealKey: SEAL_KEY, env: {}, data, mcpLoopback: true };
@@ -213,7 +215,7 @@ test("Mode 2, a run's own process, no computer: its MCP opens the run's disk Wor
   await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   await register(store);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
   const key = runKey("agent-own", "run-own");
@@ -260,7 +262,7 @@ async function ownMode2(t, answers) {
   await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
   await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
   await register(store);
-  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS }, mcpPin: PIN(fake.url) };
+  const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: ALLOWED }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });
   strayFolder(data, "agent-own", "run-own");

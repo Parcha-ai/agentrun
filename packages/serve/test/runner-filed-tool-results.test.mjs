@@ -31,7 +31,8 @@ const LIST = { name: "list_transactions", description: "List balance transaction
 const GRANTS = ["mcp:stripe/list_transactions"];
 const PIN = (url) => ({ stripe: { url, tools: [LIST] } });
 const PAGE = JSON.stringify({ data: [{ id: "txn_1", description: "Track Day Pass for Marisol Quintero" }, { id: "txn_2", description: "Refund to Marisol Quintero" }], has_more: false });
-const SETTINGS = { "mcp:stripe/list_transactions": { file: { folder: "stripe", show: ["has_more", "data.-1.id"] } } };
+// Set to allow: a run's own process calls it with no person asked, and its runner holds the call to the setting.
+const SETTINGS = { "mcp:stripe/list_transactions": { permission: "allow", file: { folder: "stripe", show: ["has_more", "data.-1.id"] } } };
 const SUMMARY = /^list_transactions answered \d+ bytes, filed whole at stripe\/(list_transactions-[^ ]+\.json) for the skill's code; its values are not shown here \(the agent's setting files this tool's answers\); only these are:\n\{"has_more": false, "data\.-1\.id": "txn_2"\}\nShape: \{"data": \[2 objects\], "has_more": boolean\}$/;
 
 async function fakeStripe(t) {
@@ -155,7 +156,7 @@ test("a revision whose stored file setting no longer reads (a folder of ../x): t
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "mode1-unreadable-file-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   await register(store);
-  const broken = { "mcp:stripe/list_transactions": { file: { folder: "../x", show: ["has_more"] } } };
+  const broken = { "mcp:stripe/list_transactions": { permission: "allow", file: { folder: "../x", show: ["has_more"] } } };
   const revision = { kind: "agentic", body: { instructions: "Answer.", tools: GRANTS, toolSettings: broken }, mcpPin: PIN(fake.url) };
   await store.agents.create({ id: "agent-own", name: "Own" }, { id: "rev-own", ...revision });
   await store.runs.create({ id: "run-own", agentId: "agent-own", revisionId: "rev-own" });

@@ -8,7 +8,7 @@ import { readdirSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { constants, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
+import { advisoryReport, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
 import { MACHINE_PATH } from './machine-path.mjs';
 import { publishedTextChecker } from './published-text.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
@@ -563,10 +563,25 @@ console.log(JSON.stringify({ loaded: loaded.filter(url => !url.startsWith('node:
   const auditedVersions = Object.fromEntries(Object.values(audit.vulnerabilities ?? {}).flatMap(entry => entry.nodes ?? [])
     .map(node => [node, consumerLock.packages[node]?.version]));
   const { accepted, blocking } = auditBlockers(audit, Date.now(), undefined, auditedVersions);
-  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, installed: auditedVersions, exitCode: auditRun.exitCode };
-  assert.equal(accepted.length + blocking.length, audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical, 'npm audit counts high or critical advisories it does not list; see .release/npm-audit.json');
-  assert.deepEqual(blocking, [], ['Production dependencies have high or critical advisories; see .release/npm-audit.json', ...expiredExceptions(audit, Date.now(), undefined, auditedVersions)].join(' '));
-  receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
+  // AGENTRUN_AUDIT=report (the caller's choice: ci.yml for a change that leaves the dependencies alone, the release, the
+  // nightly audit) reports what the audit finds and fails on none of it; anything else blocks on a high or critical
+  // advisory no exception accepts. Either way the advisories are written to .release/audit-advisories.md.
+  const reportOnly = process.env.AGENTRUN_AUDIT === 'report';
+  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed: auditedVersions, exitCode: auditRun.exitCode, mode: reportOnly ? 'report' : 'block' };
+  await writeFile(join(receiptDir, 'audit-advisories.md'), advisoryReport(audit, accepted, blocking));
+  const unlisted = accepted.length + blocking.length !== audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical;
+  const problems = [
+    ...(unlisted ? ['npm audit counts high or critical advisories it does not list; see .release/npm-audit.json'] : []),
+    ...(blocking.length ? ['Production dependencies have high or critical advisories; see .release/npm-audit.json', ...expiredExceptions(audit, Date.now(), undefined, auditedVersions)] : []),
+  ];
+  if (reportOnly) {
+    for (const problem of problems) console.log(`::warning::${problem} (AGENTRUN_AUDIT=report: reported, not blocking)`);
+    receipt.checks.push(problems.length ? `Production dependency audit, report only: ${blocking.length} high or critical package(s) not accepted (${blocking.map(entry => entry.package).join(', ') || 'none'}); see .release/audit-advisories.md.` : 'Production dependency audit, report only: no high or critical advisory beyond the accepted exceptions.');
+  } else {
+    assert.ok(!unlisted, problems[0]);
+    assert.deepEqual(blocking, [], problems.join(' '));
+    receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
+  }
   await writeFile(join(consumer, 'consumer.ts'), `import { runWorkflow, desugarWorkflow, defineWorkflow, runTypedWorkflow, type Workflow, type WorkflowDeps, type Predicate, type CallPredicate } from '@parcha/agentrun-dsl';
 import { z } from 'zod';
 import { createJevRunner, type JevOptions } from '@parcha/agentrun-jev';

@@ -8,7 +8,7 @@
 import { o200kModel, o200kTokens, type ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, requestFigures } from "@parcha/agentrun-kernel/kernel/cap";
 import { harnessOf } from "./harness-table.js";
-import { thinkingLevel } from "./model.js";
+import { hostModel, thinkingLevel } from "./model.js";
 import { capBelowWarning, stepAndAnswerFor } from "./wrap-up.js";
 
 /** What the warning reads of an agent's definition: its model, its thinking level, its instructions. */
@@ -34,7 +34,9 @@ async function firstRequestOf(env: NodeJS.ProcessEnv, harness: string, revision:
   const { routeOf } = await import("./runner/model-route.js");
   const { capModelOf, PI_WIRES } = await import("./runner/adapter-run-spec.js");
   const { PI_BASE_INPUT_TOKENS, piReasoningOf, policyFor } = await import("./runner/adapters/pi.js");
-  const route = await routeOf(revision.model, env, "default", PI_WIRES);
+  // A revision naming no model runs on its harness's own default (AGENT_MODEL_PI for pi), never the host's: routeOf
+  // chooses with no harness named, so the id is resolved here first. A price goes with its id (model.ts harnessPrice).
+  const route = await routeOf(revision.model ?? hostModel(env, "default", harness), env, "default", PI_WIRES);
   return { capModel: capModelOf(route), policy: await policyFor(route.provider, route.model, []), reasoning: await piReasoningOf(route, level), baseTokens: PI_BASE_INPUT_TOKENS };
 }
 

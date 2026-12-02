@@ -32,10 +32,11 @@ test("a monid answer longer than one channel message reaches the run's process w
   await store.runs.create({ id: "run-h", agentId: "agent-h", revisionId: "rev-h" }, { body: launchBody({ input: { content: "Read." }, title: "Read", place: { mode: "runner" } }) });
   const claim = await store.claim("run-h", "runner-1", { leaseMs: 60_000 });
   const claimed = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, MONID_API_KEY: KEY };
-  const reads = { claim, run: { agentId: "agent-h", revisionId: "rev-h", signInHanded: null }, launch: { input: { content: "Read." } }, revision: { kind: "agentic", body: { tools: [HUGE] } }, claimed };
+  const reads = { claim, run: { agentId: "agent-h", revisionId: "rev-h", signInHanded: null }, launch: { input: { content: "Read." } }, revision: { kind: "agentic", body: { tools: [HUGE], toolSettings: { [HUGE]: { permission: "allow" } } } }, claimed };
   const side = heldFor({ store, sealKey: Buffer.alloc(32, 9), env: {}, data: "/nonexistent-data" }, reads, heldRedactor((text) => text), () => {});
   const [runnerEnd, childEnd] = duplexPair();
-  const runner = runChannel(runnerEnd, () => {}, undefined, { maxFrame: FRAME });
+  // As the runner wires it: the booking the process carries is used behind the runner's own ledger of the claim.
+  const runner = runChannel(runnerEnd, () => {}, undefined, { maxFrame: FRAME, ledger: side.ledger });
   const child = new Channel(childEnd, { context: carriedLedger, maxFrame: FRAME });
   runner.expose("held", (method, args) => side.held[method](...args));
   t.after(() => (runner.close(), child.close()));

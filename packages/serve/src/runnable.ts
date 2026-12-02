@@ -349,7 +349,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     const onTier = (tier: Tier) => nodes.filter((node) => (modelNode(node) && tierOf(node.tier) === tier)
       || (node.node === "call" && node.tool === "llm" && tierOf((node.args as { tier?: unknown } | undefined)?.tier) === tier)).map((node) => String(node.label));
     const unpriced = new Map<string, string[]>();
-    for (const tier of tiers) for (const id of await unpricedModels(env, undefined, [tier], harness)) unpriced.set(id, [...new Set([...(unpriced.get(id) ?? []), ...onTier(tier)])]);
+    for (const tier of tiers) for (const id of await unpricedModels(env, undefined, [tier])) unpriced.set(id, [...new Set([...(unpriced.get(id) ?? []), ...onTier(tier)])]);
     for (const [id, labels] of unpriced) {
       out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `The model ${id} has no price here, so a run's spend cap cannot be kept on it. This workflow's ${labels.length === 1 ? "node" : "nodes"} ${labels.join(", ")} ${labels.length === 1 ? "runs" : "run"} on it.`, fix: PRICE_FIX, host: true, unpriced: true });
     }

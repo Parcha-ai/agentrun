@@ -6,6 +6,7 @@
 // The pieces here so far: the cost reads (a run's cost, its paid tools' charges, the cost a view shows, what it has cost so
 // far when the total is unknown) and the served row transforms a view applies to the timeline (the over-cap row, the
 // paused run's waiting row). All read the same rows the timeline renders.
+import { approvalCardDigest } from "./approval-card.js";
 import { type TimelineEvent, CAP_REFUSED, CAP_WRAPUP, chargedTool, isMessageRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, scrubUrls } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, money, type RefusalFigures, roomRefusal } from "./cap.js";
@@ -701,11 +702,24 @@ export interface RunMoment {
   readonly approvalIds?: ReadonlySet<string>;
   /** Those of them its pin marks destructive: an allow of one needs confirm_destructive (runs-over-store.ts approve). */
   readonly destructiveIds?: ReadonlySet<string>;
+  /** Each of them by the digest of the card this view shows (approval-card.ts): what an answer records it approved. */
+  readonly approvalCards?: ReadonlyMap<string, string>;
   /** What is archived of it, when anything is: its agent, else the run itself. Archiving closes a run: it takes no message
    *  (runs-over-store.ts message). Absent when neither is. */
   readonly archived?: "run" | "agent";
   /** The approvals already answered, by call id, as the run view folds them (for the first-wins refusal and its words). */
   readonly answeredApprovals?: Readonly<Record<string, { readonly decision: ApprovalDecision; readonly ended?: true }>>;
+}
+
+/** The digest of approval `one`'s card as this view shows it (approval-card.ts); its arguments' JSON read back, or none. */
+function cardDigestOf(one: Approval): string {
+  let args: unknown;
+  try {
+    args = JSON.parse(one.args_json);
+  } catch {
+    args = one.args_json;
+  }
+  return approvalCardDigest(one.tool, args);
 }
 
 /** A run's live moment (RunMoment), computed from the same status table and predicates a person's view reads, plus whether
@@ -745,7 +759,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean): RunMomen
     // counted but not shown), or a question its turn ended on.
     waitsOnPerson: run.kind === "agentic" && (waiting !== undefined || pausedAt(run, { inFlight: false }) !== undefined || (status === "input_required" && state === "waiting")),
     ...(waiting ? { waitingApprovalId: waiting.id } : {}),
-    ...(run.approvals ? { approvalIds: new Set(run.approvals.keys()), destructiveIds: new Set([...run.approvals.values()].filter((one) => one.destructive).map((one) => one.id)) } : {}),
+    ...(run.approvals ? { approvalIds: new Set(run.approvals.keys()), destructiveIds: new Set([...run.approvals.values()].filter((one) => one.destructive).map((one) => one.id)), approvalCards: new Map([...run.approvals.values()].map((one) => [one.id, cardDigestOf(one)])) } : {}),
     ...(answered ? { answeredApprovals: Object.fromEntries(Object.entries(answered).map(([id, a]) => [id, { decision: a.decision, ...(a.ended ? { ended: true as const } : {}) }])) } : {}),
   };
 }

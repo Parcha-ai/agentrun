@@ -79,6 +79,7 @@ export {
   parallelFeeOf,
   parallelSearchFee,
   unmetered,
+  unpricedRefusal,
 } from "./fees.js";
 export {
   type Backend,

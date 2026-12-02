@@ -1,16 +1,17 @@
-// tree-stage and read-unstage (src/hosted/scripts.ts) run for real, as a hosted computer runs them: root makes the tar of a
-// tree as another user (setpriv) under a file-size limit, and the archive is read back with tar. What it holds (a hard
-// link as a file of its own, a symlink as a link, sockets and pipes left out, names of every shape), the limit, a tree
-// the user can't read, and a stage killed part way: after read-unstage, nothing of it is left. Linux alone, with GNU
-// tar, setpriv, a find with -printf, and root or passwordless sudo, as the box image has; elsewhere it is skipped.
+// tree-stage, read-stage and read-unstage (src/hosted/scripts.ts) run for real, as a hosted computer runs them: root
+// makes the tar of a tree as another user (setpriv) under a file-size limit, and the archive is read back with tar. What
+// it holds (a hard link as a file of its own, a symlink as a link, sockets and pipes left out, names of every shape), the
+// limit, a tree the user can't read, and a stage killed part way: after read-unstage, nothing of it is left. read-stage's
+// copy is a file's bytes, at most its byte cap of them, however large the file has grown. Linux alone, with GNU tar,
+// setpriv, a find with -printf, and root or passwordless sudo, as the box image has; elsewhere it is skipped.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-const { readUnstage, treeStage } = await import("../dist/hosted/scripts.js");
+const { readStage, readUnstage, treeStage } = await import("../dist/hosted/scripts.js");
 
 const root = process.getuid?.() === 0;
 const works = (command, args) => spawnSync(command, args, { stdio: "ignore" }).status === 0;
@@ -186,4 +187,43 @@ test("a tree-stage killed while its copy is still being written leaves nothing p
 	const removed = await run(readUnstage(copy));
 	assert.equal(removed.code, 0, removed.err);
 	assert.deepEqual(readdirSync(dir), [], "no copy and no other file of the stage is left");
+});
+
+/** The bytes of a copy, root's alone. */
+const copied = (copy) => asRoot(["cat", "--", copy], { maxBuffer: 64 * 1024 * 1024 });
+
+test("read-stage copies a file the user can read whole, byte for byte, when it is within the cap", { skip: SKIP }, async () => {
+	const file = join(work, `file-${++n}.bin`);
+	const bytes = Buffer.alloc(3 * 1024 * 1024 + 7);
+	for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+	writeFileSync(file, bytes);
+	const dir = copies();
+	const { code, err } = await run(readStage(uid, gid, file, join(dir, "copy"), bytes.length + 1));
+	assert.equal(code, 0, err);
+	assert.equal(Buffer.compare(copied(join(dir, "copy")), bytes), 0, "every byte, in order");
+});
+
+test("read-stage copies at most its cap of a file that grew after its size was read: a copy is never larger than the cap", { skip: SKIP }, async () => {
+	// The size the first chunk reported, then the file grown far past it (a sparse file costs the writer nothing): the
+	// copy, made from the file as it is now, holds the cap's bytes and stops there.
+	const file = join(work, `grown-${++n}.bin`);
+	writeFileSync(file, Buffer.alloc(1024 * 1024 + 3, 7));
+	const cap = 1024 * 1024 + 4;
+	truncateSync(file, 256 * 1024 * 1024);
+	const dir = copies();
+	const { code, err } = await run(readStage(uid, gid, file, join(dir, "copy"), cap));
+	assert.equal(code, 0, err);
+	const size = Number(asRoot(["stat", "-c", "%s", "--", join(dir, "copy")], { encoding: "utf8" }).trim());
+	assert.equal(size, cap, "the copy stops at the cap, not at the file's 256 MiB");
+});
+
+test("read-stage fails, and leaves nothing, for a file the user can't read", { skip: SKIP }, async () => {
+	const file = join(work, `closed-${++n}.bin`);
+	writeFileSync(file, "secret\n");
+	chmodSync(file, 0o000);
+	const dir = copies();
+	const refused = await run(readStage(uid, gid, file, join(dir, "copy"), 1024));
+	chmodSync(file, 0o644);
+	assert.notEqual(refused.code, 0, "the user's open is refused");
+	assert.deepEqual(readdirSync(dir), [], "nothing left");
 });

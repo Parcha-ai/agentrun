@@ -131,8 +131,10 @@ const START = Date.now();
  *  - lingers: { reads, lists, state } after a delete, a lingering read in state (running unless given); fileApi: false
  *    for a host with no upload;
  *  - download: true for a host with download (src/host.ts), which reads a machine's files as root; stage: how the
- *    read-stage script copies a file as the daemon's user, "ok", "fail" (it reads none) or "short" (its copy one byte
- *    short, as a file that changed since the daemon read it); a test may give a machine links (m.links, a Map of a
+ *    read-stage script copies a file as the daemon's user, "ok", "fail" (it reads none), "short" (its copy one byte
+ *    short, as a file that changed since the daemon read it) or "long" (the file 1 KiB longer than the daemon read it,
+ *    as one a writer grew; the copy is held to read-stage's cap all the same); download holds a file to the byte cap
+ *    it is given, as Daytona's does, and fails limit past it; a test may give a machine links (m.links, a Map of a
  *    symlinked directory's path to its target), which a file's open follows (opened): the daemon's, after it cleans the
  *    path as computerd does, and read-stage's cat, which opens the path as given; treeStage: how tree-stage makes a
  *    pull's tar as the daemon's user, "ok" (the daemon's own tar), "fail" (it makes none) or "big" (cut off at its
@@ -558,13 +560,17 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "read-stage") {
-			// read-stage: [uid, gid, path, copy]: the file as the daemon's user reads it, copied to a path of root's.
-			const [uid, gid, path, copy] = script.args;
+			// read-stage: [uid, gid, path, copy, max]: the file as the daemon's user reads it, at most max bytes of it (head
+			// -c), copied to a path of root's.
+			const [uid, gid, path, copy, max] = script.args;
 			queueMicrotask(() => {
-				fake.stages.push({ machine: m.id, uid, gid, path, copy });
-				const bytes = m.files.get(opened(m, path));
-				if (stage === "fail" || bytes === undefined) return proc.exit(1, `cat: ${path}: Permission denied\n`);
-				m.files.set(copy, Buffer.from(stage === "short" ? bytes.subarray(0, -1) : bytes));
+				fake.stages.push({ machine: m.id, uid, gid, path, copy, max: max === undefined ? undefined : Number(max) });
+				const found = m.files.get(opened(m, path));
+				if (stage === "fail" || found === undefined) return proc.exit(1, `cat: ${path}: Permission denied\n`);
+				// "long": the file grew since the daemon read its size.
+				const bytes = stage === "long" ? Buffer.concat([found, Buffer.alloc(1024, 7)]) : found;
+				const capped = max === undefined ? bytes : bytes.subarray(0, Number(max));
+				m.files.set(copy, Buffer.from(stage === "short" ? capped.subarray(0, -1) : capped));
 				proc.exit(0);
 			});
 			return proc;
@@ -778,13 +784,15 @@ export function fakeHost({
 			: {}),
 		...(download && facts.connect !== "dial"
 			? {
-					async download(id, path, ctx) {
+					async download(id, path, ctx, maxBytes) {
 						const m = machines.get(id);
 						await step("download", ctx, m);
 						if (gone(m)) throw new NotFound(`machine ${id} not found`);
 						const bytes = m.files.get(path);
 						if (bytes === undefined) throw new HostError("not_found", `${path}: no such file`);
-						fake.downloads.push({ machine: id, path });
+						// The cap, as Daytona's download holds a body to it: a file past it fails limit and comes through nothing.
+						if (maxBytes !== undefined && bytes.length > maxBytes) throw new HostError("limit", `${path} is past ${maxBytes} bytes`);
+						fake.downloads.push({ machine: id, path, maxBytes });
 						return new Uint8Array(bytes);
 					},
 				}

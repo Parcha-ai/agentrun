@@ -70,7 +70,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const fresh = step('Verify a fresh installation from the registry');
   assert.equal(fresh.run, 'node scripts/verify-published.mjs --package all', 'every package, the launcher at its exact version among them');
   assert.equal(fresh.env, undefined);
-  const { run } = step('Publish exact verified archives in dependency order');
+  const { run } = step('Publish exact verified archives, every package at once');
   assert.match(run, /\n\s*tag=next\n/, 'a held launcher goes out at next');
   assert.match(run, /\n\s*tag=latest\n/, 'any other package as latest');
   assert.equal(run.split('\n').filter(line => /^\s*(if !\s*)?npm publish\b/.test(line)).length, 1, 'one publish command, for every package');
@@ -192,7 +192,13 @@ test('the GitHub release is published once every publish job passed, from the fo
   const fetched = release.steps[stepAt('github-release', /^actions\/download-artifact@/)];
   assert.equal(fetched.with.name, 'release-changelog', 'the fold\'s own output, not a second fold');
   const notes = release.steps[stepAt('github-release', /^node scripts\/release-notes\.mjs /)];
-  assert.match(notes.run, /--tag "\$RELEASE_TAG" --changelog "\$\{\{ runner\.temp \}\}\/changelog\/CHANGELOG\.md" --changelog-root "\$\{\{ runner\.temp \}\}\/changelog" --image "\$IMAGE:\$RELEASE_TAG" --platforms "\$PLATFORMS" --chart oci:\/\/ghcr\.io\/parcha-ai\/charts\/agentrun --out "\$\{\{ runner\.temp \}\}\/notes\.md"/);
+  assert.match(notes.run, /--tag "\$RELEASE_TAG" --changelog "\$\{\{ runner\.temp \}\}\/changelog\/CHANGELOG\.md" --changelog-root "\$\{\{ runner\.temp \}\}\/changelog" --image "\$IMAGE:\$RELEASE_TAG" --platforms "\$PLATFORMS" --chart oci:\/\/ghcr\.io\/parcha-ai\/charts\/agentrun --advisories "\$\{\{ runner\.temp \}\}\/release-audit\/audit-advisories\.md" --advisories-url "\$\{\{ github\.server_url \}\}\/\$\{\{ github\.repository \}\}\/actions\/runs\/\$\{\{ github\.run_id \}\}" --out "\$\{\{ runner\.temp \}\}\/notes\.md"/);
+  // The advisories are the publish job's audit report (report only there: the release does not stop on them).
+  assert.ok(release.steps.some(step => /^actions\/download-artifact@/.test(step.uses ?? '') && step.with?.name === 'release-audit' && step.with.path === '${{ runner.temp }}/release-audit'));
+  const gate = jobs.publish.steps;
+  assert.equal(gate.find(step => step.run === 'pnpm run verify:packages --console').env.AGENTRUN_AUDIT, 'report');
+  assert.equal(gate.find(step => /^node scripts\/release-preflight\.mjs /.test(step.run ?? '')).env.AGENTRUN_AUDIT, 'report');
+  assert.ok(gate.some(step => step.with?.name === 'release-audit' && step.with.path === '.release/audit-advisories.md' && step.with['if-no-files-found'] === 'error'));
   assert.match(notes.run, new RegExp(`--chart ${jobs.chart.env.CHART.replace(/[./]/g, '\\$&')}/agentrun `), 'the chart the chart job pushed');
   assert.equal(fetched.with.path, '${{ runner.temp }}/changelog');
   assert.equal(release.env.IMAGE, jobs.image.env.IMAGE, 'the image the image job built');
