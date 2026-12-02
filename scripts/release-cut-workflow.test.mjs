@@ -46,15 +46,16 @@ test('the commit is cut and tagged here, checked at the local tag, and only then
   for (const index of [checkout, version, gated, publish]) assert.equal(steps[index].if, "steps.cut.outputs.skip != 'true'", 'a commit with nothing to release tags nothing');
 });
 
-// beta.86 was tagged and dispatched while beta.85 published; beta.87's dispatch then cancelled its pending run (one pending run per
-// concurrency group), and its tag named a version npm never got. The tag is created only once no release run is unfinished.
-test('the tag is created only after the wait for any unfinished release, which runs right before it, with time for it in the job', () => {
+// beta.86 and beta.88 were tagged and dispatched while a release ran; the next dispatch cancelled each pending run (one pending run per
+// concurrency group), and their tags name versions npm never got. Nothing is created until no release run is unfinished.
+test('the wait for any unfinished release runs on main\'s checkout, before the tag is checked out and long before anything is created', () => {
   const { steps } = workflow.jobs.cut;
   const at = pattern => steps.findIndex(step => pattern.test(step.run ?? ''));
+  const cut = at(/^node scripts\/release-cut\.mjs --sha /);
   const waiting = at(/^node scripts\/release-cut\.mjs --wait-for-release$/);
+  const checkout = at(/^git checkout -q --detach "\$RELEASE_TAG"$/);
   const publish = at(/^node scripts\/release-cut\.mjs --publish --tag "\$RELEASE_TAG"$/);
-  const gated = at(/^node scripts\/release-gated-cut\.mjs /);
-  assert.ok(gated < waiting && waiting === publish - 1, 'after the checks, right before the tag');
+  assert.ok(cut >= 0 && waiting === cut + 1 && checkout === waiting + 1 && checkout < publish, 'after the cut, before the checkout moves to the tag (an older main commit\'s tag has an older script)');
   assert.equal(steps[waiting].if, "steps.cut.outputs.skip != 'true'", 'nothing to release waits for nothing');
   assert.equal(steps[waiting].env.GH_TOKEN, '${{ github.token }}', 'it reads the release runs');
   assert.ok(workflow.jobs.cut['timeout-minutes'] >= 15 + 40, 'the cut and the 40-minute wait fit in the job');

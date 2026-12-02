@@ -424,25 +424,38 @@ export async function createCommitOnGitHub({ root = defaultRoot, tree, parent, m
 /** How long a cut waits for the release before it: a release takes about 20 minutes, its npm-release approval included. */
 export const RELEASE_WAIT_MS = 40 * 60_000;
 
+/** Every status of a workflow run that has not completed. */
+export const UNFINISHED_RUN_STATUSES = ['requested', 'queued', 'pending', 'waiting', 'in_progress'];
+
 /**
  * Waits until no run of release.yml is unfinished: queued, pending, waiting (for the npm-release approval) or in progress. Every
  * release run shares one concurrency group, and GitHub keeps only one run pending in a group: a release dispatched while another is
  * pending cancels the pending one. beta.86 was tagged and dispatched while beta.85 published; beta.87's dispatch cancelled its pending
  * run, and a tag that is never moved or deleted named a version npm never got. So the cut creates its tag only once no release run
  * is unfinished: its own run is then the only one in the group. Cut runs go one at a time (release-cut's concurrency), and a newer push
- * replaces a cut run still waiting to start, whose fragments its cut carries. Reads the 20 newest runs every 30 seconds; a read that
- * fails counts as unfinished. Throws, having created nothing, once `budgetMs` passes. Returns the milliseconds it waited.
+ * replaces a cut run still waiting to start, whose fragments its cut carries. Reads the runs in each unfinished status every 30
+ * seconds; a read that fails, or a body that is not a list of runs, counts as unfinished. Throws, having created nothing, once `budgetMs` passes. Returns the milliseconds it waited.
  */
 export async function waitForRelease({ repository, token, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   const start = now();
+  const headers = { accept: 'application/vnd.github+json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  // One read per unfinished status: GitHub filters on a run's status now, so an old release re-run is found however many runs are newer.
+  const read = async status => {
+    try {
+      const response = await fetchImpl(`https://api.github.com/repos/${repository}/actions/workflows/release.yml/runs?status=${status}&per_page=100`, { headers, signal: AbortSignal.timeout(30_000) });
+      if (!response.ok) return { failed: `${status}: ${response.status}` };
+      const runs = (await response.json())?.workflow_runs;
+      return Array.isArray(runs) ? { runs } : { failed: `${status}: no list of runs` };
+    } catch (error) {
+      return { failed: `${status}: ${error.name}` };
+    }
+  };
   for (;;) {
-    const response = await fetchImpl(`https://api.github.com/repos/${repository}/actions/workflows/release.yml/runs?per_page=20`,
-      { headers: { accept: 'application/vnd.github+json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, signal: AbortSignal.timeout(30_000) })
-      .catch(error => ({ ok: false, status: error.name }));
-    const runs = response.ok ? (await response.json())?.workflow_runs : undefined;
-    const busy = Array.isArray(runs) ? runs.filter(run => run?.status !== 'completed') : undefined;
-    if (busy && !busy.length) return now() - start;
-    const why = busy ? busy.map(run => `${run.head_branch} (run ${run.id}, ${run.status})`).join(', ') : `the runs could not be read (${response.status})`;
+    const reads = await Promise.all(UNFINISHED_RUN_STATUSES.map(read));
+    const failed = reads.filter(each => each.failed).map(each => each.failed);
+    const busy = reads.flatMap(each => each.runs ?? []).filter(run => run?.status !== 'completed');
+    if (!failed.length && !busy.length) return now() - start;
+    const why = [...busy.map(run => `${run.head_branch} (run ${run.id}, ${run.status})`), ...(failed.length ? [`the runs could not be read (${failed.join(', ')})`] : [])].join(', ');
     if (now() - start >= budgetMs) throw new Error(`a release is still unfinished after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Nothing was created; the next push's cut carries this commit's fragments, or dispatch Cut a release once it ends`);
     log(`Waiting for the release before this one: ${why}.`);
     await wait(30_000);
