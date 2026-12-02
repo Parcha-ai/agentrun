@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, summary, withReleasedSections, writeCut } from './release-cut.mjs';
+import { bumpText, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, waitForRelease, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -342,3 +342,76 @@ for (const { release, proven, tree, date } of golden) {
     assert.equal(made.tree, tree);
   });
 }
+
+// The release workflow's runs as GitHub lists them: newest first, `per_page` at a time, only runs in `status` when it is given. Each poll
+// (until the cut waits) answers from the next state of all runs, the last one again once they run out; a number is an HTTP error.
+const releaseRuns = states => {
+  const asked = [];
+  let poll = 0;
+  const fetchImpl = async (url, init) => {
+    asked.push({ url: String(url), auth: init?.headers?.authorization, poll });
+    const state = states[Math.min(poll, states.length - 1)];
+    if (typeof state === 'number') return new Response(null, { status: state });
+    if (typeof state === 'function') return state(new URL(url));
+    const query = new URL(url).searchParams;
+    const runs = state.filter(run => !query.get('status') || run.status === query.get('status')).slice(0, Number(query.get('per_page') ?? 30));
+    return Response.json({ total_count: runs.length, workflow_runs: runs });
+  };
+  let clock = 0;
+  const waits = [];
+  const wait = async ms => { waits.push(ms); clock += ms; poll += 1; };
+  return { asked, fetchImpl, wait, now: () => clock, waits };
+};
+const run = (id, tag, status) => ({ id, head_branch: tag, status, conclusion: status === 'completed' ? 'success' : null });
+const done = count => Array.from({ length: count }, (_, at) => run(100 + count - at, `v0.1.0-beta.${100 + count - at}`, 'completed'));
+
+test('the cut goes on at once when no release run is unfinished, reading each unfinished status once', async () => {
+  const runs = releaseRuns([done(3)]);
+  assert.equal(await waitForRelease({ repository: 'o/r', token: 't', ...runs, log: () => {} }), 0);
+  assert.deepEqual(UNFINISHED_RUN_STATUSES, ['requested', 'queued', 'pending', 'waiting', 'in_progress']);
+  assert.deepEqual(runs.asked.map(each => each.url).sort(), UNFINISHED_RUN_STATUSES.map(status => `https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?status=${status}&per_page=100`).sort());
+  assert.ok(runs.asked.every(each => each.auth === 'Bearer t'));
+  assert.deepEqual(runs.waits, []);
+});
+
+test('the cut waits while any release run is unfinished, in each unfinished status, and goes on once it completes', async () => {
+  for (const status of UNFINISHED_RUN_STATUSES) {
+    const busy = [run(4, 'v0.1.0-beta.86', status), ...done(2)];
+    const runs = releaseRuns([busy, busy, [run(4, 'v0.1.0-beta.86', 'completed'), ...done(2)]]);
+    const lines = [];
+    assert.equal(await waitForRelease({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 60_000, status);
+    assert.deepEqual(runs.waits, [30_000, 30_000], status);
+    assert.match(lines[0], new RegExp(`v0\\.1\\.0-beta\\.86 \\(run 4, ${status}\\)`), status);
+  }
+});
+
+test('an older release run that is unfinished again (a re-run) holds the cut however many runs are newer', async () => {
+  const rerun = [...done(40), run(7, 'v0.1.0-beta.60', 'in_progress')];
+  const runs = releaseRuns([rerun, done(41)]);
+  const lines = [];
+  assert.equal(await waitForRelease({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 30_000);
+  assert.match(lines[0], /v0\.1\.0-beta\.60 \(run 7, in_progress\)/);
+});
+
+test('runs that cannot be read count as unfinished: an HTTP error, no answer, a body with no list, a body that is not JSON', async () => {
+  const answers = [
+    502,
+    () => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }); },
+    () => Response.json({ message: 'not a list' }),
+    () => new Response('{"workflow_runs": [', { status: 200, headers: { 'content-type': 'application/json' } }),
+  ];
+  for (const answer of answers) {
+    const runs = releaseRuns([answer, done(1)]);
+    const lines = [];
+    assert.equal(await waitForRelease({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 30_000, String(answer));
+    assert.match(lines[0], /the runs could not be read \(requested: /, String(answer));
+  }
+});
+
+test('a release still unfinished when the budget runs out fails the cut, having created nothing, and says what to do', async () => {
+  const runs = releaseRuns([[run(5, 'v0.1.0-beta.86', 'waiting')]]);
+  await assert.rejects(waitForRelease({ repository: 'o/r', ...runs, log: () => {} }),
+    /a release is still unfinished after 40 minutes: v0\.1\.0-beta\.86 \(run 5, waiting\)\. Nothing was created; the next push's cut carries this commit's fragments/);
+  assert.equal(RELEASE_WAIT_MS, 40 * 60_000);
+  assert.equal(runs.waits.length, RELEASE_WAIT_MS / 30_000, 'every 30 seconds until the budget');
+});
