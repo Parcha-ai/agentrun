@@ -252,7 +252,8 @@ names no run, and a store with no such run says nothing; quiet keeps it too.
 ### Logs over OTLP
 
 With an OTLP endpoint set (`OTEL_EXPORTER_OTLP_ENDPOINT`, or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`), every one of these
-lines, and every line of a runner's log, is also sent as an OpenTelemetry log record over OTLP/HTTP, to the logs endpoint
+lines, and every line of a runner's log, is also sent (a notice the server writes straight to stderr outside this
+format, such as a start's notice or a fault's stack, is not) as an OpenTelemetry log record over OTLP/HTTP, to the logs endpoint
 as given or to the endpoint's `/v1/logs`. This is a change for a server that sets the endpoint for its traces: its log
 lines go to the same backend from this release on, and `OTEL_LOGS_EXPORTER=none` keeps them off while traces stay on.
 `OTEL_SDK_DISABLED=true` turns both off. The records take the traces' headers (`OTEL_EXPORTER_OTLP_HEADERS`, with
