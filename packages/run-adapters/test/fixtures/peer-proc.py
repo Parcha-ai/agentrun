@@ -98,6 +98,16 @@ for raw in sys.stdin:
                 os.dup2(sock.fileno(), 9)
                 os.execv("/bin/sh", ["sh", "-c", "sleep %s 9>&-; exec sleep 120 9>&-" % (int(args[0]) / 1000)])
             say("CHILD %d" % pid)
+        elif cmd == "exec-keep-cloexec":
+            # exec-keep-cloexec <ms>: as exec-keep, but the program it execs marks the kept socket close-on-exec again at
+            # once, as a child's copy is marked in the middle of its exec: another program's code, not a child mid-exec.
+            pid = os.fork()
+            if pid == 0:
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+                os.dup2(sock.fileno(), 9)
+                code = "import os, time; os.set_inheritable(9, False); time.sleep(%f); os.close(9); time.sleep(120)"
+                os.execv(sys.executable, ["python3", "-c", code % (int(args[0]) / 1000)])
+            say("CHILD %d" % pid)
         elif cmd == "give":
             # give <unix path>: hand this socket to whoever connects there, and keep it too.
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
