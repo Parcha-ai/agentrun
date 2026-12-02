@@ -1047,6 +1047,12 @@ test("pickComputer takes the first entry this server meets: shell where it has o
   // [none] alone is the package's own choice, never a fallback: nothing to say.
   assert.deepEqual(pickComputer({ name: "reader", computer: ["none"], tools: ["read"] }, docker), { entry: "none", computer: { kind: "none" }, shell: null, dropped: [], defaults: [], note: null });
   assert.equal(pickComputer({ name: "reader", tools: ["read"] }, docker), undefined, "no list: where a new agent runs");
+  // A shell no tool of the package runs in: the agent still takes it, and the apply says each run starts it for nothing.
+  const idle = pickComputer({ name: "web-brief", computer: ["shell"], tools: ["web_search", "web_fetch"] }, docker);
+  assert.deepEqual([idle.entry, idle.computer, idle.dropped], ["shell", { kind: "sandbox", provider: "docker" }, []]);
+  assert.equal(idle.note, "The web-brief template takes a shell, but none of its tools (web_search and web_fetch) runs in one, so each run starts the docker sandbox and leaves it unused. Add bash to tools to use it, or set computer to [none].");
+  assert.equal(pickComputer({ name: "web-brief", computer: ["shell", "none"], tools: ["read", "web_fetch", "bash"] }, docker).note, null, "bash runs in it");
+  assert.equal(pickComputer({ name: "web-brief", computer: ["shell"] }, docker).note, null, "no tools named: it gets the shell's own");
   // A runner-only tool (browser) cannot run in a box: where the shell is a sandbox, the list falls to its next entry, in words.
   const browsing = pickComputer({ name: "surfer", computer: ["shell", "none"], tools: ["browser", "read", "bash"] }, docker);
   assert.equal(browsing.entry, "none");
