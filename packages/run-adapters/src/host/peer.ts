@@ -425,9 +425,14 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
       if (!live.some((own) => own.pid === stat.ppid)) return false;
       const [its, parents] = await Promise.all([imageOf(pid), imageOf(stat.ppid)]);
       if (its !== undefined && its === parents) continue;
-      const holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      let holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      if (holds === true) {
+        if (midExec(await execProbe(pid, `socket:[${inode}]`))) continue;
+        // Not in the middle of its exec when the probe read it: its exec may have ended since it was read holding the
+        // socket, and closed it. It is read again, as it is now.
+        holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      }
       if (holds === null || (holds === undefined && exited(pid))) continue;
-      if (holds === true && midExec(await execProbe(pid, `socket:[${inode}]`))) continue;
       if (holds !== false) return false;
     }
     return true;
