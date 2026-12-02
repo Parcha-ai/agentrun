@@ -170,7 +170,7 @@ import { dockerComputerRefusal, type DockerPaths, dockerPathsOf, FAUX_MOUNTINFO_
 import { dockerDaemonCheck, type DockerDaemon } from "./docker-daemon.js";
 import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, unionOf, type Wait } from "./docker-host-addresses.js";
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
-import { type Blocker, blockersOf, CODE_NODES_ENV, deniedComputer, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
+import { type Blocker, blockersOf, CODE_NODES_ENV, CODE_SANDBOX_ENV, type CodeSandboxReady, codeNodesInProcess, codeSandboxSettingOf, deniedComputer, issueOf, NOT_SET_UP, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
 import { hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
@@ -406,8 +406,9 @@ export type ServeOptions = {
   /** A read-only directory of documents a workflow's `pdf_pages` calls read by file name (`--documents`); default
    *  AGENTRUN_SERVE_DOCUMENTS. */
   documents?: string;
-  /** Run workflows' `code` nodes (`--allow-code-nodes`; default AGENTRUN_SERVE_CODE_NODES=1). Off, a workflow with one saves
-   *  with a warning and its run is 409: a code node runs in the run's process through `new Function`, which is no sandbox. */
+  /** Run workflows' `code` nodes in the runner's own process (`--allow-code-nodes`; default AGENTRUN_SERVE_CODE_NODES=1): an
+   *  unsafe escape hatch for a self-hosted (Mode 1) server, through `new Function`, which is no sandbox. Off, as by default,
+   *  each code node runs in a sandbox of its run's own (runner/code-sandbox.ts). A hosted (Mode 2) server ignores it. */
   allowCodeNodes?: boolean;
   /** A faux model module (no key, no network): see the README. */
   faux?: string;
@@ -2406,6 +2407,30 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (offline) return { refused: offline };
     return computerReadiness(setting, await modeNow(), withPaired(claimRegistry(), paired), runnerKeys(), dockerAnswers, boxAllow, (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined));
   };
+  /** Whether a workflow's code nodes have a sandbox here now (runnable.ts CodeSandboxReady): none needed on a Mode 1
+   *  server that runs them in process; else the sandbox CODE_SANDBOX_ENV names, or Mode 1's default (the first provider
+   *  whose sandbox binds this machine's folders: Docker), checked as an agent's computer is, holding no folder. */
+  const codeSandboxReady: CodeSandboxReady = async (over) => {
+    const mode = await modeNow();
+    if (codeNodesInProcess(over, mode)) return { ok: true };
+    const registry = claimRegistry();
+    const fallback = mode === 1 ? registry.PROVIDERS.find((entry) => entry.kinds.includes("sandbox") && entry.mounts.includes("bind")) : undefined;
+    const setting = codeSandboxSettingOf(over) ?? (fallback ? { kind: "sandbox" as const, provider: fallback.id } : undefined);
+    // A self-hosted (Mode 1) operator is told of the in-process escape hatch too; a hosted (Mode 2) one never takes it.
+    const hatch = mode === 1 ? ` Or, where every workflow's author is trusted with this machine, start it with --allow-code-nodes (${CODE_NODES_ENV}=1) to run them in its own process, which is not a security boundary.` : "";
+    if (!setting) return { refused: `this server names no sandbox for them: its operator sets ${CODE_SANDBOX_ENV} to the sandbox provider agent runs use.${hatch}` };
+    // Checked with no network, as its claim makes it (workflow-spec.ts): a provider whose sandbox always reaches out is refused.
+    const ready = await computerReadiness(setting, mode, registry, runnerKeys(), dockerAnswers, "none", (provider) => (Object.hasOwn(hostWhy, provider) ? hostWhy[provider] : undefined), { folderless: true, subject: `The sandbox for them (${codeSandboxSettingOf(over) ? `${CODE_SANDBOX_ENV}=${setting.provider}` : "this server's default"})` });
+    return "refused" in ready ? { refused: `${ready.refused.replace(/[.!?]+$/, "")}.${hatch}` } : ready;
+  };
+  // The in-process escape hatch is said at the start, every start: what it does on a self-hosted (Mode 1) server, and that a
+  // hosted (Mode 2) one never takes it (its runner runs code nodes in their sandbox whatever the flag says).
+  if (options.allowCodeNodes || process.env[CODE_NODES_ENV] === "1") {
+    const line = (await modeNow()) === 1
+      ? `${CODE_NODES_ENV}=1 (--allow-code-nodes): workflows' code nodes run in this server's runner process with no sandbox. This is not a security boundary: set it only where every workflow's author is trusted with this machine.`
+      : `${CODE_NODES_ENV}=1 (--allow-code-nodes) is ignored: a hosted (Mode 2) server runs code nodes only in a sandbox.`;
+    log ? log(logLine("code_nodes_in_process", { line })) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+  }
   /** Where a run of an agent with computer `setting` has its shell here now (resolve-computer.ts runShellOf, in the
    *  folder mode of now, over the registry the claim reads): what runnable.ts lets a sandbox-only tool on the runner by,
    *  and capabilities show bash by. In Mode 2 a run with no computer has bash on Archil's serverless exec, where the
@@ -4110,7 +4135,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const owed = options.runKeys ? keysOwed(revision, env, carried) : [];
     if (owed.length) throw keysOwedRefusal(owed);
     // Claude Code's login on this machine is a runner place's alone: a sandbox run is checked for a key, as it runs.
-    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price });
+    const blockers = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady, codeSandboxReady, shellOf, noExec: await noExecNow(), offers, mcp: revision.kind === "agentic" ? pinnedTools : mcpTools, monid, decisionPrice: price });
     if (!blockers.length) return;
     // An agent refused for its model in a box while its harness runs on the login at the runner, on a model the login
     // runs: the words say so, and how to run it there (details.login_on_runner, the console's offer to move it). Its
@@ -4140,7 +4165,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const decisions = Object.fromEntries(blockers.flatMap((b) => (b.decision ? [[b.decision.provider, { reason: b.reason, needs: b.decision.needs }]] : [])));
     const denied = blockers.flatMap((b) => (b.denied ? [b.denied] : []));
     const asks = blockers.flatMap((b) => (b.asks ? [b.asks] : []));
-    throw new ApiError("agent_not_runnable", message, { fields, details: { adapters: [...new Set(blockers.flatMap((b) => (b.adapter ? [b.adapter] : [])))], unbound, missing, code: blockers.some((b) => b.codeNodes || b.shell), ...(tier ? { tier } : {}), ...(Object.keys(decisions).length ? { decisions } : {}), ...(denied.length ? { denied } : {}), ...(asks.length ? { asks } : {}), ...named } });
+    throw new ApiError("agent_not_runnable", message, { fields, details: { adapters: [...new Set(blockers.flatMap((b) => (b.adapter ? [b.adapter] : [])))], unbound, missing, code: blockers.some((b) => b.codeNodes || b.shell), ...(blockers.some((b) => b.codeNodes) ? { code_nodes_need_sandbox: true } : {}), ...(tier ? { tier } : {}), ...(Object.keys(decisions).length ? { decisions } : {}), ...(denied.length ? { denied } : {}), ...(asks.length ? { asks } : {}), ...named } });
   }
 
   /** Where a revision of `kind` naming `tools` and no place runs here: the place a new agent would be saved with, in the
@@ -4284,14 +4309,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const listing = await mcpListingOf(revision, previous?.mcpPin, workspace);
     const mcp = listing.tools;
     const { monid, warnings: usage = [] } = (await monidPinOf(revision, previous)) ?? {};
-    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid });
+    const blockers = await blockersOf(envAtPlace(env, shape.place), shape, settings.get(), { boxes: boxOffers, computerReady, codeSandboxReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid });
     // An agent's default cap caps each run started without one of its own, and a web tool resolves by the cap: what a cap
     // alone keeps from running under the definition's own picks, whatever this host's settings, would keep every such run
     // from running, so the save is refused, not each run (claude-agent's or codex's own search, picked, under a cap).
     if ((body.maxCostUsd ?? 0) > 0) {
       const key = (b: Blocker) => `${b.field}\n${b.message}`;
-      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid })).map(key));
-      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid, decisionPrice });
+      const plain = new Set((await blockersOf(env, shape, {}, { boxes: boxOffers, computerReady, codeSandboxReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid })).map(key));
+      const capped = await blockersOf(env, shape, {}, { capped: true, capUsd: body.maxCostUsd, boxes: boxOffers, computerReady, codeSandboxReady, shellOf, noExec: await noExecNow(), asker, offers, mcp, monid, decisionPrice });
       // A model with no price (`unpriced`) is a setting this host fixes (AGENT_MODEL_PRICE): a warning, as it is; the
       // agent saves and updates, and only a run under the cap is refused (409). So is a cap below what the model needs for
       // one more step and an answer (`short`): the agent saves, and its runs wrap up at their first tool call. A tool's
@@ -6900,7 +6925,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { issues, warnings } = await workflowIssues(body.workflow, body.tools as string[] | undefined);
         // What a save refuses on this host (a model node's tool, a code node where none runs), and what it lacks yet.
         if (!issues.length) {
-          for (const blocker of await blockersOf(env, { kind: "workflow", workflow: body.workflow as never, ...(body.tools ? { tools: body.tools as string[] } : {}) }, settings.get(), { offers, mcp: mcpTools }).catch(() => [])) {
+          for (const blocker of await blockersOf(env, { kind: "workflow", workflow: body.workflow as never, ...(body.tools ? { tools: body.tools as string[] } : {}) }, settings.get(), { offers, mcp: mcpTools, codeSandboxReady }).catch(() => [])) {
             if (blocker.host) warnings.push(blocker.message);
             else issues.push({ path: "", code: "NOT_RUNNABLE_HERE", message: blocker.message });
           }

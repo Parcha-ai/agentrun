@@ -54,7 +54,7 @@ export {
   // Interpolation's placeholders in a string and its lookup order for one, for a host check of what a step reads.
   placeholderValue, placeholdersOf,
 } from "./workflow.js";
-export { compileTransform, compileTransformSyntax, deniedGlobalReferences } from "./code-exec.js";
+export { compileTransform, compileTransformSyntax, deniedGlobalReferences, TRANSFORM_FILES, type TransformOutcome, transformProgram } from "./code-exec.js";
 export { resolveSchemaForWorkflow } from "./schema-references.js";
 export { patternRisk, PATTERN_SCREEN_LIMITS } from "./pattern-screen.js";
 export { submitParameters } from "./submit-envelope.js";

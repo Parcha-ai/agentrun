@@ -90,14 +90,22 @@ export function deniedGlobalReferences(src: string): string[] {
   return DENIED_GLOBALS.filter((name) => found.has(name));
 }
 
+const EMPTY_SOURCE = "code transform source must be a non-empty string";
+const ASYNC_FUNCTION = "code transforms are synchronous; async functions are not supported";
+const THENABLE = "code transforms are synchronous; returned a Promise or thenable";
+/** The start of the error a code node's program gives for a value JSON would drop silently (a function, a symbol). */
+const NOT_JSON = "a code node run in an isolated computer must return JSON data, and its value holds a ";
+
+/** The factory's body: `src` evaluated once, strict, under the denied globals' parameters. Both compileTransform and
+ *  transformProgram build their function from this one text, so a code node means the same wherever it runs. */
+const factoryBody = (src: string): string =>
+  `"use strict";\nconst __fn = (${src});\nif (typeof __fn !== "function") throw new Error("code must evaluate to a single (value) => value function");\nreturn __fn;`;
+
 function createTransformFactory(src: string): (...denied: undefined[]) => (value: any, ctx?: any) => any {
-  if (typeof src !== "string" || !src.trim()) throw new Error("code transform source must be a non-empty string");
+  if (typeof src !== "string" || !src.trim()) throw new Error(EMPTY_SOURCE);
   let factory: (...denied: undefined[]) => (value: any, ctx?: any) => any;
   try {
-    factory = new Function(
-      ...DENIED_GLOBALS,
-      `"use strict";\nconst __fn = (${src});\nif (typeof __fn !== "function") throw new Error("code must evaluate to a single (value) => value function");\nreturn __fn;`,
-    ) as any;
+    factory = new Function(...DENIED_GLOBALS, factoryBody(src)) as any;
   } catch (e: any) {
     throw new Error(`code transform failed to compile: ${e?.message || e}`);
   }
@@ -112,16 +120,64 @@ export function compileTransformSyntax(src: string): void {
 
 export function compileTransform(src: string): (value: any, ctx?: any) => any {
   const fn = createTransformFactory(src)(...DENIED_GLOBALS.map(() => undefined));
-  if (isAsyncFunction(fn)) throw new Error("code transforms are synchronous; async functions are not supported");
+  if (isAsyncFunction(fn)) throw new Error(ASYNC_FUNCTION);
   return (value: any, ctx?: any) => {
     const result = fn(value, ctx);
     if (isPromise(result)) {
       void Promise.prototype.then.call(result, undefined, () => {});
-      throw new Error("code transforms are synchronous; returned a Promise or thenable");
+      throw new Error(THENABLE);
     }
     if (result && typeof result.then === "function") {
-      throw new Error("code transforms are synchronous; returned a Promise or thenable");
+      throw new Error(THENABLE);
     }
     return result;
   };
+}
+
+/** The files a code node's program reads and writes, in the directory it runs in (transformProgram). */
+export const TRANSFORM_FILES = { program: "run.mjs", input: "in.json", output: "out.json" } as const;
+
+/** What a code node's program writes to its output file: the function's value (`undefined: true` for undefined, which
+ *  JSON has no word for), or the error it threw, in compileTransform's words. */
+export type TransformOutcome = { readonly ok: true; readonly value?: unknown; readonly undefined?: true } | { readonly ok: false; readonly error: string };
+
+/**
+ * A code node as a standalone Node.js program (ES module), for a host that runs code nodes in an isolated computer
+ * rather than in its own process. Run with `node run.mjs` in a directory holding `in.json` ({ state, ctx }), it builds
+ * the function exactly as compileTransform does (the same factory text, denied globals and synchronous checks), calls
+ * it once with the state and ctx, and writes a TransformOutcome to `out.json`. A value JSON can't carry (a BigInt, a
+ * cycle, or a function or symbol, which JSON would drop without a word) is an error. The program writes nothing else and reads no environment: the isolation is the computer's.
+ */
+export function transformProgram(src: string): string {
+  if (typeof src !== "string" || !src.trim()) throw new Error(EMPTY_SOURCE);
+  const text = JSON.stringify;
+  return [
+    `import { readFileSync, writeFileSync } from "node:fs";`,
+    `import { isAsyncFunction, isPromise } from "node:util/types";`,
+    `const DENIED = ${text(DENIED_GLOBALS)};`,
+    `const at = (name) => new URL("./" + name, import.meta.url);`,
+    `let outcome;`,
+    `try {`,
+    `  const input = JSON.parse(readFileSync(at(${text(TRANSFORM_FILES.input)}), "utf8"));`,
+    `  let factory;`,
+    `  try { factory = new Function(...DENIED, ${text(factoryBody(src))}); }`,
+    `  catch (e) { throw new Error("code transform failed to compile: " + (e?.message || e)); }`,
+    `  const fn = factory(...DENIED.map(() => undefined));`,
+    `  if (isAsyncFunction(fn)) throw new Error(${text(ASYNC_FUNCTION)});`,
+    `  const result = fn(input.state, input.ctx);`,
+    `  if (isPromise(result)) { void Promise.prototype.then.call(result, undefined, () => {}); throw new Error(${text(THENABLE)}); }`,
+    `  if (result && typeof result.then === "function") throw new Error(${text(THENABLE)});`,
+    `  outcome = result === undefined ? { ok: true, undefined: true } : { ok: true, value: result };`,
+    `  const kept = outcome;`,
+    `  outcome = JSON.stringify(outcome, function (key, value) {`,
+    `    if (typeof value !== "function" && typeof value !== "symbol") return value;`,
+    `    const where = this === kept && key === "value" ? "" : " at " + JSON.stringify(key);`,
+    `    throw new Error(${text(NOT_JSON)} + typeof value + where);`,
+    `  });`,
+    `} catch (e) {`,
+    `  outcome = JSON.stringify({ ok: false, error: String(e?.message ?? e) });`,
+    `}`,
+    `writeFileSync(at(${text(TRANSFORM_FILES.output)}), outcome);`,
+    ``,
+  ].join("\n");
 }
