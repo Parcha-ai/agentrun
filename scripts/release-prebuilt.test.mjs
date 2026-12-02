@@ -1,5 +1,5 @@
 // Which merge queue archives a release takes (scripts/release-prebuilt.mjs): only those of a ci.yml merge_group run of exactly the
-// tag's one parent, once its release-archives job passed, named for the tag's tree; anything else builds them in the publish job.
+// tag's one parent, once its release-archives job passed, named for the tag's tree; anything else builds them in the verify job.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -68,7 +68,7 @@ test('a release-archives job still running is waited for, and its archives taken
   assert.equal(read.filter(path => path.includes('/jobs?')).length, 3);
 });
 
-test('a job still running at the deadline, one that did not pass, or none at all leaves the publish job to build', async () => {
+test('a job still running at the deadline, one that did not pass, or none at all leaves the verify job to build', async () => {
   const time = clock();
   const late = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ jobs: [{ status: 'in_progress' }] }).api, ...time, deadline: 60_000, every: 15_000 });
   assert.deepEqual(late, { found: false, reason: `${JOB} in the merge queue run 1 of ${PARENT} was still in_progress at the deadline` });
@@ -89,7 +89,7 @@ test('archives of another tree, or expired ones, are not this tag\'s', async () 
   }
 });
 
-// The publish job's own build against the queue's archives (matchArchives): a checkout of packages a and b, the queue's .release/.
+// The verify job's own build against the queue's archives (matchArchives): a checkout of packages a and b, the queue's .release/.
 function checkout(t, { receipt, archives } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'release-prebuilt-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));

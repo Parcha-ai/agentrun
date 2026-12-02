@@ -1022,11 +1022,11 @@ jobs:
     # The release's archives, made in the merge queue so the release need not make them after the merge. The queue's commit is
     # the commit main moves to, and release-cut.yml cuts each release off it: this job cuts it the same way, in this checkout only
     # (scripts/release-cut.mjs --local: the same files, so the same tree, for a cut on the same day with the same previous
-    # release), then builds and verifies the cut's archives as the publish job would (.github/actions/release-archives), and keeps
+    # release), then builds and verifies the cut's archives as release.yml's verify job would (.github/actions/release-archives), and keeps
     # .release/ as release-archives-<tree>. release.yml's gate waits for this job and takes the artifact only when its tree is the
     # tag's (scripts/release-prebuilt.mjs); a cut with another tree builds its own. A commit with no fragment to release is not
     # cut. Not in verify's needs nor a required check: a failure here costs a release the time to build, and stops no merge.
-    # Set up as the publish job is (npm and the repository's pnpm from npm, no dependency cache), since its archives are the
+    # Set up as release.yml's verify job is (npm and the repository's pnpm from npm, no dependency cache), since its archives are the
     # ones npm gets.
     if: github.event_name == 'merge_group'
     runs-on: *own-runner

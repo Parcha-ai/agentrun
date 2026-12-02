@@ -22,8 +22,8 @@ jobs:
   # The release's preconditions, checked once before anything else starts: the tag is a reviewed beta tag, the run was
   # dispatched at it, it is newer than what is out and is the version the manifests at it say, and the tagged commit passed
   # every check main requires, and its tree is the one the release gate ran on (the release pull request's "Gated cut:"
-  # line). Every other job needs it, so the jobs the npm-release approval holds (publish, pypi, box)
-  # all ask for it at the same moment and one approval covers them. Anyone with write access may dispatch the workflow;
+  # line). Every other job needs it. The jobs the npm-release approval holds (publish, pypi, box) wait for it and for the
+  # verify job, so they all ask for approval at the same moment and one approval covers them. Anyone with write access may dispatch the workflow;
   # the npm-release environment's required reviewers are the approval, and nothing here names a person.
   gate:
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
@@ -36,8 +36,7 @@ jobs:
       pull-requests: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
-    # Whether the merge queue built and verified this tag's archives already (scripts/release-prebuilt.mjs). The lookup is
-    # here, not in a job of its own, so publish, pypi and box still wait for the gate alone and one approval covers them.
+    # Whether the merge queue built and verified this tag's archives already (scripts/release-prebuilt.mjs), for the verify job.
     outputs:
       prebuilt: ${{ steps.prebuilt.outputs.prebuilt }}
       prebuilt-run: ${{ steps.prebuilt.outputs.prebuilt-run }}
@@ -73,16 +72,16 @@ jobs:
         run: node scripts/release-ci-gate.mjs
       # The tag's tree is the tree of the commit the release gate passed on, the last "Gated cut: <sha>" line of the pull
       # request merged as the tag's commit, or differs from it only in the release's own files. A refusal names the
-      # commits under the tag the gate never saw. Late changes/ fragments at the tag are named, not refused: the publish
+      # commits under the tag the gate never saw. Late changes/ fragments at the tag are named, not refused: the verify
       # job's fold writes them into the release.
       - name: The tag is the code the release gate ran on
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-gated-cut.mjs --tag "$RELEASE_TAG"
-      # A tag cut off main whose tree the merge queue's run of its parent cut, built and verified: the publish job downloads
+      # A tag cut off main whose tree the merge queue's run of its parent cut, built and verified: the verify job downloads
       # those archives instead of building them. The queue merges on the jobs main requires, and its release-archives job is
       # not one, so it is waited for, up to 12 minutes. Anything else (no such run or artifact, a job that failed or is still
-      # running then, a lookup that fails) leaves prebuilt=false, and the publish job builds them as before. Never a reason
+      # running then, a lookup that fails) leaves prebuilt=false, and the verify job builds them as before. Never a reason
       # to stop the release.
       - name: The archives the merge queue built for this tree, if it did
         id: prebuilt
@@ -90,15 +89,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-prebuilt.mjs
 
-  publish:
+  # Builds, folds and checks the archives the release publishes, and hands them to the publish job as the release-verified
+  # artifact. It holds no OIDC token and no environment: its installs run code npm resolves fresh from the registry (the clean
+  # consumer verify:packages installs has no lockfile of its own, as a user's has none), and that code must never run beside
+  # the npm publishing identity. The jobs the npm-release environment holds wait for it, so they still ask for approval at the
+  # same moment, once these archives have passed.
+  verify:
     needs: gate
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    environment: npm-release
     permissions:
       contents: read
-      id-token: write
       actions: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
@@ -108,19 +110,18 @@ jobs:
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
           test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
           persist-credentials: false
       - name: Match the checkout to the provenance commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.22.3'
-      # pnpm at package.json's packageManager, installed from the registry by npm, never by a third-party action: this
-      # job holds the npm OIDC token.
-      - name: Install OIDC-capable npm and the repository's pnpm
+      # The npm the publish job publishes with, and pnpm at package.json's packageManager, installed from the registry by npm.
+      - name: Install npm and the repository's pnpm
         run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
       - name: The tagged commit passed CI on main
         # The merge queue ran ci.yml on this exact commit before main moved to it, and ci.yml ran again on its push. The release
@@ -171,6 +172,53 @@ jobs:
       - run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"
         env:
           AGENTRUN_AUDIT: report
+      # The archives, the release plan and the audit report, exactly as the checks above left them: the publish job publishes these
+      # bytes and installs nothing.
+      - name: Keep the verified archives for the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-verified
+          path: .release/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  # Publishes the archives the verify job checked, with the npm OIDC token. It installs no package and runs no code from the
+  # registry: npm at an exact version (npm bundles its own dependencies), the repository's scripts, which import nothing but
+  # Node's built-ins, and every action pinned by commit.
+  publish:
+    needs: verify
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate requested tag
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Match the checkout to the provenance commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - name: Install OIDC-capable npm
+        run: npm install --global npm@11.21.0 --ignore-scripts
+      - name: Take the verified archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-verified
+          path: .release
       - name: Publish exact verified archives, every package at once
         shell: bash
         # Hosted's capabilities, read with no token: its server.version is the serve hosted runs (scripts/hosted-serve-floor.mjs).
@@ -321,23 +369,64 @@ jobs:
           done
           [ "${#refused[@]}" -eq 0 ] || { echo "npm refused publishing ${refused[*]}; every package published was verified" >&2; exit 1; }
           [ "${#bad[@]}" -eq 0 ] || { echo "a published package failed verification against the registry: ${bad[*]}" >&2; exit 1; }
-      - name: Verify a fresh installation from the registry
-        run: node scripts/verify-published.mjs --package all
       - name: Retain exact release archives and evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: beta-release-${{ github.run_id }}
           path: .release/
           include-hidden-files: true
           if-no-files-found: ignore
 
+  # A fresh `npm install` of every published package, as a user's would resolve it, then a smoke run with the network denied. The
+  # install resolves from the registry with no lockfile, so it runs here, without the npm OIDC token. Every job after the npm
+  # release waits for it: the release is complete only once this installation passes.
+  fresh-install:
+    needs: publish
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Match the checkout to the provenance commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      # The npm the publish job published with; pnpm installs the root's devDependencies, whose yaml reads the lockfile's pins.
+      - name: Install npm and the repository's pnpm
+        run: npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Take the verified archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-verified
+          path: .release
+      - name: Verify a fresh installation from the registry
+        run: node scripts/verify-published.mjs --package all
+      - name: Retain the installation's receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: beta-release-${{ github.run_id }}-install
+          path: .release/published-all.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+
   # The Python client, parcha-agentrun (python/), on its own version line (python/pyproject.toml; docs/releasing.md), published to
-  # PyPI from the same reviewed tag, beside the npm packages: it depends on none of them, and waiting for them would ask for the
-  # npm-release approval a second time. PyPI trusted publishing: no token or secret, only this job's OIDC token, so every action is
+  # PyPI from the same reviewed tag, beside the npm packages: it depends on none of them. It waits for the verify job, as the
+  # publish job does, so the two ask for the npm-release approval at the same moment; waiting for publish would ask a second
+  # time. PyPI trusted publishing: no token or secret, only this job's OIDC token, so every action is
   # pinned by commit. A version already on PyPI is not published again.
   pypi:
-    needs: gate
+    needs: verify
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -450,7 +539,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           NPM_JOBS: publish
-          OTHER_JOBS: gate publish box image image-release chart chart-public
+          OTHER_JOBS: gate verify publish fresh-install box image image-release chart chart-public
           POLL_SECONDS: 30
           QUEUED_LIMIT_SECONDS: 900
           WATCH_SECONDS: 1380
@@ -555,9 +644,9 @@ jobs:
           if-no-files-found: error
 
   # Tags the two builds as one image, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once the approved publish job has
-  # published and verified the packages. A manifest list over the two digests, each with its SBOM and max provenance: seconds.
+  # published the packages and their fresh installation (fresh-install) passed. A manifest list over the two digests, each with its SBOM and max provenance: seconds.
   image-release:
-    needs: [publish, image]
+    needs: [fresh-install, image]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -600,7 +689,7 @@ jobs:
   # Every action is pinned by commit and BuildKit by digest. Its context is box/, which the npm package ships whole; the image
   # copies the helper alone from it, and the build takes no secret.
   box:
-    needs: gate
+    needs: verify
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -751,14 +840,14 @@ jobs:
           helm show chart "$CHART/agentrun" --version "${RELEASE_TAG#v}" \
             || { echo "::error::$CHART/agentrun ${RELEASE_TAG#v} can't be read with no credentials: the package is private. An org admin makes ghcr.io/parcha-ai/charts/agentrun public once, in the package's settings, then re-runs this job." >&2; exit 1; }
 
-  # The GitHub release, once everything it names is out: the npm packages (publish), the Python client (pypi), the server
+  # The GitHub release, once everything it names is out: the npm packages (publish, then fresh-install), the Python client (pypi), the server
   # image (image-release), the Helm chart (chart), and the box image and template (box). Its notes are the package changelogs' Breaking
-  # entries and the version's CHANGELOG.md section as the publish job's fold left them (the release-changelog artifact), then the install
+  # entries and the version's CHANGELOG.md section as the verify job's fold left them (the release-changelog artifact), then the install
   # lines (scripts/release-notes.mjs).
   # scripts/release-github.mjs publishes it on the existing tag, a prerelease for a beta: it never creates or moves a tag,
   # and stops, saying so, when the tag has a release already. The one job that writes to the repository.
   github-release:
-    needs: [publish, pypi, image-release, chart, box]
+    needs: [fresh-install, pypi, image-release, chart, box]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -808,7 +897,7 @@ jobs:
   # too, so its token names the website alone and asks for contents and pull requests only. Without the App the job
   # says so and stops. It continues on error, so the website never fails or blocks a release.
   website:
-    needs: [publish, github-release]
+    needs: [fresh-install, github-release]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     continue-on-error: true
     runs-on: ubuntu-latest

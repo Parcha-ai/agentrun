@@ -4,7 +4,7 @@
 // changed line is moved by the release's own versions, changelogs that only gain lines, and changes/ fragments deleted. Any
 // other difference stops the release, naming the files and the commits under the tag the gate never saw: the merge queue
 // can put pull requests ahead of the release pull request (beta.68 carried 11). The cure is a gate on the tag's commit itself:
-// its fragments, at the tag and unfolded, are the publish job's fold's to write into the release, so they are named, not refused.
+// its fragments, at the tag and unfolded, are the verify job's fold's to write into the release, so they are named, not refused.
 //   node scripts/release-gated-cut.mjs --tag <tag> [--cut <sha>]
 // Without --cut it reads the line from the pull request merged as the tag's commit (GITHUB_REPOSITORY, GH_TOKEN). It
 // fetches the cut by its sha when the checkout lacks it: a squash-merged release pull request's head is not on main.
@@ -85,7 +85,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 export function verdict({ cut, tag, cutTree, tagTree, changes, fragments, commits }) {
   const trees = `the tag ${short(tag)} (tree ${short(tagTree)}) and the gated cut ${short(cut)} (tree ${short(cutTree)})`;
   const late = fragments.length
-    ? `\n${plural(fragments.length, 'changes/ fragment')} at the tag, unfolded, which the publish job folds into the release: ${fragments.join(', ')}`
+    ? `\n${plural(fragments.length, 'changes/ fragment')} at the tag, unfolded, which the verify job folds into the release: ${fragments.join(', ')}`
     : '';
   if (cutTree === tagTree) return { pass: true, say: `The release is the tree the gate ran on: ${trees} are the same.${late}` };
   const moves = versionMoves(changes);
