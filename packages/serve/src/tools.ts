@@ -738,8 +738,8 @@ const browserTool: ToolEntry = {
       // The profile is the host's choice, never the model's: the agent's one sign-in, when the run was handed it.
       // A run given no stealth (host.browserStealth) says so in its policy: a relaunch asking for Verified or a place is
       // refused in words (pi-browser relaunchRefusal), and the provider gives none whatever is asked (claimBrowserProvider).
-      const base = host.browserStealth === false ? { ...DEFAULT_BROWSER_POLICY, stealth: false as const } : DEFAULT_BROWSER_POLICY;
-      const policy = kept ? { ...base, profile: { name: SIGN_IN_KEY, save: kept.save } } : base;
+      const stated = host.browserStealth === false ? { ...DEFAULT_BROWSER_POLICY, stealth: false as const } : DEFAULT_BROWSER_POLICY;
+      const policy = kept ? { ...stated, profile: { name: SIGN_IN_KEY, save: kept.save } } : stated;
       Object.assign(await tx.doc(browser.docs.Config, conversationId as never), { label: "run", run: host.where.ref.id, policy });
     });
     host.beforeResume(async (harness) => {
