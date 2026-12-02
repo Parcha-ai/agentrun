@@ -876,8 +876,10 @@ test("the setup skill asks every choice with the host's question tool, recommend
   assert.ok(skill.split(/^## /m)[1].startsWith("How to ask\n"), "How to ask is the first section, before anything that could read as 'just tell them'");
   const how = skillSection(skill, "How to ask");
   for (const tool of ["`AskUserQuestion`", "`request_user_input`", "`AskQuestion`", "`question`"]) assert.ok(how.includes(tool), tool);
-  assert.match(how, /Call the tool; don't write the choices as chat text when the tool is available\./);
-  assert.match(how, /Reply with a number\." Then stop\./, "a host with no tool gets a numbered fallback that stops the turn");
+  assert.match(how, /If you end the turn while a choice is unanswered, your final reply must contain\s+the question and every option/);
+  assert.match(how, /This applies even if the options already appeared in a tool or progress update/);
+  assert.match(how, /Return the complete question and all options as your final answer and finish the turn/);
+  assert.match(how, /Reply with a number\."\s+Then stop\./, "a host with no tool gets a numbered fallback that stops the turn");
   assert.match(how, /Never answer a question for the person, and never pass a flag that answers one\./);
   assert.doesNotMatch(skill, /\bbatch/i, "nothing tells the model to batch its questions into one message");
   const questions = setupQuestions(skill);
@@ -893,6 +895,20 @@ test("the setup skill asks every choice with the host's question tool, recommend
   }
   const options = Object.fromEntries(questions.map((q) => [q.header, q.options]));
   assert.deepEqual(options["Run where"], ["AgentRun Cloud", "Deploy locally", "Self host"]);
+  const codexExample = how.match(/^```json\n([\s\S]*?)\n```$/m);
+  assert.ok(codexExample, "Codex has a concrete question tool payload");
+  const { questions: codexQuestions } = JSON.parse(codexExample[1]);
+  assert.equal(codexQuestions.length, 1);
+  const [codex] = codexQuestions;
+  assert.equal(codex.title, questions[0].question);
+  assert.deepEqual(codex.options.map((option) => option.split(" — ")[0].replace(/ \(Recommended\)$/, "")), options["Run where"]);
+  assert.match(codex.options[0], /\(Recommended\) — /);
+  const where = skillSection(skill, "2. Choose where it runs");
+  const fallbackExample = where.match(/^```markdown\n([\s\S]*?)\n```$/m);
+  assert.ok(fallbackExample, "the destination has a concrete numbered fallback");
+  const fallbackChoices = [...fallbackExample[1].matchAll(/^(\d+)\. \*\*([^*]+)\*\*/gm)];
+  assert.deepEqual(fallbackChoices.map((choice) => Number(choice[1])), [1, 2, 3]);
+  assert.deepEqual(fallbackChoices.map((choice) => choice[2]), codex.options.map((option) => option.split(" — ")[0]));
   assert.deepEqual(options["Cloud agent"], ["Deploy an existing agent", "Create a new agent"]);
   assert.deepEqual(options.Scan, ["Check", "I'll tell you", "No, start fresh"]);
   assert.deepEqual(options.Host, ["My always-on machine", "Other providers"]);
