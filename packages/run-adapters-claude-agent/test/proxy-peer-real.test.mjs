@@ -19,9 +19,6 @@ const required = process.env.AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY === '1';
 let problem;
 try { verifyClaudeAgent({}); } catch (error) { problem = `${error.name}: ${error.message}`; }
 const skip = (problem && !required ? problem : false) || (process.platform === 'linux' ? false : 'reads Linux /proc');
-// These two refuse the CLI's own request now and then on a loaded host (issue #4555): a scan of /proc can land while a child
-// the CLI spawned still holds its connection, between fork and exec. Skipped until the check re-scans for that window.
-const flaky = skip || 'intermittent refusal of the CLI\'s own request (#4555)';
 const MODEL = 'claude-sonnet-5-5';
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-peer-real-'));
 /** Whether the request answers the tool call already: its last user message carries a tool result (the CLI's own system
@@ -43,7 +40,7 @@ async function session(t, key) {
   return { s, ran, provider, peerLines: () => logged.filter((line) => line.includes('model_proxy.peer')) };
 }
 
-test('a turn with a host tool call, then a follow-up turn: every request admitted from the CLI', { skip: flaky, timeout: 240_000 }, async (t) => {
+test('a turn with a host tool call, then a follow-up turn: every request admitted from the CLI', { skip, timeout: 240_000 }, async (t) => {
   const one = await session(t, 'step:peer-one');
   for (const text of ['Look x up.', 'And again.']) {
     await one.s.send(text);
@@ -55,7 +52,7 @@ test('a turn with a host tool call, then a follow-up turn: every request admitte
   assert.deepEqual(one.peerLines(), []);
 });
 
-test('two sessions at once on one host, each admitted from its own CLI', { skip: flaky, timeout: 240_000 }, async (t) => {
+test('two sessions at once on one host, each admitted from its own CLI', { skip, timeout: 240_000 }, async (t) => {
   const [a, b] = await Promise.all([session(t, 'step:peer-a'), session(t, 'step:peer-b')]);
   await Promise.all([a.s.send('Look it up.'), b.s.send('Look it up.')]);
   const ends = await Promise.all([a.s.turnEnd(), b.s.turnEnd()]);

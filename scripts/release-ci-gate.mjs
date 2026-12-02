@@ -23,11 +23,14 @@ const QUEUE_BRANCH = 'gh-readonly-queue/main/';
 const isPushRun = (run, sha) => run?.head_sha === sha && run?.event === 'push' && run?.head_branch === 'main';
 const isQueueRun = (run, sha) => run?.head_sha === sha && run?.event === 'merge_group' && typeof run?.head_branch === 'string' && run.head_branch.startsWith(QUEUE_BRANCH);
 
-// One run's verdict: completed, with a job named exactly each required check, every one of them `success`.
+// One run's verdict: a job named exactly each required check, every one of them `success`, in the run's latest attempt. A run
+// still running passes once its required jobs have: the queue merges on them, while jobs main does not require can run on for
+// minutes (beta.82's queue run passed verify at 06:09:02, main moved at 06:09:40, and the run finished at 06:10:35).
 function runVerdict(run, sha, required, label) {
-  if (run.status !== 'completed') return { pass: false, reason: `${label} on ${sha} is ${run.status}; wait for it to finish` };
-  if (!Array.isArray(run.jobs)) return { pass: false, reason: `the jobs of ${label} could not be read` };
-  for (const name of required) if (!run.jobs.some(job => job?.name === name)) return { pass: false, reason: `${label} has no ${name} job` };
+  const unfinished = run.status !== 'completed';
+  const waiting = { pass: false, reason: `${label} on ${sha} is ${run.status}; wait for it to finish` };
+  if (!Array.isArray(run.jobs)) return unfinished ? waiting : { pass: false, reason: `the jobs of ${label} could not be read` };
+  for (const name of required) if (!run.jobs.some(job => job?.name === name)) return unfinished ? waiting : { pass: false, reason: `${label} has no ${name} job` };
   const red = run.jobs.filter(job => required.includes(job?.name) && job.conclusion !== 'success');
   if (red.length) return { pass: false, reason: `${label}: ${red.map(job => `${job.name} is ${job.conclusion ?? job.status}`).join(', ')}` };
   return { pass: true };
@@ -92,7 +95,7 @@ export async function onMain({ repository, sha, token, fetchImpl = fetch, wait =
 }
 
 /**
- * Reads main's required checks and the merge-queue runs of `sha`; when the newest finished one is on main, its latest jobs.
+ * Reads main's required checks and the merge-queue runs of `sha`, the newest one's latest jobs and whether main holds `sha`.
  * Only when that run does not pass, or cannot be read, does it read the push runs on main and the newest one's jobs. Returns
  * `ciVerdict`.
  */
@@ -103,7 +106,7 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
     return Array.isArray(runs) ? runs : undefined;
   };
   const withJobs = async (run) => {
-    if (run?.status === 'completed') run.jobs = (await api(`repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, token, fetchImpl, wait)).jobs;
+    if (run) run.jobs = (await api(`repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, token, fetchImpl, wait)).jobs;
   };
   // The queue's run is the fast path, never a new way to fail: a read of it that fails after its retries leaves the verdict
   // to the push run, and a refusal names both.
@@ -113,7 +116,7 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
   try {
     queueRuns = (await runsOf('event=merge_group')) ?? [];
     const queued = queueRuns.find(run => isQueueRun(run, sha));
-    if (queued?.status === 'completed') {
+    if (queued) {
       await withJobs(queued);
       held = await onMain({ repository, sha, token, fetchImpl, wait });
       const verdict = ciVerdict(sha, queueRuns, required, { onMain: held });
