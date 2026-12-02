@@ -439,11 +439,20 @@ test('a oneOf with a branch the model\'s copy widens is offered as anyOf, so a v
   // Branches nothing widens are left a oneOf, as Codex forwards it (measured).
   const plain = P({ oneOf: [{ type: 'string' }, { type: 'number' }] });
   assert.deepEqual(lowerForCodex(plain).schema, plain);
-  // A node with an anyOf of its own keeps it, and the oneOf's branches go under allOf.
-  const both = lowerForCodex(P({ anyOf: [{ type: 'string' }, { type: 'number' }], oneOf: [{ type: 'string', not: { const: 'x' } }, { const: 'x' }] })).schema.properties.p;
-  assert.deepEqual(both.anyOf, [{ type: 'string' }, { type: 'number' }]);
-  assert.equal(both.allOf.length, 1);
-  assert.equal(both.allOf[0].anyOf.length, 2);
+  // A $ref into a moved branch follows it, so the copy names no place it no longer has.
+  const reffed = { type: 'object', properties: { p: { oneOf: [{ type: 'string', maxLength: 3 }, { type: 'number' }] }, q: { $ref: '#/properties/p/oneOf/0' } } };
+  const copy = lowerForCodex(reffed).schema;
+  assert.equal(copy.properties.q.$ref, '#/properties/p/anyOf/0');
+  assert.deepEqual(copy.properties.p.anyOf[0], { type: 'string', maxLength: 3 });
+  assert.equal(reffed.properties.q.$ref, '#/properties/p/oneOf/0', 'the original is never changed');
+  assert.ok(takes(copy, { p: 'abc', q: 'abc' }) && !takes(copy, { p: 'abc', q: 7 }), 'the moved $ref still resolves');
+  // A oneOf beside an anyOf of its own is never moved under an allOf (a shape the adapter refuses): one only a bound
+  // Codex strips widens is left as it is, and offered; one a lowered keyword widens is refused there.
+  const bounded = P({ anyOf: [{ type: 'string' }, { type: 'number' }], oneOf: [{ type: 'string', maxLength: 3 }, { type: 'number' }] });
+  assert.deepEqual(lowerForCodex(bounded).schema, bounded);
+  assert.deepEqual(codexSchemaProblems('t', bounded), []);
+  const lowering = P({ anyOf: [{ type: 'string' }, { type: 'number' }], oneOf: [{ type: 'string', not: { const: 'x' } }, { const: 'x' }] });
+  assert.deepEqual(codexSchemaProblems('t', lowering), ['t: /properties/p/oneOf: oneOf beside anyOf, with a shape the adapter lowers in its branches is not supported by Codex 0.164.0 (it drops or retypes it)']);
 });
 
 test('a lowered keyword that marks what it matches as evaluated is refused beside a restrictive unevaluatedProperties or unevaluatedItems', () => {

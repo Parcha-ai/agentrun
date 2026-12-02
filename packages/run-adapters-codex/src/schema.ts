@@ -200,10 +200,11 @@ function copyOf(value: unknown): unknown {
  *  shape whose drop only widens it (a subschema under one is gone with it), with a scalar enum or const typed; `schema`
  *  itself is never changed. `lines`: one per position of the copy that has a lowered or a stripped keyword, sorted by
  *  JSON pointer, `<path>: <type>, <words>`. The host checks each call against the original. */
-export function lowerForCodex(schema: unknown): { schema: unknown; lines: string[]; annotating: string[] } {
+export function lowerForCodex(schema: unknown): { schema: unknown; lines: string[]; annotating: string[]; stuck: string[] } {
   const copy = copyOf(schema);
   const lowered = new Map<object, string[]>();
   const annotating: string[] = [];
+  const stuck: string[] = [];
   if (isObject(copy)) {
     // Each position lowered before its children are read, so a subschema under a lowered keyword is never walked.
     const stack: Position[] = [{ pointer: "", path: "", node: copy, inAllOf: false }];
@@ -218,9 +219,9 @@ export function lowerForCodex(schema: unknown): { schema: unknown; lines: string
       const below = childrenOf(here);
       for (let i = below.length - 1; i >= 0; i -= 1) stack.push(below[i]!);
     }
-    anyOfWhereWidened(copy, lowered);
+    stuck.push(...anyOfWhereWidened(copy, lowered));
   }
-  return { schema: copy, lines: linesOf(copy, lowered), annotating };
+  return { schema: copy, lines: linesOf(copy, lowered), annotating, stuck };
 }
 
 /** The keywords whose subschemas mark the properties or items they match as evaluated: lowered, those are no longer
@@ -233,17 +234,39 @@ const CHECKING = ["minLength", "maxLength", "maxItems", "minProperties", "maxPro
 /** Each `oneOf` of `copy` with a branch that is wider in the model's copy than in the original (a lowered keyword, one
  *  Codex strips that checks a value, or a `$ref` that may reach either) becomes `anyOf`, in place: widened, two branches
  *  may both match a value only one matched before, which `oneOf` would refuse. `anyOf` takes every value `oneOf` took. Its
- *  words say exactly one must match; the host checks that against the original. */
-function anyOfWhereWidened(copy: Record<string, unknown>, lowered: Map<object, string[]>): void {
+ *  words say exactly one must match; the host checks that against the original. A local `$ref` into a moved branch is
+ *  pointed at its new place. A `oneOf` beside an `anyOf` of its own is not moved (the two would need an `allOf`, whose
+ *  members Codex strips unmeasured): it is left as Codex forwards it, and the pointer of one whose branches hold a
+ *  lowered keyword is answered, for the lowering to be refused there. */
+function anyOfWhereWidened(copy: Record<string, unknown>, lowered: Map<object, string[]>): string[] {
+  const reachesLowered = (branch: unknown) => positions(branch).some(({ node }) => lowered.has(node));
   const widened = (branch: unknown) => positions(branch).some(({ node }) => lowered.has(node) || typeof node.$ref === "string" || CHECKING.some((key) => node[key] !== undefined));
-  for (const { node } of positions(copy).reverse()) {
+  const moved: string[] = [];
+  const stuck: string[] = [];
+  // Deepest first (positions is depth first, so reversed a node comes after everything below it): a moved branch's
+  // pointer is rewritten in each `$ref` before its ancestors' are.
+  for (const { pointer, node } of positions(copy).reverse()) {
     if (!Array.isArray(node.oneOf) || !node.oneOf.some(widened)) continue;
-    const branches = node.oneOf;
+    if (node.anyOf !== undefined) {
+      if (node.oneOf.some(reachesLowered)) stuck.push(`${pointer}/oneOf`);
+      continue;
+    }
+    node.anyOf = node.oneOf;
     delete node.oneOf;
-    if (node.anyOf === undefined) node.anyOf = branches;
-    else node.allOf = [...(Array.isArray(node.allOf) ? node.allOf : []), { anyOf: branches }];
     lowered.set(node, [...(lowered.get(node) ?? []), "exactly one of the alternatives must match"]);
+    moved.push(pointer);
   }
+  if (moved.length) {
+    const refs = positions(copy).filter(({ node }) => typeof node.$ref === "string" && node.$ref.startsWith("#/"));
+    for (const at of moved) {
+      const from = `#${at}/oneOf`;
+      for (const { node } of refs) {
+        const ref = node.$ref as string;
+        if (ref === from || ref.startsWith(`${from}/`)) node.$ref = `#${at}/anyOf${ref.slice(from.length)}`;
+      }
+    }
+  }
+  return stuck;
 }
 
 /** The shapes of `schema` Codex would drop, narrow or retype once the adapter has lowered it (lowerForCodex), as one refusal
@@ -252,7 +275,10 @@ function anyOfWhereWidened(copy: Record<string, unknown>, lowered: Map<object, s
 export function codexSchemaProblems(tool: string, schema: unknown): string[] {
   const problems: string[] = [];
   const refuse = (pointer: string, keyword: string) => problems.push(`${tool}: ${pointer || "/"}: ${keyword} is not supported by Codex 0.164.0 (it drops or retypes it)`);
-  const { schema: lowered, annotating } = lowerForCodex(schema);
+  const { schema: lowered, annotating, stuck } = lowerForCodex(schema);
+  // A oneOf beside an anyOf, with a lowered keyword in its branches: it cannot be offered as anyOf, and left a oneOf its
+  // widened branches may overlap.
+  for (const at of stuck) refuse(at, "oneOf beside anyOf, with a shape the adapter lowers in its branches");
   // A lowered keyword that marks what it matches as evaluated, beside an `unevaluatedProperties` or `unevaluatedItems`
   // anywhere in the schema that is false or a schema: dropped, it would leave that keyword refusing or retyping values the
   // original takes.
