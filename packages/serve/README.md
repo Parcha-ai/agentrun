@@ -335,7 +335,7 @@ and at 64 characters. A run is one trace, sampled whole or not at
 all (`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`). A request billed to a plan, and every turn of a plan harness,
 has `agentrun.billing=plan` and no token counts, and so does the run's `invoke_agent` span: a plan harness's from its
 start, any other run's once a request a plan billed ends. No span holds content (a prompt, a message, a tool's arguments or
-result), whatever `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` says; content capture comes later. Reasoning tokens are
+result) unless the runner opts in ([Content capture](#content-capture-opt-in), below). Reasoning tokens are
 not on chat spans yet: the usage a run's requests are booked with does not count them apart. Nor is
 `gen_ai.response.model`, but on a native job's turn and a backend SDK run's job, whose harness says which model
 answered: the model asked for is `gen_ai.request.model`. The exporter takes the standard
@@ -417,7 +417,51 @@ the variable and the origin alone: `[otel] tracing is off: OTEL_EXPORTER_OTLP_TR
 password, since the key goes to it: https://collector.example:4318` (or `takes no query or fragment: ...`, or `is not a
 URL`). Put a credential in `OTEL_EXPORTER_OTLP_HEADERS` instead.
 
+### Content capture (opt-in)
+
+Content is off by default: no span holds a prompt, a message, or a tool's arguments or result. The runner puts it on
+its traces only when its own environment opts in, as the [GenAI conventions][otel-content] describe:
+
+- `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY` (or `SPAN_AND_EVENT`, in any case), the conventions' own
+  variable. When it is set it decides: `NO_CONTENT`, `EVENT_ONLY` or any other value keeps content off. No span event is
+  ever made.
+- When that one is unset, `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true`, the variable OpenTelemetry's GenAI
+  instrumentations read.
+
+Set it where the runner starts (the server, or `agentrun-serve runner`). Like every `OTEL_*` variable it never reaches
+a run; a run in a process of its own is told by its runner, and posts its content to it. It covers a run on a pi or CLI
+harness, whose trace is made from its session's events. On pi, the model's text is each turn's answer as pi keeps it
+in its own record (read as the turn ends), so text pi's model says before a tool call in the same turn is not among
+the output messages; a pi-native tool's result (the browser's, a subagent's) is kept as a host tool's is. Codex's own
+built-in tools report no result text, so their spans carry none. A workflow's run, a backend SDK run and a native
+job carry no content yet: their spans are as they are with capture off.
+
+| Span | Attribute | Value |
+| --- | --- | --- |
+| `invoke_agent` | `gen_ai.system_instructions` | The session's system prompt, a text part per piece. |
+| `invoke_agent` | `gen_ai.input.messages` | Each message the run's model was given in the claim (its input, a follow-up, a steer), role `user`, once its session placed it: one placed again under the same request id is one message. |
+| `invoke_agent` | `gen_ai.output.messages` | Each message of the model's text in the claim, role `assistant`. |
+| `execute_tool` | `gen_ai.tool.call.arguments` | The call's arguments, as JSON. A call the harness refused has none. |
+| `execute_tool` | `gen_ai.tool.call.result` | Its result, for a call that succeeded: the conventions keep none for a failed one. |
+
+A `chat` span holds none: a request's body is its harness's wire, which the runner passes on unread. Each value is the
+conventions' JSON, sent as a string (the OpenTelemetry JS API holds no structured attribute value). Every string goes
+through the run's redactor first, the one that cuts the run's secrets from its records, so a secret the runner holds is
+`[redacted]`; then each attribute's whole value goes through it again, so a secret split across a value's strings or
+across messages is cut too (the whole attribute is `[redacted]` where it cannot be cut in place). A secret it does not hold (one the model wrote, or one in a file a tool read) is sent as it is. Each
+attribute is at most 16,384 bytes of UTF-8 (`CONTENT_MAX`): a message list keeps its newest 64 messages and cuts each
+one's text to the same length until they fit, any other value is cut at its end, and a cut ends in `…[cut]`. Off, every
+span is byte for byte what it was before the setting existed.
+
+On, the content lives in your tracing backend, under its retention, and anyone who can read the project's traces
+there can read every prompt, answer and tool result. In Sentry that is every member of the organization while its
+Open Membership is on (Sentry's default: any member can join any team), else the members of the teams that own the
+project, and always its owners and managers ([Sentry: membership][sentry-membership]). Turn it on only where that
+backend may hold what your runs see.
+
 [otel-agent-spans]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-agent-spans.md#L213-L272
+[otel-content]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-spans.md#L531-L569
+[sentry-membership]: https://docs.sentry.io/organization/membership/
 
 To send traces to Sentry (two variables: its OTLP endpoint and its `x-sentry-auth` header) or to any other backend
 through an OpenTelemetry Collector, and for what Sentry's Agents view shows of a run, see
@@ -4675,9 +4719,44 @@ words.
 
 `GET /v2/capabilities` says whether the hook is set, as `features.launch_hook` (`true` or `false`), so a backend can
 check it before it relies on its host deciding. A server that serves the run API only (`AGENTRUN_API_ONLY=1`) and has
-no hook hands its host nothing: no trigger firing, and no workspace's repository scan, which starts its run here. Its
-start says so once, in one line at error level that names each (`event=launch_hook_off level=error
-off=trigger_firings,workspace_scans`) and the two settings to set. A server that is not API-only prints no such line.
+no hook hands its host nothing: no trigger firing, no workspace's repository scan, which starts its run here, and
+nothing its agents learn, none of which is kept ([below](#what-an-agent-learns-on-an-api-only-server)). Its start says
+so once, in one line at error level that names each (`event=launch_hook_off level=error
+off=trigger_firings,workspace_scans,learning`) and the two settings to set. A server that is not API-only prints no
+such line.
+
+#### What an agent learns, on an API-only server
+
+On an [API-only](#api-only) server the same host judges what an agent [learns](#learning) before it is kept, over the
+same hook, URL and secret. Two kinds of POST go to it, `kind` in the signed body (a body with no `kind` is a firing):
+
+```json
+{ "kind": "learning_correction", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
+  "correction": { "line": "- Use metric units.\n", "file": "- Always cite sources.\n- Use metric units.\n" } }
+{ "kind": "learning_workflow", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
+  "workflow": { "name": "answer", "workflow": "{ \"v\": 2, ... }", "readme": "---\nname: answer\n..." } }
+```
+
+- `learning_correction`: `file` is `corrections.md` as it would be saved with the run's new line (`line`): every later
+  run reads all of it. Asked inside the save; a save another write beat asks again over the newer file.
+- `learning_workflow`: a draft its run's compile turn wrote, once it passed every other check, as it would be committed.
+
+`event_id` is the message's `webhook-id`. The host answers 2xx with `{"verdict": "keep"}` or
+`{"verdict": "refuse", "category": "..."}` (lower case, digits and `_`; any other category is left out). Any other
+answer, none within 10 s, or no hook at all keeps nothing of what was asked: a refused or unjudged correction is left
+out of its run's merge (a draft beside it still lands), and a refused or unjudged draft is never committed, and its
+compile turn asks the model nothing more (it is the compile's failed attempt). The run itself stands: it ended before
+its learning was asked about. The run's learning says why, with the rule `host_refused` or `host_unjudged`.
+
+The secret stays the server's: a runner beside the server asks it in its process, and a runner apart writes the ask to
+the store (`learning_ask:<event_id>`), which the server sends and answers within the same 10 s. A server that is not
+API-only asks nothing.
+
+An API-only server with no hook says so twice: its start's `launch_hook_off` line names `learning` among what goes
+undecided, and `GET /v2/capabilities`' `learning` answers `kept: false`, `judged_by: "host"` and
+`not_kept: "no_launch_hook"`, so a console can say nothing is learned instead of showing an empty learning tab. With
+the hook set it answers `kept: true, judged_by: "host"`; a server that is not API-only answers
+`kept: true, judged_by: null`. An older server sends none of the three.
 
 ## Uploads
 

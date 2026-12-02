@@ -30,6 +30,7 @@ import { absorbedProviders } from "../prices.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { genAiTracing, type GenAiTracing, type RunTrace } from "../otel/tracer.js";
+import { inputSaid } from "../otel/content.js";
 import { requestModel, type SpecTrace, tracedAgent, tracedEvent } from "../otel/genai.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
@@ -136,8 +137,10 @@ function cardOf<A extends Record<string, unknown> | undefined>(tool: string, sho
 /** `ran`: the calls of a tool the run's journal shows (toolCalls: run to a good end, and every one with a result), read
  *  now (a tool's own ask counts by it, with the calls its gate let through that have no result yet). `approved`: whether
  *  a person has approved the call by its id (its answer in the journal an allow, or their approve for it waiting to be
- *  taken), so a call its tool asks about that a person approved is counted with those let through before it runs. */
-export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean; readonly ran?: (tool: string | ((name: string, args: unknown) => boolean)) => Promise<ToolCalls>; readonly approved?: (callId: string) => Promise<boolean> }) => GateAnswer | Promise<GateAnswer>) & {
+ *  taken), so a call its tool asks about that a person approved is counted with those let through before it runs; with
+ *  `reasoned`, the call asks for a reason of its own (`because`: a tool quota's ask, its tool's own), which only its own
+ *  approval answers, never the approved card of a learned_workflow call it is nested in. */
+export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean; readonly ran?: (tool: string | ((name: string, args: unknown) => boolean)) => Promise<ToolCalls>; readonly approved?: (callId: string, reasoned?: boolean) => Promise<boolean> }) => GateAnswer | Promise<GateAnswer>) & {
   readonly askedAs?: (tool: string, args?: unknown) => string;
   /** A tool's setting now, by any name a call reaches the gate by (a harness's own, Codex's `web_search`), read again at
    *  each ask: what the session reads (SessionIO.permission) for a tool no call of which reaches the gate before it runs. */
@@ -2212,10 +2215,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         // The run's trace, from its claim's start, once its spec says what runs (a restart's spec changes nothing of it).
         // The tracing is made long before (as the loop is): waited for only on the rare claim whose spec beat it.
-        trace ??= (tracing ?? (await tracingMade)).now?.open({ startedAt: claimedAt });
+        // Its content (otel/content.ts, where the runner captures it) goes through the runner's redactor first.
+        const traceOn = (tracing ?? (await tracingMade)).now;
+        trace ??= traceOn?.open({ startedAt: claimedAt, redact: deps.redact });
         // Its agent, as the spec read it from the store, cut by the runner's redactor and of every secret shape (tracedAgent).
         const { agent, ...route } = spec.trace ?? {};
         trace?.known({ runId: claim.runId, ...(agent ? { agent: tracedAgent(agent, deps.redact) } : {}), harness: spec.adapter.id, ...(spec.facts?.wire === "plan" ? { plan: true } : {}), ...route });
+        if (traceOn?.content && spec.session.system.length) trace?.event({ type: "instructions", parts: spec.session.system });
         mcp = spec.mcp;
         specNow = spec;
         specKnown = true;
@@ -3120,10 +3126,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Every harness's events reach its trace first (its tool calls, a plan harness's turns), with a record or without.
         const recorded = record ? onEvent(record) : undefined;
         const traceAnd = (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
-          trace?.event(tracedEvent(event, { mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined, redact: deps.redact }));
+          trace?.event(tracedEvent(event, { mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined, redact: deps.redact, ...(tracing?.now?.content ? { content: true } : {}) }));
           recorded?.(event);
         };
-        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent: traceAnd, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }) };
+        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent: traceAnd, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }), ...(tracing?.now?.content ? { content: true as const } : {}) };
         // The end-of-run turn an earlier claim asked and never saw end (its runner lost mid look-back or mid compile): the
         // root's newest input still in flight is that turn's (end-of-run.ts REFLECT_PREFIX), which pi picks up again as its
         // session opens. The job's turn ended before it, answered: this pass runs no job turn (no recovery as the job's, no
@@ -3142,7 +3148,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
-        session = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
+        // Where the runner captures content, each message the model is given (its input, a follow-up, a steer) is its trace's.
+        const sessionOpened = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
+        session = tracing?.now?.content ? inputSaid(sessionOpened, (text) => trace?.event({ type: "input", text })) : sessionOpened;
         root = await harness.root(context);
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
@@ -3389,8 +3397,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const given = (await spec.gate?.({ callId, tool: catalog as never, args }, { ran: ranOf, approved: cardedOf(spec, catalog) })) ?? "allow";
             if (given === "deny") return { text: setToDenyText(asked, undefined, "server", "no"), isError: true, refused: true, fresh: true };
             if (typeof given === "object" && "deny" in given) return { text: given.deny, isError: true, refused: true, fresh: true };
-            if (given !== "allow" && !learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(catalog)) {
-              return { text: `This ${asked} call needs a person's approval, which a learned workflow run first cannot wait for; it was not run.`, isError: true, refused: true, fresh: true };
+            // An ask with a reason of its own (a tool quota's) is the call's alone: the card never answers it.
+            const because = typeof given === "object" && "ask" in given ? given.because : undefined;
+            if (given !== "allow" && (because !== undefined || !learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(catalog))) {
+              return { text: `This ${asked} call needs a person's approval${because !== undefined ? ` (${because})` : ""}, which a learned workflow run first cannot wait for; it was not run.`, isError: true, refused: true, fresh: true };
             }
             // pi keeps no record of the loop's, whose wrapper writes a CLI's: each call's start and end go on the step's
             // record (`onRecord`), as pi's own nested calls go on one (nestedRecord), so the run's counts of its calls (a
@@ -3850,8 +3860,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const because = typeof given === "object" && "ask" in given ? given.because : undefined;
       let decision = shown ? ("ask" as const) : (given as Exclude<GateAnswer, { readonly ask: unknown }>);
       // A call nested in a learned_workflow call a person approved, of an MCP tool that call's card named: its ask is
-      // answered by that approval, as the card they saw named it (never one built again now). Any other asks for itself.
-      if (call.nested === true && decision === "ask" && learnedApprovedTools(await approvedCardOver(call.callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool)) decision = "allow";
+      // answered by that approval, as the card they saw named it (never one built again now). An ask with a reason the
+      // card never showed (`because`: a tool quota's ask, its tool's own) asks for itself, and so does any other.
+      if (call.nested === true && decision === "ask" && because === undefined && learnedApprovedTools(await approvedCardOver(call.callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool)) decision = "allow";
       // Asked about by the name the gate gives (its settings key, as main's pending approval is named), else the call's own;
       // an MCP call by its catalog name (tool) either way, never pi's wire name, and so are its call and its price.
       // A script's computer op is asked about by the tool it is held to (RunGate.askedAs with its arguments: bash for its
@@ -3911,9 +3922,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
 
   /** Whether the call `callId` of `tool` runs on a person's approval: its own (approvedOf), or that of the
    *  learned_workflow call it is nested in, whose approved card named `tool` (approvedCardOver), which lets it run
-   *  (preIntentGate, servedNested). */
-  function cardedOf(spec: AdapterRunSpec, tool: string): (callId: string) => Promise<boolean> {
-    return async (callId) => (await approvedOf(callId)) || learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool);
+   *  (preIntentGate, servedNested). A call that asks for a reason of its own (`reasoned`) runs on its own approval
+   *  alone. */
+  function cardedOf(spec: AdapterRunSpec, tool: string): (callId: string, reasoned?: boolean) => Promise<boolean> {
+    return async (callId, reasoned) => (await approvedOf(callId)) || (reasoned !== true && learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool));
   }
 
   /** An ask's answer: one in the journal stands; else the approve or deny the runner hands over on a resume; else ask and

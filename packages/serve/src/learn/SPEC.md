@@ -340,6 +340,8 @@ person's whole-file edit past it, are refused, nothing dropped.
 | `workflow` | a draft the workflow DSL refuses (a tool off the list among it), one not JSON, one whose dry run failed, one whose answering step (the model node writing the key `output.path` reads) names tier `fast`, one whose model step off the fast tier reads a page it fetched (compact state, below), one whose answer carries quotes of pages it fetched with no code quote check (below), or a README that does not name its folder or has no description (a draft is always both files: one answer gives them) |
 | `no_tool_list` | a draft that names a tool, checked with no tool list |
 | `executable_node` | a draft with a `code` node, or a call via shell or executor |
+| `host_refused` | on an API-only server, a draft that passed every other check, or `corrections.md` with a run's new line, that the launch hook's host refused (`learning-judge.ts`) |
+| `host_unjudged` | the same, where the host did not answer `keep` or `refuse` within 10 s, or the server has no launch hook: nothing unjudged is kept |
 
 - A character a reader does not see: format and default-ignorable characters (zero-width, bidi controls, tag
   characters), private use, line and paragraph separators and control characters other than tab and newline. An
