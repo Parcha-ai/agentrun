@@ -8,8 +8,9 @@
 // published price, an estimate: its price on a 2xx; nothing on a 4xx other than a 408 (Parallel refused it before any
 // work); and its price on a 408, a 5xx or a request that failed or was stopped after it was sent, which Parallel may
 // have billed, as the decision provider books Parallel's (@parcha/agentrun-decisions).
-// A request with no run's ledger to book it on, or to an endpoint with no price here, is never sent: it fails closed,
-// as a priced MCP call does (mcp-gateway.ts).
+// A request with no run's ledger to book it on is never sent: it fails closed, as a priced MCP call does
+// (mcp-gateway.ts). One to an endpoint with no price here is sent and booked at $0 under its provider, which the host
+// pays (prices.ts absorbedProviders).
 // The ledger a request is booked on (the run's RunTools, its pause, the call it runs under) is set around the call: around
 // each host tool call by the adapter loop's `bookedIn`, around a workflow call node's tool by its own (workflow-spec.ts),
 // and narrowed to the tool's own call by `booking`, where the web tools are bound (tools.ts). The client deep inside a

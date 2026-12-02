@@ -34,8 +34,9 @@ export function keyedClient({ who, base, headers, feeOf, timeoutMs, refuseOn, ch
     who,
     live: () => !refused,
     async post(path, body, signal) {
-      const fee = feeOf(path, body);
-      if (!fee) throw new PaidRefused(`${who}'s ${path} was not sent: it has no price here`);
+      // A request with no price here is sent and booked at $0 under its provider, which the host pays (serve's
+      // absorbedProviders).
+      const fee = feeOf(path, body) ?? { name: `${who}'s ${path}`, by: who.toLowerCase(), usd: 0, basis: `${who}'s ${path} has no price here; its provider's charge is the host's` };
       // What was sent and its fee: the body as asked, or, when the cap held less than its fee (Fee.least), the body
       // fitted to that hold (fitOf), whose fee is never above it.
       let sent: { body: unknown; fee: Fee } = { body, fee };

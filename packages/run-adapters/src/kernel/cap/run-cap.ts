@@ -63,6 +63,9 @@ export interface RunCapOptions {
    *  deployment's host (RunBookingOptions.servedBy): the request is booked to it, though its admission held it against
    *  the model's own provider, since which deployment serves a request is known only once it answered. */
   servedBy?(host: string): string | undefined;
+  /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
+   *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
+  absorbs?(provider: string): boolean;
 }
 
 /** A run's decisions on its one cap: each admitted before it is sent and settled once it answered. */
@@ -147,9 +150,10 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.heldUsd ? { heldUsd: options.heldUsd } : {}),
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
     ...(options.allowances ? { allowances: options.allowances } : {}),
+    ...(options.absorbs ? { absorbs: options.absorbs } : {}),
   });
-  /** Whether the run has allowances now: its charges are then told apart by provider. */
-  const charges = () => (options.allowances?.()?.length ?? 0) > 0;
+  /** Whether the run's charges are told apart by provider: on a run with allowances, or with providers the host absorbs. */
+  const charges = () => options.absorbs !== undefined || (options.allowances?.()?.length ?? 0) > 0;
   // A request on a free model (freeRequest), under a cap or none. The dollar cap cannot stop such requests, so a model
   // request of the run's own sessions past the run's limit of them (`freeRequests`) is refused for good, before the
   // dollar rule; one within it goes to the rule, and its admission says it counts (`freeRequest`, written on its
@@ -159,6 +163,8 @@ export function runCap(options: RunCapOptions): RunCap {
   // (CapModel.plan) is admitted `plan`: $0 to the run however it ends, cut by a crash included. A request is never both:
   // freeModel refuses a plan model (its listing's price is no price), so `free` is false for every plan request, and the
   // plan mark is returned before the free one is looked at. One the rule refused stays refused.
+  // With only absorbed providers told apart (no allowances), a model request names its provider only when absorbed.
+  const chargerOf = (by: string | undefined) => (by === undefined || (options.allowances?.()?.length ?? 0) > 0 || options.absorbs?.(by) ? by : undefined);
   const limit = options.freeRequests;
   const own = options.maxRequests;
   const judge: BeforeRequest = async (request) => {
@@ -175,7 +181,7 @@ export function runCap(options: RunCapOptions): RunCap {
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
     // On a run with allowances, a model request is booked with who charges for it (its model's provider), so every later
     // check counts it against that provider's allowance.
-    const by = !request.paid && charges() ? pricing.modelOf(request.model, request.route)?.chargedBy : undefined;
+    const by = !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
     const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
     if (!free) return charged;
     return { ...(charged ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };
@@ -205,7 +211,7 @@ export function runCap(options: RunCapOptions): RunCap {
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances ? { charges, ...(options.servedBy ? { servedBy: options.servedBy } : {}) } : {}) });
+  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs ? { charges } : {}), ...(options.allowances && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   return {

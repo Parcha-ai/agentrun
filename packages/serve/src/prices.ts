@@ -83,6 +83,13 @@ export function browserPrices(env: NodeJS.ProcessEnv): BrowserPrice[] {
 /** GET /settings/prices' answer. */
 export const pricesInForce = (env: NodeJS.ProcessEnv): { compute: ComputePrice[]; browser: BrowserPrice[] } => ({ compute: computePrices(env), browser: browserPrices(env) });
 
+/** The providers whose charges this server pays itself, apart from a run's cap (runCap's `absorbs`): its own decision
+ *  provider (jev, billed by typesafe) and its web providers. Their steps are never refused for a run's budget and count
+ *  against neither its cap nor an allowance; each is still booked under its provider. AGENTRUN_ABSORBED_PROVIDERS, a
+ *  comma-separated list, replaces the default; set it empty to hold them to the cap. */
+export const absorbedProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> =>
+  new Set((env.AGENTRUN_ABSORBED_PROVIDERS ?? "jev,typesafe,parallel,exa,firecrawl").split(",").map((one) => one.trim()).filter(Boolean));
+
 /** The providers a run's allowance may name (run-limits.ts KnownProviders): each computer and browser provider GET
  *  /settings/prices lists, each model provider whose key this server takes (model.ts MODEL_KEYS), and each provider a
  *  gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS: azure), as their charges name them. A plan's
