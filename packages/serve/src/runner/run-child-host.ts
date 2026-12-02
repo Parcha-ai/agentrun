@@ -53,7 +53,7 @@ import { runZone } from "../environment.js";
 import { shadowRunId } from "../learn/audit.js";
 import { agreeOnOf } from "../learning-setting.js";
 import { childLearningOf } from "./child-learning.js";
-import { noMountCredential, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
+import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilClaim, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -106,7 +106,6 @@ import { beginSourceIO, type SourceIOReceipt } from "../source-sync/io.js";
 import type { ProjectCheckpoint, ProjectUncertain } from "../source-sync/checkpoints.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import { agentsShut, attachedIn, type RunComputer, runTools, type RunTools } from "../workspace/run-tools.js";
-import { localWorkspace } from "../workspace/local.js";
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -787,6 +786,22 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       releases.push(() => made.release());
       return made;
     })());
+  /** The run's Workspace for this claim (run-workspace.ts), opened once at its first use and held by every use after it:
+   *  the inputs, the archil and computer answers, the MCP's filing. Mode 2's open ensures the run's folder and sweeps its
+   *  exec spill folder (a lost earlier claim's too) once, at the inputs, before the run's process starts and so before
+   *  anything writes there; its end sweeps it again at the claim's release, after the computer's release and before the
+   *  Archil claim's (registered after archilOf's). Each claim opens its own: a handle is never another claim's. */
+  let opened: ReturnType<typeof openedAtUse> | undefined;
+  const runWorkspace = async (): Promise<Workspace> => {
+    const made = await archilOf();
+    if (!opened) {
+      const at = opened = openedAtUse(() => made === undefined
+        ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
+        : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log }));
+      releases.push(() => at.end());
+    }
+    return opened.workspace();
+  };
   /** Whether the claim's run holds a model key of its own now (its launch, as this runner opens it): its process is then
    *  handed none of the server's (claim-secrets.ts keyedAtClaim, held here for the runner's answers). */
   const runKeyed = async () => (await openRunModelKey(keys, claim.runId)) !== undefined;
@@ -927,18 +942,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // What the gateway files goes in the run's own files. In Mode 1 that is the run's folder on this machine. In Mode 2
       // it is the run's disk: through the computer this claim made once it mounts the folder (mountedFolder, the computer
       // answer's), since the mount holds the disk's write delegation; over the disk's file API when no computer mounts it.
-      // That Workspace is opened at the first answer that files something, not at the claim: a claim whose MCP files
-      // nothing opens none (an open lists the run's folder, and makes it when it is missing). It only writes files over the
-      // disk's file API and runs no command, so it sweeps no exec spill folder, at its open or at its end (sweep: false): it
-      // opens mid-run, beside the archil answer's Workspace, whose commands may still be reading their spill files there.
-      // Opened once, and let go at the claim's release; an open that failed is tried again at the next answer. Its release is
-      // registered here, before any open, so an open still running at the release is ended too, and a filing after it opens
-      // nothing (openedAtUse). work() is read only when a call's answer files something (mcp-gateway.ts textOf, fileResults).
-      // Never under .agents/, as a spec's filing is (run-tools.ts agentsShut).
-      const disk = await archilOf();
-      const overTheDisk = disk === undefined ? undefined : openedAtUse(() => openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: disk, sweep: false, log }));
-      if (overTheDisk) releases.push(() => overTheDisk.end());
-      const filed = async () => agentsShut(overTheDisk === undefined ? localWorkspace(runFolder(deps.data, run.agentId, claim.runId)) : mountedFolder ?? await overTheDisk.workspace());
+      // That is the claim's one Workspace (runWorkspace), the one its archil answer's commands run on, asked for only when an
+      // answer files something; after the claim's release a filing opens nothing (openedAtUse). work() is read only when a
+      // call's answer files something (mcp-gateway.ts textOf, fileResults). Never under .agents/, as a spec's filing is
+      // (run-tools.ts agentsShut).
+      const filed = async () => agentsShut(mountedFolder ?? await runWorkspace());
       const made = await mcpForClaim({ claim, store, sealKey, grants: granted, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...claimMetering(deps, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
@@ -1086,16 +1094,14 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const made = await archilOf();
       const mode: 1 | 2 = made === undefined ? 1 : 2;
       const noExec = noExecRegionOf(made);
-      const ws = made === undefined
-        ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-        : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
+      const workspace = await runWorkspace();
       const say = typeof ask.say === "function" ? ask.say : undefined;
       const computeLedgers = heldComputeLedgers(ask.compute, ledger);
       const got = await deps.computerForClaim(
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, workspace, sealKey,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1109,22 +1115,23 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
           ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
           ...(typeof ask.onComputerNote === "function" ? { onComputerNote: ask.onComputerNote } : {}),
+          ...(typeof ask.onMade === "function" ? { onMade: async (kind: string) => void (await ask.onMade!(String(kind))) } : {}),
+          ...(ask.startNow === true ? { startNow: true as const } : {}),
         } as never,
       );
-      releases.push(() => ws.end());
       // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
       // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
       // API, which says in its answer that the file could not be saved.
-      if (mode === 2) mountedFolder = await attachedIn(ws.workspace, (got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
+      if (mode === 2) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;
       });
-      // The computer let go by this runner at the claim's release too, before its folder: a process that crashed or broke
+      // The computer let go by this runner at the claim's release too, before its folder's end (runWorkspace): a process that crashed or broke
       // its channel never calls its release. Idempotent with the process's own release and with its park (which keeps it).
       const claimed = got as { release?: (why?: "ended") => Promise<void> } | undefined;
       if (typeof claimed?.release === "function") releases.push(() => claimed.release!("ended"));
       if (projectGate) {
-        projectComputer = got as ClaimComputer; projectWorkspace = ws.workspace; projectMode = mode; projectNoExec = noExec;
+        projectComputer = got as ClaimComputer; projectWorkspace = workspace; projectMode = mode; projectNoExec = noExec;
         const { syncProject: _sync, ...exposed } = got as ClaimComputer;
         return { ...exposed, ...(exposed.computer ? { computer: projectGate.capability(exposed.computer) } : {}),
           release: (...args: Parameters<ClaimComputer["release"]>) => cleanProject(() => exposed.release(...args)),
@@ -1138,12 +1145,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     archil: () => projectCall(async () => {
       const made = await archilOf();
       if (made === undefined) return undefined;
-      // The run's process holds this Workspace by handle: its mountSpec is refused (noMountCredential), since an Archil
-      // token reaches the whole disk. The computer answer above mints the run's credential here, in the runner.
-      const ws = await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, mountToken: noMountCredential, log });
-      releases.push(() => ws.end());
+      // The run's process holds the claim's Workspace by handle, its mountSpec refused (mountRefused), since an Archil token
+      // reaches the whole disk. The computer answer above mints the run's credential here, in the runner.
+      const ws = mountRefused(await runWorkspace());
       // A write bigger than the channel's frame is pulled in pieces and written here, on this Workspace (big-writes.ts).
-      return { workspace: projectGate ? projectGate.capability(ws.workspace) : ws.workspace, pieces: projectGate ? projectGate.capability(bigs.pieces(ws.workspace)) : bigs.pieces(ws.workspace),
+      return { workspace: projectGate ? projectGate.capability(ws) : ws, pieces: projectGate ? projectGate.capability(bigs.pieces(ws)) : bigs.pieces(ws),
         revoke: () => cleanProject(() => made.revoke()), inherit: () => projectCall(async () => made.inherit()), release: async () => {} };
     }),
     endOfRun: async (input) => {
@@ -1227,16 +1233,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     ledger,
     inputs: () => projectCall(async () => {
       // The run's uploads and its opening message (uploads.ts placeRunInputs), placed by this runner before the run's
-      // process starts: their hold is the server's alone.
-      const made = await archilOf();
-      const ws = made === undefined
-        ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-        : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log });
-      try {
-        await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input));
-      } finally {
-        await ws.end();
-      }
+      // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
+      // start sweep) comes before the run's process can write there.
+      await placeRunInputs(deps.data, claim.runId, await runWorkspace(), filesToCopy(launch), messageText(launch.input));
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();

@@ -129,7 +129,7 @@ const stuck = (minutes = 20) => job('pypi', 'queued', null, { created_at: ago(mi
 const npmJob = (status, conclusion = null, startedMinutesAgo = 19) => job('publish', status, conclusion, { created_at: ago(20), started_at: ago(startedMinutesAgo) });
 const published = (startedMinutesAgo = 19) => npmJob('completed', 'success', startedMinutesAgo);
 const IMAGE_ARM = 'image (linux/arm64, arm64, ubuntu-24.04-arm)';
-const rest = () => ['gate', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
+const rest = () => ['gate', 'verify', 'fresh-install', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
   .map(name => job(name, 'completed', 'success'));
 const writesNpm = () => Object.entries(release.jobs).filter(([, j]) => (j.steps ?? []).some(step => /\bnpm (publish|dist-tag|deprecate|unpublish)\b/.test(step.run ?? ''))).map(([name]) => name);
 

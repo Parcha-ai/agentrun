@@ -210,6 +210,13 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   const named = `${model.provider}/${model.modelId}`;
   // A harness on its own plan (Cursor's) calls its vendor itself, on its owner's key: no route of ours is its.
   if (!modelWire(wire)) throw new HarnessUnavailable(`${who} runs its model on its own plan, never through a model route of AgentRun's; ${named} is not one to proxy.`);
+  // Gemini's API runs on serve's gateway alone (wires.ts): no Google key of the host's is read, and a model that is not
+  // the gateway's is refused.
+  if (wire === "gemini-generate") {
+    if (!env.AGENT_MODEL_BASE_URL) throw new HarnessUnavailable(`${who} runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`);
+    if (model.provider !== MODEL_PROVIDER) throw new HarnessUnavailable(`${who} runs Gemini models on AgentRun's model gateway; the run's model is ${named}.`);
+    return gatewayProvider(env, model);
+  }
   // A model the route translates onto this wire, for a harness on it that runs it (harnessRuns: one whose proxy forwards
   // with the route's fetch); never behind serve's gateway, whose models are its.
   if (routed(wire, model) && !env.AGENT_MODEL_BASE_URL) {
@@ -290,6 +297,18 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
   // A harness on its own plan chooses its model itself (its table entry's model): none of the host's is its.
   if (!modelWire(wire)) return { why: `${harness} runs a model of its own plan, which its own entry chooses.`, host: false };
   const { vendor, label } = WIRES[wire];
+  // Gemini's API, on serve's gateway alone (providerFor): the model the revision names, as the gateway names it. Its
+  // harness names its own default (a recipe's model.models), never the host's.
+  if (wire === "gemini-generate") {
+    if (!env.AGENT_MODEL_BASE_URL) return { why: `${harness} runs Gemini models on AgentRun's model gateway (AGENT_MODEL_BASE_URL), which this host does not set.`, host: true };
+    if (ref === undefined) return { why: `No model yet for ${harness}: name one of the Gemini models it runs.`, host: false };
+    const own = ref.startsWith(`${MODEL_PROVIDER}/`) ? ref.slice(MODEL_PROVIDER.length + 1) : ref;
+    // Bare ids only, unlike the other wires' namespaced gateway ids (kept whole there): on Gemini's API the id is a path
+    // segment (/v1beta/models/<id>:streamGenerateContent), where a slash makes another path, not a namespace. agy, this
+    // wire's one harness, runs only the bare ids of its own list (agyModel); a second harness here asks this again.
+    if (!own || own.includes("/")) return { why: `${harness} runs a Gemini model of AgentRun's model gateway, named by its id (gemini-4-neon); ${ref} is not one.`, host: false };
+    return { model: { provider: MODEL_PROVIDER, modelId: own } };
+  }
   const named = ref ?? hostModel(env, "default", harness);
   // A model the route translates onto this wire (an Ollama model; the host's default with no key held, read from the
   // Ollama here): chosen as pi's is (model.ts chooseModel: that Ollama listed, its tag asked of it, an expired default
@@ -312,6 +331,9 @@ export async function modelOn(wire: Wire, env: NodeJS.ProcessEnv, ref: string | 
     if (gateway) return { model: gateway };
     return { why: `No model yet for ${harness}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}add an OpenRouter or ${label} key in Settings → Model keys, or set OPENROUTER_API_KEY or ${WIRES[wire].key} where AgentRun starts.`, host: true };
   }
+  // A model the run names as the gateway's, behind it: the gateway's own string, sent as given (a namespaced one such as
+  // fireworks/kimi-k3 included), which providerFor sends to the gateway on this wire.
+  if (env.AGENT_MODEL_BASE_URL && named.startsWith(`${MODEL_PROVIDER}/`) && named.length > MODEL_PROVIDER.length + 1) return { model: { provider: MODEL_PROVIDER, modelId: named.slice(MODEL_PROVIDER.length + 1) } };
   const slash = named.indexOf("/");
   if (slash < 1) return { why: modelFormWhy(env, harness, named, ref === undefined), host: ref === undefined };
   const [provider, modelId] = [named.slice(0, slash), named.slice(slash + 1)];

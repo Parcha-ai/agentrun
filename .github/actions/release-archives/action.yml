@@ -1,0 +1,99 @@
+name: Release archives
+description: >-
+  Builds the release's archives from the checkout (a release tag, or a cut tagged in this checkout) and verifies them, as the
+  release publishes them: the build, the daemon, the fold, the source checks, verify:packages and verify:source. It leaves
+  .release/ with the archives and their receipts, the folded changelogs under .release/changelog/, and the tree it built in
+  .release/tree. Used by release.yml's verify job and by ci.yml's release-archives job in the merge queue, so both make the
+  archives the same way. Node and the repository's pnpm are set up by the caller. With prebuilt, .release/ already holds the
+  queue's verified archives: the checkout is still built, and when it packs every one of them byte for byte the checks and the
+  verification are the queue's and are skipped; otherwise those archives are dropped and this build is checked and verified.
+inputs:
+  version:
+    description: The release version the fold writes (a leading v, as in the tag, is dropped).
+    required: true
+  prebuilt:
+    description: "'true' when .release/ holds the merge queue's archives of this tree (release.yml's verify job)."
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: pnpm install --frozen-lockfile --ignore-scripts
+    - shell: bash
+      run: pnpm run build
+    # @parcha/agentrun-computer publishes the daemon, dist/computerd-linux-amd64 and -arm64, which Go builds;
+    # verify:packages stops the release without them. Pinned by commit, as every action of a workflow that holds an OIDC token.
+    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      with:
+        go-version-file: packages/computer/daemon/go.mod
+        cache: false
+    # No VCS stamp: the queue builds its own cut of the tag's tree, a commit the tag may not be, and the verify job takes the queue's
+    # archives only when its own build packs the same bytes. The daemon's version is its -X main.version, not the commit.
+    - shell: bash
+      env:
+        GOFLAGS: -buildvcs=false
+      run: pnpm --filter @parcha/agentrun-computer run build:daemon
+    # A pull request that merged after the release pull request's fold, and before the tag, left its changes/ fragment at the
+    # tag; its code is in this release. The fold puts those into this version's sections, uncommitted, before anything is
+    # packed, so the published changelogs list everything the archives ship. It runs after the daemon's build, which is of the
+    # tree as tagged; nothing built reads a changelog. release-preflight checks the tree is the tag plus this fold. A cut off main carries no fragment, and the fold changes nothing.
+    - name: Fold the fragments the tag carries into this version
+      shell: bash
+      env:
+        RELEASE_VERSION: ${{ inputs.version }}
+      run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"
+    # The queue's archives are taken only when this build, on this runner, packs each of them byte for byte; the queue checked and
+    # verified those bytes. Otherwise they go, and this build is checked and verified here.
+    - name: Match this build to the merge queue's archives
+      id: match
+      if: inputs.prebuilt == 'true'
+      shell: bash
+      run: node scripts/release-prebuilt.mjs --match
+    # Anything in .release/ that is not matched (a download that failed partway, or archives this build does not pack) goes.
+    - name: Drop archives this build does not pack
+      if: steps.match.outputs.matched != 'true'
+      shell: bash
+      run: rm -rf .release
+    - shell: bash
+      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      run: node scripts/generate-author-contract.mjs --check
+    - shell: bash
+      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      run: node scripts/check-typescript-floor.mjs
+    # The Codex pins for every platform, not only this runner's (a wrong one refuses every Codex start on its platform):
+    # each platform package at its pinned integrity, its binary and code-mode host hashed against the pins.
+    - shell: bash
+      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      run: node scripts/check-codex-pins.mjs
+    - shell: bash
+      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      run: node scripts/generate-schema.mjs --check
+    - shell: bash
+      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      run: pnpm run export:source
+    - shell: bash
+      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      run: node scripts/check-generated.mjs
+    # --console: a server archive without the console and its notices stops the release. The dependency audit is report
+    # only here (AGENTRUN_AUDIT=report): its advisories go into the release notes (the release-audit artifact), and a pull
+    # request that changes the dependencies is where the audit blocks (ci.yml).
+    - shell: bash
+      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      env:
+        AGENTRUN_AUDIT: report
+      run: pnpm run verify:packages --console
+    - shell: bash
+      if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
+      run: pnpm run verify:source
+    # What the release needs besides the archives: the folded changelogs (the release notes, and release-preflight's check
+    # that the tree is the tag plus the fold) and the tree these archives are of.
+    - name: Keep the folded changelogs and the tree with the archives
+      shell: bash
+      run: |
+        mkdir -p .release/changelog
+        for file in CHANGELOG.md packages/*/CHANGELOG.md; do
+          mkdir -p ".release/changelog/$(dirname "$file")"
+          cp "$file" ".release/changelog/$file"
+        done
+        git rev-parse 'HEAD^{tree}' > .release/tree

@@ -59,6 +59,9 @@ test("a CLI record served alone reads no model work; a follow-up's model answer 
   const { WORKFLOW_FIRST, WORKFLOW_FIRST_CALL } = await import("../dist/runner/workflow-first.js");
   const served = [
     { kind: KINDS.callStart, data: { callId: WORKFLOW_FIRST_CALL, tool: "learned_workflow" } },
+    // The workflow's own MCP call, on the step's record (pi's as a CLI's): no model request either.
+    { kind: KINDS.callStart, data: { callId: `${WORKFLOW_FIRST_CALL}/mcp`, tool: "mcp__fake__add" } },
+    { kind: KINDS.callEnd, data: { callId: `${WORKFLOW_FIRST_CALL}/mcp`, outcome: "done" } },
     { kind: KINDS.callEnd, data: { callId: WORKFLOW_FIRST_CALL, outcome: "done" } },
     { kind: KINDS.message, data: { role: "model", text: "5" } },
     { kind: WORKFLOW_FIRST, data: { workflow: "add-two", digest: "d", revision: null, call: WORKFLOW_FIRST_CALL, outcome: "answered" } },
@@ -66,4 +69,6 @@ test("a CLI record served alone reads no model work; a follow-up's model answer 
   assert.equal(cliModelWorked(served), false, "the workflow's call and answer: no model request of the agent's");
   const followUp = [...served, { kind: KINDS.message, data: { role: "user", text: "Is that right?" } }, { kind: KINDS.message, data: { role: "model", text: "Yes, 5." } }];
   assert.equal(cliModelWorked(followUp), true, "a follow-up's answer is the model at work");
+  const ownCall = [...served, { kind: KINDS.callStart, data: { callId: "toolu_1", tool: "mcp__fake__add" } }];
+  assert.equal(cliModelWorked(ownCall), true, "a call of the model's own after it is the model at work");
 });

@@ -84,6 +84,10 @@ export interface HeldComputerAsk {
   readonly onStarting?: (said: string) => void;
   readonly onConnected?: (said: string) => void;
   readonly onComputerNote?: (words: string) => void;
+  /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
+  readonly onMade?: (kind: string) => Promise<void>;
+  /** The run's sandbox starts at the claim, not at its first call (ComputerForClaimDeps.startNow). */
+  readonly startNow?: true;
 }
 
 export interface Held {

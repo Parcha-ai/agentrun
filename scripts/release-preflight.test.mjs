@@ -585,15 +585,19 @@ test('a tag that carries no fragment needs a clean tree, as before', () => tagge
 }));
 
 test('the release workflow folds what its tag carries after the daemon is built from the tagged tree, before it packs anything, and the preflight checks it after', () => {
+  // The build, the fold and the checks are .github/actions/release-archives, run by the verify job or by the merge queue's run.
+  const archives = readFileSync(new URL('../.github/actions/release-archives/action.yml', import.meta.url), 'utf8');
+  const inArchives = text => { const index = archives.indexOf(text); assert.ok(index > 0, `the archives action runs ${text}`); return index; };
+  const foldStep = inArchives('run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"');
+  // The daemon is built from the tree as tagged, before the fold edits it.
+  assert.ok(inArchives('run: pnpm --filter @parcha/agentrun-computer run build:daemon') < foldStep, 'after the daemon is built');
+  assert.ok(foldStep < inArchives('run: pnpm run export:source'), 'before the source is exported');
+  assert.ok(foldStep < inArchives('run: pnpm run verify:packages --console'), 'before the archives are packed and verified');
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
   const at = text => { const index = workflow.indexOf(text); assert.ok(index > 0, `release.yml runs ${text}`); return index; };
-  const foldStep = at('run: node scripts/changes.mjs --fold "${RELEASE_TAG#v}"');
-  assert.ok(at('run: node scripts/release-ci-gate.mjs') < foldStep, 'after the tagged commit is known to have passed CI');
-  // Go writes a modified tree into a binary's build info (vcs.modified, a "+dirty" version): the daemon is built before the fold.
-  assert.ok(at('- run: pnpm --filter @parcha/agentrun-computer run build:daemon') < foldStep, 'after the daemon is built');
-  assert.ok(foldStep < at('- run: pnpm run export:source'), 'before the source is exported');
-  assert.ok(foldStep < at('- run: pnpm run verify:packages --console'), 'before the archives are packed and verified');
-  assert.ok(at('- run: pnpm run verify:packages --console') < at('- run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"'), 'the preflight reads the folded tree');
+  const built = at('uses: ./.github/actions/release-archives');
+  assert.ok(at('run: node scripts/release-ci-gate.mjs') < built, 'after the tagged commit is known to have passed CI');
+  assert.ok(built < at('- run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"'), 'the preflight reads the folded tree, and repacks this build');
 });
 
 test("a release is refused while a published package's own changelog still has entries under Unreleased; a held package's may keep them", () => fixture(async root => {

@@ -2558,6 +2558,14 @@ export type GetCapacityResponse = {
   };
 };
 
+/** Whether this server's process is up and its event loop turns (GET /live). */
+export type GetLiveResponse = {
+  status: "ok" | "failing";
+  checks: {
+    event_loop: "ok" | "stalled";
+  };
+};
+
 /** Close an existing CLI prompt window exactly once (POST /cli-learning/runs/{run_id}/complete). */
 export type CompleteCliLearningRunBody = {
   status: "completed" | "failed" | "cancelled";
@@ -8010,6 +8018,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   verifyNative: {"method":"POST","path":"/agents/{agent_id}/native/verify","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listApiKeys: {"method":"GET","path":"/settings/api-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getCapacity: {"method":"GET","path":"/capacity","pathParams":[],"multiSegment":[],"query":["window"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getLive: {"method":"GET","path":"/live","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeCliLearningRun: {"method":"POST","path":"/cli-learning/runs/{run_id}/complete","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollCliLearning: {"method":"POST","path":"/cli-learning/connections","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cliLearningEvents: {"method":"POST","path":"/cli-learning/runs/{run_id}/events","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8269,6 +8278,8 @@ export function resources(call: Call) {
     capabilities: {
       /** The runs waiting and held, the live runners and the recent hand-backs (GET /capacity). */
       getCapacity: (params?: GetCapacityParams, options?: RequestOptions): Promise<GetCapacityResponse> => call("getCapacity", [], undefined, params, options),
+      /** Whether this server's process is up and its event loop turns (GET /live). */
+      getLive: (options?: RequestOptions): Promise<GetLiveResponse> => call("getLive", [], undefined, undefined, options),
     },
     cliLearning: {
       /** Close an existing CLI prompt window exactly once (POST /cli-learning/runs/{run_id}/complete). */

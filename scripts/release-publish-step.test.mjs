@@ -25,8 +25,9 @@ const step = (() => {
 })();
 
 // Stub verify-published: --allow-absent exits 3 (absent), 0 (EXISTING, or published by an earlier run: the same bytes are there)
-// or 1 (MISMATCH: other bytes); --pins, the wait for the packages one package pins that the step no longer runs, is logged and
-// passes; a plain verification waits a little, so the waits can be seen to overlap, then passes unless the package is BAD. For a
+// or 1 (MISMATCH: other bytes); --pins, the wait for the packages the launcher pins, logs its start and passes once they are
+// listed: at once, a second later for a package in PINS_LATE, or never for one in PINS_NEVER (exit 1, as the real wait's budget
+// running out); a plain verification waits a little, so the waits can be seen to overlap, then passes unless the package is BAD. For a
 // package in KILL_CHECK, --allow-absent first kills the check that runs it, so that check ends without saying what it found.
 const verifier = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 const [, , , pkg, flag] = process.argv;
@@ -38,15 +39,21 @@ if (flag === '--allow-absent') {
   if (has('MISMATCH')) { log('mismatch'); process.exit(1); }
   process.exit(3);
 }
-if (flag === '--pins') { log('pins'); process.exit(0); }
+if (flag === '--pins') {
+  log('pins');
+  if (has('PINS_NEVER')) { log('pins-never'); console.error('Registry packuments never listed @scope/a@0.1.0-beta.99 (full: HTTP 404)'); process.exit(1); }
+  setTimeout(() => { log('pins-listed'); process.exit(0); }, has('PINS_LATE') ? 1000 : 0);
+} else {
 log('wait');
 setTimeout(() => {
   log(has('BAD') ? 'failed' : 'verified');
   writeFileSync('.release/published-' + pkg + '.json', JSON.stringify({ status: has('BAD') ? 'failed' : 'passed' }));
   process.exit(has('BAD') ? 1 : 0);
 }, 1000);
+}
 `;
 const preflight = `export const releasePackages = ['a', 'b', 'c'];
+export const ownVersionPackages = ['c'];
 `;
 // The real check, run from the scratch directory as its root; the retries' waits are skipped, and each request is bounded by
 // HOSTED_TIMEOUT_MS (milliseconds) when the run sets it, so a hosted that never answers is seen in a second, not in 40.
@@ -170,22 +177,37 @@ test('every package is checked, then published at once, then every published pac
   const { status, stderr, events } = await publish({});
   assert.equal(status, 0, stderr);
   assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
-  const starts = ['a', 'b', 'c'].map(pkg => events.indexOf(`publish-start ${pkg}`));
-  const ends = ['a', 'b', 'c'].map(pkg => events.indexOf(`publish ${pkg}`));
+  const starts = ['a', 'b'].map(pkg => events.indexOf(`publish-start ${pkg}`));
+  const ends = ['a', 'b'].map(pkg => events.indexOf(`publish ${pkg}`));
   assert.ok(Math.max(...starts) < Math.min(...ends), `the publishes overlap: ${events.join(', ')}`);
-  assert.ok(['a', 'b', 'c'].every(pkg => events.indexOf(`dist-tags ${pkg}`) < Math.min(...starts)), 'every check ends before any publish starts');
+  assert.ok(['a', 'b', 'c'].every(pkg => events.indexOf(`dist-tags ${pkg}`) < Math.min(...starts, events.indexOf('pins c'))), 'every check ends before any publish starts');
   assert.deepEqual(events.filter(event => /^(wait|verified) /.test(event)).sort(), ['verified a', 'verified b', 'verified c', 'wait a', 'wait b', 'wait c']);
   assert.ok(Math.max(...ends) < events.indexOf('wait a'), 'verification starts once every publish ended');
   assert.ok(events.indexOf('wait c') < events.indexOf('verified a'), 'the waits overlap');
 });
 
 // npm does not check dependencies at publish. beta.81's step waited, one layer after another, for npm to list the packages each
-// package pins: 18 of its 20 minutes. The fresh installation of the next step is what waits for npm to list every package.
-test('no package waits for the registry to list the packages it pins', async () => {
-  const { status, stderr, events } = await publish({});
+// package pins: 18 of its 20 minutes. Only the launcher waits now: beta.84 published it at once, npm listed it at 10:49:33Z, minutes
+// before the serve it pins, and `npx @parcha/agentrun` failed with ETARGET (notarget) until serve was listed.
+test('only the launcher waits for the registry to list the packages it pins, beside the others\' publishes, and goes out once they are listed', async () => {
+  const { status, stderr, events } = await publish({ PINS_LATE: 'c' });
   assert.equal(status, 0, stderr);
-  assert.deepEqual(events.filter(event => /^pins/.test(event)), [], 'the registry is never asked for a package\'s pins before its publish');
-  assert.doesNotMatch(step, /--pins\b/);
+  assert.deepEqual(events.filter(event => /^pins/.test(event)), ['pins c', 'pins-listed c'], 'no other package asks for its pins');
+  assert.ok(events.indexOf('pins-listed c') < events.indexOf('publish-start c'), `the launcher's publish starts once its pins are listed: ${events.join(', ')}`);
+  assert.ok(['a', 'b'].every(pkg => events.indexOf(`publish ${pkg}`) < events.indexOf('pins-listed c')), 'the others are published while the launcher waits');
+  assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
+  assert.deepEqual(events.filter(event => /^verified /.test(event)).sort(), ['verified a', 'verified b', 'verified c']);
+  assert.match(step, /verify-published\.mjs --package "\$package" --pins && npm publish/);
+});
+
+test('pins npm never lists hold the launcher back as a refused publish: the others are published and verified, and the step fails naming it', async () => {
+  const { status, stdout, stderr, events, npm, receipts } = await publish({ PINS_NEVER: 'c' });
+  assert.equal(status, 1);
+  assert.ok(events.includes('pins-never c') && !events.includes('publish-start c'), 'the launcher is not published');
+  assert.ok(npm.every(line => !line.includes('.release/packages/c.tgz')), 'npm is never asked to publish it');
+  assert.deepEqual(receipts, { a: 'passed', b: 'passed', c: undefined });
+  assert.match(stdout, /never listed @scope\/a@0\.1\.0-beta\.99/, 'its log says which pin npm never listed');
+  assert.match(stderr, /npm refused publishing c; every package published was verified/);
 });
 
 test('a failed verification fails the release, after every published package was verified', async () => {

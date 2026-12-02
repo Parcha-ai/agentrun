@@ -124,7 +124,7 @@ test("archil mountSpec and attach: a workspace made without a region or a token 
 test("archil mountSpec through the run's Workspace: the region from the claim and the run's minted mount credential; none kept, none minted, no mount", async () => {
   const disk = new FakeArchilDisk();
   const claim = { disk, region: REGION, image: undefined, secrets: new Set(), release() {} };
-  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claim, mountToken: async () => TOKEN, log: () => {} });
+  const run = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: { ...claim, token: async () => TOKEN }, log: () => {} });
   assert.deepEqual(await run.workspace.mountSpec(), { kind: "archil", disk: disk.id, region: REGION, folder: runKey(AGENT, RUN), token: TOKEN });
   const unminted = await openRunWorkspace({ mode: 2, agentId: AGENT, runId: RUN, archil: claim, log: () => {} });
   // It fails closed: still the Archil Workspace (never a fallback to a local run folder), and its mount refused in its own
