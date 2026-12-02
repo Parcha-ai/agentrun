@@ -35,7 +35,7 @@ import type { Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
 import { type HostVerdict, runToolCheck, toolCheckOf } from "../learning-judge.js";
-import { checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
+import { checkedArguments, checkRefusedText, checkTooLargeText, checkUnjudgedText, MAX_CHECKED_ARGUMENT_BYTES, quotaBecause, quotaCovers, quotaKeysOf, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
 import { ASK_TOOL, askPerson, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
@@ -475,7 +475,7 @@ export type RunPermissions = {
   readonly filed: (tool: string, args: unknown) => string | undefined;
 };
 
-export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** The host's check of a call a quota checks, by the settings key it is asked as and its arguments (learning-judge.ts runToolCheck): absent, every such call is unjudged. */ readonly check?: (tool: string, args: unknown) => Promise<HostVerdict>; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
+export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** The host's check of a call a quota checks, by the settings key it is asked as and its arguments (learning-judge.ts runToolCheck): absent, every such call is unjudged. */ readonly check?: (tool: string, args: unknown) => Promise<HostVerdict>; /** A pinned tool's input schema by its catalog name (ClaimMcp.schemaOf): what a checked call's encoded bytes are found by, to leave out of the check (tool-quotas.ts checkedArguments). */ readonly schemaOf?: (name: string) => unknown; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
   let current = await storeSettings(store);
   const approvers = await readApprovers(store.settings);
   // A Workspace's paths are in the run's folder: its folder named as a computer names it, for the gate's path checks.
@@ -546,7 +546,7 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   // the host refuses or does not answer is refused, its slot freed. A call parked for a person is not checked until they
   // approve it, so the host never hears of a call that does not run.
   const quotas = options.quotas ?? [];
-  const { check } = options;
+  const { check, schemaOf } = options;
   const quotaHeld = new Map<number, Set<string>>();
   let quotaChain: Promise<unknown> = Promise.resolve();
   const quotaTurn = <T>(work: () => Promise<T>): Promise<T> => {
@@ -589,7 +589,8 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
   const checked = async (call: Parameters<NonNullable<AdapterRunSpec["gate"]>>[0], options: GateOptions, quota: ToolQuota): Promise<string | undefined> => {
     const asked = gate.askedAs(call.tool, call.args);
     const ran = options.replayed ? "unknown" : "no";
-    const args = call.args ?? {};
+    // What the tool's schema marks as encoded bytes (an attachment's content) is left out, its size said in its place.
+    const args = checkedArguments(call.args ?? {}, schemaOf?.(asked));
     const bytes = Buffer.byteLength(JSON.stringify(args) ?? "", "utf8");
     if (bytes > MAX_CHECKED_ARGUMENT_BYTES) return checkTooLargeText(asked, quota, bytes, ran);
     const verdict: HostVerdict = check ? await check(asked, args).catch(() => ({ unjudged: "the check failed" })) : { unjudged: "this run's gate has no host to check calls with" };
@@ -1003,7 +1004,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // The run's computer off for the run (its first deny's, this claim's or an earlier one's) is on the run's journal.
   // The run's tool quotas are kept at its gate, which reads the journal's calls by their catalog names: the run's MCP and
   // monid tools' (`catalog`, made below, before any call reaches the gate).
-  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name) } : {}), facts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind), ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}), ...(launch.toolQuotas?.some((quota) => quota.check === true) ? { check: runToolCheck(toolCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }) } : {}), catalogOf: (wire: string) => catalog?.catalogOf(wire) ?? mcp?.catalogOf(wire) });
+  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name), schemaOf: (name: string) => mcp.schemaOf?.(name) } : {}), facts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind), ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}), ...(launch.toolQuotas?.some((quota) => quota.check === true) ? { check: runToolCheck(toolCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }) } : {}), catalogOf: (wire: string) => catalog?.catalogOf(wire) ?? mcp?.catalogOf(wire) });
   // A park lets a computer the gate turned off go rather than keep it (SpecHolds Held.computerOff).
   holds.hold({ computerOff: gate.computerOff });
 

@@ -257,6 +257,7 @@ export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefin
     ...(mcp?.leftOut ? { leftOut: mcp.leftOut } : {}),
     catalogOf: (tool) => mcp?.catalogOf(tool) ?? monid.catalogOf(tool),
     argumentsOf: (name) => mcp?.argumentsOf(name),
+    schemaOf: (name) => mcp?.schemaOf?.(name),
     effectOf: (name) => mcp?.effectOf(name),
     priceOf: (name) => mcp?.priceOf(name) ?? monid.priceOf(name),
     fresh: async () => (await mcp?.fresh()) ?? [],

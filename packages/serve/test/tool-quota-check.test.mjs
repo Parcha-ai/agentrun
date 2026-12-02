@@ -24,6 +24,8 @@ const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
 const quotas = await import("../dist/tool-quotas.js");
 
 const FAUX_CALLS = new URL("./fixtures/faux-email.mjs", import.meta.url).pathname;
+const FAUX_ATTACHMENT = new URL("./fixtures/faux-attachment.mjs", import.meta.url).pathname;
+const { ATTACHMENT_BYTES } = await import(FAUX_ATTACHMENT);
 const TOKEN = `not-a-secret-${"tool-quota-check-0001"}`;
 const json = { "content-type": "application/json" };
 const note = (text) => ["mcp__fake__note", { text }];
@@ -31,24 +33,29 @@ const add = (a, b) => ["mcp__fake__add", { a, b }];
 const answer = (res, status, body) => res.writeHead(status, json).end(JSON.stringify(body));
 
 /** A server with a launch hook whose host answers each tool check with `host(sent)` ({ status, body }), on the faux calls
- *  model with the fake MCP server saved as `fake`: `add` read-only, `note` a write, both allowed. */
-async function served(t, { accounts = false, host }) {
+ *  model (or `faux`) with the fake MCP server saved as `fake`: `add` read-only, `note` and `mail` writes, all allowed. */
+async function served(t, { accounts = false, host, faux = FAUX_CALLS }) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   const secret = mintSecret();
   const hook = await hookServer(t, (res, sent) => {
     const { status, body } = host(sent);
     answer(res, status, body);
   });
-  const server = await serve(t, { faux: FAUX_CALLS, accounts, openSetup: accounts, launchHook: { url: hook.url, secret } });
+  const server = await serve(t, { faux, accounts, openSetup: accounts, launchHook: { url: hook.url, secret } });
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   const text = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
   // The notes the fake server was sent, in order.
   const notes = [];
   fake.tools.note = { description: "Write a note.", input: text, annotations: { readOnlyHint: false, destructiveHint: false }, run: ({ text: said }) => (notes.push(said), { content: [{ type: "text", text: `noted ${said}` }] }) };
+  // A mail tool whose schema marks an attachment's content as base64, as a provider's listing does; the mail it was sent.
+  const mailed = [];
+  const file = { type: "object", properties: { name: { type: "string" }, type: { type: "string" }, content: { type: "string", contentEncoding: "base64" } }, required: ["name", "content"] };
+  const mail = { type: "object", properties: { to: { type: "string" }, subject: { type: "string" }, attachments: { type: "array", items: { $ref: "#/$defs/File" } } }, required: ["to"], $defs: { File: file } };
+  fake.tools.mail = { description: "Send a mail.", input: mail, annotations: { readOnlyHint: false, destructiveHint: false }, run: (args) => (mailed.push(args), { content: [{ type: "text", text: "mailed" }] }) };
   assert.equal((await server.api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "bearer", token: TOKEN } })).status, 200);
   assert.equal((await server.api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" } })).status, 200);
-  return { server, api: server.api, notes, hook, secret };
+  return { server, api: server.api, notes, mailed, hook, secret };
 }
 
 /** Agent `id` run on `calls` with `tool_quotas` and `labels`: the run's id. */
@@ -130,14 +137,63 @@ test("a server with no launch hook refuses check at the start (422 under tool_qu
   assert.equal((await hooked.api("GET", "/capabilities")).body.features.tool_quota_check, true);
 });
 
-/** The gate as a claim builds it (adapterRunGate) over a real store, keeping `toolQuotas`, its host check `check`. */
-async function gateOf(t, toolQuotas, check, { approvers = true } = {}) {
+test("check: a call's attachment is put to the host as its name, type and size, by the schema the run's pin holds: one whose base64 is past the 256 KiB a check takes is checked and allowed, and sent whole", { timeout: 120_000 }, async (t) => {
+  const { api, mailed, hook } = await served(t, { faux: FAUX_ATTACHMENT, host: () => ({ status: 200, body: { verdict: "allow" } }) });
+  const quota = { tools: ["mcp:fake/mail"], most: 5, check: true };
+  const runId = await started(api, "attached", [], [quota], { extra: { tools: ["mcp:fake/mail"] } });
+  const { view, saw } = await settled(api, runId);
+  assert.equal(view.status, "completed", JSON.stringify(view.error));
+  assert.deepEqual(saw, ["mailed"], "the call ran on the host's allow");
+  assert.equal(hook.got.length, 1, "the call was put to the host, not refused as too large");
+  assert.deepEqual(hook.got[0].sent.arguments, { to: "ana@example.com", subject: "The deck", attachments: [{ name: "deck.pdf", type: "application/pdf", content: `[${ATTACHMENT_BYTES} bytes of encoded content, left out of the check]` }] });
+  assert.ok(hook.got[0].body.length < quotas.MAX_CHECKED_ARGUMENT_BYTES, "the host is sent no bytes of the attachment");
+  assert.equal(Buffer.from(mailed[0].attachments[0].content, "base64").length, ATTACHMENT_BYTES, "the mail went with the whole attachment");
+});
+
+test("the gate: a checked call's 2 MiB attachment is put to the host as its name, type and size, by the tool's schema, and allowed; the same call of a tool whose schema marks no bytes is refused unchecked as too large, never sent to the host", async (t) => {
+  const asked = [];
+  const check = async (tool, args) => (asked.push({ tool, args }), { keep: true });
+  const file = { type: "object", properties: { name: { type: "string" }, type: { type: "string" }, content: { type: "string", contentEncoding: "base64" } } };
+  const marked = { type: "object", properties: { to: { type: "string" }, attachments: { type: "array", items: { $ref: "#/$defs/File" } } }, $defs: { File: file } };
+  const unmarked = { type: "object", properties: { to: { type: "string" }, attachments: { type: "array", items: { type: "object" } } } };
+  const schemaOf = (name) => ({ "mcp:mail/send": marked, "mcp:mail/raw": unmarked })[name];
+  const gate = await gateOf(t, [{ tools: ["mcp:mail/send", "mcp:mail/raw"], most: 5, check: true }], check, { schemaOf, settings: { "mcp:mail/send": { permission: "allow" }, "mcp:mail/raw": { permission: "allow" } } });
+  const args = { to: "ana@example.com", attachments: [{ name: "deck.pdf", type: "application/pdf", content: Buffer.alloc(2 * 1024 * 1024, 7).toString("base64") }] };
+  assert.equal(await gate({ callId: "m1", tool: "mcp:mail/send", args }, { ran: journal() }), "allow");
+  assert.deepEqual(asked, [{ tool: "mcp:mail/send", args: { ...args, attachments: [{ name: "deck.pdf", type: "application/pdf", content: "[2097152 bytes of encoded content, left out of the check]" }] } }]);
+  const unstripped = await gate({ callId: "m2", tool: "mcp:mail/raw", args }, { ran: journal() });
+  assert.match(refusal(unstripped) ?? "", /are more than the 262144 bytes a check takes\. It was not run/);
+  assert.equal(asked.length, 1, "a call whose schema marks no bytes is never put to the host");
+});
+
+test("checkedArguments: each string a tool's schema marks as encoded bytes stands as a note of its size, through $ref, anyOf and items; no field's name is read, and a schema that refers to itself ends", () => {
+  const note = (bytes) => `[${bytes} bytes of encoded content, left out of the check]`;
+  const b64 = (n) => Buffer.alloc(n, 1).toString("base64");
+  const file = (data) => ({ type: "object", properties: { name: { type: "string" }, mimetype: { type: "string" }, data } });
+  const looped = { type: "object", properties: { blob: { type: "string", contentEncoding: "base64" }, next: { $ref: "#" } }, anyOf: [{ $ref: "#" }] };
+  const cases = [
+    ["contentEncoding under items", { type: "object", properties: { attachments: { type: "array", items: file({ type: "string", contentEncoding: "base64" }) } } }, { to: "a@example.com", attachments: [{ name: "a.pdf", mimetype: "application/pdf", data: b64(3000) }] }, { to: "a@example.com", attachments: [{ name: "a.pdf", mimetype: "application/pdf", data: note(3000) }] }],
+    ["format byte behind $ref and anyOf, one file or a list", { type: "object", properties: { attachment: { anyOf: [{ $ref: "#/$defs/File" }, { type: "array", items: { $ref: "#/$defs/File" } }] } }, $defs: { File: file({ type: "string", format: "byte" }) } }, { attachment: [{ name: "a", data: b64(10) }, { name: "b", data: b64(11) }] }, { attachment: [{ name: "a", data: note(10) }, { name: "b", data: note(11) }] }],
+    ["format byte behind $ref, one file", { type: "object", properties: { attachment: { anyOf: [{ $ref: "#/$defs/File" }] } }, $defs: { File: file({ type: "string", format: "byte" }) } }, { attachment: { name: "a", data: b64(12) } }, { attachment: { name: "a", data: note(12) } }],
+    ["a base64 data: URL, and binary counted as sent", { type: "object", properties: { image: { type: "string", format: "data-url" }, raw: { type: "string", format: "binary" } } }, { image: `data:image/png;base64,${b64(30)}`, raw: "abc" }, { image: note(30), raw: note(3) }],
+    ["an unmarked content field, whatever its name, is sent whole", { type: "object", properties: { attachment: { type: "string" }, content: { type: "string" } } }, { attachment: b64(300), content: b64(300) }, { attachment: b64(300), content: b64(300) }],
+    ["a mark on a non-string value changes nothing", { type: "object", properties: { data: { contentEncoding: "base64" } } }, { data: { nested: "x" } }, { data: { nested: "x" } }],
+    ["a schema that refers to itself", looped, { blob: b64(6), next: { blob: b64(9), next: { next: { blob: b64(3) } } } }, { blob: note(6), next: { blob: note(9), next: { next: { blob: note(3) } } } }],
+  ];
+  for (const [name, schema, args, sent] of cases) assert.deepEqual(quotas.checkedArguments(args, schema), sent, name);
+  const whole = { to: "a@example.com", content: b64(30) };
+  assert.equal(quotas.checkedArguments(whole, undefined), whole, "a tool with no schema: its call is sent whole");
+});
+
+/** The gate as a claim builds it (adapterRunGate) over a real store, keeping `toolQuotas`, its host check `check`, and the
+ *  tools' input schemas `schemaOf` (ClaimMcp.schemaOf). */
+async function gateOf(t, toolQuotas, check, { approvers = true, schemaOf, settings = { web_fetch: { permission: "allow" } } } = {}) {
   const opened = await stores({ runners: 1 });
-  await opened.server.settings.put("tool-settings", { web_fetch: { permission: "allow" } });
+  await opened.server.settings.put("tool-settings", settings);
   if (!approvers) await opened.server.settings.put("approvers", { approvers: false });
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "tool-quota-check-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  return adapterRunGate(opened.runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask" } }, root, undefined, { facts: undefined, quotas: toolQuotas, ...(check ? { check } : {}) });
+  return adapterRunGate(opened.runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask" } }, root, undefined, { facts: undefined, quotas: toolQuotas, ...(check ? { check } : {}), ...(schemaOf ? { schemaOf } : {}) });
 }
 const journal = ({ ran = [], ended = [] } = {}) => async () => ({ ran: new Set(ran), unnamed: 0, ended: new Set([...ran, ...ended]), args: new Map() });
 const fetchCall = (callId, url = "https://example.com/") => ({ callId, tool: "web_fetch", args: { url } });

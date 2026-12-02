@@ -164,6 +164,97 @@ export const checkUnjudgedText = (tool: string, quota: ToolQuota, unjudged: stri
 export const checkTooLargeText = (tool: string, quota: ToolQuota, bytes: number, ran: "no" | "unknown" = "no"): string =>
   `${DENIED_OPENING}${tool} is held to the check this run's tool quota on ${toolsWords(quota)}${why(quota)} puts every call to, and its arguments (${bytes} bytes) are more than the ${MAX_CHECKED_ARGUMENT_BYTES} bytes a check takes. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} Make the call with less.`;
 
+/** The `format`s that say a string holds bytes, not text: OpenAPI's byte (base64) and binary, base64 as generators emit
+ *  it, and a data: URL. */
+const ENCODED_FORMATS: ReadonlySet<string> = new Set(["byte", "binary", "base64", "data-url"]);
+/** How deep a call's arguments are followed for encoded bytes: a string deeper is sent as it is, and counts toward the
+ *  check's size. */
+const STRIP_DEPTH = 32;
+type Schema = Record<string, unknown>;
+
+/** A checked call's arguments as the host is sent them, and measured against MAX_CHECKED_ARGUMENT_BYTES: each string the
+ *  tool's own input schema (`schema`, as the run's pin holds it) marks as encoded bytes (a `contentEncoding`, or a
+ *  `format` of byte, binary, base64 or data-url), such as an attachment's content, stands as a note of its size, and what
+ *  stands beside it (a file's name and type) is sent as it is. No field's name is read: a call of a tool with no schema,
+ *  or whose schema marks no bytes, is sent whole. */
+export function checkedArguments(args: unknown, schema: unknown): unknown {
+  return isObject(schema) ? stripped(args, expanded(schema, schema, new Set()), schema, 0) : args;
+}
+
+/** The schemas a value under `schema` meets: itself, its local `$ref`'s target, and each anyOf, oneOf and allOf branch's,
+ *  each schema once (`seen`), so a reference back to a schema already met ends there. */
+function expanded(schema: unknown, root: Schema, seen: Set<Schema>): Schema[] {
+  if (!isObject(schema) || seen.has(schema)) return [];
+  seen.add(schema);
+  const found = [schema];
+  if (typeof schema.$ref === "string") found.push(...expanded(pointed(root, schema.$ref), root, seen));
+  for (const key of ["anyOf", "oneOf", "allOf"]) {
+    const branches = schema[key];
+    if (Array.isArray(branches)) for (const branch of branches) found.push(...expanded(branch, root, seen));
+  }
+  return found;
+}
+
+/** The part of `root` a local reference (`#/$defs/File`) names; undefined for a reference anywhere else. */
+function pointed(root: Schema, ref: string): unknown {
+  if (!ref.startsWith("#")) return undefined;
+  let at: unknown = root;
+  for (const part of ref.slice(1).split("/").slice(1)) {
+    let key: string;
+    try {
+      key = decodeURIComponent(part).replaceAll("~1", "/").replaceAll("~0", "~");
+    } catch {
+      return undefined;
+    }
+    at = isObject(at) && Object.hasOwn(at, key) ? at[key] : Array.isArray(at) && /^\d+$/.test(key) ? at[Number(key)] : undefined;
+    if (at === undefined) return undefined;
+  }
+  return at;
+}
+
+/** The schema an object's `key` is under in `schema`: its `properties` entry, else `additionalProperties`. A
+ *  `patternProperties` regular expression is not run here. */
+function propertySchema(schema: Schema, key: string): unknown {
+  if (isObject(schema.properties) && Object.hasOwn(schema.properties, key)) return schema.properties[key];
+  return isObject(schema.additionalProperties) ? schema.additionalProperties : undefined;
+}
+
+/** The schema an array's item `i` is under in `schema`: `prefixItems` (or a tuple's `items`) for its place, else `items`
+ *  (or a tuple's `additionalItems`). */
+function itemSchema(schema: Schema, i: number): unknown {
+  if (Array.isArray(schema.prefixItems) && i < schema.prefixItems.length) return schema.prefixItems[i];
+  if (Array.isArray(schema.items)) return i < schema.items.length ? schema.items[i] : schema.additionalItems;
+  return schema.items;
+}
+
+const encodes = (schema: Schema): boolean => typeof schema.contentEncoding === "string" || (typeof schema.format === "string" && ENCODED_FORMATS.has(schema.format));
+
+/** `value` under `schemas` (each already expanded), each string they mark as bytes stood for by its note. */
+function stripped(value: unknown, schemas: readonly Schema[], root: Schema, depth: number): unknown {
+  if (!schemas.length || depth > STRIP_DEPTH) return value;
+  if (typeof value === "string") {
+    const marking = schemas.find(encodes);
+    return marking ? `[${encodedBytes(value, marking)} bytes of encoded content, left out of the check]` : value;
+  }
+  const under = (pick: (schema: Schema) => unknown): Schema[] => {
+    const seen = new Set<Schema>();
+    return schemas.flatMap((schema) => expanded(pick(schema), root, seen));
+  };
+  if (Array.isArray(value)) return value.map((item, i) => stripped(item, under((schema) => itemSchema(schema, i)), root, depth + 1));
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stripped(item, under((schema) => propertySchema(schema, key)), root, depth + 1)]));
+  return value;
+}
+
+/** The bytes an encoded string holds: base64's (a contentEncoding of base64 or base64url, a format of byte or base64, a
+ *  data: URL marked ;base64) decoded, any other as sent. */
+function encodedBytes(value: string, schema: Schema): number {
+  const comma = schema.format === "data-url" && value.startsWith("data:") ? value.indexOf(",") : -1;
+  const base64 = comma >= 0 ? value.slice(0, comma).endsWith(";base64") : /^base64(url)?$/i.test(String(schema.contentEncoding ?? "")) || schema.format === "byte" || schema.format === "base64";
+  if (!base64) return Buffer.byteLength(value, "utf8");
+  const bare = value.slice(comma + 1).replace(/[\s=]/g, "").length;
+  return Math.floor((bare * 3) / 4);
+}
+
 /** The quotas as a run's read serves them (Run.tool_quotas), each with `used`: the covered calls its journal shows run to a
  *  good end. */
 export function quotasView(quotas: readonly ToolQuota[], used: readonly number[]): Record<string, unknown>[] {
