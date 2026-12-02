@@ -45,9 +45,10 @@ test("the image check refuses a tree without serve's scripts/dial-conformance.mj
 test("the image keeps serve's scripts: the context's allowlist takes packages/ whole, the build stage copies it whole, and the final stage copies the build's packages", async () => {
   const ignore = (await readFile(new URL("../../../.dockerignore", import.meta.url), "utf8")).split("\n").map((line) => line.trim()).filter((line) => line !== "" && !line.startsWith("#"));
   assert.ok(ignore.includes("!packages/"), "the allowlist takes packages/");
-  // Test files are left out (a change to tests alone keeps the image's build cached), and no script the image runs is named
-  // as one; docker-context.test.mjs copies a context through BuildKit and finds serve's scripts in it.
-  const testFiles = ["**/*.test.mjs", "**/*.test.ts", "**/*.test.tsx"];
+  // The test files of the packages' test folders and of the scripts are left out (a change to tests alone keeps the
+  // image's build cached), and no script the image runs is one; docker-context.test.mjs copies a context through BuildKit
+  // and finds serve's scripts in it.
+  const testFiles = ["packages/*/test/**/*.test.mjs", "scripts/**/*.test.mjs"];
   for (const line of ignore.filter((one) => !one.startsWith("!") && !testFiles.includes(one))) assert.equal(/scripts|\.mjs/.test(line), false, `.dockerignore leaves out no script: ${line}`);
   const stages = (await readFile(DOCKERFILE, "utf8")).split(/^FROM /m).slice(1);
   assert.match(stages.find((stage) => /^\S+ AS build\n/.test(stage)) ?? "", /^COPY packages packages$/m, "the build stage copies packages/ whole");

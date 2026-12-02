@@ -1,10 +1,10 @@
 // docker/build-inputs.mjs, the image build's inputs stage: the narrow inputs later stages take in place of whole files,
 // cut from the build context so a stage is rebuilt only when its own input changes. The files `pnpm install` reads
-// (missing one breaks the install or changes what it lays; copying more makes every edit to it reinstall), the pnpm
-// version the root pins, and the computer package's version alone.
+// (missing one breaks the install or changes what it lays; copying more makes every edit to it reinstall), of a bin
+// file its `#!` line alone, the pnpm version the root pins, and the computer package's version alone.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
@@ -33,7 +33,7 @@ const CONSOLE = { "apps/console/package.json": "{}", "apps/console/pnpm-lock.yam
 const ROOT_MANIFEST = JSON.stringify({ name: "planted", packageManager: "pnpm@1.2.3", scripts: { build: "x" } });
 const COMPUTER = { "packages/computer/package.json": JSON.stringify({ name: "@planted/computer", version: "0.4.0-beta.2", scripts: { "build:daemon": "x" }, dependencies: { zod: "4.0.0" } }) };
 
-test("on this repository, every importer pnpm-lock.yaml names has its package.json, the bins kept in source come along, and the two versions are read out", async (t) => {
+test("on this repository, every importer pnpm-lock.yaml names has its package.json, the bins kept in source come along as their first line, and the two versions are read out", async (t) => {
   const out = join(await scratch(t), "out");
   const run = inputs(ROOT, out);
   assert.equal(run.status, 0, run.stderr);
@@ -44,6 +44,13 @@ test("on this repository, every importer pnpm-lock.yaml names has its package.js
   for (const importer of importers) assert.ok(existsSync(join(out, "workspace", importer, "package.json")), `${importer}/package.json is an install input`);
   for (const path of ["pnpm-lock.yaml", "pnpm-workspace.yaml", "packages/serve/launcher/agentrun-serve", "packages/agentrun/bin/agentrun.mjs"])
     assert.ok(existsSync(join(out, "workspace", path)), `${path} is an install input`);
+  // The launcher is the bin edited most: pnpm reads its interpreter line and nothing below it, so nothing below it is an
+  // install input, and an edit there installs nothing again.
+  for (const bin of ["packages/serve/launcher/agentrun-serve", "packages/agentrun/bin/agentrun.mjs"]) {
+    const [first] = (await readFile(join(ROOT, bin), "utf8")).split("\n", 1);
+    assert.match(first, /^#!/, `${bin} opens with its interpreter line`);
+    assert.equal(await readFile(join(out, "workspace", bin), "utf8"), `${first}\n`, `${bin}'s interpreter line alone`);
+  }
   assert.deepEqual(await files(join(out, "console")), ["apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml"]);
   assert.equal(existsSync(join(out, "workspace", "packages/serve/src")), false, "no source comes along");
   const root = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8"));
@@ -52,7 +59,9 @@ test("on this repository, every importer pnpm-lock.yaml names has its package.js
   assert.deepEqual(JSON.parse(await readFile(join(out, "computer/package.json"), "utf8")), { name: computer.name, version: computer.version }, "the computer package's name and version alone");
 });
 
-test("a planted workspace: each package a pattern names, its bins that are there, the two versions, and nothing else", async (t) => {
+const text = async (dir) => Object.fromEntries(await Promise.all((await files(dir)).map(async (path) => [path, await readFile(join(dir, path), "utf8")])));
+
+test("a planted workspace: each package a pattern names, the first line and mode of its bins that are there, the two versions, and nothing else", async (t) => {
   const dir = await scratch(t);
   const checkout = join(dir, "checkout");
   await plant(checkout, {
@@ -63,14 +72,16 @@ test("a planted workspace: each package a pattern names, its bins that are there
     // The list ends at the next top-level key; a comment or a blank line inside it does not end it.
     "pnpm-workspace.yaml": "# the workspace\npackages:\n  - 'libs/*'\n\n  # tools too\n  - \"tools\" # one folder\n\nnodeLinker: hoisted\nallowBuilds:\n  - not-a-package\n",
     "libs/a/package.json": JSON.stringify({ bin: "./bin/a.mjs" }),
-    "libs/a/bin/a.mjs": "x",
+    "libs/a/bin/a.mjs": "#!/usr/bin/env node\nconsole.log('a');\n",
     "libs/a/src/index.ts": "x",
     "libs/b/package.json": JSON.stringify({ bin: { b: "dist/cli.js", bee: "launcher/bee" } }),
-    "libs/b/launcher/bee": "x",
+    "libs/b/launcher/bee": "no interpreter line\nsecond line\n",
     "libs/notes/README.md": "no package.json, so not a package",
     "tools/package.json": "{}",
     "other/package.json": "{}",
   });
+  await chmod(join(checkout, "libs/a/bin/a.mjs"), 0o755);
+  await chmod(join(checkout, "libs/b/launcher/bee"), 0o644);
   const out = join(dir, "out");
   const run = inputs(checkout, out);
   assert.equal(run.status, 0, run.stderr);
@@ -86,6 +97,28 @@ test("a planted workspace: each package a pattern names, its bins that are there
   // dependencies changes none of this file, so it rebuilds neither.
   assert.equal(await readFile(join(out, "computer/package.json"), "utf8"), `${JSON.stringify({ name: "@planted/computer", version: "0.4.0-beta.2" }, null, 2)}\n`);
   assert.equal(await readFile(join(out, "workspace/package.json"), "utf8"), ROOT_MANIFEST, "an install input is copied as it is");
+  // Of a bin, what pnpm reads to write its shim: the interpreter line (none when the file opens with no `#!`), and the
+  // file's mode with it.
+  assert.equal(await readFile(join(out, "workspace/libs/a/bin/a.mjs"), "utf8"), "#!/usr/bin/env node\n");
+  assert.equal(await readFile(join(out, "workspace/libs/b/launcher/bee"), "utf8"), "");
+  assert.equal((await stat(join(out, "workspace/libs/a/bin/a.mjs"))).mode & 0o777, 0o755);
+  assert.equal((await stat(join(out, "workspace/libs/b/launcher/bee"))).mode & 0o777, 0o644);
+  // So an edit to a bin below its first line, or to any source, changes none of the output: the stages that copy from it
+  // are reused. An edit to the interpreter line or to a manifest changes it.
+  await appendFile(join(checkout, "libs/a/bin/a.mjs"), "console.log('edited');\n");
+  await appendFile(join(checkout, "libs/a/src/index.ts"), "edited\n");
+  const again = join(dir, "again");
+  assert.equal(inputs(checkout, again).status, 0);
+  assert.deepEqual(await text(again), await text(out), "an edit below a bin's first line is no install input");
+  await writeFile(join(checkout, "libs/a/bin/a.mjs"), "#!/usr/bin/env -S node --no-warnings\nconsole.log('a');\n");
+  const other = join(dir, "other");
+  assert.equal(inputs(checkout, other).status, 0);
+  assert.equal(await readFile(join(other, "workspace/libs/a/bin/a.mjs"), "utf8"), "#!/usr/bin/env -S node --no-warnings\n", "its interpreter line is one");
+  // corepack writes the pin with the tarball's hash after the version; the version alone is read out.
+  await writeFile(join(checkout, "package.json"), JSON.stringify({ name: "planted", packageManager: "pnpm@1.2.3+sha512.0a1b2c3d" }));
+  const hashed = join(dir, "hashed");
+  assert.equal(inputs(checkout, hashed).status, 0);
+  assert.equal(await readFile(join(hashed, "pnpm-version"), "utf8"), "1.2.3\n");
 });
 
 test("a pattern or a list line it does not read, a missing input, a bin outside its package or a version it cannot read out stops it with one sentence", async (t) => {
@@ -97,6 +130,8 @@ test("a pattern or a list line it does not read, a missing input, a bin outside 
     // A line of the list it cannot read never drops that package, and the ones after it, from the install in silence.
     [{ "pnpm-workspace.yaml": "packages:\n  - packages/*\n  - \"tools/my pkg\"\n  - extras/*\n" }, /^build-inputs: pnpm-workspace\.yaml's packages list holds a line this script does not read \(- "tools\/my pkg"\)/],
     [{ "packages/a/package.json": JSON.stringify({ bin: "../../outside.mjs" }) }, /^build-inputs: packages\/a\/package\.json names bin \.\.\/\.\.\/outside\.mjs, outside its package\n$/],
+    // A form of naming bins it does not read never leaves them unlinked in silence.
+    [{ "packages/a/package.json": JSON.stringify({ directories: { bin: "bin" } }) }, /^build-inputs: packages\/a\/package\.json names its bins by directories\.bin, which this script does not read, so teach it that form\n$/],
     [{ "package.json": JSON.stringify({ packageManager: "npm@11.21.3" }) }, /^build-inputs: package\.json's packageManager is "npm@11\.21\.3", not pnpm@<version>, and the image installs the pnpm it pins\n$/],
     [{ "package.json": "{}" }, /^build-inputs: package\.json's packageManager is undefined, not pnpm@<version>/],
     [{ "packages/computer/package.json": JSON.stringify({ name: "@planted/computer" }) }, /^build-inputs: packages\/computer\/package\.json has no version, and the daemon's and phoned's builds stamp it\n$/],

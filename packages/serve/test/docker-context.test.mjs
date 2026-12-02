@@ -1,7 +1,7 @@
 // What the image's build sees: the repository's .dockerignore over a context with a file of every kind, copied by
 // BuildKit as a Dockerfile's COPY copies it. A secret (.env, .env.*, .npmrc) stays out wherever it is, and so do
-// installed dependencies, build output and the tests no build reads. Skipped where Docker's buildx is missing. And what
-// the image is built from, in stages cut so an edit rebuilds only the stages that read what it changed.
+// installed dependencies, build output and the packages' and scripts' test files. Skipped where Docker's buildx is
+// missing. And what the image is built from, in stages cut so an edit rebuilds only the stages that read what it changed.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -14,12 +14,14 @@ import { scratch } from "./support.mjs";
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const buildx = spawnSync("docker", ["buildx", "version"], { stdio: "ignore" }).status === 0;
 
-test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules, dist or a test no build reads", { skip: !buildx && "docker buildx is not installed", timeout: 120_000 }, async (t) => {
+test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules, dist or a test file of a package's test folder or of the scripts", { skip: !buildx && "docker buildx is not installed", timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const context = join(dir, "context");
   const kept = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages/serve/src/server.ts", "packages/serve/docker/Dockerfile", "packages/serve/scripts/dial-conformance.mjs", "packages/serve/docker/build-inputs.mjs", "packages/serve/test/fixtures/run-export/golden.json", "packages/serve/test/support.mjs", "packages/computer/test-fixture-free.ts", "scripts/build-workspaces.mjs", "scripts/test-helpers.mjs", "apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml", "apps/console/index.html", "apps/console/src/main.tsx",
     // The console's own test files: its build type-checks them and Tailwind reads class names from them.
-    "apps/console/src/App.test.tsx", "apps/console/src/components/ui/tokens.test.ts"];
+    "apps/console/src/App.test.tsx", "apps/console/src/components/ui/tokens.test.ts", "apps/console/credential-gate.test.mjs",
+    // A file named like a test outside a test folder stays, as the published package holds it: only the test folders' go.
+    "packages/serve/templates/starter/workflow.test.mjs", "packages/dsl/skills/author/example.test.ts", "packages/serve/src/thing.test.ts", "packages/computer/src/view.test.tsx"];
   const dropped = [
     ".env", ".env.local", ".env.production", ".npmrc",
     "packages/serve/.env", "packages/serve/.env.test", "packages/serve/.npmrc", "packages/serve/src/.env",
@@ -27,9 +29,10 @@ test("the image's build context holds the workspace and the console's sources, a
     "node_modules/zod/index.js", "packages/serve/node_modules/x/index.js", "packages/serve/dist/cli.js", "packages/serve/tsconfig.tsbuildinfo",
     "apps/console/node_modules/vite/index.js", "apps/console/dist/index.html", "apps/viewer/index.html",
     ".git/config", "docs/releasing.md", "examples/starter/index.ts", "examples/typed-research.ts", "render.yaml", "changes/x.md",
-    // Test files no build reads: a change to them alone leaves every layer of the image's build cached.
-    "packages/serve/test/server.test.mjs", "scripts/changes.test.mjs", "packages/serve/src/thing.test.ts", "packages/computer/src/view.test.tsx",
-    "apps/console/e2e/run.mjs", "apps/console/credential-gate.test.mjs", "apps/console/src/probe.test.mjs",
+    // The packages' and the scripts' test files and the console's e2e folder: a change to them alone leaves every layer
+    // of the image's build cached.
+    "packages/serve/test/server.test.mjs", "packages/serve/test/e2e/deep/flow.test.mjs", "packages/computer/test/view.test.mjs",
+    "scripts/changes.test.mjs", "scripts/lib/pick.test.mjs", "apps/console/e2e/run.mjs", "apps/console/e2e/flows/sign-in.mjs",
   ];
   for (const path of [...kept, ...dropped]) {
     await mkdir(dirname(join(context, path)), { recursive: true });
@@ -240,7 +243,7 @@ test("the deps stage installs the pinned pnpm and then the workspace, each from 
   const places = steps.map((step) => deps.indexOf(step));
   for (const [index, place] of places.entries()) assert.ok(place >= 0 && (index === 0 || place > places[index - 1]), `in order, step ${index + 1}: ${steps[index].trim().split("\n")[0]}`);
   // pnpm links each file from a store on the tree's own filesystem, so files of one content are one inode in the image. A
-  // cache mount is another filesystem, where every file is a copy: about 230 MB more in the image. So each install's store
+  // cache mount is another filesystem, where every file is a copy: about 240 MB more in the image. So each install's store
   // sits beside its tree and leaves in the same RUN, and no layer holds it.
   const installs = dockerfile.split(/^FROM /m).flatMap(runs).filter((run) => /\bpnpm install\b/.test(run));
   assert.equal(installs.length, 2, "the workspace's install and the console's");
@@ -274,6 +277,10 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   for (const path of needed) assert.ok(sources.some((source) => path === source || path.startsWith(`${source}/`)), `the stage copies ${path}, which the console's build reads`);
   // And nothing more: a path its build does not read would rebuild the console for an edit that cannot change it.
   for (const source of sources.filter((path) => path !== "apps/console" && !path.startsWith("scripts/"))) assert.ok(needed.has(source), `the console's build reads ${source}`);
+  // Tailwind reads class names by a glob, and a glob over a folder the stage lacks matches nothing in silence, where an
+  // import fails the build: every path it reads is inside the console's folder, which the stage copies whole.
+  const content = [.../^\s*content: \[([^\]]*)\],$/m.exec(await readFile(join(ROOT, "apps/console/tailwind.config.ts"), "utf8"))[1].matchAll(/["']([^"']+)["']/g)].map(([, path]) => path);
+  assert.ok(content.length >= 2 && content.every((path) => path.startsWith("./") && !path.includes("..")), `Tailwind's content stays inside apps/console: ${content.join(", ")}`);
   const { scripts } = JSON.parse(await readFile(join(ROOT, "apps/console/package.json"), "utf8"));
   assert.match(scripts.build, / && node \.\.\/\.\.\/scripts\/build-console\.mjs --stamp$/, "its build ends by running the root's build-console.mjs");
   assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), await withImports("scripts/build-console.mjs"), "so the stage copies that script and what it imports, and no other");

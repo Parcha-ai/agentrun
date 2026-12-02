@@ -15,13 +15,12 @@
 **/node_modules
 **/dist
 **/*.tsbuildinfo
-# Test files: the image runs none, and nothing the image ships is made from one, so a change to them alone leaves every
-# layer of the build cached. The test folders stay, since build code may import their fixtures (the console imports
-# serve's run-export golden). The console's own test files stay too: its build type-checks them and Tailwind reads class
-# names from them, so its stylesheet is made from them; a change to one rebuilds the console's stage alone.
-**/*.test.mjs
-**/*.test.ts
-**/*.test.tsx
-!apps/console/src/**/*.test.ts
-!apps/console/src/**/*.test.tsx
+# The test files in the packages' test folders and among the scripts, and the console's e2e folder: the image runs none,
+# and nothing the image ships is made from one, so a change to them alone leaves every layer of the build cached. Those
+# places only: a file named like a test anywhere else (a template, a skill, a source folder) stays, as the published
+# package holds it. The rest of a test folder stays, since build code may import a fixture (the console imports serve's
+# run-export golden). The console's own test files stay: its build type-checks them and Tailwind reads class names from
+# them, so its stylesheet is made from them; a change to one rebuilds the console's stage alone.
+packages/*/test/**/*.test.mjs
+scripts/**/*.test.mjs
 apps/console/e2e

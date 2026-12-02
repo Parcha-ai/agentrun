@@ -35,7 +35,7 @@ RUN PATH="/opt/node/bin:$PATH" npm install --global --prefix /opt/node --offline
 # android.jar and core-for-system-modules.jar (platforms;android-35, r02), and d8 (build-tools;35.0.0), a jar the JDK
 # runs on either architecture. Each zip from Google pinned by sha256; the JDK's jar takes the three files out, so no
 # unzip is installed and nothing else of them is kept. The JDK is Eclipse Temurin 17's, pinned by digest (a multi-arch
-# index), as the build stage takes it.
+# index); the phoned stage takes it from here.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS android
 COPY --from=eclipse-temurin:17.0.21_9-jdk@sha256:5465815640e10433422217335e15a523a3e57021a1f2ae0fc3849380d237979f /opt/java/openjdk /opt/jdk-17
 ADD --checksum=sha256:0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0 https://dl.google.com/android/repository/platform-35_r02.zip /tmp/platform.zip
@@ -55,9 +55,9 @@ RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35
 
 # The narrow inputs later stages take in place of whole files or folders (docker/build-inputs.mjs): the pnpm version
 # package.json pins, the files `pnpm install` reads (the lockfiles, the workspace's settings, each package's package.json
-# and the bins it links), and the computer package's version alone, which the daemon's and phoned's builds stamp. This
-# stage runs again for any change to the context, but its output changes only when one of those does, so the stages that
-# copy from it are reused for every other edit.
+# and, of each bin it links, the `#!` line alone), and the computer package's version alone, which the daemon's and
+# phoned's builds stamp. This stage runs again for any change to the context, but its output changes only when one of
+# those does, so the stages that copy from it are reused for every other edit.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS inputs
 COPY --from=node /opt/node/ /usr/local/
 RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.mjs /ctx /out
@@ -112,8 +112,9 @@ RUN JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk node scripts/build-phone
 # node_modules is laid out as npm's was), from its install inputs alone. Its store sits beside the tree while it installs
 # and leaves in the same RUN, so no layer holds it. Never a cache mount: pnpm links each file from a store on the tree's
 # own filesystem, so files of one content (two builds of one binary, a package installed at two paths) are one inode in
-# the image, about 230 MB less of it, and a mount is another filesystem, where every file would be a copy. The console's
-# stage, the build stage and the runtime's dependencies all start from this stage, so a source edit installs nothing again.
+# the image, about 240 MB less of it, and a mount is another filesystem, where every file would be a copy. The console's
+# stage, the build stage and the runtime's dependencies all start from this stage, so a source edit installs nothing
+# again; an edit to a manifest, a lockfile, the workspace's settings or a bin's `#!` line does, and every stage after it.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS deps
 COPY --from=node /opt/node/ /usr/local/
 RUN [ "$(node --version)" = v24.22.3 ]
@@ -129,7 +130,9 @@ RUN pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store 
 # build type-checks them and Tailwind reads class names from them), the sources it imports through its aliases (INPUTS in
 # scripts/build-console.mjs: the DSL's, serve's timeline and tool names, web's text-urls and pi-browser's core), the
 # run-export fixture its share page's fixture imports, and the scripts its build runs. An edit to anything else leaves
-# this stage cached, and an input it does not copy fails its build: the stage holds nothing else to read in its place.
+# this stage cached, and an import of a file it does not copy fails its build: the stage holds nothing else to read in
+# its place. (A glob over a folder it lacks would match nothing in silence; the one its build reads, Tailwind's
+# `content`, stays inside apps/console, and docker-context.test.mjs holds it there.)
 FROM deps AS console
 COPY --from=inputs /out/console/ ./
 RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \
@@ -308,8 +311,9 @@ RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40
 RUN install -d -o root -g root -m 0755 /etc/agentrun \
  && printf '/opt/harnesses\n' > /etc/agentrun/baked-harnesses \
  && chown root:root /etc/agentrun/baked-harnesses && chmod 0444 /etc/agentrun/baked-harnesses
-# Everything from here to the build's tree below comes from stages that read none of the workspace's source, so a source
-# edit rebuilds none of these layers. They are in order of how seldom they change.
+# Everything from here to the build's tree below comes from stages that read none of the workspace's TypeScript (the run
+# helper's reads its own Go source alone), so an edit to it rebuilds none of these layers. They are in order of how
+# seldom they change.
 # The phone provider's adb on PATH, on amd64 (the adb stage); the arm64 image has none.
 COPY --from=adb /opt/adb/ /usr/local/bin/
 RUN [ "$(dpkg --print-architecture)" != amd64 ] || [ "$(command -v adb)" = /usr/local/bin/adb ]
