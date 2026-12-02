@@ -4044,7 +4044,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // model is the blocker whichever field names it (runnable.ts Blocker.model: an agent that names none is refused on its
     // harness), and the model it would run on the runner is its own, else the runner's default for its harness
     // (hostModel: AGENT_MODEL first), so one whose default there is an OpenRouter model is offered no move.
-    const runnerOnly = shape.kind === "agentic" && blockers.some((b) => b.model && b.reason === NOT_SET_UP && !b.unpriced) ? loginOnRunnerOnly(env, shape.harness, shape.model || hostModel(envAtPlace(env, { mode: "runner" }), "default", shape.harness), shape.place) : undefined;
+    const runnerOnly = shape.kind === "agentic" && blockers.some((b) => b.model && b.reason === NOT_SET_UP && !b.unpriced) ? loginOnRunnerOnly(env, shape.harness, shape.model || hostModel(envAtPlace(env, { mode: "runner" }), "default", harnessOfBody(shape)), shape.place) : undefined;
     const message = [...blockers.map((b) => b.message), ...(runnerOnly ? [runnerOnly] : [])].join(" ");
     // Each blocker as a 422 names its issue: its field, reason and message, and the fix when it has one.
     const fields = blockers.map(issueOf);
