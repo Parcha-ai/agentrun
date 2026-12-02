@@ -214,6 +214,26 @@ test("a plan harness (its wire `plan`: its requests never reach the host) has a 
   assert.ok(spans.some((span) => span.name === "execute_tool write"), "its tool call is traced as any harness's");
 });
 
+/** The claim's invoke_agent span. */
+const agentSpan = (spans) => spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+
+test("a plan harness's run says agentrun.billing=plan on its invoke_agent span too, as on its turns' chat spans", async (t) => {
+  const { spans, row } = await tracedRun(t, { requests: [], facts: { wire: "plan" }, trace: { model: "auto" } });
+  assert.equal(row.state, "ended");
+  assert.equal(agentSpan(spans).attributes["agentrun.billing"], "plan");
+  assert.deepEqual(Object.keys(agentSpan(spans).attributes).filter((key) => key.startsWith("gen_ai.usage.")), [], "no usage on the run's span");
+});
+
+test("a run whose request a plan billed says agentrun.billing=plan on its invoke_agent span; a run billed by the token says no billing there", async (t) => {
+  const plan = [{ model: "gpt-5", usage: { input: 0, output: 0, usd: null, billing: "plan" }, ended: { end: "answered", usd: null } }];
+  const billed = await tracedRun(t, { requests: plan, trace: { provider: "chatgpt", model: "gpt-5" } });
+  assert.equal(billed.row.state, "ended");
+  assert.equal(agentSpan(billed.spans).attributes["agentrun.billing"], "plan");
+  const tokens = await tracedRun(t);
+  assert.equal(tokens.row.state, "ended");
+  assert.equal(agentSpan(tokens.spans).attributes["agentrun.billing"], undefined);
+});
+
 test("an exporter that throws never fails the run: it ends ok, and the failure is one log line", async (t) => {
   const throwing = { export: () => { throw new Error("collector down"); }, shutdown: async () => {}, forceFlush: async () => {} };
   const { row, lines } = await tracedRun(t, { exporter: throwing });

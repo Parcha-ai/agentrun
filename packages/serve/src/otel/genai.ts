@@ -227,7 +227,9 @@ function common(run: TracedRun, operation: "invoke_agent" | "chat" | "execute_to
   };
 }
 
-export const agentAttributes = (run: TracedRun): Attributes => common(run, "invoke_agent");
+/** The run's own span (invoke_agent): what every span carries, and `agentrun.billing=plan` when its harness is billed to
+ *  a plan (its wire `plan`). A run whose request a plan billed says so too, once that request ends (tracer.ts). */
+export const agentAttributes = (run: TracedRun): Attributes => ({ ...common(run, "invoke_agent"), ...(run.plan ? { "agentrun.billing": "plan" } : {}) });
 
 /** A request's counts on its span, by the rename table: gen_ai.usage.input_tokens INCLUSIVE of the cache (otelUsage, the
  *  import package's one reading of usage), never Anthropic's raw input. A request whose counts are not all counts has

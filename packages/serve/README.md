@@ -315,7 +315,8 @@ harness refused (a tool the session does not have) is `execute_tool` with `error
 model the run does not know is named by its route's model, and any other name is cut of every secret the runner holds
 and at 64 characters. A run is one trace, sampled whole or not at
 all (`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`). A request billed to a plan, and every turn of a plan harness,
-has `agentrun.billing=plan` and no token counts. No span holds content (a prompt, a message, a tool's arguments or
+has `agentrun.billing=plan` and no token counts, and so does the run's `invoke_agent` span: a plan harness's from its
+start, any other run's once a request a plan billed ends. No span holds content (a prompt, a message, a tool's arguments or
 result) unless the runner opts in ([Content capture](#content-capture-opt-in), below). Reasoning tokens are
 not on chat spans yet: the usage a run's requests are booked with does not count them apart. Nor is
 `gen_ai.response.model`, but on a native job's turn and a backend SDK run's job, whose harness says which model
