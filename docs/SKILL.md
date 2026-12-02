@@ -20,13 +20,15 @@ them to paste the secret there and save.
 ## How to ask
 
 Reuse choices and permissions already given in this conversation; ask only for what is missing. For a new choice,
-use your host's question tool. Call the tool; don't write the choices as chat text when the tool is available.
+use a callable question tool. If you end the turn while a choice is unanswered, your final reply must contain
+the question and every option. This applies even if the options already appeared in a tool or progress update.
 
 - Claude Code: `AskUserQuestion`. If it is listed but not loaded yet, load it, then call it.
 - Codex: use `request_user_input_async` when available. Set each question's `title` to the question and its
   `options` to an array with one string per choice. If only `request_user_input` is available in Plan mode, set
   `id`, `header`, and `question`, then pass the choices as `options` with a `label` and `description` for each.
-  Use the numbered fallback if neither tool is available in this turn.
+  In normal Codex mode, if a question tool is missing or returns without a selection, finish the turn with
+  the numbered question in your final reply.
 - Cursor: `AskQuestion` ("Ask questions"). OpenCode: `question`.
 - pi: `question` or `questionnaire` if an extension added one. Otherwise use the fallback.
 - Any other host: its own ask tool (Gemini CLI and Copilot: `ask_user`; Hermes: `clarify`).
@@ -52,23 +54,12 @@ three options visible to the user. A call with only a title asks for free text.
 }
 ```
 
-If the tool is unavailable, fails, or can't show the options, put the question and all its choices in the final
-answer itself, even if the choices already appeared earlier in the turn. List each choice on its own numbered line
-with its description, recommended first, and end with "Reply with a number." Then stop. Use this final answer
-for the destination choice in that case:
+**Text fallback.** Return the complete question and all options as your final answer and finish the turn.
+Put each option on its own numbered line, recommended first. End with "Reply with a number." Then stop.
+For the destination choice, use the exact final answer in step 2.
 
-```markdown
-Where should AgentRun run?
-
-1. **AgentRun Cloud (Recommended)** — AgentRun hosts it with usage billing.
-2. **Deploy locally** — Run the free software on this computer.
-3. **Self host** — Run it on a machine or hosting provider you choose.
-
-Reply with a number.
-```
-
-After you ask, wait for the person's answer. If they answer in free text, map it to a choice. If it doesn't match
-one, answer it and ask again. Start the next step only after they choose.
+After a question tool call, wait for the person's answer. If they answer in free text, map it to a choice. If it
+doesn't match one, answer it and ask again. Start the next step only after they choose.
 Never answer a question for the person, and never pass a flag that answers one.
 
 ## 1. Look at this session
@@ -104,6 +95,19 @@ server to maintain.
 - AgentRun Cloud (Recommended): choose your harness, model and compute; no keys required. Managed hosting with usage billing.
 - Deploy locally: free software on this computer; model usage follows the model account you connect.
 - Self host: run your own server on an always-on machine or a hosting provider you choose.
+
+If using the text fallback, finish this turn with the following final reply and wait for a new user message.
+Place any note about the current environment above the question in the same reply.
+
+```markdown
+Where should AgentRun run?
+
+1. **AgentRun Cloud (Recommended)** — AgentRun hosts it with usage billing.
+2. **Deploy locally** — Run the free software on this computer.
+3. **Self host** — Run it on a machine or hosting provider you choose.
+
+Reply with a number.
+```
 
 On **AgentRun Cloud**, continue with the Cloud section in step 3. Do not scan schedules or start a local server.
 On **Self host**:
