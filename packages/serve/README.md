@@ -4581,6 +4581,12 @@ person's data, and the signature proves who sent it, not that no one else read i
 machine) or holds a user or password, or a secret that is not a `whsec_` one of 24 bytes or more stops the start, in
 words.
 
+`GET /v2/capabilities` says whether the hook is set, as `features.launch_hook` (`true` or `false`), so a backend can
+check it before it relies on its host deciding. A server that serves the run API only (`AGENTRUN_API_ONLY=1`) and has
+no hook hands its host nothing: no trigger firing, and no workspace's repository scan, which starts its run here. Its
+start says so once, in one line at error level that names each (`event=launch_hook_off level=error
+off=trigger_firings,workspace_scans`) and the two settings to set. A server that is not API-only prints no such line.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:
