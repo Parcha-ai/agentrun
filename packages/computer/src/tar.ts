@@ -77,16 +77,21 @@ function heads(entry: TarEntry, size: number): Buffer[] {
 	return blocks;
 }
 
-/** One entry's blocks: a pax header first where its name or link does not fit ustar's 100 bytes, then its own, its body and the padding. */
-export function tarEntry(entry: TarEntry): Buffer[] {
+/** A TarEntry whose body, if any, is whole: what tarEntry and tarOf write. A file given as chunks is tarStream's alone. */
+export type WholeTarEntry = TarEntry & { chunks?: undefined };
+
+/** One entry's blocks: a pax header first where its name or link does not fit ustar's 100 bytes, then its own, its body
+ *  and the padding. An entry given as chunks is refused (a TypeError), never written empty: tarStream writes one. */
+export function tarEntry(entry: WholeTarEntry): Buffer[] {
+	if ((entry as TarEntry).chunks !== undefined) throw new TypeError(`${entry.name}: a file given as chunks is written by tarStream, never tarEntry or tarOf`);
 	const given = entry.type === "file" ? entry.body : undefined;
 	// A view of the bytes given, not a copy: what is held is the entry's body once.
 	const body = given === undefined ? Buffer.alloc(0) : Buffer.from(given.buffer, given.byteOffset, given.byteLength);
 	return [...heads(entry, body.length), body, pad(body.length)];
 }
 
-/** A whole archive of these entries. */
-export function tarOf(entries: readonly TarEntry[]): Buffer {
+/** A whole archive of these entries (each whole: one given as chunks is refused, as tarEntry refuses it). */
+export function tarOf(entries: readonly WholeTarEntry[]): Buffer {
 	return Buffer.concat([...entries.flatMap(tarEntry), END]);
 }
 
@@ -112,7 +117,7 @@ async function* piecedEntry(entry: TarEntry, chunks: AsyncIterable<Uint8Array>):
 export async function* tarStream(entries: AsyncIterable<TarEntry> | Iterable<TarEntry>): AsyncGenerator<Uint8Array> {
 	for await (const entry of entries) {
 		if (entry.type === "file" && entry.chunks !== undefined) yield* piecedEntry(entry, entry.chunks);
-		else yield* tarEntry(entry);
+		else yield* tarEntry(entry as WholeTarEntry);
 	}
 	yield END;
 }

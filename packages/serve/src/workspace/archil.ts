@@ -70,8 +70,6 @@ export const APPEND_MAX = 1024 * 1024;
 /** The bytes of each part a synced folder's file is put in where it comes in pieces (syncStore putStream): S3's least
  *  part is 5 MiB, and two of these are SYNC_WINDOW_BYTES, what a sync grants such a file. */
 const SYNC_PART_BYTES = 8 * 1024 * 1024;
-/** The most bytes of a synced folder's file one ranged read asks for (syncStore read). */
-const SYNC_READ_BYTES = 4 * 1024 * 1024;
 
 /** `chunks` cut into parts of `size` bytes (the last one shorter), each a buffer of its own, so what is held is one part
  *  and the chunk it is cut from. */
@@ -1021,20 +1019,31 @@ class ArchilWorkspace implements Workspace {
     };
   }
 
-  /** The first `size` bytes of file `path`, SYNC_READ_BYTES a ranged read, each range as it comes: fewer where the file
-   *  is shorter now. A read Archil fails throws in serve's words. */
+  /** The first `size` bytes of file `path`, fewer where it is shorter now, as one ranged read's body streams: each chunk
+   *  handed on as it comes, so what is held is a chunk, never the file, and the file is one request. A read Archil fails
+   *  throws in serve's words. */
   async *#syncRead(path: string, size: number): AsyncGenerator<Uint8Array> {
-    const key = this.#key(relativeSegments(path).join("/"));
-    for (let at = 0; at < size; ) {
-      let got: { readonly status: number; readonly body: Uint8Array };
-      try {
-        got = await this.#disk.getRange(key, `bytes=${at}-${Math.min(size, at + SYNC_READ_BYTES) - 1}`);
-      } catch (error) {
-        throw this.#failed(error, path, "read");
+    if (size === 0) return;
+    let key: string;
+    try {
+      key = this.#key(relativeSegments(path).join("/"));
+    } catch (error) {
+      throw this.#failed(error, path, "read");
+    }
+    const chunks = this.#disk.getRangeStream(key, `bytes=0-${size - 1}`)[Symbol.asyncIterator]();
+    try {
+      for (;;) {
+        let step: IteratorResult<Uint8Array>;
+        try {
+          step = await chunks.next();
+        } catch (error) {
+          throw this.#failed(error, path, "read");
+        }
+        if (step.done) return;
+        yield step.value;
       }
-      if (got.status === 416 || got.body.length === 0) return;
-      at += got.body.length;
-      yield got.body;
+    } finally {
+      await chunks.return?.();
     }
   }
 

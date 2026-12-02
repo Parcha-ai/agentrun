@@ -206,6 +206,18 @@ export class FakeArchilDisk {
     return { status: 206, body: Uint8Array.from(bytes.subarray(start, end + 1)) };
   }
 
+  /** getRange's bytes as one read's body streams, in pieces of 64 KiB. */
+  async *getRangeStream(key, range) {
+    this.#record({ op: "getRangeStream", key, range });
+    if (this.links.has(key)) throw new FakeDiskError(501, "NotImplemented", "Not Implemented");
+    const bytes = this.files.get(key);
+    if (bytes === undefined) throw new FakeDiskError(404, "NoSuchKey", `${key} is not there`);
+    const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+    if (!match) throw new FakeDiskError(400, "InvalidRange", range);
+    const end = Math.min(Number(match[2]), bytes.length - 1);
+    for (let at = Number(match[1]); at <= end; at += 64 * 1024) yield Uint8Array.from(bytes.subarray(at, Math.min(at + 64 * 1024, end + 1)));
+  }
+
   /** With `parentless`: a put or an append whose folder is not there is 404, as staging's Archil answered. */
   #refuseParentless(key) {
     if (!this.parentless) return;

@@ -255,4 +255,6 @@ test("a file given as chunks that end short of its size, or run past it, fails t
 	await assert.rejects(written(of(5, "ab")), /^Error: f: its bytes ended at 2, short of the 5 its header gave$/);
 	await assert.rejects(written(of(2, "ab", "c")), /^Error: f: its bytes ran past the 2 its header gave$/);
 	await assert.rejects(written([{ name: "f", type: "file", mode: 0o644, chunks: [] }]), /^RangeError: f: size undefined is no count of bytes$/);
+	// The whole writers never write a file given as chunks, which they cannot read, as an empty one.
+	assert.throws(() => tarOf(of(5, "abcde")), /^TypeError: f: a file given as chunks is written by tarStream, never tarEntry or tarOf$/);
 });

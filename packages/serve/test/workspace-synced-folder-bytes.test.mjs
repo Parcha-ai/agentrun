@@ -1,12 +1,13 @@
 // What the runner holds of a synced folder's large files (synced-folder.ts, archil.ts syncStore): a push into a new
-// computer reads a file past SYNC_WINDOW_BYTES from the disk in ranges as the tar takes them, never whole and never
-// several ahead, and the disk takes a file a sync hands it in pieces as a multipart upload, a part at a time, which puts
+// computer reads a file past SYNC_WINDOW_BYTES from the disk as one read's body streams, as the tar takes it, never whole
+// and never several ahead, and the disk takes a file a sync hands it in pieces as a multipart upload, a part at a time, which puts
 // nothing at its key until every part landed. Against a fake disk and a scripted computer; the bytes are compared whole.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { SYNC_WINDOW_BYTES, TarReader } from "@parcha/agentrun-computer";
-import { archilWorkspace, runKey } from "../dist/workspace/index.js";
+import { archilDisk, archilWorkspace, runKey } from "../dist/workspace/index.js";
 import { holdSynced, storedFolder } from "../dist/workspace/synced-folder.js";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 
@@ -57,7 +58,7 @@ function pushedInto(meter) {
   };
 }
 
-test("a push into a new computer reads a large file in ranges as the tar takes them: what it holds is a window, never the files, and each lands byte for byte", async () => {
+test("a push into a new computer reads a large file as one streamed read the tar takes as it comes: what it holds is a window, never the files, and each lands byte for byte", async () => {
   const disk = new FakeArchilDisk();
   disk.pageSize = 1000;
   const store = archilWorkspace(disk, ROOT).syncStore();
@@ -79,12 +80,19 @@ test("a push into a new computer reads a large file in ranges as the tar takes t
     meter.peak = Math.max(meter.peak, meter.read - meter.landed);
     return got;
   };
+  const getRangeStream = disk.getRangeStream.bind(disk);
+  disk.getRangeStream = async function* (key, range) {
+    for await (const chunk of getRangeStream(key, range)) {
+      meter.read += chunk.length;
+      meter.peak = Math.max(meter.peak, meter.read - meter.landed);
+      yield chunk;
+    }
+  };
   const computer = pushedInto(meter);
   await holdSynced(store, computer.client, await storedFolder(store));
   assert.deepEqual(computer.hashes, Object.fromEntries(Object.entries(files).map(([path, body]) => [path, sha256(body)])));
-  // No file is read whole: a range is a few MiB.
-  const ranges = disk.calls.filter((call) => call.op === "getRange" && call.key.endsWith("/a.bin")).map((call) => call.range);
-  assert.ok(ranges.length > 1, `a.bin in ${ranges.length} ranged reads`);
+  // Each file is one read, its body handed on as it streams.
+  assert.deepEqual(disk.calls.filter((call) => call.op === "getRangeStream" && call.key.endsWith("/a.bin")).map((call) => call.range), [`bytes=0-${40 * MiB + 2}`]);
   assert.ok(meter.peak <= SYNC_WINDOW_BYTES, `held ${(meter.peak / MiB).toFixed(1)} MiB of the folder at once, more than the ${SYNC_WINDOW_BYTES / MiB} MiB window`);
 });
 
@@ -147,4 +155,61 @@ test("a part the disk refuses fails the put in words and aborts the upload; a co
   await assert.rejects(store.putStream("f.bin", big.length, failing()), (error) => error === broke);
   assert.equal(Buffer.from(disk.files.get(key)).toString(), "before");
   assert.equal(disk.uploads.size, 0, "aborted");
+});
+
+test("archil-disk: a streamed ranged read is one request whose body is handed on as it comes, a gateway that ignores Range too; it gives up on an endpoint that pauses, never on a caller that does", async () => {
+  const BIG = 6 * MiB;
+  const seen = [];
+  const server = createServer((request, response) => {
+    if (request.url === "/") { response.writeHead(404); return response.end(); }
+    seen.push([request.url, request.headers.range]);
+    if (request.url === "/api/disks/dsk-0000000000000002") {
+      response.writeHead(200, { "content-type": "application/json" });
+      return response.end(JSON.stringify({ success: true, data: { id: "dsk-0000000000000002", name: "dev", organization: "o", status: "ready", provider: "aws", region: "aws-us-east-1", createdAt: "2026-11-08T00:00:00Z" } }));
+    }
+    if (request.url.endsWith("/ignores.bin")) {
+      // A gateway that ignores Range and sends the whole object.
+      response.writeHead(200, { "content-length": String(BIG) });
+      return response.end(bytesOf(9, BIG));
+    }
+    if (request.url.endsWith("/ranged.bin")) {
+      response.writeHead(206, { "content-range": "bytes 2-5/10" });
+      return response.end("2345");
+    }
+    if (request.url.endsWith("/past.bin")) {
+      response.writeHead(416);
+      return response.end();
+    }
+    if (request.url.endsWith("/pauses.bin")) {
+      response.writeHead(206, { "content-range": "bytes 0-9/10" });
+      return response.write("01234");
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const disk = archilDisk({ disk: "dsk-0000000000000002", region: "aws-us-east-1", key: () => "loopback-dummy", baseUrl: base, s3BaseUrl: `${base}/`, readTimeoutMs: 300 });
+    const read = async (key, range, pause = 0) => {
+      const parts = [];
+      for await (const chunk of disk.getRangeStream(key, range)) {
+        parts.push(Buffer.from(chunk));
+        if (pause > 0) await new Promise((resolve) => setTimeout(resolve, pause));
+      }
+      return parts;
+    };
+    // The caller pauses past the timeout between chunks: the read goes on, since only the endpoint's pauses count.
+    const whole = await read("agents/a/ignores.bin", `bytes=0-${BIG - 1}`, 40);
+    assert.ok(whole.length > 1, `in ${whole.length} chunks`);
+    assert.equal(sha256(Buffer.concat(whole)), sha256(bytesOf(9, BIG)));
+    assert.equal(seen.filter(([url]) => url.endsWith("/ignores.bin")).length, 1, "one request for the whole file");
+    assert.equal(Buffer.concat(await read("agents/a/ignores.bin", "bytes=5-9")).toString("hex"), bytesOf(9, 10).subarray(5).toString("hex"), "a 200 that ignored the range: its slice");
+    assert.equal(Buffer.concat(await read("agents/a/ranged.bin", "bytes=2-5")).toString(), "2345");
+    assert.deepEqual(await read("agents/a/past.bin", "bytes=10-19"), []);
+    await assert.rejects(read("agents/a/pauses.bin", "bytes=0-9"), /sent nothing of agents\/a\/pauses\.bin for 300 ms/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
