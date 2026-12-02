@@ -13,6 +13,7 @@ import { queue, stores } from "./runner-support.mjs";
 const { runnerRoutes } = await import("../dist/runner-api/routes.js");
 const { runnerSourcesOf } = await import("../dist/runner-api/auth.js");
 const { pinnedAgent, PinMismatch } = await import("../dist/runner-api/tls.js");
+const { RUNNER_STALE_MS } = await import("../dist/store/store.js");
 
 let made = 0;
 /** A run queued on `server` and claimed through the API by `runner`: its claim and its token. */
@@ -207,6 +208,34 @@ test("the claim cap: a runner holding AGENTRUN_RUNNER_MAX_CLAIMS claims is hande
   const both = await Promise.all([call("POST", "/v2/runner/claims:wait", { runner: "runner-2", body: { free: 2 } }), call("POST", "/v2/runner/claims:wait", { runner: "runner-2", body: { free: 2 } })]);
   const won = both.flatMap((one) => (one.status === 200 ? one.body.claims : []));
   assert.equal(won.length, 2, `at most the cap between two waits at once: ${JSON.stringify(both.map((one) => one.status))}`);
+});
+
+test("the live cap holds while a runner holds claims: a runner unheard past RUNNER_STALE_MS keeps its slot until its claims are given back or lapse, so a key never gathers more runners' claims by changing names", async (t) => {
+  const { server, clock } = await stores({ runners: 0 });
+  const leaseMs = 600_000;
+  let heardAt = Date.now();
+  const { call } = await apiOver(t, server, { caps: { maxClaims: 1, maxLive: 1 }, leaseMs, now: () => heardAt });
+  const silent = RUNNER_STALE_MS + 1_000;
+  const a = await claimed(server, call, "runner-a");
+  // runner-a goes quiet past the stale mark while its claim's lease runs on: its slot is still taken.
+  heardAt += silent;
+  const refused = await call("POST", "/v2/runner/hello", { runner: "runner-b" });
+  assert.equal(refused.status, 429, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.code, "live_cap");
+  // Its claim lapses on the store's clock: the slot is free, and runner-b takes it.
+  clock.skewMs += leaseMs + 1_000;
+  t.after(() => void (clock.skewMs -= leaseMs + 1_000));
+  assert.deepEqual((await server.runs.claimsOf("runner-a")).map((one) => one.runId), [], `${a.runId}'s lease lapsed`);
+  assert.equal((await call("POST", "/v2/runner/hello", { runner: "runner-b" })).status, 200);
+  // runner-b claims (runner-a's lapsed run comes first) and goes quiet; once it gives its run back, a third runner takes
+  // its place.
+  const took = await call("POST", "/v2/runner/claims:wait", { runner: "runner-b", body: { free: 1 } });
+  assert.deepEqual(took.body.claims.map((one) => one.claim.runId), [a.runId], JSON.stringify(took.body));
+  const b = { ...took.body.claims[0].claim, token: took.body.claims[0].token };
+  heardAt += silent;
+  assert.equal((await call("POST", "/v2/runner/hello", { runner: "runner-c" })).status, 429, "runner-b still holds its run");
+  assert.equal((await call("POST", `/v2/runner/claims/${b.runId}:release`, { runner: "runner-b", token: b.token, epoch: b.epoch, body: { state: "parked" } })).status, 200);
+  assert.equal((await call("POST", "/v2/runner/hello", { runner: "runner-c" })).status, 200);
 });
 
 test("the claim cap holds a revival too: a runner that let a claim lapse, claimed another in its place and then revives the first is answered fenced for it; with room again, the revival renews it", async (t) => {

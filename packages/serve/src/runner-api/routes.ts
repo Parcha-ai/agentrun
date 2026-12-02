@@ -77,6 +77,8 @@ export interface RunnerApiDeps {
   readonly schema: { readonly kind: string; readonly known: number };
   /** For tests: how long a claims:wait with nothing to claim waits, at most. */
   readonly waitMaxMs?: number;
+  /** For tests: the clock a runner's last word is marked on (ms); Date.now when absent. */
+  readonly now?: () => number;
   /** Where each refusal is counted, by its code. */
   readonly refusals?: Refusals;
 }
@@ -88,11 +90,17 @@ export type Refusals = Map<string, number>;
 class LiveRunners {
   readonly #byKey = new Map<string, Map<string, number>>();
   constructor(readonly maxLive: number) {}
-  /** Marks `runner` heard under `key` now; false, nothing marked, when it is new and the key already keeps maxLive live. */
-  touch(key: string, runner: string, now = Date.now()): boolean {
+  /** Marks `runner` heard under `key` at `now`; false, nothing marked, when it is new and the key already keeps maxLive
+   *  live. A runner unheard past RUNNER_STALE_MS gives up its slot only once it holds no claim (`holdsClaims`): one key
+   *  never holds more runners' claims than its cap by calling under new names while the old ones' leases run on. */
+  async touch(key: string, runner: string, now: number, holdsClaims: (runner: string) => Promise<boolean>): Promise<boolean> {
     const runners = this.#byKey.get(key) ?? new Map<string, number>();
-    for (const [name, at] of runners) if (now - at > RUNNER_STALE_MS) runners.delete(name);
-    if (!runners.has(runner) && runners.size >= this.maxLive) return false;
+    if (!runners.has(runner) && runners.size >= this.maxLive) {
+      for (const [name, at] of runners) if (now - at > RUNNER_STALE_MS && !(await holdsClaims(name))) runners.delete(name);
+      // Checked again after the reads, with the mark below in the same step: two new runners at once never both take the
+      // one slot a stale runner gave up.
+      if (!runners.has(runner) && runners.size >= this.maxLive) return false;
+    }
     runners.set(runner, now);
     this.#byKey.set(key, runners);
     return true;
@@ -138,15 +146,16 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     });
     return mine;
   };
-  const heard = (request: RouteRequest) => {
-    if (!live.touch(request.key, request.runner)) throw new RunnerApiError(429, "live_cap", `this runner key already keeps ${caps.maxLive} runners live (AGENTRUN_RUNNER_MAX_LIVE): runner ${request.runner} is refused until one of them stops`);
+  const holdsClaims = async (runner: string) => (await store.runs.claimsOf(runner)).length > 0;
+  const heard = async (request: RouteRequest) => {
+    if (!(await live.touch(request.key, request.runner, (deps.now ?? Date.now)(), holdsClaims))) throw new RunnerApiError(429, "live_cap", `this runner key already keeps ${caps.maxLive} runners live (AGENTRUN_RUNNER_MAX_LIVE): runner ${request.runner} is refused until one of them stops`);
   };
   const route = (method: RunnerRoute["method"], path: string, scope: RunnerRoute["scope"], handle: RunnerRoute["handle"]): RunnerRoute => ({ method, path: `${RUNNER_API_PREFIX}${path}`, scope, handle });
   const routes: RunnerRoute[] = [
     // The runner's start: the store's schema and floor, the lease and the caps, and its name taken among the key's live
     // runners (the live cap).
     route("POST", "/hello", "runner", async (request) => {
-      heard(request);
+      await heard(request);
       const state = await store.schemaState?.();
       return {
         runner: request.runner,
@@ -158,7 +167,7 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     }),
     // The runner's word that it is there (runner/presence.ts over the API): its own row alone.
     route("POST", "/presence:put", "runner", async (request) => {
-      heard(request);
+      await heard(request);
       const row = request.body.row as Record<string, unknown> | undefined;
       if (typeof row !== "object" || row === null || row.runner !== request.runner) throw new RunnerApiError(400, "bad_request", "presence:put takes { row } for the runner the request names");
       if (typeof row.incarnation !== "string") throw new RunnerApiError(400, "bad_request", "presence:put's row names its incarnation");
@@ -170,7 +179,7 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       return { put };
     }),
     route("POST", "/presence:renew", "runner", async (request) => {
-      heard(request);
+      await heard(request);
       if (typeof request.body.incarnation !== "string") throw new RunnerApiError(400, "bad_request", "presence:renew takes { incarnation }");
       return { renewed: await store.runners.renew(request.runner, request.body.incarnation, null) };
     }),
@@ -184,7 +193,7 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     }),
     // Up to `free` runs claimed for the runner, each with its claim token, held open up to `waitMs` while there is none.
     route("POST", "/claims:wait", "runner", async (request) => {
-      heard(request);
+      await heard(request);
       const { free, waitMs = 0 } = request.body;
       const except = Array.isArray(request.body.except) ? request.body.except.filter((one): one is string => typeof one === "string") : [];
       if (!intIn(free, 1, 100_000)) throw new RunnerApiError(400, "bad_request", "claims:wait takes { free }: how many runs the runner has room for, 1 or more");
@@ -213,7 +222,7 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     // Every claim the runner names, each with its token, renewed in one transaction; one whose token is not held is
     // answered fenced and nothing is written to it.
     route("POST", "/claims:renew", "runner", async (request) => {
-      heard(request);
+      await heard(request);
       const asked = request.body.claims;
       const revive = request.body.revive === true;
       if (!Array.isArray(asked) || asked.length > 100_000) throw new RunnerApiError(400, "bad_request", "claims:renew takes { claims: [{ runId, epoch, token }] }");
@@ -246,13 +255,13 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     }),
     // The claims the runner holds now, read back after a call whose answer was lost: no token in them.
     route("POST", "/claims:held", "runner", async (request) => {
-      heard(request);
+      await heard(request);
       return { claims: await store.runs.claimsOf(request.runner) };
     }),
     // The new command rows of every claim the runner names, each with its token, in one read: a runner's poll of all it
     // holds. A claim whose token is not held is answered fenced, and none of its rows is read.
     route("POST", "/claims:commands", "runner", async (request) => {
-      heard(request);
+      await heard(request);
       const asked = request.body.claims;
       if (!Array.isArray(asked) || asked.length > 100_000) throw new RunnerApiError(400, "bad_request", "claims:commands takes { claims: [{ runId, epoch, token, after }] }");
       const checked = await Promise.all(asked.map(async (one: unknown) => {
