@@ -319,11 +319,16 @@ export interface RunRow {
  *  its spend that read the journal answer from it after (store-reads/cap.ts). `meters`: /usage's meter figures
  *  (metersOverStore); `spend`: what it spent as a run that reads running reads it (spendOverStore); `learning`: how its
  *  learning ended as GET /stats counts it (store-reads/learning.ts learningCountsOverStore), its state and reason alone,
- *  null for none. */
+ *  null for none; `usage`: GET /runs/{run_id}/usage's answer as it was served at the purge, less its `run_id` (run-usage.ts
+ *  keptRunUsage: figures, codes, a model's, a provider's and a charger's names, times, and a vendor's ids for a browser
+ *  session or a computer, never a prompt, an input, a call's arguments or results, or a file's name), which the route
+ *  answers after the purge; null when none could be read (a run withheld, its sign-in unreadable), absent on a tombstone
+ *  from before it was kept. */
 export interface PurgeKept {
   readonly meters: unknown;
   readonly spend: { readonly usd: number | null; readonly basis?: string };
   readonly learning: { readonly state: string; readonly reason: string | null } | null;
+  readonly usage?: unknown;
 }
 
 /** A run's metrics as its tombstone keeps them (Runs.purge): what the totals and the analytics read of them, never a

@@ -199,6 +199,8 @@ export interface ModelUsageReport extends ProxyUsage {
   tableUsd?: number | null;
   /** The ids the response's headers gave it (`providerIdsOf`), when they came. */
   providerIds?: Record<string, string>;
+  /** The host of the deployment its gateway says served it (`servedHostOf`), when the response named one. */
+  servedHost?: string;
   /** A response its client left before its end (a stop), with what of it the client was sent: the content of its events
    *  (text, reasoning, tool arguments, UTF-8 bytes) where the policy reads it (`contentBytesOf`), else the bytes as sent.
    *  Not set for one the provider ended early (an error part way), nor for one the client read whole. */
@@ -1021,6 +1023,28 @@ export function providerIdsOf(headers: Headers): Record<string, string> | undefi
     if (ID_HEADER.test(name) && ID_VALUE.test(value)) ids[name] = value;
   });
   return Object.keys(ids).length ? ids : undefined;
+}
+
+/** The header in which LiteLLM names the api_base of the deployment that served a response. */
+const API_BASE_HEADER = "x-litellm-model-api-base";
+/** A host as DNS writes one, lowercased: letters, digits, dots and dashes, at most 253 characters. */
+const HOST_NAME = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
+
+/** The host of the deployment a response's gateway says served it (LiteLLM's `x-litellm-model-api-base`: a URL, or a
+ *  bare host), lowercased, so the host can say whose money the request drew. Only the host is kept, never a path or a
+ *  query; a value with credentials in it, or that is no host, is none. */
+export function servedHostOf(headers: Headers): string | undefined {
+  const value = headers.get(API_BASE_HEADER)?.trim();
+  if (!value) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value.includes("://") ? value : `https://${value}`);
+  } catch {
+    return undefined;
+  }
+  if (url.username || url.password) return undefined;
+  const host = url.hostname.toLowerCase();
+  return HOST_NAME.test(host) ? host : undefined;
 }
 
 /** LiteLLM's figures for what a response cost: its own (`x-litellm-response-cost`), and the figure before its discount
@@ -1899,6 +1923,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let watchEnd: (() => void) | undefined;
     /** The ids its headers gave it. */
     let ids: Record<string, string> | undefined;
+    /** The host of the deployment its gateway says served it. */
+    let served: string | undefined;
     let reported: number | undefined;
     /** Whether the provider's content-filter stop was read (once an answer). */
     let filteredTold = false;
@@ -2054,7 +2080,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       // Its ids are kept before its body is read: from here the provider has seen it, whatever cuts it off.
       ids = route.free ? undefined : providerIdsOf(upstream.headers);
-      reported = route.free ? undefined : reportedCostOf(upstream.headers);
+      served = route.free ? undefined : servedHostOf(upstream.headers);
+      reported =route.free ? undefined : reportedCostOf(upstream.headers);
       if (ids && hooks.responded) {
         try {
           await hooks.responded(ids, ticket);
@@ -2349,7 +2376,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         : { end: "answered", usd, ...(erredIn !== undefined ? { label: "error" as const, reason: erredIn } : filteredTold ? { label: "filtered" as const } : {}), ...(tableUsd === undefined ? {} : { tableUsd }) };
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.
       const { reasoning: _reasoning, ...tokens } = usage;
-      await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...stopped }, ticket, ended);
+      await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...(served ? { servedHost: served } : {}), ...stopped }, ticket, ended);
     } catch (error) {
       say(`model proxy (${policy.id}): afterRequest threw; the request was answered and not booked`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     }

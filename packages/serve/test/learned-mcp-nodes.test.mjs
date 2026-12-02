@@ -120,7 +120,7 @@ test("on a server with accounts off no one can approve: a workflow whose MCP nod
   const { last, rows } = await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 90_000 });
   assert.equal(last.status, "completed", `refused at once, never parked on an approval no one can give: ${last.status}`);
   const result = learnedResult(rows);
-  assert.match(`${result?.text ?? ""} ${result?.tool_result_preview ?? ""}`, /The learned workflow add-two was not run: .*accounts off/s, JSON.stringify(result));
+  assert.match(`${result?.text ?? ""} ${result?.tool_result_preview ?? ""}`, /The learned workflow add-two was not run: .*no owner sign-in/s, JSON.stringify(result));
   assert.equal(calls(fake).length, 0, "nothing was sent");
 });
 

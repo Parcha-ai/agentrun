@@ -652,7 +652,11 @@ const browserTool: ToolEntry = {
       const id = /^\/v\/([A-Za-z0-9_-]{22})(?:\/ws)?(?:\?|$)/.exec(req.url ?? "")?.[1];
       return id !== undefined && provenFor(req as never, at, id);
     } : undefined;
-    const view = createLiveView({ hostOrigin: "'self'", gates, takeOver: { take: (tag) => hands.take(tag) }, ...(at ? { listen: { bind: at.bind, host: at.host }, admit: admit! } : {}) });
+    // In a run's own process the viewer serves on the listening socket its runner made and handed it (VIEWER_FD_ENV),
+    // the one address its runner hands the server for it (run-child-host.ts): never a port this process picks.
+    const viewerFd = held() ? live.handedViewerFd(process.env) : undefined;
+    const listen = viewerFd !== undefined ? { fd: viewerFd, host: at?.host ?? live.VIEWER_LOOPBACK } : at ? { bind: at.bind, host: at.host } : undefined;
+    const view = createLiveView({ hostOrigin: "'self'", gates, takeOver: { take: (tag) => hands.take(tag) }, ...(listen ? { listen } : {}), ...(admit ? { admit } : {}) });
     const watched = handedProvider ? liveViewProvider(handedProvider as never, view) : undefined;
     const provider = () => {
       if (refused) throw refused;

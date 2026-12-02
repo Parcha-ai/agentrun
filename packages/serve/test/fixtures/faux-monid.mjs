@@ -5,7 +5,7 @@
 // and keeps each call in `calls` for a test that calls it in its own process. It lists LISTING (GET /v1/endpoints, paged)
 // and inspects only what it lists (404 otherwise). Its endpoints, by path: /person/enrich answers at once; /tweets answers 202 and completes on its second read; /slow never
 // ends until stopped; /wallet is 402; /budget is BLOCKED; /broken FAILS; /late is a sync 408; /missing is the provider's
-// 404; /huge answers more than the model reads; /person/search is priced per result and charges $1.42; /person/lookup
+// 404; /huge answers more than the model reads (AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS characters of output, 100,000 unless set); /person/search is priced per result and charges $1.42; /person/lookup
 // is $1 a call. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
 // monid refuses it (400 MAX_COST_EXCEEDED, naming the estimate). With AGENTRUN_TEST_FAUX_MONID_DOWN set, every call is filed and then
 // fails as a fetch to a host that can't be reached does; with AGENTRUN_TEST_FAUX_MONID_STATUS, it answers that status;
@@ -51,9 +51,13 @@ export const LISTING = [
   { provider: "faux", endpoint: "/person/lookup", price: { type: "PER_CALL", amount: { value: 1, currency: "USD" } } },
   // Its body's schema holds patternProperties, which Codex refuses (TAGGED_INPUT).
   { provider: "tagger", endpoint: "/tag", price: PRICE },
+  // Its body's schema holds a tuple (`items` an array), which Codex refuses (TUPLE_INPUT).
+  { provider: "tupler", endpoint: "/pair", price: PRICE },
 ];
 /** tagger /tag's input: a body of tags by any name, as patternProperties (a shape Codex refuses, schema.ts). */
 const TAGGED_INPUT = { body: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } };
+/** tupler /pair's input: a body whose `a` is a tuple, `items` an array of schemas (a shape Codex refuses, schema.ts). */
+const TUPLE_INPUT = { body: { type: "object", properties: { a: { type: "array", items: [{ type: "string" }] } } } };
 const PAGE = 2;
 /** The second of the clock AGENTRUN_TEST_FAUX_MONID_RATE counts calls in, and how many it has answered. */
 const rate = { second: -1, answered: 0 };
@@ -94,7 +98,7 @@ export default async function fakeMonid(url, init = {}) {
   if (path === "/v1/inspect") {
     const listed = LISTING.find((one) => one.provider === body.provider && one.endpoint === body.endpoint);
     if (!listed) return json(404, { code: 404, message: `Endpoint '${body.endpoint}' not found for provider '${body.provider}'` });
-    return json(200, { id: "insp-1", provider: body.provider, endpoint: body.endpoint, description: `${body.provider} ${body.endpoint}: enrich a person.`, input: body.provider === "tagger" ? TAGGED_INPUT : { body: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", required: ["name"], properties: { name: { type: "string" } } } }, price: listed.price, tags: ["verified"] });
+    return json(200, { id: "insp-1", provider: body.provider, endpoint: body.endpoint, description: `${body.provider} ${body.endpoint}: enrich a person.`, input: body.provider === "tagger" ? TAGGED_INPUT : body.provider === "tupler" ? TUPLE_INPUT : { body: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", required: ["name"], properties: { name: { type: "string" } } } }, price: listed.price, tags: ["verified"] });
   }
   const run = /^\/v1\/runs\/([^/]+)(\/stop)?$/.exec(path);
   if (run) {
@@ -127,7 +131,7 @@ export default async function fakeMonid(url, init = {}) {
     case "/budget": return json(200, { runId, status: "BLOCKED", reason: "The workspace's monthly budget is spent.", controls: [{ type: "BUDGET" }] });
     case "/late": return json(408, { runId, status: "TIMED_OUT" });
     case "/missing": return json(404, { runId, status: "COMPLETED", output: null, providerResponse: { httpStatus: 404, error: { status: 404, message: "No match found for the given query" } }, billing: { reportedCost: { value: 0, unit: "MICRO_DOLLAR", currency: "USD" } } });
-    case "/huge": return json(200, done(runId, body.endpoint, "y".repeat(100_000)));
+    case "/huge": return json(200, done(runId, body.endpoint, "y".repeat(Number(process.env.AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS) || 100_000)));
     case "/people/match": return json(200, { ...done(runId, body.endpoint, { person: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 26000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/search": return json(200, { ...done(runId, body.endpoint, [{ full_name: body.input?.body?.name ?? null }]), billing: { reportedCost: { value: 1_420_000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/lookup": return json(200, { ...done(runId, body.endpoint, { full_name: body.input?.body?.name ?? null }), billing: { reportedCost: { value: 1_000_000, unit: "MICRO_DOLLAR", currency: "USD" } } });

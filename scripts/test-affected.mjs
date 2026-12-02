@@ -67,7 +67,14 @@ export const SMOKE = {
 export const TREE_WIDE = {
   // Every tracked script's entry check; every tracked TypeScript's TypeBox use; every package source's doc
   // checkpoints; every tracked Markdown link; every tracked text file's published-text findings.
-  'test:release': ['scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs', 'scripts/published-text.test.mjs'],
+  // Then the tests that walk every package's folder: SQL and SQLite drivers outside the store, store files in the
+  // checkout, pi-durable's commit observers and its removed watchEvents, the build's workspace order, the pi version
+  // ranges. store-sql-guard alone failed 30 of 58 failed merge groups from 11-28 to 12-01, each a change a pull
+  // request's CI had not run it for.
+  'test:release': [
+    'scripts/entry-points.test.mjs', 'scripts/typebox-out.test.mjs', 'scripts/doc-checkpoint.test.mjs', 'scripts/check-doc-anchors.test.mjs', 'scripts/published-text.test.mjs',
+    'scripts/store-sql-guard.test.mjs', 'scripts/store-stray-files.test.mjs', 'scripts/commit-observers.test.mjs', 'scripts/watch-events-p5.test.mjs', 'scripts/build-workspaces.test.mjs', 'scripts/pi-ranges.test.mjs',
+  ],
 };
 
 /** Paths outside the packages that every suite may read: a change to one picks its importers and the smoke set only. */

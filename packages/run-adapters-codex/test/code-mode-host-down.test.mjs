@@ -1,0 +1,514 @@
+// A code-mode model's script that the code-mode host did not run fails its turn, naming codex-code-mode-host; it never ends
+// "completed" with no tool run, and never waits on the host without end. Codex answers an exec in its own words, with no
+// script status, when the host is off, did not start, answered outside its protocol, or died with the script in it, and ends
+// its turn completed; and it waits on a host that took the script and went quiet for as long as the host stays up.
+//  - Pure: an exec's output counts as the script's only under one of Codex's script status headers (scripts.ts SCRIPT_STATUS),
+//    or as Codex's answer to an exec the model wrote wrong (EXEC_MISTAKES), which it can put right; anything else is unrun.
+//    Only the output's first text is read: a header a script printed comes after Codex's own, never in its place.
+//  - The pinned binary holds every header and every one of those answers, so a Codex release that rewords one fails here,
+//    at its pin bump. "Script failed" is built at run time, so the real host's answer to a script that throws holds it.
+//  - The pinned binary, through the adapter, with a scripted provider behind the session's proxy, and a host beside it that
+//    does not run the script: none there, one that exits, one that answers bytes that are not the protocol, one that never
+//    answers; a stand-in host (code-mode-stand-in-host.mjs) that goes wrong at each step of the protocol, or goes quiet at
+//    one; the real host killed as it is handed the script, killed once the script's nested call ran, and out of memory under
+//    a script (one that printed a status header of its own first included). The controls have the real host: the tool
+//    runs, a script that throws fails as the script's own failure, a script that prints a header or Codex's words for a dead
+//    host completes, and each exec the model wrote wrong (EXEC_MISTAKES, with no host beside Codex at all) is told so; each
+//    turn completes. Codex starts `codex-code-mode-host` from its own directory, so each case puts the pinned binary in a
+//    directory of its own (a hard link, else a copy).
+//  - The stand-in app-server (fake-app-server.mjs): Codex's answer when the host is turned off ("code-mode host is
+//    disabled"), which the adapter's own config never does; such an answer to an exec whose nested call ran, which fails the
+//    turn all the same; and a nested call that runs past the host's allowed silence.
+// No network. Without the binary its tests skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing one fails.
+import assert from 'node:assert/strict';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { env } from 'node:process';
+import { fileURLToPath } from 'node:url';
+import { after, describe, test } from 'node:test';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { findCodex } from '../dist/binary.js';
+import { HOST_SILENCE_MS } from '../dist/code-mode.js';
+import * as scripts from '../dist/scripts.js';
+import { verifyCodexBinary } from '../dist/verify.js';
+
+env.AGENTRUN_CODEX_STANDIN = '1';
+const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
+const STAND_IN_HOST = fileURLToPath(new URL('./code-mode-stand-in-host.mjs', import.meta.url));
+const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-host-down-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
+
+const binary = verifyCodexBinary(findCodex());
+const problem = binary instanceof Error ? binary.message : undefined;
+const skip = problem && env.AGENTRUN_CODEX_REQUIRE_BINARY !== '1' ? problem : false;
+
+/** Codex 0.164.0's answers to an exec whose script its host did not run, as it words them (probed): no script status. */
+const UNRUN = [
+  'code-mode host is disabled',
+  'failed to spawn code-mode host /opt/codex/bin/codex-code-mode-host: No such file or directory (os error 2)',
+  'code-mode host exited during handshake',
+  'failed to write code-mode host hello: Broken pipe (os error 32)',
+  'timed out negotiating with the code-mode host',
+  'failed to read code-mode host hello: code-mode IPC frame length 1701080931 exceeds 67108864 bytes',
+  'code-mode host returned an invalid handshake response: HostHello(HostHello { selected_version: ProtocolVersion(99) })',
+  'code-mode host exited with status exit status: 1',
+  'code-mode host exited with status signal: 9 (SIGKILL)',
+  'code-mode host closed its stdout',
+  'failed to read code-mode host message: failed to decode code-mode IPC frame: unknown field `error`, expected `message`',
+  'code-mode host returned initial response for unknown request ID RequestId(77)',
+  'aborted by user',
+  '',
+  'Scripted completed',
+  'Script completedly',
+  ' Script completed\nWall time 0.1 seconds',
+  'Output:\nScript completed',
+];
+/** Outputs whose first text is not a header, whatever a later one says: a script's printed "Script completed" never stands in
+ *  for Codex's. */
+const SPOOFED = [
+  [{ type: 'input_text', text: 'code-mode host closed its stdout' }, { type: 'input_text', text: 'Script completed\nWall time 0.0 seconds\nOutput:\n' }],
+  [{ type: 'input_text', text: '' }, { type: 'input_text', text: 'Script completed' }],
+  'code-mode host exited with status signal: 9 (SIGKILL)\nScript completed\nWall time 0.0 seconds',
+];
+/** A script's outputs, each under Codex's status header whatever it printed, and Codex's answers to an exec the model wrote
+ *  wrong (probed), which the model is told. */
+const RAN = [
+  'Script completed\nWall time 0.2 seconds\nOutput:\n "found x"',
+  'Script completed\nWall time 0.0 seconds\nOutput:\n code-mode host is disabled',
+  'Script completed',
+  'Script failed\nWall time 0.0 seconds\nOutput:\n Script error:\nError: failed to spawn code-mode host\n    at exec_main.mjs:1:7',
+  'Script terminated\nWall time 4.0 seconds\nOutput:\n',
+  'Script completed\nWall time 0.0 seconds\nOutput:\n\nScript completed\nWall time 0.0 seconds\nOutput:\n',
+];
+const MISTAKES = [
+  'exec expects raw JavaScript source text (non-empty). Provide JS only, optionally with first-line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}`.',
+  'exec pragma must be valid JSON with supported fields `yield_time_ms` and `max_output_tokens`: key must be a string at line 1 column 2',
+  'exec pragma must be a JSON object with supported fields `yield_time_ms` and `max_output_tokens`',
+  'exec pragma must be followed by JavaScript source on subsequent lines',
+  'exec pragma only supports `yield_time_ms` and `max_output_tokens`; got `nope`',
+  'exec pragma fields `yield_time_ms` and `max_output_tokens` must be non-negative safe integers: invalid number',
+  'exec pragma field `yield_time_ms` must be a non-negative safe integer',
+  'exec pragma field `max_output_tokens` must be a non-negative safe integer',
+];
+/** The execs the model wrote wrong that the live rows send, each with the fixed part of Codex's answer (EXEC_MISTAKES). */
+const MISTAKEN_EXECS = [
+  ['an empty exec', '', 'exec expects raw JavaScript source text'],
+  ['a pragma that is not JSON', '// @exec: {nope}\ntext(1)', 'exec pragma must be valid JSON with supported fields `yield_time_ms` and `max_output_tokens`: '],
+  ['a pragma that is not an object', '// @exec: [1]\ntext(1)', 'exec pragma must be a JSON object with supported fields `yield_time_ms` and `max_output_tokens`'],
+  ['a pragma with no script after it', '// @exec: {"yield_time_ms": 100}', 'exec pragma must be followed by JavaScript source on subsequent lines'],
+  ['a pragma with an unknown field', '// @exec: {"nope": 1}\ntext(1)', 'exec pragma only supports `yield_time_ms` and `max_output_tokens`; got `'],
+  ['a pragma with a negative limit', '// @exec: {"max_output_tokens": -1}\ntext(1)', 'exec pragma fields `yield_time_ms` and `max_output_tokens` must be non-negative safe integers: '],
+  ['a pragma whose yield is past a safe integer', '// @exec: {"yield_time_ms": 9007199254740993}\ntext(1)', 'exec pragma field `yield_time_ms` must be a non-negative safe integer'],
+  ['a pragma whose output limit is past a safe integer', '// @exec: {"max_output_tokens": 9007199254740993}\ntext(1)', 'exec pragma field `max_output_tokens` must be a non-negative safe integer'],
+];
+
+const line = (payload) => JSON.stringify({ timestamp: '2026-12-01T08:00:00Z', type: 'response_item', payload });
+/** What reading an exec, then `output` as its answer, says of the script. */
+const ended = (output) => {
+  const read = new scripts.Scripts();
+  read.note(line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_1', input: 'text(1)' }));
+  return read.note(line({ type: 'custom_tool_call_output', call_id: 'call_1', output }));
+};
+
+test("an exec's output is the script's only under Codex's script status header, or as its answer to an exec the model wrote wrong", () => {
+  for (const text of UNRUN) {
+    for (const output of [text, [{ type: 'input_text', text }]]) {
+      const said = ended(output);
+      assert.equal(said?.kind, 'finished', text);
+      assert.equal(said.unrun, text, `read as unrun: ${JSON.stringify(text)}`);
+    }
+  }
+  for (const output of SPOOFED) assert.notEqual(ended(output)?.unrun, undefined, `a header after the first text is no status: ${JSON.stringify(output)}`);
+  for (const text of [...RAN, ...MISTAKES]) {
+    for (const output of [text, [{ type: 'input_text', text }, { type: 'input_text', text: '"more"' }]]) {
+      const said = ended(output);
+      assert.equal(said?.kind, 'finished', text);
+      assert.equal(said.unrun, undefined, `the script's own: ${text}`);
+    }
+  }
+});
+
+test("a wait's output on a yielded script is read the same way, and the yields Codex waits on are the script's and the wait's own", () => {
+  const read = new scripts.Scripts();
+  assert.deepEqual(read.note(line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_1', input: '// @exec: {"yield_time_ms": 1500}\ntext(1)' })), { kind: 'opened', exec: 'call_1', input: '// @exec: {"yield_time_ms": 1500}\ntext(1)', yieldMs: 1500 });
+  assert.deepEqual(read.note(line({ type: 'custom_tool_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'Script running with cell ID 4\nWall time 1.5 seconds' }] })), { kind: 'yielded', exec: 'call_1', cell: '4' });
+  assert.deepEqual(read.note(line({ type: 'function_call', name: 'wait', call_id: 'call_w', arguments: '{"cell_id":"4","yield_time_ms":250}' })), { kind: 'waiting', exec: 'call_1', cell: '4', yieldMs: 250 });
+  assert.equal(read.note(line({ type: 'function_call_output', call_id: 'call_w', output: 'code-mode host closed its stdout' }))?.unrun, 'code-mode host closed its stdout');
+  assert.equal(scripts.execYieldMs('text(1)'), scripts.EXEC_YIELD_MS);
+  assert.equal(scripts.execYieldMs('// @exec: {"yield_time_ms": "soon"}\ntext(1)'), scripts.EXEC_YIELD_MS);
+  assert.equal(scripts.execYieldMs('// @exec: {"yield_time_ms": 900000}'), 900_000);
+  const again = new scripts.Scripts();
+  again.note(line({ type: 'custom_tool_call', name: 'exec', call_id: 'call_2', input: 'text(1)' }));
+  again.note(line({ type: 'custom_tool_call_output', call_id: 'call_2', output: 'Script running with cell ID 7\nWall time 30.0 seconds' }));
+  assert.deepEqual(again.note(line({ type: 'function_call', name: 'wait', call_id: 'call_w2', arguments: '{"cell_id":"7"}' })), { kind: 'waiting', exec: 'call_2', cell: '7', yieldMs: scripts.WAIT_YIELD_MS });
+});
+
+test("every script status header and every answer to a mistaken exec the adapter reads is in the pinned Codex binary, as written", { skip }, () => {
+  assert.equal(problem, undefined, 'the pinned Codex binary is here');
+  const { SCRIPT_STATUS, EXEC_MISTAKES } = scripts;
+  assert.ok(Array.isArray(SCRIPT_STATUS) && SCRIPT_STATUS.length > 0, 'scripts.ts exports SCRIPT_STATUS');
+  assert.ok(Array.isArray(EXEC_MISTAKES) && EXEC_MISTAKES.length > 0, 'scripts.ts exports EXEC_MISTAKES');
+  for (const text of MISTAKES) assert.ok(EXEC_MISTAKES.some((prefix) => text.startsWith(prefix)), `an entry covers: ${text}`);
+  // Each entry is sent live (MISTAKEN_EXECS): none is on the list unseen.
+  assert.deepEqual([...EXEC_MISTAKES].sort(), MISTAKEN_EXECS.map((row) => row[2]).sort(), 'every entry has its live row');
+  const bytes = readFileSync(binary.path);
+  // "Script failed" is put together at run time: the control whose script throws holds it.
+  const missing = [...SCRIPT_STATUS.filter((h) => h !== 'Script failed'), ...EXEC_MISTAKES].filter((words) => bytes.indexOf(Buffer.from(words, 'utf8')) < 0);
+  assert.deepEqual(missing, [], `the pinned Codex no longer says these; read its new words and update scripts.ts: ${JSON.stringify(missing)}`);
+});
+
+const MODELS = { beforeRequest: async () => {}, afterRequest: async () => {} };
+const usage = { input_tokens: 10, input_tokens_details: null, output_tokens: 2, output_tokens_details: null, total_tokens: 12 };
+const sse = (n, items) => [
+  { type: 'response.created', response: { id: `resp_${n}` } },
+  ...items.map((item) => ({ type: 'response.output_item.done', item })),
+  { type: 'response.completed', response: { id: `resp_${n}`, usage } },
+].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
+const say = (n) => ({ type: 'message', role: 'assistant', id: `msg_${n}`, content: [{ type: 'output_text', text: 'done' }] });
+
+/** `from` placed at `to`: a hard link when the two share a filesystem, else a copy. */
+function place(from, to) {
+  try { linkSync(from, to); } catch { copyFileSync(from, to); }
+}
+
+/** The pinned binary and its real host, each placed once in ROOT, so every case's directory links them, never copies them
+ *  again (the binary is some 300 MB, and a tmpdir is often memory). */
+const once = new Map();
+function local(path) {
+  if (!once.has(path)) {
+    const to = join(ROOT, `${once.size}-${basename(path)}`);
+    place(path, to);
+    once.set(path, to);
+  }
+  return once.get(path);
+}
+
+/** The adapter's options for a directory holding the pinned `codex` with the real host beside it, so the adapter's check of
+ *  both pins passes when it is made (verify.ts), and its `afterCheck`: what leaves `codex-code-mode-host` the real host, or
+ *  makes it a script or nothing, once the adapter is made. That is how a run meets a host that dies or goes missing: after
+ *  the check passed. */
+function binDir(name, host) {
+  const dir = join(ROOT, name);
+  mkdirSync(dir);
+  place(local(binary.path), join(dir, 'codex'));
+  const hostFile = join(dir, 'codex-code-mode-host');
+  place(local(join(dirname(binary.path), 'codex-code-mode-host')), hostFile);
+  const afterCheck = () => {
+    if (host === 'real') return;
+    rmSync(hostFile);
+    if (host === undefined) return;
+    writeFileSync(hostFile, `#!/bin/sh\n${host}\n`);
+    chmodSync(hostFile, 0o755);
+  };
+  return { binary: { path: join(dir, 'codex') }, afterCheck };
+}
+
+/** One turn of a code-mode model whose first answer is an `exec` of `script`; then, if `waitOn` is set, a `wait` on the cell
+ *  Codex said the script yielded on; then "done". How it ended, the tool's runs, what Codex told the model of each call, the
+ *  session's events and the model's request bodies. `run`: the adapter's own options (the binary, or the stand-in). `steer`:
+ *  a person's steer, in the log beside the prompt's placement; the model's first answer is held until the harness sent it. */
+async function turn({ model, script, run, waitOn, steer }) {
+  const ran = [];
+  const told = [];
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => {
+    if (args.q === 'slow') await new Promise((r) => setTimeout(r, SLOW_MS));
+    ran.push(args.q);
+    return { text: `found ${args.q}` };
+  } };
+  let n = 0;
+  let waited = false;
+  const asked = [];
+  const fetch = async (_url, init) => {
+    n += 1;
+    asked.push(String(init?.body ?? ''));
+    if (n === 1 && steer) {
+      // Held past the harness's inbox poll (5 s), so the steer is sent while Codex's turn runs.
+      await new Promise((r) => setTimeout(r, 6_000));
+    }
+    let input = [];
+    try { input = JSON.parse(String(init?.body ?? '{}')).input ?? []; } catch {}
+    const outputs = input.filter((it) => it.type === 'custom_tool_call_output' || it.type === 'function_call_output').map((it) => (typeof it.output === 'string' ? it.output : (it.output ?? []).map((p) => p.text ?? '').join('\n')));
+    told.splice(0, told.length, ...outputs);
+    const cell = /Script running with cell ID (\S+)/.exec(outputs.at(-1) ?? '')?.[1];
+    let items;
+    if (n === 1) items = [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: 'call_exec_1' }];
+    else if (waitOn && cell && !waited) {
+      waited = true;
+      items = [{ type: 'function_call', name: 'wait', arguments: JSON.stringify({ cell_id: cell, ...waitOn }), call_id: 'call_wait_1' }];
+    } else items = [say(n)];
+    return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const { afterCheck, ...options } = run;
+  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, ...options });
+  afterCheck?.();
+  const spec = { key: 'step:host-down', label: 'boot', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const events = [];
+  const inner = await store.open(spec.key);
+  // A person's steer, as the host places one: a submission in the session's log, recorded with the prompt's placement so
+  // it waits for the harness to send it into the turn.
+  let steered = false;
+  const writer = !steer ? inner : { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: (records) => {
+    if (!steered && records.some((r) => r.kind === 'kernel.start' && Array.isArray(r.data?.placed) && r.data.placed.length)) {
+      steered = true;
+      records.push({ kind: 'kernel.submission', data: { id: 'steer-1', kind: 'steer', text: steer, receivedAt: new Date().toISOString() } });
+    }
+    return inner.append(records);
+  } };
+  const session = await adapter.open(spec, { writer, models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  try {
+    await session.send('Look one thing up, then say done.');
+    const end = await session.turnEnd();
+    return { ...end, ran, told, events, asked };
+  } finally {
+    await session.close();
+  }
+}
+
+/** One turn of `turn`'s, in a first process that dies once Codex's task_complete is in the log (synced from the rollout),
+ *  before the turn's end is written; then a second process on the same session and box recovers it. The second process's
+ *  state on open, how its recovery ended the turn, and its events. */
+async function crashAfterCodexEnded({ model, script, run }) {
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => ({ text: `found ${args.q}` }) };
+  let n = 0;
+  const fetch = async () => {
+    n += 1;
+    const items = n === 1 ? [{ type: 'custom_tool_call', name: 'exec', input: script, call_id: 'call_exec_1' }] : [say(n)];
+    return new Response(sse(n, items), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const adapter = codexAdapter({ model, provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' }, sessionsDir: mkdtempSync(join(ROOT, 'box-')), fetch, ...run });
+  const spec = { key: 'step:host-down-crash', label: 'boot', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const first = new AbortController();
+  const writer = await store.open(spec.key);
+  let dead = false;
+  // The journal step that carries Codex's task_complete: once its end is written, its lines are the log's, and the process dies.
+  let carrying;
+  const dying = {
+    ...writer,
+    async append(records) {
+      if (dead) throw new Error('the process died');
+      await writer.append(records);
+      for (const r of records) {
+        if (r.kind === 'kernel.start' && r.data?.name === 'journal' && JSON.stringify(r.data.input).includes('task_complete')) carrying = r.data.stepId;
+        else if (r.kind === 'kernel.end' && carrying !== undefined && r.data?.stepId === carrying) {
+          dead = true;
+          first.abort(new Error('the process died'));
+        }
+      }
+    },
+  };
+  const a = await adapter.open(spec, { writer: dying, models: MODELS, signal: first.signal, onEvent: () => {} });
+  await a.send('Look one thing up, then say done.');
+  await a.turnEnd().catch(() => undefined);
+  await a.close().catch(() => undefined);
+  assert.ok(dead, "setup: Codex's task_complete reached the log");
+  const events = [];
+  const b = await adapter.open(spec, { writer: await store.open(spec.key), models: MODELS, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  const state = b.state;
+  try {
+    if (state === 'open_turn') await b.recover();
+    const end = state === 'open_turn' ? await b.turnEnd() : {};
+    return { ...end, state, events };
+  } finally {
+    await b.close();
+  }
+}
+
+/** A turn whose script the host did not run to its end: the tool ran `ran` times (none, unless the host died after a nested
+ *  call), and the turn, on the timeline too, failed naming the host and why. */
+function failedForTheHost(r, why, ran = []) {
+  assert.deepEqual(r.ran, ran, 'the tool ran as the script got to it');
+  assert.equal(r.status, 'failed', `the turn ended "${r.status}" though the code-mode host did not run the script; Codex told the model ${JSON.stringify(r.told)}`);
+  assert.match(String(r.error ?? ''), /^codex-code-mode-host did not run the model's script: /, `the error names the host: ${r.error}`);
+  assert.match(String(r.error ?? ''), why, `the error says why: ${r.error}`);
+  assert.equal(r.events.filter((e) => e.type === 'turn_end').at(-1)?.status, 'failed', 'the timeline ends the turn failed');
+}
+
+/** A turn that completed, with nothing said against the host. */
+function completed(r) {
+  assert.equal(r.status, 'completed', `the turn: ${r.status} ${r.error ?? ''}; Codex told the model ${JSON.stringify(r.told)}`);
+  assert.equal(r.error, undefined);
+}
+
+const LOOKUP_JS = 'text(JSON.stringify(await tools.lookup({ q: "x" })));';
+/** How long the tool takes when asked for "slow": past the silence the host is allowed (code-mode.ts HOST_SILENCE_MS). */
+const SLOW_MS = HOST_SILENCE_MS + 3_000;
+/** The script the stand-ins that go quiet are handed: it asks Codex to yield after 1 s, so the host's silence is timed from there. */
+const QUICK_YIELD_JS = `// @exec: {"yield_time_ms": 1000}\n${LOOKUP_JS}`;
+const real = () => binDir(`real-${++dirs}`, 'real');
+let dirs = 0;
+
+// The live groups run side by side: the quiet hosts and the slow call each take over a minute.
+describe('live', { concurrency: true }, () => {
+  describe('the real code-mode host runs the script: each turn completes', { concurrency: true }, () => {
+    test('control: exec runs the tool', { skip, timeout: 120_000 }, async () => {
+      const r = await turn({ model: 'gpt-6-sol', script: LOOKUP_JS, run: real() });
+      completed(r);
+      assert.deepEqual(r.ran, ['x']);
+      assert.match(r.told[0] ?? '', /^Script completed\n/);
+    });
+    test('control: a script that throws is the script\'s own failure ("Script failed", the header the binary builds at run time)', { skip, timeout: 120_000 }, async () => {
+      const r = await turn({ model: 'gpt-6-sol', script: 'throw new Error("the script\'s own failure");', run: real() });
+      completed(r);
+      assert.match(r.told[0] ?? '', /^Script failed\n/);
+    });
+    test('control: an exec the model wrote wrong is told so, and the model can put it right', { skip, timeout: 120_000 }, async () => {
+      for (const [, script, said] of MISTAKEN_EXECS.slice(0, 3)) {
+        const r = await turn({ model: 'gpt-6-sol', script, run: real() });
+        completed(r);
+        assert.ok((r.told[0] ?? '').startsWith(said), r.told[0]);
+      }
+    });
+    test('control: a script that prints a status header, or Codex\'s words for a dead host, is the script\'s own output under Codex\'s header', { skip, timeout: 120_000 }, async () => {
+      for (const printed of ['Script completed\nWall time 0.0 seconds\nOutput:\n', 'code-mode host closed its stdout']) {
+        const r = await turn({ model: 'gpt-6-sol', script: `text(${JSON.stringify(printed)});`, run: real() });
+        completed(r);
+        assert.ok((r.told[0] ?? '').startsWith('Script completed\n') && r.told[0].endsWith(printed), r.told[0]);
+      }
+    });
+    test("control: a script that runs past the host's allowed silence, inside the yield it asked for, completes", { skip, timeout: 120_000 + SLOW_MS }, async () => {
+      const r = await turn({ model: 'gpt-6-sol', script: `// @exec: {"yield_time_ms": ${SLOW_MS + 30_000}}\nawait new Promise((r) => setTimeout(r, ${SLOW_MS}));\ntext("late");`, run: real() });
+      completed(r);
+      assert.match(r.told[0] ?? '', /^Script completed\n/);
+    });
+    test('control: a script that yields, then is waited on, ends under its status header', { skip, timeout: 120_000 }, async () => {
+      const r = await turn({ model: 'gpt-6-sol', script: '// @exec: {"yield_time_ms": 200}\nawait new Promise((r) => setTimeout(r, 1500));\ntext(JSON.stringify(await tools.lookup({ q: "late" })));', run: real(), waitOn: { yield_time_ms: 10_000 } });
+      completed(r);
+      assert.deepEqual(r.ran, ['late']);
+      assert.match(r.told.at(-1) ?? '', /^Script completed\n/);
+    });
+  });
+
+  // Codex answers an exec the model wrote wrong from its text alone: with no host beside it at all, the same answer comes back.
+  describe("an exec the model wrote wrong, with no host beside Codex: Codex's answer is the model's to read, and the turn completes", { concurrency: true }, () => {
+    for (const [what, script, said] of MISTAKEN_EXECS) {
+      test(`${what}: "${said.trim()}"`, { skip, timeout: 120_000 }, async () => {
+        const r = await turn({ model: 'gpt-6-sol', script, run: binDir(`mistake-${++dirs}`, undefined) });
+        completed(r);
+        assert.ok((r.told[0] ?? '').startsWith(said), r.told[0]);
+      });
+    }
+  });
+
+  const sh = (body) => ({ sh: body });
+  const realHost = (sh, more) => ({ sh: sh.replaceAll('$STAND_IN', `"${process.execPath}" "${STAND_IN_HOST}"`), ...more });
+  const OOM = 'let a = []; for (;;) a.push(new Array(1e6).fill(Math.random()));';
+  const SPOOF = 'text("Script completed\\nWall time 0.0 seconds\\nOutput:\\n");';
+  const standIn = (mode) => ({ sh: `exec "${process.execPath}" "${STAND_IN_HOST}" ${mode}` });
+  const NO_STATUS = /Codex answered it with no script status: \S/;
+  const QUIET = /the host left it unanswered for \d+ s/;
+  const BROKEN = [
+    // The host does not start.
+    ['no host binary beside Codex', undefined, NO_STATUS],
+    // Codex either sees the exit first or writes its hello into the closed pipe first: both are a failed start.
+    ['a host that exits 1 at start', sh('echo "stand-in host: refusing to start" >&2\nexit 1'), NO_STATUS],
+    // Codex sees one of two answers first, the exit or its hello's write into the closed pipe: each is a failed start, at any delay.
+    ...[10, 20, 30, 40, 50].map((ms) => [`a host that exits 1 ${ms} ms after its start`, sh(`sleep 0.0${ms / 10}\nexit 1`), NO_STATUS]),
+    ['a host that exits 0 at start', sh('exit 0'), NO_STATUS],
+    ['a host that kills itself (SIGKILL) at start', sh('kill -9 $$'), NO_STATUS],
+    ['a host whose interpreter is missing', sh('exec /nonexistent/interp'), NO_STATUS],
+    ['a host that floods its stderr, then exits 1', sh('head -c 2000000 /dev/zero | tr "\\0" x >&2\nexit 1'), NO_STATUS],
+    ['a host that closes its stdout at start and stays up', sh('exec 1>&-\nexec sleep 600'), NO_STATUS],
+    ['a host that closes its stdin at start and stays up', sh('exec 0<&-\nexec sleep 600'), NO_STATUS],
+    ['a host that answers bytes that are not the protocol', sh('printf "not-the-protocol"\ncat >/dev/null'), NO_STATUS],
+    ["a host that never answers, past Codex's handshake timeout", sh('exec sleep 600'), NO_STATUS],
+    // The host goes wrong at a step of the protocol.
+    ['a host that rejects the hello: no version in common', standIn('reject-version'), NO_STATUS],
+    ['a host that rejects the hello: no version in common (tagged)', standIn('reject-version-tagged'), NO_STATUS],
+    ['a host that rejects the hello: a capability missing', standIn('reject-capability'), NO_STATUS],
+    ['a host that rejects the hello as invalid', standIn('reject-invalid'), NO_STATUS],
+    ['a host that answers its hello with a version Codex never offered', standIn('ready-badversion'), NO_STATUS],
+    ['a host that answers its hello with a frame that is not JSON', standIn('ready-notjson'), NO_STATUS],
+    ['a host that answers its hello with a message of the wrong type', standIn('ready-wrongtype'), NO_STATUS],
+    ['a host that exits 0 after its hello', standIn('ready-exit0'), NO_STATUS],
+    ['a host that exits 1 after its hello', standIn('ready-exit1'), NO_STATUS],
+    ['a host that refuses the session', standIn('open-error'), NO_STATUS],
+    ['a host that exits as the session opens', standIn('open-exit1'), NO_STATUS],
+    ['a host that refuses the script', standIn('execute-error'), NO_STATUS],
+    ['a host that exits as it is handed the script', standIn('execute-exit1'), NO_STATUS],
+    ['a host killed (SIGKILL) as it is handed the script', standIn('execute-kill9'), NO_STATUS],
+    ['a host that starts the script, then exits', standIn('started-exit1'), NO_STATUS],
+    ['a host that starts the script, then writes bytes that are not the protocol', standIn('started-garbage'), NO_STATUS],
+    ['a host that starts the script, then answers a request Codex never made', standIn('started-wrong-request'), NO_STATUS],
+    // The real host dies with the script in it.
+    ['the real host, killed (SIGKILL) as it is handed the script', { sh: `exec "${process.execPath}" "${STAND_IN_HOST}" kill-on-execute "$REAL_HOST"` }, NO_STATUS],
+    ['the real host, out of memory under the script', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: OOM }), NO_STATUS],
+    // A script that lost its host part way is no completed turn, whatever of it ran.
+    ["the real host, killed (SIGKILL) once the script's nested call ran", realHost('exec $STAND_IN kill-after-call "$REAL_HOST"', { ran: ['x'] }), NO_STATUS],
+    // A header the script printed is no status of Codex's.
+    ['the real host, out of memory under a script that printed a status header of its own first', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `${SPOOF}\n${OOM}` }), NO_STATUS],
+    ['the real host, out of memory while the wait is on a yielded script that printed a status header of its own', realHost('ulimit -v 3000000\nexec "$REAL_HOST"', { script: `// @exec: {"yield_time_ms": 300}\n${SPOOF}\nawait new Promise((r) => setTimeout(r, 1500));\n${OOM}`, waitOn: { yield_time_ms: 10_000 } }), NO_STATUS],
+    // The host goes quiet: Codex waits on it without end.
+    ['a host that answers its hello, then goes quiet', { ...standIn('ready-hang'), script: QUICK_YIELD_JS }, QUIET],
+    ['a host that answers its hello, then closes its stdout and stays up', { ...standIn('ready-closeout'), script: QUICK_YIELD_JS }, QUIET],
+    ['a host that never opens the session', { ...standIn('open-hang'), script: QUICK_YIELD_JS }, QUIET],
+    ['a host that opens the session with no limits, then never answers the script', { ...standIn('nolimits-hang'), script: QUICK_YIELD_JS }, QUIET],
+    ['a host that starts the script, then goes quiet', { ...standIn('started-hang'), script: QUICK_YIELD_JS }, QUIET],
+  ];
+
+  describe('a code-mode host that does not run the script fails the turn', { concurrency: 8 }, () => {
+    // The quiet hosts first: each takes two minutes or so, the rest a few seconds each beside them.
+    for (const [what, host, why] of [...BROKEN.filter((row) => row[2] === QUIET), ...BROKEN.filter((row) => row[2] !== QUIET)]) {
+      // A quiet host: the turn fails HOST_SILENCE_MS past the script's yield, then Codex waits up to a minute more on the host
+      // to end the script's cell before it ends the turn.
+      test(`${what}: the turn fails, naming codex-code-mode-host and why`, { skip, timeout: why === QUIET ? 300_000 : 150_000 }, async () => {
+        const name = `broken-${++dirs}`;
+        const body = host?.sh?.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host'));
+        failedForTheHost(await turn({ model: 'gpt-6-sol', script: host?.script ?? LOOKUP_JS, run: binDir(name, body), ...(host?.waitOn ? { waitOn: host.waitOn } : {}) }), why, host?.ran);
+      });
+    }
+  });
+
+  const STAND_IN = { standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'responses' } } };
+
+  describe('the stand-in app-server', { concurrency: true }, () => {
+    test('the code-mode host turned off: the exec Codex answers "code-mode host is disabled" fails the turn, naming the host', { timeout: 60_000 }, async () => {
+      failedForTheHost(await turn({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: STAND_IN }), /code-mode host is disabled/);
+    });
+
+    test('an answer with no script status to an exec whose nested call ran: the script lost its host part way, and the turn fails', { timeout: 60_000 }, async () => {
+      failedForTheHost(await turn({ model: 'luna-test', script: JSON.stringify([{ tool: 'lookup', args: { q: 'ran' } }, { answer: 'code-mode host closed its stdout' }]), run: STAND_IN }), /code-mode host closed its stdout/, ['ran']);
+    });
+
+    // A steer Codex refuses (its turn ended first) runs as one more Codex turn of the same session turn. That turn completing
+    // does not end the session turn completed: its earlier script never ran.
+    test('a steer Codex refused, carried into a Codex turn that completes after the unrun script: the turn still fails, naming the host', { timeout: 60_000 }, async () => {
+      const r = await turn({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: { standIn: { ...STAND_IN.standIn, env: { ...STAND_IN.standIn.env, FAKE_CODEX_STEER: 'reject' } } }, steer: 'and one more thing' });
+      assert.ok(r.asked.slice(1).some((body) => body.includes('and one more thing')), 'setup: the refused steer ran as a Codex turn of its own');
+      failedForTheHost(r, /code-mode host is disabled/);
+    });
+
+    // Codex can end its turn completed before the harness's interrupt reaches it (the stand-in app-server does: it calls the
+    // model again under an interrupt). The rollout then holds the unrun exec and Codex's task_complete, synced to the log
+    // before the turn's failed end is written. A crash between the two leaves the next process a turn Codex finished, whose
+    // end only is missing: its recovery must end it failed, as the live turn would have, never completed.
+    test("a crash after Codex ended the turn of an unrun script, before its failed end was written: the recovery ends it failed", { timeout: 60_000 }, async () => {
+      const r = await crashAfterCodexEnded({ model: 'luna-test', script: JSON.stringify([{ answer: 'code-mode host is disabled' }]), run: STAND_IN });
+      assert.equal(r.state, 'open_turn', 'setup: the crash left the turn open in the log');
+      assert.equal(r.status, 'failed', `the recovery ended the turn "${r.status}" though the code-mode host ran no script of it`);
+      assert.match(String(r.error ?? ''), /^codex-code-mode-host did not run the model's script: Codex answered it with no script status: code-mode host is disabled/, String(r.error));
+      assert.equal(r.events.filter((e) => e.type === 'turn_end').at(-1)?.status, 'failed', 'the timeline ends the turn failed');
+    });
+
+    // The control: a script the host ran, and the same crash. Codex's end is the turn's.
+    test("the same crash after a script the host ran: the recovery ends the turn completed", { timeout: 60_000 }, async () => {
+      const r = await crashAfterCodexEnded({ model: 'luna-test', script: JSON.stringify([{ tool: 'lookup', args: { q: 'x' } }]), run: STAND_IN });
+      assert.equal(r.state, 'open_turn', 'setup: the crash left the turn open in the log');
+      completed(r);
+    });
+
+    test("a nested call that runs past the host's allowed silence is the script at work, not the host gone quiet: the turn completes", { timeout: 60_000 + SLOW_MS }, async () => {
+      const r = await turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": 0}\n${JSON.stringify([{ tool: 'lookup', args: { q: 'slow' } }])}`, run: STAND_IN });
+      assert.deepEqual(r.ran, ['slow'], 'the nested call ran');
+      completed(r);
+    });
+  });
+});
+
+test('the binary these tests need is here', { skip: env.AGENTRUN_CODEX_REQUIRE_BINARY === '1' ? false : 'only under AGENTRUN_CODEX_REQUIRE_BINARY=1' }, () => {
+  assert.equal(problem, undefined);
+  assert.ok(existsSync(binary.path));
+});

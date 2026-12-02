@@ -215,7 +215,7 @@ test("a package's model: its preferred one where this server runs it on the harn
   const choices = [{ id: "luna", label: "Luna", model: "openai/gpt-6-luna", harness: "pi", secrets: [] }];
   assert.equal((await pick({}, { ...model, choices })).refused?.fix, "Save an OpenRouter key in Settings → Model keys, or apply with overrides.model or one of the package's model choices (overrides.choice).", "a package with choices names them in the fix");
   assert.deepEqual(await pick({ OPENAI_API_KEY: "fake-test-key", AGENT_MODEL: "openai/gpt-6.1-terra" }, { tier: "balanced" }), { model: "openai/gpt-6.1-terra" }, "balanced is the server's default");
-  assert.deepEqual(await pick({ OPENAI_API_KEY: "fake-test-key" }, { tier: "strong" }), { model: "openai/gpt-6.1-sol" }, "no tier model set: the default of the key it has");
+  assert.deepEqual(await pick({ OPENAI_API_KEY: "fake-test-key" }, { tier: "strong" }), { model: "openai/gpt-6.1-terra" }, "no tier model set: the default of the key it has");
   assert.deepEqual(await pick({ OPENROUTER_API_KEY: "fake-test-key" }, undefined), {}, "a package that names none");
 });
 
