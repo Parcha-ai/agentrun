@@ -11,7 +11,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
-import { heldMac, isCensusMarker, markerOver, pathMac, recensusRun, recensusValues, runCensus } from "../dist/run-census.js";
+import { censusOf, heldMac, isCensusMarker, markerOver, newTally, pathMac, recensusRun, recensusValues, runCensus } from "../dist/run-census.js";
 import { runCutValues } from "../dist/run-cut.js";
 import { readRunFile } from "../dist/run-reads-over-store.js";
 import { recensusMain } from "../dist/recensus-command.js";
@@ -45,7 +45,8 @@ const failingLoop = () => ({
 });
 
 /** A Mode 2 store with run-1 handed TOOL_KEY, its folder on the Archil fake holding notes.md that names it. `disk.fail`
- *  (a count of list calls to fail) and `disk.delayMs` (the next list call held that long) stand for an Archil slow or down. */
+ *  (a count of list calls to fail), `disk.delayMs` (the next list call held that long) and `disk.readFail` (a count of
+ *  reads to fail) stand for an Archil slow or down. */
 async function mode2Run(t) {
   const { store, dir } = await storeOn(t);
   await agentWithRevision(store);
@@ -57,10 +58,19 @@ async function mode2Run(t) {
   const root = runKey("agent-1", "run-1");
   fake.dirs.add(root);
   fake.files.set(`${root}/notes.md`, Buffer.from(NOTES));
-  const gate = { fail: 0, delayMs: 0 };
+  const gate = { fail: 0, delayMs: 0, readFail: 0 };
   const disk = new Proxy(fake, {
     get(target, property) {
       const value = Reflect.get(target, property, target);
+      if (property === "getRange") {
+        return async (...args) => {
+          if (gate.readFail > 0) {
+            gate.readFail -= 1;
+            throw Object.assign(new Error("not-a-secret-archil-read-down"), { code: "EIO" });
+          }
+          return value.apply(target, args);
+        };
+      }
       if (property !== "listPage") return typeof value === "function" ? value.bind(target) : value;
       return async (...args) => {
         if (gate.delayMs) {
@@ -220,6 +230,39 @@ test("an operator's re-census refuses a run it can't count: not there, not ended
   assert.equal(await ended.store.runs.recensus("run-1", JSON.stringify({ v: 1, files: {} }), { json: marker }), "moved", "the store refuses it too: the launch holds sealed secrets");
   assert.equal(recensusValues("[1]"), undefined, "a list is no values");
   assert.equal(recensusValues(JSON.stringify({ values: [1] })), undefined, "values are text");
+});
+
+test("an operator's re-census whose write is slower than its time waits for the write and reports what it did", { timeout: 30_000 }, async (t) => {
+  const run = await endedUnscanned(t);
+  const runs = run.store.runs;
+  // The store's write held past the count's deadline (a database waiting on another writer): the write still lands, so
+  // the command must say "written", never "Nothing was written".
+  const slow = new Proxy(runs, {
+    get(target, property) {
+      const value = Reflect.get(target, property, target);
+      if (property !== "recensus") return typeof value === "function" ? value.bind(target) : value;
+      return async (...args) => {
+        await sleep(800);
+        return value.apply(target, args);
+      };
+    },
+  });
+  const store = new Proxy(run.store, { get: (target, property) => (property === "runs" ? slow : Reflect.get(target, property, target)) });
+  const done = await recensusRun(store, "run-1", recensusValues(JSON.stringify({ keys: { TOOL_KEY } })), { ...run.options, ms: 400 });
+  assert.equal(done.written, true, JSON.stringify(done));
+  assert.ok(!isCensusMarker((await runs.launch("run-1")).census), "the census is in the marker's place");
+});
+
+test("a census's tally counts what it read: a read that fails adds no file and no bytes", { timeout: 30_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const workspace = await serverRunWorkspace(run.store, "run-1", run.options);
+  run.gate.readFail = 1;
+  const failed = newTally();
+  await censusOf(workspace, [TOOL_KEY], run.sealKey, failed);
+  assert.deepEqual(failed, { files: 0, bytes: 0, capped: false });
+  const read = newTally();
+  await censusOf(workspace, [TOOL_KEY], run.sealKey, read);
+  assert.deepEqual(read, { files: 1, bytes: Buffer.byteLength(NOTES), capped: false });
 });
 
 test("the store writes a census over a marker only while the launch holds that exact marker and no sealed secrets", async (t) => {

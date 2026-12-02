@@ -129,8 +129,6 @@ export async function censusOf(workspace: Workspace, values: readonly string[], 
       break;
     }
     read += file.size_bytes;
-    tally.files += 1;
-    tally.bytes += file.size_bytes;
     let bytes: Uint8Array;
     try {
       bytes = file.size_bytes === 0 ? new Uint8Array(0) : await workspace.read(file.path, { offset: 0, length: file.size_bytes });
@@ -138,6 +136,9 @@ export async function censusOf(workspace: Workspace, values: readonly string[], 
       partial = true;
       continue;
     }
+    // The tally says what was read, not what was asked for: a stalled or failed read adds nothing.
+    tally.files += 1;
+    tally.bytes += bytes.length;
     let text: string;
     try {
       text = decoder.decode(bytes);
@@ -431,20 +432,20 @@ export async function recensusRun(store: Pick<Store, "runs" | "settings" | "seal
   const tally = newTally();
   const began = performance.now();
   const ms = options.ms ?? 60_000;
-  let late = false;
   let timer: NodeJS.Timeout | undefined;
+  // Only the count races the deadline. The write is one compare-and-swap that starts after the count and is awaited to
+  // its outcome, so a timeout never reports "Nothing was written" while a write is still pending.
   const counted = (async () => {
     const workspace = await serverRunWorkspace(store, runId, options);
-    const census = censusAfter(based.base, workspace ? await censusOf(workspace, values, sealKey, tally) : { v: 1, files: {} });
-    if (!census || late) return undefined;
-    return store.runs.recensus(runId, JSON.stringify(census), { json: over });
+    return censusAfter(based.base, workspace ? await censusOf(workspace, values, sealKey, tally) : { v: 1, files: {} });
   })();
-  const answer = await Promise.race([counted, new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), ms)))]).finally(() => clearTimeout(timer));
-  if (answer === "late") {
-    late = true;
+  const census = await Promise.race([counted, new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), ms)))]).finally(() => clearTimeout(timer));
+  if (census === "late") {
     counted.catch(() => undefined);
     return refused("timeout");
   }
-  if (answer === "written") return { written: true, tally, ms: Math.round(performance.now() - began) };
+  if (!census) return refused("moved");
+  const wrote = await store.runs.recensus(runId, JSON.stringify(census), { json: over });
+  if (wrote === "written") return { written: true, tally, ms: Math.round(performance.now() - began) };
   return refused("moved");
 }
