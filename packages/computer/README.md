@@ -260,8 +260,11 @@ provider.
   `create` answers: it starts once the gate passed and runs beside the run's first calls, as
   `CreatedComputer.tripwire`. The claim sends each call at once and holds its answer until the tripwire settles. On
   any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
-  deletes the computer and the tripwire fails `refused` in words; every held and later answer is that refusal, the run
-  ends failed in the same words, and the claim never makes the computer again in its place. A call cancelled while
+  deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
+  is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
+  ends failed in the same words, and the claim never makes the computer again in its place. The conformance run treats
+  a computer as ready only once its tripwire settled ok: a failure fails the case that needed it in its words, and the
+  computer is deleted after the tripwire settled. A call cancelled while
   its answer is held answers `aborted` at once, but a computer is released only after its tripwire settled, so a run
   cancelled under it ends once the probe does (its bounds, below: milliseconds where every target is refused, up to
   the 10 s read bound where a firewall accepts first). A tripwire that passes says its accepted-with-no-answer targets on `onNote`, not in

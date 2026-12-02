@@ -295,6 +295,16 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 		);
 	const createError = (result: Result<unknown>) =>
 		result.ok ? "" : `create ${result.error.code === "refused" ? "was refused" : `failed (${result.error.code})`}: ${result.error.message}`;
+	/**
+	 * Network none's tripwire on a computer a create gave (CreatedComputer.tripwire): the computer is ready once it settled
+	 * ok; one that failed, or threw, refuses the create in its words. The computer stays tracked by its caller, so it is
+	 * deleted after the tripwire settled, never under it.
+	 */
+	const tripwireOf = async (created: CreatedComputer): Promise<Result<CreatedComputer>> => {
+		if (created.tripwire === undefined) return ok(created);
+		const read = await created.tripwire.catch((error: unknown): Result<void> => fail("refused", `it threw: ${words(error)}`));
+		return read.ok ? ok(created) : fail("refused", `network none's tripwire on ${created.name}: ${read.error.message}`);
+	};
 	/** Records a computer's first hello, naming the computer and its role: the one it was made for, else the connecting case's. */
 	const sawHello = (computer: string, hello: HelloResult, role: ComputerRole) => {
 		if (report.daemons.some((daemon) => daemon.computer === computer)) return;
@@ -328,6 +338,13 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 			noteCreated(created, "shared");
 			if (!created.ok) return { error: createError(created) };
 			sharedRef = created.value;
+			let wired: Result<CreatedComputer>;
+			try {
+				wired = await within(tripwireOf(created.value), caseTimeoutMs, "network none's tripwire", signal);
+			} catch (error) {
+				return { error: words(error) };
+			}
+			if (!wired.ok) return { error: createError(wired) };
 			const connecting = provider.connect(created.value);
 			let connected: Result<ComputerConnection>;
 			try {
@@ -463,7 +480,8 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 				noteCreated(created, c.id);
 				// A retry of one request answers the computer the first attempt made: it is tracked once.
 				if (created.ok && !refs.some((one) => one.ref.id === created.value.id)) track(created.value, by);
-				return created;
+				// Tracked first, so the case's end deletes it, after its tripwire settled.
+				return created.ok ? tripwireOf(created.value) : created;
 			});
 			keep(creating, `create (${c.id})`);
 			return creating;
