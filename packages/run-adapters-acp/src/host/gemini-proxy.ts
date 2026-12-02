@@ -17,13 +17,16 @@
 // asked anyway (recipe ownTools "refused").
 // The model is the path's, and the path is the session's: a request on any other model is not in the table (403). A content
 // part the provider would fetch (`fileData`, a URI) or one only its hosted code runner writes is refused, never trimmed.
-// `generationConfig.maxOutputTokens` is clamped. Usage is read from the stream's last `usageMetadata`: the prompt, less
-// what the provider read from its cache, as input; the answer and its thoughts as output.
+// Inline data is an image or nothing: each image is held, before the request leaves, at what Gemini bills it as by its
+// size (the kernel's image rule), never its bytes; audio, video, a PDF, whose bill no header bounds, are refused.
+// `generationConfig.maxOutputTokens` is clamped. Usage is read from the answer's last `usageMetadata`, read from the end
+// the proxy keeps of a long one: the prompt, less what the provider read from its cache, as input; the answer and its
+// thoughts as output.
 //
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { peerModeOf, ProxyRefusal, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { imageInputOf, lastObjectOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
@@ -35,8 +38,11 @@ export const AGY_SIDE_MODEL = "gemini-3.1-flash-lite-preview";
 const BODY_KEYS: ReadonlySet<string> = new Set(["contents", "systemInstruction", "tools", "toolConfig", "generationConfig", "safetySettings"]);
 /** The fields a content part may carry: text, the model's thoughts and their signature, function calls and their
  *  responses, and inline data (a host tool's image). Not `fileData` (a URI the provider fetches), nor
- *  `executableCode`/`codeExecutionResult` (its hosted code runner's). */
-const PART_KEYS: ReadonlySet<string> = new Set(["text", "thought", "thoughtSignature", "functionCall", "functionResponse", "inlineData", "partMetadata", "videoMetadata", "mediaResolution"]);
+ *  `executableCode`/`codeExecutionResult` (its hosted code runner's), nor `videoMetadata` or a part's own
+ *  `mediaResolution` (which could bill an image above the rule it is held at). */
+const PART_KEYS: ReadonlySet<string> = new Set(["text", "thought", "thoughtSignature", "functionCall", "functionResponse", "inlineData", "partMetadata"]);
+/** The fields a part of a function's response may carry (Gemini 3's multimodal function responses): inline data alone. */
+const RESPONSE_PART_KEYS: ReadonlySet<string> = new Set(["inlineData"]);
 /** The answer's finish reasons that are the provider's content filter. */
 const FILTERED: ReadonlySet<string> = new Set(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"]);
 /** The tokens a request keeps for its answer when its output is limited. */
@@ -83,7 +89,26 @@ const refuse = (status: number, message: string): never => {
   throw new ProxyRefusal(status, message);
 };
 
-/** A content's parts (a message's, the system instruction's): only the fields listed in PART_KEYS. */
+/** Inline data: an image (`image/...`), whose bill its size bounds. Any other media is refused. */
+function inline(data: unknown, where: string): void {
+  if (!isPlain(data)) return refuse(400, `inlineData in ${where} must be an object`);
+  if (typeof data.mimeType !== "string" || !/^image\//i.test(data.mimeType)) refuse(403, `${where} holds inline data that is not an image (its bill has no bound this session can hold)`);
+}
+
+/** The parts of a function's response, where Gemini reads them as media: inline images alone. */
+function responseParts(part: Record<string, unknown>, where: string): readonly Record<string, unknown>[] {
+  const response = part.functionResponse;
+  if (!isPlain(response) || response.parts === undefined) return [];
+  if (!Array.isArray(response.parts)) return refuse(400, `a function response's parts in ${where} must be a list`);
+  for (const inner of response.parts as unknown[]) {
+    if (!isPlain(inner)) return refuse(400, `a function response's part in ${where} must be an object`);
+    for (const key of Object.keys(inner)) if (!RESPONSE_PART_KEYS.has(key)) refuse(403, `${where} holds a function response's part (${key}) this session does not send`);
+    if (inner.inlineData !== undefined) inline(inner.inlineData, where);
+  }
+  return response.parts as Record<string, unknown>[];
+}
+
+/** A content's parts (a message's, the system instruction's): only the fields listed in PART_KEYS, inline data an image. */
 function parts(content: unknown, where: string): void {
   if (content === undefined) return;
   if (!isPlain(content)) return refuse(400, `${where} must be an object`);
@@ -92,7 +117,25 @@ function parts(content: unknown, where: string): void {
   for (const part of content.parts as unknown[]) {
     if (!isPlain(part)) return refuse(400, `a part in ${where} must be an object`);
     for (const key of Object.keys(part)) if (!PART_KEYS.has(key)) refuse(403, `${where} holds a part (${key}) this session does not send`);
+    if (part.inlineData !== undefined) inline(part.inlineData, where);
+    responseParts(part, where);
   }
+}
+
+/** The images a body `applyGemini` returned carries, where Gemini reads one as an image: a part of a content or of the
+ *  system instruction, and a part of a function's response among them. An image-shaped object anywhere else (a call's
+ *  arguments) is text to the provider, counted at its bytes. */
+function geminiImages(body: Record<string, unknown>): ImageInput[] {
+  const out: ImageInput[] = [];
+  const contents = [...(Array.isArray(body.contents) ? body.contents : []), body.systemInstruction];
+  for (const content of contents) {
+    if (!isPlain(content) || !Array.isArray(content.parts)) continue;
+    for (const part of content.parts as unknown[]) {
+      if (!isPlain(part)) continue;
+      for (const each of [part, ...responseParts(part, "a content")]) if (isPlain(each.inlineData)) out.push(imageInputOf(each.inlineData.data));
+    }
+  }
+  return out;
 }
 
 /** The output tokens a body asks for at most: its `generationConfig.maxOutputTokens`. */
@@ -146,49 +189,28 @@ export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record
 
 const tokenCount = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
 
-/** The chunks of an answer: a stream's `data:` lines, each parsed on its own (one cut at the kept window's edge is
- *  skipped), or a whole body's one object (or a list of them). */
-function chunks(text: string): Record<string, unknown>[] {
-  const lines = text.split(/\r?\n/);
-  if (lines.some((line) => line.startsWith("data:"))) {
-    const out: Record<string, unknown>[] = [];
-    for (const line of lines) {
-      if (!line.startsWith("data:")) continue;
-      try {
-        const parsed: unknown = JSON.parse(line.slice(5));
-        if (isPlain(parsed)) out.push(parsed);
-      } catch {
-        /* cut at the kept window's edge, or not JSON */
-      }
-    }
-    return out;
-  }
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (Array.isArray(parsed)) return parsed.filter(isPlain);
-    return isPlain(parsed) ? [parsed] : [];
-  } catch {
-    return [];
-  }
+/** The last finish reason an answer's candidates say, read from its text (a long one's kept start and end): a key the
+ *  model writes inside its own words is escaped there (`\"finishReason\"`), so it never reads as one. */
+function finishOf(text: string): string | undefined {
+  let finish: string | undefined;
+  for (const found of text.matchAll(/"finishReason"\s*:\s*"([A-Z_]+)"/g)) finish = found[1];
+  return finish;
 }
 
-/** The finish reason the answer's last candidate says, if any chunk says one. */
-const finishOf = (all: readonly Record<string, unknown>[]): string | undefined => {
-  for (const chunk of [...all].reverse()) {
-    const candidate = Array.isArray(chunk.candidates) ? chunk.candidates[0] : undefined;
-    if (isPlain(candidate) && typeof candidate.finishReason === "string") return candidate.finishReason;
-  }
-  return undefined;
-};
+/** Whether the provider blocked the prompt: an answer's `promptFeedback` saying a block reason. */
+function blocked(text: string): boolean {
+  const feedback = lastObjectOf(text, "promptFeedback");
+  return isPlain(feedback) && typeof feedback.blockReason === "string";
+}
 
 /** The usage an answer reports: its last `usageMetadata`, once a candidate said why it finished (or the prompt was
- *  blocked). Input is the prompt less the tokens read from the provider's cache; output is the answer and its thoughts. */
+ *  blocked). Read from the text as the proxy keeps it: whole, or a long answer's first and last 64 KiB, where a last
+ *  chunk longer than that window is its end alone (lastObjectOf). Input is the prompt less the tokens read from the
+ *  provider's cache; output is the answer and its thoughts. */
 export function geminiUsage(text: string): ProxyUsage | undefined {
-  const all = chunks(text);
-  const blocked = all.some((chunk) => isPlain(chunk.promptFeedback) && typeof chunk.promptFeedback.blockReason === "string");
-  if (finishOf(all) === undefined && !blocked) return undefined;
-  const usage = [...all].reverse().map((chunk) => chunk.usageMetadata).find(isPlain);
-  if (!usage) return undefined;
+  if (finishOf(text) === undefined && !blocked(text)) return undefined;
+  const usage = lastObjectOf(text, "usageMetadata");
+  if (!isPlain(usage)) return undefined;
   const prompt = tokenCount(usage.promptTokenCount);
   if (prompt === undefined) return undefined;
   const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
@@ -199,15 +221,14 @@ export function geminiUsage(text: string): ProxyUsage | undefined {
 
 /** Whether an answer was stopped by the provider's content filter: a filter finish reason, or a blocked prompt. */
 function filtered(text: string): boolean {
-  const all = chunks(text);
-  if (all.some((chunk) => isPlain(chunk.promptFeedback) && typeof chunk.promptFeedback.blockReason === "string")) return true;
-  const finish = finishOf(all);
+  if (blocked(text)) return true;
+  const finish = finishOf(text);
   return finish !== undefined && FILTERED.has(finish);
 }
 
 /** Whether an answer was cut at its output limit (`MAX_TOKENS`), with the output it reports. */
 function cut(text: string): { outputTokens?: number } | undefined {
-  if (finishOf(chunks(text)) !== "MAX_TOKENS") return undefined;
+  if (finishOf(text) !== "MAX_TOKENS") return undefined;
   const usage = geminiUsage(text);
   return usage ? { outputTokens: usage.output } : {};
 }
@@ -235,6 +256,9 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     // The turn's own request offers tools (ours, after apply; with none of ours left, function calling turned off); a
     // side call (a title) offers none and sets no toolConfig.
     answers: (body) => (Array.isArray(body.tools) && body.tools.length > 0) || body.toolConfig !== undefined,
+    // Each image at what Gemini bills it as by its size, in place of its bytes; with tools, the general tool-prompt figure
+    // (Gemini documents none of its own).
+    serverInputOverhead: (body) => providerInputOverhead("gemini-generate", { tools: Array.isArray(body.tools) && body.tools.length > 0, images: geminiImages(body), model: options.model }),
     outputAsked,
     outputLeast: () => ANSWER_TOKENS_LEAST,
     limitOutput: limitGeminiOutput,

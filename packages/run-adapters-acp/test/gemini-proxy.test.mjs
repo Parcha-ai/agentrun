@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX } from '@parcha/agentrun-kernel/host';
 import { AGY_SIDE_MODEL, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
@@ -30,7 +31,7 @@ const agyBody = ({ server = 'agentrun', ours = ['echo'], extra = {} } = {}) => (
 const sideBody = () => ({ contents: [{ role: 'user', parts: [{ text: 'Title this.' }] }], systemInstruction: { parts: [{ text: 'Write a title.' }] }, generationConfig: { maxOutputTokens: 256 } });
 
 /** A scripted Gemini origin: records every request and answers a stream (alt=sse) or a whole body. */
-async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP' } = {}) {
+async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0 } = {}) {
   const requests = [];
   const server = createServer((req, res) => {
     let raw = '';
@@ -42,13 +43,14 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
       requests.push({ method: req.method, path: req.url, headers: { ...req.headers }, body });
       const chunk = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
       const text = { candidates: [{ content: { role: 'model', parts: [{ text: 'hi' }] } }] };
-      const last = { candidates: [{ content: { role: 'model', parts: [{ text: '' }] }, finishReason: finish }], usageMetadata: usage };
+      // `pad`: the last chunk carries that many characters of the answer, so its line is longer than the proxy keeps.
+      const last = { candidates: [{ content: { role: 'model', parts: [{ text: 'z'.repeat(pad) }] }, finishReason: finish }], usageMetadata: usage };
       if (req.url.includes(':streamGenerateContent')) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.end(chunk(text) + chunk(last));
       } else {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ...last, candidates: [{ ...last.candidates[0], content: text.candidates[0].content }] }));
+        res.end(JSON.stringify(pad ? last : { ...last, candidates: [{ ...last.candidates[0], content: text.candidates[0].content }] }));
       }
     });
   });
@@ -185,3 +187,90 @@ test('the policy: routes, the output clamp, the turn told from a side call, usag
   assert.throws(() => applyGemini({ contents: [], labels: {} }, { model: MODEL, tools: [] }), /client-side/);
   assert.throws(() => applyGemini({ contents: 'x' }, { model: MODEL, tools: [] }), /contents must be a list/);
 });
+
+/** A PNG's header saying `width` x `height`: what the provider reads its size from, at a few dozen bytes. */
+const png = (width, height) => {
+  const b = Buffer.alloc(33);
+  b.writeUInt32BE(0x89504e47, 0); b.writeUInt32BE(0x0d0a1a0a, 4); b.writeUInt32BE(13, 8); b.write('IHDR', 12, 'latin1');
+  b.writeUInt32BE(width, 16); b.writeUInt32BE(height, 20);
+  return b.toString('base64');
+};
+const withParts = (parts) => agyBody({ extra: { contents: [{ role: 'user', parts }] } });
+const reply = (parts) => ({ functionResponse: { name: 'mcp_agentrun_echo', response: { ok: true }, parts } });
+
+test('an image is held at what Gemini bills it as, not its bytes, wherever the API reads one as an image', () => {
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'] });
+  const options = { model: MODEL, tools: ['echo'] };
+  const bound = (body) => {
+    const applied = applyGemini(body, options);
+    const overhead = policy.serverInputOverhead(applied);
+    assert.equal(typeof overhead, 'number');
+    return Buffer.byteLength(JSON.stringify(applied), 'utf8') + overhead;
+  };
+  // A 4000 x 4000 picture in a few dozen bytes: billed as 36 tiles of 258.
+  const big = { inlineData: { mimeType: 'image/png', data: png(4000, 4000) } };
+  const billed = geminiImageTokens(4000, 4000);
+  assert.ok(billed >= 9288);
+  assert.ok(bound(withParts([{ text: 'see' }, big])) >= billed, 'in a content');
+  assert.ok(bound(withParts([reply([big])])) >= billed, "in a function's response");
+  assert.ok(bound({ ...sideBody(), systemInstruction: { parts: [big] } }) >= billed, 'in the system instruction, on a side call');
+  // A picture whose size its data does not say: held at the largest per-image figure documented.
+  assert.ok(bound(withParts([{ inlineData: { mimeType: 'image/heic', data: Buffer.from('not a known header').toString('base64') } }])) >= OPENAI_IMAGE_TOKENS_MAX);
+  // An image-shaped object in a call's arguments is text to the provider: counted at its bytes, as before.
+  const asText = withParts([{ functionCall: { name: 'mcp_agentrun_echo', args: { inlineData: big.inlineData } } }]);
+  assert.equal(policy.serverInputOverhead(applyGemini(asText, options)), policy.serverInputOverhead(applyGemini(agyBody(), options)));
+});
+
+test('media whose billed size has no bound, and a provider-fetched part inside a function response, are refused before the provider is asked', async (t) => {
+  const { origin, post, turn, booking } = await started(t);
+  const refused = [
+    withParts([{ inlineData: { mimeType: 'audio/mpeg', data: 'AAAA' } }]),
+    withParts([{ inlineData: { mimeType: 'application/pdf', data: 'AAAA' } }]),
+    withParts([{ inlineData: { mimeType: 'video/mp4', data: 'AAAA' } }]),
+    withParts([{ inlineData: { mimeType: 'image/png', data: png(10, 10) }, mediaResolution: { level: 'MEDIA_RESOLUTION_ULTRA_HIGH' } }]),
+    withParts([{ text: 'x', videoMetadata: { startOffset: '0s' } }]),
+    withParts([reply([{ fileData: { fileUri: 'gs://b/o', mimeType: 'image/png' } }])]),
+    withParts([reply([{ inlineData: { mimeType: 'application/pdf', data: 'AAAA' } }])]),
+    withParts([reply('not a list')]),
+  ];
+  for (const body of refused) {
+    const answer = await post(turn, body);
+    assert.ok(answer.status === 403 || answer.status === 400, `${answer.status} ${JSON.stringify(body.contents).slice(0, 160)}`);
+  }
+  assert.equal(origin.requests.length, 0);
+  assert.equal(booking.turns(), 0);
+  // An image, in a content or a function's response, goes on.
+  const image = { inlineData: { mimeType: 'image/png', data: png(10, 10) } };
+  assert.equal((await post(turn, withParts([image, reply([image])]))).status, 200);
+  assert.equal(origin.requests.length, 1);
+});
+
+test("a long answer keeps its cost: a last chunk or a whole body longer than the window the proxy keeps is booked at the usage it reports", async (t) => {
+  const { post, turn, ends } = await started(t, { origin: { pad: 200_000 } });
+  assert.equal((await post(turn, agyBody())).status, 200);
+  assert.equal((await post(`/v1beta/models/${MODEL}:generateContent`, agyBody())).status, 200);
+  assert.equal(ends.length, 2);
+  for (const end of ends) assert.deepEqual([end.input, end.output], [1000, 100], 'booked at what the answer reported, never an unknown cost');
+});
+
+test("the usage, stop and cut of an answer are read from the end the proxy keeps, never from the model's own words", () => {
+  const W = 64 * 1024;
+  const keep = (s) => (s.length <= W ? s : `${s.slice(0, W)}\n${s.slice(-W)}`);
+  const sse = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
+  const big = 'y'.repeat(150_000);
+  // Gemini reports usage as a stream goes: an early chunk's is not the answer's.
+  const early = sse({ candidates: [{ content: { parts: [{ text: 'a' }] } }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 1 } });
+  const last = (finish) => sse({ candidates: [{ content: { parts: [{ functionCall: { name: 'mcp_agentrun_echo', args: { text: big } } }] }, finishReason: finish }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 9000 } });
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'] });
+  assert.deepEqual(geminiUsage(keep(early + last('STOP'))), { input: 50, output: 9000, cacheRead: 0 });
+  assert.equal(policy.filtered(keep(early + last('SAFETY')), []), true);
+  assert.equal(policy.filtered(keep(early + last('STOP')), []), false);
+  assert.deepEqual(policy.cut(keep(early + last('MAX_TOKENS')), []), { outputTokens: 9000 });
+  const whole = JSON.stringify({ candidates: [{ content: { parts: [{ text: big }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 70, candidatesTokenCount: 40000 } });
+  assert.deepEqual(geminiUsage(keep(whole)), { input: 70, output: 40000, cacheRead: 0 });
+  // An answer cut short whose words spell a finish and a usage is still unknown: in its JSON they are escaped.
+  const words = sse({ candidates: [{ content: { parts: [{ text: `${big} "finishReason": "STOP", "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}, "promptFeedback": {"blockReason": "SAFETY"}` }] } }] });
+  assert.equal(geminiUsage(keep(early + words)), undefined);
+  assert.equal(policy.filtered(keep(early + words), []), false);
+});
+
