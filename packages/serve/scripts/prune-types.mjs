@@ -7,6 +7,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { isMain } from "../../../scripts/is-main.mjs";
 import { importsOf } from "../../../scripts/package-imports.mjs";
 
 const DECLARATION = /\.d\.(?:ts|mts|cts)$/;
@@ -78,7 +79,7 @@ export function pruneTypes(packageRoot) {
   return { kept, removed };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta)) {
   const { kept, removed } = pruneTypes(join(dirname(fileURLToPath(import.meta.url)), ".."));
   console.log(`prune-types: kept ${kept} declaration files, removed ${removed} no "types" entry reaches`);
 }
