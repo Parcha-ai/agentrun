@@ -1668,6 +1668,50 @@ test("a descriptor's network forms are what the adapter declares and takes; a fo
 	}
 });
 
+// The package registries a run's computer is held to under a run's network "registries" (serve): host names alone.
+const REGISTRIES = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "github.com", "codeload.github.com"];
+const VENDOR_LIST = { allow: REGISTRIES, vendor: true };
+const DOMAIN_LISTS = { egressLists: ["domains"] };
+
+test("a list the vendor holds too (network vendor): where the vendor keeps a host list, capabilities() says so, and create asks it to hold the machine to the list (egressOnly) as init's proxy holds the tools to it; a list without vendor leaves the machine open at the vendor, as before", async () => {
+	const { provider, fake } = setup(OPEN, { facts: DOMAIN_LISTS });
+	assert.equal(provider.capabilities().allow.vendor, true);
+	assert.deepEqual(provider.check({ ...SPEC, network: VENDOR_LIST }), []);
+	made(await create(provider, { ...SPEC, network: { allow: ["PyPI.org.", ...REGISTRIES.slice(1)], vendor: true } }));
+	const m = only(fake);
+	assert.equal(m.request.egress, true, "the machine reaches out, for the proxy");
+	assert.deepEqual(m.request.egressOnly, { domains: REGISTRIES }, "the list as init's proxy holds it: lower case, no trailing dot");
+	assert.equal(m.request.labels[NETWORK_LABEL], `allow:${REGISTRIES.join(",")}`, "the form is the list's, as for any list");
+	assert.equal(m.init.network, `allow:${REGISTRIES.join(",")}`, "init's proxy holds the tools to the same list");
+	// Before this, and still for a list without vendor: the machine is open at the vendor, the list held at the proxy alone.
+	const plain = setup(OPEN, { facts: DOMAIN_LISTS });
+	made(await create(plain.provider, { ...SPEC, network: { allow: REGISTRIES } }));
+	assert.equal(only(plain.fake).request.egress, true);
+	assert.equal("egressOnly" in only(plain.fake).request, false, "open at the vendor");
+});
+
+test("a list the vendor holds too is refused in words, nothing made, where the vendor can't hold the machine to it: no host list at the vendor, the operator's public egress, a *. name or an address, more than 100 names, a vendor that is not true", async () => {
+	const words = (options, facts, network) => setup({ ...OPEN, ...options }, { facts }).provider.check({ ...SPEC, network }).map(({ field, message }) => `${field}: ${message}`);
+	const cant = (why) => `network: Fakehost can't hold the machine itself to the list: ${why}; ask for the list without vendor (init's proxy holds its programs to it), or none`;
+	const noList = setup(OPEN);
+	assert.equal(noList.provider.capabilities().allow.vendor, undefined, "no host list at the vendor: it can't");
+	assert.deepEqual(words({}, {}, VENDOR_LIST), [cant("a Fakehost machine's own network keeps no list of host names")]);
+	assert.deepEqual(words({}, { egressLists: ["cidrs"] }, VENDOR_LIST), [cant("a Fakehost machine's own network keeps no list of host names")], "an address list alone holds no names");
+	const refused = await create(noList.provider, { ...SPEC, network: VENDOR_LIST });
+	assert.equal(refused.error?.code, "refused");
+	assert.match(refused.error.message, /keeps no list of host names/);
+	assert.equal(noList.fake.machines.size, 0, "nothing made");
+	const publicEgress = { publicEgress: "192.0.2.40:8443" };
+	assert.equal(setup({ ...OPEN, ...publicEgress }, { facts: DOMAIN_LISTS }).provider.capabilities().allow.vendor, undefined);
+	assert.deepEqual(words(publicEgress, DOMAIN_LISTS, VENDOR_LIST), [cant("its egress proxy sends each tunnel to the operator's public egress, an address no host list holds")]);
+	assert.deepEqual(words({}, DOMAIN_LISTS, { allow: ["*.pythonhosted.org"], vendor: true }), ['network: a list the vendor holds is host names alone (no *. and no address): "*.pythonhosted.org" is not one']);
+	assert.deepEqual(words({}, DOMAIN_LISTS, { allow: ["93.184.215.0/24"], vendor: true }), ['network: a list the vendor holds is host names alone (no *. and no address): "93.184.215.0/24" is not one']);
+	const many = Array.from({ length: 101 }, (_, i) => `h${i}.example.com`);
+	assert.deepEqual(words({}, DOMAIN_LISTS, { allow: many, vendor: true }), ["network: a list the vendor holds is at most 100 host names, the server's own among them; this one is 101"]);
+	assert.deepEqual(words({}, DOMAIN_LISTS, { allow: many.slice(0, 100), vendor: true }), [], "100 names are taken");
+	assert.deepEqual(words({}, DOMAIN_LISTS, { allow: REGISTRIES, vendor: "yes" }), ['network: a list\'s vendor is true (the vendor\'s own network holds the machine to it too) or left out, not "yes"']);
+});
+
 test("create under open: the machine is asked for egress, carries the form in a label, init is given --network open; the read-back finds init's relay answering, nothing answering directly, and the proxy's policy; list, attach and network() read open back", async () => {
 	const { provider, fake } = setup(OPEN);
 	const ref = made(await create(provider, { ...SPEC, network: "open" }));
@@ -2151,6 +2195,18 @@ test("Archil: release lets the folder go (the final sync, then checkin as root),
 	await nothingLeft(fake, "an Archil release");
 	assert.equal(notes.length, 1);
 	assert.match(notes[0].note, /was deleted, and/);
+});
+
+test("Archil: a list the vendor holds too is refused with an Archil mount, whose root reaches Archil through the operator's relay, an address no host list holds, and nothing is made; the same list without vendor is taken, as before", async () => {
+	const { provider, fake } = setup({ ...OPEN, ...HELD }, { facts: HELD_FACTS });
+	const spec = { ...ARCHIL_SPEC, network: { allow: ["pypi.org"], vendor: true } };
+	const why = "an Archil mount reaches Archil through the operator's Archil relay, an address, and a list the vendor holds is host names alone: ask for a synced folder, or network none";
+	assert.deepEqual(provider.check(spec), [{ field: "mount", message: why }]);
+	const refused = await create(provider, spec);
+	assert.equal(refused.error?.code, "refused");
+	assert.ok(refused.error.message.includes(why), refused.error.message);
+	assert.equal(fake.machines.size, 0, "nothing made");
+	assert.deepEqual(provider.check({ ...ARCHIL_SPEC, network: { allow: ["pypi.org"] } }), [], "a list init's proxy alone holds");
 });
 
 test("Archil: archilEgress (a documentation address here, RFC 5737) goes to the helper's mount as its last word; unset, the mount names no gateway; a malformed one is refused at construction", async () => {

@@ -74,7 +74,7 @@ import { waitUntil } from "../wait.js";
 import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootOf, runToExit, seconds, untilAborted, uploadThroughExec, words } from "./process.js";
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
-import { dialReachOf, EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
+import { dialReachOf, DNS_NAME, EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, listOf, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy, VENDOR_LIST_MAX, vendorHeld } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
 
 /** The longest each kind of call may take, and the pauses between polls. */
@@ -448,8 +448,9 @@ export class HostedProvider implements ComputerProvider {
 			kind: this.#kind,
 			lifetime: facts.lifetime,
 			network: [...descriptor.network],
-			// A list is the egress proxy's, init's own (./network.ts): Docker's bounds and ports.
-			...(descriptor.network.includes("allow") ? { allow: structuredClone(HOSTED_ALLOW) } : {}),
+			// A list is the egress proxy's, init's own (./network.ts): Docker's bounds and ports. The vendor's own network
+			// holds the machine to one too where it keeps a host list and the machine's root reaches names alone (#vendorReach).
+			...(descriptor.network.includes("allow") ? { allow: { ...structuredClone(HOSTED_ALLOW), ...("problem" in this.#vendorReach() ? {} : { vendor: true as const }) } } : {}),
 			// The probe and the proxy's policy from inside are the network's truth: no vendor's read of it is taken.
 			networkReadBack: false,
 			isolation: facts.isolation,
@@ -516,6 +517,10 @@ export class HostedProvider implements ComputerProvider {
 		// Only the forms the descriptor declares, each one this computer enforces; any other is refused, never widened.
 		const networkProblem = networkRefusal(label, capabilities.network, network);
 		if (networkProblem) refuse("network", networkProblem);
+		else if (vendorHeld(network)) {
+			const held = this.#vendorList(network.allow, archil);
+			if ("refusals" in held) refusals.push(...held.refusals);
+		}
 		const entries = labels === undefined ? [] : typeof labels === "object" && labels !== null && !Array.isArray(labels) ? Object.entries(labels) : undefined;
 		const bad = entries === undefined ? "labels must map names to strings" : entries.map(([key, value]) => labelProblem(key, value)).find(Boolean);
 		if (bad) refuse("labels", bad);
@@ -552,6 +557,51 @@ export class HostedProvider implements ComputerProvider {
 			return { problem: `an Archil mount reaches Archil over the machine's own network, which ${label} holds to listed addresses alone under network none, and Archil's servers are no fixed list: the provider needs an Archil egress relay (archilEgress) to hold it to, and has none; ${way}` };
 		}
 		return { cidrs: [`${this.#archilEgress.gateway}/32`] };
+	}
+
+	/**
+	 * Where a machine whose list its vendor's own network holds too (NetworkSpec's `vendor`) reaches at the vendor besides
+	 * the list: nothing more on exec; a dial machine, the server's hosts it fetches its daemon from and dials (dialReachOf),
+	 * from its boot env at create (`boot`), else from the dial it would have. Or why no vendor list holds the machine: its
+	 * vendor's network keeps no host list (facts.egressLists), init's proxy sends its tunnels to the operator's public
+	 * egress (an address), or the dial goes through the operator's attach relay (an address) or to a target no host list
+	 * holds. Every refusal is one the machine would otherwise be open for: the list is held at init's proxy alone then.
+	 */
+	#vendorReach(boot?: Readonly<Record<string, string>>): { domains: string[] } | { problem: string } {
+		const label = this.#label;
+		if (!(this.host.facts.egressLists ?? []).includes("domains")) return { problem: `${a(label)} machine's own network keeps no list of host names` };
+		if (this.#publicEgress !== "") return { problem: "its egress proxy sends each tunnel to the operator's public egress, an address no host list holds" };
+		if (!this.#dialing) return { domains: [] };
+		let env = boot;
+		if (env === undefined) {
+			const dialed = this.#dialed();
+			if ("problem" in dialed) return { problem: dialed.problem };
+			env = { AGENTRUN_ATTACH_URL: dialed.attach, AGENTRUN_DAEMON_URL: dialed.daemon, ...(this.#attachEgress === undefined ? {} : { [ATTACH_EGRESS_ENV]: this.#attachEgress }) };
+		}
+		const reach = dialReachOf(env);
+		if ("domains" in reach) return { domains: [...reach.domains] };
+		return { problem: "cidrs" in reach ? "it dials this server through the operator's attach relay, an address no host list holds" : `it dials this server where no host list holds it: ${reach.unlisted}` };
+	}
+
+	/**
+	 * Why a list the vendor's own network is to hold too (NetworkSpec's `vendor`) is refused, or the host names the vendor
+	 * holds the machine to: the list, normalized as init's proxy holds it, and where the root reaches (#vendorReach, from
+	 * `boot` at create). Refused: the vendor can't hold this machine to one, an entry is no host name (a `*.` name or an
+	 * address), the names pass VENDOR_LIST_MAX, or the machine has an Archil mount, whose root reaches Archil through the
+	 * operator's relay, an address.
+	 */
+	#vendorList(allow: unknown, archil: boolean, boot?: Readonly<Record<string, string>>): { domains: string[] } | { refusals: Refusal[] } {
+		const reach = this.#vendorReach(boot);
+		if ("problem" in reach) return { refusals: [{ field: "network", message: `${this.#label} can't hold the machine itself to the list: ${reach.problem}; ask for the list without vendor (init's proxy holds its programs to it), or none` }] };
+		const listed = listOf(allow);
+		if ("problem" in listed) return { refusals: [{ field: "network", message: listed.problem }] };
+		const refusals: Refusal[] = [];
+		const bad = listed.list.find((host) => !DNS_NAME.test(host));
+		if (bad !== undefined) refusals.push({ field: "network", message: `a list the vendor holds is host names alone (no *. and no address): ${JSON.stringify(bad)} is not one` });
+		const domains = [...new Set([...listed.list, ...reach.domains])];
+		if (domains.length > VENDOR_LIST_MAX) refusals.push({ field: "network", message: `a list the vendor holds is at most ${VENDOR_LIST_MAX} host names, the server's own among them; this one is ${domains.length}` });
+		if (archil) refusals.push({ field: "mount", message: "an Archil mount reaches Archil through the operator's Archil relay, an address, and a list the vendor holds is host names alone: ask for a synced folder, or network none" });
+		return refusals.length > 0 ? { refusals } : { domains };
 	}
 
 	/** Whether the host's machines dial this server (facts.connect "dial"): every connection goes over that socket. */
@@ -953,8 +1003,12 @@ export class HostedProvider implements ComputerProvider {
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
 		// Where its tools have no network, where the machine's root alone reaches (MachineRequest.egressOnly). check()
-		// refused an Archil mount no list holds; this refuses it again, as create's own last word before the vendor.
-		const egressOnly = throughProxy(spec.network) ? undefined : archil ? this.#archilReach() : boot === undefined ? undefined : dialReachOf(boot.value);
+		// refused an Archil mount no list holds; this refuses it again, as create's own last word before the vendor. A list
+		// the vendor holds too (NetworkSpec's vendor): the list and where the root reaches (#vendorReach), from the dial's
+		// own env, so the vendor holds the machine as init's proxy holds its programs; refused here as check() refused it.
+		const held = vendorHeld(spec.network) ? this.#vendorList(spec.network.allow, archil, boot?.value) : undefined;
+		if (held !== undefined && "refusals" in held) return this.#fail("refused", held.refusals.map(({ field, message }) => `${field}: ${message}`).join("; "));
+		const egressOnly = held !== undefined ? held : throughProxy(spec.network) ? undefined : archil ? this.#archilReach() : boot === undefined ? undefined : dialReachOf(boot.value);
 		if (egressOnly !== undefined && "problem" in egressOnly) return this.#fail("refused", `mount: ${egressOnly.problem}`);
 		const request: MachineRequest = {
 			name,

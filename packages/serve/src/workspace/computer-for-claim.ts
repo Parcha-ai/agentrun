@@ -111,6 +111,12 @@ export interface ComputerRun {
   /** The run's network (run-launch.ts network), over boxAllow for every kind but a browser. */
   readonly network?: RunNetwork;
   readonly networks?: readonly ("none" | "open" | "allow")[];
+  /** The provider's vendor holds this computer to a list of host names too (capabilities().allow.vendor): a run under
+   *  registries is given that list there (computer-deps.ts networkOf). Absent: it can't, and such a run is under none. */
+  readonly vendorList?: true;
+  /** The run's folder on this computer, where the claim knows it: on an Archil mount, whose relay is an address no host
+   *  list holds, a run under registries is under none. */
+  readonly folder?: MountKind;
   readonly maxLifetimeMs?: number;
 }
 
@@ -1185,39 +1191,43 @@ export async function computerForClaim(
   /** What a computer of `kind` from `entry` is made with under this claim, but its mount: the deps' spec, within what
    *  `provider` declares it makes, from the image it prepares (readyImage) or the spec's, under the claim's labels. */
   /** What the run asks of a computer from `provider`: what the launch allows, within what the provider declares it makes
-   *  (its networks, its lifetime: computer-deps.ts computerSpecOf). */
-  const runWith = ({ network: networks, maxLifetimeMs }: { readonly network?: ComputerRun["networks"]; readonly maxLifetimeMs?: number }): ComputerRun => ({
+   *  (its networks, whether its vendor holds a list too, its lifetime: computer-deps.ts computerSpecOf), and the run's
+   *  folder on it (`folder`) where it is known. */
+  const runWith = ({ network: networks, maxLifetimeMs, allow }: { readonly network?: ComputerRun["networks"]; readonly maxLifetimeMs?: number; readonly allow?: { readonly vendor?: true } }, folder?: MountKind): ComputerRun => ({
     ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }),
     ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
     ...(launch.network !== undefined ? { network: launch.network } : {}),
     ...(networks ? { networks } : {}),
+    ...(allow?.vendor === true ? { vendorList: true as const } : {}),
+    ...(folder !== undefined ? { folder } : {}),
     ...(typeof maxLifetimeMs === "number" ? { maxLifetimeMs } : {}),
   });
-  const runOf = (provider: ComputerProvider): ComputerRun => runWith(provider.capabilities());
+  const runOf = (provider: ComputerProvider, folder?: MountKind): ComputerRun => runWith(provider.capabilities(), folder);
   /** The network a computer of `kind` from `provider` is made with under this launch (specOf's, the run's network or its
-   *  server's floor on it: computer-deps.ts), read without its image; undefined when this server refuses the spec now. */
-  const specNetwork = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities): NetworkSpec | undefined => {
+   *  server's floor on it: computer-deps.ts), the run's folder `folder` on it, read without its image; undefined when this
+   *  server refuses the spec now. */
+  const specNetwork = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities, folder?: MountKind): NetworkSpec | undefined => {
     try {
-      return deps.spec(entry, kind, runOf(provider), configuration.image).network;
+      return deps.spec(entry, kind, runOf(provider, folder), configuration.image).network;
     } catch {
       return undefined;
     }
   };
   /** Where a computer of `kind` from `provider` made under this launch reaches (ClaimComputer.reach): the spec's network,
-   *  read without its image. A spec this server refuses now says nothing. */
-  const reachSpec = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities): Reach | undefined => {
+   *  read without its image, the run's folder `folder` on it. A spec this server refuses now says nothing. */
+  const reachSpec = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities, folder?: MountKind): Reach | undefined => {
     try {
-      return reachOf(deps.spec(entry, kind, runOf(provider), configuration.image).network);
+      return reachOf(deps.spec(entry, kind, runOf(provider, folder), configuration.image).network);
     } catch {
       return undefined;
     }
   };
-  const specOf = async (entry: ProviderEntry, provider: ComputerProvider, kind: ComputerSettingKind, configuration: KindCapabilities, signal: AbortSignal | undefined, gpu?: ComputerSpec["gpu"]): Promise<ComputerSpec> => {
+  const specOf = async (entry: ProviderEntry, provider: ComputerProvider, kind: ComputerSettingKind, configuration: KindCapabilities, signal: AbortSignal | undefined, gpu?: ComputerSpec["gpu"], folder?: MountKind): Promise<ComputerSpec> => {
     // A provider that declares it prepares its own image (its prepareImage(): its recipe built when the engine lacks it,
     // an image by name pulled) does so first, and the computer starts from the tag it answers: the recipe's tag is in no
     // registry, so a run of it unbuilt would be refused. The spec comes first, so a setting it refuses builds nothing. A
     // configuration that names its image starts from it, else the kind's default.
-    const asked = deps.spec(entry, kind as Exclude<ComputerSettingKind, "none">, runOf(provider), configuration.image);
+    const asked = deps.spec(entry, kind as Exclude<ComputerSettingKind, "none">, runOf(provider, folder), configuration.image);
     const ready = await readyImage(entry, provider, signal, deps.onImageWait);
     const image = ready ?? asked.image;
     if (image === undefined) throw ownWords(`${entry.label} names no image for its ${kind} computer and prepares none`);
@@ -1302,7 +1312,7 @@ export async function computerForClaim(
   const leftBack = async (entry: ProviderEntry, back: Left, { kind, keys, configuration, folder, gpu, signal }: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: ComputerSpec["gpu"]; readonly signal?: AbortSignal }): Promise<(ProviderComputer & { readonly epoch: number }) | undefined> => {
     try {
       const provider = await vendorProvider(entry, keys, configuration);
-      const taken = await keptLaunch(provider, back, signal, () => writes.ended(entry.id, back.id), specNetwork(entry, provider, back.kind, configuration));
+      const taken = await keptLaunch(provider, back, signal, () => writes.ended(entry.id, back.id), specNetwork(entry, provider, back.kind, configuration, folder));
       if (!taken || "refused" in taken || "wider" in taken) {
         if (taken && "refused" in taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${back.name}, left by this runner's lost claim, could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
         if (taken && "wider" in taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${taken.wider}: deleted, and the claim goes on on a new one`);
@@ -1312,10 +1322,10 @@ export async function computerForClaim(
       const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === back.id) : undefined;
       if (row) meter?.start(entry.id, back.id, row);
       deps.inheritMount?.();
-      const again = back.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, gpu), folder)) : taken;
+      const again = back.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, gpu, folder), folder)) : taken;
       keepable = { provider, entry: entry.id, kind: back.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: back.epoch, disk: back.disk };
       ownKind = back.kind;
-      reach = reachSpec(entry, provider, back.kind, configuration);
+      reach = reachSpec(entry, provider, back.kind, configuration, folder);
       const screen = back.kind === "sandbox" ? undefined : back.kind;
       made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, runLabels(launch.runId, back.epoch), screen) } : {}) };
       madeBy = entry;
@@ -1335,6 +1345,8 @@ export async function computerForClaim(
     // the network forms its entry declares (which its built providers declare too: the computer package's kinds test), so
     // the run's folder is picked by it (resolve-computer.ts folderKindOf): under none, a synced folder on a provider whose
     // Archil mount needs the machine's own network. A spec refused says nothing here; specOf refuses it in its own words.
+    // Under registries this is none's (no vendor list is known before the provider is built): the folder is picked as under
+    // none, and a computer that then holds it on Archil is under none (computer-deps.ts networkOf).
     networkOf(entry, kind, configuration) {
       if (kind === "none") return undefined;
       try {
@@ -1417,7 +1429,7 @@ export async function computerForClaim(
           return undefined;
         }
         const provider = await vendorProvider(entry, keys, configuration);
-        const taken = await keptLaunch(provider, record, signal, () => writes.ended(entry.id, record.id), specNetwork(entry, provider, record.kind, configuration));
+        const taken = await keptLaunch(provider, record, signal, () => writes.ended(entry.id, record.id), specNetwork(entry, provider, record.kind, configuration, folder));
         if (!taken || "refused" in taken || "wider" in taken) {
           // The provider's words name host paths and its settings: the runner's log alone hears them.
           if (taken && "refused" in taken) {
@@ -1453,11 +1465,11 @@ export async function computerForClaim(
         deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.
-        const again = record.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, gpu), folder)) : taken;
+        const again = record.kind === "sandbox" ? lostAware(taken, renewalOf(provider, entry, keys, () => specOf(entry, provider, kind, configuration, deps.signal, gpu, folder), folder)) : taken;
         keepable = { provider, entry: entry.id, kind: record.kind, computer: again, pinned: pinnedHere(entry, configuration), epoch: record.epoch, disk: record.disk };
         ownKind = record.kind;
         // Made under this launch by the claim that parked it, so with the network this claim's spec asks.
-        reach = reachSpec(entry, provider, record.kind, configuration);
+        reach = reachSpec(entry, provider, record.kind, configuration, folder);
         const screen = record.kind === "sandbox" ? undefined : record.kind;
         made = { id: again.id, machine: again.machine, ...(again.watch && screen ? { watch: again.watch, gone: goneOf(provider, again.id, runLabels(launch.runId, record.epoch), screen) } : {}) };
         madeBy = entry;
@@ -1496,7 +1508,7 @@ export async function computerForClaim(
       // A paired computer's refusals are serve's own (the attach hub's and computerd's, on the person's own machine, in
       // words that name the fix): no vendor's text, so they pass as they are.
       const saying = <T>(step: Promise<T>): Promise<T> => (pairedRow ? step.catch((error: unknown) => { throw asOwnWords(error instanceof Error ? error : new Error(String(error))); }) : step);
-      const spec: ComputerSpec = { ...(await saying(specOf(entry, provider, kind, configuration, signal, gpu))), ...(mount ? { mount } : {}) };
+      const spec: ComputerSpec = { ...(await saying(specOf(entry, provider, kind, configuration, signal, gpu, mount?.kind))), ...(mount ? { mount } : {}) };
       // A paired computer is a person's own, its network theirs: the spec's network says nothing of it.
       reach = !pairedRow && kind !== "browser" ? reachOf(spec.network) : undefined;
       // A browser makes nothing here: the run's browser tool opens each session through it, so a session lives (and is

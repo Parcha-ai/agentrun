@@ -770,7 +770,7 @@ interface Command {
  * them): block-all with no egress; with egress, none of them (open, which init's proxy holds its tools to), except for a
  * machine whose tools have no network (MachineRequest.egressOnly), which Daytona holds to where its root reaches alone:
  * the hosts of its https URLs as domainAllowList, or its relays (the dial's, the Archil egress's) as networkAllowList,
- * each a comma list. A dial whose targets no list holds stays open for it. Daytona's Tiers 1 and 2 keep their own list
+ * each a comma list; and a machine whose tools' list Daytona holds too, the list and the dial's hosts as domainAllowList. A dial whose targets no list holds stays open for it. Daytona's Tiers 1 and 2 keep their own list
  * whatever a sandbox asks.
  */
 export function daytonaNetwork(req: Pick<MachineRequest, "egress" | "egressOnly">): { networkBlockAll: boolean } | { domainAllowList: string } | { networkAllowList: string } {

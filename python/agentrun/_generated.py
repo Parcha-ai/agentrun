@@ -8027,7 +8027,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
-    network: Literal["none", "open"]
+    network: Literal["none", "registries", "open"]
     browser_stealth: bool
 
 
@@ -8536,7 +8536,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
-    network: Literal["none", "open"]
+    network: Literal["none", "registries", "open"]
     browser_stealth: bool
     trigger_firing: RunCreateTriggerFiring
 
@@ -9179,6 +9179,7 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     caller_run_id: bool
     per_run_network: bool
+    registry_network: bool
     none_synced_folder: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive

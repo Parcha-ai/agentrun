@@ -33,7 +33,7 @@ import { thinkingLevel } from "./model.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
-import { type HeldRefusal, type LaunchDisk, launchBody, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch } from "./run-launch.js";
+import { type HeldRefusal, type LaunchDisk, launchBody, readLaunchBody, RUN_NETWORKS, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch, type RunNetwork } from "./run-launch.js";
 import { learningDiskOf } from "./learn/learning-of.js";
 import { type LearningLoop, runLearningSettingsOf, triggerLearningIssue, workflowLearningIssue } from "./learning-setting.js";
 import { noteRunLearning } from "./agent-run-learning.js";
@@ -1104,10 +1104,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
 }
 
 /** A launch's network and browser stealth (run-launch.ts network, browserStealth): what the body names (runBodyIssues
- *  took only none or open, true or false, and the route only from the operator), else this server's floor behind a
- *  backend (StartDeps.closedFloor): none, and no stealth. A server of its own stamps neither for a body that names neither. */
+ *  took only none, registries or open, true or false, and the route only from the operator), else this server's floor
+ *  behind a backend (StartDeps.closedFloor): none, and no stealth. A server of its own stamps neither for a body that
+ *  names neither. */
 export function launchNetworkOf(body: Json, deps: Pick<StartDeps, "closedFloor">): Pick<RunLaunch, "network" | "browserStealth"> {
-  const network = body.network === "none" || body.network === "open" ? body.network : deps.closedFloor ? "none" : undefined;
+  const network = (RUN_NETWORKS as readonly unknown[]).includes(body.network) ? (body.network as RunNetwork) : deps.closedFloor ? "none" : undefined;
   const stealth = typeof body.browser_stealth === "boolean" ? body.browser_stealth : deps.closedFloor ? false : undefined;
   return { ...(network !== undefined ? { network } : {}), ...(stealth !== undefined ? { browserStealth: stealth } : {}) };
 }

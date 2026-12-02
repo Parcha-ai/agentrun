@@ -125,7 +125,7 @@ test("capabilities: a linux VM whose lifetime Modal enforces up to 24 hours, ini
 		kind: "linux",
 		lifetime: "vendor",
 		network: ["none", "open", "allow"],
-		allow: { domains: { max: 256, ports: [80, 443] }, cidrs: { max: 256, ports: [80, 443] }, mixed: true },
+		allow: { domains: { max: 256, ports: [80, 443] }, cidrs: { max: 256, ports: [80, 443] }, mixed: true, vendor: true },
 		networkReadBack: false,
 		isolation: "vm",
 		os: "linux",
@@ -1162,6 +1162,22 @@ test("connect dial: the sandbox's command is agentrun-dial with the boot env as 
 	assert.equal(plain.rec.params().env, undefined);
 	assert.ok(plain.rec.params().command[2].startsWith(`${ENTRYPOINT_MARK}\n`));
 	assert.equal(typeof plain.provider.host.exec, "function");
+});
+
+test("a list Modal holds too (network vendor): outboundDomainAllowlist is the list on exec, and the list with the server's host on dial; the same list without vendor leaves its network on, as before", async () => {
+	const paramsOf = async (options, network) => {
+		const { provider, rec } = setup(options);
+		await create(provider, { ...SPEC, network });
+		return { params: rec.params(), provider };
+	};
+	const VENDOR_LIST = { allow: ["pypi.org", "github.com"], vendor: true };
+	const exec = await paramsOf({}, VENDOR_LIST);
+	assert.equal(exec.provider.capabilities().allow.vendor, true);
+	assert.deepEqual([exec.params.blockNetwork, exec.params.outboundDomainAllowlist, exec.params.outboundCidrAllowlist], [undefined, ["pypi.org", "github.com"], undefined]);
+	const dial = await paramsOf({ connect: "dial", dial: { ...dialOf(), url: "https://agentrun.example.com" } }, VENDOR_LIST);
+	assert.deepEqual(dial.params.outboundDomainAllowlist, ["pypi.org", "github.com", "agentrun.example.com"]);
+	const plain = await paramsOf({}, { allow: ["pypi.org", "github.com"] });
+	assert.deepEqual([plain.params.blockNetwork, plain.params.outboundDomainAllowlist], [undefined, undefined], "a list init's proxy alone holds: open at Modal, as before");
 });
 
 test("connect dial under none: Modal holds the sandbox to the server's hosts (outboundDomainAllowlist) or its relay's /32 (outboundCidrAllowlist); open and a dial no list holds leave its network on", async () => {

@@ -473,6 +473,8 @@ export class DockerProvider implements ComputerProvider {
 		if (typeof network === "object" && network !== null && "allow" in network) {
 			const allow = allowOf((network as { allow: unknown }).allow);
 			if ("problem" in allow) refuse("network", allow.problem);
+			// No vendor's network is between a Docker computer and the internet: its list is the proxy's alone.
+			else if ((network as { vendor?: unknown }).vendor !== undefined) refuse("network", "a Docker computer's network is this machine's own, which no vendor holds to a list: ask for the list without vendor");
 		} else if (network !== "none" && network !== "open") refuse("network", NETWORKS);
 		if (cpus !== undefined && !(isNumber(cpus) && cpus >= 0.01)) refuse("cpus", "cpus must be a number of CPUs of at least 0.01");
 		// Its CFS quota is a whole number of microseconds per period: a count too large for one is no quota Docker takes.

@@ -1307,6 +1307,11 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  holds the run's folder as a synced folder in place of an Archil mount, its vendor's network closed; one that can
        *  (Daytona with its Archil relay) mounts Archil through the relay (resolve-computer.ts folderKindOf). */
       none_synced_folder: true,
+      /** RunCreate `network` takes "registries": a sandbox and a desktop reach the package registries alone
+       *  (box-settings.ts REGISTRY_HOSTS), through their egress proxy and held there by their vendor's own network too
+       *  (Daytona, Modal, Render), where the provider can hold the computer to that list; elsewhere none
+       *  (computer-deps.ts networkOf). */
+      registry_network: true,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true` (replayonly/1): a read of the answer
@@ -5287,7 +5292,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
     const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "network", "browser_stealth"]);
-    if (body.network !== undefined && !(RUN_NETWORKS as readonly unknown[]).includes(body.network)) issues.push({ field: "network", reason: "not_an_option", message: `network is ${RUN_NETWORKS.map((one) => `"${one}"`).join(" or ")}: none closes every computer's network but a browser's, open opens a sandbox's and a desktop's` });
+    if (body.network !== undefined && !(RUN_NETWORKS as readonly unknown[]).includes(body.network)) issues.push({ field: "network", reason: "not_an_option", message: `network is "none", "registries" or "open": none closes every computer's network but a browser's, registries holds a sandbox's and a desktop's to the package registries where its vendor holds that list too (else none), open opens a sandbox's and a desktop's` });
     if (body.browser_stealth !== undefined && typeof body.browser_stealth !== "boolean") issues.push({ field: "browser_stealth", reason: "wrong_type", message: "browser_stealth is true or false" });
     issues.push(...holdIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));

@@ -5,6 +5,9 @@
 //   (archilNetwork), so the run's folder is synced in place of Archil, no mount token is asked for, and the sandbox is
 //   made with its network blocked. Under open: Archil, as before.
 // - Daytona with its Archil relay under none: Archil, the sandbox held to the relay's /32 alone.
+// - Under registries the folder is picked as under none: Modal and hosted Daytona hold it synced, and their own network
+//   holds the sandbox to the package registries (outboundDomainAllowlist, domainAllowList); Daytona with its relay mounts
+//   Archil, whose relay is an address no host list holds, so the sandbox is under none, held to the relay alone.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -15,6 +18,7 @@ import { recordedMount } from "../../computer/dist/index.js";
 import { DaytonaProvider } from "../../computer/dist/daytona.js";
 import { unpackLabels } from "../../computer/dist/hosted/values.js";
 import { ModalProvider } from "../../computer/dist/modal.js";
+import { REGISTRY_HOSTS } from "../dist/box-settings.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
 import { computerSpecOf } from "../dist/workspace/computer-deps.js";
@@ -78,12 +82,12 @@ function folder() {
   return { workspace, asked };
 }
 
-test("a Modal sandbox under none holds the run's folder synced, with its network blocked and no mount token asked for; under open it mounts Archil", async (t) => {
+test("a Modal sandbox under none holds the run's folder synced, with its network blocked and no mount token asked for; under registries synced too, Modal holding it to the registries; under open it mounts Archil", async (t) => {
   const { store } = await storeOn(t);
   const sealKey = randomBytes(32);
   await putSealedKey(store, sealKey, "MODAL_TOKEN_ID", "fake-test-modal-token-id-0001");
   await putSealedKey(store, sealKey, "MODAL_TOKEN_SECRET", "fake-test-modal-token-secret-0001");
-  for (const [network, kind] of [["none", "sync"], ["open", "archil"]]) {
+  for (const [network, kind] of [["none", "sync"], ["registries", "sync"], ["open", "archil"]]) {
     const sdk = modalRecorder();
     const { workspace, asked } = folder();
     const lines = [];
@@ -104,6 +108,9 @@ test("a Modal sandbox under none holds the run's folder synced, with its network
       assert.equal(params.blockNetwork, true, "Modal's own network flag stays closed: nothing in the sandbox reaches out for the folder");
       assert.equal(params.outboundCidrAllowlist, undefined);
       assert.equal(params.outboundDomainAllowlist, undefined);
+      assert.equal(asked.length, 0, "no Archil mount token is asked for a synced folder");
+    } else if (network === "registries") {
+      assert.deepEqual([params.blockNetwork, params.outboundDomainAllowlist, params.outboundCidrAllowlist], [undefined, REGISTRY_HOSTS, undefined], "Modal's own network holds the sandbox to the registries");
       assert.equal(asked.length, 0, "no Archil mount token is asked for a synced folder");
     } else {
       assert.notEqual(params.blockNetwork, true, "open: the sandbox's network, for init's proxy and the mount");
@@ -134,4 +141,34 @@ test("a Daytona sandbox with its Archil relay under none mounts Archil, held to 
   assert.equal(recordedMount(body.labels)?.kind, "archil", "the run's folder is an Archil mount");
   assert.equal(asked.length, 1, "the mount's token");
   assert.ok(!JSON.stringify(body).includes(TOKEN), "no token in what Daytona is sent");
+});
+
+test("a Daytona sandbox under registries: hosted (no relay) holds its folder synced and Daytona holds it to the registries; with its Archil relay it mounts Archil and is under none, held to the relay alone", async (t) => {
+  const { store } = await storeOn(t);
+  for (const [relay, folderKind] of [[false, "sync"], [true, "archil"]]) {
+    const keys = { DAYTONA_API_KEY: "fake-test-key", AGENTRUN_DAYTONA_SNAPSHOT: SNAPSHOT, ...(relay ? { DAYTONA_ARCHIL_EGRESS: EGRESS } : {}) };
+    const api = daytonaRecorder();
+    const { workspace, asked } = folder();
+    await assert.rejects(
+      computerForClaim({ runId: RUN, epoch: 1, network: "registries", computer: { kind: "sandbox", provider: "daytona" } }, store, {
+        mode: 2, kinds: KINDS, sealKey: undefined, keyOf: async (name) => keys[name],
+        providers: { daytona: async (options) => new DaytonaProvider({ ...options, apiUrl: "https://api.daytona.test/api", daemonPath: DAEMON_PATH, fetch: api.fetch, connect: "exec" }) },
+        spec: computerSpecOf({ AGENTRUN_DAYTONA_SNAPSHOT: SNAPSHOT }),
+        workspace, check: { readBackOf, epoch: 1 }, log: () => {},
+      }),
+      /Daytona could not start a sandbox computer/,
+    );
+    assert.equal(api.posted.length, 1, "the provider asked Daytona for one sandbox");
+    const [body] = api.posted;
+    assert.equal(recordedMount(body.labels)?.kind, folderKind, `relay ${relay}: the run's folder`);
+    if (relay) {
+      assert.equal(body.networkAllowList, "192.0.2.40/32", "under none: the relay alone");
+      assert.equal("domainAllowList" in body, false);
+      assert.equal(asked.length, 1, "the mount's token");
+    } else {
+      assert.equal(body.domainAllowList, REGISTRY_HOSTS.join(","), "Daytona holds the sandbox to the registries");
+      assert.equal("networkBlockAll" in body, false, "one network field, as Daytona takes");
+      assert.equal(asked.length, 0, "no mount token for a synced folder");
+    }
+  }
 });

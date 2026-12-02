@@ -336,7 +336,8 @@ const lastWords = ({ stdout, stderr }: RunAnswer) => (stderr.trim() || stdout.tr
  * A sandbox's networkPolicy at create (https://render.com/docs/sandboxes-creating): where its tools have no network and
  * the hosts it fetches its daemon from and dials are names (MachineRequest.egressOnly, https alone, which is all Render's
  * list carries), an allow-list of those hosts, so Render itself holds the sandbox to the server and it reaches nothing
- * else; otherwise allow-all, since it must reach the server, and its programs keep to init's network (open, a list, or
+ * else; where its tools' list Render holds too, an allow-list of that list and the server's hosts (https alone, so a
+ * listed host's plain http is closed at Render though init's proxy would pass it); otherwise allow-all, since it must reach the server, and its programs keep to init's network (open, a list, or
  * none whose dial targets no Render list holds: a relay's address, plain http).
  */
 export function renderNetworkPolicy(req: Pick<MachineRequest, "egressOnly">): { type: "allow-all" } | { type: "allow-list"; rules: { domain: string }[] } {

@@ -563,6 +563,29 @@ test("egressOnly: under none a dial machine names where its root reaches out (th
 	assert.equal("egressOnly" in requestOf(open.fake), false);
 });
 
+test("a list the vendor holds too, on a dial machine: the vendor holds it to the list and the server's hosts; through the operator's attach relay, or to a server no host list holds, capabilities() says it can't and create refuses it in words, nothing made", async () => {
+	const requestOf = (fake) => fake.calls.find(([what]) => what === "create")[1];
+	const VENDOR_LIST = { allow: ["pypi.org", "github.com"], vendor: true };
+	const LISTS = { descriptor: NETWORK_DESCRIPTOR, facts: { egressLists: ["domains", "cidrs"] } };
+	const { fake, tokens, hub } = setup(LISTS);
+	const named = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, dial: { url: "https://agentrun.example.com/base", tokens, hub } });
+	assert.equal(named.capabilities().allow.vendor, true);
+	made(await create(named, { ...SPEC, network: VENDOR_LIST }));
+	assert.deepEqual(requestOf(fake).egressOnly, { domains: ["pypi.org", "github.com", "agentrun.example.com"] }, "the list, then the server's host its root dials");
+	assert.equal(requestOf(fake).egress, true);
+	for (const [options, providerOptions, why] of [
+		[LISTS, { attachEgress: "192.0.2.40:18443" }, "it dials this server through the operator's attach relay, an address no host list holds"],
+		[LISTS, {}, "it dials this server where no host list holds it: AGENTRUN_DAEMON_URL is not https or wss on port 443"],
+	]) {
+		const { fake: unheld, provider } = setup(options, providerOptions);
+		assert.equal(provider.capabilities().allow.vendor, undefined, why);
+		const refused = await create(provider, { ...SPEC, network: VENDOR_LIST });
+		assert.equal(refused.error?.code, "refused");
+		assert.equal(refused.error.message.includes(`Fakehost can't hold the machine itself to the list: ${why}`), true, refused.error.message);
+		assert.equal(unheld.calls.some(([what]) => what === "create"), false, "the vendor is never asked");
+	}
+});
+
 test("dialReachOf reads a boot env: a relay as its /32, https and wss hosts on 443 as names, anything else unlisted in words", () => {
 	assert.deepEqual(dialReachOf({ AGENTRUN_ATTACH_EGRESS: "192.0.2.40:18443", AGENTRUN_DAEMON_URL: "https://a.example.com/d" }), { cidrs: ["192.0.2.40/32"] });
 	assert.deepEqual(dialReachOf({ AGENTRUN_ATTACH_EGRESS: "relay.example:1" }), { unlisted: "its relay is no <IPv4>:<port>" });

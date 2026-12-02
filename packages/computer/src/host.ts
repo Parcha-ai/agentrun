@@ -198,7 +198,9 @@ export interface MachineRequest {
 	 * https URLs; `cidrs`, the relays, each a /32. A vendor with a native list (facts.egressLists) holds the machine to
 	 * it, so the machine's own network is as closed as its tools' are, never open for its root alone. `unlisted` instead
 	 * says why no vendor list holds a dial's targets (plain http, an IP address, a port but 443): the machine stays open
-	 * for its dial. An Archil computer is never unlisted: check() refuses one no list holds. Absent: no such machine.
+	 * for its dial. An Archil computer is never unlisted: check() refuses one no list holds. Also a machine whose tools'
+	 * list the vendor holds too (NetworkSpec's `vendor`): `domains`, that list and the dial's hosts, which the vendor's
+	 * host list holds the machine to as init's proxy holds its tools. Absent: neither, and egress is open at the vendor.
 	 */
 	egressOnly?: EgressReach;
 	/** facts.daemon "pid1" alone: the machine's main process (the entrypoint that waits for the daemon, then becomes init). */

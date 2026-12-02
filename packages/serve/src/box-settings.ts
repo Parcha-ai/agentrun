@@ -29,6 +29,11 @@ export const boxAllowSetIn = (env: NodeJS.ProcessEnv): boolean => (env[BOX_ALLOW
 /** The hosts a box reaches when the setting names none: the package registries pip and npm (and yarn) install from, and
  *  GitHub for a clone or an archive. */
 export const DEFAULT_BOX_ALLOW: readonly string[] = Object.freeze(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com", "github.com", "codeload.github.com"]);
+/** The hosts a run's sandbox and desktop reach under its launch's network "registries" (run-launch.ts RunNetwork): the
+ *  package registries pip and npm install from, and GitHub for a clone or an archive. Host names alone, since its
+ *  vendor's own network holds the machine to them too (computer-deps.ts networkOf). Fixed: an operator names the network,
+ *  never the list. */
+export const REGISTRY_HOSTS: readonly string[] = Object.freeze(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "github.com", "codeload.github.com"]);
 /** The most hosts the list may hold: Daytona's own limit on a sandbox's domain list. */
 export const MAX_BOX_ALLOW = 100;
 /** A host name, or `*.` and one: letters, digits and hyphens in dotted labels, the last one starting with a letter, so no
