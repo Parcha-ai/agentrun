@@ -114,6 +114,9 @@ export class ArchilDiskMissing extends Error {
  * was an answer (the SDK's ArchilS3Error and ArchilApiError do, and so does the ranged read here), or ArchilDiskMissing
  * when Archil has no such disk.
  */
+/** A part of a multipart upload, as the disk took it. */
+export type UploadedPart = { readonly partNumber: number; readonly etag: string };
+
 export interface ArchilDisk {
   readonly id: string;
   /** GET `key` with the Range header `range` ("bytes=a-b"): the bytes a to b (fewer at the object's end), with status
@@ -128,6 +131,15 @@ export interface ArchilDisk {
   createObject(key: string, body: Uint8Array): Promise<boolean>;
   /** At most 1 MiB. Resolves once the disk answered 200. */
   appendObject(key: string, body: Uint8Array): Promise<void>;
+  /** A multipart upload of `key` begun, by its id: nothing is at `key` from it until completeUpload. */
+  createUpload(key: string): Promise<string>;
+  /** Part `partNumber` (from 1) of upload `uploadId`: at least 5 MiB, but for the last part. */
+  uploadPart(key: string, uploadId: string, partNumber: number, body: Uint8Array): Promise<UploadedPart>;
+  /** The upload's parts made the object at `key`, replacing what was there. Not tried again: a complete that landed is
+   *  not there to complete again. */
+  completeUpload(key: string, uploadId: string, parts: readonly UploadedPart[]): Promise<void>;
+  /** The upload's parts dropped; one already gone is no failure. */
+  abortUpload(key: string, uploadId: string): Promise<void>;
   deleteObject(key: string): Promise<void>;
   /** The keys that were not deleted, with why. */
   deleteObjects(keys: readonly string[]): Promise<readonly { readonly key: string; readonly code?: string; readonly message?: string }[]>;
@@ -469,6 +481,23 @@ class SdkArchilDisk implements ArchilDisk {
 
   async appendObject(key: string, body: Uint8Array): Promise<void> {
     await this.#call(({ disk }) => disk.appendObject(key, body));
+  }
+
+  async createUpload(key: string): Promise<string> {
+    return (await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream"))).uploadId;
+  }
+
+  async uploadPart(key: string, uploadId: string, partNumber: number, body: Uint8Array): Promise<UploadedPart> {
+    const { etag } = await this.#call(({ disk }) => disk.multipart.uploadPart(key, uploadId, partNumber, body));
+    return { partNumber, etag };
+  }
+
+  async completeUpload(key: string, uploadId: string, parts: readonly UploadedPart[]): Promise<void> {
+    await this.#call(({ disk }) => disk.multipart.complete(key, uploadId, parts.map(({ partNumber, etag }) => ({ partNumber, etag }))));
+  }
+
+  async abortUpload(key: string, uploadId: string): Promise<void> {
+    await this.#call(({ disk }) => disk.multipart.abort(key, uploadId));
   }
 
   async deleteObject(key: string): Promise<void> {

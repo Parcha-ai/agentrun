@@ -51,7 +51,7 @@
 // through the file API as the runner keeps it, its files and `dir/` markers, and its modes and links in sync.json beside
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
-import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage } from "./archil-disk.js";
+import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
 import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, type ExecJob, MAX_EXEC_MS, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
@@ -67,6 +67,56 @@ import {
 
 /** The most bytes one append call takes. */
 export const APPEND_MAX = 1024 * 1024;
+/** The bytes of each part a synced folder's file is put in where it comes in pieces (syncStore putStream): S3's least
+ *  part is 5 MiB, and two of these are SYNC_WINDOW_BYTES, what a sync grants such a file. */
+const SYNC_PART_BYTES = 8 * 1024 * 1024;
+/** The most bytes of a synced folder's file one ranged read asks for (syncStore read). */
+const SYNC_READ_BYTES = 4 * 1024 * 1024;
+
+/** `chunks` cut into parts of `size` bytes (the last one shorter), each a buffer of its own, so what is held is one part
+ *  and the chunk it is cut from. */
+class Parts {
+  readonly #iterator: AsyncIterator<Uint8Array>;
+  readonly #size: number;
+  #carry: Uint8Array | undefined;
+  #ended = false;
+
+  constructor(chunks: AsyncIterable<Uint8Array>, size: number) {
+    this.#iterator = chunks[Symbol.asyncIterator]();
+    this.#size = size;
+  }
+
+  async #chunk(): Promise<Uint8Array | undefined> {
+    while (this.#carry === undefined || this.#carry.length === 0) {
+      if (this.#ended) return undefined;
+      const step = await this.#iterator.next();
+      if (step.done) this.#ended = true;
+      else this.#carry = step.value;
+    }
+    return this.#carry;
+  }
+
+  /** The next part, or undefined at the end. */
+  async next(): Promise<Uint8Array | undefined> {
+    let part: Buffer | undefined;
+    let filled = 0;
+    while (filled < this.#size) {
+      const chunk = await this.#chunk();
+      if (chunk === undefined) break;
+      part ??= Buffer.allocUnsafeSlow(this.#size);
+      const n = Math.min(chunk.length, this.#size - filled);
+      part.set(chunk.subarray(0, n), filled);
+      filled += n;
+      this.#carry = chunk.subarray(n);
+    }
+    return part?.subarray(0, filled);
+  }
+
+  /** Whether a part follows. */
+  async more(): Promise<boolean> {
+    return (await this.#chunk()) !== undefined;
+  }
+}
 /** How much longer than its deadline grep waits for the disk's answer before it stops waiting ("time"). */
 const GREP_CALL_GRACE_MS = 2_000;
 
@@ -899,6 +949,53 @@ class ArchilWorkspace implements Workspace {
     };
     return {
       put: (path, body) => wrote(path, "put", (key) => this.#disk.putObject(key, body)),
+      // A file in pieces, SYNC_PART_BYTES held at a time: one part alone is one put; more are a multipart upload, which
+      // puts nothing at the key until it completes, and is aborted where it does not. A try #put makes again (the folders
+      // above the key made after a 404) goes on from the part it stopped at. A failure of `chunks` (the computer's read)
+      // is thrown as it is, never sorted or logged as the disk's.
+      putStream: async (path, _size, chunks) => {
+        const parts = new Parts(chunks, SYNC_PART_BYTES);
+        let broke: { error: unknown } | undefined;
+        const source = async <T>(read: () => Promise<T>): Promise<T> => {
+          try {
+            return await read();
+          } catch (error) {
+            broke = { error };
+            throw error;
+          }
+        };
+        let key: string | undefined;
+        let uploadId: string | undefined;
+        const done: UploadedPart[] = [];
+        let pending: Uint8Array | undefined;
+        try {
+          const rel = relativeSegments(path).join("/");
+          const at = this.#key(rel);
+          key = at;
+          pending = await source(() => parts.next());
+          if (pending === undefined || !(await source(() => parts.more()))) {
+            const whole = pending ?? new Uint8Array(0);
+            await this.#put(at, () => this.#disk.putObject(at, whole));
+            return { ok: true, value: undefined };
+          }
+          await this.#put(at, async () => {
+            uploadId ??= await this.#disk.createUpload(at);
+            for (;;) {
+              pending ??= await source(() => parts.next());
+              if (pending === undefined) break;
+              done.push(await this.#disk.uploadPart(at, uploadId, done.length + 1, pending));
+              pending = undefined;
+            }
+            await this.#disk.completeUpload(at, uploadId, done);
+          });
+          uploadId = undefined;
+          return { ok: true, value: undefined };
+        } catch (error) {
+          if (key !== undefined && uploadId !== undefined) await this.#disk.abortUpload(key, uploadId).catch(() => undefined);
+          if (broke !== undefined) throw broke.error;
+          return refusedAs(this.#failed(error, path, "put"));
+        }
+      },
       mkdir: (path) => wrote(path, "mkdir", (key) => this.#disk.putObject(`${key}/`, new Uint8Array(0))),
       remove: (path, type) => wrote(path, "remove", (key) => this.#disk.deleteObject(type === "dir" ? `${key}/` : key)),
       meta: async (folder) => {
@@ -910,15 +1007,7 @@ class ArchilWorkspace implements Workspace {
         }
       },
       entries: () => this.#syncEntries(),
-      read: async (path, size) => {
-        if (size === 0) return new Uint8Array(0);
-        try {
-          const got = await this.#disk.getRange(this.#key(relativeSegments(path).join("/")), `bytes=0-${size - 1}`);
-          return got.status === 416 ? new Uint8Array(0) : got.body;
-        } catch (error) {
-          throw this.#failed(error, path, "read");
-        }
-      },
+      read: (path, size) => this.#syncRead(path, size),
       readMeta: async () => {
         let got: { readonly status: number; readonly body: Uint8Array };
         try {
@@ -930,6 +1019,23 @@ class ArchilWorkspace implements Workspace {
         return got.status === 416 ? undefined : folderMetaOf(got.body);
       },
     };
+  }
+
+  /** The first `size` bytes of file `path`, SYNC_READ_BYTES a ranged read, each range as it comes: fewer where the file
+   *  is shorter now. A read Archil fails throws in serve's words. */
+  async *#syncRead(path: string, size: number): AsyncGenerator<Uint8Array> {
+    const key = this.#key(relativeSegments(path).join("/"));
+    for (let at = 0; at < size; ) {
+      let got: { readonly status: number; readonly body: Uint8Array };
+      try {
+        got = await this.#disk.getRange(key, `bytes=${at}-${Math.min(size, at + SYNC_READ_BYTES) - 1}`);
+      } catch (error) {
+        throw this.#failed(error, path, "read");
+      }
+      if (got.status === 416 || got.body.length === 0) return;
+      at += got.body.length;
+      yield got.body;
+    }
   }
 
   /** Every file and directory under the root, each once, a directory before what is in it. A key the relative-path rule

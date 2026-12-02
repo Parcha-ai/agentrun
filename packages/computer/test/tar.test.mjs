@@ -1,14 +1,15 @@
 // The tar the synced folder and the files cases move through computerd (src/tar.ts): what it writes, the host's tar
 // reads (names and link targets past ustar's 100 bytes through pax); what the host's tar writes (ustar, pax and GNU long
 // names), it reads, one whole entry at a time however the bytes are chunked; a wrong checksum and an archive cut inside
-// an entry are refused in words.
+// an entry are refused in words. A file's body also moves piece by piece both ways (TarEntry.chunks, untarPieces), with
+// what it holds one piece, never the file.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { TarReader, tarOf, tarStream, untar, untarStream } from "../dist/index.js";
+import { TarReader, tarOf, tarStream, untar, untarPieces, untarStream } from "../dist/index.js";
 
 /** The latest mtime a ustar header holds: 11 octal digits of seconds. */
 const MAX_TAR_MTIME = 8 ** 11 - 1;
@@ -156,4 +157,102 @@ test("take is asked once for each entry's size, at its header, before its bytes 
 	// A header of 3 GiB is refused with only its header here.
 	assert.throws(() => reader.push(header("big.bin", (3 * 1024 ** 3).toString(8))), /^Error: the archive has an entry of 3221225472 bytes, more than may be read \("big\.bin"\)$/);
 	assert.deepEqual(asked, [2, 3 * 1024 ** 3]);
+});
+
+/** What untarPieces reads, each file's pieces joined: the shape untar gives. */
+async function piecedShape(chunks, options) {
+	const read = [];
+	for await (const entry of untarPieces(chunks, options)) {
+		if (entry.type !== "file") {
+			read.push(entry);
+			continue;
+		}
+		const parts = [];
+		for await (const piece of entry.chunks) parts.push(piece);
+		assert.equal(Buffer.concat(parts).length, entry.size, entry.name);
+		read.push({ name: entry.name, type: entry.type, mode: entry.mode, body: Buffer.concat(parts) });
+	}
+	return shapeOf(read);
+}
+
+test("untarPieces reads what tarStream writes, a file given as chunks the same as one given whole, and the host's tar's archives, at any chunking", async () => {
+	const pieced = ENTRIES.map((entry) =>
+		entry.type === "file"
+			? { ...entry, body: undefined, size: entry.body.length, chunks: (async function* () { for (let at = 0; at < entry.body.length; at += 333) yield entry.body.subarray(at, at + 333); })() }
+			: entry,
+	);
+	const parts = [];
+	for await (const chunk of tarStream(pieced)) parts.push(chunk);
+	const bytes = Buffer.concat(parts);
+	assert.deepEqual(shapeOf(untar(bytes)), shapeOf(ENTRIES), "a whole reader reads it");
+	for (const size of [1, 7, 511, 513, 4096, bytes.length]) {
+		async function* chunks() {
+			for (let at = 0; at < bytes.length; at += size) yield bytes.subarray(at, at + size);
+		}
+		assert.deepEqual(await piecedShape(chunks()), shapeOf(ENTRIES), `in chunks of ${size}`);
+	}
+	const tree = join(dir, "pieces");
+	mkdirSync(join(tree, ...LONG.split("/").slice(0, -1)), { recursive: true });
+	writeFileSync(join(tree, LONG), "long\n");
+	writeFileSync(join(tree, "big.bin"), BIG);
+	symlinkSync(TARGET, join(tree, "link"));
+	for (const format of ["pax", "gnu", "ustar"]) {
+		const archive = execFileSync("tar", ["--format", format, "-cf", "-", "-C", tree, ...(format === "ustar" ? ["big.bin"] : ["."])], { maxBuffer: 1 << 24 });
+		assert.deepEqual(await piecedShape([archive.subarray(0, 700), archive.subarray(700)]), shapeOf(untar(archive)), format);
+	}
+});
+
+test("untarPieces hands a body on as its bytes come, never joined; a body not read is passed over; take is asked at each header", async () => {
+	const bytes = tarOf(ENTRIES);
+	const sizes = [];
+	const seen = [];
+	for await (const entry of untarPieces([bytes.subarray(0, 1536), bytes.subarray(1536, 50_000), bytes.subarray(50_000)], { take: (n) => (sizes.push(n), true) })) {
+		if (entry.name !== "a/big.bin") {
+			seen.push(entry.name);
+			continue;
+		}
+		const pieces = [];
+		for await (const piece of entry.chunks) pieces.push(piece.length);
+		assert.ok(pieces.length > 1 && Math.max(...pieces) < BIG.length, `big.bin in pieces of ${pieces}`);
+	}
+	assert.deepEqual(seen, ["a/", "a/x.txt", LONG, "a/link", "a/empty"], "each other entry, its body not read");
+	assert.ok(sizes.includes(BIG.length));
+	await assert.rejects(async () => {
+		for await (const _ of untarPieces([bytes], { take: (n) => n < 1000 })) {
+		}
+	}, /more than may be read/);
+});
+
+test("untarPieces: a cut archive fails where its bytes end, even inside a body being read; a checksum that is wrong is refused in words", async () => {
+	const cut = tarOf(ENTRIES.slice(3, 4)).subarray(0, 4096);
+	await assert.rejects(async () => {
+		for await (const entry of untarPieces([cut])) for await (const _ of entry.chunks) {
+		}
+	}, /^Error: the archive ends inside a\/big\.bin$/);
+	await assert.rejects(async () => {
+		for await (const _ of untarPieces([cut])) {
+		}
+	}, /^Error: the archive ends inside a\/big\.bin$/);
+	const bad = tarOf(ENTRIES.slice(1, 2));
+	bad[0] ^= 1;
+	await assert.rejects(async () => {
+		for await (const _ of untarPieces([bad])) {
+		}
+	}, /checksum is not its bytes'/);
+	const none = [];
+	for await (const entry of untarPieces([])) none.push(entry);
+	assert.deepEqual(none, [], "no bytes, no entries");
+});
+
+test("a file given as chunks that end short of its size, or run past it, fails the archive in words before a wrong block is written", async () => {
+	const of = (size, ...bodies) => [{ name: "f", type: "file", mode: 0o644, size, chunks: (async function* () { yield* bodies.map((body) => Buffer.from(body)); })() }];
+	const written = async (entries) => {
+		const parts = [];
+		for await (const chunk of tarStream(entries)) parts.push(chunk);
+		return Buffer.concat(parts);
+	};
+	assert.deepEqual(shapeOf(untar(await written(of(5, "ab", "cde")))), [{ name: "f", type: "file", mode: 0o644, body: Buffer.from("abcde").toString("hex") }]);
+	await assert.rejects(written(of(5, "ab")), /^Error: f: its bytes ended at 2, short of the 5 its header gave$/);
+	await assert.rejects(written(of(2, "ab", "c")), /^Error: f: its bytes ran past the 2 its header gave$/);
+	await assert.rejects(written([{ name: "f", type: "file", mode: 0o644, chunks: [] }]), /^RangeError: f: size undefined is no count of bytes$/);
 });

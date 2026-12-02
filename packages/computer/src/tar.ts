@@ -1,12 +1,20 @@
 // Just enough tar to move a folder through computerd's tar.push and tar.pull without the host's tar, streaming both
 // ways: ustar out, with a pax header for a name or a link target past ustar's 100 bytes; ustar, pax and GNU long names
-// in, one entry at a time, each with its whole body, so what is held is one entry, never the archive.
+// in, one entry at a time, so what is held is one entry, never the archive. A file's body may also move in pieces, out
+// (TarEntry.chunks) and in (untarPieces), so what is held is one piece of it, never the file.
 
 export interface TarEntry {
 	name: string;
 	type: "file" | "dir" | "symlink" | "other";
 	mode: number;
 	body?: Uint8Array;
+	/**
+	 * A file's bytes as they come, in place of `body`: exactly `size` of them, or the archive fails where they end short
+	 * or run past it. untarPieces gives a file's body this way.
+	 */
+	chunks?: AsyncIterable<Uint8Array>;
+	/** How many bytes `chunks` gives. */
+	size?: number;
 	link?: string;
 	/**
 	 * The mtime its header carries, in whole seconds since the epoch, 0 to MAX_TAR_MTIME (ustar's 11 octal digits, 2242);
@@ -52,13 +60,12 @@ function record(key: string, value: string): string {
 	return `${length} ${key}=${value}\n`;
 }
 
-/** One entry's blocks: a pax header first where its name or link does not fit ustar's 100 bytes, then its own, its body and the padding. */
-export function tarEntry(entry: TarEntry): Buffer[] {
+/** An entry's blocks before its body: a pax header first where its name or link does not fit ustar's 100 bytes, then its own, for a body of `size` bytes. */
+function heads(entry: TarEntry, size: number): Buffer[] {
 	const { mtime } = entry;
 	if (mtime !== undefined && !(Number.isInteger(mtime) && mtime >= 0 && mtime <= MAX_TAR_MTIME)) {
 		throw new RangeError(`${entry.name}: mtime ${mtime} is no whole number of seconds from 0 to ${MAX_TAR_MTIME}, which a ustar header holds`);
 	}
-	const body = entry.type === "file" ? Buffer.from(entry.body ?? new Uint8Array()) : Buffer.alloc(0);
 	const link = entry.link ?? "";
 	const records = [...(Buffer.byteLength(entry.name) > 100 ? [record("path", entry.name)] : []), ...(Buffer.byteLength(link) > 100 ? [record("linkpath", link)] : [])].join("");
 	const blocks: Buffer[] = [];
@@ -66,8 +73,16 @@ export function tarEntry(entry: TarEntry): Buffer[] {
 		const pax = Buffer.from(records);
 		blocks.push(header("././@PaxHeader", "x", 0o644, pax.length, ""), pax, pad(pax.length));
 	}
-	blocks.push(header(entry.name, TYPE_FLAG[entry.type], entry.mode, body.length, link, entry.mtime), body, pad(body.length));
+	blocks.push(header(entry.name, TYPE_FLAG[entry.type], entry.mode, size, link, entry.mtime));
 	return blocks;
+}
+
+/** One entry's blocks: a pax header first where its name or link does not fit ustar's 100 bytes, then its own, its body and the padding. */
+export function tarEntry(entry: TarEntry): Buffer[] {
+	const given = entry.type === "file" ? entry.body : undefined;
+	// A view of the bytes given, not a copy: what is held is the entry's body once.
+	const body = given === undefined ? Buffer.alloc(0) : Buffer.from(given.buffer, given.byteOffset, given.byteLength);
+	return [...heads(entry, body.length), body, pad(body.length)];
 }
 
 /** A whole archive of these entries. */
@@ -75,9 +90,30 @@ export function tarOf(entries: readonly TarEntry[]): Buffer {
 	return Buffer.concat([...entries.flatMap(tarEntry), END]);
 }
 
-/** An archive of these entries as it is made: each entry's blocks as it comes, then the end. */
+/** A file entry whose bytes come as `chunks`: its header, each chunk as it comes, then the padding. Bytes that end short
+ *  of `size` or run past it fail it in words, before a block past the header's size is given. */
+async function* piecedEntry(entry: TarEntry, chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+	const size = entry.size ?? Number.NaN;
+	if (!sized(size)) throw new RangeError(`${entry.name}: size ${entry.size} is no count of bytes`);
+	yield* heads(entry, size);
+	let sent = 0;
+	for await (const chunk of chunks) {
+		if (chunk.length === 0) continue;
+		sent += chunk.length;
+		if (sent > size) throw new Error(`${entry.name}: its bytes ran past the ${size} its header gave`);
+		yield chunk;
+	}
+	if (sent < size) throw new Error(`${entry.name}: its bytes ended at ${sent}, short of the ${size} its header gave`);
+	const padding = pad(size);
+	if (padding.length > 0) yield padding;
+}
+
+/** An archive of these entries as it is made: each entry's blocks as it comes (a file given as chunks, piece by piece), then the end. */
 export async function* tarStream(entries: AsyncIterable<TarEntry> | Iterable<TarEntry>): AsyncGenerator<Uint8Array> {
-	for await (const entry of entries) yield* tarEntry(entry);
+	for await (const entry of entries) {
+		if (entry.type === "file" && entry.chunks !== undefined) yield* piecedEntry(entry, entry.chunks);
+		else yield* tarEntry(entry);
+	}
 	yield END;
 }
 
@@ -216,4 +252,162 @@ export async function* untarStream(chunks: AsyncIterable<Uint8Array>, options: {
 	const reader = new TarReader(options);
 	for await (const chunk of chunks) yield* reader.push(chunk);
 	reader.finish();
+}
+
+/** An archive's bytes as its chunks come, read a few at a time: a header joined, a body handed on piece by piece. */
+class ByteSource {
+	readonly #iterator: AsyncIterator<Uint8Array>;
+	#parts: Buffer[] = [];
+	#length = 0;
+	#done = false;
+
+	constructor(chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>) {
+		this.#iterator =
+			Symbol.asyncIterator in chunks
+				? chunks[Symbol.asyncIterator]()
+				: (async function* () {
+						yield* chunks;
+					})();
+	}
+
+	/** Whether n bytes are held, after reading chunks until they are or the source ends. */
+	async fill(n: number): Promise<boolean> {
+		while (this.#length < n && !this.#done) {
+			const step = await this.#iterator.next();
+			if (step.done) {
+				this.#done = true;
+				break;
+			}
+			const chunk = step.value;
+			if (chunk.length === 0) continue;
+			this.#parts.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+			this.#length += chunk.length;
+		}
+		return this.#length >= n;
+	}
+
+	/** The first n bytes held (fill(n) answered true), as a copy of their own. */
+	take(n: number): Buffer {
+		const taken = Buffer.alloc(n);
+		for (let at = 0; at < n; ) at += this.#copy(taken, at, n - at);
+		return taken;
+	}
+
+	#copy(into: Buffer, at: number, most: number): number {
+		const first = this.#parts[0] as Buffer;
+		const n = Math.min(most, first.length);
+		first.copy(into, at, 0, n);
+		this.#drop(n);
+		return n;
+	}
+
+	#drop(n: number): void {
+		const first = this.#parts[0] as Buffer;
+		if (n === first.length) this.#parts.shift();
+		else this.#parts[0] = first.subarray(n);
+		this.#length -= n;
+	}
+
+	/** At most `most` of the next bytes, as they came (a view, never joined), or undefined where the source ended. */
+	async piece(most: number): Promise<Buffer | undefined> {
+		if (this.#length === 0 && !(await this.fill(1))) return undefined;
+		const first = this.#parts[0] as Buffer;
+		const piece = first.subarray(0, Math.min(most, first.length));
+		this.#drop(piece.length);
+		return piece;
+	}
+
+	/** Whether n bytes were there to pass over. */
+	async skip(n: number): Promise<boolean> {
+		for (let left = n; left > 0; ) {
+			const piece = await this.piece(left);
+			if (piece === undefined) return false;
+			left -= piece.length;
+		}
+		return true;
+	}
+
+	/** The rest of the source read and dropped, so a pull runs to its end. */
+	async drain(): Promise<void> {
+		this.#parts = [];
+		this.#length = 0;
+		while (!this.#done) if ((await this.#iterator.next()).done) this.#done = true;
+	}
+
+	/** The source let go where it was not read to its end. */
+	async close(): Promise<void> {
+		if (this.#done) return;
+		this.#done = true;
+		await this.#iterator.return?.();
+	}
+}
+
+/**
+ * The entries of an archive as its chunks come, a file's body never held whole: each file entry has `size` and `chunks`,
+ * its bytes as they come, in place of `body`. Read a file's chunks before asking for the next entry; what is left of
+ * them then is passed over. Throws in words on an archive it cannot read, where TarReader would; `take` as TarReader's,
+ * asked for each entry's size at its header, before any of its bytes are read. Leaving the loop lets the source go.
+ */
+export async function* untarPieces(chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, options: { take?: (bytes: number) => boolean } = {}): AsyncGenerator<TarEntry> {
+	const { take } = options;
+	const source = new ByteSource(chunks);
+	let next: { path?: string; linkpath?: string; size?: number } = {};
+	try {
+		for (;;) {
+			// A short tail of no whole header, or none, is the end.
+			if (!(await source.fill(BLOCK))) return;
+			const head = source.take(BLOCK);
+			if (head.every((byte) => byte === 0)) {
+				await source.drain();
+				return;
+			}
+			let sum = 0;
+			for (let at = 0; at < BLOCK; at++) sum += at >= 148 && at < 156 ? 0x20 : (head[at] as number);
+			if (sum !== number(head, 148, 8)) throw new Error(`the archive has a header whose checksum is not its bytes' (${JSON.stringify(text(head, 0, 100))})`);
+			const flag = text(head, 156, 1) || "0";
+			const meta = flag === "x" || flag === "g" || flag === "L" || flag === "K";
+			const size = meta ? number(head, 124, 12) : (next.size ?? number(head, 124, 12));
+			if (!sized(size)) throw new Error(`the archive has a header whose size is no count of bytes (${JSON.stringify(text(head, 0, 100))})`);
+			if (take !== undefined && !take(size)) throw new Error(`the archive has an entry of ${size} bytes, more than may be read (${JSON.stringify(next.path ?? text(head, 0, 100))})`);
+			const padding = (BLOCK - (size % BLOCK)) % BLOCK;
+			const ends = () => new Error(`the archive ends inside ${next.path ?? text(head, 0, 100)}`);
+			if (meta) {
+				if (!(await source.fill(size + padding))) throw ends();
+				const body = source.take(size + padding).subarray(0, size);
+				if (flag === "x") {
+					const records = pax(body);
+					const paxSize = records.size === undefined ? next.size : /^\d+$/.test(records.size) ? Number(records.size) : Number.NaN;
+					if (paxSize !== undefined && !sized(paxSize)) throw new Error(`the archive has a pax size that is no count of bytes (${JSON.stringify(records.size)})`);
+					next = { path: records.path ?? next.path, linkpath: records.linkpath ?? next.linkpath, ...(paxSize === undefined ? {} : { size: paxSize }) };
+				} else if (flag === "L" || flag === "K") {
+					const value = body.toString("utf8").replace(/\0+$/, "");
+					next = flag === "L" ? { ...next, path: value } : { ...next, linkpath: value };
+				}
+				continue;
+			}
+			const prefix = text(head, 345, 155);
+			const name = next.path ?? (prefix ? `${prefix}/${text(head, 0, 100)}` : text(head, 0, 100));
+			const link = next.linkpath ?? text(head, 157, 100);
+			next = {};
+			const type = flag === "0" || flag === "7" ? "file" : flag === "5" ? "dir" : flag === "2" ? "symlink" : "other";
+			const mode = number(head, 100, 8) & 0o7777;
+			let left = size;
+			if (type === "file") {
+				const body = async function* (): AsyncGenerator<Uint8Array> {
+					while (left > 0) {
+						const piece = await source.piece(left);
+						if (piece === undefined) throw new Error(`the archive ends inside ${name}`);
+						left -= piece.length;
+						yield piece;
+					}
+				};
+				yield { name, type, mode, size, chunks: body() };
+			} else {
+				yield { name, type, mode, ...(type === "symlink" ? { link } : {}) };
+			}
+			if (!(await source.skip(left + padding))) throw new Error(`the archive ends inside ${name}`);
+		}
+	} finally {
+		await source.close();
+	}
 }

@@ -51,8 +51,8 @@ describe("the synced folder's delta against computerd in a user namespace", { sk
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	CASES.forEach(({ name, setup, run }, n) => {
-		it(name, async () => run(await folderOf(client, join(dir, "folders"), `case-${n}`, setup)));
+	CASES.forEach(({ name, setup, run, pieces }, n) => {
+		it(name, async () => run(await folderOf(client, join(dir, "folders"), `case-${n}`, setup, { pieces })));
 	});
 });
 
