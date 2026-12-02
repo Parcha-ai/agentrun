@@ -15,8 +15,8 @@
 // to be replaced. A claim its runner lost while the runner goes on is the other: it leaves such a computer running in
 // this process for LEFT_MS (`leave`, computer-left.ts), and the same runner's next claim of the run, under the same
 // incarnation, attaches it again the same way, with what runs on it; any other claim makes a new one, the left one
-// deleted as an earlier claim's. The claim that makes one says its kind (`made`), which the adapter loop records in the run's
-// journal. When a later claim's replaces an earlier claim's (`replaced`: one this claim let go of, or one the run's
+// deleted as an earlier claim's. The claim that makes one tells its kind (`onMade`), which the run's journal records.
+// When a later claim's replaces an earlier claim's (`replaced`: one this claim let go of, or one the run's
 // journal says an earlier claim made, hadComputer), the ready line says so (and that the kept one's time had passed,
 // `lapsed`), and the run's tools and model are told (run-tools.ts, the adapter loop's computer note). A kept one only
 // the runner that kept it can reach again (a Docker container, a machine that dials that runner: computer-kept.ts
@@ -31,6 +31,16 @@
 // mounted again (Mode 2: a new mount credential, the lost one's removed), said on the run's timeline, up to `recreates`
 // times a claim; the loss after that ends the run, code computer_unavailable. A provider error that is not a loss (a 5xx,
 // a timeout) starts nothing. A desktop, a phone, a paired computer and the agent's own are never started again so.
+//
+// A sandbox starts at the run's first tool call that uses it, not at the claim (lazyLaunch): a run whose model never
+// calls it rents none. Its first call made inside one of the run's tool calls makes it, as lostAware starts a new one
+// in place of a lost one (one start however many calls ask); its starting and ready lines land inside that call, its
+// folder is held in it then (a synced folder pushed in, an Archil mount minted), and a start that fails ends the run in
+// the words and code a claim's failed start has. A call outside a tool call (the run's end, an owner's computer channel)
+// starts nothing and answers that there is no computer yet. Until it is made, the run's end and a park let nothing go
+// and keep nothing. It starts at the claim, as every other kind does, where something needs it then: the run's hold or
+// a checkout (`startNow`), programs to check in it (computer.needs), the agent's own (persistent), a paired computer,
+// the server's own launch (--faux), or a computer an earlier claim kept at the park.
 //
 // A provider is made with its keys (the server's environment's, else the store's sealed keys, through the composer's
 // keyOf: computer-deps.ts), by the names the registry declares, through serve's own
@@ -67,7 +77,7 @@ import { type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterO
 import { bounded, deleteKept, dropKept, endKept, finishedKept, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, takeKept } from "./computer-kept.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
-import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type KindCapabilities, type KindRegistry, type LaunchedComputer, type ProviderEntry, providerKeys, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
+import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, registryHere, resolveComputer, runShellOf, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
@@ -223,11 +233,19 @@ export interface ComputerForClaimDeps {
    *  loss past `recreates` ends the run, whoever's call found it (the owner's computer channel too). Absent: the ledger
    *  of the tool call that found it (stopRun), and a loss found outside one stops nothing. */
   readonly stopRun?: (words: string) => Promise<void>;
-  /** Whether the run's journal says an earlier claim made the run a computer of its own (ClaimComputer.made, recorded by
-   *  the adapter loop: computer-journal.ts hadComputer): asked at a later claim that makes a fresh one, before anything
-   *  is rented, so a claim that finds no older computer of the run to let go (the earlier claim let its own go at its
+  /** Whether the run's journal says an earlier claim made the run a computer of its own (`onMade`, recorded by the
+   *  adapter loop: computer-journal.ts hadComputer): asked at a later claim that makes a fresh one, before anything
+   *  is rented (a sandbox made at the run's first call of it: at the claim), so a claim that finds no older computer of the run to let go (the earlier claim let its own go at its
    *  end: a server's stop, a park) still knows it replaces one. Absent: not asked. */
   readonly hadComputer?: () => Promise<boolean>;
+  /** Told the kind of a computer of the run's own once the claim has it (made, or taken back from a park or a lost claim):
+   *  the adapter loop records it in the run's journal (KINDS.computerMade), which is how a later claim knows the run had
+   *  one (hadComputer). For a sandbox made at the run's first call of it, that is then, inside that call, which waits for
+   *  it. Never told for the agent's own computer, a paired one, --faux's launch or a browser. Absent: not told. */
+  readonly onMade?: (kind: MadeKind) => Promise<void> | void;
+  /** The run needs its computer at the claim (a held run, whose owner calls it before the agent starts; a checkout made
+   *  through it): a sandbox is started then, never at its first call. */
+  readonly startNow?: true;
   /** Told when the claim attaches a computer an earlier claim kept at its park, whose run folder is mounted under that
    *  claim's Archil mount credential (Mode 2): the credential is this claim's to remove now (archil-claim.ts inherit),
    *  since this claim mints none. Absent: nothing was minted (Mode 1). */
@@ -265,12 +283,10 @@ export interface ClaimComputer {
   readonly hold?: RunHold;
   readonly held?: HeldComputer;
   /** The computer is a new one that replaced an earlier claim's (Replaced): nothing on that one comes with it. Absent: the
-   *  run's first, or the agent's own or a paired computer, which are the same computer at every claim. */
+   *  run's first, or the agent's own or a paired computer, which are the same computer at every claim. A sandbox made at
+   *  the run's first call of it says so where the run had one before (its journal says an earlier claim made one, or this
+   *  claim let an older claim's machine go): known at the claim, so the model is told before that call. */
   readonly replaced?: Replaced;
-  /** The claim made the run a computer of its own, of this kind: never the agent's own (a persistent setting), a paired
-   *  computer or --faux's launch, nor a browser (its sessions are the browser tool's). The adapter loop records it in the
-   *  run's journal, which is how a later claim knows the run had one (hadComputer). */
-  readonly made?: MadeKind;
   /** This claim started the computer (a vendor's launch, or --faux's), so nothing has run in it but what the claim runs:
    *  never one an earlier claim kept at its park and this claim took back, the agent's own (a persistent setting, even
    *  made new: every run of the agent shares it) or a paired computer. Only such a computer gets a checkout with the
@@ -285,7 +301,9 @@ export interface ClaimComputer {
    *  browser, or a computer --faux's launch made. */
   readonly reach?: Reach;
   /** The kind of computer a park of this claim keeps (`park`): a desktop, a phone or a sandbox the claim made through its
-   *  provider, or took back from an earlier claim's park. Absent: a park lets the computer go as the run's end does. */
+   *  provider, or took back from an earlier claim's park. A sandbox made at the run's first call of it is kept only once
+   *  made: before, its park keeps nothing (keepRow answers false). Absent: a park lets the computer go as the run's end
+   *  does. */
   readonly keeps?: KeptKind;
   /** Books the time of every computer this claim holds up to now on the run's ledger, its holds let go, its meter
    *  stopped (compute-cost.ts): run before the run's end or park is written (the spec's beforeRelease), so the end's
@@ -341,6 +359,9 @@ export type Replaced = { readonly kind: MadeKind; readonly folderKept: boolean; 
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
 /** The claim was lost (its live view's registration was fenced): the run's process holds it no more. */
 const claimLost = (words: string): Error => Object.assign(new Error(words), { code: "claim_lost" });
+/** What a call of a sandbox not made yet answers outside a tool call (the run's end, an owner's computer call): it starts
+ *  nothing (lostAware). */
+export const NO_COMPUTER_YET = "there is no computer yet: the run's sandbox starts at its first tool call that uses it";
 const noop = async (): Promise<void> => {};
 
 /** A claim's create request: the run and its claim epoch, so a retry of the claim's create finds the computer it made.
@@ -663,17 +684,18 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
  *  (releaseOlderClaims; none at a run's first claim; `releasedOlder`, whether it deleted one), then made with the run's
  *  labels (and the run's folder, when it mounts), connected (providerComputer); its release deletes it. Its interval
  *  (computer-intervals.ts) is opened under `entry` (the provider's registry id) once the create answers, of `kind`, and
- *  ended by each delete that answers ok. A create refused for capacity is said on `log` (createRefusal). */
+ *  ended by each delete that answers ok. A create refused for capacity is said on `log` (createRefusal). `olderGone`: the
+ *  claim released the older ones already (a sandbox made at the run's first call of it, lazyLaunch), so none are here. */
 async function providerLaunch(
   provider: ComputerProvider,
   claim: { readonly runId: string; readonly epoch: number },
   spec: ComputerSpec,
   signal: AbortSignal | undefined,
-  interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone },
+  interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true },
   log: (line: string) => void,
 ): Promise<ProviderComputer & { releasedOlder: boolean }> {
   const { writes, entry, keptGone } = interval;
-  const releasedOlder = (await releaseOlderClaims(provider, claim, signal, { entry, writes, ...(keptGone ? { keptGone } : {}) })).length > 0;
+  const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, ...(keptGone ? { keptGone } : {}) })).length > 0;
   // Its first stretch held under the run's cap at what the create asks for, before anything is made: refused, nothing is.
   const ahead = await interval.meter?.before(entry, figuresOf(spec));
   // The claim is the request: a retry of this launch under the same epoch gets the computer it made, never a second.
@@ -714,6 +736,11 @@ type Renewal = {
    *  was made with, under the same claim's labels. A synced folder is held in it through `own` of it (lostAware's
    *  ownOf). Its words, thrown, when it can't be had. */
   remake(times: number, own: (held: ProviderComputer) => ComputerClient): Promise<ProviderComputer>;
+  /** The claim's first sandbox, where the claim made none at its start (one made at the run's first call of it: the
+   *  claim's lazy launch), made as a start at the claim makes it, its folder held through `own` of it. Its words, thrown,
+   *  when it can't be had: the run ends in them (`stop`), as a start at the claim that fails ends it. Absent: lostAware
+   *  is handed the first one made. */
+  first?(own: (held: ProviderComputer) => ComputerClient): Promise<ProviderComputer>;
   /** Told once a new one is up, with its name: the run's Timeline row. */
   started(name: string): void;
   /** The run's end in `words`, once a lost sandbox is past the bound: the run's own stop (ComputerForClaimDeps.stopRun). */
@@ -745,8 +772,15 @@ type Renewal = {
  * A call outside a tool call (the run's end sweeping its scratch, the owner's computer channel) gets the loss's own
  * code and starts nothing. Every answer says the loss, and a new one's failed start, in serve's words
  * (provider-error-words.ts); the provider's own words go to the runner's log, once each (`renewal.said`).
+ *
+ * With no `first` (the claim's lazy launch), nothing is made yet, and the same rule makes the first one: the first call
+ * made inside one of the run's tool calls makes it (`renewal.first`, one at a time however many calls ask) and goes to
+ * it; a call outside one starts nothing and answers that there is no computer yet (NO_COMPUTER_YET). A first start that
+ * fails ends the run in its words (`renewal.stop`), as a start at the claim that fails does, and every later call answers
+ * them. Its release lets nothing go while nothing is made. Its `lazy` says whether it is made, and makes it as a call
+ * does (run-tools.ts LazySandbox). Until it is made it has no id, hello, groups or machine: nothing reads them before.
  */
-function lostAware(first: ProviderComputer, renewal: Renewal): ProviderComputer {
+function lostAware(first: ProviderComputer | undefined, renewal: Renewal): ProviderComputer {
   let current = first;
   /** Why the current one is lost, until a new one replaces it. */
   let lost: ComputerError | undefined;
@@ -758,6 +792,8 @@ function lostAware(first: ProviderComputer, renewal: Renewal): ProviderComputer 
   let spent: ComputerError | undefined;
   let renewing: Promise<ComputerError | undefined> | undefined;
   let released = false;
+  /** Why the first one could not be made, as its start threw it (its code with it): what `lazy.make` throws after. */
+  let startError: unknown;
   /** Whether `error`, answered by `held`, says its provider no longer has it. */
   const goneFrom = async (held: ProviderComputer, error: ComputerError): Promise<boolean> => {
     if (error.code === "not_found") return DELETED_SAID.test(error.message);
@@ -799,11 +835,29 @@ function lostAware(first: ProviderComputer, renewal: Renewal): ProviderComputer 
       held.client.close();
     },
   });
+  /** The first one, where the claim made none: made, or the run ended in why not. */
+  const begin = async (): Promise<ComputerError | undefined> => {
+    let fresh: ProviderComputer;
+    try {
+      fresh = await renewal.first!(ownOf);
+    } catch (error) {
+      startError = error;
+      spent = { code: "refused", message: error instanceof Error ? error.message : String(error) };
+      await renewal.stop(spent.message);
+      return spent;
+    }
+    if (released) {
+      await fresh.release().catch(() => undefined);
+      return { code: "refused", message: NO_COMPUTER_YET };
+    }
+    current = fresh;
+    return undefined;
+  };
   /** A new one in place of the lost one, or why the run has none now. */
-  const renew = async (why: ComputerError): Promise<ComputerError | undefined> => {
+  const renew = async (why: ComputerError, gone: ProviderComputer): Promise<ComputerError | undefined> => {
     // The lost one's resources go first: a vendor's delete of one it no longer has is done already.
     if (!letGo) {
-      await current.release().catch(() => undefined);
+      await gone.release().catch(() => undefined);
       letGo = true;
     }
     let fresh: ProviderComputer;
@@ -811,7 +865,7 @@ function lostAware(first: ProviderComputer, renewal: Renewal): ProviderComputer 
       fresh = await renewal.remake(made + 1, ownOf);
     } catch (error) {
       // Serve's own refusal (a folder over a cap, the run's spend cap) stands as it is; a provider's is said in serve's words.
-      return { code: "gone", message: `the computer ${current.ref.name} was lost, and a new one could not be started: ${isOwnWords(error) ? error.message : renewal.said(error, "lost-start")}` };
+      return { code: "gone", message: `the computer ${gone.ref.name} was lost, and a new one could not be started: ${isOwnWords(error) ? error.message : renewal.said(error, "lost-start")}` };
     }
     if (released) {
       await fresh.release().catch(() => undefined);
@@ -823,16 +877,23 @@ function lostAware(first: ProviderComputer, renewal: Renewal): ProviderComputer 
     renewal.started(fresh.ref.name);
     return undefined;
   };
+  /** The first one made, inside one of the run's tool calls, or why there is none: outside one, none yet. */
+  const firstMade = (): Promise<ComputerError | undefined> =>
+    renewal.may() ? (renewing ??= begin().finally(() => (renewing = undefined))) : Promise.resolve({ code: "refused", message: NO_COMPUTER_YET });
   const client: ComputerClient = {
     async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
       if (spent) return { ok: false, error: spent };
-      if (lost) {
-        if (!renewal.may()) return { ok: false, error: lost };
-        const why = lost;
-        const failed = await (renewing ??= renew(why).finally(() => (renewing = undefined)));
+      if (current === undefined) {
+        const failed = await firstMade();
         if (failed) return { ok: false, error: failed };
       }
-      const held = current;
+      if (lost) {
+        if (!renewal.may()) return { ok: false, error: lost };
+        const [why, gone] = [lost, current!];
+        const failed = await (renewing ??= renew(why, gone).finally(() => (renewing = undefined)));
+        if (failed) return { ok: false, error: failed };
+      }
+      const held = current!;
       const answered = await held.client.call(method, params, options);
       if (answered.ok || spent) return answered;
       // Another call found `held` lost, or replaced it, while this one was in flight on it (a command's stdout and stderr
@@ -847,30 +908,52 @@ function lostAware(first: ProviderComputer, renewal: Renewal): ProviderComputer 
       return { ok: false, error: await lose(held, answered.error) };
     },
     close() {
-      current.client.close();
+      current?.client.close();
     },
   };
+  // Read only once it is made: before, there is nothing to say (undefined).
   return {
     get id() {
-      return current.id;
+      return current?.id as string;
     },
     get ref() {
-      return current.ref;
+      return current?.ref as ProviderComputer["ref"];
     },
-    groups: first.groups,
-    machine: first.machine,
-    hello: first.hello,
+    get groups() {
+      return current?.groups as ProviderComputer["groups"];
+    },
+    get machine() {
+      return current?.machine as string;
+    },
+    get hello() {
+      return current?.hello as ProviderComputer["hello"];
+    },
     client,
     // The current one's own (ownOf): a synced folder's sync through it marks a loss it finds and starts nothing.
     get own() {
-      return ownOf(current);
+      return current ? ownOf(current) : client;
     },
-    readBack: (options) => current.readBack(options),
-    close: () => current.close(),
+    readBack: (options) => (current ? current.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } })),
+    close: async () => {
+      await current?.close();
+    },
     async release() {
       released = true;
-      await current.release();
+      await current?.release();
     },
+    ...(first === undefined
+      ? {
+          lazy: {
+            made: () => current !== undefined,
+            async make() {
+              const failed = spent ?? (current === undefined ? await firstMade() : undefined);
+              if (startError !== undefined) throw startError;
+              if (failed) throw ownWords(failed.message);
+              return current!.id;
+            },
+          },
+        }
+      : {}),
   };
 }
 
@@ -1091,7 +1174,7 @@ export async function computerForClaim(
   let madeBy: ProviderEntry | undefined;
   /** Set when the computer this claim made fresh replaced an earlier claim's. */
   let replaced: Replaced | undefined;
-  /** The kind of the computer this claim made the run fresh (ClaimComputer.made). */
+  /** The kind of the computer this claim made the run fresh, or took back (ComputerForClaimDeps.onMade). */
   let ownKind: MadeKind | undefined;
   /** The computer outlives the run: a paired one or the agent's own (ClaimComputer.outlives). */
   let outlives = false;
@@ -1263,6 +1346,76 @@ export async function computerForClaim(
     said: (error, site) => providerFailed(error, { provider: entry.label, kind: "sandbox", site }, { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] }).words,
     words: (error) => providerErrorWords(error, { provider: entry.label, kind: "sandbox" }).words,
   });
+  /** A start that failed, at the claim or at a lazy sandbox's first call: a computer made before it failed is the claim's
+   *  no more (its time booked up to now), the run's mount credential (Mode 2) is removed, and a create refused for
+   *  capacity is said on the run's timeline in the run's error's words. */
+  const startFailed = async (error: unknown): Promise<void> => {
+    await meter?.stopAll().catch(() => undefined);
+    await Promise.resolve(deps.revokeMount?.()).catch(() => undefined);
+    const capacity = capacityEndMessage((error as Error | null)?.message);
+    if (capacity !== undefined) deps.onComputerNote?.(capacity);
+  };
+  /**
+   * The claim's sandbox made at the run's first call of it (`lazy`, resolve-computer.ts LazyStart), not now: what the claim
+   * says of it is known here (where it reaches; that it replaces an earlier claim's, by the run's journal or a machine of
+   * an older claim this claim let go now, as the launch would), and nothing is made. The first call made inside one of the
+   * run's tool calls makes it (lostAware's never-made state, through `first`), as a start at the claim makes one: the
+   * run's folder made ready for it (`lazy.mount`), its spec read (its image prepared), the Timeline's starting line, the
+   * provider's launch (providerLaunch), its connected line, the folder held in it (`lazy.hold`), then the claim's own
+   * (its kind made, keepable at a park) and the run's journal told (ComputerForClaimDeps.onMade). A failure is the start's
+   * (`lazy.failure`'s words), and its cleanup the claim's (startFailed). A loss of it after that is any made sandbox's.
+   */
+  const lazyLaunch = async (entry: ProviderEntry, provider: ComputerProvider, { keys, configuration, gpu, signal, lazy }: { readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly gpu?: ComputerSpec["gpu"]; readonly signal?: AbortSignal; readonly lazy: LazyStart }): Promise<ProviderComputer> => {
+    reach = reachSpec(entry, provider, "sandbox", configuration);
+    // The journal is serve's own store: a read that fails is said in its words, never as the provider's.
+    const journalSays = launch.epoch > 1 && (await deps.hadComputer?.().catch((error: unknown) => {
+      throw asOwnWords(error instanceof Error ? error : new Error(String(error)));
+    })) === true;
+    // An older claim's machine (its runner lost, a crash) goes now, as the launch would let it go: never left running for
+    // a run that may make none.
+    const releasedOlder = (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes })).length > 0;
+    if (releasedOlder || journalSays) replaced = { kind: "sandbox", folderKept: deps.mode === 2 && lazy.folder !== undefined };
+    startedHere = true;
+    /** What it was made with: a new one in place of a lost one is made from it. */
+    let madeWith: ComputerSpec | undefined;
+    const renewal = renewalOf(provider, entry, keys, async () => madeWith!, lazy.folder);
+    const sandbox: ProviderComputer = lostAware(undefined, {
+      ...renewal,
+      async first(own) {
+        try {
+          const mount = await lazy.mount();
+          let fresh: ProviderComputer;
+          let spec: ComputerSpec;
+          try {
+            spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, gpu)), ...(mount ? { mount } : {}) };
+            deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
+            fresh = await providerLaunch(provider, launch, spec, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog);
+          } catch (error) {
+            throw await lazy.failure(error);
+          }
+          const { os, osVersion, arch } = fresh.hello;
+          deps.onConnected?.({ provider: entry.label, kind: "sandbox", hello: { os, ...(osVersion ? { osVersion } : {}), arch }, ...(replaced ? { replaced } : {}) });
+          try {
+            await lazy.hold(own(fresh));
+            await deps.onMade?.("sandbox");
+          } catch (error) {
+            await fresh.release().catch(() => undefined);
+            throw error;
+          }
+          madeWith = spec;
+          ownKind = "sandbox";
+          keepable = { provider, entry: entry.id, kind: "sandbox", computer: sandbox, pinned: pinnedHere(entry, configuration), epoch: launch.epoch, disk: undefined };
+          made = { id: fresh.id, machine: fresh.machine };
+          madeBy = entry;
+          return fresh;
+        } catch (error) {
+          await startFailed(error);
+          throw error;
+        }
+      },
+    });
+    return sandbox;
+  };
   /** The computer this runner's lost claim left (`back`, taken from computer-left.ts), attached and connected again as a
    *  park's kept one is (keptLaunch): metered again from its interval, its mount credential this claim's from here
    *  (inheritMount), started again when lost if a sandbox (lostAware), and kept at a later park. Never said to be new or
@@ -1421,7 +1574,7 @@ export async function computerForClaim(
         return undefined;
       }
     },
-    async launch(entry, { kind, keys, configuration, mount, gpu, persistent, signal }) {
+    async launch(entry, { kind, keys, configuration, mount, gpu, persistent, lazy, signal }) {
       const ownLaunch = deps.launch && (deps.launches?.(entry.id) ?? true) ? deps.launch : undefined;
       // An agent's own computer needs its agent and the store's record of it; the server's launch (--faux) keeps none.
       if (persistent && (ownLaunch || launch.agentId === undefined || store.settings === undefined)) throw ownWords("this run can't keep its agent's own computer here: start it again with persistent off");
@@ -1443,6 +1596,7 @@ export async function computerForClaim(
       // A paired computer's refusals are serve's own (the attach hub's and computerd's, on the person's own machine, in
       // words that name the fix): no vendor's text, so they pass as they are.
       const saying = <T>(step: Promise<T>): Promise<T> => (pairedRow ? step.catch((error: unknown) => { throw asOwnWords(error instanceof Error ? error : new Error(String(error))); }) : step);
+      if (lazy && kind === "sandbox" && !pairedRow && !persistent) return lazyLaunch(entry, provider, { keys, configuration, gpu, signal, lazy });
       const spec: ComputerSpec = { ...(await saying(specOf(entry, provider, kind, configuration, signal, gpu))), ...(mount ? { mount } : {}) };
       // A paired computer is a person's own, its network theirs: the spec's network says nothing of it.
       reach = !pairedRow && kind !== "browser" ? reachOf(spec.network) : undefined;
@@ -1573,18 +1727,19 @@ export async function computerForClaim(
   // The run's mount credential (Mode 2), minted when the mount was made: removed with the computer, or at once when the
   // start fails after it was minted.
   const revoke = async (): Promise<void> => { await deps.revokeMount?.(); };
+  // A sandbox starts at the run's first call of it (lazyLaunch), unless something needs it now: the run's hold or a
+  // checkout (startNow), programs to check in it (needs), the agent's own kept between runs (persistent), a paired
+  // computer, the server's own launch (--faux), or a computer an earlier claim kept at the park (taken back, or let go
+  // by this claim's launch). Any other kind starts now (a browser makes nothing until its tool opens a session).
+  const provider = resolved.provider;
+  const lazy = resolved.kind === "sandbox" && provider !== null && !deps.startNow && !needs?.length && setting?.persistent !== true && kept === undefined && !paired.some((row) => row.id === provider) && !(deps.launch && (deps.launches?.(provider) ?? true));
   let started: Awaited<ReturnType<typeof resolved.start>>;
   try {
     // The mount check carries the claim's epoch (a disk read-back under another epoch is refused) unless it names one.
     const disk = diskOf();
-    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(deps.signal ? { signal: deps.signal } : {}) });
+    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.signal ? { signal: deps.signal } : {}) });
   } catch (error) {
-    // A computer made before the start failed is the claim's no more: its time booked up to now.
-    await meter?.stopAll().catch(() => undefined);
-    await revoke().catch(() => undefined);
-    // A create refused for capacity is said on the run's timeline in the run's error's words.
-    const capacity = capacityEndMessage((error as Error | null)?.message);
-    if (capacity !== undefined) deps.onComputerNote?.(capacity);
+    await startFailed(error);
     throw error;
   }
   const computer = started.computer;
@@ -1663,8 +1818,9 @@ export async function computerForClaim(
       }
     })());
   // A park keeps the desktop, phone or sandbox this claim made or took back, while the claim still holds it (park(): one its
-  // release already let go is not).
-  const keeps = computer && keepable && store.settings ? keepable : undefined;
+  // release already let go is not). A sandbox made at the run's first call of it is keepable once made: before, a park
+  // keeps nothing, and the run's next claim starts its sandbox at its first call again.
+  const keepsNow = () => (computer && keepable && store.settings ? keepable : undefined);
   const settings = store.settings;
   /** The park's row written, once: a synced folder's delta landed first (an Archil mount's modes and links recorded; one
    *  that does not land keeps nothing), then the keep's end stamped on the store's clock (the one the claim rule's pin,
@@ -1676,6 +1832,7 @@ export async function computerForClaim(
    *  may not write over, or a claim fenced: undefined, and the park keeps nothing. */
   const keepRow = (): Promise<{ readonly row: Kept; readonly stamped: number } | undefined> =>
     (keeping ??= (async () => {
+      const keeps = keepsNow();
       if (!keeps || !settings || released) return undefined;
       if (started.sync && !(await started.sync()).ok) return undefined;
       try {
@@ -1690,16 +1847,18 @@ export async function computerForClaim(
         return undefined;
       }
     })());
+  // The run's journal told of the computer this claim made or took back (a lazy sandbox's, once made).
+  if (ownKind) await deps.onMade?.(ownKind);
+  const keepsKind = keepsNow()?.kind ?? (lazy && computer && store.settings ? "sandbox" : undefined);
   return {
     ...(runComputer ? { computer: runComputer } : {}),
     ...(hold ? { hold } : {}),
     ...(held ? { held } : {}),
     ...(replaced ? { replaced } : {}),
-    ...(ownKind ? { made: ownKind } : {}),
     ...(startedHere ? { fresh: true as const } : {}),
     ...(outlives ? { outlives: true as const } : {}),
     ...(reach && runComputer && runComputer.kind !== "browser" ? { reach } : {}),
-    ...(keeps ? { keeps: keeps.kind } : {}),
+    ...(keepsKind ? { keeps: keepsKind } : {}),
     ...(meter ? { settle: () => meter.stopAll() } : {}),
     release,
     async syncProject(signal) {
@@ -1725,6 +1884,7 @@ export async function computerForClaim(
     },
     async leave(): Promise<boolean> {
       const holder = launch.holder;
+      const keeps = keepsNow();
       if (!keeps || !holder || released) {
         await release();
         return false;
@@ -1759,6 +1919,7 @@ export async function computerForClaim(
       // delta that did not land, no clock read, a row this park may not write over): nothing to find it by, so it goes as
       // at the run's end.
       const kept = await keepRow();
+      const keeps = keepsNow();
       if (!kept || !keeps || !settings || released) {
         await release();
         return false;

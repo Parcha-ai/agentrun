@@ -94,7 +94,7 @@ import { settingOfDefinition } from "../computer-setting.js";
 import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import type { RunComputer } from "../workspace/run-tools.js";
 import { computerTurnedOff, hadComputer, recordComputerOff, type RunComputerHold } from "./computer-journal.js";
-import type { KeptKind, MadeKind, Replaced } from "../workspace/computer-for-claim.js";
+import type { KeptKind, Replaced } from "../workspace/computer-for-claim.js";
 import type { ShellPlace } from "../workspace/resolve-computer.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { type HeldRedact, holdClaimed, mustHold, type Redact, runnerSecrets } from "./redact.js";
@@ -139,8 +139,6 @@ export interface ClaimComputer {
   readonly held?: RunComputerHold;
   /** It replaced an earlier claim's computer (computer-for-claim.ts Replaced). */
   readonly replaced?: Replaced;
-  /** The claim made it the run's own, of this kind (computer-for-claim.ts ClaimComputer.made). */
-  readonly made?: MadeKind;
   /** The kind of computer a park of the run keeps (computer-for-claim.ts ClaimComputer.keeps). */
   readonly keeps?: KeptKind;
   release(): Promise<void>;
@@ -755,8 +753,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
     // computer a park kept, attached again, brings its mount credential with it (inheritMount): none is minted. A park's
     // row names the disk that credential is on (mountDisk), asked only at the park: a run's own process hands its claim to
     // its runner, whose computerForClaim asks its own Archil claim. A recording of its screen (computer.record) goes in
-    // the run's recordings folder, beside its folder, said on its timeline.
-    { ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    // the run's recordings folder, beside its folder, said on its timeline. A sandbox starts at the run's first call of it,
+    // unless the run's hold or its checkout (where Archil has no serverless exec) needs it at the claim (startNow); its
+    // making is recorded in the run's journal (onMade).
+    { ...deps.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(claimSignal ? { signal: claimSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
   );
 
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
@@ -765,7 +765,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // and the agent's hand-over (computer_request_handoff) asks the person through it.
   holds.hold({ computer });
   leaves = computer.keeps !== undefined;
-  const loopComputer = loopComputerOf(computer.computer, computer.held, computer.made);
+  const loopComputer = loopComputerOf(computer.computer, computer.held);
   const heldComputer = heldSpecOf(launch, loopComputer);
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
   const bashPolicy = bashPolicyOf(body.toolSettings);

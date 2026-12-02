@@ -97,7 +97,8 @@ export const KINDS = {
    *  name). Written once per claim, on the root; the newest is what the run was given. Neither a call nor a message. */
   learningLaid: "agentrun.learning.laid",
   /** The claim made the run a computer of its own (`computer`: its kind, desktop, sandbox or phone; computer-for-claim.ts
-   *  ClaimComputer.made): written on the root at the claim's first pass. A later claim's computer is a new one, and this
+   *  ComputerForClaimDeps.onMade): written on the root once per claim (adapter-loop.ts AdapterRun.computerMade), at the
+   *  claim, or when a sandbox made at the run's first call of it is made. A later claim's computer is a new one, and this
    *  entry is how that claim knows the run had one when nothing of the earlier claim's is left to let go (a server's
    *  stop, a park): computer-journal.ts hadComputer. Neither a call nor a message, and never on the Timeline. */
   computerMade: "agentrun.computer.made",

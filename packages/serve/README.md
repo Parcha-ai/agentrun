@@ -810,8 +810,8 @@ replaced `places.default`, and took `null` at place/5).
 
 With docker on (by default, when `AGENTRUN_BOXES` is not set; or listed in it) and a Docker daemon this server's user
 may use, a run whose place is
-`{"mode": "sandbox", "box": "docker"}` gets one container, made when a runner takes the run, before its first model
-request, whatever tools it calls. Those four tools are pi's own, on every harness. `bash` runs in the container. `read`, `write` and `edit`
+`{"mode": "sandbox", "box": "docker"}` gets one container, made at the run's first tool call that uses it (`bash`, a
+file tool, a background program), after its first model request; a run that calls none of them makes none. Those four tools are pi's own, on every harness. `bash` runs in the container. `read`, `write` and `edit`
 run on this server, on the `work/` the container binds, because a `docker exec` costs half a second or more per call:
 they follow no link anywhere on the way (one pointing inside `work/` included), take only a regular file with one hard
 link, and write through a temporary file renamed over the old one, keeping its mode (a new file is `0644`). A refusal
@@ -5854,10 +5854,11 @@ a resource set to `0` is $0 (its time booked at $0, its line `estimate` with `us
 is unpriced.
 
 - **Priced:** the run's ledger holds the computer's time under the run's `max_cost_usd`, one stretch of 5 minutes ahead,
-  as a browser's time is held. A claim's computer is made while the run is set up, before its cap can judge anything:
+  as a browser's time is held. A computer the claim makes while the run is set up (a desktop or a phone, and a sandbox
+  something needs then) is made before its cap can judge anything:
   its first stretch is held as soon as the cap can, so the run's first model request is judged beside it, and a cap
-  with no room parks the run there for a raise. A computer made later in the run (a new sandbox in place of a lost one)
-  has one stretch at what its create asks for held first, and a cap with no room for it makes nothing: the run fails in
+  with no room parks the run there for a raise. A computer made later in the run (a sandbox, made at the run's first
+  tool call that uses it, and a new sandbox in place of a lost one) has one stretch at what its create asks for held first, and a cap with no room for it makes nothing: the run fails in
   the cap's words. Each stretch the computer ran is booked (its provider is owed it, so it is never refused) and the
   next one held, the booked stretch's hold given back first so the cap never counts a stretch twice; a cap with no room
   for the next pauses the run, as a paid tool call's refusal does, and a raise lets it go on. Before the run's end or park is written, the time since is booked and the hold let go, so the end's `cost.usd`

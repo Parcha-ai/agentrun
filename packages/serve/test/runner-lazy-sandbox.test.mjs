@@ -1,0 +1,205 @@
+// A run's sandbox starts at the run's first tool call that uses it, not when the runner claims the run
+// (computer-for-claim.ts lazyLaunch): a run whose model answers without a tool, or uses only web_search and web_fetch,
+// rents no sandbox; the first call that needs one (bash here) starts it inside that call, the Timeline's starting and
+// ready rows between the call's tool_use and its tool_result, after the model's first request. A CLI harness (codex, on
+// run-adapters' faux harness) starts its own process before any sandbox is made. Through the runner, its store and the
+// spec builders the harnesses really use (adapter-run-spec.ts, cli-run-spec.ts); the sandbox is a loopback stand-in for
+// Docker's over the run's folder, and the model a script.
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { fauxTable } from "./fixtures/faux-table.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
+const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
+const { computerForClaim } = await import("../dist/workspace/index.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+
+const RUN = "run-1";
+const SEAL_KEY = Buffer.alloc(32, 7);
+const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
+after(closeOpenSessions);
+
+const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
+
+const until = async (done, what, ms = 60_000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await done();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+};
+
+/** Docker's stand-in: each sandbox made over the run's folder it binds. Each create's request id is kept in `requests`,
+ *  and "create" in the shared `order` beside the model's requests; `atCreate()`, when set, is read at each create. */
+function sandboxes(order) {
+  const held = new Map();
+  const docker = { made: [], requests: [], released: [], atCreate: undefined, seenAtCreate: [] };
+  docker.provider = {
+    id: "fake",
+    version: "0",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    check: () => [],
+    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+    list: async () => ({ ok: true, value: [] }),
+    async create(spec, context) {
+      order.push("create");
+      docker.requests.push(context.requestId);
+      if (docker.atCreate) docker.seenAtCreate.push(docker.atCreate());
+      const ref = { id: `c${docker.made.length + 1}`, name: `c${docker.made.length + 1}` };
+      docker.made.push(ref.id);
+      held.set(ref.id, fakeComputer(spec.mount.path));
+      return { ok: true, value: ref };
+    },
+    async connect(ref) {
+      const one = held.get(ref.id);
+      return { ok: true, value: { client: { call: (method, params, options) => one.client.call(method, params, options), close() {} }, hello: HELLO, close: async () => {} } };
+    },
+    async attach(ref) {
+      const one = held.get(ref.id);
+      if (!one) return { ok: false, error: { code: "not_found", message: `no fake computer has the id ${ref.id}` } };
+      const read = await one.readBack();
+      return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
+    },
+    async release(ref) {
+      docker.released.push(ref.id);
+      held.delete(ref.id);
+      return { ok: true, value: undefined };
+    },
+  };
+  return docker;
+}
+
+/** A store on a new data directory with an agent of `body` (its computer a Docker sandbox) and run-1 launched with
+ *  `launch`, and the stand-in provider. */
+async function opened(t, body, launch) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-lazy-sandbox-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "docker" }, ...body } });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  await server.flush?.();
+  const order = [];
+  const docker = sandboxes(order);
+  const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf } };
+  const ends = [];
+  const onEvent = (event) => event.type === "released" && ends.push(event.end);
+  const settled = () => until(async () => {
+    const now = await server.runs.get(RUN);
+    return ["ended", "failed"].includes(now.state) && now.runner === null && ["ended", "failed"].includes(ends.at(-1)) && now;
+  }, "the run is released");
+  const timeline = () => runTimeline(server, RUN, ctx);
+  const served = () => viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+  return { dir, server, store, runners, order, docker, computerDeps, onEvent, settled, timeline, served };
+}
+
+const PI = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
+
+/** A pi run of an agent with `tools` on the scripted model `script`, to its rest. `extra`: more of the spec deps. */
+async function piRun(t, tools, script, extra = {}) {
+  const run = await opened(t, { tools }, PI);
+  const requests = [];
+  const origin = scriptedOrigin(script, requests);
+  const fetch = (url, init) => (run.order.push("request"), origin(url, init));
+  const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
+  const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps: run.computerDeps, ...extra };
+  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
+  const row = await run.settled();
+  return { ...run, row, requests, rows: await run.timeline() };
+}
+
+const STARTING = /^Starting a sandbox/;
+const READY = /^The sandbox is ready/;
+const said = (rows) => JSON.stringify(rows.map((row) => [row.kind, row.summary]));
+
+test("a run whose model answers without a tool rents no sandbox: nothing made, nothing said of one, nothing let go, and the run completes", { timeout: 120_000 }, async (t) => {
+  const run = await piRun(t, ["read", "write", "bash"], [{ say: "done" }]);
+  assert.equal(run.row.state, "ended", said(run.rows));
+  assert.deepEqual(run.docker.requests, [], "no create");
+  assert.deepEqual(run.docker.released, [], "nothing to let go");
+  assert.equal(run.rows.filter((row) => STARTING.test(row.summary ?? "") || READY.test(row.summary ?? "")).length, 0, `no starting or ready row: ${said(run.rows)}`);
+  assert.equal((await run.served()).error, null);
+});
+
+test("a run whose model uses only web_search and web_fetch rents no sandbox", { timeout: 120_000 }, async (t) => {
+  const web = { search: { answers: [], default: { results: [{ title: "A page", url: "https://example.test/a", snippet: "the answer" }] } }, fetch: { answers: [], default: { status: 200, title: "A page", text: "the answer is here" } } };
+  const script = [{ call: "web_search", args: { objective: "the answer" } },{ call: "web_fetch", args: { url: "https://example.test/a" } }, { say: "done" }];
+  const run = await piRun(t, ["web_search", "web_fetch", "read", "bash"], script, { evalFakes: () => ({ web }) });
+  assert.equal(run.row.state, "ended", said(run.rows));
+  const results = (run.requests.at(-1)?.messages ?? []).flatMap((message) => (Array.isArray(message.content) ? message.content : [])).filter((block) => block.type === "tool_result");
+  assert.equal(results.length, 2, "both web calls answered");
+  assert.ok(results.every((block) => block.is_error !== true), JSON.stringify(results));
+  assert.deepEqual(run.docker.requests, [], "no create");
+  assert.equal(run.rows.filter((row) => STARTING.test(row.summary ?? "")).length, 0, said(run.rows));
+});
+
+test("the first bash call starts the sandbox, once, after the model's first request: its starting and ready rows between the call's tool_use and its tool_result", { timeout: 120_000 }, async (t) => {
+  const run = await piRun(t, ["read", "write", "bash"], [{ call: "bash", args: { command: "echo first" } }, { call: "bash", args: { command: "echo second" } }, { say: "done" }]);
+  assert.equal(run.row.state, "ended", said(run.rows));
+  assert.deepEqual(run.docker.requests, [`${RUN}#1`], "one create, the claim's own request");
+  assert.deepEqual(run.order.slice(0, 2), ["request", "create"], `the model's first request before the create: ${JSON.stringify(run.order)}`);
+  const kinds = run.rows.map((row) => (STARTING.test(row.summary ?? "") ? "starting" : READY.test(row.summary ?? "") ? "ready" : row.kind));
+  const use = kinds.indexOf("tool_use");
+  const result = kinds.indexOf("tool_result");
+  assert.ok(use >= 0 && result > use, said(run.rows));
+  assert.deepEqual(kinds.slice(use + 1, result).filter((kind) => kind === "starting" || kind === "ready"), ["starting", "ready"], `the rows inside the first call: ${said(run.rows)}`);
+  assert.equal(kinds.filter((kind) => kind === "starting").length, 1, "said once");
+  const results = (run.requests.at(-1)?.messages ?? []).flatMap((message) => (Array.isArray(message.content) ? message.content : [])).filter((block) => block.type === "tool_result");
+  assert.deepEqual(results.map((block) => block.is_error === true), [false, false], `both calls ran, the second on the same sandbox: ${JSON.stringify(results)}`);
+  assert.deepEqual(run.docker.released, ["c1"], "let go at the run's end");
+  assert.equal((await run.served()).error, null);
+});
+
+/** Codex's launch on the faux harness's gateway (as runner-browser-computer.test.mjs runs it). */
+const fake = (name) => `not-a-secret-${name}`;
+const CODEX = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } };
+
+test("codex: its process starts before any sandbox is made, and its first tool call that uses the sandbox starts it", { timeout: 120_000 }, async (t) => {
+  const gw = await startFauxGateway();
+  t.after(() => gw.close());
+  const run = await opened(t, { harness: "codex", instructions: "Comment, then write.", tools: ["read", "write"] }, CODEX);
+  const handed = join(run.dir, "handed.jsonl");
+  const prior = process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED;
+  process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = handed;
+  t.after(() => (prior === undefined ? delete process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED : (process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = prior)));
+  /** The faux harness's opens filed so far: its process built with its options (faux-harness.mjs opened). */
+  const opens = () => (existsSync(handed) ? readFileSync(handed, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.harness).length : 0);
+  run.docker.atCreate = opens;
+  const env = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: fake("gateway"), AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", AGENTRUN_TEST_FAUX_HARNESS_OPENED: handed };
+  const deps = { env, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim, computerDeps: run.computerDeps };
+  run.runners.push(startRunner({
+    store: run.store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, onEvent: run.onEvent,
+    createLoop: createDispatchLoop({ launchOf: (runId) => run.store.runs.launch(runId), resolve: (id, given) => (id === "codex" ? createAdapterLoop((claim, run_) => cliRunSpecFromLaunch(given, run_, deps, claim)) : undefined) }),
+  }));
+  const row = await run.settled();
+  const rows = await run.timeline();
+  assert.equal(row.state, "ended", said(rows));
+  assert.deepEqual(run.docker.requests, [`${RUN}#1`], "one create");
+  assert.ok(run.docker.seenAtCreate[0] >= 1, `codex's process was started before the create: ${JSON.stringify(run.docker.seenAtCreate)}`);
+  assert.equal(rows.filter((one) => STARTING.test(one.summary ?? "")).length, 1, said(rows));
+  assert.deepEqual(run.docker.released, ["c1"]);
+});
