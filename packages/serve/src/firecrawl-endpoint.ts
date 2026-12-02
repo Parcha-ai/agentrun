@@ -16,7 +16,7 @@ export function firecrawlBaseOf(env: NodeJS.ProcessEnv): string {
   if (!given) return FIRECRAWL_API_URL;
   const url = URL.canParse(given) ? new URL(given) : undefined;
   const refuse = (why: string): never => {
-    throw new Error(`${FIRECRAWL_API_URL_ENV} ${why}: it is the base keyed Firecrawl's requests go to, with the run's Firecrawl key, such as https://firecrawl.example.com or http://127.0.0.1:4001/web/firecrawl`);
+    throw new Error(`${FIRECRAWL_API_URL_ENV} ${why}: it is the base keyed Firecrawl's requests go to, with the run's Firecrawl key, such as https://firecrawl.example.com, or plain http to a port of this machine's loopback`);
   };
   if (!url) return refuse("is not a URL");
   if (url.username || url.password) return refuse("holds a user name or password");
