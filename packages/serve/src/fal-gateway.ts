@@ -261,7 +261,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     const stepped = await paidStep(
       ledger.paid,
       ledger.call,
-      { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, the model gateway's price for its route`, by: "fal", tool: FAL_TOOL, onModelKey: true },
+      { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, the model gateway's price for its route`, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
       () => ask(deps, key, "POST", `${deps.base}${FAL_QUEUE_PATH}/${model}`, input),
       // Taken: its price, as the gateway charges the key. Refused (a 4xx: the gateway's budget or route check, or fal's own
       // check of the input): nothing, as the gateway charges a refused pass-through nothing. A 408 or a 5xx, or an answer
