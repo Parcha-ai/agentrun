@@ -312,3 +312,37 @@ test("a computer made while the run's spec is still built is never refused by th
   await new Promise((resolve) => setTimeout(resolve, 10));
   await assert.rejects(meter.before("daytona", FIGURES), ComputeRefused, "once the cap judges, a computer with no room is refused before it is made");
 });
+
+test("the runner's check: an approval its call gave back (known not to have run) is spent again by the call's next go, and only once", async () => {
+  const shown = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
+  const store = storeWith({ commands: [approve("c1", shown)], asks: [shown] });
+  const gate = gateOf(store);
+  const call = { catalog: "mcp:acme/send", args: shown.args, callId: "c1" };
+  const first = await gate(call);
+  assert.equal(await first.spend(), undefined, "spent as it left");
+  await first.release();
+  const again = await gate(call);
+  assert.equal(await again.spend(), undefined, "given back, so the retry goes");
+  assert.match(await (await gate(call)).spend(), /approved for one call, which has run/);
+});
+
+test("a usage-priced monid call whose estimate monid read refused unrun, then refused for room, gives back what its sending spent; monid ran nothing", async () => {
+  const { monidCaller } = await import("../dist/runner/monid-run.js");
+  const { bookedIn } = await import("../dist/paid-calls.js");
+  const { FAUX_ENV } = await import("../dist/model.js");
+  const { FAUX_MONID_ENV } = await import("../dist/monid.js");
+  const { calls, KEY } = await import("./fixtures/faux-monid.mjs");
+  const SEARCH = "monid:faux/person/search";
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname, MONID_API_KEY: KEY };
+  const call = monidCaller({ [SEARCH]: { description: "faux search.", input: { type: "object" }, usd: null } }, env, "run-own", () => true);
+  // The run's ledger: the estimate's $0 read is held and settled; the call at its estimate is refused for room.
+  const room = Object.assign(new Error("spend_cap_reached: Not sent: no room."), { code: "spend_cap_reached", forGood: false });
+  const paid = { admit: async (request) => { if (request.holdUsd > 0) throw room; return {}; }, settle: async () => null };
+  const told = [];
+  const searches = () => calls.filter((one) => one.body?.endpoint === "/person/search");
+  const before = searches().length;
+  const answer = await bookedIn({ call: "s1", paid }, () => call(SEARCH, { body: { query: "Ada" } }, { callId: "s1", signal: new AbortController().signal, sending: async () => (told.push("sending"), undefined), unsent: async () => void told.push("unsent") }));
+  assert.match(String(answer.error), /spend_cap_reached/, JSON.stringify(answer));
+  assert.deepEqual(told, ["sending", "unsent"], "spent at the estimate's read, given back once the call was refused unrun");
+  assert.deepEqual(searches().slice(before).map((one) => one.body.maxCost), [0], "only the estimate's read (maxCost 0) reached monid");
+});

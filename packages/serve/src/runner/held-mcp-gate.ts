@@ -35,7 +35,7 @@ export const runnerApprovalsKey = (runId: string): string => `runner-approvals.$
  *  when `spend` is given, which is run right before the call leaves (mcp-gateway.ts `sending`) and answers the words of a
  *  refusal when the approval was spent already (by another call, or on an earlier claim) or could not be recorded. A
  *  call refused before it would leave never spends its approval. */
-export type HeldCallCheck = (call: { readonly catalog: string; readonly args: unknown; readonly callId?: string }) => Promise<{ readonly refused: string } | { readonly spend?: () => Promise<string | undefined> }>;
+export type HeldCallCheck = (call: { readonly catalog: string; readonly args: unknown; readonly callId?: string }) => Promise<{ readonly refused: string } | { readonly spend?: () => Promise<string | undefined>; readonly release?: () => Promise<void> }>;
 
 /** The words of an asked call that no person approved. */
 export const unapprovedText = (tool: string): string => `${tool} needs a person's approval for this call, and none was given for it; it was not run.`;
@@ -98,6 +98,20 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
     return turn;
   };
 
+  /** Gives `callId`'s spent approval back, for a call its spend let go that is then known not to have run (monid's
+   *  estimate read, refused unrun, then the call refused for room): a later go of it may spend it again. Its own turn
+   *  after every spend asked before it, a compare-and-set of the row read; one that does not land leaves it spent. */
+  const release = (callId: string): Promise<void> => {
+    const turn = spending.then(async () => {
+      const was = (await store.settings.get(key)) as { calls?: unknown } | undefined;
+      const calls = Array.isArray(was?.calls) ? (was.calls as unknown[]).filter((one): one is string => typeof one === "string") : [];
+      if (was === undefined || !calls.includes(callId)) return;
+      await store.settings.replaceIf(key, was, { calls: calls.filter((one) => one !== callId), write: randomUUID() }, claim);
+    });
+    spending = turn.catch(() => undefined);
+    return turn.catch((error: unknown) => options.log?.(`run ${claim.runId}: the approval of call ${callId} could not be given back (${String((error as Error)?.message ?? error).slice(0, 200)})`));
+  };
+
   return async ({ catalog, args, callId }) => {
     current = await storeSettings(store);
     const run = await gateOf();
@@ -122,6 +136,7 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
           return `${asked} was approved, but its approval could not be recorded just now; it was not run.`;
         }
       },
+      release: () => release(callId),
     };
   };
 }

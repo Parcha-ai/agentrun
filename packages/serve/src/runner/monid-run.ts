@@ -58,7 +58,9 @@ export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.Process
 /** `sending`: run once, right before the first request that may run the call leaves (its estimate's read, which monid
  *  runs at an estimate of $0, or the call itself), after it is held; a text it answers keeps the call from leaving, and
  *  is the call's error (the runner's: a person's approval, spent only then). */
-export type MonidCall = (name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string; readonly sending?: () => Promise<string | undefined> }) => Promise<MonidAnswer>;
+/** `unsent`: told when `sending` ran but the call is known not to have run (its estimate's read refused unrun, then the
+ *  call refused for room): what `sending` spent may be given back. */
+export type MonidCall = (name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string; readonly sending?: () => Promise<string | undefined>; readonly unsent?: () => Promise<void> }) => Promise<MonidAnswer>;
 
 /** The claim's monid tools in the run's own process (run-child.ts): each call made by its runner, which holds the monid
  *  key and its own read of the pin (held.ts monidCall), and its answer filed here, in the run's own files, as
@@ -218,7 +220,12 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
       return fixedUsd !== null ? fixedThenRun(name, at, input, fixedUsd, signal) : (await clientOf()).run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: hold.usd }, signal);
     };
     const paid = await paidCall(ledger, callId, name, hold, send);
-    if ("refused" in paid) return { error: paid.refused };
+    if ("refused" in paid) {
+      // Refused unsent after its estimate's read, which monid refused unrun (it named an estimate): the call never ran,
+      // so what `sending` spent for it is given back. A fixed price's call refused here never ran `sending` at all.
+      if (fixedUsd === null && went !== undefined && (await went) === undefined) await context.unsent?.();
+      return { error: paid.refused };
+    }
     return paid.result;
   };
 }
