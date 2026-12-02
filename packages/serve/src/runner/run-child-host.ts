@@ -89,6 +89,7 @@ import { logLine } from "../print.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused } from "./loop-contract.js";
+import { toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -446,6 +447,15 @@ const ownClaim: Check = (args, bound) => {
   return claim?.runId === bound.claim.runId && claim.epoch === bound.claim.epoch;
 };
 const always: Check = () => true;
+
+/** A run's process's ask of the launch hook's host about one call a tool quota checks (learning-judge.ts toolCheckOf),
+ *  as its runner puts it: the call's tool and arguments as the process sends them, and the run's agent, id and labels as
+ *  the runner's row of it says, never the process's word for them. */
+export function checkedCallOf(asked: unknown, run: { readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, runId: string): ToolCheckQuestion {
+  const call = asked as { tool?: unknown; arguments?: unknown } | null;
+  if (!call || typeof call !== "object" || typeof call.tool !== "string") throw new ClaimRefused("a run's tool check names its tool");
+  return { kind: "tool_check", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, tool: call.tool, arguments: call.arguments };
+}
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
  *  its Archil settings (no credential), its MCP hosts and server names, its Claude-login mode and its approvers. */
@@ -1640,6 +1650,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void log(String(args[0]));
               case "webHold":
                 return void noteHold(args[0]);
+              case "toolCheck":
+                return toolCheckOf(deps.store.settings, deps.data)(checkedCallOf(args[0], runRow, claim.runId));
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }

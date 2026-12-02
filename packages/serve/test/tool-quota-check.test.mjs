@@ -34,14 +34,15 @@ const answer = (res, status, body) => res.writeHead(status, json).end(JSON.strin
 
 /** A server with a launch hook whose host answers each tool check with `host(sent)` ({ status, body }), on the faux calls
  *  model (or `faux`) with the fake MCP server saved as `fake`: `add` read-only, `note` and `mail` writes, all allowed. */
-async function served(t, { accounts = false, host, faux = FAUX_CALLS }) {
+async function served(t, { accounts = false, host, faux = FAUX_CALLS, split = false }) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   const secret = mintSecret();
   const hook = await hookServer(t, (res, sent) => {
     const { status, body } = host(sent);
     answer(res, status, body);
   });
-  const server = await serve(t, { faux, accounts, openSetup: accounts, launchHook: { url: hook.url, secret } });
+  // `split`: each run in a process of its own, as the runner subcommand runs them (run-child-host.ts).
+  const server = await serve(t, { faux, accounts, openSetup: accounts, launchHook: { url: hook.url, secret }, ...(split ? { childRuns: {} } : {}) });
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   const text = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
@@ -75,8 +76,8 @@ async function settled(api, runId) {
   return { view, saw: final.startsWith("Saw: ") ? JSON.parse(final.slice(5)) : undefined };
 }
 
-test("check: a covered call runs only on the host's allow; one it refuses is refused in its words on one line, never sent, and frees its slot; the host is asked, signed, with the run's labels, the tool's settings key and the call's arguments; a call no quota covers never reaches it", { timeout: 120_000 }, async (t) => {
-  const { api, notes, hook, secret } = await served(t, { host: (sent) => (sent.arguments?.text === "bad" ? { status: 200, body: { verdict: "refuse", category: "spam", message: "Over this account's new-recipient cap:\n25 a day,\tresets at 00:00 UTC." } } : { status: 200, body: { verdict: "allow" } }) });
+for (const [where, split] of [["", false], [" (a run in a process of its own, as the runner subcommand runs it: its runner asks)", true]]) test(`check: a covered call runs only on the host's allow; one it refuses is refused in its words on one line, never sent, and frees its slot; the host is asked, signed, with the run's labels, the tool's settings key and the call's arguments; a call no quota covers never reaches it${where}`, { timeout: 120_000 }, async (t) => {
+  const { api, notes, hook, secret } = await served(t, { split, host: (sent) => (sent.arguments?.text === "bad" ? { status: 200, body: { verdict: "refuse", category: "spam", message: "Over this account's new-recipient cap:\n25 a day,\tresets at 00:00 UTC." } } : { status: 200, body: { verdict: "allow" } }) });
   const quota = { tools: ["mcp:fake/note"], most: 2, check: true, reason: "notes are checked" };
   const runId = await started(api, "checked", [note("ok1"), note("bad"), add(1, 2), note("ok2")], [quota], { labels: { job: "job-7" } });
   const { view, saw } = await settled(api, runId);
