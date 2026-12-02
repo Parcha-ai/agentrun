@@ -1,7 +1,9 @@
 // pi through the adapter loop, its step marks on the loop's log (step-marks.ts): loop.model.request is the session's own
 // first model request and loop.model.response its first answer the model gave, both timed from that request:
 // - a side request through the session's model port before it (a client's title call on a smaller model) is never the
-//   first request: the marks time from the main one.
+//   first request: the marks time from the main one;
+// - an attempt whose stream the provider ended in an error event (an answer with the error label: the client drops it and
+//   asks again) is no answer: the response is the retry's.
 // The origin is a script (no network).
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -23,6 +25,13 @@ const SIDE = 0.125;
 const SIDE_GAP_MS = 300;
 const FAST = { ...MODEL_RETRY, baseDelayMs: 10, maxAgentDelayMs: 10 };
 after(closeOpenSessions);
+
+/** A 200 stream the provider ends in an error event after its start, no output in it: an answer with the error label. */
+const erroredStream = () => {
+  const start = { type: "message_start", message: { id: "msg_err", type: "message", role: "assistant", model: "m", content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 1 } } };
+  const error = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+  return new Response(`event: message_start\ndata: ${JSON.stringify(start)}\n\nevent: error\ndata: ${JSON.stringify(error)}\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+};
 
 /** One run of `script` through pi on the adapter loop, its log kept: `fails` first requests answered `failing()`;
  *  `opened(models)`, run as the session opens, before its first request. The provider's requests' times, the step marks,
@@ -95,4 +104,15 @@ test("pi through the adapter: a side request before the session's own first requ
   assert.ok(request.start >= sideDone + SIDE_GAP_MS - 50, `the request mark is the main request's, after the side one: ${request.start - sideDone}ms after the side request`);
   assert.ok(request.start <= at[0] + 5, `and at or before it reached the provider: ${at[0] - request.start}ms`);
   assert.equal(response.start, request.start, "the response is timed from the main request");
+});
+
+test("pi through the adapter: an attempt the provider ended in an error event is no answer: loop.model.response marks the retry's answer", async (t) => {
+  const { at, row, one } = await run(t, [{ say: "done" }], { failing: erroredStream, fails: 1 });
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(at.length, 2, "the errored attempt and its retry reached the provider");
+  const request = one("loop.model.request");
+  const response = one("loop.model.response");
+  assert.ok(request.start <= at[0] + 5, "the request is the session's first");
+  assert.ok(response.end >= at[1] - 5, `the response is the retry's answer, ended after the retry left: ${response.end - at[1]}ms`);
+  assert.equal(response.start, request.start, "timed from the session's first request");
 });
