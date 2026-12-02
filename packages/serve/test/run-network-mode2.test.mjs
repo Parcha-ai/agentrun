@@ -20,7 +20,8 @@ const { saveArchilSettings } = await import("../dist/archil-settings.js");
 
 const CALL = new URL("./fixtures/faux-call.mjs", import.meta.url).pathname;
 const REGION = "aws-us-east-1";
-const KEYS = { ARCHIL_API_KEY: "fake-test-key-archil-network-0001" };
+const FAKE_ARCHIL = "fake-test-key-archil-network-0001";
+const KEYS = { ARCHIL_API_KEY: FAKE_ARCHIL };
 const UNSET = ["AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_SEAL_KEY", "AGENTRUN_BOX_ALLOW", "AGENTRUN_API_ONLY", "AGENTRUN_WORKSPACE_TOKENS"];
 const COMMAND = "printf offline > ran.txt";
 
