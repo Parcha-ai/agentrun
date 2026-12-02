@@ -950,9 +950,18 @@ class ArchilWorkspace implements Workspace {
       // A file in pieces, SYNC_PART_BYTES held at a time: one part alone is one put; more are a multipart upload, which
       // puts nothing at the key until it completes, and is aborted where it does not. A try #put makes again (the folders
       // above the key made after a 404) goes on from the part it stopped at. A failure of `chunks` (the computer's read)
-      // is thrown as it is, never sorted or logged as the disk's.
-      putStream: async (path, _size, chunks) => {
+      // is thrown as it is, never sorted or logged as the disk's. Pieces that come to more or fewer bytes than `size` are
+      // refused before anything is committed, so a stream that ends early never replaces a file with its start.
+      putStream: async (path, size, chunks) => {
         const parts = new Parts(chunks, SYNC_PART_BYTES);
+        let got = 0;
+        const counted = (part: Uint8Array | undefined): Uint8Array | undefined => {
+          got += part?.length ?? 0;
+          if (part === undefined ? got !== size : got > size) {
+            throw new WorkspaceError("REFUSED", `put ${show(path)}: its pieces came to ${part === undefined ? got : `more than ${size}`} bytes, not the ${size} it was given as; nothing was put`, { path });
+          }
+          return part;
+        };
         let broke: { error: unknown } | undefined;
         const source = async <T>(read: () => Promise<T>): Promise<T> => {
           try {
@@ -970,8 +979,9 @@ class ArchilWorkspace implements Workspace {
           const rel = relativeSegments(path).join("/");
           const at = this.#key(rel);
           key = at;
-          pending = await source(() => parts.next());
+          pending = counted(await source(() => parts.next()));
           if (pending === undefined || !(await source(() => parts.more()))) {
+            if (pending !== undefined) counted(undefined);
             const whole = pending ?? new Uint8Array(0);
             await this.#put(at, () => this.#disk.putObject(at, whole));
             return { ok: true, value: undefined };
@@ -979,7 +989,7 @@ class ArchilWorkspace implements Workspace {
           await this.#put(at, async () => {
             uploadId ??= await this.#disk.createUpload(at);
             for (;;) {
-              pending ??= await source(() => parts.next());
+              pending ??= counted(await source(() => parts.next()));
               if (pending === undefined) break;
               done.push(await this.#disk.uploadPart(at, uploadId, done.length + 1, pending));
               pending = undefined;

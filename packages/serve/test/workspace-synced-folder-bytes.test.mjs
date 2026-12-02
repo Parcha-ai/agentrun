@@ -222,3 +222,24 @@ test("archil-disk: a streamed ranged read is one request whose body is handed on
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("pieces that end short of the size given, or run past it, are refused before anything is committed: what was there stays", async () => {
+  const disk = new FakeArchilDisk();
+  const store = archilWorkspace(disk, ROOT).syncStore();
+  await store.put("f.bin", Buffer.from("before"));
+  const key = `${ROOT}/f.bin`;
+  const big = bytesOf(10, 20 * MiB);
+  for (const [given, body, words] of [
+    [big.length, big.subarray(0, 12 * MiB), /^put "f\.bin": its pieces came to 12582912 bytes, not the 20971520 it was given as; nothing was put$/],
+    [big.length, big.subarray(0, 3 * MiB), /^put "f\.bin": its pieces came to 3145728 bytes, not the 20971520 it was given as; nothing was put$/],
+    [10 * MiB, big, /^put "f\.bin": its pieces came to more than 10485760 bytes, not the 10485760 it was given as; nothing was put$/],
+    [5, Buffer.alloc(0), /^put "f\.bin": its pieces came to 0 bytes, not the 5 it was given as; nothing was put$/],
+  ]) {
+    const refused = await store.putStream("f.bin", given, piecesOf(body, MiB));
+    assert.equal(refused.ok, false);
+    assert.match(refused.error.message, words);
+    assert.equal(Buffer.from(disk.files.get(key)).toString(), "before");
+    assert.equal(disk.uploads.size, 0, "any upload begun was aborted");
+  }
+  assert.ok(!disk.calls.some((call) => call.op === "completeUpload" && call.key === key));
+});
