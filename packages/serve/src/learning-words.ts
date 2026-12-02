@@ -51,6 +51,8 @@ const RULE_WORDS: Record<string, string> = {
   executable_node: "a workflow that runs code or commands",
   front_matter: "a workflow whose header sets more than its name and description",
   kept: "a change to a workflow a person retired or hasn't approved yet",
+  host_refused: "what this server's host does not let an agent learn",
+  host_unjudged: "what this server's host could not check in time",
 };
 const wordOf = (problem: Pick<Problem, "rule">) => RULE_WORDS[problem.rule] ?? problem.rule;
 /** What a person must not see stored at all: a secret, or what hides text. */

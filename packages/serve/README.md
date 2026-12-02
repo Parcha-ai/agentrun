@@ -4657,9 +4657,44 @@ words.
 
 `GET /v2/capabilities` says whether the hook is set, as `features.launch_hook` (`true` or `false`), so a backend can
 check it before it relies on its host deciding. A server that serves the run API only (`AGENTRUN_API_ONLY=1`) and has
-no hook hands its host nothing: no trigger firing, and no workspace's repository scan, which starts its run here. Its
-start says so once, in one line at error level that names each (`event=launch_hook_off level=error
-off=trigger_firings,workspace_scans`) and the two settings to set. A server that is not API-only prints no such line.
+no hook hands its host nothing: no trigger firing, no workspace's repository scan, which starts its run here, and
+nothing its agents learn, none of which is kept ([below](#what-an-agent-learns-on-an-api-only-server)). Its start says
+so once, in one line at error level that names each (`event=launch_hook_off level=error
+off=trigger_firings,workspace_scans,learning`) and the two settings to set. A server that is not API-only prints no
+such line.
+
+#### What an agent learns, on an API-only server
+
+On an [API-only](#api-only) server the same host judges what an agent [learns](#learning) before it is kept, over the
+same hook, URL and secret. Two kinds of POST go to it, `kind` in the signed body (a body with no `kind` is a firing):
+
+```json
+{ "kind": "learning_correction", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
+  "correction": { "line": "- Use metric units.\n", "file": "- Always cite sources.\n- Use metric units.\n" } }
+{ "kind": "learning_workflow", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
+  "workflow": { "name": "answer", "workflow": "{ \"v\": 2, ... }", "readme": "---\nname: answer\n..." } }
+```
+
+- `learning_correction`: `file` is `corrections.md` as it would be saved with the run's new line (`line`): every later
+  run reads all of it. Asked inside the save; a save another write beat asks again over the newer file.
+- `learning_workflow`: a draft its run's compile turn wrote, once it passed every other check, as it would be committed.
+
+`event_id` is the message's `webhook-id`. The host answers 2xx with `{"verdict": "keep"}` or
+`{"verdict": "refuse", "category": "..."}` (lower case, digits and `_`; any other category is left out). Any other
+answer, none within 10 s, or no hook at all keeps nothing of what was asked: a refused or unjudged correction is left
+out of its run's merge (a draft beside it still lands), and a refused or unjudged draft is never committed, and its
+compile turn asks the model nothing more (it is the compile's failed attempt). The run itself stands: it ended before
+its learning was asked about. The run's learning says why, with the rule `host_refused` or `host_unjudged`.
+
+The secret stays the server's: a runner beside the server asks it in its process, and a runner apart writes the ask to
+the store (`learning_ask:<event_id>`), which the server sends and answers within the same 10 s. A server that is not
+API-only asks nothing.
+
+An API-only server with no hook says so twice: its start's `launch_hook_off` line names `learning` among what goes
+undecided, and `GET /v2/capabilities`' `learning` answers `kept: false`, `judged_by: "host"` and
+`not_kept: "no_launch_hook"`, so a console can say nothing is learned instead of showing an empty learning tab. With
+the hook set it answers `kept: true, judged_by: "host"`; a server that is not API-only answers
+`kept: true, judged_by: null`. An older server sends none of the three.
 
 ## Uploads
 
