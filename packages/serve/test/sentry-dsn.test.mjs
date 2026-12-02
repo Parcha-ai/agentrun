@@ -1,0 +1,218 @@
+// SENTRY_DSN, one variable for all three signals. Errors: a fault the server did not answer on purpose (a request's or
+// an MCP call's: agents.ts logged) and a crash (the runner's last resort, the server's) is a Sentry issue, sent by
+// @sentry/core over the DSN, its tags saying which service and where; a 4xx, an answer on purpose, is none. Traces and
+// logs: with no OTLP endpoint of its own, the server reads the DSN's OTLP endpoint and x-sentry-auth header from it
+// (otelEnv), a view of the environment it never writes back. One environment for all three: SENTRY_ENVIRONMENT, else
+// deployment.environment.name, else production. Unset, no @sentry module loads and no listener is added. A Sentry that is
+// down never holds a crash's exit longer than its bound.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { until } from "./runner-support.mjs";
+import { serve, withEnv } from "./support.mjs";
+
+const { otelEnv, otlpOfDsn, sentryEnvironment } = await import("../dist/otel/sentry-env.js");
+const { otelOn } = await import("../dist/otel/tracer.js");
+const { logsOn } = await import("../dist/otel/logs.js");
+const { openStore } = await import("../dist/store/open.js");
+const { outLine } = await import("../dist/line-out.js");
+
+const CHILD = fileURLToPath(new URL("./fixtures/sentry-crash-child.mjs", import.meta.url));
+const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+// A dummy key, joined apart so the source holds no DSN: never a project's.
+const KEY = ["dummy", "dsn", "key", "0000"].join("");
+const OTEL_NAMES = ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME", "OTEL_SDK_DISABLED", "OTEL_LOGS_EXPORTER", "SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE"];
+
+/** A Sentry on loopback: every envelope's events, and every OTLP request by signal, as they arrive. */
+async function fakeSentry(t) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      requests.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const port = server.address().port;
+  /** The events of every envelope: each item of type event, its payload parsed. */
+  const events = () =>
+    requests
+      .filter(({ url }) => url.startsWith("/api/42/envelope/"))
+      .flatMap(({ body }) => {
+        const lines = body.split("\n").filter(Boolean).slice(1);
+        const out = [];
+        for (let i = 0; i + 1 < lines.length; i += 2) if (JSON.parse(lines[i]).type === "event") out.push(JSON.parse(lines[i + 1]));
+        return out;
+      });
+  const otlp = (signal) => requests.filter(({ url }) => url === `/api/42/integration/otlp/v1/${signal}`);
+  return { port, requests, events, otlp, dsn: `http://${KEY}@127.0.0.1:${port}/42` };
+}
+
+const attrs = (list = []) => Object.fromEntries(list.map(({ key, value }) => [key, value.stringValue ?? value.intValue]));
+
+test("a DSN's OTLP endpoint and header: https://<key>@<host>/<project> is https://<host>/api/<project>/integration/otlp and x-sentry-auth=sentry sentry_key=<key>; a path before the project stays before /api; anything else is none", () => {
+  assert.deepEqual(otlpOfDsn(`https://${KEY}@o1.ingest.us.sentry.invalid/42`), { endpoint: "https://o1.ingest.us.sentry.invalid/api/42/integration/otlp", headers: `x-sentry-auth=sentry sentry_key=${KEY}` });
+  assert.deepEqual(otlpOfDsn(`http://${KEY}@127.0.0.1:9000/prefix/7`), { endpoint: "http://127.0.0.1:9000/prefix/api/7/integration/otlp", headers: `x-sentry-auth=sentry sentry_key=${KEY}` });
+  for (const bad of ["", "not a url", "https://o1.ingest.sentry.invalid/42", `https://${KEY}@o1.ingest.sentry.invalid/`, `https://${KEY}@o1.ingest.sentry.invalid/42?x=1`, `ftp://${KEY}@o1.ingest.sentry.invalid/42`, `https://${KEY}@o1.ingest.sentry.invalid/abc`]) {
+    assert.equal(otlpOfDsn(bad), undefined, bad);
+  }
+});
+
+test("one environment for errors, traces and logs: SENTRY_ENVIRONMENT, else deployment.environment.name, else production", () => {
+  assert.equal(sentryEnvironment({ SENTRY_ENVIRONMENT: "staging", OTEL_RESOURCE_ATTRIBUTES: "deployment.environment.name=development" }), "staging");
+  assert.equal(sentryEnvironment({ OTEL_RESOURCE_ATTRIBUTES: "service.namespace=a,deployment.environment.name=development" }), "development");
+  assert.equal(sentryEnvironment({}), "production");
+});
+
+test("SENTRY_DSN alone turns traces and logs on to the DSN's OTLP endpoint, in a view of the environment: an endpoint of the operator's wins, OTEL_SDK_DISABLED keeps them off, and the environment is never written", () => {
+  const dsn = `https://${KEY}@o1.ingest.us.sentry.invalid/42`;
+  const given = Object.freeze({ SENTRY_DSN: dsn, SENTRY_ENVIRONMENT: "staging", PATH: "/bin" });
+  const view = otelEnv(given);
+  assert.equal(view.OTEL_EXPORTER_OTLP_ENDPOINT, "https://o1.ingest.us.sentry.invalid/api/42/integration/otlp");
+  assert.equal(view.OTEL_EXPORTER_OTLP_HEADERS, `x-sentry-auth=sentry sentry_key=${KEY}`);
+  assert.equal(view.OTEL_RESOURCE_ATTRIBUTES, "deployment.environment.name=staging");
+  assert.equal(view.PATH, "/bin");
+  assert.equal(otelOn(view), true);
+  assert.equal(logsOn(view), true);
+  assert.equal(otelOn(given), false, "the environment itself is not changed");
+
+  assert.equal(otelEnv({ SENTRY_DSN: dsn }).OTEL_RESOURCE_ATTRIBUTES, "deployment.environment.name=production");
+  assert.equal(otelEnv({ SENTRY_DSN: dsn, SENTRY_ENVIRONMENT: "staging", OTEL_RESOURCE_ATTRIBUTES: "service.namespace=grep" }).OTEL_RESOURCE_ATTRIBUTES, "service.namespace=grep,deployment.environment.name=staging");
+  assert.equal(otelEnv({ SENTRY_DSN: dsn, SENTRY_ENVIRONMENT: "staging", OTEL_RESOURCE_ATTRIBUTES: "deployment.environment.name=dev" }).OTEL_RESOURCE_ATTRIBUTES, "deployment.environment.name=dev", "the operator's resource wins");
+  assert.equal(otelEnv({ SENTRY_DSN: dsn, OTEL_EXPORTER_OTLP_HEADERS: "x-extra=1" }).OTEL_EXPORTER_OTLP_HEADERS, `x-extra=1,x-sentry-auth=sentry sentry_key=${KEY}`);
+  for (const own of [{ OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:4318" }, { OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "http://127.0.0.1:4318/v1/traces" }, { OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: "http://127.0.0.1:4318/v1/logs" }, { OTEL_SDK_DISABLED: "true" }]) {
+    const env = { SENTRY_DSN: dsn, ...own };
+    assert.deepEqual(otelEnv(env), env, `nothing derived with ${JSON.stringify(own)}`);
+  }
+  assert.deepEqual(otelEnv({ SENTRY_DSN: "not a dsn" }), { SENTRY_DSN: "not a dsn" });
+  assert.deepEqual(otelEnv({ PATH: "/bin" }), { PATH: "/bin" });
+});
+
+test("a server with SENTRY_DSN alone: a fault it did not answer on purpose is one issue (its service, where, route and environment; no key), a 404 is none, and its log lines go to the DSN's OTLP logs", { timeout: 120_000 }, async (t) => {
+  const sentry = await fakeSentry(t);
+  withEnv(t, { SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "development", OTEL_SERVICE_NAME: "agentrun-server" }, OTEL_NAMES);
+  // The server's own store, through a double whose run read throws for one id: a fault no ApiError answers.
+  const broken = async (options) => {
+    const real = await openStore(options);
+    const runs = new Proxy(real.runs, {
+      get(target, key) {
+        const inner = Reflect.get(target, key);
+        if (key === "get") return (id, ...rest) => (id === "run-boom" ? Promise.reject(new Error(`the store broke reading run-boom (${KEY})`)) : inner.call(target, id, ...rest));
+        return typeof inner === "function" ? inner.bind(target) : inner;
+      },
+    });
+    return new Proxy(real, {
+      get(target, key) {
+        if (key === "runs") return runs;
+        const inner = Reflect.get(target, key, target);
+        return typeof inner === "function" ? inner.bind(target) : inner;
+      },
+    });
+  };
+  // Its log lines through line-out, as the CLI's serve hands them (cli.ts `log: outLine`).
+  const server = await serve(t, { runner: false, openStore: broken, log: outLine });
+  const boom = await server.api("GET", "/runs/run-boom");
+  assert.equal(boom.status, 500, JSON.stringify(boom.body));
+  const missing = await server.api("GET", "/runs/run-nope");
+  assert.equal(missing.status, 404, JSON.stringify(missing.body));
+
+  const [event] = await until(() => (sentry.events().length ? sentry.events() : undefined), "the fault's issue reached Sentry", 20_000);
+  assert.equal(event.level, "error");
+  assert.equal(event.environment, "development");
+  assert.equal(event.release, `agentrun@${VERSION}`);
+  assert.equal(event.tags.service, "agentrun-server");
+  assert.equal(event.tags.where, "request");
+  assert.equal(event.tags.method, "GET");
+  assert.equal(event.tags.route, "/v2/runs/run-boom");
+  assert.equal(event.exception.values[0].type, "Error");
+  assert.match(event.exception.values[0].value, /^the store broke reading run-boom \(\[redacted\]\)$/);
+  assert.ok(event.exception.values[0].stacktrace.frames.length > 0, "its stack is parsed");
+  assert.ok(!JSON.stringify(sentry.requests.map(({ body }) => body)).includes(KEY), "no request body holds the DSN's key");
+
+  const logs = await until(() => (sentry.otlp("logs").length ? sentry.otlp("logs") : undefined), "the log lines reached the DSN's OTLP logs endpoint", 20_000);
+  assert.equal(logs[0].headers["x-sentry-auth"], `sentry sentry_key=${KEY}`);
+  const resource = attrs(JSON.parse(logs[0].body).resourceLogs[0].resource.attributes);
+  assert.equal(resource["service.name"], "agentrun-server");
+  assert.equal(resource["deployment.environment.name"], "development");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(sentry.events().length, 1, "the 404 is no issue");
+  assert.equal(process.env.OTEL_EXPORTER_OTLP_ENDPOINT, undefined, "the environment was never written");
+});
+
+/** The crash child with `env` over this process's environment less every OTEL_ and SENTRY_ variable. */
+function crash(env, message, mode = "runner") {
+  const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_") && !name.startsWith("SENTRY_")));
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [CHILD, message, mode], { env: { ...base, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.on("data", (chunk) => (stdout += chunk));
+    proc.stderr.on("data", (chunk) => (stderr += chunk));
+    proc.on("error", reject);
+    proc.on("close", (code) => {
+      const last = stdout.split("\n").filter(Boolean).at(-1) ?? "";
+      resolve({ code, ms: Date.now() - started, stderr, report: last.startsWith("REPORT ") ? JSON.parse(last.slice("REPORT ".length)) : undefined });
+    });
+  });
+}
+
+test("a runner's crash with SENTRY_DSN: said with its stack as before, one fatal issue (service, where=crash, the runner), then exit 1; with none, exit 1 at once and no @sentry module loads", { timeout: 60_000 }, async (t) => {
+  const sentry = await fakeSentry(t);
+  const reported = await crash({ SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "development", OTEL_SERVICE_NAME: "agentrun-runner", OTEL_SDK_DISABLED: "true" }, `the loop died holding ${KEY}`);
+  assert.equal(reported.code, 1);
+  assert.match(reported.stderr, /agentrun-serve runner: Runner runner-crash-1: an error nothing handled, so the runner exits .*: Error: the loop died holding /);
+  const [event] = sentry.events();
+  assert.ok(event, "the crash reached Sentry before the exit");
+  assert.equal(event.level, "fatal");
+  assert.equal(event.environment, "development");
+  assert.equal(event.tags.service, "agentrun-runner");
+  assert.equal(event.tags.where, "crash");
+  assert.equal(event.tags.runner, "runner-crash-1");
+  assert.equal(event.exception.values[0].value, "the loop died holding [redacted]");
+  assert.equal(sentry.otlp("logs").length + sentry.otlp("traces").length, 0, "OTEL_SDK_DISABLED keeps the OTLP signals off, errors on");
+
+  const off = await crash({}, "the loop died");
+  assert.equal(off.code, 1);
+  assert.match(off.stderr, /an error nothing handled, so the runner exits/);
+  assert.deepEqual(off.report.loaded.filter((name) => name.startsWith("@sentry/")), [], "no @sentry module with no DSN");
+});
+
+test("the server's crash with SENTRY_DSN (its CLI's last resort): said with its stack, one fatal issue (where=crash, process=server, service agentrun, environment production), then exit 1", { timeout: 60_000 }, async (t) => {
+  const sentry = await fakeSentry(t);
+  const reported = await crash({ SENTRY_DSN: sentry.dsn, OTEL_SDK_DISABLED: "true" }, "the server died", "server");
+  assert.equal(reported.code, 1);
+  assert.match(reported.stderr, /agentrun-serve: an error nothing handled, so the server exits: Error: the server died\n {4}at /);
+  const [event] = sentry.events();
+  assert.ok(event, "the crash reached Sentry before the exit");
+  assert.equal(event.level, "fatal");
+  assert.equal(event.environment, "production");
+  assert.equal(event.tags.service, "agentrun");
+  assert.equal(event.tags.where, "crash");
+  assert.equal(event.tags.process, "server");
+});
+
+test("a Sentry that is down holds a crash's exit no longer than its bound", { timeout: 60_000 }, async (t) => {
+  // A port that was open and is closed: nothing listens on it.
+  const closed = await new Promise((resolve) => {
+    const server = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+  const down = await crash({ SENTRY_DSN: `http://${KEY}@127.0.0.1:${closed}/42`, OTEL_SDK_DISABLED: "true" }, "the loop died");
+  assert.equal(down.code, 1);
+  assert.match(down.stderr, /an error nothing handled, so the runner exits/);
+  assert.ok(down.ms < 10_000, `exited in ${down.ms} ms`);
+  assert.ok(!down.stderr.includes(KEY), "no line holds the DSN's key");
+});
