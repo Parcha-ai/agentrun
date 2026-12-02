@@ -22,6 +22,8 @@
 // budget. A call is not a page that can be read again later: one over a budget waits for room (wait) when room comes
 // within the bound its gateway gives (over a minute's budget it does, but for a burst wider than a minute's room), and
 // is refused unsent when it does not (a spent hour).
+// A call that waited and is then refused before it leaves (its credential's custody, checked again after the wait) gives
+// its count back (BudgetWait.release).
 // Logged as `mcp_call_budget`, once a counter's lift, as web_fetch's are, and apart from them: neither event's line hides
 // the other's. A server's listing at a save, and a meter's own read of its prices, are never counted.
 import { setTimeout as sleepFor } from "node:timers/promises";
@@ -69,11 +71,13 @@ export type FetchBudgets = {
   /** An MCP call's admission: counted for `scope` once `host` has room, waiting for it (`sleep`) when it comes within
    *  `mostMs` of the call (over a minute's budget it does), refused at once when it does not (a spent hour). Answers how
    *  long it waited and, when it is refused, the words that say so; counted only when admitted. A stop (`signal`)
-   *  throws its reason. */
+   *  throws its reason. One admitted after a wait answers `release` too. */
   wait(scope: FetchScope, host: string, options: { mostMs: number; signal?: AbortSignal }): Promise<BudgetWait>;
 };
-/** How an MCP call's wait (FetchBudgets.wait) ended: `waitedMs` waited, then admitted, or refused in `refused`'s words. */
-export type BudgetWait = { readonly waitedMs: number; readonly refused?: string };
+/** How an MCP call's wait (FetchBudgets.wait) ended: `waitedMs` waited, then admitted, or refused in `refused`'s words.
+ *  `release`, on one admitted after a wait: gives its count back, once, for a call refused before it leaves after all
+ *  (what its wait let change: its credential's custody, checked again). */
+export type BudgetWait = { readonly waitedMs: number; readonly refused?: string; readonly release?: () => void };
 /** A refusal as admit weighs it: whose budget, which window, its limit, and when a read fits again (epoch ms). */
 type Over = { whose: "run" | "workspace" | "group"; window: "minute" | "hour"; limit: number; lift: number };
 
@@ -155,10 +159,10 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
     counters.set(key, counter);
     return counter;
   };
-  /** Who `scope`'s read of `host` at `at` is over, by the latest lift of its windows, or undefined: then it is counted.
-   *  `said(over, fields)` logs a refusal's line, once a counter's lift for its event: `lifting` names the counter's mark
-   *  of that event's lift (web_fetch's `refusing`, an MCP call's `holding`). */
-  const weigh = (scope: FetchScope, host: string, at: number, lifting: "refusing" | "holding", said: (over: Over, fields: Record<string, string | number>) => void): (Over & { counter: Counter }) | undefined => {
+  /** Who `scope`'s read of `host` at `at` is over, by the latest lift of its windows; or, when none, each counter it was
+   *  counted in and that count's minute. `said(over, fields)` logs a refusal's line, once a counter's lift for its event:
+   *  `lifting` names the counter's mark of that event's lift (web_fetch's `refusing`, an MCP call's `holding`). */
+  const weigh = (scope: FetchScope, host: string, at: number, lifting: "refusing" | "holding", said: (over: Over, fields: Record<string, string | number>) => void): { over: Over & { counter: Counter } } | { counted: { counter: Counter; minute: number }[] } => {
     const minute = Math.floor(at / MINUTE_MS);
     const checks = [
       { whose: "run" as const, budget: run, counter: counterOf(`run\n${scope.run}\n${host}`, minute) },
@@ -174,16 +178,29 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
     if (over) {
       if (at >= over.counter[lifting]) said(over, fieldsOf(scope, over));
       over.counter[lifting] = over.lift;
-      return over;
+      return { over };
     }
     for (const { counter } of checks) counter.counts[counter.last % MINUTES] = counter.counts[counter.last % MINUTES]! + 1;
-    return undefined;
+    return { counted: checks.map(({ counter }) => ({ counter, minute: counter.last })) };
+  };
+  /** Gives back, once, a count weigh made (`counted`): from each counter's minute it was counted in, unless that minute
+   *  has left the counter's hour since. */
+  const giveBack = (counted: readonly { counter: Counter; minute: number }[]) => {
+    let given = false;
+    return () => {
+      if (given) return;
+      given = true;
+      for (const { counter, minute } of counted) {
+        const at = minute % MINUTES;
+        if (counter.last - minute < MINUTES && counter.counts[at]! > 0) counter.counts[at] = counter.counts[at]! - 1;
+      }
+    };
   };
   return {
     admit(scope, host) {
       const at = now();
-      const over = weigh(scope, host, at, "refusing", (_over, fields) => log(logLine(FETCH_BUDGET_EVENT, fields)));
-      return over ? refusalWords(over, host, at) : undefined;
+      const weighed = weigh(scope, host, at, "refusing", (_over, fields) => log(logLine(FETCH_BUDGET_EVENT, fields)));
+      return "over" in weighed ? refusalWords(weighed.over, host, at) : undefined;
     },
     async wait(scope, host, { mostMs, signal }) {
       const began = now();
@@ -191,8 +208,11 @@ export function fetchBudgets({ now = Date.now, sleep = (ms: number, signal?: Abo
       for (;;) {
         signal?.throwIfAborted();
         const at = now();
-        const over = weigh(scope, host, at, "holding", (seen, fields) => log(logLine(MCP_BUDGET_EVENT, { ...fields, then: seen.lift > deadline ? "refused" : "waits" })));
-        if (!over) return { waitedMs: at - began };
+        const weighed = weigh(scope, host, at, "holding", (seen, fields) => log(logLine(MCP_BUDGET_EVENT, { ...fields, then: seen.lift > deadline ? "refused" : "waits" })));
+        // Admitted. One that waited may be refused after all by what changed meanwhile (mcp-gateway.ts checks it again),
+        // and then gives its count back.
+        if (!("over" in weighed)) return at > began ? { waitedMs: at - began, release: giveBack(weighed.counted) } : { waitedMs: 0 };
+        const { over } = weighed;
         // Room that comes within the wait's bound is waited for: a minute's does (it is at most a minute and a call's
         // share of one away), a spent hour's seldom. Room past it refuses the call now, never after a wait that could not
         // end in it.

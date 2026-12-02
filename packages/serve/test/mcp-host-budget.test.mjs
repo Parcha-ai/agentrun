@@ -95,6 +95,23 @@ test("web_fetch's refusals and MCP calls' are logged apart, once a lift each: on
   }
 });
 
+test("a call that waited for room and was refused after all (its custody checked again) gives its count back, once: the room is the next call's", async () => {
+  const time = clock();
+  const budgets = fetchBudgets({ now: time.read, sleep: time.sleep, run: { minute: 2, hour: 3 }, workspace: { minute: 100, hour: 100 }, log: () => undefined });
+  const scope = { run: "r1", workspace: "team:one" };
+  const call = () => budgets.wait(scope, HOST, { mostMs: ADMIT_WAIT_MS });
+  assert.deepEqual([await call(), await call()], [{ waitedMs: 0 }, { waitedMs: 0 }], "a call that did not wait has nothing to give back");
+  const waited = await call();
+  assert.ok(waited.waitedMs > 0 && waited.refused === undefined, JSON.stringify(waited));
+  waited.release();
+  // The hour's three: the two before, and the next call in the room the third gave back, at once.
+  const next = await call();
+  assert.deepEqual([next.waitedMs, next.refused], [0, undefined], "the room it gave back is the next call's");
+  // Given back once: a second release takes nothing of the next call's count, so the one after is over the hour.
+  waited.release();
+  assert.match((await call()).refused ?? "", /^this run reached the limit of 3 requests an hour to public\.example/);
+});
+
 test("on the runner, a run's web_fetch reads and its MCP calls to one host share its counter and its workspace's; another workspace's run is not held", async (t) => {
   t.after(() => forgetFetchBudgets());
   const time = clock();

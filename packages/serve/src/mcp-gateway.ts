@@ -22,7 +22,9 @@
 //  - A call leaves only once its server's host has room in the per-host budget web_fetch counts on (`admit`,
 //    fetch-budget.ts runnerWait: the run's, and its workspace's or fetch group's runs' together). One over a minute's
 //    budget waits for room, up to ADMIT_WAIT_MS taken out of its bound; one whose room comes later (a spent hour) is
-//    refused unsent, nothing booked.
+//    refused unsent, nothing booked. One that waited is checked again as it was before its wait (the claim's
+//    beforeCall, then what refuses a call unsent) before its approval is spent: an App disconnected, a server removed or
+//    a credential dropped meanwhile refuses it unsent, and its count is given back.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
@@ -266,8 +268,9 @@ export interface McpGatewayOptions {
    *  counts on (fetch-budget.ts runnerWait). It may wait for room, up to `mostMs` (ADMIT_WAIT_MS, inside the call's bound),
    *  and answers how long it waited, or words that refuse the call unsent, nothing booked. A stop throws; any other
    *  throw refuses the call unsent, in words. None: every call leaves at once. A meter's own read of its prices is not
-   *  admitted here, nor a server's listing. */
-  admit?: (host: string, options: { mostMs: number; signal: AbortSignal }) => Promise<{ readonly waitedMs: number; readonly refused?: string }>;
+   *  admitted here, nor a server's listing. A call that waited is checked again (beforeCall, then what refuses a call
+   *  unsent) before it leaves: one refused then gives its count back (`release`). */
+  admit?: (host: string, options: { mostMs: number; signal: AbortSignal }) => Promise<{ readonly waitedMs: number; readonly refused?: string; readonly release?: () => void }>;
   /** Whether the run has a spend cap: under one, a metered call that cannot be priced is refused unsent. None: it has. */
   capped?: boolean;
   /** Reads a metered job's input media, for one priced by its length. None: such a job cannot be priced. */
@@ -725,7 +728,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
 
   /** Whether a call to `url` may leave now (`admit`): after waiting for its host's room, or refused in words. Its wait is
    *  at most ADMIT_WAIT_MS, and at most half the call's bound. */
-  const admittedTo = async (url: string, signal: AbortSignal): Promise<{ readonly waitedMs: number; readonly refused?: string }> => {
+  const admittedTo = async (url: string, signal: AbortSignal): Promise<{ readonly waitedMs: number; readonly refused?: string; readonly release?: () => void }> => {
     if (!options.admit) return { waitedMs: 0 };
     const host = budgetHost(url);
     const mostMs = Math.min(ADMIT_WAIT_MS, Math.floor((options.bounds?.callMs ?? CALL_MS) / 2));
@@ -739,18 +742,23 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     }
   };
 
-  /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
-  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: () => Promise<string | undefined>): Promise<McpCallResult> => {
-    // The credential's custody checked first: one the claim drops now is refused below, unsent. A check that could not
-    // be made (a store read failed, the call was stopped) refuses this call unsent too, in words: never sent unchecked.
+  /** Why `tool` of `server` cannot be sent now (unsendable), its credential's custody checked first: one the claim drops
+   *  now (beforeCall) is refused, unsent. A check that could not be made (a store read failed, the call was stopped)
+   *  refuses it too, in words: never sent unchecked. */
+  const unsendableNow = async (server: string, tool: string, signal: AbortSignal): Promise<string | undefined> => {
     if (options.beforeCall) {
       try {
         await options.beforeCall(server, signal);
       } catch {
-        return said(`The MCP server ${server}'s credential can't be used right now: it could not be checked just now. Nothing was sent.`, true);
+        return `The MCP server ${server}'s credential can't be used right now: it could not be checked just now. Nothing was sent.`;
       }
     }
-    const why = unsendable(server, tool);
+    return unsendable(server, tool);
+  };
+
+  /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
+  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: () => Promise<string | undefined>): Promise<McpCallResult> => {
+    const why = await unsendableNow(server, tool, signal);
     if (why) return said(why, true);
     // A key the server could not take once scoped to the run, refused before anything is priced or held.
     const keys = meters.get(server)?.keys;
@@ -769,6 +777,16 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         // Its host's room first, so a call the budget refuses spends no approval; it is never booked.
         const admitted = await admittedTo(url, signal);
         if (admitted.refused !== undefined) return admitted.refused;
+        // One that waited is checked again, as before its wait, since its wait let the owner disconnect or replace a
+        // github_app server's App, remove the server, or a credential end: refused then, unsent, its approval unspent,
+        // and the count it took given back.
+        if (admitted.waitedMs > 0) {
+          const again = await unsendableNow(server, tool, signal);
+          if (again) {
+            admitted.release?.();
+            return again;
+          }
+        }
         outcome.waitedMs = admitted.waitedMs;
         const refused = await mark();
         went = refused === undefined;
