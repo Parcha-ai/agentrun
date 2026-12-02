@@ -25,6 +25,10 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
+/** A log that keeps `lines`, but the claim's step marks (step-marks.ts: a step's name and length, never a provider's
+ *  words): what is read here is what the provider said. */
+const saidTo = (lines) => (line) => void (/(?:^|\s)event=step(?:\s|$)/.test(line) || lines.push(line));
+
 /** A key-shaped dummy, built here so no literal of its shape is in the source. */
 const KEY = ["ghp_", "z".repeat(36)].join("");
 /** A host path (a box's own, not a person's home: the export's machine-path check refuses those in source). */
@@ -150,7 +154,7 @@ async function claim({ recreates, spec = () => ({ image: "agentrun/computer:test
     spec,
     workspace: localWorkspace(root),
     check: { readBackOf, epoch: 3 },
-    log: (line) => void record.lines.push(line),
+    log: saidTo(record.lines),
     stopRun: async (words) => void record.stopped.push(words),
     ...(recreates === undefined ? {} : { recreates }),
   });
@@ -347,7 +351,7 @@ for (const [n, row] of MOUNT_ROWS.entries()) {
       mode: 2, kinds: KINDS, sealKey, providers: { e2b: () => provider },
       spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
       workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claimed.revoke(),
-      log: (line) => void lines.push(line),
+      log: saidTo(lines),
     });
     assert.deepEqual(lines, [], "the claim asked Archil for no mount");
     const error = await firstStart(answer);
