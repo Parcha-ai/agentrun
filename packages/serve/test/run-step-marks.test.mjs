@@ -203,6 +203,28 @@ test("the server's create says the run's create and its queue, each line its run
   assert.equal(marks[1].ms, 0, "the queue is a point");
 });
 
+test("an inline create (POST /runs) says the run's create, from before its agent and revision work, and its queue; a replay of its key says neither again", { timeout: 60_000 }, async (t) => {
+  const lines = [];
+  const { api } = await serve(t, { runner: false, log: (line) => lines.push(line) });
+  const body = { external: { source: "host", kind: "expert", id: "marks-9", version: 1 }, definition: { name: "Marks 9", description: "Answers questions.", instructions: "Answer.", skills: [], tools: [] }, input: { content: PROMPT } };
+  const sent = Date.now();
+  const run = await api("POST", "/runs", body, { "idempotency-key": "step-marks-inline" });
+  const answered = Date.now();
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const marks = stepMarksOf(lines.join("\n"));
+  assert.deepEqual(marks.map((mark) => mark.step), ["run.create", "run.queued"], lines.join("\n"));
+  assert.ok(marks.every((mark) => mark.run === run.body.run_id), `each line names the run the create answered: ${run.body.run_id}`);
+  // The create's mark holds the inline agent's work (its first run makes the agent and its revision): it began after the
+  // request was sent and ended before its answer.
+  assert.ok(marks[0].start >= sent - 1 && marks[0].end <= answered + 1, `the create is inside the request: ${JSON.stringify(marks[0])} sent ${sent} answered ${answered}`);
+  assert.equal(marks[1].ms, 0, "the queue is a point");
+  assert.ok(marks[1].end >= marks[0].end);
+  for (const line of lines.filter((one) => / event=step /.test(one))) assert.ok(!line.includes(PROMPT), line);
+  const again = await api("POST", "/runs", body, { "idempotency-key": "step-marks-inline" });
+  assert.equal(again.body.run_id, run.body.run_id, "the replay is the same run");
+  assert.equal(stepMarksOf(lines.join("\n")).length, 2, "a replay creates nothing: no marks");
+});
+
 test("a run on a sandbox in a process of its own: one bash call, and every step from its claim to its first model answer is said once, in order, each line its run's, none with a key or the prompt", { timeout: 120_000 }, async (t) => {
   const { lines, gw, row } = await bashRun(t);
   assert.equal(row.state, "ended", `the run ran: ${JSON.stringify(row)}\n${lines.join("\n")}`);

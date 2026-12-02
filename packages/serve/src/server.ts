@@ -5142,6 +5142,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   async function startInlineRun(req: IncomingMessage) {
     const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+    // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
+    // startRunOf's holds a stored agent's.
+    const at = stepNow();
     if (isObject(body.definition) && body.definition.cli_learning !== undefined) throw new ApiError("input_invalid", "CLI learning references are registered only through /cli-learning/connections on the source machine.");
     if (isObject(body.definition) && body.definition.native !== undefined) throw new ApiError("input_invalid", "Native references are registered only through /native/connect on the source machine; an inline definition cannot create one.");
     const { external, definition, skills, note, revision: pinned, ...run } = body;
@@ -5189,6 +5192,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
       const started = await startInline(store, startDepsFor(run), inline, cutHanded(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets) });
+      if (started.state === "queued") {
+        const mark = stepMarks(started.id, log);
+        mark("run.create", at);
+        mark("run.queued", stepNow());
+      }
       return { status: 202, body: await inputAsSent(await withFileWarning(await viewOverStore(store, started.id, viewDepsFor(linkOrigin(req))), started.id, run.file_ids), started.id, run.input), headers: { location: `/v2/runs/${started.id}` } };
     });
   }
