@@ -1,0 +1,47 @@
+// release-cut.yml: the release commit is made and tagged in the run's own checkout, the gate's checks run on that local tag, and
+// only then are the commit and the tag created on GitHub and the release dispatched. The cut itself is release-cut.mjs
+// (release-cut.test.mjs).
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { parse } from 'yaml';
+
+const workflow = parse(readFileSync(new URL('../.github/workflows/release-cut.yml', import.meta.url), 'utf8'));
+const release = parse(readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
+
+test('every push to main runs it, as a dispatch can, at most one at a time, with no permission but its own job\'s', () => {
+  assert.deepEqual(Object.keys(workflow.on), ['push', 'workflow_dispatch']);
+  assert.deepEqual(workflow.on.push, { branches: ['main'] }, 'main only: no tag, no other branch, no path filter');
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.sha, { description: workflow.on.workflow_dispatch.inputs.sha.description, required: false, type: 'string', default: '' });
+  assert.deepEqual(workflow.permissions, {});
+  assert.deepEqual(workflow.concurrency, { group: 'release-cut', 'cancel-in-progress': false });
+  assert.deepEqual(Object.keys(workflow.jobs), ['cut']);
+  const { cut } = workflow.jobs;
+  assert.equal(cut.if, release.jobs.gate.if, 'where the release runs, and nowhere else');
+  assert.deepEqual(cut.permissions, { contents: 'write', actions: 'write' });
+  assert.equal(cut.environment, undefined, 'it publishes nothing: the release run asks for the approval');
+});
+
+test('the commit is cut and tagged here, checked at the local tag, and only then created on GitHub', () => {
+  const { steps } = workflow.jobs.cut;
+  for (const step of steps.filter(step => step.uses)) assert.match(step.uses, /@[0-9a-f]{40}$/, `${step.uses} is pinned by commit`);
+  assert.deepEqual(steps[0].with, { ref: 'main', 'fetch-depth': 0, 'persist-credentials': false });
+  const at = pattern => steps.findIndex(step => pattern.test(step.run ?? ''));
+  const sha = at(/\[\[ "\$sha" =~ \^\[0-9a-f\]\{40\}\$ \]\]/);
+  const cut = at(/^node scripts\/release-cut\.mjs --sha "\$SHA" >> "\$GITHUB_OUTPUT"$/);
+  const checkout = at(/^git checkout -q --detach "\$RELEASE_TAG"$/);
+  const version = at(/^node scripts\/release-version\.mjs --tag "\$RELEASE_TAG"$/);
+  const gated = at(/^node scripts\/release-gated-cut\.mjs --tag "\$RELEASE_TAG" --cut "\$SHA"$/);
+  const publish = at(/^node scripts\/release-cut\.mjs --publish --tag "\$RELEASE_TAG"$/);
+  assert.ok(sha >= 0 && sha < cut && cut < checkout && checkout < version && checkout < gated && version < publish && gated < publish, 'pick, cut, check, then create');
+  assert.equal(publish, steps.length - 1, 'the last step');
+  assert.match(steps[sha].run, /\$\{INPUT_SHA:-\$GITHUB_SHA\}/, 'the pushed commit, or main\'s head on a dispatch with no input');
+  assert.equal(steps[sha].env.INPUT_SHA, '${{ inputs.sha }}', 'the input reaches the shell through env only');
+  assert.equal(steps[cut].id, 'cut');
+  assert.equal(steps[cut].env.GH_TOKEN, '${{ github.token }}', 'it reads main and the merge queue run');
+  for (const index of [cut, gated]) assert.equal(steps[index].env.SHA, '${{ steps.proven.outputs.sha }}');
+  for (const index of [checkout, version, gated, publish]) assert.equal(steps[index].env.RELEASE_TAG, '${{ steps.cut.outputs.tag }}');
+  for (const index of [version, publish]) assert.equal(steps[index].env.GH_TOKEN, '${{ github.token }}');
+  assert.equal(steps[cut].if, undefined);
+  for (const index of [checkout, version, gated, publish]) assert.equal(steps[index].if, "steps.cut.outputs.skip != 'true'", 'a commit with nothing to release tags nothing');
+});
