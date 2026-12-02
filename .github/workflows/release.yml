@@ -16,7 +16,7 @@ permissions:
 
 # No run-wide concurrency group: each upload job (publish, pypi, box) has its own, so a release's gate, verify job and images run
 # while the release before it uploads, and the jobs after its uploads (fresh-install, image-release, chart, github-release, website)
-# hold nothing but image-release, which moves :beta forward only. The cut tags a release only once every release before it has started its uploads (scripts/release-cut.mjs
+# hold nothing. The cut tags a release only once every release before it has started its uploads (scripts/release-cut.mjs
 # --wait-for-release), so no more than one run waits for a group, where a newer job would cancel the pending one.
 
 jobs:
@@ -669,15 +669,12 @@ jobs:
 
   # Tags the two builds as one image, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once the approved publish job has
   # published the packages and their fresh installation (fresh-install) passed. A manifest list over the two digests, each with its SBOM and max provenance: seconds.
-  # :beta only moves forward, as npm's latest does: it moves to this release only while npm's latest serve is not newer (the rule
-  # scripts/publish-dist-tag.mjs applies to each package), so an older release's run that ends late (a re-run, a slow fresh
-  # installation) never takes it back. The group makes each run's read and move one step: a later one reads after it.
+  # :beta follows npm's latest serve, which only moves forward, so an older release's run that ends late (a re-run, a slow fresh
+  # installation) never takes it back (scripts/image-beta.mjs). No concurrency group: GitHub keeps one job pending in a group and a
+  # newer one cancels it, which would skip that release's chart and GitHub release.
   image-release:
     needs: [fresh-install, image]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
-    concurrency:
-      group: image-beta-release
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -709,24 +706,31 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.22.3'
-      - name: Does beta move to this release?
-        id: beta
-        run: |
-          picked="$(node scripts/publish-dist-tag.mjs --package serve --tag latest)"
-          if [ "$picked" = latest ]; then echo move=true >> "$GITHUB_OUTPUT"; else echo move=false >> "$GITHUB_OUTPUT"; fi
       - name: Tag the release from the two digests
         working-directory: ${{ runner.temp }}/digests
-        env:
-          MOVE_BETA: ${{ steps.beta.outputs.move }}
         run: |
           set -- *
           [ "$#" -eq 2 ] || { echo "::error::expected the amd64 and arm64 digests, found $#: $*" >&2; exit 1; }
           refs=()
           for digest in "$@"; do refs+=("$IMAGE@sha256:$digest"); done
-          beta=()
-          if [ "$MOVE_BETA" = true ]; then beta=(--tag "$IMAGE:beta"); else echo "::notice::$IMAGE:beta stays: npm's latest serve is newer than $RELEASE_TAG"; fi
-          docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "${beta[@]}" "${refs[@]}"
+          docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "${refs[@]}"
           docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"
+      # beta names this release, or npm's newer latest serve once its image is tagged. Read again after each move: an answer that
+      # changed means a newer release published in between, and beta moves again, so the last run to write leaves it on the newest.
+      - name: Move beta forward
+        run: |
+          moved=
+          for try in 1 2 3; do
+            target="$(node scripts/image-beta.mjs --tag "$RELEASE_TAG")"
+            [ "$target" = "$moved" ] && exit 0
+            if ! docker buildx imagetools inspect "$IMAGE:$target" > /dev/null; then
+              echo "::notice::$IMAGE:beta stays: npm's latest serve is ${target#v}, whose image is not tagged yet; its release moves beta"
+              exit 0
+            fi
+            docker buildx imagetools create --tag "$IMAGE:beta" "$IMAGE:$target"
+            moved="$target"
+          done
+          echo "::warning::npm's latest serve changed on each of 3 reads; $IMAGE:beta names $moved"
 
   # The box image (packages/computer/box): what a remote computer with an Archil mount starts from, published once per
   # recipe as ghcr.io/parcha-ai/agentrun-box:<recipe hash> (box/recipe.mjs recipeHash) and tagged with the release, for

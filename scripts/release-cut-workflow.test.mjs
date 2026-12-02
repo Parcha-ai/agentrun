@@ -63,9 +63,9 @@ test('the wait for releases that have not started their uploads runs on main\'s 
 });
 
 // The run holds no group: each upload job holds its own, the groups the cut's wait protects, and the verify job waits for older uploads.
-test('release.yml locks its upload jobs, one group each, and nothing else but image-release (release-workflow.test.mjs); the verify job waits for older uploads last', () => {
+test('release.yml locks its upload jobs, one group each, and nothing else; the verify job waits for older uploads last', () => {
   assert.equal(release.concurrency, undefined, 'no run-wide group: the jobs after the uploads hold nothing');
-  const groups = Object.fromEntries(Object.entries(release.jobs).filter(([name, job]) => job.concurrency && name !== 'image-release').map(([name, job]) => [name, job.concurrency]));
+  const groups = Object.fromEntries(Object.entries(release.jobs).filter(([, job]) => job.concurrency).map(([name, job]) => [name, job.concurrency]));
   assert.deepEqual(groups, {
     publish: { group: 'npm-beta-release', 'cancel-in-progress': false },
     pypi: { group: 'pypi-beta-release', 'cancel-in-progress': false },
