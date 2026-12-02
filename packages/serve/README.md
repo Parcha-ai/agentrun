@@ -4555,19 +4555,32 @@ words.
 
 #### What an agent learns, on an API-only server
 
-On an [API-only](#api-only) server the same host judges what an agent [learns](#learning) before it is kept, over the
-same hook, URL and secret. Two kinds of POST go to it, `kind` in the signed body (a body with no `kind` is a firing):
+On an [API-only](#api-only) server the same host judges what an agent [learns](#learning) before it is kept, and again
+before a run is given it, over the same hook, URL and secret. Three kinds of POST go to it, `kind` in the signed body (a
+body with no `kind` is a firing):
 
 ```json
 { "kind": "learning_correction", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
   "correction": { "line": "- Use metric units.\n", "file": "- Always cite sources.\n- Use metric units.\n" } }
 { "kind": "learning_workflow", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
-  "workflow": { "name": "answer", "workflow": "{ \"v\": 2, ... }", "readme": "---\nname: answer\n..." } }
+  "workflow": { "name": "answer", "workflow": "{ \"v\": 2, ... }", "readme": "---\nname: answer\n...",
+                "description": "Answers a support ticket" } }
+{ "kind": "learning_served", "event_id": "srv_...", "agent_id": "digest", "run_id": "run_...",
+  "labels": { "job": "job_123" },
+  "items": [ { "id": "corrections", "kind": "corrections", "text": "- Always cite sources.\n- Use metric units." },
+             { "id": "workflow:answer", "kind": "workflow", "name": "answer", "description": "Answers a support ticket",
+               "workflow": "{ \"v\": 2, ... }" } ] }
 ```
 
 - `learning_correction`: `file` is `corrections.md` as it would be saved with the run's new line (`line`): every later
   run reads all of it. Asked inside the save; a save another write beat asks again over the newer file.
 - `learning_workflow`: a draft its run's compile turn wrote, once it passed every other check, as it would be committed.
+  `description` is its README's, the line a run's `learned_workflow` tool will show the model.
+- `learning_served`: what a run of a learning agent is about to be given, asked at each claim of the run, before the
+  model sees any of it: its `# Learned` corrections as its prompt would hold them (`corrections`), and each learned
+  workflow its `learned_workflow` tool would run (`workflow:<name>`), a champion's text in place of a revision not
+  promoted. One ask holds every item, at most 256. It covers what was kept before the host judged learning, and what
+  the host would judge otherwise now.
 
 `event_id` is the message's `webhook-id`. The host answers 2xx with `{"verdict": "keep"}` or
 `{"verdict": "refuse", "category": "..."}` (lower case, digits and `_`; any other category is left out). Any other
@@ -4575,6 +4588,17 @@ answer, none within 10 s, or no hook at all keeps nothing of what was asked: a r
 out of its run's merge (a draft beside it still lands), and a refused or unjudged draft is never committed, and its
 compile turn asks the model nothing more (it is the compile's failed attempt). The run itself stands: it ended before
 its learning was asked about. The run's learning says why, with the rule `host_refused` or `host_unjudged`.
+
+A `learning_served` ask is answered 2xx with `{"verdicts": [{"id": "corrections", "verdict": "keep"}, {"id":
+"workflow:answer", "verdict": "refuse"}]}`. The run is given only the items answered `keep`. An item answered `refuse`
+is withheld as `refused`; one the answer leaves out, and every item on any other answer or none within 10 s, as
+`unjudged`. The run is never held: it runs without what was withheld, and the model is told nothing of it. Withheld
+corrections leave the run's `# Learned` section empty; a withheld workflow is off the tool, is not served first and is
+not asked to be revised (`first_choice.reason` `withheld` when it would have been), and a replay run of it is refused.
+`GET /runs/{id}/learning` lists `withheld` (`[{ "item", "why" }]`), and `learned_chars` is 0 when the corrections were.
+This ask goes only from an API-only server with a hook (its `learning_judge` row `{ judged, relay }` both true); a
+server that is not API-only, or one with no hook, or a run that learns nothing or has nothing learned to give, asks
+nothing and is given what it was before.
 
 The secret stays the server's: a runner beside the server asks it in its process, and a runner apart writes the ask to
 the store (`learning_ask:<event_id>`), which the server sends and answers within the same 10 s. A server that is not

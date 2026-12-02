@@ -1172,7 +1172,7 @@ export interface components {
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
     }[] | null;
-    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
   RunCreate: {
     input: Record<string, unknown>;
@@ -1527,7 +1527,7 @@ export interface components {
       outcome: "answered" | "handed_back" | "failed" | "refused";
       usd: number | null;
     }[] | null;
-    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | null;
+    first_choice?: "served" | "replay" | "replay_missing" | "none_laid" | "off" | "none_fit" | "many_fit" | "not_promoted" | "champion_misfit" | "many_champions" | "cost_stop" | "no_by_hand_cost" | "past_unread" | "held" | "withheld" | null;
   };
   SecretMeta: {
     name: string;
@@ -3761,6 +3761,10 @@ export interface operations {
       seed_failed: "unreadable" | "not_copied" | "other_disk" | null;
       seed_waited: "ended" | "timed_out" | null;
       learned_chars: number;
+      withheld: {
+        item: string;
+        why: "refused" | "unjudged";
+      }[];
       merged: string | null;
       workflows: {
         file: string;

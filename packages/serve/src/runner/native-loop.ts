@@ -28,6 +28,8 @@ import { reflectRequestId } from './end-of-run.js';
 import { journalEntries } from './journal-reader.js';
 import { HOST_PHASE } from '../timeline/index.js';
 import { KINDS } from './journal-kinds.js';
+import { servedCheckOf } from '../learning-judge.js';
+import { servedLearning } from './learning-served.js';
 import { bookedSpend, cliRunMetrics } from './metrics.js';
 import { stopEnd, type AlsoRow, type Claim, type LoopFactory, type StopReason } from './loop-contract.js';
 import { END_PATCH_MS, END_PATCH_UNKNOWN, REAL_TIMER } from './loop.js';
@@ -190,10 +192,12 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     // A reclaimed claim before the durable dispatch marker can safely replace only its own additive files.
     await rm(join(host.data,'native-context',claim.runId),{recursive:true,force:true});
     // What the agent learned reaches a native run as its # Learned section alone (its corrections): read only, nothing
-    // in the source project is laid or replaced.
-    const learned={text:launch.learning?.section};
+    // in the source project is laid or replaced. Put to the launch hook's host first (runner/learning-served.ts): withheld,
+    // the run is given none, and its learningLaid entry says so.
+    const served=launch.learning?.section?await servedLearning(servedCheckOf(host.store.settings,host.data),{agentId,runId:claim.runId,labels:source.labels},{section:launch.learning.section,workflows:[],choice:{reason:'none_laid'}},launch):undefined;
+    const learned={text:served?served.section:launch.learning?.section};
     await append(`${MARK}.configuration`,{...target,learning_revision:launch.learning?.seed??null});
-    if(launch.learning)await append(KINDS.learningLaid,{workflows:[]});
+    if(launch.learning)await append(KINDS.learningLaid,{workflows:[],...(served?.withheld.length?{withheld:served.withheld.map(({item,why})=>({item,why}))}:{})});
     const content=inputMessage(launch.input);
     await append(KINDS.message,{role:'person',text:content,at:Date.now(),...(launch.inputOrigin?{origin:launch.inputOrigin}:{})});
     await append(`${MARK}.sending`,{phase:'task'});await deps.flush();

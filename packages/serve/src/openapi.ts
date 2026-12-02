@@ -1551,7 +1551,7 @@ const RUN_PATH: Record<string, Json> = {
   },
   first_choice: {
     oneOf: [{ enum: [...FIRST_REASONS] }, { type: "null" }],
-    description: "Why the platform ran a learned workflow first on the run's last claim, or why not: `served`; `replay`, a replay run serves the workflow it replays; `replay_missing`; `none_laid`, the agent learns no workflow (or its run is not agentic); `off`, its launch set `workflow_first: false`; `none_fit`, no workflow takes its input; `many_fit`, more than one does; `not_promoted`, the one that does is not checked to serve yet; `champion_misfit`, the revision serving in its place does not take the input; `many_champions`; `cost_stop`, the money rule stopped it, over its cost by hand; `no_by_hand_cost`, the money rule stopped it, with no cost by hand to hold its served runs to (it is never served unchecked); `past_unread`, the money rule could not read the agent's past runs, so nothing ran first (it fails closed); `held`, a check refused the claim's workflow. Null on a run whose end recorded none (one that does not learn, or an SDK or native run).",
+    description: "Why the platform ran a learned workflow first on the run's last claim, or why not: `served`; `replay`, a replay run serves the workflow it replays; `replay_missing`; `none_laid`, the agent learns no workflow (or its run is not agentic); `off`, its launch set `workflow_first: false`; `none_fit`, no workflow takes its input; `many_fit`, more than one does; `not_promoted`, the one that does is not checked to serve yet; `champion_misfit`, the revision serving in its place does not take the input; `many_champions`; `cost_stop`, the money rule stopped it, over its cost by hand; `no_by_hand_cost`, the money rule stopped it, with no cost by hand to hold its served runs to (it is never served unchecked); `past_unread`, the money rule could not read the agent's past runs, so nothing ran first (it fails closed); `held`, a check refused the claim's workflow; `withheld`, the launch hook's host did not keep the workflow that would have served first for the run, so the agent took it. Null on a run whose end recorded none (one that does not learn, or an SDK or native run).",
     "x-agentrun-serve": "path/1",
   },
 };
@@ -1964,7 +1964,15 @@ const RUN_LEARNING = {
       seed: { ...NULL_STRING, description: "The commit of main the run started from; null when its seed failed." },
       seed_failed: { enum: ["unreadable", "not_copied", "other_disk", null], description: "Why the run started with nothing learned, when it did: `unreadable`, its agent's learning could not be read; `not_copied`, what was read could not be made into its start; `other_disk`, it runs on a disk of its own, which learns nothing. null when its seed was read." },
       seed_waited: { enum: ["ended", "timed_out", null], description: "When the run was started while another run of its agent was still keeping what it learned (its job ended with its learning reflecting, or a follow-up turn running), its first claim waited for that, then read its seed again: `ended`, it ended first; `timed_out`, the runner's bound (3 minutes by default) ran out and it started from its agent's learning as it was then. null when it waited on none." },
-      learned_chars: { ...COUNT, description: "The length in characters of the # Learned text the run was given (its owner's corrections as its start read them, cut of the host's secrets); 0 when it was given none." },
+      learned_chars: { ...COUNT, description: "The length in characters of the # Learned text the run was given (its owner's corrections as its start read them, cut of the host's secrets); 0 when it was given none, or the launch hook's host withheld its corrections (`withheld`)." },
+      withheld: {
+        type: "array",
+        items: closed({
+          item: { type: "string", description: "What was withheld: `corrections`, the run's # Learned corrections, or `workflow:<name>`, one learned workflow." },
+          why: { enum: ["refused", "unjudged"], description: "`refused`, the host refused it; `unjudged`, the host gave no verdict on it (no answer in time, an answer in no shape, or none for that item)." },
+        }),
+        description: "What the launch hook's host did not keep of what the run would have been given of its agent's learning, at any of its claims, each item once: the run ran on without it, and was told nothing of it. Each claim asks the host before the run is given its corrections or its learned workflows, on a server with a launch hook; empty on one with none, and on a run whose host kept everything.",
+      },
       merged: { ...NULL_STRING, description: "Its merge commit on main, once merged." },
       workflows: { type: "array", items: MERGED_WORKFLOW, description: "The workflow draft its merge wrote, `pending` while it waits for the owner's OK; empty when none." },
       corrections: { ...COUNT, description: "How many lines of its owner's words its merge added to corrections.md: 1 when a correction was kept, else 0." },

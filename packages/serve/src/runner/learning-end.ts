@@ -40,7 +40,7 @@ import { loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
 import { draftDryRunApart } from "../learn/dry-run-apart.js";
-import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
+import { type DraftDecisions, draftDecisionProviders, draftFiles, draftMcpTools, frontMatter, unpricedCalls, WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { DECISION_PROVIDER_KEYS } from "../tool-plane.js";
 import { handedValuesOf } from "../handed-values.js";
 import { excerptShown, MIN_SECRET, redactSecrets } from "../learn/secrets.js";
@@ -503,7 +503,7 @@ export async function checkDraftOf(deps: LearningEndDeps, input: { runId: string
   if (text !== json && at.text(jsonPath) === text && at.text(readmePath) === readme) return { errors: [] };
   // Last, the host's judge of the draft as it would be committed: one it refuses, or could not judge, is never committed,
   // and no attempt follows (`final`), so the compile model is never asked to write around it.
-  const judged = await judgedProblems(deps, { kind: "learning_workflow", agent_id: input.agentId, run_id: input.runId, round: input.round ?? 1, workflow: { name, workflow: text, readme } }, jsonPath);
+  const judged = await judgedProblems(deps, { kind: "learning_workflow", agent_id: input.agentId, run_id: input.runId, round: input.round ?? 1, workflow: { name, workflow: text, readme, description: frontMatter(readme)?.get("description") ?? "" } }, jsonPath);
   if (judged.length) return { ...refused(judged), final: true };
   const files = [{ path: jsonPath, text }, { path: readmePath, text: readme }];
   return {
