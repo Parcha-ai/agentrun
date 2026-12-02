@@ -28,6 +28,7 @@
 // it on only with an address of that origin. The address row and the key row are written one after the other, and a
 // runner in another process may read them between the two writes, or after a write that failed: a pair that does not
 // match is read as a gateway with no key, so a key never goes to an address it was not saved for.
+import { createHash } from "node:crypto";
 import { textUpTo } from "./answer-text.js";
 import { gatewayBase, HarnessUnavailable, modelGatewayBase } from "./provider.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
@@ -406,6 +407,44 @@ async function listModels(root: string, key: string | undefined, fetcher: typeof
   const ids = [...new Set(data.flatMap((entry) => (isObject(entry) && typeof entry.id === "string" && !idIssue(entry.id) && !(key && entry.id.includes(key)) ? [entry.id] : [])))].slice(0, MAX_LISTED);
   return { ok: true, models: ids };
 }
+
+/** What serve's gateway listed at its last read (gatewayLists), by its base and a digest of its key. */
+const listings = new Map<string, Promise<GatewayTest>>();
+
+/**
+ * Whether serve's gateway (AGENT_MODEL_BASE_URL, asked with AGENT_MODEL_API_KEY) lists `id`, as a run sends it there, at
+ * GET <base>/v1/models: `{listed: true}`, else why not, in words. The list is read once per gateway and kept; a miss
+ * reads it again, so a model the gateway serves since is found, and a read that fails is not kept. Calls at once share
+ * one read.
+ */
+export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: typeof fetch = fetch): Promise<{ listed: true } | { listed: false; why: string }> {
+  let root: string;
+  try {
+    root = modelGatewayBase(env[BASE_VAR] ?? "");
+  } catch (error) {
+    return { listed: false, why: (error as Error).message.replace(/\.$/, "") };
+  }
+  const key = env[GATEWAY_KEY_ENV] || undefined;
+  const at = `${root}\n${key ? createHash("sha256").update(key).digest("hex") : ""}`;
+  const read = (): Promise<GatewayTest> => {
+    const reading = listModels(root, key, fetcher).catch((error): GatewayTest => ({ ok: false, why: String((error as Error)?.message ?? error) }));
+    listings.set(at, reading);
+    void reading.then((answer) => { if (!answer.ok && listings.get(at) === reading) listings.delete(at); });
+    return reading;
+  };
+  const kept = listings.get(at);
+  let answer = await (kept ?? read());
+  // A miss on a kept list reads it again, once, unless a call since has started a read of its own.
+  if (kept && !(answer.ok && answer.models.includes(id))) {
+    const now = listings.get(at);
+    answer = await (now && now !== kept ? now : read());
+  }
+  if (answer.ok && answer.models.includes(id)) return { listed: true };
+  return { listed: false, why: answer.ok ? `the gateway does not list ${id} at GET ${root}/v1/models` : `the gateway's list of models could not be read: ${answer.why.replace(/\.$/, "")}` };
+}
+
+/** Forgets every gateway's list (gatewayLists), as a restart does: for tests. */
+export const forgetGatewayLists = (): void => listings.clear();
 
 /** The gateway's own words after a refusal: its JSON's error message, else its text, short. */
 function detail(text: string, scrub: (text: string) => string): string {

@@ -6,7 +6,10 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { choiceUnrunnable, packageModel, packageTiers } from "../dist/templates.js";
-import { forgetGatewayLists } from "../dist/model-gateway.js";
+import * as modelGateway from "../dist/model-gateway.js";
+
+/** Forgets the gateway lists the server keeps (none to forget where it keeps none). */
+const forgetGatewayLists = () => modelGateway.forgetGatewayLists?.();
 
 const KEY = "fake-test-key";
 
