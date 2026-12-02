@@ -125,3 +125,41 @@ test("on a server of its own the owner's session and a console API key are refus
   const plain = await page("POST", runs, { input: { content: "Go." } });
   assert.equal(plain.status, 202, plain.text);
 });
+
+test("the run read says a wait for the account's computers as waiting_for, while no runner holds the run under the backoff its give-back recorded; a list's item never does, and the served document describes it", { timeout: 120_000 }, async (t) => {
+  const server = await backend(t);
+  const runs = await workspaceAgent(server);
+  const started = await send(server, "POST", runs, { body: { input: { content: "Go." }, capacity: ZERO } });
+  assert.equal(started.status, 202, started.text);
+  const id = started.body.run_id;
+  const read = async () => {
+    const answer = await send(server, "GET", `/v2/runs/${id}`);
+    assert.equal(answer.status, 200, answer.text);
+    return answer.body;
+  };
+  assert.equal("waiting_for" in (await read()), false, "queued, never given back: no wait");
+
+  // A runner's give-back for capacity (runner.ts): its wait recorded under the claim, then the claim released queued with
+  // that backoff.
+  const store = server.store;
+  const claim = await store.claim(id, "runner-cap", { leaseMs: 30_000 });
+  const since = Date.now();
+  const retryAt = since + 5_000;
+  await store.settings.put(`capacity-wait:${id}`, { since, retryAt });
+  assert.equal("waiting_for" in (await read()), false, "while the claim holds it: no wait");
+  await store.release(claim, { state: "queued", backoffUntil: retryAt });
+  const waiting = await read();
+  assert.deepEqual(waiting.waiting_for, { reason: "capacity", since: new Date(since).toISOString(), retry_at: new Date(retryAt).toISOString() });
+  assert.equal(waiting.status, "queued");
+  assert.equal(waiting.claim, null);
+  const listed = (await send(server, "GET", "/v2/runs?limit=100")).body.runs.find((run) => (run.id ?? run.run_id) === id);
+  assert.ok(listed, "listed");
+  assert.equal("waiting_for" in listed, false, "a list's item says none");
+
+  const doc = (await send(server, "GET", "/v2/openapi.json", { token: SCOPED, workspace: W1 })).body;
+  const field = doc.components.schemas.Run.properties.waiting_for;
+  assert.deepEqual(field.required, ["reason", "since", "retry_at"]);
+  assert.equal(field.properties.reason.const, "capacity");
+  assert.equal(field["x-agentrun-serve"], "runcapacity/1");
+  assert.equal(doc.components.schemas.RunSummary.properties.waiting_for, undefined);
+});

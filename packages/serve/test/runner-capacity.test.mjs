@@ -10,14 +10,19 @@
 //   - a run stopped while its account is full (parked with no computer kept, or interrupted while it ran) ends stopped
 //     with no loop and no slot: a stop is never held back;
 //   - a batch whose capacities can't be read is given back with a backoff: nothing is made on a guess;
-//   - a poll's claims read their capacities in one store read, never a launch a claim.
+//   - a poll's claims read their capacities in one store read, never a launch a claim;
+//   - a run that waits records its wait (capacity-wait:<run>: since, kept across its give-backs, and the backoff its
+//     latest one set), which its read says (waiting_for); a claim that takes a computer deletes it, and so does a cancel
+//     (the route's own, which an owner's cancel, an erasure and a ban all send) that ends the waiting run;
+//   - a wait a delete missed is never said under another backoff, nor while a runner holds the run.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { startRunner } from "../dist/runner/runner.js";
 import { launchBody } from "../dist/run-launch.js";
-import { capacityBackoffMs } from "../dist/capacity-slots.js";
+import { capacityBackoffMs, capacityWaitOf } from "../dist/capacity-slots.js";
+import { cancel } from "../dist/runs-over-store.js";
 import { stores, until } from "./runner-support.mjs";
 
 const TIMING = { leaseMs: 60_000, renewEveryMs: 50, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 20, interruptBackoffMs: 60_000 };
@@ -260,4 +265,84 @@ test("a batch whose capacities can't be read is given back with a backoff, said 
 test("the runner's own backoff is capacityBackoffMs unless told: 5 s doubling to 30 s", () => {
   assert.ok(capacityBackoffMs(1) <= 5_000 && capacityBackoffMs(1) >= 4_000);
   assert.ok(capacityBackoffMs(4) <= 30_000 && capacityBackoffMs(4) >= 24_000);
+});
+
+/** Run `runId`'s recorded wait for its account's computers, as its settings row holds it (undefined when none). */
+const waitRow = (server, runId) => server.settings.get(`capacity-wait:${runId}`);
+
+/** Run `runId`'s wait as its row and its recorded wait say it while no runner holds it: `{ since, retryAt }` once the
+ *  recorded backoff is the row's own, else undefined. */
+async function recordedWait(server, runId) {
+  const row = await server.runs.get(runId);
+  const wait = await waitRow(server, runId);
+  return row.runner === null && wait && wait.retryAt === row.backoffUntil ? wait : undefined;
+}
+
+test("a run that waits for its account's computers records its wait, which its read says: since kept across its give-backs, retry_at its latest backoff; a claim that takes a computer deletes it", { timeout: 60_000 }, async (t) => {
+  const { server, loops, capacityBacks, now } = await setUp(t, { runner: { capacityBackoff: () => 300 } });
+  for (let i = 1; i <= 5; i++) await run(server, `run-${i}`);
+  await until(async () => loops.started.size === 5, "the five start");
+  const queuedAt = now();
+  await run(server, "run-6");
+  const first = await until(() => recordedWait(server, "run-6"), "its first give-back records its wait");
+  assert.ok(first.since >= queuedAt && first.since <= now(), `since is its first give-back: ${first.since - queuedAt} ms after its queue`);
+  const second = await until(async () => {
+    const wait = await recordedWait(server, "run-6");
+    return wait && wait.retryAt !== first.retryAt ? wait : undefined;
+  }, "a later give-back moves its retry", 10_000);
+  assert.equal(second.since, first.since, "since kept: when the wait began");
+  assert.ok(second.retryAt > first.retryAt);
+  assert.equal(capacityBacks("run-6").length, 1, "still said once");
+
+  // Its read, from the same rows: what GET /runs/{run_id} serves (store-view.ts).
+  const said = await until(async () => {
+    const row = await server.runs.get("run-6");
+    const { waiting_for } = await capacityWaitOf(server.settings, row);
+    return waiting_for && { row, waiting_for };
+  }, "its read says the wait");
+  assert.deepEqual(said.waiting_for, { reason: "capacity", since: new Date(first.since).toISOString(), retry_at: new Date(said.row.backoffUntil).toISOString() });
+
+  loops.finish("run-1");
+  await until(async () => loops.started.has("run-6"), "it starts once run-1's computer is free", 15_000);
+  await until(async () => (await waitRow(server, "run-6")) === undefined, "the claim that took a computer deleted its wait");
+  assert.deepEqual(await capacityWaitOf(server.settings, await server.runs.get("run-6")), {}, "its read says no wait");
+});
+
+test("a run cancelled while it waits for its account's computers (the cancel route's own write, as an owner's cancel, an erasure and a ban send it) ends cancelled with no loop, and its wait goes with it", { timeout: 60_000 }, async (t) => {
+  const { server, loops, capacityBacks } = await setUp(t);
+  for (let i = 1; i <= 5; i++) await run(server, `run-${i}`);
+  await until(async () => loops.started.size === 5, "the five start");
+  await run(server, "run-6");
+  await until(() => recordedWait(server, "run-6"), "it waits, its wait recorded");
+  await until(async () => capacityBacks("run-6").length === 1, "its give-back said");
+
+  // POST /runs/{run_id}/cancel's write (runs-over-store.ts cancel): one cancel command row.
+  assert.equal(await cancel(server, { id: "run-6", agentId: "agent-sandbox", kind: "agentic", cancelled: false, terminal: false }), true);
+  await until(async () => ["stopped", "ended", "failed"].includes((await server.runs.get("run-6")).state), "it ends", 15_000);
+  const row = await server.runs.get("run-6");
+  assert.equal(row.outcome, "cancelled", "ended cancelled");
+  assert.equal(row.runner, null);
+  assert.equal(loops.started.has("run-6"), false, "no loop started on it");
+  await until(async () => (await waitRow(server, "run-6")) === undefined, "its wait deleted with its end");
+  assert.deepEqual(await capacityWaitOf(server.settings, row), {});
+});
+
+test("a recorded wait is said only under the backoff it recorded, with no runner holding the run: never under another backoff (an interrupt's), nor while it is claimed", { timeout: 60_000 }, async () => {
+  const { server, clock, now } = await stores();
+  await agentWith(server, "agent-sandbox", { kind: "sandbox", provider: "faux-sandbox" });
+  await run(server, "run-w");
+  const since = now() - 60_000;
+  const recorded = now() + 5_000;
+  // A wait recorded for the run, as a give-back records it before its release.
+  await server.settings.put("capacity-wait:run-w", { since, retryAt: recorded });
+  const read = async () => capacityWaitOf(server.settings, await server.runs.get("run-w"));
+  assert.deepEqual(await read(), {}, "queued with no backoff: no wait said");
+  const claim = await server.claim("run-w", "runner-other", { leaseMs: 30_000 });
+  assert.deepEqual(await read(), {}, "claimed: no wait said");
+  await server.release(claim, { state: "queued", backoffUntil: recorded + 7_000 });
+  assert.deepEqual(await read(), {}, "released under another backoff (an interrupt's): no wait said");
+  clock.skewMs += 13_000;
+  const again = await server.claim("run-w", "runner-other", { leaseMs: 30_000 });
+  await server.release(again, { state: "queued", backoffUntil: recorded });
+  assert.deepEqual(await read(), { waiting_for: { reason: "capacity", since: new Date(since).toISOString(), retry_at: new Date(recorded).toISOString() } }, "under the backoff it recorded: said");
 });

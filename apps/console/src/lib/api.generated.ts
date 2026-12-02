@@ -1051,6 +1051,11 @@ export interface components {
       epoch: number;
       until: string;
     } | null;
+    waiting_for?: {
+      reason: "capacity";
+      since: string;
+      retry_at: string;
+    };
     place: {
       mode: "runner";
     } | {

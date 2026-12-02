@@ -1160,6 +1160,7 @@ __all__ = [
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
     "RunTrigger",
+    "RunWaitingFor",
     "RunWorkflow",
     "RunWorkflowCallsItem",
     "RunsResource",
@@ -6045,6 +6046,7 @@ class Run(_RunRequired, total=False):
     file_ids: list[str]
     warnings: list[InputIssue]
     claim: RunClaim | None
+    waiting_for: RunWaitingFor
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
@@ -6214,6 +6216,12 @@ class RunClaim(TypedDict):
     runner: str
     epoch: int
     until: str
+
+
+class RunWaitingFor(TypedDict):
+    reason: Literal["capacity"]
+    since: str
+    retry_at: str
 
 
 class RunPlace1(TypedDict):

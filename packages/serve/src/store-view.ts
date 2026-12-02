@@ -15,6 +15,7 @@ import { currentLearning, holdsForOk, type ItemStatus, type Learning, learningVi
 import { said } from "./learning-words.js";
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
 import { CAPACITY_REASON, capacityEndMessage } from "./computer-capacity.js";
+import { capacityWaitOf } from "./capacity-slots.js";
 import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
@@ -963,6 +964,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a
     // reclaim shows a new runner and a higher epoch. Additive on the Run (openapi claim/1).
     claim: run.live ? { runner: runRow.runner!, epoch: runRow.epoch, until: iso(runRow.claimedUntil!) } : null,
+    // While no runner holds it because its account's computers are all held (its launch's capacity): since when it waits,
+    // and when its claim is tried again (runcapacity/1). Absent otherwise; read only for a run no runner holds with a backoff.
+    ...(await capacityWaitOf(store.settings, runRow)),
     ...(launch?.effort ? { effort: launch.effort } : {}),
     created_at: iso(runRow.startedAt),
     updated_at: iso(run.updatedAtMs),

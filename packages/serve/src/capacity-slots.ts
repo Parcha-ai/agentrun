@@ -14,13 +14,14 @@
 // go of the rows no live run holds, then tries once more; the runner lets go of a run's rows as it releases its claim.
 //
 // Over the computer limit a claim makes nothing: the runner gives it back with a backoff (runner.ts), its state as it was,
-// and a later poll tries again. Over a browser limit the browser tool is answered rate_limited, retryable, in capacity
+// and a later poll tries again. Its wait is one more row, capacity-wait:<run> (when it began, and the backoff its latest
+// give-back set), which the run's read says as `waiting_for` while no runner holds it. Over a browser limit the browser tool is answered rate_limited, retryable, in capacity
 // words. A row an existing key holds wins even at the limit: a claim taking back its kept computer, or a session
 // opened again under its tag, is never refused for itself.
 import { randomUUID } from "node:crypto";
 import type { InputIssue } from "./errors.js";
 import type { Json } from "./validate.js";
-import { type RunRow, type Settings, type Store, StoreLaunchMissing } from "./store/store.js";
+import { FINAL_STATES, type RunRow, type Settings, type Store, StoreLaunchMissing } from "./store/store.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { browserHeld } from "./browser-hold.js";
 import { KEPT_DELETE_MS, keptKeyOf, keptOf } from "./workspace/computer-kept.js";
@@ -214,6 +215,42 @@ export const CAPACITY_BACKOFF_MS = 5_000;
 export const CAPACITY_BACKOFF_MAX_MS = 30_000;
 export const capacityBackoffMs = (inARow: number, random: () => number = Math.random): number =>
   Math.round(Math.min(CAPACITY_BACKOFF_MAX_MS, CAPACITY_BACKOFF_MS * 2 ** Math.max(0, Math.min(inARow - 1, 10))) * (1 - 0.2 * random()));
+
+/** The settings row of run `runId`'s wait for its account's computers, which its read says (`waiting_for`, capacityWaitOf):
+ *  when the wait began and the backoff its latest give-back set. The give-back writes it before it releases the claim
+ *  (markCapacityWait); a claim that passes the gate, and an end with no loop (a stop or cancel of a run that waits),
+ *  delete it (clearCapacityWait). */
+export const capacityWaitKey = (runId: string): string => `capacity-wait:${part(runId)}`;
+/** A wait's row: `since`, when its first give-back in a row was written (kept by the ones after); `retryAt`, the
+ *  backoff_until its latest give-back released the run with. */
+type CapacityWait = { readonly since: number; readonly retryAt: number };
+const capacityWaitOfRow = (value: unknown): CapacityWait | undefined => {
+  const { since, retryAt } = (value ?? {}) as { since?: unknown; retryAt?: unknown };
+  return Number.isSafeInteger(since) && Number.isSafeInteger(retryAt) ? { since: since as number, retryAt: retryAt as number } : undefined;
+};
+
+/** Records that run `runId` waits for its account's computers until `retryAt` (the backoff its give-back is about to
+ *  release it with), at `at`: its `since` kept from a wait already recorded, so it says when the wait began. */
+export async function markCapacityWait(settings: Pick<Settings, "get" | "put">, runId: string, retryAt: number, at: number): Promise<void> {
+  const was = capacityWaitOfRow(await settings.get(capacityWaitKey(runId)));
+  await settings.put(capacityWaitKey(runId), { since: was?.since ?? Math.round(at), retryAt });
+}
+
+/** Deletes run `runId`'s wait for its account's computers, if one is recorded. */
+export async function clearCapacityWait(settings: Pick<Settings, "remove">, runId: string): Promise<void> {
+  await settings.remove(capacityWaitKey(runId));
+}
+
+/** What the read of run `row` says of its wait for its account's computers (runcapacity/1 `waiting_for`): `since`, when it
+ *  began, and `retry_at`, when its claim is tried again. Said only while no runner holds the run, it is not final, and the
+ *  backoff its row carries is the one its latest give-back for capacity set: a recorded wait a delete missed never reads
+ *  under a later interrupt's or resume's backoff, nor once a claim cleared the backoff. Nothing otherwise. */
+export async function capacityWaitOf(settings: Pick<Settings, "get">, row: Pick<RunRow, "id" | "runner" | "state" | "backoffUntil">): Promise<{ readonly waiting_for?: { readonly reason: "capacity"; readonly since: string; readonly retry_at: string } }> {
+  if (row.runner !== null || row.backoffUntil === null || FINAL_STATES.includes(row.state)) return {};
+  const wait = capacityWaitOfRow(await settings.get(capacityWaitKey(row.id)));
+  if (wait === undefined || wait.retryAt !== row.backoffUntil) return {};
+  return { waiting_for: { reason: "capacity", since: new Date(wait.since).toISOString(), retry_at: new Date(row.backoffUntil).toISOString() } };
+}
 
 /** The browser tool's words when the run's account's (or the run's own) browser sessions are all open: retryable. */
 export const BROWSER_SLOTS_WORDS = "the browser is at capacity: every browser session this account's runs may have open at once is open now. No session was started. Close a session you no longer need, or try again shortly.";

@@ -27,7 +27,7 @@ import { type Claim, ClaimRefused, type Command, type Journal, type Loop, type L
 import { FrameTooLarge } from "./run-channel.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
 import { FINAL_STATES, type Fenced, RunFinal, type RunLaunchCapacity, type RunPatch, type RunState } from "../store/store.js";
-import { capacityBackoffMs, readCapacity, settleRunSlots, slotScope, takeComputerSlot } from "../capacity-slots.js";
+import { capacityBackoffMs, clearCapacityWait, markCapacityWait, readCapacity, settleRunSlots, slotScope, takeComputerSlot } from "../capacity-slots.js";
 import { readPlace } from "../run-launch.js";
 import { settingOf } from "../workspace/computer-for-claim.js";
 import { namesPaired } from "../workspace/attached-computers.js";
@@ -1365,7 +1365,10 @@ export function startRunner(options: RunnerOptions): Runner {
       const place = readPlace(named.place);
       const setting = await settingOf({ runId: claim.runId, epoch: claim.epoch, revisionId: row.revisionId, ...(place ? { place } : {}) }, { agents: store.agents });
       if (!setting || !SLOTTED_KINDS.has(setting.kind) || namesPaired(setting)) return undefined;
-      return (await takeComputerSlot({ settings: store.settings, runs: { get: (id) => runs.get!(id) }, now }, { scope, runId: claim.runId, capacity })) === "full" ? { wait: "full", wakeAt } : undefined;
+      if ((await takeComputerSlot({ settings: store.settings, runs: { get: (id) => runs.get!(id) }, now }, { scope, runId: claim.runId, capacity })) === "full") return { wait: "full", wakeAt };
+      // Its computer is counted now: a wait an earlier give-back recorded for it (this runner's or another's) is over.
+      await clearWait(claim.runId);
+      return undefined;
     } catch {
       return { wait: "unread", ...(wakeAt !== undefined ? { wakeAt } : {}) };
     }
@@ -1379,6 +1382,20 @@ export function startRunner(options: RunnerOptions): Runner {
     if (claim.from === "queued") return { state: "queued", backoffUntil: until };
     if (claim.from !== "parked") return { backoffUntil: until };
     return { state: "parked", backoffUntil: until, wakeAt: wakeAt === null ? null : wakeAt === undefined || wakeAt <= now() ? until : wakeAt };
+  };
+
+  /** Records that claim `claim`'s run waits for its account's computers until `until` (capacity-slots.ts markCapacityWait),
+   *  before its give-back releases it, so its read never finds it unclaimed with that backoff and no wait said; never
+   *  throws (a run whose wait could not be written still waits, its read saying none until its next give-back). */
+  const markWait = async (claim: Claim, until: number): Promise<void> => {
+    if (!store.settings) return;
+    await markCapacityWait(store.settings, claim.runId, until, now()).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "capacity wait", message: message(error) }));
+  };
+  /** Deletes run `runId`'s recorded wait for its account's computers (capacity-slots.ts clearCapacityWait); never throws (a
+   *  wait left behind is never said: its read wants the backoff it recorded, which a claim clears). */
+  const clearWait = async (runId: string): Promise<void> => {
+    if (!store.settings) return;
+    await clearCapacityWait(store.settings, runId).catch((error: unknown) => emit({ type: "error", runId, step: "capacity wait", message: message(error) }));
   };
 
   /** Lets go of run `runId`'s slots no live hold keeps (capacity-slots.ts settleRunSlots), for a run this runner claimed
@@ -1499,11 +1516,14 @@ export function startRunner(options: RunnerOptions): Runner {
       const deadlines = await learningDeadlinesOf(claims);
       // The capacities their launches name, one read for all of it too (capacitiesOf): never a launch read a claim.
       const capacities = await capacitiesOf(claims);
-      /** Ends `claim`'s run on its untaken `stop` with no loop (endRetried), among the runner's endings until it lands. */
+      /** Ends `claim`'s run on its untaken `stop` with no loop (endRetried), among the runner's endings until it lands. A
+       *  run whose launch names a capacity (or whose batch's capacities could not be read) may have been waiting for its
+       *  account's computers: that wait ends with it (clearWait), so a stopped or cancelled run leaves none recorded. */
       const endWithNoLoop = (claim: Claim, stop: Command, booked: boolean) => {
         const key = `${claim.runId}:${claim.epoch}`;
         endingClaims.add(key);
-        const ending = endRetried(claim, stop, booked);
+        const mayWait = !(capacities instanceof Map) || capacities.has(claim.runId);
+        const ending = endRetried(claim, stop, booked).then(() => (mayWait ? clearWait(claim.runId) : undefined));
         endings.add(ending);
         void ending.finally(() => {
           endings.delete(ending);
@@ -1566,7 +1586,11 @@ export function startRunner(options: RunnerOptions): Runner {
           const inARow = (capacityInARow.get(claim.runId) ?? 0) + 1;
           capacityInARow.set(claim.runId, inARow);
           if (waits.wait === "unread") emit({ type: "error", runId: claim.runId, step: "capacity", message: "its account's computers could not be counted: tried again after a backoff" });
-          await release(claim, waitedRelease(claim, waits.wakeAt, now() + capacityBackoff(inARow))).then(
+          const until = Math.round(now() + capacityBackoff(inARow));
+          // A full account's wait is said on the run's read (waiting_for) from this release on: recorded first, while the
+          // claim still holds it. A count that could not be read is no wait for a computer, and says none.
+          if (waits.wait === "full") await markWait(claim, until);
+          await release(claim, waitedRelease(claim, waits.wakeAt, until)).then(
             () => { if (inARow === 1) emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "capacity" }); },
             (error: unknown) => emit({ type: "error", runId: claim.runId, step: "capacity give-back", message: message(error) }),
           );
