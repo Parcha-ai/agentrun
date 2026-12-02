@@ -7,12 +7,23 @@
 //       The refusals, then the commit and a local tag. Prints tag=, commit= and parent= for $GITHUB_OUTPUT, and writes the diff
 //       and the folded changelog to $GITHUB_STEP_SUMMARY; with no fragment to release, prints skip=true and cuts nothing. Reads
 //       GitHub through GITHUB_REPOSITORY and GH_TOKEN.
+//   node scripts/release-cut.mjs --sha <sha> --local [--alone]
+//       The merge queue's cuts: no refusals and nothing read from GitHub. The cut release-cut.yml makes of <sha> when it releases every
+//       commit since the last release with it (cutHere), or, with --alone, when it has released each of them alone first (cutAlone);
+//       skip=true when there is nothing to release, or no such commit has a fragment of its own.
 //   node scripts/release-cut.mjs --wait-for-release
-//       Waits until every unfinished run of release.yml has started its uploads (publish, pypi and box in progress or done), up to 40
-//       minutes; nothing is created. GITHUB_REPOSITORY, GH_TOKEN.
+//       Waits until every unfinished run of release.yml has started its uploads (publish, pypi and box in progress or done) or holds
+//       them at the npm-release approval, up to 40 minutes, then goes on with a warning; nothing is created. GITHUB_REPOSITORY, GH_TOKEN.
 //   node scripts/release-cut.mjs --wait-for-uploads
-//       release.yml's verify job: waits until every older unfinished release run has finished its uploads, up to 40 minutes, then
-//       goes on. GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID.
+//       release.yml's verify job: waits until every older unfinished release run has finished pypi and box and uploaded its release
+//       packages, up to 40 minutes, then goes on. GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID.
+//   node scripts/release-cut.mjs --earlier-launcher-tag --package <directory>
+//       release.yml's verify step, for a launcher a re-run found on npm already: prints the tag an earlier attempt of this run logged
+//       it went out under, or nothing (earlierLauncherTag). GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT.
+//   node scripts/release-cut.mjs --wait-for-older-launchers --tag <latest|next|superseded>
+//       release.yml's launcher step, before the upload: waits until every older unfinished release run has ended its launcher step,
+//       up to 40 minutes, then prints the tag to upload under: the one given, or superseded for latest when a newer release's launcher
+//       went out already (newerLaunchers), with the line saying why. GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID.
 //   node scripts/release-cut.mjs --publish --tag <tag>
 //       Creates the local tag's commit and the tag on GitHub, and dispatches release.yml at it. GITHUB_REPOSITORY, GH_TOKEN.
 import { execFile } from 'node:child_process';
@@ -324,6 +335,40 @@ export async function cutHere({ root = defaultRoot, sha, date, when, check = asy
 }
 
 /**
+ * The main commits since the last release that `sha` carries, oldest first and `sha` last, along first parents: those the newest
+ * release tag under it (releaseTagUnder) does not hold, so after its commit (a tag on main) or the commit it was cut from (a tag off
+ * main, whose parent that is). Just `sha` when it carries no release tag, or is the commit the tag was cut from.
+ */
+export async function commitsSinceRelease({ root = defaultRoot, sha }) {
+  const git = gitIn(root);
+  let full;
+  try { full = (await git(['rev-parse', '--verify', '--quiet', `${sha}^{commit}`])).trim(); } catch { throw new Error(`${JSON.stringify(sha)} is not a commit here: fetch main first`); }
+  const under = await releaseTagUnder(root, full);
+  if (!under) return [full];
+  const commits = (await git(['rev-list', '--first-parent', '--reverse', `refs/tags/${under.tag}..${full}`])).split('\n').filter(Boolean);
+  return commits.length ? commits : [full];
+}
+
+/**
+ * The merge queue's second cut of `sha`, tagged in this checkout only: each commit before it since the last release
+ * (commitsSinceRelease) that has a fragment to release is cut first, alone and in order, then `sha` on their tags. release-cut.yml cuts
+ * each push, and a pushed commit whose cut run had not started when the next push came is folded into that push's release, as are the
+ * commits of one push; so whether the commits before `sha` are released with it (cutHere's cut) or alone depends on when they were
+ * pushed, and the queue builds the archives of both. Returns `sha`'s cut with `before`, the tags cut first, or `{ skip: true, reason }`
+ * when none was: then the cut is cutHere's.
+ */
+export async function cutAlone({ root = defaultRoot, sha, date, when }) {
+  const commits = await commitsSinceRelease({ root, sha });
+  const before = [];
+  for (const commit of commits.slice(0, -1)) {
+    const cut = await cutHere({ root, sha: commit, date, when });
+    if (!cut.skip) before.push(cut.tag);
+  }
+  if (!before.length) return { skip: true, reason: `no commit before ${commits.at(-1)} since the last release has a fragment to release: its cut is the one with every commit` };
+  return { ...await cutHere({ root, sha: commits.at(-1), date, when }), before };
+}
+
+/**
  * The cut, start to finish but for GitHub: `cutHere`, refusing what `cutVerdict` refuses (reading main and the CI runs through
  * `readMain` and `readCi`, release-ci-gate's by default). The cut is local and reads nothing from GitHub until there is something to
  * cut: a commit with nothing to release is skipped before main or CI are asked.
@@ -435,11 +480,17 @@ export const UPLOAD_JOBS = ['publish', 'pypi', 'box'];
 
 /** The job statuses that say a job has started: it holds its concurrency group, or is done. */
 const STARTED = ['in_progress', 'completed'];
+/** A job held at its environment's approval (npm-release): it waits for a person, not for a concurrency group. */
+const AT_APPROVAL = 'waiting';
+// The publish job's two upload steps, by name (release.yml): the release packages first, then the launcher once npm lists its pins.
+// Releases overlap: a newer one uploads once the older ones have uploaded their release packages, and its launcher only after every
+// older launcher's step has ended, so no older launcher lands after a newer one.
+export const PUBLISH_STEPS = { packages: 'Publish the release packages', launcher: 'Publish the launcher once npm lists its pins' };
 
 /**
- * Polls release.yml's runs every 30 seconds until `holds(run, uploads)` is false for every unfinished run that `among` keeps, and
+ * Polls release.yml's runs every 30 seconds until `holds(run, uploads, steps)` is false for every unfinished run that `among` keeps, and
  * returns the milliseconds it waited. `uploads` maps each of UPLOAD_JOBS to its status in the run's newest attempt ('not listed'
- * before the run reaches it). It reads the 20 newest runs, and the runs in each of `statuses` (GitHub's filter finds an old release
+ * before the run reaches it), and `steps` each of PUBLISH_STEPS to its step's status in the publish job ('not listed' likewise). It reads the 20 newest runs, and the runs in each of `statuses` (GitHub's filter finds an old release
  * re-run however many runs are newer; it is not the run's status: beta.90's run, in progress between its jobs, was in no unfinished
  * status's list), then the jobs of each unfinished run. A read that fails, or a body that is not a list, holds the wait. Once
  * `budgetMs` passes it calls `onBudget(why)` and returns what that returns.
@@ -466,7 +517,9 @@ async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, lo
       const jobs = await read(`jobs of run ${run.id}`, `runs/${run.id}/jobs?per_page=100`, 'jobs');
       if (jobs.failed) { failed.push(jobs.failed); continue; }
       const uploads = Object.fromEntries(UPLOAD_JOBS.map(name => [name, jobs.list.find(job => job?.name === name)?.status ?? 'not listed']));
-      if (holds(run, uploads)) held.push(`${run.head_branch} (run ${run.id}, ${UPLOAD_JOBS.map(name => `${name} ${uploads[name]}`).join(', ')})`);
+      const publish = jobs.list.find(job => job?.name === 'publish');
+      const steps = Object.fromEntries(Object.entries(PUBLISH_STEPS).map(([key, name]) => [key, (Array.isArray(publish?.steps) ? publish.steps : []).find(step => step?.name === name)?.status ?? 'not listed']));
+      if (holds(run, uploads, steps)) held.push(`${run.head_branch} (run ${run.id}, ${UPLOAD_JOBS.map(name => `${name} ${uploads[name]}`).join(', ')}${uploads.publish === 'in_progress' ? `; publish's ${Object.keys(PUBLISH_STEPS).map(key => `${key} ${steps[key]}`).join(', ')}` : ''})`);
     }
     if (!failed.length && !held.length) return now() - start;
     const why = [...held, ...(failed.length ? [`the runs could not be read (${failed.join(', ')})`] : [])].join('; ');
@@ -477,36 +530,165 @@ async function holdWhile({ repository, token, fetchImpl, wait, now, budgetMs, lo
 }
 
 /**
- * The cut's wait: until every unfinished run of release.yml has started its uploads (publish, pypi and box each in progress or done).
- * Each upload job has its own concurrency group, and GitHub keeps one job pending in a group: a newer one arriving cancels it, and a
- * tag that is never moved or deleted names a version npm never got (beta.86 and beta.88, when the whole run was the group). A
- * release that has not started its uploads is the one that may be pending, so the cut creates its tag only once none is left: the new
- * release is then the only one that can wait for the groups. Its gate and verify job run beside the uploads before it, and its verify
- * job waits for them to finish (waitForUploads), so the three upload jobs start together and one approval covers them. Cut runs go one
- * at a time (release-cut's concurrency), and a newer push replaces a cut run still waiting to start, whose fragments its cut carries.
- * Throws, having created nothing, once `budgetMs` passes. Returns the milliseconds it waited.
+ * The cut's wait: until every unfinished run of release.yml has started its uploads (publish, pypi and box each in progress or done),
+ * or holds one at the npm-release approval. GitHub kept one job pending in a group and a newer one cancelled it: when the whole run was
+ * the group, that cost beta.86 and beta.88, tags that name versions npm never got. The publish job holds no group now, and pypi's and
+ * box's queue every pending job (release.yml, `queue: max`), so a newer release cancels none; this wait only keeps a new release from
+ * queueing behind one GitHub has not started. A job at the approval waits for a person, as long as they take (beta.104's box waited
+ * 50 minutes after a re-run): the cut goes on, and the new release's job queues behind it. Its gate and verify job run beside the
+ * uploads before it, and its verify job waits for them to finish (waitForUploads). Cut runs go one at a time (release-cut's
+ * concurrency), and a newer push replaces a cut run still waiting to start, whose fragments its cut carries. Once `budgetMs` passes it
+ * goes on with a warning naming what it waited for. Returns the milliseconds it waited.
  */
 export async function waitForRelease({ repository, token, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   return holdWhile({
     repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: () => true,
-    holds: (run, uploads) => UPLOAD_JOBS.some(name => !STARTED.includes(uploads[name])),
-    onBudget: why => { throw new Error(`a release has not started its uploads after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Nothing was created; the next push's cut carries this commit's fragments, or dispatch Cut a release once it starts uploading`); },
+    holds: (run, uploads) => UPLOAD_JOBS.some(name => !STARTED.includes(uploads[name]) && uploads[name] !== AT_APPROVAL),
+    onBudget: (why, waited) => {
+      log(`::warning::A release has not started its uploads after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Cutting anyway: pypi's and box's concurrency groups queue every pending job, so the new release's jobs queue behind it.`);
+      return waited;
+    },
   });
 }
 
+// An older run's publish job has uploaded its release packages once that step ended, or the job did.
+const packagesUploaded = (uploads, steps) => uploads.publish === 'completed' || steps.packages === 'completed';
+
 /**
- * The verify job's last step: until every unfinished release run older than `runId` (run ids grow) has finished its uploads, so this
- * run's upload jobs never wait in a concurrency group behind another run's, and they ask for the npm-release approval together. It
- * reads the runs as the cut does, so an older release re-run is found however many runs are newer. Once `budgetMs` passes it goes on,
- * with a warning: the concurrency groups still let one run upload at a time, and the approval may be asked for more than once.
+ * The verify job's last step: until every unfinished release run older than `runId` (run ids grow) has finished pypi and box, and its
+ * publish job has uploaded the release packages, so this run's pypi and box never wait in their concurrency groups behind another
+ * run's, and its three upload jobs ask for the npm-release approval together. The older publish job may still be waiting for npm to
+ * list its launcher's pins (most of npm's processing time): the publish job has no group, and this run's launcher waits for the older
+ * launchers itself (waitForOlderLaunchers). It reads the runs as the cut does, so an older release re-run is found however many runs
+ * are newer. Once `budgetMs` passes it goes on, with a warning: pypi and box still wait for their groups, and the approval may be asked
+ * for more than once.
  */
 export async function waitForUploads({ repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
   return holdWhile({
     repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: run => Number(run?.id) < Number(runId),
-    holds: (run, uploads) => UPLOAD_JOBS.some(name => uploads[name] !== 'completed'),
+    holds: (run, uploads, steps) => UPLOAD_JOBS.some(name => name === 'publish' ? !packagesUploaded(uploads, steps) : uploads[name] !== 'completed'),
     onBudget: (why, waited) => { log(`::warning::the uploads before this release have not finished after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Going on: each upload job waits for its concurrency group, and the npm-release approval may be asked for again.`); return waited; },
   });
+}
+
+/**
+ * The publish job's launcher step, right before the launcher's upload: until every unfinished release run older than `runId` has ended
+ * its own launcher step (or its publish job has ended), so an older launcher never lands after this one and moves npm's latest back.
+ * npm can't say: it lists an upload minutes after accepting it, so the order comes from the runs' steps, which GitHub reports at
+ * once. Once `budgetMs` passes it goes on with a warning; the read-back after the upload then says whether latest went back.
+ */
+export async function waitForOlderLaunchers({ repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
+  if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
+  return holdWhile({
+    repository, token, fetchImpl, wait, now, budgetMs, log, statuses: UNFINISHED_RUN_STATUSES, among: run => Number(run?.id) < Number(runId),
+    holds: (run, uploads, steps) => uploads.publish !== 'completed' && steps.launcher !== 'completed',
+    onBudget: (why, waited) => { log(`::warning::an older release's launcher has not been uploaded after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Uploading this launcher now; the read-back after it says where latest stands.`); return waited; },
+  });
+}
+
+/** How many times newerLaunchers reads the runs before it gives up, and the wait between tries. */
+export const NEWER_READ_TRIES = 3;
+export const NEWER_READ_RETRY_MS = 10_000;
+
+/**
+ * After waitForOlderLaunchers, for a launcher about to go out as latest: the newer release runs (id above `runId`, among the 20 newest
+ * runs of release.yml, finished or not) whose launcher has gone out already. waitForOlderLaunchers orders only the runs unfinished when
+ * it reads them, so a re-run of an older release's publish job, started after a newer release uploaded its launcher, would otherwise take
+ * latest back while npm does not list the newer launcher yet. A newer run's launcher counts as gone out once its publish job's launcher
+ * step succeeded, or, for a run whose publish job has no such step (an older workflow), once that job succeeded. Either may also mean npm
+ * refused it or it went out at next: this launcher then goes out under superseded, and latest stays where it is, never moving back.
+ * Returns one line per such run, or none. A read that fails is tried NEWER_READ_TRIES times, then it throws: the launcher is not
+ * published.
+ */
+export async function newerLaunchers({ repository, token, runId, fetchImpl = fetch, wait = sleep }) {
+  if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
+  const headers = { accept: 'application/vnd.github+json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  const read = async (path, key) => {
+    let why;
+    for (let attempt = 1; attempt <= NEWER_READ_TRIES; attempt++) {
+      try {
+        const response = await fetchImpl(`https://api.github.com/repos/${repository}/actions/${path}`, { headers, signal: AbortSignal.timeout(30_000) });
+        const list = response.ok ? (await response.json())?.[key] : undefined;
+        if (Array.isArray(list)) return list;
+        why = response.ok ? `no list of ${key === 'jobs' ? 'jobs' : 'runs'}` : String(response.status);
+      } catch (error) {
+        why = error.name;
+      }
+      if (attempt < NEWER_READ_TRIES) await wait(NEWER_READ_RETRY_MS);
+    }
+    throw new Error(`the newer release runs could not be read (${path}: ${why}, after ${NEWER_READ_TRIES} tries), so this launcher was not published: it can't tell whether a newer launcher went out`);
+  };
+  const out = [];
+  for (const run of (await read('workflows/release.yml/runs?per_page=20', 'workflow_runs')).filter(run => Number(run?.id) > Number(runId))) {
+    const publish = (await read(`runs/${run.id}/jobs?per_page=100`, 'jobs')).find(job => job?.name === 'publish');
+    const step = (Array.isArray(publish?.steps) ? publish.steps : []).find(each => each?.name === PUBLISH_STEPS.launcher);
+    if (step ? step.conclusion === 'success' : publish?.conclusion === 'success') out.push(`${run.head_branch} (run ${run.id})`);
+  }
+  return out;
+}
+
+/**
+ * The tag this run's launcher `directory` went out under on an earlier attempt of the run, from that attempt's publish job log
+ * (`The launcher <directory> went out under <tag>.`), the latest attempt first; undefined when no earlier attempt logged it (attempt 1, an attempt of an
+ * older workflow, a log GitHub no longer keeps). npm's dist-tags can't say it: a later release moves next, and an older launcher can
+ * take latest. GitHub answers a log with a redirect to its own URL, which is read without the token. A read that fails is tried
+ * NEWER_READ_TRIES times, then throws.
+ */
+export async function earlierLauncherTag({ repository, token, runId, attempt, directory, fetchImpl = fetch, wait = sleep }) {
+  if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
+  if (!/^[1-9]\d*$/.test(String(attempt ?? ''))) throw new Error(`the run's attempt is ${JSON.stringify(attempt)}, not an attempt number`);
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(String(directory ?? ''))) throw new Error(`${JSON.stringify(directory)} is not a package directory`);
+  const headers = { accept: 'application/vnd.github+json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  const tried = async (what, read) => {
+    let why;
+    for (let attempt = 1; attempt <= NEWER_READ_TRIES; attempt++) {
+      try {
+        return await read();
+      } catch (error) {
+        why = error.message;
+      }
+      if (attempt < NEWER_READ_TRIES) await wait(NEWER_READ_RETRY_MS);
+    }
+    throw new Error(`${what} could not be read (${why}, after ${NEWER_READ_TRIES} tries)`);
+  };
+  const api = `https://api.github.com/repos/${repository}/actions`;
+  const line = new RegExp(`The launcher ${directory} went out under (latest|next|superseded)\\.`, 'g');
+  for (let earlier = Number(attempt) - 1; earlier >= 1; earlier--) {
+    const jobs = await tried(`attempt ${earlier}'s jobs`, async () => {
+      const response = await fetchImpl(`${api}/runs/${runId}/attempts/${earlier}/jobs?per_page=100`, { headers, signal: AbortSignal.timeout(30_000) });
+      const list = response.ok ? (await response.json())?.jobs : undefined;
+      if (!Array.isArray(list)) throw new Error(response.ok ? 'no list of jobs' : String(response.status));
+      return list;
+    });
+    const publish = jobs.find(job => job?.name === 'publish');
+    if (!publish?.id) continue;
+    const log = await tried(`attempt ${earlier}'s publish log`, async () => {
+      const located = await fetchImpl(`${api}/jobs/${publish.id}/logs`, { headers, redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+      if (located.status === 404 || located.status === 410) return '';
+      const where = located.headers.get('location');
+      if (located.status !== 302 || !where) throw new Error(String(located.status));
+      const response = await fetchImpl(where, { redirect: 'error', signal: AbortSignal.timeout(60_000) });
+      if (!response.ok) throw new Error(String(response.status));
+      return response.text();
+    });
+    const found = [...log.matchAll(line)].at(-1);
+    if (found) return found[1];
+  }
+  return undefined;
+}
+
+/**
+ * The launcher step's tag (release.yml): waits for the older launchers (waitForOlderLaunchers), then returns what the step uploads under,
+ * as its two lines: the tag it was given, or, for latest, `superseded` and the line saying why when a newer release's launcher went out
+ * already (newerLaunchers). `log` gets the wait's lines.
+ */
+export async function launcherTag({ tag, repository, token, runId, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.error }) {
+  if (!['latest', 'next', 'superseded'].includes(tag)) throw new Error('usage: node scripts/release-cut.mjs --wait-for-older-launchers --tag <latest|next|superseded>');
+  const waited = await waitForOlderLaunchers({ repository, token, runId, fetchImpl, wait, now, budgetMs, log });
+  log(waited ? `The launchers of the releases before this one are uploaded, after ${Math.round(waited / 1000)} s.` : 'No release before this one has a launcher to upload.');
+  const newer = tag === 'latest' ? await newerLaunchers({ repository, token, runId, fetchImpl, wait }) : [];
+  return newer.length ? `superseded\nA newer release uploaded its launcher before this one: ${newer.join(', ')}. This launcher goes out under the superseded tag, so latest never moves back to it.` : tag;
 }
 
 /**
@@ -557,10 +739,17 @@ if (isMain(import.meta)) {
   try {
     if (args.includes('--wait-for-release')) {
       const waited = await waitForRelease({ repository, token });
-      console.log(waited ? `Every release has started its uploads now, after ${Math.round(waited / 1000)} s.` : 'Every release has started its uploads.');
+      console.log(waited ? `The cut goes on after ${Math.round(waited / 1000)} s.` : 'Every release has started its uploads, or holds them at the npm-release approval.');
     } else if (args.includes('--wait-for-uploads')) {
       const waited = await waitForUploads({ repository, token, runId: process.env.GITHUB_RUN_ID });
       console.log(waited ? `The releases before this one have finished their uploads, after ${Math.round(waited / 1000)} s.` : 'No release before this one is uploading.');
+    } else if (args.includes('--earlier-launcher-tag')) {
+      // stdout is the tag, or nothing when no earlier attempt of this run logged it.
+      const tag = await earlierLauncherTag({ repository, token, runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, directory: flag('--package') });
+      if (tag) console.log(tag);
+    } else if (args.includes('--wait-for-older-launchers')) {
+      // stdout is the tag to publish under, then, when it is not the one asked, the line saying why; the rest goes to stderr.
+      console.log(await launcherTag({ tag: flag('--tag'), repository, token, runId: process.env.GITHUB_RUN_ID }));
     } else if (args.includes('--publish')) {
       const tag = flag('--tag');
       if (!tag) throw new Error('usage: node scripts/release-cut.mjs --publish --tag <tag>');
@@ -569,12 +758,14 @@ if (isMain(import.meta)) {
       if (stepSummary) await appendFile(stepSummary, `\nCreated ${tag} at ${commit} and dispatched Publish verified beta at it; its npm-release approval is next.\n`);
     } else {
       const sha = flag('--sha');
-      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local]');
+      if (!sha) throw new Error('usage: node scripts/release-cut.mjs --sha <sha> [--date YYYY-MM-DD] [--local [--alone]]');
       const now = new Date();
       const when = `${now.toISOString().slice(0, 19)}Z`;
       const date = flag('--date') ?? when.slice(0, 10);
       // --local: no check of main or CI, for the merge queue's run of the commit, which is that check.
-      const cut = args.includes('--local') ? await cutHere({ sha, date, when }) : await prepareCut({ sha, date, when, repository, token });
+      // --alone: the cut after each commit before it since the last release has been released alone (cutAlone).
+      const local = () => args.includes('--alone') ? cutAlone({ sha, date, when }) : cutHere({ sha, date, when });
+      const cut = args.includes('--local') ? await local() : await prepareCut({ sha, date, when, repository, token });
       if (cut.skip) {
         console.log('skip=true');
         console.error(cut.reason);
@@ -582,7 +773,7 @@ if (isMain(import.meta)) {
         process.exit(0);
       }
       console.log(cutOutputs(cut));
-      console.error(`${cut.tag}: ${cut.commit} (tree ${cut.tree}) on ${cut.parent}, ${cut.files.size} files; the previous release is ${cut.previous ?? 'none'}. Tagged here only.`);
+      console.error(`${cut.tag}: ${cut.commit} (tree ${cut.tree}) on ${cut.parent}, ${cut.files.size} files; the previous release is ${cut.previous ?? 'none'}${cut.before ? `, cut here first: ${cut.before.join(', ')}` : ''}. Tagged here only.`);
       if (stepSummary) await appendFile(stepSummary, await summary({ tag: cut.tag, parent: cut.parent, version: cut.version }));
     }
   } catch (error) {

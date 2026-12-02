@@ -147,3 +147,48 @@ test("with no admission, a redirect is followed as before and nothing is asked",
   assert.equal(answer.ok, true, JSON.stringify(answer));
   assert.deepEqual(net.dialled, ["http://hop.example/spent", "http://spent.example/page"]);
 });
+
+test("an admission that does not answer within its bound refuses the read, unsent, as one that failed, a redirect's as the first's; the read is not kept, so the next call is asked about again (#4570 review)", { timeout: 20_000 }, async () => {
+  const net = hops();
+  const asked = [];
+  let stalls = new Set(["public.example", "spent.example"]);
+  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: net.guard, bounds: { admitMs: 100 }, admit: (host) => (asked.push(host), stalls.has(host) ? new Promise(() => undefined) : undefined) });
+  const FAILED = /^refused: web_fetch could not check its limit on new pages from this host, so it did not fetch the page; try again$/;
+
+  const started = Date.now();
+  const first = await w.fetch("https://public.example/notes.txt");
+  assert.equal(first.answer.ok, false);
+  assert.match(first.answer.refused, FAILED);
+  assert.ok(Date.now() - started < 5_000, "ended on the admission's bound");
+  assert.deepEqual(net.dialled, [], "nothing dialled");
+
+  const redirected = await w.fetch("http://hop.example/spent");
+  assert.match(redirected.answer.refused, FAILED);
+  assert.deepEqual(net.dialled, ["http://hop.example/spent"], "the target whose admission stalled is never dialled");
+
+  stalls = new Set();
+  const again = await w.fetch("https://public.example/notes.txt");
+  assert.equal(again.answer.ok, true, JSON.stringify(again.answer));
+  assert.deepEqual(asked, ["public.example", "hop.example", "spent.example", "public.example"]);
+  assert.equal(web.ADMIT_MS, 10_000, "the bound where none is given");
+});
+
+test("a URL no read sends (a port but 80 or 443, a user name or password, an href past URL_MAX) is never asked about, so it spends no host's budget; it is refused in the read's own words (#4570 review)", async () => {
+  const net = hops();
+  const asked = [];
+  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: net.guard, admit: (host) => void asked.push(host) });
+  for (const [url, words] of [
+    ["https://public.example:8443/", /^refused: port 8443 is not 80 or 443$/],
+    // Built in code, as a URL sets them.
+    [Object.assign(new URL("https://public.example/"), { username: "someone", password: "pw" }).href, /^refused: the URL holds a user name or password$/],
+    [`https://public.example/${"a".repeat(web.URL_MAX)}`, /^url is longer than 4,096 characters$/],
+  ]) {
+    const { answer } = await w.fetch(url);
+    assert.equal(answer.ok, false, url);
+    assert.match(answer.refused ?? answer.error, words, url.slice(0, 60));
+  }
+  assert.deepEqual(asked, [], "never asked about");
+  assert.deepEqual(net.dialled, []);
+  await w.fetch("https://public.example/notes.txt");
+  assert.deepEqual(asked, ["public.example"], "a URL a read sends is asked about as before");
+});

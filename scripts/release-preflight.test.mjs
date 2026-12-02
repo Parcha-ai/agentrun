@@ -358,7 +358,7 @@ test('a workspace package that is neither private nor in the release map fails t
 // The workflow's publish step, up to its checks: run in a directory whose scripts/release-preflight.mjs is the one given.
 const publishStep = () => {
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
-  const start = workflow.indexOf('set -euo pipefail', workflow.indexOf('Publish exact verified archives, every package at once'));
+  const start = workflow.indexOf('set -euo pipefail', workflow.indexOf('Publish the release packages'));
   const end = workflow.indexOf('stop_check() {', start);
   assert.ok(start > 0 && end > start, 'the publish step reads its packages into a variable before checking them');
   return `${workflow.slice(start, end)}echo "would publish: $packages"\n`;

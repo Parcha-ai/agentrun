@@ -171,6 +171,9 @@ export interface components {
       pending: true;
       approve: boolean;
       approve_needs?: "password";
+      kept?: boolean;
+      judged_by?: "host" | null;
+      not_kept?: "no_launch_hook";
     };
     places: {
       modes: ("runner" | "sandbox")[];
@@ -457,6 +460,10 @@ export interface components {
       web_save?: {
         permission?: "allow" | "ask" | "deny";
       };
+      fal?: {
+        permission?: "allow" | "ask" | "deny";
+        models?: Record<string, number>;
+      };
       email_search?: {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -531,6 +538,9 @@ export interface components {
         provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
+      } | {
+        permission?: "allow" | "ask" | "deny";
+        models?: Record<string, number>;
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -717,6 +727,7 @@ export interface components {
       };
       public_url?: boolean;
     };
+    launch_hook?: boolean;
     sdk_runs?: {
       started_at: boolean;
       title: boolean;
@@ -3878,6 +3889,7 @@ export interface operations {
         attempt: number | null;
         billable: boolean;
         absorbed?: "create_race";
+        on_model_key?: true;
         usd: number | null;
         so_far_usd?: number;
         unpriced?: number;
@@ -5942,6 +5954,13 @@ export interface operations {
           reason: string;
           at?: string;
         } | null;
+        run_refusal: {
+          kind: "refused" | "no_credit";
+          status: number;
+          words: string;
+          at: string;
+          run_id: string;
+        } | null;
       }[];
       reenter: {
         reason: "seal_key_changed" | "file_unreadable";
@@ -6407,6 +6426,9 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       web_save?: {
+        permission?: "allow" | "ask" | "deny";
+      };
+      fal?: {
         permission?: "allow" | "ask" | "deny";
       };
       email_search?: {

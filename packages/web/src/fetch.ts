@@ -68,16 +68,27 @@ export function hostOf(url: unknown): string | undefined {
 /** What a failed admission says on the page. */
 const ADMIT_FAILED = "web_fetch could not check its limit on new pages from this host, so it did not fetch the page; try again";
 
+/** How long a read waits for its admission (Admit) by default: a count its process or its runner keeps, never a request
+ *  out. Past it the read is refused as one whose admission failed. A read is shared by the calls for its page (Pages),
+ *  so it ends on this bound, not on any caller's signal. */
+export const ADMIT_MS = 10_000;
+
 /** Why `admit` refuses a read of `url` ("refused: " and its words), or undefined where it admits it, has no host to
- *  count (hostOf), or is not given. */
-async function refusedBy(admit: Admit | undefined, url: unknown): Promise<string | undefined> {
+ *  count (hostOf), or is not given. An admission that throws, or does not answer within `ms`, refuses it (ADMIT_FAILED). */
+async function refusedBy(admit: Admit | undefined, url: unknown, ms: number): Promise<string | undefined> {
   const host = admit ? hostOf(url) : undefined;
   if (!admit || host === undefined) return undefined;
   let said: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    said = await admit(host);
+    const late = new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve(ADMIT_FAILED), ms);
+    });
+    said = await Promise.race([Promise.resolve().then(() => admit(host)), late]);
   } catch {
     said = ADMIT_FAILED;
+  } finally {
+    clearTimeout(timer);
   }
   return said === undefined ? undefined : `refused: ${said}`;
 }
@@ -89,7 +100,7 @@ async function refusedBy(admit: Admit | undefined, url: unknown): Promise<string
  *  admission's words: the fetch stops there, the target unsent, and the page says them as a read of that host refused at
  *  its start does. `refusal()` is that refusal, typed for the receipt. `before`, a beforeRedirect the read was given, is
  *  asked first. */
-function redirectsAdmitted(admit: Admit, url: unknown, before: GuardOptions["beforeRedirect"]): { ask(target: string): Promise<void>; refusal(): Failure | undefined } {
+function redirectsAdmitted(admit: Admit, admitMs: number, url: unknown, before: GuardOptions["beforeRedirect"]): { ask(target: string): Promise<void>; refusal(): Failure | undefined } {
   const admitted = new Set([hostOf(url)]);
   let refused: string | undefined;
   return {
@@ -97,7 +108,7 @@ function redirectsAdmitted(admit: Admit, url: unknown, before: GuardOptions["bef
       await before?.(target);
       const host = hostOf(target);
       if (admitted.has(host)) return;
-      refused = await refusedBy(admit, target);
+      refused = await refusedBy(admit, target, admitMs);
       if (refused !== undefined) throw Object.assign(new Error(refused), { failure: { code: "refused", message: refused } });
       admitted.add(host);
     },
@@ -105,15 +116,24 @@ function redirectsAdmitted(admit: Admit, url: unknown, before: GuardOptions["bef
   };
 }
 
-/** The URL a provider is sent for `url`, as parsed (its `href`), so the provider reads the host the guard checked; or
- *  `why` it may not go: readDirect's own refusals, in its words (not a URL, the href's length, the port, a user name or
- *  password), no guard, or the guard's check failing within `ms` and the caller's signal (a check out of time too). */
-async function passes(url: unknown, guard: Guard | undefined, options: GuardOptions, ms: number): Promise<{ href: string } | { why: string }> {
+/** `url` parsed, or why no read of it is sent, from the URL alone: readDirect's own refusals, in its words (not a URL,
+ *  the href's length, the port, a user name or password). */
+function unsendable(url: unknown): { url: URL } | { why: string } {
   const target = typeof url === "string" ? URL.parse(url) : null;
   if (!target) return { why: "url is not an absolute URL" };
   if (target.href.length > URL_MAX) return { why: `url is longer than ${URL_MAX.toLocaleString("en-US")} characters` };
   if (!PORTS.has(target.port)) return { why: `port ${target.port} is not 80 or 443` };
   if (target.username || target.password) return { why: "the URL holds a user name or password" };
+  return { url: target };
+}
+
+/** The URL a provider is sent for `url`, as parsed (its `href`), so the provider reads the host the guard checked; or
+ *  `why` it may not go: readDirect's own refusals, in its words (not a URL, the href's length, the port, a user name or
+ *  password), no guard, or the guard's check failing within `ms` and the caller's signal (a check out of time too). */
+async function passes(url: unknown, guard: Guard | undefined, options: GuardOptions, ms: number): Promise<{ href: string } | { why: string }> {
+  const unsent = unsendable(url);
+  if ("why" in unsent) return unsent;
+  const target = unsent.url;
   if (!guard) return { why: "no public-host guard was given" };
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(options.signal ? [options.signal] : [])]);
   return guard.check(target.href, { ...(options.lookup ? { lookup: options.lookup } : {}), signal }).then(() => ({ href: target.href }), () => ({ why: "the URL did not pass the public-host guard" }));
@@ -121,7 +141,7 @@ async function passes(url: unknown, guard: Guard | undefined, options: GuardOpti
 
 /** What one read is given: the readers, the order they are asked in, the guard, the check's bound, the log, and where its
  *  turns go. */
-type ReadWith = { readers: Readers; order: readonly FetchProvider[]; guard?: Guard; checkMs: number; options: ReadOptions; log?: WebLog; tries: Try[]; admit?: Admit };
+type ReadWith = { readers: Readers; order: readonly FetchProvider[]; guard?: Guard; checkMs: number; options: ReadOptions; log?: WebLog; tries: Try[]; admit?: Admit; admitMs: number };
 
 /** The page at `url` read once, by the providers of `order` in turn, each turn recorded in `tries` as it is taken, once
  *  `admit` admits it (refused, no provider is asked, and the failed page says why). A provider that ends the order (the
@@ -129,8 +149,9 @@ type ReadWith = { readers: Readers; order: readonly FetchProvider[]; guard?: Gua
  *  (redirectsAdmitted). Any other is asked where its reader
  *  is given and not held and the guard passes the URL within `checkMs`, and is sent the URL as the guard checked it; why
  *  a read gave no page, or why a turn was not asked, is said on the page, and logged or recorded as its FetchShape says. */
-async function readOnce(url: unknown, { readers, order, guard, checkMs, options, log, tries, admit }: ReadWith): Promise<WebRead | WebUnread> {
-  const refused = await refusedBy(admit, url);
+async function readOnce(url: unknown, { readers, order, guard, checkMs, options, log, tries, admit, admitMs }: ReadWith): Promise<WebRead | WebUnread> {
+  // A URL no provider is sent (unsendable) spends no host's budget: the read answers its refusal below, unsent.
+  const refused = "why" in unsendable(url) ? undefined : await refusedBy(admit, url, admitMs);
   if (refused !== undefined) return { ok: false, url: askedUrl(url), status: 0, title: "", text: "", links: [], refused, via: "none" };
   const said: Partial<Record<AheadProvider, string>> = {};
   const logged: { event: string; said: string }[] = [];
@@ -140,7 +161,7 @@ async function readOnce(url: unknown, { readers, order, guard, checkMs, options,
     if (!shape || !reader) continue;
     if (shape.ends) {
       // A redirect to a host this read was not admitted for is admitted before it is followed (redirectsAdmitted).
-      const redirects = admit ? redirectsAdmitted(admit, url, options.beforeRedirect) : undefined;
+      const redirects = admit ? redirectsAdmitted(admit, admitMs, url, options.beforeRedirect) : undefined;
       // Its failure, typed, is the receipt's, never the page's: a redirect the admission refused, typed as that refusal.
       const { failure: given, ...read } = (await reader.read(url, redirects ? { ...options, beforeRedirect: redirects.ask } : options)) as (Read | Unread) & { failure?: Failure };
       const failure = (read.ok ? undefined : redirects?.refusal()) ?? given;
@@ -226,19 +247,19 @@ function untilStopped(url: unknown, reading: Promise<WebRead | WebUnread>, signa
  *  (FETCH_ORDER by default; a provider that ends it is made here where no reader is given for it), the run's `pages`,
  *  the `guard`, the guard check's bound (`checkMs`), the `log`, `tries`, where a read this call starts records its
  *  turns (a call answered from `pages` records none), and `admit`, asked before a read this call starts (Admit). */
-export type WebFetchOptions = ReadOptions & Part & { readers?: Readers; pages?: Pages; order?: readonly FetchProvider[]; guard?: Guard; checkMs?: number; log?: WebLog; tries?: Try[]; admit?: Admit };
+export type WebFetchOptions = ReadOptions & Part & { readers?: Readers; pages?: Pages; order?: readonly FetchProvider[]; guard?: Guard; checkMs?: number; log?: WebLog; tries?: Try[]; admit?: Admit; admitMs?: number };
 
 /** The page at `url` as read once a run: from `pages`, the run's, where it holds the URL's page (pageKey: read, or being
  *  read), with no request of its own; else read once (readOnce), kept there from the read's start. A read that fails
  *  leaves `pages`, so a later call reads again. The read is the run's, not a caller's: no caller's signal reaches it (it keeps Parallel's
  *  and the fetch's own time limits), so one caller's stop never fails another's; each caller stops waiting at its own
  *  signal (untilStopped). */
-export async function webRead(url: unknown, { readers = {}, pages, order = FETCH_ORDER, guard, checkMs = TIMEOUT_MS, signal, log, tries = [], admit, ...options }: Omit<WebFetchOptions, keyof Part> = {}): Promise<WebRead | WebUnread> {
+export async function webRead(url: unknown, { readers = {}, pages, order = FETCH_ORDER, guard, checkMs = TIMEOUT_MS, signal, log, tries = [], admit, admitMs = ADMIT_MS, ...options }: Omit<WebFetchOptions, keyof Part> = {}): Promise<WebRead | WebUnread> {
   const named = typeof url === "string" ? pageKey(url) : undefined;
   let reading = named === undefined ? undefined : pages?.get(named);
   if (!reading) {
     const ending = order.filter((id) => !readers[id] && providerOf(id).fetch?.ends).map((id) => [id, endingReader(id, guard)] as const);
-    const started = readOnce(url, { readers: { ...readers, ...Object.fromEntries(ending) }, order, guard, checkMs, options, log, tries, ...(admit ? { admit } : {}) });
+    const started = readOnce(url, { readers: { ...readers, ...Object.fromEntries(ending) }, order, guard, checkMs, options, log, tries, ...(admit ? { admit } : {}), admitMs });
     if (typeof url === "string") startedFor.set(started, url);
     if (pages && named !== undefined) {
       // Ahead of any caller's await, so no call sees a failed read kept.

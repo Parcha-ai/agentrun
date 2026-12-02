@@ -1,0 +1,89 @@
+// A run's GenAI trace on the loops beside the adapter loop: the workflow loop (workflow-loop.ts), the SDK loop
+// (sdk-loop.ts) and the native loop (native-loop.ts). Each claim opens the run's trace and ends it with the claim, as the
+// adapter loop does (adapter-loop.ts traced), through the one RunTrace API (otel/tracer.ts), whose mapping
+// (otel/genai.ts) is the only one: a loop says what it saw (a model request admitted and how it ended, a call's start and
+// end), never how a span reads it. Off (no OTLP endpoint), the tracing is none and nothing here makes a span or loads a
+// module of OpenTelemetry.
+import type { Ended, ModelPort, ModelRequest, ModelTicket, ModelUsage } from "@parcha/agentrun-kernel";
+import { requestModel, type RequestNaming } from "../otel/genai.js";
+import { genAiTracing, type GenAiTracing, type RunTrace } from "../otel/tracer.js";
+import type { LoopEnd } from "./loop-contract.js";
+
+/** A loop's tracing option: the runs' GenAI tracing. A run's own process is handed its posted tracing (run-child-deps.ts);
+ *  absent, this process's (otel/tracer.ts genAiTracing: none unless its environment turns it on). */
+export interface LoopTracing {
+  readonly tracing?: Promise<GenAiTracing | undefined>;
+}
+
+/** A claim's trace of its run, opened at the claim's start (`startedAt`), or none when tracing is off. A tracing that
+ *  failed to start is none: a trace never fails a claim. */
+export async function claimTrace(options: LoopTracing, startedAt: number): Promise<RunTrace | undefined> {
+  const tracing = await (options.tracing ?? genAiTracing()).catch(() => undefined);
+  return tracing?.open({ startedAt });
+}
+
+/** The claim's end (`ending`), its trace (`trace()`, read once the claim settles) ended with it as the adapter loop's
+ *  is: a failed end with its code, a throw as `run-error`, any other end with no error. Every span still open ends there
+ *  (an unfinished request or call, interrupted), and the trace's end never throws. */
+export async function endingTrace(trace: () => RunTrace | undefined, ending: Promise<LoopEnd>): Promise<LoopEnd> {
+  let end: LoopEnd;
+  try {
+    end = await ending;
+  } catch (error) {
+    await trace()?.end("run-error");
+    throw error;
+  }
+  await trace()?.end(end.state === "failed" ? end.error.code : undefined);
+  return end;
+}
+
+/** `port` with a chat span of the claim's trace for each model request it admits, as the adapter loop's port has
+ *  (adapter-loop.ts counted): started once the request is admitted (a ticket), unless it is a paid tool's step, its model
+ *  named by requestModel over `naming()`; ended by its afterRequest with its usage and how it ended. `trace()` is read at
+ *  each request: none, no span. A request still open at the claim's end ends there, interrupted (tracer.ts). */
+export function chatTraced(port: ModelPort, trace: () => RunTrace | undefined, naming: () => RequestNaming): ModelPort {
+  // Each admitted request's span, by the turn it was admitted as, until its afterRequest ends it.
+  const chats = new Map<number, ReturnType<RunTrace["request"]>>();
+  return {
+    beforeRequest: async (request: ModelRequest) => {
+      const ticket = await port.beforeRequest(request);
+      const on = trace();
+      if (ticket && on && request.paid === undefined) chats.set(ticket.turn, on.request(requestModel(request.model, request.route, naming()), request.route));
+      return ticket;
+    },
+    afterRequest: async (usage: ModelUsage, ticket?: ModelTicket, ended?: Ended) => {
+      try {
+        await port.afterRequest(usage, ticket, ended);
+      } finally {
+        const chat = ticket ? chats.get(ticket.turn) : undefined;
+        if (chat) {
+          chats.delete(ticket!.turn);
+          chat(usage, ended);
+        }
+      }
+    },
+    ...(port.responded ? { responded: (ids: Record<string, string>, ticket?: ModelTicket) => port.responded!(ids, ticket) } : {}),
+    ...(port.note ? { note: (model: string, request?: Parameters<NonNullable<ModelPort["note"]>>[1]) => port.note!(model, request) } : {}),
+    ...(port.noteReturned ? { noteReturned: (note: string) => port.noteReturned!(note) } : {}),
+    ...(port.cutRequest ? { cutRequest: (text: string) => port.cutRequest!(text) } : {}),
+  };
+}
+
+/** A call the loop runs itself (a workflow's call node, or a tool its model node calls), as an execute_tool span of the
+ *  claim's trace from its start to its end: named `name`, its id `callId` (shown as `shownId`, where given). An error
+ *  when `run` throws or `failed` reads its result as one (a call its own deadline cut too); one that throws once the
+ *  claim's signal (`claim`) has aborted is left to the claim's end, which ends it interrupted. With no trace, `run`
+ *  alone. */
+export async function tracedCall<T>(trace: RunTrace | undefined, call: { readonly callId: string; readonly shownId?: string; readonly name: string }, run: () => Promise<T>, failed: (result: T) => boolean, claim?: AbortSignal): Promise<T> {
+  if (!trace) return run();
+  trace.event({ type: "tool_start", callId: call.callId, ...(call.shownId === undefined ? {} : { shownId: call.shownId }), name: call.name });
+  let result: T;
+  try {
+    result = await run();
+  } catch (error) {
+    if (!claim?.aborted) trace.event({ type: "tool_end", callId: call.callId, isError: true });
+    throw error;
+  }
+  trace.event({ type: "tool_end", callId: call.callId, isError: failed(result) });
+  return result;
+}
