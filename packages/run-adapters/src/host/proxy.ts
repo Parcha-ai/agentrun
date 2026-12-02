@@ -1466,6 +1466,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           ...(verdict.inode !== undefined ? { inode: verdict.inode } : {}), ...(verdict.uid !== undefined ? { uid: verdict.uid } : {}),
           holders: verdict.holders.map((pin) => ({ pid: pin.pid, start: pin.start })),
           ...(verdict.unknown.length > 0 ? { unknown: verdict.unknown.map((pin) => ({ pid: pin.pid, start: pin.start })) } : {}),
+          ...(verdict.rescans !== undefined ? { rescans: verdict.rescans } : {}),
         });
         return mode !== "enforce";
       })();

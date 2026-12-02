@@ -324,10 +324,25 @@ test("a socket the pinned process shares with its forked child is refused: every
   assert.equal(await status(harness), '403', 'the pinned process asks, but its child holds the socket too');
   assert.equal(sent.length, 0);
   assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
+  // A pin's own child may be between fork and exec, so the check looked again, every time it may, before it refused.
+  assert.equal(peerLines()[0][1].rescans, 10);
+});
+
+test("a socket the pinned process's child holds only between fork and exec (a CLI starting a tool) is admitted once the child has exec'd: the check looks again", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  // The request goes while the child still holds the copy it forked with; it lets go 300 ms later, as it execs.
+  const child = Number((await harness.run('spawn 300')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  assert.equal(await status(harness), '200', "the pinned process asks; its child held the socket only until exec");
+  assert.equal(sent.length, 1);
+  assert.deepEqual(peerLines(), []);
 });
 
 test("a socket the pinned process hands to another process (SCM_RIGHTS) is refused from it", { skip: skipPy }, async (t) => {
-  const { p, port, sent } = await proxyFor(t);
+  const { p, port, sent, peerLines } = await proxyFor(t);
   const harness = proc(t);
   p.admitProcess(harness.pid);
   await harness.run(`connect ${port}`);
@@ -339,6 +354,8 @@ test("a socket the pinned process hands to another process (SCM_RIGHTS) is refus
   assert.equal(await gave, 'GAVE');
   assert.equal(await status(outsider), '403');
   assert.equal(sent.length, 0);
+  // The outsider is no pin's child: refused at the first look, with no wait.
+  assert.equal(peerLines()[0][1].rescans, undefined);
 });
 
 test("a connection whose client reset it, and whose ends a pinned process then took, is not the pinned process's: the match is on the proxy's own socket", { skip: skipPy }, async (t) => {

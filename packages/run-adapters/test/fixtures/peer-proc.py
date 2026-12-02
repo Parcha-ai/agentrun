@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import sys
+import time
 
 PR_SET_PDEATHSIG = 1
 PR_SET_DUMPABLE = 4
@@ -78,6 +79,15 @@ for raw in sys.stdin:
                 sys.stdin.close()
                 while True:
                     signal.pause()
+            say("CHILD %d" % pid)
+        elif cmd == "spawn":
+            # spawn <ms>: a child started the way a CLI starts a tool: forked holding a copy of every descriptor (the
+            # socket's too, close-on-exec), then, <ms> later, exec'd into a program that keeps running, which closes it.
+            pid = os.fork()
+            if pid == 0:
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+                time.sleep(int(args[0]) / 1000)
+                os.execv("/bin/sleep", ["sleep", "120"])
             say("CHILD %d" % pid)
         elif cmd == "give":
             # give <unix path>: hand this socket to whoever connects there, and keep it too.
