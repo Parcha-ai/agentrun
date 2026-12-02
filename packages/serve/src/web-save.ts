@@ -12,6 +12,7 @@ import { mediaSeconds } from "./media-duration.js";
 import { clip, URL_MAX } from "@parcha/agentrun-web";
 import { forModel } from "./result.js";
 import { isWorkspaceError, type Stat, type Workspace, workspaceErrorWords } from "./workspace/index.js";
+import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { heldAt, saveOnce } from "./save-once.js";
 import { type Slots as SaveSlots, slots as saveSlots } from "./slots.js";
 import { MEDIA_DIR, savePath, WEB_SAVE_TOOL } from "./web-save-path.js";
@@ -158,7 +159,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   try {
     let file: Awaited<ReturnType<typeof publicDownload>>;
     try {
-      file = await publicDownload(url, { ...guard, maxBytes, signal });
+      file = await publicDownload(url, { ...guard, maxBytes, signal, userAgent: FETCH_USER_AGENT });
     } catch (error) {
       if (error instanceof BrowserFailureError && error.failure.code === "refused") return { ok: false, url: shown, path: at, refused: clip(error.message, WORDS_MAX_CHARS) };
       return cut(error, "");
