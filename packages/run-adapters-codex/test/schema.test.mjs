@@ -462,6 +462,15 @@ test('a oneOf with a branch the model\'s copy widens is offered as anyOf, so a v
     assert.ok(takes(copied, { a: 'x', r: { s: 'abc', again: { s: 'abc' } } }), `${name}: every $ref still resolves`);
     assert.ok(!takes(copied, { a: 'x', r: { s: 'abc', again: { n: 1 } } }), `${name}: and still checks`);
   }
+  // A resource inside a moved branch, whose own oneOf moves too: both moves are read from where things were before either.
+  const inner = { $id: 'https://example.com/inner', type: 'object', oneOf: [{ required: ['s'], properties: { s: { maxLength: 3 } } }, { required: ['n'] }], properties: { s: { type: 'string' }, n: { type: 'number' }, again: { $ref: '#/oneOf/0' } } };
+  const outer = { type: 'object', properties: { p: { oneOf: [inner, { type: 'number' }] }, deep: { $ref: '#/properties/p/oneOf/0/oneOf/1' } } };
+  const both = lowerForCodex(outer).schema;
+  assert.ok(both.properties.p.anyOf && both.properties.p.anyOf[0].anyOf, 'both oneOfs moved');
+  assert.equal(both.properties.p.anyOf[0].properties.again.$ref, '#/anyOf/0', 'the inner resource\'s own pointer follows its own move');
+  assert.equal(both.properties.deep.$ref, '#/properties/p/anyOf/0/anyOf/1', 'a root pointer follows both moves');
+  assert.ok(takes(both, { p: { s: 'abc', again: { s: 'abc' } }, deep: { n: 1 } }), 'every $ref still resolves');
+  assert.ok(!takes(both, { p: { s: 'abc', again: { n: 1 } } }), 'and still checks');
   // A oneOf beside an anyOf of its own is never moved under an allOf (a shape the adapter refuses): one only a bound
   // Codex strips widens is left as it is, and offered; one a lowered keyword widens is refused there.
   const bounded = P({ anyOf: [{ type: 'string' }, { type: 'number' }], oneOf: [{ type: 'string', maxLength: 3 }, { type: 'number' }] });

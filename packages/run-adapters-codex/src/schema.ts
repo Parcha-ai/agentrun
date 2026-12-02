@@ -243,9 +243,19 @@ function anyOfWhereWidened(copy: Record<string, unknown>, lowered: Map<object, s
   const widened = (branch: unknown) => positions(branch).some(({ node }) => lowered.has(node) || typeof node.$ref === "string" || CHECKING.some((key) => node[key] !== undefined));
   const moved: string[] = [];
   const stuck: string[] = [];
-  // Deepest first (positions is depth first, so reversed a node comes after everything below it): a moved branch's
-  // pointer is rewritten in each `$ref` before its ancestors' are.
-  for (const { pointer, node } of positions(copy).reverse()) {
+  const all = positions(copy);
+  // Each `#/...` reference, read before anything moves: it is a pointer into its own resource, the nearest node at or
+  // above it with an `$id` (the root when none is). (A reference that is not `#...` is refused by the shared check before
+  // this copy is offered.)
+  const within = (pointer: string, base: string) => pointer === base || pointer.startsWith(`${base}/`);
+  const resources = all.filter(({ pointer, node }) => pointer !== "" && typeof node.$id === "string").map(({ pointer }) => pointer);
+  const refs = all.filter(({ node }) => typeof node.$ref === "string" && node.$ref.startsWith("#/")).map(({ pointer, node }) => {
+    const base = resources.filter((at) => within(pointer, at)).reduce((a, b) => (b.length > a.length ? b : a), "");
+    return { node, base, target: `${base}${(node.$ref as string).slice(1)}` };
+  });
+  // Deepest first (positions is depth first, so reversed a node comes after everything below it). Every pointer here is
+  // from before any move.
+  for (const { pointer, node } of [...all].reverse()) {
     if (!Array.isArray(node.oneOf) || !node.oneOf.some(widened)) continue;
     if (node.anyOf !== undefined) {
       if (node.oneOf.some(reachesLowered)) stuck.push(`${pointer}/oneOf`);
@@ -256,25 +266,10 @@ function anyOfWhereWidened(copy: Record<string, unknown>, lowered: Map<object, s
     lowered.set(node, [...(lowered.get(node) ?? []), "exactly one of the alternatives must match"]);
     moved.push(pointer);
   }
-  if (moved.length) {
-    // A `#/...` reference is a pointer into its own resource: the nearest node at or above it with an `$id` (the root
-    // when none is). It is rewritten only for a oneOf moved inside that resource, and stays relative to it. (A reference
-    // that is not `#...` is refused by the shared check before this copy is offered.)
-    const all = positions(copy);
-    const resources = all.filter(({ pointer, node }) => pointer !== "" && typeof node.$id === "string").map(({ pointer }) => pointer);
-    const within = (pointer: string, base: string) => pointer === base || pointer.startsWith(`${base}/`);
-    const resourceOf = (pointer: string) => resources.filter((base) => within(pointer, base)).reduce((a, b) => (b.length > a.length ? b : a), "");
-    for (const { pointer, node } of all) {
-      if (typeof node.$ref !== "string" || !node.$ref.startsWith("#/")) continue;
-      const base = resourceOf(pointer);
-      let target = `${base}${node.$ref.slice(1)}`;
-      for (const at of moved) {
-        const from = `${at}/oneOf`;
-        if (within(from, base) && within(target, from)) target = `${at}/anyOf${target.slice(from.length)}`;
-      }
-      node.$ref = `#${target.slice(base.length)}`;
-    }
-  }
+  // Where a pointer from before the moves is now: each moved oneOf's segment reads anyOf. The two words are the same
+  // length, so each move is a swap at a fixed place and the moves apply in any order.
+  const now = (pointer: string) => moved.reduce((at, from) => (within(pointer, `${from}/oneOf`) ? `${at.slice(0, from.length)}/anyOf${at.slice(from.length + "/oneOf".length)}` : at), pointer);
+  if (moved.length) for (const { node, base, target } of refs) node.$ref = `#${now(target).slice(now(base).length)}`;
   return stuck;
 }
 
