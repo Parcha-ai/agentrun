@@ -81,7 +81,7 @@ import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSett
 import { computerDenied } from "../tool-gate.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
-import type { RunComputer, RunHold } from "./run-tools.js";
+import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { claimHolds, fencedStore, type FolderStore, type HeldFolder, holdSynced, storedFolder } from "./synced-folder.js";
 import { asOwnWords, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorWords, providerFailed, type ProviderTell, reworded } from "./provider-error-words.js";
 import type { Workspace } from "./workspace.js";
@@ -738,9 +738,11 @@ type Renewal = {
   remake(times: number, own: (held: ProviderComputer) => ComputerClient): Promise<ProviderComputer>;
   /** The claim's first sandbox, where the claim made none at its start (one made at the run's first call of it: the
    *  claim's lazy launch), made as a start at the claim makes it, its folder held through `own` of it. Its words, thrown,
-   *  when it can't be had: the run ends in them (`stop`), as a start at the claim that fails ends it. Absent: lostAware
-   *  is handed the first one made. */
-  first?(own: (held: ProviderComputer) => ComputerClient): Promise<ProviderComputer>;
+   *  when it can't be had: the run ends in them (`stop`), as a start at the claim that fails ends it. `setUp`: the run's
+   *  own steps on it once it is up (lostAware's, lazy.setUp: the run's folder attached, its scratch folder made), part of
+   *  its start, as the runner's attach is part of a start at the claim: its calls reach it while they run. Absent:
+   *  lostAware is handed the first one made. */
+  first?(own: (held: ProviderComputer) => ComputerClient, setUp: (fresh: ProviderComputer) => Promise<void>): Promise<ProviderComputer>;
   /** Told once a new one is up, with its name: the run's Timeline row. */
   started(name: string): void;
   /** The run's end in `words`, once a lost sandbox is past the bound: the run's own stop (ComputerForClaimDeps.stopRun). */
@@ -777,8 +779,11 @@ type Renewal = {
  * made inside one of the run's tool calls makes it (`renewal.first`, one at a time however many calls ask) and goes to
  * it; a call outside one starts nothing and answers that there is no computer yet (NO_COMPUTER_YET). A first start that
  * fails ends the run in its words (`renewal.stop`), as a start at the claim that fails does, and every later call answers
- * them. Its release lets nothing go while nothing is made. Its `lazy` says whether it is made, and makes it as a call
- * does (run-tools.ts LazySandbox). Until it is made it has no id, hello, groups or machine: nothing reads them before.
+ * them. The run's own steps on it (`lazy.setUp`: its folder attached, its scratch folder made) are part of that start: one
+ * that fails lets it go and ends the run the same way, and a call that asks while they run waits for them. Its release
+ * lets nothing go while nothing is made. Its `lazy` says whether it is made, makes it as a call does, and waits for a
+ * start already underway (`starting`) (run-tools.ts LazySandbox). Until it is made it has no id, hello, groups or
+ * machine: nothing reads them before.
  */
 function lostAware(first: ProviderComputer | undefined, renewal: Renewal): ProviderComputer {
   let current = first;
@@ -794,6 +799,21 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   let released = false;
   /** Why the first one could not be made, as its start threw it (its code with it): what `lazy.make` throws after. */
   let startError: unknown;
+  /** What makes the first one ready for the run once it is up (run-tools.ts: the run's folder attached to it and its
+   *  scratch folder made), each part of its start (lazy.setUp). */
+  const setUps: ((id: string) => Promise<void>)[] = [];
+  /** The first one is up and set up: what `lazy.made` says. One handed in made is. */
+  let ready = first !== undefined;
+  /** `fresh`, the first one up, set up (setUps), its calls going to it while they run; none current again if one fails. */
+  const setUpIn = async (fresh: ProviderComputer): Promise<void> => {
+    current = fresh;
+    try {
+      for (const setUp of setUps) await setUp(fresh.id);
+    } catch (error) {
+      current = undefined;
+      throw error;
+    }
+  };
   /** Whether `error`, answered by `held`, says its provider no longer has it. */
   const goneFrom = async (held: ProviderComputer, error: ComputerError): Promise<boolean> => {
     if (error.code === "not_found") return DELETED_SAID.test(error.message);
@@ -839,7 +859,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   const begin = async (): Promise<ComputerError | undefined> => {
     let fresh: ProviderComputer;
     try {
-      fresh = await renewal.first!(ownOf);
+      fresh = await renewal.first!(ownOf, setUpIn);
     } catch (error) {
       startError = error;
       spent = { code: "refused", message: error instanceof Error ? error.message : String(error) };
@@ -851,6 +871,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       return { code: "refused", message: NO_COMPUTER_YET };
     }
     current = fresh;
+    ready = true;
     return undefined;
   };
   /** A new one in place of the lost one, or why the run has none now. */
@@ -944,14 +965,21 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     ...(first === undefined
       ? {
           lazy: {
-            made: () => current !== undefined,
+            made: () => ready,
             async make() {
-              const failed = spent ?? (current === undefined ? await firstMade() : undefined);
+              // A call made while it is set up waits for that, as part of its start.
+              const failed = spent ?? (ready ? undefined : await firstMade());
               if (startError !== undefined) throw startError;
               if (failed) throw ownWords(failed.message);
               return current!.id;
             },
-          },
+            async starting() {
+              if (!ready) await renewing;
+            },
+            setUp(step) {
+              setUps.push(step);
+            },
+          } satisfies LazySandbox,
         }
       : {}),
   };
@@ -1381,7 +1409,7 @@ export async function computerForClaim(
     const renewal = renewalOf(provider, entry, keys, async () => madeWith!, lazy.folder);
     const sandbox: ProviderComputer = lostAware(undefined, {
       ...renewal,
-      async first(own) {
+      async first(own, setUp) {
         try {
           const mount = await lazy.mount();
           let fresh: ProviderComputer;
@@ -1397,6 +1425,11 @@ export async function computerForClaim(
           deps.onConnected?.({ provider: entry.label, kind: "sandbox", hello: { os, ...(osVersion ? { osVersion } : {}), arch }, ...(replaced ? { replaced } : {}) });
           try {
             await lazy.hold(own(fresh));
+            // The run's own steps on it (its folder attached and read back, its scratch folder made): a failure is the
+            // start's, said as one at the claim is (code computer_unavailable), never a tool's error on a sandbox kept.
+            await setUp(fresh).catch((error: unknown) => {
+              throw unavailable(`${entry.label} could not start a sandbox computer: ${error instanceof Error ? error.message : String(error)}`);
+            });
             await deps.onMade?.("sandbox");
           } catch (error) {
             await fresh.release().catch(() => undefined);
