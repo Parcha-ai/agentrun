@@ -50,7 +50,7 @@ test("a Firecrawl route bearer sends only search and scrape to its own Credentia
   const send = firecrawlProxySend("https://proxy.example.test", bearer, async (url, init) => {
     sent.push({ url, init });
     return Response.json({ ok: true });
-  }, "server-secret");
+  });
   const init = { method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" }, body: JSON.stringify({ query: "test" }) };
   await send("https://api.firecrawl.dev/v2/search", init);
   await send("https://api.firecrawl.dev/v2/scrape", init);
@@ -58,7 +58,7 @@ test("a Firecrawl route bearer sends only search and scrape to its own Credentia
     "https://proxy.example.test/r/c-preview-1234/op/firecrawl_search",
     "https://proxy.example.test/r/c-preview-1234/op/firecrawl_scrape",
   ]);
-  assert.ok(sent.every((one) => one.init.body === init.body && one.init.headers.get("authorization") === `Bearer ${bearer}` && one.init.headers.get("x-agentrun-service-token") === "server-secret"), "the proxy gets the route bearer, service token, and exact API body");
+  assert.ok(sent.every((one) => one.init.body === init.body && one.init.headers.get("authorization") === `Bearer ${bearer}` && !one.init.headers.has("x-agentrun-service-token")), "the proxy gets the scoped route bearer and exact API body without the server token");
   assert.throws(() => firecrawlProxySend("https://proxy.example.test", "unscoped-api-key"), /customer route bearer/);
   assert.throws(() => send("https://other.example.test/v2/search", init), /only accepts search and scrape/);
 });

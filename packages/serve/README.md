@@ -2444,7 +2444,7 @@ value; the server's own tool settings refuse it, and leaving it out runs Jev as 
 | `web_fetch`, `kernel` | the guarded direct fetch | the same | the same |
 | either, `parallel` | Parallel's search and extract, host tools | the same | the same |
 
-With `FIRECRAWL_PROXY_BASE_URL` set, a run's `FIRECRAWL_API_KEY` can be a customer Route bearer rather than a raw Firecrawl key. The server sends only Firecrawl search and scrape to that base's `/r/<route>/op/<operation>` paths. A hosted relay can require the server's `AGENTRUN_TOKEN` in `x-agentrun-service-token`; the Credential Proxy resolves the customer's stored key. Without the proxy base, the server calls Firecrawl directly with the run's key.
+With `FIRECRAWL_PROXY_BASE_URL` set, a run's `FIRECRAWL_API_KEY` can be a customer Route bearer rather than a raw Firecrawl key. The run sends only Firecrawl search and scrape to that base's `/r/<route>/op/<operation>` paths. The Credential Proxy authenticates the scoped Route bearer and resolves the customer's stored key. The run never receives the server's API token. Without the proxy base, the run calls Firecrawl directly with its key.
 
 `GET /settings/tools` answers the server's settings, `{web_search: {provider}, web_fetch: {provider}, browser: {provider}}`, the default
 where none is set; `PUT /settings/tools` takes the same map and replaces it (a capability it leaves out takes its

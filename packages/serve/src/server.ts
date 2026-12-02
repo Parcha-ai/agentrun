@@ -6088,7 +6088,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const cursor = url.searchParams.get("cursor") || undefined;
       const sendMonid = await checkFetch("monid");
       const listing = await monidClient({ key, fetch: sendMonid ?? fetch }).endpoints(cursor, stopping.signal);
-      if (listing.error !== undefined) throw new ApiError("unavailable", `Monid's endpoint catalog could not be read: ${listing.error}`);
+      if (listing.error !== undefined) throw new ApiError("unavailable", `Monid's endpoint catalog could not be read: ${redacted(listing.error, serverSecrets())}`);
       const items = (Array.isArray(listing.items) ? listing.items : [])
         .filter((item): item is Record<string, unknown> & { provider: string; endpoint: string } => isObject(item) && typeof item.provider === "string" && typeof item.endpoint === "string")
         .map((item) => ({
@@ -6099,7 +6099,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
           ...(typeof item.displayDescription === "string" ? { displayDescription: item.displayDescription } : {}),
           categories: Array.isArray(item.categories) ? item.categories.filter((value): value is string => typeof value === "string") : [],
         }));
-      return send(res, 200, { items, cursor: typeof listing.cursor === "string" ? listing.cursor : null });
+      return send(res, 200, { items, next_cursor: typeof listing.cursor === "string" ? listing.cursor : null });
     }
     if (found.capability) throw unsupported(found.capability, UNSUPPORTED[found.capability]!);
     if (["discoverNative","connectNative","enrollCliLearning"].includes(found.name) && servesOthers) throw new ApiError("forbidden", "Native connections require AgentRun on the source machine, bound to loopback without a public URL. A hosted browser cannot discover your laptop.");

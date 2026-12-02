@@ -29,11 +29,18 @@ test("the authenticated Monid catalogue lists the server key's endpoints page by
   assert.deepEqual(first.body.items.map(({ provider, endpoint }) => ({ provider, endpoint })), MONID_LISTING.slice(0, 2).map(({ provider, endpoint }) => ({ provider, endpoint })));
   assert.deepEqual(first.body.items[0].categories, ["people"]);
   assert.equal(first.body.items[0].displayName, "Enrich person");
-  assert.ok(first.body.cursor);
-  const second = await api("GET", `/monid/endpoints?cursor=${encodeURIComponent(first.body.cursor)}`);
+  assert.ok(first.body.next_cursor);
+  const second = await api("GET", `/monid/endpoints?cursor=${encodeURIComponent(first.body.next_cursor)}`);
   assert.equal(second.status, 200);
   assert.deepEqual(second.body.items.map(({ provider, endpoint }) => ({ provider, endpoint })), MONID_LISTING.slice(2, 4).map(({ provider, endpoint }) => ({ provider, endpoint })));
   assert.ok(!JSON.stringify(first.body).includes(MONID_KEY));
+});
+test("the Monid catalogue keeps a provider error from exposing its server key", async (t) => {
+  withEnv(t, { MONID_API_KEY: MONID_KEY, AGENTRUN_TEST_FAUX_MONID_ECHO: "/v1/endpoints" });
+  const { api } = await serve(t, { runner: false, fauxMonid: FAUX_MONID });
+  const answer = await api("GET", "/monid/endpoints");
+  assert.equal(answer.status, 503);
+  assert.ok(!JSON.stringify(answer.body).includes(MONID_KEY));
 });
 const KEYS = ["PARALLEL_API_KEY", "FIRECRAWL_API_KEY", "MONID_API_KEY", "BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PARTICLE_API_KEY", "AGENTRUN_SEAL_KEY"];
 const sealKey = () => randomBytes(32).toString("base64");
