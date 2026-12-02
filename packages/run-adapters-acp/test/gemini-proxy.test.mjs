@@ -462,10 +462,23 @@ test("the gateway refusing the run key's spent budget ends the run in those word
   assert.match(String(halted[0]?.message ?? halted[0]), /budget/i);
 });
 
+test("a side call the gateway refuses for the spent budget ends nothing: agy gets the gateway's answer as it came, and the turn goes on", async (t) => {
+  // A follow-up turn's reservation can take most of the key, so agy's title beside it is refused; agy finishes its turn
+  // without a title (measured). Only the turn's own request ends the run when the budget is spent.
+  const { origin, post, halted } = await started(t, { origin: { budget: 0 } });
+  const side = await post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody());
+  assert.equal(origin.gate.refused, 1);
+  assert.equal(side.status, 422, "the side call gets the gateway's own answer");
+  assert.match(side.text, /budget_exceeded/);
+  assert.equal(halted.length, 0, 'the turn is not ended for its side call');
+});
+
 test("only a gateway's spent-budget refusal ends the run: another error answer goes to agy as it came, and Google's own API has no gateway rules", () => {
   const gateway = geminiPolicy({ model: MODEL, tools: ['echo'] });
   const spent = JSON.stringify({ error: { message: 'Budget has been exceeded!', type: 'budget_exceeded', code: '422' } });
   assert.equal(gateway.finalError(422, spent)?.code, 'model_budget_spent');
+  assert.equal(gateway.finalError(422, spent, { answering: true })?.code, 'model_budget_spent');
+  assert.equal(gateway.finalError(422, spent, { answering: false }), undefined, 'a side call is not the turn');
   assert.equal(gateway.finalError(429, JSON.stringify({ error: { type: 'rate_limit_error' } })), undefined, 'a rate limit is retried');
   assert.equal(gateway.finalError(400, JSON.stringify({ error: { type: 'invalid_request_error' } })), undefined);
   assert.equal(gateway.finalError(500, spent), undefined, 'a 5xx is the provider failing, not the budget');

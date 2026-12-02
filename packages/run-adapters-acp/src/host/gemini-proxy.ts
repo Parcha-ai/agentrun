@@ -425,8 +425,11 @@ export function gatewayInputOf(body: Record<string, unknown>): string {
 }
 
 /** The words and code a gateway's refusal for the run key's budget ends the run in: LiteLLM's `budget_exceeded` (a 4xx).
- *  No retry mends it while the run's requests hold the key, and agy would write the error up as its answer. */
-export function gatewayFinal(status: number, text: string): { message: string; code: string } | undefined {
+ *  No retry mends it while the run's requests hold the key, and agy would write the error up as its answer. Only on the
+ *  turn's own request: a side call (a title) refused beside a turn whose hold took most of the key goes to agy as it came,
+ *  and agy finishes its turn without it; a key that is spent ends the run on the turn's next request. */
+export function gatewayFinal(status: number, text: string, request: { answering: boolean } = { answering: true }): { message: string; code: string } | undefined {
+  if (!request.answering) return undefined;
   if (status < 400 || status >= 500) return undefined;
   let error: unknown;
   try {
