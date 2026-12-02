@@ -291,12 +291,19 @@ export function saidOf(env: NodeJS.ProcessEnv, given?: (line: string) => void): 
   return (line) => log(cut(line));
 }
 
+/** A share's id where it stands alone (share-host.ts SHARE_ID: 26 base32 letters), never part of a longer word. */
+const SHARE_IDS = /(?<![A-Za-z0-9])[a-z2-7]{26}(?![A-Za-z0-9])/g;
+
+/** `text` with each share's id as `<share>`: a share's URL is its capability, so no log record, issue or tag holds one. */
+export const cutShareIds = (text: string): string => text.replace(SHARE_IDS, "<share>");
+
 /** Text cut by the runner's redactor over `env` (runner/redact.ts runnerSecrets), then of every OTLP header value at any
- *  length (secrets.ts otlpHeaderCut): what saidOf's lines take, and what a log record's line takes (otel/logs.ts). */
+ *  length (secrets.ts otlpHeaderCut), then of every share's id (cutShareIds): what saidOf's lines take, what a log
+ *  record's line takes (otel/logs.ts) and every string of a Sentry issue (sentry.ts). */
 export function cutOf(env: NodeJS.ProcessEnv): (text: string) => string {
   const cut = secretRedactor(runnerSecrets(env));
   const headers = otlpHeaderCut(env);
-  return (text) => headers(cut(text));
+  return (text) => cutShareIds(headers(cut(text)));
 }
 
 /** The resource of this process's traces and logs: ours (service.name=agentrun, service.version) under the operator's,

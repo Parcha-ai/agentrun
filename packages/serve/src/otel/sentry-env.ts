@@ -19,8 +19,14 @@ export function otlpOfDsn(dsn: string): { endpoint: string; headers: string } | 
   const parts = url.pathname.split("/").filter(Boolean);
   const project = parts.pop();
   if (!project || !/^\d+$/.test(project)) return undefined;
+  let key: string;
+  try {
+    key = decodeURIComponent(url.username);
+  } catch {
+    return undefined;
+  }
   const prefix = parts.length > 0 ? `/${parts.join("/")}` : "";
-  return { endpoint: `${url.protocol}//${url.host}${prefix}/api/${project}/integration/otlp`, headers: `x-sentry-auth=sentry sentry_key=${decodeURIComponent(url.username)}` };
+  return { endpoint: `${url.protocol}//${url.host}${prefix}/api/${project}/integration/otlp`, headers: `x-sentry-auth=sentry sentry_key=${key}` };
 }
 
 /** The environment errors, traces and logs are sent under: SENTRY_ENVIRONMENT, else the resource's

@@ -15,7 +15,7 @@ import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
 import { errLine, flushLogRecords, LINES_FLUSH_MS, outLine } from "./line-out.js";
-import { crashExit, sentryCheck, sentryOn } from "./sentry.js";
+import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "./sentry.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
@@ -817,7 +817,10 @@ if (process.argv[2] === "eval-template") {
       // The counts' last write (telemetry.ts) is waited for once the runner has said its last run's end.
       // Then the log records still batched (line-out.ts), within the lines' own bound: a server alone (no runner beside
       // it) flushes nothing else at its stop.
-      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()]).then(() => flushLogRecords(LINES_FLUSH_MS)).then(() => undefined);
+      // With SENTRY_DSN, the issues of faults met just before the stop, within the same bound (sentry.ts flushFaults).
+      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()])
+        .then(() => Promise.all([flushLogRecords(LINES_FLUSH_MS), flushFaults(SENTRY_FLUSH_MS)]))
+        .then(() => undefined);
     },
     // The stop's deadline waits out the runner's whole close: its drain, then the stop of the loops left, so a run's end
     // and release are never cut short (besideStopping).

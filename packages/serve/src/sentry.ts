@@ -14,6 +14,7 @@
 // them (otel/tracer.ts cutOf over otelEnv). A crash waits for its issue to be sent at most SENTRY_FLUSH_MS before its exit;
 // a Sentry that is down costs that wait and the issue, never the exit.
 import { otelEnv, otlpOfDsn, sentryEnvironment } from "./otel/sentry-env.js";
+import { cutShareIds } from "./otel/tracer.js";
 
 /** The most a crash's exit waits for its issue to be sent, the client's start included. */
 export const SENTRY_FLUSH_MS = 2_000;
@@ -26,12 +27,8 @@ export interface Fault {
   readonly tags?: Readonly<Record<string, string | undefined>>;
 }
 
-/** A share's id as its URL carries it (share-host.ts SHARE_ID): the URL is the capability, so no tag holds one. */
-const SHARE_SEGMENT = /^[a-z2-7]{26}$/;
-
-/** The `route` tag of a request's issue: its path less its query, each share id in it masked. */
-export const routeTag = (path: string): string =>
-  path.split("?")[0]!.split("/").map((segment) => (SHARE_SEGMENT.test(segment) ? "<share>" : segment)).join("/");
+/** The `route` tag of a request's issue: its path less its query, each share's id in it masked (tracer.ts cutShareIds). */
+export const routeTag = (path: string): string => cutShareIds(path.split("?")[0]!);
 
 /** Whether `env` names a DSN Sentry issues go to. */
 export const sentryOn = (env: NodeJS.ProcessEnv): boolean => Boolean(env.SENTRY_DSN?.trim() && otlpOfDsn(env.SENTRY_DSN));
@@ -98,7 +95,7 @@ export function captureFault(error: unknown, fault: Fault): Promise<string | und
   try {
     const made = clientOf(process.env);
     if (!made) return undefined;
-    return made
+    const captured = made
       .then(async (sent) => {
         if (!sent) return;
         const core = await import("@sentry/core");
@@ -110,15 +107,29 @@ export function captureFault(error: unknown, fault: Fault): Promise<string | und
         return sent.captureException(error, { mechanism: { type: `agentrun.${fault.where}`, handled: !fault.fatal } }, scope);
       })
       .catch(() => undefined);
+    handing.add(captured);
+    void captured.finally(() => handing.delete(captured));
+    return captured;
   } catch {
     return undefined;
   }
 }
 
-/** Resolves true once every issue handed over is sent, or false `boundMs` from now; true at once when Sentry is off. */
+/** The issues still being handed to the client (its start, then captureException): a flush waits for them first. */
+const handing = new Set<Promise<string | undefined>>();
+
+/** Resolves true once every issue captured so far is sent (one still being handed over included), or false `boundMs`
+ *  from now; true at once when Sentry is off. Never rejects. */
 export async function flushFaults(boundMs: number): Promise<boolean> {
+  if (!client) return true;
+  const started = Date.now();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)));
+  const handed = await Promise.race([Promise.all(handing).then(() => true), late]);
+  clearTimeout(timer);
+  if (!handed) return false;
   const sent = await client;
-  return sent ? Promise.resolve(sent.flush(boundMs)).catch(() => false) : true;
+  return sent ? Promise.resolve(sent.flush(Math.max(0, boundMs - (Date.now() - started)))).catch(() => false) : true;
 }
 
 /** A crash (`reason`, `tags`) as a fatal issue, sent within SENTRY_FLUSH_MS (its client's start included): resolves

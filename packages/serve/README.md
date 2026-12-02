@@ -398,8 +398,9 @@ URL`). Put a credential in `OTEL_EXPORTER_OTLP_HEADERS` instead.
   `deployment.environment.name`, else `production`, Sentry's default. The release is `SENTRY_RELEASE`, else
   `agentrun@<version>`.
 - **What is cut.** Before an issue leaves, every string in it is cut by the runner's redactor and of every OTLP
-  credential, the DSN's key among them. The DSN's key is cut from the runner's logs and from what runs write, as an OTLP
-  header value is.
+  credential, the DSN's key among them. A share's id (26 base32 letters) is cut to `<share>` there and in every log
+  record, since a share's URL is its capability. The DSN's key is cut from the runner's logs and from what runs write,
+  as an OTLP header value is. A stop waits up to 2 s for the issues of faults it met just before.
 - **How it is sent.** The errors go through `@sentry/core` alone, with no integration: no global handler (the server's
   crash handler is added only with a DSN), no instrumentation and no OpenTelemetry provider of its own.
 - **Traces and logs.** With no OTLP endpoint of its own (`OTEL_EXPORTER_OTLP_ENDPOINT`, `_TRACES_ENDPOINT` or
