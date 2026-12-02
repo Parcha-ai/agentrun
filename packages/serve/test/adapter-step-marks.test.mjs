@@ -1,0 +1,98 @@
+// pi through the adapter loop, its step marks on the loop's log (step-marks.ts): loop.model.request is the session's own
+// first model request and loop.model.response its first answer the model gave, both timed from that request:
+// - a side request through the session's model port before it (a client's title call on a smaller model) is never the
+//   first request: the marks time from the main one.
+// The origin is a script (no network).
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { stepMarksOf } from "../scripts/run-steps.mjs";
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop, MODEL_RETRY } = await import("../dist/runner/adapter-loop.js");
+const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
+const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
+const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
+const PRICE = 0.25;
+const SIDE = 0.125;
+/** How long the side request stands before the session's own: past any clock's rounding. */
+const SIDE_GAP_MS = 300;
+const FAST = { ...MODEL_RETRY, baseDelayMs: 10, maxAgentDelayMs: 10 };
+after(closeOpenSessions);
+
+/** One run of `script` through pi on the adapter loop, its log kept: `fails` first requests answered `failing()`;
+ *  `opened(models)`, run as the session opens, before its first request. The provider's requests' times, the step marks,
+ *  the run's row. */
+async function run(t, script, { failing, fails = 0, opened } = {}) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-adapter-step-marks-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  let runner;
+  t.after(async () => {
+    await runner?.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Marks" }, { id: "rev-1", kind: "agentic", body: {} });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const origin = scriptedOrigin(script);
+  let failed = 0;
+  const at = [];
+  const fetch = async (url, init) => {
+    at.push(Date.now());
+    if (failed < fails) {
+      failed += 1;
+      return failing();
+    }
+    return origin(url, init);
+  };
+  const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch, price: () => PRICE });
+  const spec = async (claim, given) => {
+    const session = await base(claim, given);
+    const open = session.adapter.open;
+    return { ...session, adapter: { ...session.adapter, open: async (sessionSpec, io) => {
+      await opened?.(io.models);
+      return open(sessionSpec, io);
+    } } };
+  };
+  const lines = [];
+  runner = startRunner({ store, createLoop: createAdapterLoop(spec, { restartLimit: MAX_RESTARTS, retry: FAST, log: (line) => lines.push(line) }), name: "runner-a", ...TIMING });
+  const deadline = Date.now() + 20_000;
+  let row;
+  for (;;) {
+    row = await server.runs.get("run-1");
+    if (row.state !== "running" && row.state !== "queued" && row.runner === null) break;
+    if (Date.now() > deadline) throw new Error(`the run did not end: ${JSON.stringify(row)}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const marks = stepMarksOf(lines.join("\n"));
+  const one = (step) => {
+    const found = marks.filter((mark) => mark.step === step);
+    assert.equal(found.length, 1, `${step} once:\n${lines.join("\n")}`);
+    return found[0];
+  };
+  return { at, row, one };
+}
+
+test("pi through the adapter: a side request before the session's own first request is not it: loop.model.request and its response time from the main request", async (t) => {
+  let sideDone;
+  const opened = async (models) => {
+    const side = await models.beforeRequest({ model: "side-model", side: true });
+    await models.afterRequest({ input: 10, output: 5, usd: SIDE }, side, { end: "answered" });
+    sideDone = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, SIDE_GAP_MS));
+  };
+  const { at, row, one } = await run(t, [{ say: "done" }], { opened });
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(at.length, 1, "the session's one request reached the provider");
+  const request = one("loop.model.request");
+  const response = one("loop.model.response");
+  assert.ok(request.start >= sideDone + SIDE_GAP_MS - 50, `the request mark is the main request's, after the side one: ${request.start - sideDone}ms after the side request`);
+  assert.ok(request.start <= at[0] + 5, `and at or before it reached the provider: ${at[0] - request.start}ms`);
+  assert.equal(response.start, request.start, "the response is timed from the main request");
+});

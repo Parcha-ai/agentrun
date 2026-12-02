@@ -1182,6 +1182,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   };
   /** When the session's first model request left (stepNow()), its token's and answer's marks measured from it. */
   let firstRequestAt: number | undefined;
+  /** The turns of the session's own model requests in flight, as the counted port admits them: never a side call, the
+   *  host's, a paid step or one no answer of the turn's (a title on the session's model): whose first token and answer
+   *  the marks read. */
+  const ownTurns = new Set<number>();
   /** Whether this claim's tool host was let go (its beforeRelease run), once. */
   let hostReleased = false;
   /** While the tool hosts' release runs: sets its cut again by its bound and LoopDeps.releaseBy as they read now (a
@@ -2674,14 +2678,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A request that billed more input than the bound its hold was priced on (the booking's holdShort): one warn
             // line, ids and figures only (print.ts warnHoldShort). Its booking, the hold and the cap are as they were.
             warnHoldShort(claim.runId, spec.adapter.id, event);
-            // The session's own first request (a point, as its booking lets it leave) and its first answer, measured from it.
-            if (event.host === undefined && !notOwn.has(event.turn)) {
-              if (event.type === "request_start" && firstRequestAt === undefined) {
-                firstRequestAt = stepNow();
-                markOnce("loop.model.request", firstRequestAt);
-              }
-              if (event.type === "request_end" && firstRequestAt !== undefined && event.ended?.end === "answered") markOnce("loop.model.response", firstRequestAt);
-            }
+            // The session's first answer to one of its own requests (ownTurns, as the counted port admits them, below):
+            // measured from its first request.
+            if (event.type === "request_end" && ownTurns.delete(event.turn) && firstRequestAt !== undefined && event.ended?.end === "answered") markOnce("loop.model.response", firstRequestAt);
             if (event.type === "request_start") {
               // A new request means the model's last message is over: what it said so far is on the record before the request,
               // so an answer shows while the turn goes on (a CLI that answers, then makes another request).
@@ -2973,6 +2972,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (ticket && conversation !== undefined) askedIn.set(ticket.turn, conversation);
             // The harness's own side call (a title request on its smaller model): never a typical cost of its main requests.
             if (ticket && (request as { side?: boolean }).side) notOwn.add(ticket.turn);
+            // The session's own requests, read off the request as it is admitted, where a side call or the host's is known
+            // (never off the booking's start event, which comes before notOwn has a side one); its first is a point, as its
+            // booking lets it leave.
+            if (ticket && !request.side && request.host === undefined && request.paid === undefined && !request.unanswered) {
+              ownTurns.add(ticket.turn);
+              if (firstRequestAt === undefined) {
+                firstRequestAt = stepNow();
+                markOnce("loop.model.request", firstRequestAt);
+              }
+            }
             // The main model's request as the cap prices it: what the run keeps back to answer is priced on it (wrapUp).
             if (!(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) {
               const figures = figuresOf(request.model, request);
@@ -3017,7 +3026,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(port.responded ? { responded: port.responded.bind(port) } : {}),
           // The session's first streamed output (a step mark, measured from its first request), never a side call's.
           began: (ticket) => {
-            if (firstRequestAt === undefined || (ticket && notOwn.has(ticket.turn))) return;
+            if (firstRequestAt === undefined || !ticket || !ownTurns.has(ticket.turn)) return;
             markOnce("loop.model.first_token", firstRequestAt);
           },
           ...(port.note ? { note: port.note.bind(port) } : {}),
