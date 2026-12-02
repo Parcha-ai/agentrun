@@ -28,13 +28,20 @@ jobs:
   gate:
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 10 minutes for the checks, and up to 12 more waiting for the merge queue's release-archives job (below).
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
       pull-requests: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
+    # Whether the merge queue built and verified this tag's archives already (scripts/release-prebuilt.mjs). The lookup is
+    # here, not in a job of its own, so publish, pypi and box still wait for the gate alone and one approval covers them.
+    outputs:
+      prebuilt: ${{ steps.prebuilt.outputs.prebuilt }}
+      prebuilt-run: ${{ steps.prebuilt.outputs.prebuilt-run }}
+      prebuilt-artifact: ${{ steps.prebuilt.outputs.prebuilt-artifact }}
     steps:
       - name: Validate requested tag
         shell: bash
@@ -72,6 +79,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-gated-cut.mjs --tag "$RELEASE_TAG"
+      # A tag cut off main whose tree the merge queue's run of its parent cut, built and verified: the publish job downloads
+      # those archives instead of building them. The queue merges on the jobs main requires, and its release-archives job is
+      # not one, so it is waited for, up to 12 minutes. Anything else (no such run or artifact, a job that failed or is still
+      # running then, a lookup that fails) leaves prebuilt=false, and the publish job builds them as before. Never a reason
+      # to stop the release.
+      - name: The archives the merge queue built for this tree, if it did
+        id: prebuilt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-prebuilt.mjs
 
   publish:
     needs: gate
@@ -112,22 +129,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-ci-gate.mjs
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm run build
-      # @parcha/agentrun-computer publishes the daemon, dist/computerd-linux-amd64 and -arm64, which Go builds;
-      # verify:packages stops the release without them. Pinned by commit: this job holds the npm OIDC token.
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      # The archives: the merge queue's, when its run of this cut's parent built and verified this tree (the gate's lookup), or
+      # built and verified here (.github/actions/release-archives, the steps the queue ran). Either way .release/ then holds the
+      # archives, their receipts, the folded changelogs and the tree they were built from.
+      - name: Download the archives the merge queue built and verified
+        if: needs.gate.outputs.prebuilt == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          go-version-file: packages/computer/daemon/go.mod
-          cache: false
-      - run: pnpm --filter @parcha/agentrun-computer run build:daemon
-      - name: Fold the fragments the tag carries into this version
-        # A pull request that merged after the release pull request's fold, and before the tag, left its changes/ fragment at the tag;
-        # its code is in this release. The fold puts those into this version's sections, uncommitted, before anything is packed, so
-        # the published changelogs list everything the archives ship. It runs after the daemon's build: Go records a modified tree
-        # in a binary's build info (+dirty), and nothing built reads a changelog. release-preflight checks the tree is the tag plus
-        # this fold. The next release pull request's fold moves them into this version's section on main (docs/releasing.md).
-        run: node scripts/changes.mjs --fold "${RELEASE_TAG#v}"
+          name: ${{ needs.gate.outputs.prebuilt-artifact }}
+          run-id: ${{ needs.gate.outputs.prebuilt-run }}
+          github-token: ${{ github.token }}
+          path: .release
+      - name: Build and verify the archives here
+        if: needs.gate.outputs.prebuilt != 'true'
+        uses: ./.github/actions/release-archives
+        with:
+          version: ${{ inputs.tag }}
+      # The archives are this tag's: built from its tree, here or in the queue. The queue's folded changelogs go into the
+      # checkout, as the fold here leaves them, for the release notes and release-preflight's tree check.
+      - name: The archives are of this tag's tree
+        run: |
+          test "$(cat .release/tree)" = "$(git rev-parse 'HEAD^{tree}')"
+          cp -R .release/changelog/. .
       # The fold's CHANGELOG.md is the GitHub release's notes (the github-release job), so the notes say what the archives say. The
       # package changelogs give the notes their Breaking entries; the artifact keeps the paths from the workspace root (packages/<dir>/).
       - name: Keep the folded changelog for the release notes
@@ -139,20 +162,6 @@ jobs:
             packages/*/CHANGELOG.md
           if-no-files-found: error
           overwrite: true
-      - run: node scripts/generate-author-contract.mjs --check
-      - run: node scripts/check-typescript-floor.mjs
-      # The Codex pins for every platform, not only this runner's (a wrong one refuses every Codex start on its platform):
-      # each platform package at its pinned integrity, its binary and code-mode host hashed against the pins.
-      - run: node scripts/check-codex-pins.mjs
-      - run: node scripts/generate-schema.mjs --check
-      - run: pnpm run export:source
-      - run: node scripts/check-generated.mjs
-      # --console: a server archive without the console and its notices stops the release. The dependency audit is report
-      # only here (AGENTRUN_AUDIT=report): its advisories go into the release notes (the release-audit artifact), and a pull
-      # request that changes the dependencies is where the audit blocks (ci.yml).
-      - run: pnpm run verify:packages --console
-        env:
-          AGENTRUN_AUDIT: report
       - name: Keep the dependency advisories for the release notes
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -161,7 +170,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           overwrite: true
-      - run: pnpm run verify:source
       - run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"
         env:
           AGENTRUN_AUDIT: report

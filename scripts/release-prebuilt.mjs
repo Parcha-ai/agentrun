@@ -1,0 +1,74 @@
+// The archives the merge queue built for a release cut, so the publish job need not build them again. ci.yml's release-archives
+// job, in the merge queue's run of a main commit, cuts that commit as release-cut.yml will (scripts/release-cut.mjs --local), builds
+// and verifies the cut's archives as the publish job does (.github/actions/release-archives), and keeps `.release/` as the artifact
+// `release-archives-<tree>`, named for the cut's tree. A tag cut off main is that main commit plus the release's own files, so when
+// its tree is the tree the queue's run cut, those are its archives, verified.
+//   node scripts/release-prebuilt.mjs   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT; the checkout is the tag)
+// It writes prebuilt=true with prebuilt-run and prebuilt-artifact, or prebuilt=false and why. It never fails a release: a
+// lookup that cannot be read, or finds nothing, leaves the publish job to build the archives itself.
+import { execFileSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { getJson } from './release-ci-gate.mjs';
+import { isMain } from './is-main.mjs';
+
+/** The artifact name for the archives of a cut whose tree is `tree`. */
+export const artifactName = tree => `release-archives-${tree}`;
+
+/** ci.yml's job that builds them. */
+export const JOB = 'release-archives';
+
+const QUEUE_BRANCH = 'gh-readonly-queue/main/';
+const CI = '.github/workflows/ci.yml';
+
+/**
+ * The artifact the merge queue made for the tag: `{ found: true, run, artifact }` or `{ found: false, reason }`. `parents` are the tag
+ * commit's parents; `api(path)` reads the repository's REST API (`actions/...`). Only a ci.yml merge_group run on main's queue of
+ * exactly the tag's one parent counts: that run ran that commit's code, the code the tag carries. The newest such run is read. The
+ * queue merges on the jobs main requires, and release-archives is not one, so it may still be running: it is waited for until
+ * `deadline` (ms since the epoch), read every `every` ms, and its artifact taken only when it passed.
+ */
+export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Date.now, deadline = now() + 12 * 60_000, every = 15_000 }) {
+  if (parents.length !== 1) return { found: false, reason: `the tag has ${parents.length} parents: only a cut off main (one parent) has queue-built archives` };
+  const [parent] = parents;
+  const name = artifactName(tree);
+  const listed = await api(`actions/workflows/ci.yml/runs?event=merge_group&head_sha=${parent}&per_page=20`);
+  const runs = (Array.isArray(listed?.workflow_runs) ? listed.workflow_runs : [])
+    .filter(run => run?.head_sha === parent && run.event === 'merge_group' && run.path === CI
+      && typeof run.head_branch === 'string' && run.head_branch.startsWith(QUEUE_BRANCH))
+    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+  if (!runs.length) return { found: false, reason: `no merge queue run of ${parent}` };
+  const run = runs[0].id;
+  for (;;) {
+    const jobs = await api(`actions/runs/${run}/jobs?per_page=100`);
+    const job = (Array.isArray(jobs?.jobs) ? jobs.jobs : []).find(each => each?.name === JOB);
+    if (!job) return { found: false, reason: `the merge queue run ${run} of ${parent} has no ${JOB} job` };
+    if (job.status === 'completed') {
+      if (job.conclusion !== 'success') return { found: false, reason: `${JOB} in the merge queue run ${run} of ${parent} concluded ${job.conclusion}` };
+      break;
+    }
+    if (now() + every > deadline) return { found: false, reason: `${JOB} in the merge queue run ${run} of ${parent} was still ${job.status} at the deadline` };
+    await wait(every);
+  }
+  const kept = await api(`actions/runs/${run}/artifacts?name=${name}&per_page=10`);
+  const artifact = (Array.isArray(kept?.artifacts) ? kept.artifacts : []).find(each => each?.name === name && each.expired === false);
+  // A run whose cut had another tree (a release tagged between the queue's cut and this one, or a cut on another day) kept another name.
+  if (!artifact) return { found: false, reason: `the merge queue run ${run} of ${parent} kept no ${name}: its cut was another tree` };
+  return { found: true, run, artifact: name };
+}
+
+if (isMain(import.meta)) {
+  const { GITHUB_REPOSITORY: repository, GH_TOKEN: token, GITHUB_OUTPUT: output } = process.env;
+  const git = args => execFileSync('git', args, { encoding: 'utf8' }).trim();
+  let said;
+  try {
+    const tree = git(['rev-parse', 'HEAD^{tree}']);
+    const parents = git(['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
+    said = await findPrebuilt({ tree, parents, api: path => getJson(`https://api.github.com/repos/${repository}/${path}`, { token }) });
+  } catch (error) {
+    said = { found: false, reason: `the queue's archives could not be looked up (${error instanceof Error ? error.message : 'unknown error'})` };
+  }
+  const lines = said.found ? [`prebuilt=true`, `prebuilt-run=${said.run}`, `prebuilt-artifact=${said.artifact}`] : ['prebuilt=false'];
+  if (output) appendFileSync(output, `${lines.join('\n')}\n`);
+  console.log(said.found ? `The merge queue's run ${said.run} built and verified this tree's archives (${said.artifact}): the publish job takes those.` : `${said.reason}: the publish job builds the archives.`);
+}

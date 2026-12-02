@@ -158,22 +158,90 @@ test('the Helm chart is packaged from Chart.yaml as it stands and pushed once it
 const raw = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
 const stepAt = (job, pattern) => jobs[job].steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
 
-test('the publish job keeps the changelogs its fold wrote, the root\'s and the packages\', right after the fold, for the release notes', () => {
-  const fold = stepAt('publish', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
-  const kept = jobs.publish.steps[fold + 1];
+// The archives' steps, shared by the publish job and ci.yml's merge queue job (.github/actions/release-archives).
+const archives = parse(readFileSync(new URL('../.github/actions/release-archives/action.yml', import.meta.url), 'utf8'));
+const archiveStep = pattern => archives.runs.steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
+const ci = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'));
+
+test('the archives are built, checked and verified by one composite action, its fold after computerd is built, the changelogs kept with them', () => {
+  assert.equal(archives.runs.using, 'composite');
+  pinned(archives.runs.steps.filter(step => !step.uses?.startsWith('./')));
+  for (const step of archives.runs.steps.filter(step => step.run)) assert.equal(step.shell, 'bash', 'a composite step names its shell');
+  const order = [
+    /^pnpm install --frozen-lockfile --ignore-scripts$/,
+    /^pnpm run build$/,
+    /^actions\/setup-go@/,
+    /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/,
+    /^node scripts\/changes\.mjs --fold "\$\{RELEASE_VERSION#v\}"$/,
+    /^pnpm run export:source$/,
+    /^pnpm run verify:packages --console$/,
+    /^pnpm run verify:source$/,
+    /git rev-parse 'HEAD\^\{tree\}' > \.release\/tree/,
+  ].map(archiveStep);
+  assert.ok(order.every(at => at >= 0), 'every step is there');
+  assert.deepEqual([...order].sort((x, y) => x - y), order, 'in this order: the daemon is built from the tree as it is, before the fold edits it');
+  assert.equal(archives.runs.steps[archiveStep(/--fold/)].env.RELEASE_VERSION, '${{ inputs.version }}');
+  assert.equal(archives.runs.steps[archiveStep(/^pnpm run verify:packages --console$/)].env.AGENTRUN_AUDIT, 'report', 'the audit is report only in a release');
+  assert.match(archives.runs.steps.at(-1).run, /cp "\$file" "\.release\/changelog\/\$file"/, 'the folded changelogs go with the archives');
+});
+
+test('the publish job takes the merge queue\'s archives when the gate found them for this tree, else builds them with the same action, and checks the tree either way', () => {
+  const steps = jobs.publish.steps;
+  const at = pattern => steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
+  const download = steps[at(/^actions\/download-artifact@[0-9a-f]{40}$/)];
+  assert.ok(download, 'pinned by commit: the job holds the npm OIDC token');
+  assert.equal(download.if, "needs.gate.outputs.prebuilt == 'true'");
+  assert.deepEqual(download.with, { name: '${{ needs.gate.outputs.prebuilt-artifact }}', 'run-id': '${{ needs.gate.outputs.prebuilt-run }}', 'github-token': '${{ github.token }}', path: '.release' });
+  const build = steps[at(/^\.\/\.github\/actions\/release-archives$/)];
+  assert.equal(build.if, "needs.gate.outputs.prebuilt != 'true'", 'exactly one of the two runs');
+  assert.equal(build.with.version, '${{ inputs.tag }}');
+  const tree = at(/test "\$\(cat \.release\/tree\)" = "\$\(git rev-parse 'HEAD\^\{tree\}'\)"/);
+  assert.ok(tree > at(/^actions\/download-artifact@/) && tree > at(/^\.\/\.github\/actions\/release-archives$/), 'after both');
+  assert.equal(steps[tree].if, undefined, 'whichever ran');
+  assert.match(steps[tree].run, /cp -R \.release\/changelog\/\. \./, 'the folded changelogs back into the checkout, for the notes and the preflight');
+  const kept = steps[tree + 1];
   assert.match(kept.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'the next step; pinned by commit');
   assert.equal(kept.with.name, 'release-changelog');
   assert.equal(kept.with.path, 'CHANGELOG.md\npackages/*/CHANGELOG.md\n', 'the root changelog and each package\'s, under their paths from the workspace root (the least common ancestor)');
   assert.equal(kept.with['if-no-files-found'], 'error');
   assert.equal(kept.with.overwrite, true, 'a re-run of publish keeps its own fold');
+  assert.ok(at(/^node scripts\/release-preflight\.mjs /) > tree, 'the preflight checks what either path left');
+  assert.equal(steps.filter(step => /^pnpm run (?:build|verify:packages)/.test(step.run ?? '')).length, 0, 'the job builds nothing itself');
+  assert.deepEqual(jobs.publish.permissions, { contents: 'read', 'id-token': 'write', actions: 'read' }, 'actions: read, to download another run\'s artifact');
 });
 
-test('the publish job folds the changelog fragments the tag carries only after computerd is built, and the fold is there', () => {
-  const built = stepAt('publish', /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/);
-  const fold = stepAt('publish', /^node scripts\/changes\.mjs --fold "\$\{RELEASE_TAG#v\}"$/);
-  assert.ok(built >= 0, 'publish builds the daemon');
-  assert.ok(fold >= 0, 'publish folds the fragments');
-  assert.ok(built < fold, 'the daemon is built from the tag as it is, before the fold edits the tree');
+test('the gate looks up the queue\'s archives last, as its outputs, and has the time to wait for them', () => {
+  const { gate } = jobs;
+  const last = gate.steps.at(-1);
+  assert.equal(last.id, 'prebuilt');
+  assert.equal(last.run, 'node scripts/release-prebuilt.mjs');
+  assert.equal(last.env.GH_TOKEN, '${{ github.token }}');
+  assert.equal(last['continue-on-error'], undefined, 'it never fails: a lookup that fails is prebuilt=false');
+  for (const name of ['prebuilt', 'prebuilt-run', 'prebuilt-artifact']) assert.equal(gate.outputs[name], `\${{ steps.prebuilt.outputs.${name} }}`);
+  assert.ok(gate['timeout-minutes'] >= 10 + 12, 'the checks, and the 12 minute wait for the queue\'s job');
+});
+
+test('the merge queue cuts its own commit and keeps that cut\'s archives, named for its tree, without holding any merge', () => {
+  const job = ci.jobs['release-archives'];
+  assert.equal(job.if, "github.event_name == 'merge_group'");
+  for (const [name, other] of Object.entries(ci.jobs)) assert.ok(![other.needs ?? []].flat().includes('release-archives'), `${name} does not wait for it`);
+  const at = pattern => job.steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
+  assert.equal(job.steps[at(/^actions\/checkout@/)].with['fetch-depth'], 0, 'the tags and main, as release-cut.yml has them');
+  assert.ok(at(/^npm install --global npm@11\.21\.0 "pnpm@/) >= 0, 'npm and pnpm as the publish job installs them');
+  assert.equal(job.steps.filter(step => /^actions\/setup-node@/.test(step.uses ?? '')).every(step => step.with.cache === undefined), true, 'no dependency cache, as the publish job');
+  const cut = job.steps[at(/release-cut\.mjs/)];
+  assert.equal(cut.run, 'node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" >> "$GITHUB_OUTPUT"');
+  const checkout = at(/^git checkout -q --detach "\$RELEASE_TAG"$/);
+  const build = at(/^\.\/\.github\/actions\/release-archives$/);
+  const upload = at(/^actions\/upload-artifact@[0-9a-f]{40}$/);
+  assert.ok(at(/release-cut\.mjs/) < checkout && checkout < build && build < upload, 'cut, check out the cut, build it, keep it');
+  for (const step of [checkout, build, upload]) assert.equal(job.steps[step].if, "steps.cut.outputs.skip != 'true'");
+  assert.equal(job.steps[build].with.version, '${{ steps.cut.outputs.tag }}');
+  const kept = job.steps[upload].with;
+  assert.equal(kept.name, 'release-archives-${{ steps.cut.outputs.tree }}', 'release-prebuilt.mjs\'s artifactName');
+  assert.equal(kept.path, '.release');
+  assert.equal(kept['include-hidden-files'], true, 'upload-artifact skips a path that starts with a dot otherwise');
+  assert.equal(kept['if-no-files-found'], 'error');
 });
 
 test('the GitHub release is published once every publish job passed, from the folded changelog, by the only job that may write the repository', () => {
@@ -196,7 +264,6 @@ test('the GitHub release is published once every publish job passed, from the fo
   // The advisories are the publish job's audit report (report only there: the release does not stop on them).
   assert.ok(release.steps.some(step => /^actions\/download-artifact@/.test(step.uses ?? '') && step.with?.name === 'release-audit' && step.with.path === '${{ runner.temp }}/release-audit'));
   const gate = jobs.publish.steps;
-  assert.equal(gate.find(step => step.run === 'pnpm run verify:packages --console').env.AGENTRUN_AUDIT, 'report');
   assert.equal(gate.find(step => /^node scripts\/release-preflight\.mjs /.test(step.run ?? '')).env.AGENTRUN_AUDIT, 'report');
   assert.ok(gate.some(step => step.with?.name === 'release-audit' && step.with.path === '.release/audit-advisories.md' && step.with['if-no-files-found'] === 'error'));
   assert.match(notes.run, new RegExp(`--chart ${jobs.chart.env.CHART.replace(/[./]/g, '\\$&')}/agentrun `), 'the chart the chart job pushed');
