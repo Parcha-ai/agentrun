@@ -23,8 +23,10 @@ Reuse choices and permissions already given in this conversation; ask only for w
 use your host's question tool. Call the tool; don't write the choices as chat text when the tool is available.
 
 - Claude Code: `AskUserQuestion`. If it is listed but not loaded yet, load it, then call it.
-- Codex: `request_user_input_async` when available; otherwise `request_user_input` in Plan mode. If neither is
-  available, use the fallback below. An open asynchronous question is not permission to start its dependent step.
+- Codex: use `request_user_input_async` when available. Set each question's `title` to the question and its
+  `options` to an array with one string per choice. If only `request_user_input` is available in Plan mode, set
+  `id`, `header`, and `question`, then pass the choices as `options` with a `label` and `description` for each.
+  Use the numbered fallback if neither tool is available in this turn.
 - Cursor: `AskQuestion` ("Ask questions"). OpenCode: `question`.
 - pi: `question` or `questionnaire` if an extension added one. Otherwise use the fallback.
 - Any other host: its own ask tool (Gemini CLI and Copilot: `ask_user`; Hermes: `clarify`).
@@ -34,12 +36,40 @@ Each question is one sentence with a header of 12 characters or less and 2 or 3 
 its label with "(Recommended)". Don't add an "Other" or "Skip" option; the tool adds a free-text answer. Ask one
 question per call. Put two questions in one call only when neither answer changes the other.
 
-After you ask, stop and wait. Don't start the step while the question is open. If the answer is free text, map it to
-an option; if it doesn't match one, answer it and ask again.
+When `request_user_input_async` is available in Codex, use this payload for the destination choice. Keep all
+three options visible to the user. A call with only a title asks for free text.
 
-No question tool, or the call fails: send the same question as one short message, options numbered, recommended
-first, and end with "Reply with a number." Then stop. A reply that doesn't pick an option is not a yes for anything
-that installs, deploys or spends. Never answer a question for the person, and never pass a flag that answers one.
+```json
+{
+  "questions": [{
+    "title": "Where should AgentRun run?",
+    "options": [
+      "AgentRun Cloud (Recommended) — AgentRun hosts it with usage billing.",
+      "Deploy locally — Run the free software on this computer.",
+      "Self host — Run it on a machine or hosting provider you choose."
+    ]
+  }]
+}
+```
+
+If the tool is unavailable, fails, or can't show the options, put the question and all its choices in the final
+answer itself, even if the choices already appeared earlier in the turn. List each choice on its own numbered line
+with its description, recommended first, and end with "Reply with a number." Then stop. Use this final answer
+for the destination choice in that case:
+
+```markdown
+Where should AgentRun run?
+
+1. **AgentRun Cloud (Recommended)** — AgentRun hosts it with usage billing.
+2. **Deploy locally** — Run the free software on this computer.
+3. **Self host** — Run it on a machine or hosting provider you choose.
+
+Reply with a number.
+```
+
+After you ask, wait for the person's answer. If they answer in free text, map it to a choice. If it doesn't match
+one, answer it and ask again. Start the next step only after they choose.
+Never answer a question for the person, and never pass a flag that answers one.
 
 ## 1. Look at this session
 

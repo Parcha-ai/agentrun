@@ -893,6 +893,19 @@ test("the setup skill asks every choice with the host's question tool, recommend
   }
   const options = Object.fromEntries(questions.map((q) => [q.header, q.options]));
   assert.deepEqual(options["Run where"], ["AgentRun Cloud", "Deploy locally", "Self host"]);
+  const codexExample = how.match(/^```json\n([\s\S]*?)\n```$/m);
+  assert.ok(codexExample, "Codex has a concrete question tool payload");
+  const { questions: codexQuestions } = JSON.parse(codexExample[1]);
+  assert.equal(codexQuestions.length, 1);
+  const [codex] = codexQuestions;
+  assert.equal(codex.title, questions[0].question);
+  assert.deepEqual(codex.options.map((option) => option.split(" — ")[0].replace(/ \(Recommended\)$/, "")), options["Run where"]);
+  assert.match(codex.options[0], /\(Recommended\) — /);
+  const fallbackExample = how.match(/^```markdown\n([\s\S]*?)\n```$/m);
+  assert.ok(fallbackExample, "the destination has a concrete numbered fallback");
+  const fallbackChoices = [...fallbackExample[1].matchAll(/^(\d+)\. \*\*([^*]+)\*\*/gm)];
+  assert.deepEqual(fallbackChoices.map((choice) => Number(choice[1])), [1, 2, 3]);
+  assert.deepEqual(fallbackChoices.map((choice) => choice[2]), codex.options.map((option) => option.split(" — ")[0]));
   assert.deepEqual(options["Cloud agent"], ["Deploy an existing agent", "Create a new agent"]);
   assert.deepEqual(options.Scan, ["Check", "I'll tell you", "No, start fresh"]);
   assert.deepEqual(options.Host, ["My always-on machine", "Other providers"]);
