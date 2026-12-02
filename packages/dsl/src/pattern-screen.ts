@@ -4,10 +4,10 @@
 // character more doubles it. No engine here runs in linear time, so the shapes that backtrack that way are refused before
 // any string is tested:
 //
-// - a repeated part that repeats something inside it, when one pass of the outer repeat can match a run of what the inner
-//   one matches (`(a+)+`, `(\w+\s?)*`, `(.*,){20}`): the run splits between passes in exponentially many ways. A repeat
-//   whose every pass must also match something the inner one can't (`(-[a-z0-9]+)*`, `(?:[.-][a-z0-9]+)*`) is unambiguous
-//   and passes.
+// - a repeated part that repeats something inside it, or holds an optional part, when one pass of the outer repeat can
+//   match a run of what the inner one matches (`(a+)+`, `(a?a?)+`, `(\w+\s?)*`, `(.*,){20}`): the run splits between
+//   the passes in exponentially many ways. A repeat whose every pass must also match something the inner one can't
+//   (`(-[a-z0-9]+)*`, `(?:[.-][a-z0-9]+)*`) is unambiguous and passes.
 // - an alternation repeated without end (or more than 16 times) whose branches can start with the same character
 //   (`(a|ab)*`, `(\w|\d)+`).
 // - a backreference (`(a*)\1`): the engine has no bound for it at all.
@@ -328,9 +328,9 @@ export function patternRisk(pattern: string): string | undefined {
     if (outer.k === "ref") return "it has a backreference, which can take exponential time";
     if (!repeats(outer)) continue;
     for (const inner of [outer.body, ...parts(outer.body)]) {
-      // An inner repeat of a varying count, a run of whose characters one pass of the outer repeat can match: a run splits
-      // between the passes in exponentially many ways.
-      if (inner.k === "rep" && inner.max > inner.min && inner.max >= 2 && within(outer.body, alphabet(inner.body)) === 2) {
+      // An inner repeat of a varying count (an optional part `a?` among them), a run of whose characters one pass of the
+      // outer repeat can match: a run splits between the passes in exponentially many ways (`(a+)+`, `(a?a?)+`).
+      if (inner.k === "rep" && inner.max > inner.min && within(outer.body, alphabet(inner.body)) === 2) {
         return `"${outer.text}" repeats "${inner.text}" inside a repeat that can match the same text more than one way, which can take exponential time`;
       }
       // Alternatives that can start alike, repeated without end (or many times): each pass may take either. A few passes
@@ -371,20 +371,25 @@ export function riskyPatterns(schema: unknown): { pattern: string; why: string }
     }
     if (why) found.push({ pattern, why });
   };
-  const walk = (value: unknown, depth: number): void => {
-    if (depth > 64 || !value || typeof value !== "object") return;
-    if (Array.isArray(value)) { for (const item of value) walk(item, depth + 1); return; }
+  // Every value reached, however deep (a document's own bounds limit its depth): a pattern the walk did not reach would
+  // be tested unscreened. Each object once, so a value reached two ways (or a cycle a host built) is read once.
+  const seenObjects = new Set<object>();
+  const stack: unknown[] = [schema];
+  while (stack.length) {
+    const value = stack.pop();
+    if (!value || typeof value !== "object" || seenObjects.has(value)) continue;
+    seenObjects.add(value);
+    if (Array.isArray(value)) { stack.push(...value); continue; }
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
       if (VALUE_KEYWORDS.has(key)) continue;
       if (key === "pattern" && typeof child === "string") check(child);
       else if (NAME_MAPS.has(key) && child && typeof child === "object" && !Array.isArray(child)) {
         for (const [name, sub] of Object.entries(child as Record<string, unknown>)) {
           if (key === "patternProperties") check(name);
-          walk(sub, depth + 1);
+          stack.push(sub);
         }
-      } else walk(child, depth + 1);
+      } else stack.push(child);
     }
-  };
-  walk(schema, 0);
+  }
   return found;
 }

@@ -212,7 +212,7 @@ These are engine rules, not provider capacity guarantees. The numeric knobs belo
 | `map.maxConcurrency` | Positive safe integer; default 4 |
 | `map` items | At most 10,000 (`MAP_LIMITS.items`); more fails the map before any item runs (`WorkflowStateError`, reason `map_too_large`). A host changes it with `deps.mapLimits.items` |
 | `map` state copies | Each item runs on its own copy of the state, so items × the state's size as JSON is at most 256 Mi characters (`MAP_LIMITS.copiedChars`); more fails the map the same way. A host changes it with `deps.mapLimits.copiedChars` |
-| Schema `pattern` | At most 4,096 characters and 128 quantifiers, and no shape that backtracks exponentially: a repeat inside a repeat that can match the same text (`(a+)+`, `(\w+\s?)*`), an alternation repeated more than 16 times whose branches start alike (`(a\|ab)*`), or a backreference. Refused at validation (`SCHEMA_INVALID`), before any string is tested |
+| Schema `pattern` | At most 4,096 characters and 128 quantifiers, and no shape that backtracks exponentially: a repeat or optional part inside a repeat that can match the same text (`(a+)+`, `(a?a?)+`, `(\w+\s?)*`), an alternation repeated more than 16 times whose branches start alike (`(a\|ab)*`), or a backreference. Refused at validation (`SCHEMA_INVALID`), before any string is tested |
 | `map.onItemFailure` | `stop` (default) or `collect`; `failedAs` is required with `collect`, refused without it, and differs from `as` |
 | `call.deadline_s` | Required; finite, greater than 0 seconds |
 | `call.retry.attempts` | Integer >= 1 when retry is declared |

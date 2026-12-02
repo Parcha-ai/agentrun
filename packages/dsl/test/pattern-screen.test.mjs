@@ -66,6 +66,28 @@ test("every place a schema holds a pattern is screened: nested, a patternPropert
   assert.match(validateWorkflow(parent).errors.join("\n"), /child: schema "In": pattern .* is refused/);
 });
 
+test("an optional part repeated splits a run as a quantifier does: refused before the input is tested", () => {
+  // `^(a?a?)+$` on 30 a's and a "!" takes seconds: each pass takes one a, two or none.
+  for (const pattern of ["^(a?a?)+$", "^(?:a?b?a?)*$", "(x?x)+y"]) assert.match(patternRisk(pattern) ?? "", /inside a repeat that can match the same text more than one way/, pattern);
+  const { value, ms } = timed(() => validateWorkflow(flow("^(a?a?)+$"), { input: { s: `${"a".repeat(30)}!` } }));
+  assert.ok(ms < 1_000, `validation held the thread ${Math.round(ms)} ms`);
+  assert.equal(value.ok, false);
+  assert.ok(!value.issues.some((one) => one.code === "INPUT_INVALID"), "the input was never tested");
+  // An optional part each pass must pass beside something it can't match stays unambiguous.
+  for (const pattern of ["^(ab?)+$", "^(\\d{3}-?)+$", "^(?:[a-z]+:)*$"]) assert.equal(patternRisk(pattern), undefined, pattern);
+});
+
+test("a pattern nested as deep as a document may go is screened", () => {
+  // 100 nested array schemas, past any depth a walk with a cut-off would read, inside the 128 a document may hold.
+  let deep = { type: "string", pattern: "^(a+)+$" };
+  for (let i = 0; i < 100; i++) deep = { type: "array", items: deep };
+  const nested = flow("^x$", { Deep: deep });
+  const start = performance.now();
+  const valid = validateWorkflow(nested);
+  assert.ok(performance.now() - start < 1_000);
+  assert.match(valid.errors.join("\n"), /schema "Deep": pattern "\^\(a\+\)\+\$" is refused/);
+});
+
 test("a value that only looks like a schema (a const, an enum, a default) is no pattern", () => {
   const data = flow("^x$", { Data: { type: "object", const: { pattern: "^(a+)+$" }, default: { pattern: "(a|a)*" } } });
   const valid = validateWorkflow(data);
