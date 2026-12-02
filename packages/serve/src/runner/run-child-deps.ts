@@ -151,6 +151,8 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
       ...(typeof given.onStarting === "function" ? { onStarting: given.onStarting as HeldComputerAsk["onStarting"] } : {}),
       ...(typeof given.onConnected === "function" ? { onConnected: given.onConnected as HeldComputerAsk["onConnected"] } : {}),
       ...(typeof given.onComputerNote === "function" ? { onComputerNote: given.onComputerNote as HeldComputerAsk["onComputerNote"] } : {}),
+      ...(typeof given.onMade === "function" ? { onMade: given.onMade as HeldComputerAsk["onMade"] } : {}),
+      ...(given.startNow === true ? { startNow: true as const } : {}),
     };
     return await computerHere((await held.computer(ask)) as ClaimComputer);
   }) as unknown as AdapterSpecDeps["computerForClaim"];

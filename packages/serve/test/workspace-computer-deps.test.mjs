@@ -20,6 +20,7 @@ import { dockerHost } from "./docker-host-fake.mjs";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { DEFAULT_BOX_ALLOW } from "../dist/box-settings.js";
 import { startServe } from "../dist/index.js";
+import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { boxMaxTunnelsOf, computerDepsFrom as depsFrom, computerSpecOf, dockerHostAddressesOf, dockerVolumeOf, localWorkspace } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -31,6 +32,9 @@ import { withEnv } from "./support.mjs";
  *  stand in for the refusal a test reads; a loaded CI host's Docker answers late. No Docker is docker-daemon.test.mjs's
  *  and workspace-resolve-computer.test.mjs's. */
 const computerDepsFrom = (options) => depsFrom({ daemon: async () => ({ up: true }), ...options });
+
+/** A claim's sandbox made as the run's first tool call that uses it makes it (the claim makes none), inside that call. */
+const firstCall = (answer) => bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
 
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
@@ -166,6 +170,8 @@ test("the composer builds a working claim on a docker box: the real Docker provi
   const { computerForClaim, computerDeps } = computerDepsFrom({ env: { ...ENV, PATH: process.env.PATH }, store, sealKey, load });
   const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider: "docker" } }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey });
   assert.equal(answer.computer?.kind, "sandbox", "a kinded RunComputer");
+  assert.equal(fake.calls().find((args) => args[0] === "run"), undefined, "the claim ran no container: the run's first tool call does");
+  await firstCall(answer);
   const run = fake.calls().find((args) => args[0] === "run");
   assert.ok(run, `docker run was called: ${JSON.stringify(fake.calls())}`);
   assert.deepEqual(plantsIn(run), [], "no planted value on docker run's command line");
@@ -232,7 +238,8 @@ function fakeSandbox(root, record, declared = {}) {
 
 /** A claim as the runner's spec builders make one (its run, epoch, revision and place), over a store that also has the
  *  run's launch row (runs.launch), as the runner's store does. `boxAllow`: the launch's box_allow. `declared`: more of
- *  the provider's capabilities. `env`: the server's environment. */
+ *  the provider's capabilities. `env`: the server's environment. A sandbox it gives is then made as the run's first tool
+ *  call makes it, so `record.created` holds the spec it was made with. */
 async function placeClaim(place, boxAllow, declared = {}, env = ENV) {
   const root = scratch();
   const sealKey = randomBytes(32);
@@ -241,6 +248,10 @@ async function placeClaim(place, boxAllow, declared = {}, env = ENV) {
   const load = async (id, options) => (record.loaded.push([id, options]), fakeSandbox(root, record, declared));
   const { computerForClaim, computerDeps } = computerDepsFrom({ env, store, sealKey, kinds: KINDS, load });
   const answer = await computerForClaim({ runId: "run-1", epoch: 3, revisionId: "rev-1", place }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey });
+  if (answer.computer?.lazy) {
+    assert.deepEqual(record.created, [], "the claim made no sandbox");
+    await firstCall(answer);
+  }
   return { answer, record };
 }
 
@@ -703,7 +714,7 @@ test("on a named data volume the Docker provider's host addresses are the read's
 
 // The whole of compose's path through the computer package's own Docker provider, over its fake docker (no daemon): a
 // server in a container (its host root shows /.dockerenv), its data on a named volume. With the Docker host's addresses
-// found, the claim makes the default allow-list's Docker computer: the run's folder, the daemon's directory and the
+// found, the run's first tool call makes the claim's default allow-list's Docker computer: the run's folder, the daemon's directory and the
 // egress proxy's code all mount as the volume's subpaths, nothing is bound from this process's paths, and the proxy
 // refuses the host's addresses. With none found, the provider refuses the allow-list in its words, and nothing is made.
 test("on compose, the default allow-list's Docker computer is made with every mount the data volume's subpath and the proxy refusing the host's addresses; with none found, it is refused", async () => {
@@ -733,7 +744,9 @@ test("on compose, the default allow-list's Docker computer is made with every mo
       dockerPaths: async () => ({ paths: { at: root, volume: VOLUME } }),
       hostAddresses: async () => (found ? { addresses: ["203.0.113.7"] } : { why: "the read through Docker's socket failed (exit 125: no image)" }),
     });
-    const claim = computerForClaim({ runId: "run-1", epoch: 1, computer: { kind: "sandbox", provider: "docker" }, boxAllow: [...DEFAULT_BOX_ALLOW] }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(work), sealKey });
+    const claimed = await computerForClaim({ runId: "run-1", epoch: 1, computer: { kind: "sandbox", provider: "docker" }, boxAllow: [...DEFAULT_BOX_ALLOW] }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(work), sealKey });
+    assert.deepEqual(calls().filter((args) => args[0] === "run"), [], "the claim ran nothing: the run's first tool call makes the sandbox");
+    const claim = firstCall(claimed).then(() => claimed);
     if (!found) {
       // The provider's refusal (code refused) reaches the run in serve's sentence; its words, which name the fix, go to
       // the runner log, and Settings → Computers says the fix before any run (place-offers.ts).

@@ -3307,6 +3307,15 @@ export interface operations {
       }[];
     };
   };
+  getLive: {
+    body: never;
+    answer: {
+      status: "ok" | "failing";
+      checks: {
+        event_loop: "ok" | "stalled";
+      };
+    };
+  };
   getLocalModel: {
     body: never;
     answer: {

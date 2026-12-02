@@ -16,6 +16,9 @@ import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -129,7 +132,7 @@ async function world(t, { wrong = new Set(), calls = new Set(), reads = new Set(
   // `offered`: the launch names the learned workflows its learned_workflow tool offers, as the server's does
   // (chooseWorkflows): a run whose agent calls the tool itself is classified by its timeline only then.
   const start = async (id, n, { byHand = false, offered = false } = {}) => {
-    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: `Question ${n}: what is six times seven?`, question: `Question ${n}: what is six times seven?` }, title: `q${n}`, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, learning: { ...startAt(seed), ...(offered ? { workflows: ["answer"] } : {}) }, ...(byHand ? { workflow_first: false } : {}) } });
+    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: `Question ${n}: what is six times seven?`, question: `Question ${n}: what is six times seven?` }, title: `q${n}`, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, learning: { ...startAt(seed), ...(offered ? { workflows: ["answer"] } : {}) }, ...(byHand ? { workflow_first: false } : {}) } });
     return ended(id);
   };
   /** The grade route's work (server.ts gradeRun, keepGrade): the grade with the path its record says, kept with the

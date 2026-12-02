@@ -18,7 +18,7 @@ test("pi-ai 1.5.0's own catalog lists particle-ai/particle-1 at OpenRouter's pro
   const catalog = builtinModels().getModel("openrouter", ID);
   assert.ok(catalog, "pi-ai lists it");
   assert.deepEqual(catalog.cost, { input: 0.05, output: 0.5, cacheRead: 0.003, cacheWrite: 0 }, "the catalog's promotional price");
-  assert.deepEqual(PRICE_OVERRIDES.map(({ provider, id }) => `${provider}/${id}`), [`openrouter/${ID}`]);
+  assert.deepEqual(PRICE_OVERRIDES.filter(({ id }) => id === ID).map(({ provider, id }) => `${provider}/${id}`), [`openrouter/${ID}`]);
 });
 
 test("a later catalog whose entry carries promotional price tiers still holds at the list price: the override replaces the whole cost, its tiers too", () => {

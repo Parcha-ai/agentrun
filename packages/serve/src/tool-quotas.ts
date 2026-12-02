@@ -8,7 +8,7 @@
 // arguments (learning-judge.ts, kind `tool_check`), and a call the host refuses, or that it does not answer, is refused.
 // A workflow's nodes can neither count nor wait, so a node's call of a covered tool is refused (runner/workflow-spec.ts).
 // Nothing here names a tool: what a quota covers, and what its host lets through, is the operator's.
-import { binaryNote, encodingOf, heldContent, type Pieces, type TextAttachment } from "./encoded-content.js";
+import { binaryNote, type ContentEncoding, encodingOf, heldContent, type Pieces, type TextAttachment } from "./encoded-content.js";
 import type { InputIssue } from "./errors.js";
 import { DENIED_OPENING, NOT_RUN, RAN_UNKNOWN } from "./refusal-words.js";
 import { LONE_SURROGATE } from "./run-labels.js";
@@ -187,22 +187,64 @@ type Schema = Record<string, unknown>;
  *  room that leaves (fitted): one that does not fit is sent from its start, the rest said in a note. So a call whose own
  *  text is past `budget` is still past it, and refused as too large; one with a large CSV attached is checked. */
 export function checkedArguments(args: unknown, schema: unknown, budget: number = MAX_CHECKED_ARGUMENT_BYTES): unknown {
-  return isObject(schema) ? fitted(stripped(args, expanded(schema, schema, new Set()), schema, 0, ""), budget) : args;
+  return isObject(schema) ? fitted(stripped(args, expanded(schema, args, schema, new Set(), []), schema, 0, ""), budget) : args;
 }
 
-/** The schemas a value under `schema` meets: itself, its local `$ref`'s target, and each anyOf, oneOf and allOf branch's,
- *  each schema once (`seen`), so a reference back to a schema already met ends there. */
-function expanded(schema: unknown, root: Schema, seen: Set<Schema>): Schema[] {
+/** An anyOf or oneOf met while a value's schemas were read: the branches (by place) that may hold the value it was met
+ *  for (fits). Each time one is met it is a choice of its own: the same anyOf met again deeper chose for another value. */
+type Choice = { readonly fits: ReadonlySet<number> };
+/** A schema a value meets, and the branch of each choice it was met through (`via`: none, where every reading of the
+ *  value meets it). */
+type Met = { readonly schema: Schema; readonly via: readonly { readonly choice: Choice; readonly index: number }[] };
+
+/** The schemas `value` under `schema` meets: itself, its local `$ref`'s target, each allOf branch's, and each anyOf and
+ *  oneOf branch's that may hold it (mayHold), each named by its choice. Each schema once (`seen`), so a reference back
+ *  to a schema already met ends there. */
+function expanded(schema: unknown, value: unknown, root: Schema, seen: Set<Schema>, via: Met["via"]): Met[] {
   if (!isObject(schema) || seen.has(schema)) return [];
   seen.add(schema);
-  const found = [schema];
-  if (typeof schema.$ref === "string") found.push(...expanded(pointed(root, schema.$ref), root, seen));
-  for (const key of ["anyOf", "oneOf", "allOf"]) {
+  const found: Met[] = [{ schema, via }];
+  if (typeof schema.$ref === "string") found.push(...expanded(pointed(root, schema.$ref), value, root, seen, via));
+  if (Array.isArray(schema.allOf)) for (const branch of schema.allOf) found.push(...expanded(branch, value, root, seen, via));
+  for (const key of ["anyOf", "oneOf"]) {
     const branches = schema[key];
-    if (Array.isArray(branches)) for (const branch of branches) found.push(...expanded(branch, root, seen));
+    if (!Array.isArray(branches)) continue;
+    const choice: Choice = { fits: new Set(branches.flatMap((branch, i) => (mayHold(branch, value, root, 0) ? [i] : []))) };
+    for (const index of choice.fits) found.push(...expanded(branches[index], value, root, seen, [...via, { choice, index }]));
   }
   return found;
 }
+
+/** How deep mayHold follows a branch's `$ref`s and allOf. */
+const HOLD_DEPTH = 8;
+/** The type JSON Schema names `value` by. */
+const jsonTypeOf = (value: unknown): string => (value === null ? "null" : Array.isArray(value) ? "array" : typeof value === "number" ? (Number.isInteger(value) ? "integer" : "number") : typeof value);
+/** Whether `value` may be held by `schema`: false only where the schema rules it out by what is plain to read, its `type`,
+ *  `const` or `enum`, an object's `required` keys, or a `const` or `enum` of a property the object holds (a tool's `kind`
+ *  that picks text or a file), here or through its `$ref` and allOf. Anything else (an anyOf within it, a pattern, a
+ *  bound) may hold it: a branch is never ruled out on a guess. */
+function mayHold(schema: unknown, value: unknown, root: Schema, depth: number): boolean {
+  if (!isObject(schema) || depth > HOLD_DEPTH) return true;
+  const type = jsonTypeOf(value);
+  const types = typeof schema.type === "string" ? [schema.type] : Array.isArray(schema.type) ? schema.type : undefined;
+  if (types && !types.some((one) => one === type || (one === "number" && type === "integer"))) return false;
+  if (Object.hasOwn(schema, "const") && !sameJson(schema.const, value)) return false;
+  if (Array.isArray(schema.enum) && !schema.enum.some((one) => sameJson(one, value))) return false;
+  if (isObject(value)) {
+    if (Array.isArray(schema.required) && schema.required.some((key) => typeof key === "string" && !Object.hasOwn(value, key))) return false;
+    if (isObject(schema.properties)) {
+      for (const [key, property] of Object.entries(schema.properties)) {
+        if (!Object.hasOwn(value, key) || !isObject(property)) continue;
+        if (Object.hasOwn(property, "const") && !sameJson(property.const, value[key])) return false;
+        if (Array.isArray(property.enum) && !property.enum.some((one) => sameJson(one, value[key]))) return false;
+      }
+    }
+  }
+  if (typeof schema.$ref === "string" && !mayHold(pointed(root, schema.$ref), value, root, depth + 1)) return false;
+  return !Array.isArray(schema.allOf) || schema.allOf.every((branch) => mayHold(branch, value, root, depth + 1));
+}
+/** Whether two JSON values are the same: a primitive by value, an object or array by its JSON. */
+const sameJson = (a: unknown, b: unknown): boolean => a === b || (typeof a === "object" && typeof b === "object" && a !== null && b !== null && JSON.stringify(a) === JSON.stringify(b));
 
 /** The part of `root` a local reference (`#/$defs/File`) names; undefined for a reference anywhere else. */
 function pointed(root: Schema, ref: string): unknown {
@@ -243,23 +285,36 @@ class Held {
   constructor(readonly pieces: Pieces) {}
 }
 
-/** `value` under `schemas` (each already expanded), each string they mark as bytes read as heldContent reads it, a text
- *  that is no message named for where it stands (`at`, a JSON Pointer into the call's arguments). */
-function stripped(value: unknown, schemas: readonly Schema[], root: Schema, depth: number, at: string): unknown {
+/** The encoding the schemas `value` meets mark it with, read only where they agree: every branch of each anyOf or oneOf
+ *  a mark was met through that may hold the call marks it too (a branch that fits and says plain text, as a tool's `kind`
+ *  picks text or a file, leaves it as sent), and every mark so read names one encoding. Else undefined: sent as it is. */
+function markOf(schemas: readonly Met[]): ContentEncoding | undefined {
+  const marks = schemas.filter(({ schema }) => encodes(schema));
+  const marksBranch = (choice: Choice, index: number) => marks.some(({ via }) => via.some((step) => step.choice === choice && step.index === index));
+  const agreed = marks.filter(({ via }) => via.every(({ choice, index }) => [...choice.fits].every((other) => other === index || marksBranch(choice, other))));
+  const encodings = new Set(agreed.map(({ schema }) => encodingOf(schema)));
+  return agreed.length && encodings.size === 1 ? [...encodings][0] : undefined;
+}
+
+/** `value` under `schemas` (each already expanded for it), each string they mark as bytes (markOf) read as heldContent
+ *  reads it, a text that is no message named for where it stands (`at`, a JSON Pointer into the call's arguments). */
+function stripped(value: unknown, schemas: readonly Met[], root: Schema, depth: number, at: string): unknown {
   if (!schemas.length || depth > STRIP_DEPTH) return value;
   if (typeof value === "string") {
-    const marking = schemas.find(encodes);
-    if (!marking) return value;
-    const held = heldContent(value, encodingOf(marking), at || "/");
+    const encoding = markOf(schemas);
+    if (encoding === undefined) return value;
+    const held = heldContent(value, encoding, at || "/");
     if ("bytes" in held) return binaryNote(held.bytes);
     return held.text.every((piece) => typeof piece === "string") ? held.text.join("") : new Held(held.text);
   }
-  const under = (pick: (schema: Schema) => unknown): Schema[] => {
+  // What stands under the value (an item, a property) meets each schema its own place in these names, through the same
+  // branches.
+  const under = (item: unknown, pick: (schema: Schema) => unknown): Met[] => {
     const seen = new Set<Schema>();
-    return schemas.flatMap((schema) => expanded(pick(schema), root, seen));
+    return schemas.flatMap(({ schema, via }) => expanded(pick(schema), item, root, seen, via));
   };
-  if (Array.isArray(value)) return value.map((item, i) => stripped(item, under((schema) => itemSchema(schema, i)), root, depth + 1, `${at}/${i}`));
-  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stripped(item, under((schema) => propertySchema(schema, key)), root, depth + 1, `${at}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`)]));
+  if (Array.isArray(value)) return value.map((item, i) => stripped(item, under(item, (schema) => itemSchema(schema, i)), root, depth + 1, `${at}/${i}`));
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stripped(item, under(item, (schema) => propertySchema(schema, key)), root, depth + 1, `${at}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`)]));
   return value;
 }
 

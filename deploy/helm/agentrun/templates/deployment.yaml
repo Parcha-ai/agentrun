@@ -78,7 +78,8 @@ spec:
               value: {{ $value | quote }}
             {{- end }}
           {{- end }}
-          # /v2/health reads the store and the disk, and needs no token.
+          # /v2/health reads the store and the disk, and /v2/live the server's memory alone: neither needs a token. A server
+          # whose store stops answering stops taking traffic (readiness); a busy one is not restarted (liveness).
           startupProbe:
             httpGet:
               path: /v2/health
@@ -92,7 +93,7 @@ spec:
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /v2/health
+              path: /v2/live
               port: http
             periodSeconds: 20
             timeoutSeconds: 5

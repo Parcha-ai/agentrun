@@ -38,7 +38,7 @@ test("an added model never takes its sibling's toolsAs: a stub sibling that take
 });
 
 test("every added model is chosen on its provider's key and runs at its own price, the free ones at a known $0: a capped run on it has its price", async () => {
-  const keys = { OPENROUTER_API_KEY: KEY, OPENAI_API_KEY: `not-a-secret-${"openai"}` };
+  const keys = { OPENROUTER_API_KEY: KEY, OPENAI_API_KEY: `not-a-secret-${"openai"}`, GEMINI_API_KEY: `not-a-secret-${"gemini"}`, GOOGLE_CLOUD_API_KEY: `not-a-secret-${"vertex"}` };
   for (const { provider, id, cost } of ADDED_MODELS) {
     const ref = `${provider}/${id}`;
     const chosen = await chooseModel(keys, ref, "default", "pi");
