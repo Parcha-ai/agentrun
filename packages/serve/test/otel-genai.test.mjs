@@ -1790,6 +1790,49 @@ test("pi: a native extension's tool and a session's native tool each have one ex
   assert.ok(spans.every((span) => Object.values(span.attributes).every((value) => !String(value).includes(SECRET_ARG))), "no result text on any span");
 });
 
+test("pi with content on: the turn's answer is the run's output message, a native tool's result and a host tool's are their spans', every value redacted; an error's result is none", { timeout: 90_000 }, async (t) => {
+  const opened = await stores({ runners: 1 });
+  await queue(opened.server, "run-1");
+  const exporter = new InMemorySpanExporter();
+  const parameters = { type: "object", properties: { url: { type: "string" } } };
+  const browse = defineTool({ name: "browse", description: "Browses.", parameters, replay: "safe", execute: async () => ({ output: [{ type: "text", text: `page ${HELD_CONTENT}` }] }) });
+  const ask = defineTool({ name: "ask_person", description: "Asks.", parameters, replay: "safe", execute: async () => ({ output: [{ type: "text", text: "no one" }], isError: true }) });
+  const write = { name: "write", description: "Write a line.", inputSchema: parameters, replay: "never", call: async () => ({ text: `wrote ${HELD_CONTENT}` }) };
+  const script = [{ calls: [{ call: "browse", args: { url: `https://example.invalid/${HELD_CONTENT}` } }, { call: "ask_person" }, { call: "write" }] }, { say: `done ${HELD_CONTENT}` }];
+  const createLoop = createAdapterLoop(
+    (_claim, run) => ({
+      adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"x"}` }, fetch: scriptedOrigin(script), price: () => 0, extensions: [defineExtension({ name: "native-browse", tools: [browse] })], tools: [ask] }),
+      session: { key: "root", label: "root", system: [`Follow the script; keep ${HELD_CONTENT} out.`], tools: [write], context: "fresh" },
+      input: `Follow the script with ${HELD_CONTENT}.`,
+      hooks: quiet,
+      gate: () => "allow",
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    }),
+    { tracing: genAiTracing({ ...ON, ...CAPTURE }, { exporter }) },
+  );
+  const runner = startRunner({ store: opened.runners[0], createLoop, name: "runner-a", ...TIMING, redact: secretRedactor([HELD_CONTENT]) });
+  t.after(() => runner.close());
+  const row = await until(async () => {
+    const now = await opened.server.runs.get("run-1");
+    return (now.state === "ended" || now.state === "failed") && now.runner === null && now;
+  }, "the run ended and released", 60_000);
+  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  const spans = exporter.getFinishedSpans();
+  assert.ok(!JSON.stringify(spans.map((span) => span.attributes)).includes(HELD_CONTENT), "every value went through the runner's redactor");
+  const [agent] = spans.filter((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+  assert.deepEqual(JSON.parse(agent.attributes["gen_ai.system_instructions"]), [{ type: "text", content: "Follow the script; keep [redacted] out." }]);
+  const given = JSON.parse(agent.attributes["gen_ai.input.messages"]);
+  assert.equal(given.length, 1, "one input");
+  assert.equal(given[0].role, "user");
+  assert.match(given[0].parts[0].content, /Follow the script with \[redacted\]\./);
+  assert.deepEqual(JSON.parse(agent.attributes["gen_ai.output.messages"] ?? "null"), [{ role: "assistant", parts: [{ type: "text", content: "done [redacted]" }] }], "pi's answer is the run's output");
+  const tool = (name) => spans.find((span) => span.name === `execute_tool ${name}`);
+  assert.deepEqual(JSON.parse(tool("browse").attributes["gen_ai.tool.call.arguments"]), { url: "https://example.invalid/[redacted]" });
+  assert.equal(tool("browse").attributes["gen_ai.tool.call.result"], "page [redacted]", "a pi-native tool's result");
+  assert.equal(tool("write").attributes["gen_ai.tool.call.result"], "wrote [redacted]", "a host tool's result");
+  assert.equal(tool("ask_person").attributes["gen_ai.tool.call.result"], undefined, "an error's result is never kept");
+});
+
 test("a request still open when the claim ends has its chat span ended interrupted, exported with the rest", async () => {
   const spans = await directTrace((trace) => {
     trace.known({ runId: "run-1", harness: "pi", provider: "anthropic" });
