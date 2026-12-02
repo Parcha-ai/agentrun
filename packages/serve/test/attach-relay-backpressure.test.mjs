@@ -16,6 +16,9 @@ const MIB = 1024 * 1024;
 /** The most the relay may hold toward one side: chosen here, not read from the module. */
 const RELAY_MEMORY_LIMIT = 16 * MIB;
 const FRAME_BYTES = 64 * 1024;
+/** What the first test's writer offers: far past what the kernel's socket buffers on a loopback path hold (a runner's
+ *  can take tens of MiB), so the writer is held by the relay's pause and not only by a full kernel buffer. */
+const TOTAL = 512 * MIB;
 const FRAME_TEXT = "y".repeat(FRAME_BYTES);
 /** Frame number `n`: its number, then a letter of its own repeated, so a frame lost, repeated, reordered or cut differs. */
 const frame = (n) => {
@@ -70,7 +73,7 @@ async function pump(writer, total, queue, stallMs = 1_500, first = 0) {
   return { sent, most, next: n };
 }
 
-test("a writer that keeps writing to a relayed socket whose reader stopped reading is held on its own socket: the relay's queue toward the reader stays under 16 MiB, and once the reader reads again every byte arrives, in order, the sockets open", { timeout: 60_000 }, async (t) => {
+test("a writer that keeps writing to a relayed socket whose reader stopped reading is held on its own socket: the relay's queue toward the reader stays under 16 MiB, and once the reader reads again every byte arrives, in order, the sockets open", { timeout: 120_000 }, async (t) => {
   const { writer, reader, relay } = await relayed(t);
 
   // An interactive exchange first: small frames each way pass at once.
@@ -81,7 +84,7 @@ test("a writer that keeps writing to a relayed socket whose reader stopped readi
   reader.send("total 0");
   assert.equal(String((await toWriter)[0]), "total 0");
 
-  // The reader stops reading its socket; the writer writes 64 MiB as fast as its socket takes it.
+  // The reader stops reading its socket; the writer writes as fast as its socket takes it.
   let received = 0;
   let expected = 0;
   let wrong;
@@ -91,18 +94,20 @@ test("a writer that keeps writing to a relayed socket whose reader stopped readi
     expected += 1;
   });
   reader.pause();
-  const { sent, most, next } = await pump(writer, 64 * MIB, () => relay.far.bufferedAmount);
+  let paused = false;
+  const { sent, most, next } = await pump(writer, TOTAL, () => ((paused ||= relay.near.isPaused), relay.far.bufferedAmount));
   assert.ok(most <= RELAY_MEMORY_LIMIT, `the relay held ${(most / MIB).toFixed(1)} MiB toward a reader that does not read (at most ${RELAY_MEMORY_LIMIT / MIB} MiB); the writer had sent ${(sent / MIB).toFixed(1)} MiB`);
-  assert.ok(sent < 64 * MIB, `the writer was held before it sent all 64 MiB (it sent ${(sent / MIB).toFixed(1)} MiB)`);
+  assert.ok(paused, "the relay stopped reading the writer");
+  assert.ok(sent < TOTAL, `the writer was held before it sent all ${TOTAL / MIB} MiB (it sent ${(sent / MIB).toFixed(1)} MiB)`);
 
-  // The reader reads again: everything the writer sent arrives, and the writer then finishes its 64 MiB.
+  // The reader reads again: everything the writer sent arrives, and the writer then finishes the rest.
   reader.resume();
-  const rest = await pump(writer, 64 * MIB - sent, () => relay.far.bufferedAmount, 10_000, next);
+  const rest = await pump(writer, TOTAL - sent, () => relay.far.bufferedAmount, 10_000, next);
   const deadline = Date.now() + 30_000;
   while (received < sent + rest.sent && Date.now() < deadline) await sleep(20);
-  assert.equal(received, 64 * MIB, "every byte the writer sent arrived");
+  assert.equal(received, TOTAL, "every byte the writer sent arrived");
   assert.equal(wrong, undefined, "each frame arrived whole, once, in order");
-  assert.equal(expected, (64 * MIB) / FRAME_BYTES, "as many frames arrived as were sent");
+  assert.equal(expected, TOTAL / FRAME_BYTES, "as many frames arrived as were sent");
   assert.ok(rest.most <= RELAY_MEMORY_LIMIT, `the relay held ${(rest.most / MIB).toFixed(1)} MiB during the steady transfer`);
   assert.equal(writer.readyState, WebSocket.OPEN);
   assert.equal(reader.readyState, WebSocket.OPEN);
@@ -129,7 +134,7 @@ test("a relay whose pause does not stop the writer closes both sides with 1008 o
 test("a relayed socket the server closes while the relay has it paused (a removed or moved computer) closes the other side at once with the same code, and its own close completes without waiting out ws's close timeout", { timeout: 30_000 }, async (t) => {
   const { writer, reader, relay } = await relayed(t);
   reader.pause();
-  await pump(writer, 64 * MIB, () => relay.far.bufferedAmount);
+  await pump(writer, TOTAL, () => relay.far.bufferedAmount);
   assert.equal(relay.near.isPaused, true, "the relay stopped reading the writer");
   const writerClosed = once(writer, "close");
   const started = Date.now();
