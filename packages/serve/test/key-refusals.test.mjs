@@ -17,6 +17,11 @@ test("a provider's error answer says the key was refused (401) or its account is
   assert.equal(refusalOf({ status: 400, words: CREDIT, type: "invalid_request_error" }), "no_credit");
   assert.equal(refusalOf({ status: 429, words: "You exceeded your current quota.", type: "insufficient_quota" }), "no_credit");
   assert.equal(refusalOf({ status: 402, words: "Insufficient credits" }), "no_credit");
+  // An answer that says no words (an empty body, a page) is read by its status alone.
+  assert.equal(refusalOf({ status: 401, words: "" }), "refused");
+  assert.equal(refusalOf({ status: 402, words: "" }), "no_credit");
+  assert.equal(refusalOf({ status: 429, words: "", type: "insufficient_quota" }), "no_credit");
+  assert.equal(refusalOf({ status: 400, words: "" }), undefined);
   for (const other of [
     { status: 400, words: "messages: at least one message is required", type: "invalid_request_error" },
     { status: 429, words: "Number of request tokens has exceeded your per-minute rate limit", type: "rate_limit_error" },
@@ -59,6 +64,7 @@ test("a watch tells a refusal each time, and a request taken: the first, the fir
 test("a run's process may tell its runner a known key's refusal or a request taken, in those fields alone; anything else is refused", () => {
   assert.deepEqual(heardOf("anthropic", { taken: true }), { key: "anthropic", heard: { taken: true } });
   assert.deepEqual(heardOf("openai", { refused: "no_credit", status: 429, words: "quota" }), { key: "openai", heard: { refused: "no_credit", status: 429, words: "quota" } });
+  assert.deepEqual(heardOf("anthropic", { refused: "refused", status: 401, words: "" }), { key: "anthropic", heard: { refused: "refused", status: 401, words: "" } }, "a refusal that said no words");
   for (const [key, heard] of [
     ["tool:PARALLEL_API_KEY", { taken: true }],
     ["anthropic", { taken: true, extra: 1 }],

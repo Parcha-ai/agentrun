@@ -730,7 +730,7 @@ const TOOL_KEYS_VIEW = closed({
           closed({
             kind: { enum: ["refused", "no_credit"], description: "`refused`: the provider refused the key itself (401: revoked, or wrong); `no_credit`: it took the key and refused the request for its account's credit (Anthropic's 400 \"credit balance is too low\", OpenAI's 429 `insufficient_quota`, a 402)." },
             status: { type: "integer", description: "The provider's status." },
-            words: { type: "string", maxLength: 300, description: "The provider's own words, as the run's harness was sent them: the key cut out, and the runner's redactor's." },
+            words: { type: "string", maxLength: 300, description: "The provider's own words, as the run's harness was sent them: the key cut out, and the runner's redactor's. Empty when its answer said none (a 401 with no body, say): `status` then says it." },
             at: { type: "string", format: "date-time", description: "When the run's request heard it." },
             run_id: { type: "string", description: "The run whose request it was." },
           }),

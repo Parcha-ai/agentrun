@@ -1,6 +1,7 @@
 // A provider's error answer to a paid request is told to the host (ModelProxyOptions.providerError) once the proxy has
 // read it: its status, the provider's own words and its error's type, the words cut of the credential and passed through
-// the host's redactor as the harness was sent them. Told once per request, after the client has its answer; never for an
+// the host's redactor as the harness was sent them. Told once per request, after the client has its answer, also when
+// the answer says no words (an empty body, a page, an error with no message: its words are then empty); never for an
 // answer with a 2xx status, a gateway's 504, or a free route; a host callback that throws loses neither the answer nor
 // its booking. No network.
 import assert from 'node:assert/strict';
@@ -58,7 +59,7 @@ test("a provider's error answer is told to the host once: its status, its own wo
   assert.deepEqual((await ask(t, 429, quota)).errors, [{ status: 429, words: 'You exceeded your current quota.', type: 'insufficient_quota' }]);
 });
 
-test("the words told are cut of the credential and passed through the host's redactor, as the harness was sent them; a body with no error object is told by its first words", async (t) => {
+test("the words told are cut of the credential and passed through the host's redactor, as the harness was sent them, and so is the error's type; a body with no error object is told by its first words", async (t) => {
   const echoed = JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: `invalid x-api-key ${CREDENTIAL} for org tok-ORG-123` } });
   const { errors } = await ask(t, 401, echoed, { redact: (text) => text.replaceAll('tok-ORG-123', '[org]') });
   assert.equal(errors.length, 1);
@@ -68,6 +69,20 @@ test("the words told are cut of the credential and passed through the host's red
   assert.match(errors[0].words, /^invalid x-api-key \[redacted\] for org \[org\]$/);
   const plain = await ask(t, 403, 'Forbidden: this key may not call the model.');
   assert.deepEqual(plain.errors, [{ status: 403, words: 'Forbidden: this key may not call the model.' }]);
+  // The error's type is cut as its words are: a provider that echoes the key back as its error's code hands the host no key.
+  const coded = await ask(t, 401, JSON.stringify({ error: { message: 'no such key', code: CREDENTIAL } }), { redact: (text) => text.replaceAll('tok-ORG-123', '[org]') });
+  assert.deepEqual(coded.errors, [{ status: 401, words: 'no such key', type: '[redacted]' }]);
+});
+
+test("an error answer that says no words is told all the same, by its status, its words empty: an empty body, a page, a JSON error with no message (its type kept)", async (t) => {
+  assert.deepEqual((await ask(t, 401, '')).errors, [{ status: 401, words: '' }]);
+  assert.deepEqual((await ask(t, 401, '<html><body><h1>401 Authorization Required</h1></body></html>')).errors, [{ status: 401, words: '' }], "a page's markup is never the provider's words");
+  assert.deepEqual((await ask(t, 401, '{"type":"error","error":{"type":"authentication_error"}}')).errors, [{ status: 401, words: '', type: 'authentication_error' }]);
+  assert.deepEqual((await ask(t, 429, '{"error":{"code":"insufficient_quota"}}')).errors, [{ status: 429, words: '', type: 'insufficient_quota' }]);
+  assert.deepEqual((await ask(t, 401, '{"error":{"message":"  ","type":"authentication_error"}}')).errors, [{ status: 401, words: '', type: 'authentication_error' }], 'a message of spaces alone says no words');
+  const bare = await ask(t, 401, '');
+  assert.equal(bare.got.status, 401);
+  assert.deepEqual(bare.ended, { end: 'nothing', label: 'status' }, 'booked as any error answer is, at nothing');
 });
 
 test("nothing is told for an answer with a 2xx status, a gateway's 504, or a free route's error; a host callback that throws loses neither the answer nor its booking", async (t) => {

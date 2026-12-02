@@ -775,9 +775,10 @@ export interface ModelProxyOptions {
   /** Told, once per paid request the provider answered with an error status (never a gateway's 504 or 524, which says
    *  only that the gateway gave up), after its client has the answer: the status, the provider's own words (its error's
    *  message, else the body's first words) as the harness was sent them (the credential and the host's header values
-   *  cut, then `redact`), and its error's `type` (else its `code`) when the body names one. So a host can tell what the
-   *  provider said of the credential (refused, out of credit) from the answer itself. A throw is logged, never the
-   *  request's. */
+   *  cut, then `redact`), and its error's `type` (else its `code`) when the body names one, cut as its words are. An
+   *  answer that says no words (an empty body, a page, an error with no message) is told too, its words empty: its
+   *  status alone can say the credential was refused. So a host can tell what the provider said of the credential
+   *  (refused, out of credit) from the answer itself. A throw is logged, never the request's. */
   providerError?: (error: ProviderError) => void;
   /** Headers the host adds to every request it forwards (a gateway's spend tags, LiteLLM's `x-litellm-tags`, say):
    *  after the client's, so the client can neither set nor override them, and before the credential's. Checked when the
@@ -1124,8 +1125,9 @@ export type ProviderError = { status: number; words: string; type?: string };
 
 /** The provider's words and error type in an error answer's body `text`: a whole JSON body's error object (its
  *  `message`, and its `type`, else its `code`, as Messages and the OpenAI APIs write one), else an event stream's last
- *  error event (streamErrorOf), else the body's first line of plain words (never a page). Undefined when it says none. */
-export function providerErrorOf(text: string): { words: string; type?: string } | undefined {
+ *  error event (streamErrorOf), else the body's first line of plain words (never a page). Its words are empty when it
+ *  says none (an empty body, a page, an error object with no message, whose type is still read). */
+export function providerErrorOf(text: string): { words: string; type?: string } {
   const body = text.trim();
   if (body.startsWith("{")) {
     try {
@@ -1135,7 +1137,7 @@ export function providerErrorOf(text: string): { words: string; type?: string } 
         const said = typeof error === "object" && error !== null ? error as { message?: unknown; type?: unknown; code?: unknown } : undefined;
         const type = said && typeof said.type === "string" && said.type ? said.type : said && typeof said.code === "string" && said.code ? said.code : undefined;
         const words = said && typeof said.message === "string" && said.message ? said.message : typeof error === "string" && error ? error : typeof (json as { message?: unknown }).message === "string" ? String((json as { message: string }).message) : "";
-        return words ? { words, ...(type ? { type } : {}) } : undefined;
+        return { words: words.trim(), ...(type ? { type } : {}) };
       }
     } catch {
       // A body cut part way: read as words below.
@@ -1143,9 +1145,8 @@ export function providerErrorOf(text: string): { words: string; type?: string } 
   }
   const streamed = streamErrorOf(body);
   if (streamed) return { words: streamed.words };
-  if (body.startsWith("<")) return undefined;
-  const first = body.split("\n")[0]!.trim();
-  return first ? { words: first } : undefined;
+  if (body.startsWith("<")) return { words: "" };
+  return { words: body.split("\n")[0]!.trim() };
 }
 
 /** A parsed event's error, read from its fields alone, never its words, as each API writes one inside a stream and as
@@ -2328,10 +2329,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         usd = 0;
         own = true;
         // What the provider said, told to the host (providerError): from the body as it was read, whole or its ends.
-        const said = began && options.providerError ? providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`) : undefined;
-        if (began && said && options.providerError) {
+        // An answer that says no words is told too, its words empty: a 401's status alone says the credential was refused.
+        // Its type is cut as its words are: a provider that echoes the credential as its error's code hands the host none.
+        if (began && options.providerError) {
+          const said = providerErrorOf(length <= USAGE_WINDOW ? tail : `${head}\n${lastOf(tail)}`);
+          const type = said.type ? wordsOf(said.type) : "";
           try {
-            options.providerError({ status: began.status, words: wordsOf(said.words), ...(said.type ? { type: said.type } : {}) });
+            options.providerError({ status: began.status, words: said.words ? wordsOf(said.words) : "", ...(type ? { type } : {}) });
           } catch (error) {
             say(`model proxy (${policy.id}): providerError threw`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
           }

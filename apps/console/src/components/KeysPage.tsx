@@ -32,13 +32,15 @@ function checkLine(label: string, check: ToolKeyCheck | null | undefined): strin
   return `Not checked: ${check.reason}${check.at ? ` · ${when(check.at)}` : ""}`;
 }
 
-/** What a run's request last heard the key's provider say of it (`run_refusal`): the provider's words and when, and what
- *  to do. A check costs nothing, so it cannot see an account's credit, and it is made only when a key is saved: this is
- *  how a key the check accepted reads once its account runs dry or the key is revoked. Null when no run has heard one. */
+/** What a run's request last heard the key's provider say of it (`run_refusal`): the provider's words and when (its
+ *  status where it said no words: a 401 with no body), and what to do. A check costs nothing, so it cannot see an
+ *  account's credit, and it is made only when a key is saved: this is how a key the check accepted reads once its
+ *  account runs dry or the key is revoked. Null when no run has heard one. */
 function refusalLine(label: string, refusal: ToolKey["run_refusal"] | undefined): { said: string; todo: string } | null {
   if (!refusal) return null;
+  const heard = `${label} refused a run's request on this key · ${when(refusal.at)}`;
   return {
-    said: `${label} refused a run's request on this key · ${when(refusal.at)}: ${refusal.words}`,
+    said: refusal.words.trim() ? `${heard}: ${refusal.words}` : `${heard}, with status ${refusal.status} and no message.`,
     todo: refusal.kind === "no_credit" ? "Its account is out of credit: add credit, or replace the key." : "The key itself was refused: replace it.",
   };
 }

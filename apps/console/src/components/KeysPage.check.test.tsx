@@ -80,6 +80,17 @@ describe("KeysPage, a saved key's check", () => {
     expect(page.host.querySelector('[role="status"]')!.textContent).toContain(": invalid x-api-key The key itself was refused: replace it.");
   });
 
+  it("a refusal that said no words (a 401 with no body) is said by its status, never as a colon with nothing after it", async () => {
+    const page = await open(server(anthropic({ kind: "refused", status: 401, words: "", at: "2026-11-30T19:58:00.000Z", run_id: "run-10" })));
+    const said = page.host.querySelector('[role="status"]')!;
+    expect(said.textContent).toBe(`Anthropic refused a run's request on this key · ${when("2026-11-30T19:58:00.000Z")}, with status 401 and no message. The key itself was refused: replace it. Open the run`);
+    expect(said.querySelector("a")!.getAttribute("href")).toBe("#/runs/run-10");
+    act(() => root?.unmount()); document.body.innerHTML = "";
+    // Words of spaces alone say nothing either.
+    const blank = await open(server(anthropic({ kind: "refused", status: 401, words: "  ", at: "2026-11-30T19:58:00.000Z", run_id: "run-11" })));
+    expect(blank.host.querySelector('[role="status"]')!.textContent).toContain(", with status 401 and no message. The key itself was refused: replace it.");
+  });
+
   it("no refusal, null or absent (a server that keeps none), says nothing of one", async () => {
     for (const refusal of [null, undefined]) {
       const key = anthropic(refusal);

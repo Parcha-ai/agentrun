@@ -17,9 +17,9 @@ const MODEL_ENV = [
 const CREDIT = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
 
 /** Anthropic on loopback: its key check (GET /v1/models) always 200; a message answers as `mode.now` says: `credit` (the
- *  400 Anthropic gives an organization out of credit), `revoked` (a 401 that echoes the key back), `held` (the credit 400
- *  once `mode.held.released` settles, each key it was sent kept in `mode.held.sent`, `mode.held.arrived` called as each
- *  comes), or `ok` (a text). */
+ *  400 Anthropic gives an organization out of credit), `revoked` (a 401 that echoes the key back), `bare` (a 401 with
+ *  no body), `held` (the credit 400 once `mode.held.released` settles, each key it was sent kept in `mode.held.sent`,
+ *  `mode.held.arrived` called as each comes), or `ok` (a text). */
 async function anthropic(t) {
   const mode = { now: "ok" };
   const server = createServer((req, res) => {
@@ -38,6 +38,7 @@ async function anthropic(t) {
       }
       if (mode.now === "credit") return credit();
       if (mode.now === "revoked") return json(401, { type: "error", error: { type: "authentication_error", message: `invalid x-api-key ${req.headers["x-api-key"]}` } });
+      if (mode.now === "bare") { res.writeHead(401); return void res.end(); }
       let body = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch {}
       const message = { id: "msg_stand_in", type: "message", role: "assistant", model: body.model ?? "claude", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 1 } };
@@ -103,7 +104,7 @@ async function onSavedKey(t, options = {}) {
   return { ...server, standIn, key };
 }
 
-test("a saved key its check accepted and a run's request then finds out of credit reads so in Settings, with the run and the provider's words; the key's next request taken clears it, and a revoked key echoed back is told with the key cut", { timeout: 180_000 }, async (t) => {
+test("a saved key its check accepted and a run's request then finds out of credit reads so in Settings, with the run and the provider's words; the key's next request taken clears it, a revoked key echoed back is told with the key cut, and a 401 with no body is told by its status", { timeout: 180_000 }, async (t) => {
   const { api, standIn, key } = await onSavedKey(t);
   const saved = await anthropicRow(api);
   assert.equal(saved.check?.state, "accepted", "the save's check (a list of models) accepts the key");
@@ -131,6 +132,13 @@ test("a saved key its check accepted and a run's request then finds out of credi
   assert.equal(told.status, 401);
   assert.equal(told.run_id, revoked.runId);
   assert.ok(told.words.startsWith("invalid x-api-key ") && !told.words.includes(key), `the provider's words, the key cut: ${told.words}`);
+
+  // A 401 that says nothing (no body) is a refusal of the key all the same: its status says so, its words are empty.
+  standIn.mode.now = "bare";
+  const bare = await ran(api, "on-key", { content: "Report a last time." });
+  assert.equal(bare.status, "failed");
+  const wordless = (await anthropicRow(api, (row) => row.run_refusal?.run_id === bare.runId)).run_refusal;
+  assert.deepEqual({ ...wordless, at: typeof wordless?.at }, { kind: "refused", status: 401, words: "", at: "string", run_id: bare.runId });
 
   // A key saved again: a refusal heard before it was of the key it replaced.
   await answered(api("PUT", "/settings/tool-keys/anthropic", { values: { ANTHROPIC_API_KEY: `${key}-new` } }), 204);
