@@ -52,3 +52,13 @@ test("a run with a cash cap and no allowances: an absorbed provider's spend is n
   const other = await refusal(tools.admit({ id: "p#1", name: "a priced tool", holdUsd: 5, basis: "its price", call: "c1", chargedBy: "monid" }));
   assert.ok(other instanceof cap.CapRefused, `a step charged by another provider is refused past the cap: ${other ?? "admitted"}`);
 });
+
+test("an absorbed provider that also has an allowance: its spend frees no pool room for another provider", async () => {
+  const store = memorySessionStore();
+  const run = capOf(store, 10, { allowances: () => [{ provider: "openai", usd: 2 }, { provider: "anthropic", usd: 8 }], absorbs: (provider) => provider === "openai" });
+  const tools = await run.tools(await store.open(cap.TOOL_SESSION));
+  await tools.admit({ id: "o#1", name: "an absorbed charge", holdUsd: 1, basis: "its price", call: "c1", chargedBy: "openai" });
+  await tools.settle("o#1", 1);
+  const over = await refusal(tools.admit({ id: "a#1", name: "anthropic's step", holdUsd: 8.5, basis: "its price", call: "c1", chargedBy: "anthropic" }));
+  assert.ok(over instanceof cap.CapRefused, `anthropic's $8.50 does not fit its $8 allowance and a $0 pool: ${over ?? "admitted"}`);
+});
