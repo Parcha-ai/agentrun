@@ -4671,7 +4671,8 @@ field's JSON Pointer. So a mail with a 300 KB report attached is checked on the 
 text past that in the attachment is not.
 
 The call is asked about once it would run, after the quota's `most` and after its `ask` and the person's approval,
-so the host never hears of a call that does not run. The host answers 2xx with `{"verdict": "allow"}`, or
+so the host never hears of a call that does not run. A replay-safe call run again after a crash is asked about again
+before it reruns, a rerun a person approves too. The host answers 2xx with `{"verdict": "allow"}`, or
 `{"verdict": "refuse", "message": "..."}`, whose message (on one line, at most 500 characters) is what the model reads
 in the refusal. Any other answer, or none within 10 s, refuses the call as unchecked, in words that say it may be
 retried. A refused call is never sent and frees its slot under `most`. A call whose own text is over 256 KiB as JSON
