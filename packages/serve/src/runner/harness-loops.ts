@@ -174,7 +174,8 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // the runner resolves any (routeProviderOf over the route, the default when no providerOf is given).
     // The runner's seal key and data directory go with it: a claim's sealed secrets are read with them (claim-secrets.ts,
     // store-secrets.ts), and every one the server keeps is held by the run's one redactor.
-    return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}) }));
+    // The run's trace as the adapter loop's: in a run's own process, posted to its runner (deps.tracing).
+    return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
   // start's), its key from the runner's environment, else the one saved in Settings → Model keys, read at each ask.

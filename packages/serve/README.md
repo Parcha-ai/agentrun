@@ -251,8 +251,8 @@ names no run, and a store with no such run says nothing; quiet keeps it too.
 
 ## Traces (OpenTelemetry)
 
-Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and every run on a pi or CLI harness
-exports a GenAI trace over OTLP/HTTP to any backend that takes one, with the official OpenTelemetry SDK: an
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and each run on a pi or CLI harness, each
+workflow's run, backend SDK run and native job exports a GenAI trace over OTLP/HTTP to any backend that takes one, with the official OpenTelemetry SDK: an
 `invoke_agent {agent name}` span per claim of the run, under it a `chat {model}` span per model request (provider, model,
 `server.address` (the host the request goes to, OpenRouter's for a model reached through it; none where not known),
 and tokens with the cache: `gen_ai.usage.input_tokens` includes the cache read and write, which are also given on their
@@ -263,9 +263,22 @@ own) and an `execute_tool {tool}` span per tool call. Every span says which agen
 | --- | --- |
 | `gen_ai.agent.name` | The agent's name as you gave it (`billing-helper`). An agent with no name has none, never the harness in its place, and its span is `invoke_agent` alone. |
 | `gen_ai.agent.id` | The agent's id, the one its API routes take. |
-| `agentrun.harness` | The harness that ran it (`pi`, `claude-agent`, `codex`). The conventions have no attribute for it. |
+| `agentrun.harness` | The harness that ran it (`pi`, `claude-agent`, `codex`); `workflow` for a workflow's run; a backend SDK run's runtime (`claude-agent-sdk`, `codex-sdk`, `eve`, `external`, `claude-code-cli`, `codex-cli`) and a native job's (`claude-code`, `codex`), as the stats file them. The conventions have no attribute for it. |
 | `gen_ai.conversation.id`, `agentrun.run.id`, `session.id` | The run's id. |
 | `gen_ai.operation.name` | `invoke_agent`, `chat` or `execute_tool`. |
+
+What a span stands for depends on what the server sees of the run:
+
+- A workflow's run: a `chat` span per request its model nodes and `llm` call nodes send, on its tier's route, and an
+  `execute_tool` span per call node (named by its tool) and per tool call its model nodes make. Its decisions are not
+  `chat` spans: their providers price a decision per request, with no token counts.
+- A backend SDK run (and a coding CLI's captured prompt): its backend sends its own model requests, which the server
+  never sees, so the job is one `chat` span, named by the model its start named and carrying the usage its completion
+  reports (and, as `gen_ai.response.model`, the model it says answered). Each call the backend reports is an `execute_tool` span, timed as the runner reads it, not as it ran. Each
+  end-of-run ask the runner sends (its learning's compile) is a `chat` span of its own.
+- A native job: its CLI sends its own requests, so each turn is one `chat` span, named by the model its connection
+  asks for (none when the connection leaves the model to the CLI) and carrying the usage its CLI reports for the turn
+  and, as `gen_ai.response.model`, the model it says answered. Each call its CLI reports is an `execute_tool` span.
 
 An inline run (`POST /runs` with its definition) names its agent too, since it writes the agent's row first. The
 agent's name and id are cut as any other name is (below), and a name written like a key (a GitHub token's shape, an
@@ -277,7 +290,8 @@ all (`OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`). A request billed to a pl
 has `agentrun.billing=plan` and no token counts. No span holds content (a prompt, a message, a tool's arguments or
 result), whatever `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT` says; content capture comes later. Reasoning tokens are
 not on chat spans yet: the usage a run's requests are booked with does not count them apart. Nor is
-`gen_ai.response.model`: the model asked for is `gen_ai.request.model`. The exporter takes the standard
+`gen_ai.response.model`, but on a native job's turn and a backend SDK run's job, whose harness says which model
+answered: the model asked for is `gen_ai.request.model`. The exporter takes the standard
 `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT`, and the resource `OTEL_SERVICE_NAME` and
 `OTEL_RESOURCE_ATTRIBUTES` (put `deployment.environment.name` there); `service.name` is `agentrun` unless set. Runs never
 receive these settings: no `OTEL_*` variable reaches a run's harness, tools or computer, and a run in a process of its
