@@ -14,7 +14,7 @@ import { isMain } from './is-main.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 
 const exec = promisify(execFile);
-// The packages a release may publish, by directory, in publication order: dependencies first (dsl, then jev, which uses it), the
+// The packages a release may publish, by directory, in dependency order (the order the release logs them in; it publishes them at once): dependencies first (dsl, then jev, which uses it), the
 // packages after them that depend on none of them (pi-browser; import, the session readers behind serve's import; web, serve's web_search and web_fetch machinery; the computer protocol, computer, and the TypeScript client, client, depend on no package at all), serve (@parcha/agentrun-serve), which uses the packages before it,
 // and agentrun (`npx @parcha/agentrun`, on its own version line), which depends on serve at its exact version, last. This list is the gate for a new package: a workspace package that is not private and not
 // named here fails the preflight, so a package is never published (or half-released, on a missing trusted publisher) by accident.
@@ -33,26 +33,6 @@ const isHeld = directory => JSON.parse(readFileSync(join(here, '..', 'packages',
 export const heldPackages = listedPackages.filter(isHeld);
 /** What a release publishes, in order: the listed packages that are not held. */
 export const releasePackages = listedPackages.filter(directory => !heldPackages.includes(directory));
-/**
- * `directories` (a publish set) in dependency layers, each in the set's order: a package sits one layer after the deepest package of the
- * set it names in its dependencies, peers or optional dependencies. The release publishes a layer, then waits for the registry on all
- * of it at once, so no package is published before the packages it depends on are verified.
- */
-export function releaseLayers(directories, root = join(here, '..')) {
-  const manifests = Object.fromEntries(directories.map(directory => [directory, JSON.parse(readFileSync(join(root, 'packages', directory, 'package.json'), 'utf8'))]));
-  const byName = Object.fromEntries(directories.map(directory => [manifests[directory].name, directory]));
-  const depth = {};
-  const visit = (directory, path) => {
-    if (directory in depth) return depth[directory];
-    assert.ok(!path.includes(directory), `release packages depend on each other in a cycle: ${[...path, directory].join(' -> ')}`);
-    const { dependencies, peerDependencies, optionalDependencies } = manifests[directory];
-    const inner = Object.keys({ ...dependencies, ...peerDependencies, ...optionalDependencies }).map(name => byName[name]).filter(Boolean);
-    return (depth[directory] = inner.length ? 1 + Math.max(...inner.map(next => visit(next, [...path, directory]))) : 0);
-  };
-  const layers = [];
-  for (const directory of directories) (layers[visit(directory, [])] ??= []).push(directory);
-  return layers;
-}
 /**
  * The packages whose NOTICE may carry third-party notices after the repository's, each with what it ships that they cover. A notice
  * belongs to the package that ships what it covers; every other package's NOTICE is the root NOTICE exactly. A new appendix is a
