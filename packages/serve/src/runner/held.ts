@@ -88,6 +88,10 @@ export interface HeldComputerAsk {
   readonly onMade?: (kind: string) => Promise<void>;
   /** The run's sandbox starts at the claim, not at its first call (ComputerForClaimDeps.startNow). */
   readonly startNow?: true;
+  /** A code node's sandbox (runner/code-sandbox.ts), not the run's own computer: the runner makes it as its own claim,
+   *  folderless and with no network, on the provider its own settings name (runnable.ts codeSandboxSettingOf). The
+   *  process asks for one and names nothing of it. */
+  readonly code?: true;
 }
 
 export interface Held {
