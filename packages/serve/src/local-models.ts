@@ -40,6 +40,17 @@ const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 const GPT_6_2_SOL_PRICE = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5, tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }] };
 const GPT_6_2_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10, tiers: [{ inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }] };
 
+/** Google's list prices of Gemini 4 Neon, Carbon and Hydrogen, USD per million tokens, Standard paid tier
+ *  (https://aistudio.google.com/docs/pricing, read 2026-12-02): input, output (thinking included) and context cache reads.
+ *  No prompt-size tiers and none promotional; implicit caching only, so no cache-write charge. */
+const GEMINI_4_NEON_PRICE = { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 };
+const GEMINI_4_CARBON_PRICE = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 };
+const GEMINI_4_HYDROGEN_PRICE = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
+/** Google's limits for every Gemini 4 model (https://aistudio.google.com/docs/models, read 2026-12-02): a 1M-token
+ *  context and 64K tokens of output. */
+const GEMINI_4_CONTEXT = 1_048_576;
+const GEMINI_4_OUTPUT = 65_536;
+
 /** Models serve lists that pi-ai's catalog does not, each a copy of `like` (a catalog entry on the same provider and wire:
  *  its api, base URL, compat, reasoning settings and thinking levels) under its own id, name, input, context window,
  *  output ceiling and price, taking its tools natively (the `like` entry's `toolsAs` is not copied).
@@ -56,7 +67,12 @@ const GPT_6_2_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 
  *  GPT-6.2 Sol and Astra, on OpenAI's provider and OpenRouter's, until the pi-ai serve installs lists them (1.7.0 does):
  *  the model gateway serves them, and a gateway model is priced from this catalog (model.ts gatewayPrices), so without
  *  them a capped run on either is refused at launch. Each is a copy of GPT-6.1 Sol on the same provider, whose context
- *  window, output ceiling, input kinds and thinking levels pi-ai 1.7.0 gives GPT-6.2 too, at its own list price. */
+ *  window, output ceiling, input kinds and thinking levels pi-ai 1.7.0 gives GPT-6.2 too, at its own list price.
+ *
+ *  Gemini 4 Neon, Carbon and Hydrogen on Google's providers (google, google-vertex), which pi-ai 1.5.2 does not list
+ *  (it lists Gemini 4 Argon alone): the model gateway serves them, so without a price a capped run on one is refused at
+ *  launch. Each is a copy of Gemini 4 Argon on the same provider (its wire and thinking levels), at Google's limits and
+ *  its own list price. */
 export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean }[] = [
   { provider: "openrouter", id: "baidu/ernie-5.5-flash-preview:free", like: "inclusionai/ling-3.1-flash", name: "Baidu: ERNIE 5.5 Flash Preview (free)", input: ["text"], contextWindow: 1_024_000, maxTokens: 921_600, cost: ZERO, mustReason: true },
   { provider: "openrouter", id: "inclusionai/ling-3.2-flash:free", like: "inclusionai/ling-3.1-flash", name: "inclusionAI: Ling 3.2 Flash (free)", input: ["text"], contextWindow: 1_048_576, maxTokens: 262_144, cost: ZERO, mustReason: false },
@@ -64,6 +80,12 @@ export const ADDED_MODELS: readonly { readonly provider: string; readonly id: st
   { provider: "openai", id: "gpt-6.2-astra", like: "gpt-6.1-sol", name: "GPT-6.2 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_2_ASTRA_PRICE, mustReason: false },
   { provider: "openrouter", id: "openai/gpt-6.2-sol", like: "openai/gpt-6.1-sol", name: "OpenAI: GPT-6.2 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_2_SOL_PRICE, mustReason: false },
   { provider: "openrouter", id: "openai/gpt-6.2-astra", like: "openai/gpt-6.1-sol", name: "OpenAI: GPT-6.2 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_2_ASTRA_PRICE, mustReason: false },
+  { provider: "google", id: "gemini-4-neon", like: "gemini-4-argon", name: "Gemini 4 Neon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_NEON_PRICE, mustReason: false },
+  { provider: "google", id: "gemini-4-carbon", like: "gemini-4-argon", name: "Gemini 4 Carbon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_CARBON_PRICE, mustReason: false },
+  { provider: "google", id: "gemini-4-hydrogen", like: "gemini-4-argon", name: "Gemini 4 Hydrogen", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_HYDROGEN_PRICE, mustReason: false },
+  { provider: "google-vertex", id: "gemini-4-neon", like: "gemini-4-argon", name: "Gemini 4 Neon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_NEON_PRICE, mustReason: false },
+  { provider: "google-vertex", id: "gemini-4-carbon", like: "gemini-4-argon", name: "Gemini 4 Carbon", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_CARBON_PRICE, mustReason: false },
+  { provider: "google-vertex", id: "gemini-4-hydrogen", like: "gemini-4-argon", name: "Gemini 4 Hydrogen", input: ["text", "image"], contextWindow: GEMINI_4_CONTEXT, maxTokens: GEMINI_4_OUTPUT, cost: GEMINI_4_HYDROGEN_PRICE, mustReason: false },
 ];
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left
