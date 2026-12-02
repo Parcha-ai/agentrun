@@ -19,14 +19,14 @@
 // part the provider would fetch (`fileData`, a URI) or one only its hosted code runner writes is refused, never trimmed.
 // Inline data is an image or nothing: each image is held, before the request leaves, at what Gemini bills it as by its
 // size (the kernel's image rule), never its bytes; audio, video, a PDF, whose bill no header bounds, are refused.
-// `generationConfig.maxOutputTokens` is clamped. Usage is read from the answer's last `usageMetadata`, read from the end
-// the proxy keeps of a long one: the prompt, less what the provider read from its cache, as input; the answer and its
+// `generationConfig.maxOutputTokens` is clamped. Usage is read from the answer's last `usageMetadata`, by its place in the
+// answer (a long stream's last chunk walked back from its end), never from a function call's arguments: the prompt, less what the provider read from its cache, as input; the answer and its
 // thoughts as output.
 //
 // The proxy asks the session's booking (`AcpProxySession.models`) before each paid request and books it once it answers,
 // priced by the host's `price`: the hooks every proxy-billed harness's proxy takes, so the run's cap and books hold.
 import { randomBytes } from "node:crypto";
-import { imageInputOf, lastObjectOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { imageInputOf, peerModeOf, providerInputOverhead, ProxyRefusal, startModelProxy, type ImageInput, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { AcpProxy } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 
@@ -189,28 +189,145 @@ export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record
 
 const tokenCount = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
 
-/** The last finish reason an answer's candidates say, read from its text (a long one's kept start and end): a key the
- *  model writes inside its own words is escaped there (`\"finishReason\"`), so it never reads as one. */
-function finishOf(text: string): string | undefined {
-  let finish: string | undefined;
-  for (const found of text.matchAll(/"finishReason"\s*:\s*"([A-Z_]+)"/g)) finish = found[1];
-  return finish;
+/** The provider's own fields of an answer: the last finish reason a candidate says, the last usage, and whether the
+ *  prompt was blocked. */
+interface AnswerFields {
+  finish?: string;
+  usage?: Record<string, unknown>;
+  blocked: boolean;
 }
 
-/** Whether the provider blocked the prompt: an answer's `promptFeedback` saying a block reason. */
-function blocked(text: string): boolean {
-  const feedback = lastObjectOf(text, "promptFeedback");
-  return isPlain(feedback) && typeof feedback.blockReason === "string";
+/** `into` with the provider's fields of one answer object (a stream's chunk, or a whole body) over it: its own
+ *  `usageMetadata` and `promptFeedback`, and its candidates' `finishReason`, read by their place in the object. */
+function fieldsOfObject(into: AnswerFields, object: Record<string, unknown>): void {
+  const candidate = Array.isArray(object.candidates) ? object.candidates[0] : undefined;
+  if (isPlain(candidate) && typeof candidate.finishReason === "string") into.finish = candidate.finishReason;
+  if (isPlain(object.usageMetadata)) into.usage = object.usageMetadata;
+  if (isPlain(object.promptFeedback) && typeof object.promptFeedback.blockReason === "string") into.blocked = true;
+}
+
+/** The JSON value that starts at `from` (after any whitespace) in `text`: a string or an object, read forward to its
+ *  end; undefined when it does not end in `text` or does not parse. */
+function valueAt(text: string, from: number): unknown {
+  let at = from;
+  while (at < text.length && /\s/.test(text[at]!)) at++;
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === "\"") {
+      for (i++; i < text.length && text[i] !== "\""; i++) if (text[i] === "\\") i++;
+      if (depth > 0) continue;
+    } else if (c === "{") {
+      depth++;
+      continue;
+    } else if (c === "}") {
+      if (--depth > 0) continue;
+    } else if (depth > 0) continue;
+    else return undefined;
+    try {
+      return JSON.parse(text.slice(at, i + 1)) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** The provider's fields of the answer object whose text ends `text` (the end of a stream's last chunk, a line longer
+ *  than the proxy keeps whole), read walking back from its last character. A key is the provider's only at its own depth
+ *  in the object: `usageMetadata` and `promptFeedback` in the object itself, `finishReason` in a candidate (three deep). A
+ *  function call's arguments are eight deep and the model's text is a string, so nothing the model writes, as words or
+ *  as arguments, reads as one. The walk ends at the object's start, or where the kept text starts inside a string. */
+function fieldsAtEnd(text: string): AnswerFields {
+  const out: AnswerFields = { blocked: false };
+  let depth = 0;
+  for (let i = text.trimEnd().length - 1; i >= 0; i--) {
+    const c = text[i]!;
+    if (c === "\"") {
+      // Walking back, every quote met outside a string ends one: its start is the last quote before it no backslash
+      // escapes.
+      let start = i - 1;
+      for (; start >= 0; start--) {
+        if (text[start] !== "\"") continue;
+        let slashes = 0;
+        for (let k = start - 1; k >= 0 && text[k] === "\\"; k--) slashes++;
+        if (slashes % 2 === 0) break;
+      }
+      if (start < 0) break;
+      let after = i + 1;
+      while (after < text.length && /\s/.test(text[after]!)) after++;
+      if (text[after] === ":") {
+        const name = text.slice(start + 1, i);
+        if (depth === 1 && name === "usageMetadata" && out.usage === undefined) {
+          const usage = valueAt(text, after + 1);
+          if (isPlain(usage)) out.usage = usage;
+        } else if (depth === 1 && name === "promptFeedback") {
+          const feedback = valueAt(text, after + 1);
+          if (isPlain(feedback) && typeof feedback.blockReason === "string") out.blocked = true;
+        } else if (depth === 3 && name === "finishReason" && out.finish === undefined) {
+          const finish = valueAt(text, after + 1);
+          if (typeof finish === "string") out.finish = finish;
+        }
+      }
+      i = start;
+    } else if (c === "}" || c === "]") depth++;
+    else if (c === "{" || c === "[") {
+      if (--depth === 0) break;
+    }
+  }
+  return out;
+}
+
+/** The provider's fields of an answer, from its text as the proxy keeps it (whole, or a long one's first and last 64
+ *  KiB). A whole body is read only whole: a cut one (or one longer than the proxy keeps) says none, as its end could be
+ *  anywhere. A stream's chunks are each read whole, and its last line, ended by the provider's newline, from its end
+ *  (fieldsAtEnd) when it is too long to have been kept whole. A line with no newline after it was cut, and says nothing. */
+function answerFields(text: string): AnswerFields {
+  const out: AnswerFields = { blocked: false };
+  const lines = text.split(/\r?\n/);
+  const first = lines.find((line) => line.trim() !== "");
+  if (!first?.startsWith("data:")) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      for (const object of Array.isArray(parsed) ? parsed : [parsed]) if (isPlain(object)) fieldsOfObject(out, object);
+    } catch {
+      /* cut, or longer than the proxy keeps: no fields */
+    }
+    return out;
+  }
+  let last = lines.length - 1;
+  while (last >= 0 && lines[last]!.trim() === "") last--;
+  for (let at = 0; at <= last; at++) {
+    const line = lines[at]!;
+    // The line the provider was still writing when the answer ended (no newline after it) was cut: none of it is read.
+    if (at === lines.length - 1) break;
+    const data = line.startsWith("data:") ? line.slice(5) : line;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      // A line cut where the proxy's kept start ends, or the start of a last line too long to keep whole: only the last
+      // is read, from its end.
+      if (at === last) {
+        const end = fieldsAtEnd(data);
+        if (end.finish !== undefined) out.finish = end.finish;
+        if (end.usage !== undefined) out.usage = end.usage;
+        if (end.blocked) out.blocked = true;
+      }
+      continue;
+    }
+    if (isPlain(parsed)) fieldsOfObject(out, parsed);
+  }
+  return out;
 }
 
 /** The usage an answer reports: its last `usageMetadata`, once a candidate said why it finished (or the prompt was
- *  blocked). Read from the text as the proxy keeps it: whole, or a long answer's first and last 64 KiB, where a last
- *  chunk longer than that window is its end alone (lastObjectOf). Input is the prompt less the tokens read from the
- *  provider's cache; output is the answer and its thoughts. */
+ *  blocked). Input is the prompt less the tokens read from the provider's cache; output is the answer and its thoughts. */
 export function geminiUsage(text: string): ProxyUsage | undefined {
-  if (finishOf(text) === undefined && !blocked(text)) return undefined;
-  const usage = lastObjectOf(text, "usageMetadata");
-  if (!isPlain(usage)) return undefined;
+  const fields = answerFields(text);
+  if (fields.finish === undefined && !fields.blocked) return undefined;
+  const usage = fields.usage;
+  if (!usage) return undefined;
   const prompt = tokenCount(usage.promptTokenCount);
   if (prompt === undefined) return undefined;
   const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
@@ -221,14 +338,13 @@ export function geminiUsage(text: string): ProxyUsage | undefined {
 
 /** Whether an answer was stopped by the provider's content filter: a filter finish reason, or a blocked prompt. */
 function filtered(text: string): boolean {
-  if (blocked(text)) return true;
-  const finish = finishOf(text);
-  return finish !== undefined && FILTERED.has(finish);
+  const { finish, blocked } = answerFields(text);
+  return blocked || (finish !== undefined && FILTERED.has(finish));
 }
 
 /** Whether an answer was cut at its output limit (`MAX_TOKENS`), with the output it reports. */
 function cut(text: string): { outputTokens?: number } | undefined {
-  if (finishOf(text) !== "MAX_TOKENS") return undefined;
+  if (answerFields(text).finish !== "MAX_TOKENS") return undefined;
   const usage = geminiUsage(text);
   return usage ? { outputTokens: usage.output } : {};
 }

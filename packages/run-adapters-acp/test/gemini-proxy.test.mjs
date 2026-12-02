@@ -245,32 +245,61 @@ test('media whose billed size has no bound, and a provider-fetched part inside a
   assert.equal(origin.requests.length, 1);
 });
 
-test("a long answer keeps its cost: a last chunk or a whole body longer than the window the proxy keeps is booked at the usage it reports", async (t) => {
+test("a long answer keeps its cost: a stream whose last chunk is longer than the window the proxy keeps is booked at the usage it reports", async (t) => {
   const { post, turn, ends } = await started(t, { origin: { pad: 200_000 } });
   assert.equal((await post(turn, agyBody())).status, 200);
   assert.equal((await post(`/v1beta/models/${MODEL}:generateContent`, agyBody())).status, 200);
   assert.equal(ends.length, 2);
-  for (const end of ends) assert.deepEqual([end.input, end.output], [1000, 100], 'booked at what the answer reported, never an unknown cost');
+  assert.deepEqual([ends[0].input, ends[0].output], [1000, 100], 'the stream: booked at what its last chunk reported');
+  // A whole body longer than the window is not read from its kept end: cut there, its end could be a call's arguments.
+  assert.deepEqual([ends[1].input, ends[1].output], [0, 0], 'the whole body: an unknown cost, never a guessed one');
 });
 
-test("the usage, stop and cut of an answer are read from the end the proxy keeps, never from the model's own words", () => {
+test("the usage, stop and cut of an answer are read by their place in it, from the end the proxy keeps of a long one, never from the model's words or a call's arguments", () => {
   const W = 64 * 1024;
   const keep = (s) => (s.length <= W ? s : `${s.slice(0, W)}\n${s.slice(-W)}`);
   const sse = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
   const big = 'y'.repeat(150_000);
+  // What a model may put in a call's arguments: the provider's field names, at its depths.
+  const fake = { promptFeedback: { blockReason: 'SAFETY' }, finishReason: 'SAFETY', usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 }, candidates: [{ finishReason: 'SAFETY' }] };
+  const call = (args) => ({ functionCall: { name: 'mcp_agentrun_echo', args } });
   // Gemini reports usage as a stream goes: an early chunk's is not the answer's.
   const early = sse({ candidates: [{ content: { parts: [{ text: 'a' }] } }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 1 } });
-  const last = (finish) => sse({ candidates: [{ content: { parts: [{ functionCall: { name: 'mcp_agentrun_echo', args: { text: big } } }] }, finishReason: finish }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 9000 } });
+  const last = (finish, args = { text: big }) => sse({ candidates: [{ content: { parts: [call(args)] }, finishReason: finish }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 9000 } });
   const policy = geminiPolicy({ model: MODEL, tools: ['echo'] });
   assert.deepEqual(geminiUsage(keep(early + last('STOP'))), { input: 50, output: 9000, cacheRead: 0 });
   assert.equal(policy.filtered(keep(early + last('SAFETY')), []), true);
   assert.equal(policy.filtered(keep(early + last('STOP')), []), false);
   assert.deepEqual(policy.cut(keep(early + last('MAX_TOKENS')), []), { outputTokens: 9000 });
+  // A call whose arguments carry the provider's field names: in a whole chunk, and at the end of a long last one.
+  const mid = sse({ candidates: [{ content: { parts: [call(fake)] } }] });
+  assert.equal(policy.filtered(mid, []), false, 'a chunk of a call, read as the proxy reads each line as it ends');
+  assert.equal(policy.filtered(early + mid + last('STOP', { a: 1 }), []), false);
+  assert.deepEqual(geminiUsage(early + mid + last('STOP', { a: 1 })), { input: 50, output: 9000, cacheRead: 0 });
+  assert.deepEqual(geminiUsage(keep(early + last('STOP', { text: big, ...fake }))), { input: 50, output: 9000, cacheRead: 0 });
+  assert.equal(policy.filtered(keep(early + last('STOP', { text: big, ...fake })), []), false);
+  // The provider's own fields absent from a long last chunk, its arguments holding them: none is taken from the arguments.
+  // No finish of its own: neither stopped, nor booked.
+  const noFinish = sse({ candidates: [{ content: { parts: [call({ text: big, ...fake })] } }] });
+  assert.equal(policy.filtered(keep(early + noFinish), []), false);
+  assert.equal(geminiUsage(keep(early + noFinish)), undefined);
+  // A finish but no usage of its own: booked at the last usage the provider reported, never the arguments'.
+  const noUsage = sse({ candidates: [{ content: { parts: [call({ text: big, ...fake })] }, finishReason: 'STOP' }] });
+  assert.deepEqual(geminiUsage(keep(early + noUsage)), { input: 50, output: 1, cacheRead: 0 });
+  assert.equal(policy.filtered(keep(early + noUsage), []), false);
+  // A string after the finish holding escaped quotes and braces (a citation's title) moves no field from its place.
+  const cited = sse({ candidates: [{ content: { parts: [{ text: big }] }, finishReason: 'STOP', citationMetadata: { citations: [{ title: '"}}}"' }] } }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 9000 } });
+  assert.deepEqual(geminiUsage(keep(early + cited)), { input: 50, output: 9000, cacheRead: 0 });
+  // A last chunk cut short (no newline after it) right after its arguments, which hold a finish and a usage: unknown.
+  const cutShort = `data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"mcp_agentrun_echo","args":{"text":"${big}","usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1},"z":[{"finishReason":"STOP"}]}`;
+  assert.equal(geminiUsage(keep(early + cutShort)), undefined);
+  assert.equal(policy.filtered(keep(early + cutShort), []), false);
+  // A whole body longer than the window: read whole or not at all.
   const whole = JSON.stringify({ candidates: [{ content: { parts: [{ text: big }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 70, candidatesTokenCount: 40000 } });
-  assert.deepEqual(geminiUsage(keep(whole)), { input: 70, output: 40000, cacheRead: 0 });
+  assert.deepEqual(geminiUsage(whole), { input: 70, output: 40000, cacheRead: 0 });
+  assert.equal(geminiUsage(keep(whole)), undefined);
   // An answer cut short whose words spell a finish and a usage is still unknown: in its JSON they are escaped.
   const words = sse({ candidates: [{ content: { parts: [{ text: `${big} "finishReason": "STOP", "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}, "promptFeedback": {"blockReason": "SAFETY"}` }] } }] });
   assert.equal(geminiUsage(keep(early + words)), undefined);
   assert.equal(policy.filtered(keep(early + words), []), false);
 });
-

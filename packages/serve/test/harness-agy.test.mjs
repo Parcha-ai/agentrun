@@ -87,14 +87,14 @@ test("its entry runs only its own models and chooses Neon when the agent names n
 });
 
 test("Gemini's API goes to serve's gateway alone: its base and key, a bearer; no gateway, or a model not the gateway's, is refused", async () => {
-  const env = { AGENT_MODEL_BASE_URL: GATEWAY, AGENT_MODEL_API_KEY: "fake-gateway-key", GEMINI_API_KEY: "fake-host-gemini-key", GOOGLE_API_KEY: "fake-host-google-key" };
+  const env = { AGENT_MODEL_BASE_URL: GATEWAY, AGENT_MODEL_API_KEY: "fake-test-key", GEMINI_API_KEY: "YOUR_GEMINI_KEY", GOOGLE_API_KEY: "YOUR_GOOGLE_KEY" };
   const model = { provider: MODEL_PROVIDER, modelId: "gemini-4-neon" };
   const provider = providerFor("gemini-generate", env, model, "Antigravity");
   assert.equal(provider.origin, GATEWAY);
   assert.equal(provider.auth, "bearer");
   assert.equal(provider.modelId, "gemini-4-neon");
-  assert.equal(await provider.credential(), "fake-gateway-key", "the gateway's key, never a Google key of the host's");
-  assert.throws(() => providerFor("gemini-generate", { GEMINI_API_KEY: "fake-host-gemini-key" }, model, "Antigravity"), (e) => e instanceof HarnessUnavailable && /AGENT_MODEL_BASE_URL/.test(e.message));
+  assert.equal(await provider.credential(), "fake-test-key", "the gateway's key, never a Google key of the host's");
+  assert.throws(() => providerFor("gemini-generate", { GEMINI_API_KEY: "YOUR_GEMINI_KEY" }, model, "Antigravity"), (e) => e instanceof HarnessUnavailable && /AGENT_MODEL_BASE_URL/.test(e.message));
   assert.throws(() => providerFor("gemini-generate", env, { provider: "google", modelId: "gemini-4-neon" }, "Antigravity"), (e) => e instanceof HarnessUnavailable && /google\/gemini-4-neon/.test(e.message));
   assert.deepEqual(await modelOn("gemini-generate", env, "agent-model/gemini-4-neon", "Antigravity"), { model });
   assert.equal((await modelOn("gemini-generate", {}, "agent-model/gemini-4-neon", "Antigravity")).host, true);
