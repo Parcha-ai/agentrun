@@ -24,7 +24,7 @@ import {
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { forModelBlocks } from "../result.js";
 import { portPath, relativePath } from "./paths.js";
-import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
+import { type ExecNetwork, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
 /** Where a long bash output is spilled whole, in the run's folder. */
 export const OUTPUT_DIR = ".agentrun/output";
@@ -60,8 +60,8 @@ export type PiEnvOptions = {
   readonly prelude?: string;
   /** bash's deadline when a call names none, in seconds. */
   readonly defaultTimeoutS: number;
-  /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */
-  readonly network?: "deny";
+  /** Each command's network (a bash policy's, or the run's none, on Archil's exec: run-tools.ts). */
+  readonly network?: ExecNetwork;
 };
 
 const CODES: Partial<Record<WorkspaceError["code"], FileErrorCode>> = { NOT_FOUND: "not_found", REFUSED: "permission_denied", ESCAPE: "permission_denied", TOO_LARGE: "invalid", EXISTS: "invalid" };

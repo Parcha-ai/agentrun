@@ -133,12 +133,17 @@ export type ExecOptions = {
   /** Ends the call: the whole process group is killed, and exec rejects with the signal's reason (an AbortError). A
    *  signal already aborted runs nothing. */
   readonly signal?: AbortSignal;
-  /** "deny": the program reaches no network (a bash policy's shell, run-tools.ts). Archil's serverless exec sends it as
-   *  the container's network policy; where Archil's plan takes none, the program runs with the network open and its
-   *  stderr starts with a line saying so (archil.ts). A backend that cannot deny a program's network refuses the call
+  /** The program reaches no network (ExecNetwork). A backend that cannot deny a program's network refuses the call
    *  (REFUSED) and runs nothing. */
-  readonly network?: "deny";
+  readonly network?: ExecNetwork;
 };
+
+/** An exec with no network, and who asked. "deny": a bash policy's shell (run-tools.ts). "none": a run whose launch
+ *  names network none (run-launch.ts network), its shell on Archil's serverless exec. Archil's serverless exec sends
+ *  either as the container's network policy. Where Archil's plan takes none, the program runs with the network open
+ *  either way: under "deny" its stderr starts with a line saying so; under "none" it runs as it did before that policy,
+ *  nothing said to the agent, and the runner's log says the run's network went unenforced (archil.ts). */
+export type ExecNetwork = "deny" | "none";
 
 export type ExecResult = {
   readonly stdout: Uint8Array;
