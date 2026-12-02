@@ -7,6 +7,7 @@
 // The test that lists an installed agy reads the real 1.5.14 binary from AGENTRUN_TEST_AGY and skips without it. No
 // binary is run.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -122,4 +123,13 @@ test("a harness module may not name agy: a built-in harness", async (t) => {
   const path = join(await scratch(t), "agy.mjs");
   writeFileSync(path, "export const entries = () => ({ agy: { runs: () => false } });\n");
   assert.throws(() => harnessTable({ [HARNESS_MODULES_ENV]: JSON.stringify([path]) }), /agy.*built-in/);
+});
+
+test("harness-agy loads first in a fresh process: its import of the model module, which reaches the harness table, finds every name it needs", () => {
+  // The table builds agy's entry while harness-agy is still loading, when this module is the first one imported (the CLI's
+  // installer, a host's own import). Nothing of harness-agy's may be read until the entry is used.
+  for (const first of ["../dist/harness-agy.js", "../dist/harness-table.js"]) {
+    const out = spawnSync(process.execPath, ["--input-type=module", "-e", `const m = await import(${JSON.stringify(new URL(first, import.meta.url).href)}); const t = await import(${JSON.stringify(new URL("../dist/harness-table.js", import.meta.url).href)}); if (!t.BUILTIN_HARNESS_IDS.includes("agy")) throw new Error("agy not built in");`], { encoding: "utf8", timeout: 60_000 });
+    assert.equal(out.status, 0, `${first} first: ${out.stderr.slice(-600)}`);
+  }
 });

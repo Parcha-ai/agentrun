@@ -535,7 +535,9 @@ function agyEntryOf(facts: AdapterFacts): HarnessEntry {
       return undefined;
     },
     promises: ACP_PROMISES,
-    hidden: agyHidden,
+    // Read when called, never here: harness-agy's import of model.js reaches this table while harness-agy is still
+    // loading when it is the first module imported, and its names are not yet set.
+    hidden: (env) => agyHidden(env),
   });
   return Object.freeze({
     ...base,
