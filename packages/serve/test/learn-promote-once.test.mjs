@@ -24,6 +24,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, putPromotions, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
+import { hookServer } from "./trigger-support.mjs";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -41,6 +42,8 @@ const { learningOf } = await import("../dist/learn/rows.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
 const { askedForCompile } = await import("../dist/learn/compile.js");
 const { secretsShown } = await import("../dist/learning.js");
+const { LEARNING_JUDGE_KEY, startLearningRelay } = await import("../dist/learning-judge.js");
+const { mintSecret } = await import("../dist/standard-webhooks.js");
 
 const SEAL_KEY = Buffer.alloc(32, 7);
 const MODEL = "claude-sonnet-5-5";
@@ -98,8 +101,10 @@ const until = async (done, what, ms = 60_000) => {
  *  by default); a compile ask is answered with brokenDraft(draftName). `landsRevision`: the revision ask is refused
  *  instead (its turn ends before it answers: no draft of it failed its checks), for a test that lands the revision
  *  itself, as a graded recompile merges it. `revision`: a revision ask is answered with this workflow as its draft, one
- *  that passes the checks. `env`: the runner's environment (a secret-named value in it is one the run refuses). */
-async function world(t, { learning, prior = 0, flows = [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }], submit, landsRevision = false, revision, env = {}, draftName, childRuns = false } = {}) {
+ *  that passes the checks. `env`: the runner's environment (a secret-named value in it is one the run refuses). `hook`: a
+ *  launch hook's host (trigger-support.mjs hookServer) that judges what the agent learned, as an API-only server's does:
+ *  its row, and the server's relay to it. */
+async function world(t, { learning, prior = 0, flows = [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }], submit, landsRevision = false, revision, env = {}, draftName, childRuns = false, hook } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-promote-once-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -108,15 +113,20 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
     text: ({ body }) => (offers(body, "submit") ? "submitted" : revision && compileAskOf(body).startsWith("One more turn: revise") ? draftOf("answer", revision) : compileAskOf(body) ? brokenDraft(draftName) : AGENT_SAYS),
     refuse: ({ body }) => (landsRevision && compileAskOf(body).startsWith("One more turn: revise") ? { message: "the test lands this revision itself" } : undefined),
   });
-  let runner;
+  let runner, relay;
   t.after(async () => {
     await runner?.close().catch(() => {});
+    await relay?.close().catch(() => {});
     await gw.close();
     await store.close().catch(() => {});
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning } });
+  if (hook) {
+    await server.settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: true, relay: true });
+    relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() } });
+  }
   const price = (_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6;
   const route = { model: MODEL, provider: { api: "anthropic-messages", origin: gw.url, credential: () => `not-a-secret-${"pi"}` }, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, outputCeiling: 8_192, price, fetch: globalThis.fetch };
   const logs = [];
@@ -415,6 +425,44 @@ test("(c) once per hold: the run after the hold is asked the revise; nothing lan
   const third = await w.start("run-3", "Question 12");
   assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
   assert.deepEqual(w.asks.get("run-3"), [], "the hold's one revise was asked: none again");
+});
+
+// Review on #4600 (PRRT_kwDOUmdVMs6-sVnb): `answer` promoted, then its revision held, so the champion is on the run's tool
+// and main's held revision is due its one revise. The launch hook's host withholds `answer` from a run
+// (runner/learning-served.ts): that run's end asks no revise of it (runner/learning-end.ts compileAskOf, from the run's
+// learningLaid entries), so neither text is in any of its requests. Kept for the next run, its revise is asked: the end
+// reads the host's verdict for its own run. In process, and in a process of its own, whose end its runner takes.
+for (const [where, childRuns] of [["", false], [" (a run in a process of its own: its runner takes the end)", true]]) test(`(c) a held workflow the launch hook's host withheld from the run is not asked its revise at the run's end, and its text is in none of the run's requests; kept for the next run, its revise is asked${where}`, { timeout: 240_000 }, async (t) => {
+  let answer = "refuse";
+  const hook = await hookServer(t, (res, sent) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(sent.kind === "learning_served" ? { verdicts: sent.items.map(({ id }) => ({ id, verdict: id === "workflow:answer" ? answer : "keep" })) } : { verdict: "keep" }));
+  });
+  const w = await world(t, { learning: { compile_after: 5 }, prior: 5, landsRevision: true, hook, childRuns });
+  const bar = { compile_after: 5, agree_min: 0.8, alone_min: 0.7 };
+  const at = () => new Date().toISOString();
+  // Promoted at the save that landed it (the record's commit, where its champion's text is read), then main revised.
+  const landed = (await w.server.learning.seed("agent-1")).save.id;
+  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: landed, at: at(), decided: "promote", reason: "promoted", check: { ...bar, attempt: 1, n: 5, alone: 5, agreed: 5 } }, () => true);
+  await landRevision(w.server, answerFlow(REVISED), "land-revision");
+  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST_2, at: at(), decided: "hold", reason: "held", check: { ...bar, attempt: 1, n: 5, alone: 4, agreed: 2 } }, () => true);
+  const servedAsks = () => hook.got.filter(({ sent }) => sent?.kind === "learning_served").map(({ sent }) => [sent.run_id, sent.items.map(({ id }) => id)]);
+  const sentFor = (from) => w.gw.requests.slice(from).map(({ body }) => JSON.stringify(body)).join("\n");
+
+  let from = w.gw.requests.length;
+  const first = await w.start("run-1", "Question 10");
+  assert.equal(first.state, "ended", JSON.stringify(first));
+  assert.deepEqual(servedAsks(), [["run-1", ["workflow:answer"]]], "the run's claim put the held workflow to the host");
+  assert.deepEqual(w.asks.get("run-1"), [], "withheld: no revise asked at the run's end");
+  assert.equal(first.metrics?.path, "agent", `withheld: its champion does not serve the run: ${JSON.stringify(first.metrics)}`);
+  assert.doesNotMatch(sentFor(from), /say whether you are sure/, "neither the champion's text nor main's held revision is in any of the run's requests");
+
+  answer = "keep";
+  from = w.gw.requests.length;
+  await w.start("run-2", "Question 11");
+  assert.deepEqual(servedAsks().at(-1), ["run-2", ["workflow:answer"]]);
+  assert.ok(w.asks.get("run-2")[0]?.startsWith("One more turn: revise your learned workflow `answer`"), `kept: its revise is asked: ${w.asks.get("run-2")[0]?.slice(0, 160)}`);
+  assert.match(sentFor(from), /Answer the question exactly; say whether you are sure\./, "the revise ask carries main's held revision");
 });
 
 /** Two learned workflows of an agent: `answer` stopped (its one recompile's check held it too) and `second` held (its

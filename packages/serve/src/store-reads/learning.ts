@@ -18,7 +18,7 @@ import { modelsOwn, runPathOf } from "../runner/learning-end.js";
 import { feedbackStatus } from "../runner/feedback-round.js";
 import { costStopOf, FIRST_REASONS, type FirstReason, meanOf, PAST_RUNS, type PastRuns, pathMetrics, servedAnswerOf, servedAnswerStands, servedOf, workflowCostsOf } from "../runner/workflow-first.js";
 import { workflowCallsOf } from "../runner/workflow-calls.js";
-import { CORRECTIONS_ITEM, type Withheld } from "../runner/learning-served.js";
+import { CORRECTIONS_ITEM, type Withheld, withheldOf } from "../runner/learning-served.js";
 import { type Reflect, reflects } from "../reflect-range.js";
 import { correctionCount } from "../learn/corrections.js";
 import type { RunRow } from "../agent-rows.js";
@@ -720,17 +720,12 @@ type Laid = { readonly workflows: readonly string[]; readonly withheld: readonly
  *  laid when it has no entry. */
 export function laidOf(entries: readonly Pick<EntryLike, "kind" | "data">[]): Laid {
   const workflows = new Set<string>();
-  const withheld = new Map<string, Withheld["why"]>();
   for (const entry of entries) {
     if (entry.kind !== KINDS.learningLaid) continue;
-    const data = (entry.data ?? {}) as { workflows?: unknown; withheld?: unknown };
+    const data = (entry.data ?? {}) as { workflows?: unknown };
     for (const name of Array.isArray(data.workflows) ? data.workflows : []) if (typeof name === "string") workflows.add(name);
-    for (const one of Array.isArray(data.withheld) ? (data.withheld as { item?: unknown; why?: unknown }[]) : []) {
-      if (typeof one?.item !== "string" || (one.why !== "refused" && one.why !== "unjudged")) continue;
-      if (withheld.get(one.item) !== "refused") withheld.set(one.item, one.why);
-    }
   }
-  return { workflows: [...workflows], withheld: [...withheld].map(([item, why]) => ({ item, why })) };
+  return { workflows: [...workflows], withheld: withheldOf(entries) };
 }
 
 /** What every round of run `runId` spent when a follow-up opened it again (learn/ledger.ts roundsSpentIn): when its first

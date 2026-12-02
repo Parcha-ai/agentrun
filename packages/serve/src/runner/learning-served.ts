@@ -4,7 +4,8 @@
 // learnedFirst), and before the run is given any of it. One ask holds every item. An item the host does not keep
 // (refused, or not named in its answer) is withheld from the run, and so is every item when the ask fails (no answer
 // within its bound, an answer in no shape): the run runs on without it, never held, and the model is told nothing of
-// why. A withheld workflow is not served first, not asked to be revised, and not run by the tool; a replay run whose
+// why. A withheld workflow is not served first, not asked to be revised (at the claim, or at the run's end: learning-end.ts
+// compileAskOf reads the run's learningLaid entries, withheldOf), and not run by the tool; a replay run whose
 // workflow is withheld is refused, as a replay of a revision that no longer replays is (promotion.ts replayClaimed), so
 // no score is kept for a revision that never ran. What was withheld, and why, goes on the claim's learningLaid entry,
 // which the run's learning read says back (store-reads/learning.ts laidOf).
@@ -14,6 +15,7 @@
 import type { ServedCheck, ServedItem } from "../learning-judge.js";
 import type { LearnedWorkflow } from "../learning.js";
 import type { RunLaunch } from "../run-launch.js";
+import { KINDS } from "./journal-kinds.js";
 import { ClaimRefused } from "./loop-contract.js";
 import type { FirstChoice } from "./workflow-first.js";
 
@@ -24,6 +26,27 @@ export const workflowItem = (name: string): string => `workflow:${name}`;
 
 /** One item withheld from a run: its id, and why (`refused` by the host, or `unjudged`: no verdict on it). */
 export type Withheld = { readonly item: string; readonly why: "refused" | "unjudged" };
+
+/** What the launch hook's host withheld from a run at any of its claims, read back from its learningLaid entries (the
+ *  adapter loop journals each claim's, laidOf): each item once, `refused` where any claim's host refused it. */
+export function withheldOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): Withheld[] {
+  const withheld = new Map<string, Withheld["why"]>();
+  for (const entry of entries) {
+    if (entry.kind !== KINDS.learningLaid) continue;
+    const data = (entry.data ?? {}) as { withheld?: unknown };
+    for (const one of Array.isArray(data.withheld) ? (data.withheld as { item?: unknown; why?: unknown }[]) : []) {
+      if (typeof one?.item !== "string" || (one.why !== "refused" && one.why !== "unjudged")) continue;
+      if (withheld.get(one.item) !== "refused") withheld.set(one.item, one.why);
+    }
+  }
+  return [...withheld].map(([item, why]) => ({ item, why }));
+}
+
+/** The names of the learned workflows withheld from a run at any of its claims (withheldOf). */
+export function withheldWorkflowsOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): Set<string> {
+  const prefix = workflowItem("");
+  return new Set(withheldOf(entries).flatMap(({ item }) => (item.startsWith(prefix) ? [item.slice(prefix.length)] : [])));
+}
 
 /** What a claim would give its run of what its agent learned: its # Learned section (undefined: the run learns nothing),
  *  the workflows its tool would run, and its first choice. */

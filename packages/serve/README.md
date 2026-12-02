@@ -4622,7 +4622,8 @@ A `learning_served` ask is answered 2xx with `{"verdicts": [{"id": "corrections"
 is withheld as `refused`; one the answer leaves out, and every item on any other answer or none within 10 s, as
 `unjudged`. The run is never held: it runs without what was withheld, and the model is told nothing of it. Withheld
 corrections leave the run's `# Learned` section empty; a withheld workflow is off the tool, is not served first and is
-not asked to be revised (`first_choice.reason` `withheld` when it would have been), and a replay run of it is refused.
+not asked to be revised, at the claim (`first_choice.reason` `withheld` when it would have been) or in the run's
+end-of-run turn, so none of its text reaches the run's model; a replay run of it is refused.
 `GET /runs/{id}/learning` lists `withheld` (`[{ "item", "why" }]`), and `learned_chars` is 0 when the corrections were.
 This ask goes only from an API-only server with a hook (its `learning_judge` row `{ judged, relay }` both true); a
 server that is not API-only, or one with no hook, or a run that learns nothing or has nothing learned to give, asks

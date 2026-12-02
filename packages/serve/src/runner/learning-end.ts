@@ -68,6 +68,7 @@ import { sdkDraftTools, type SdkWorkflowTool } from "../sdk/workflows.js";
 import { runnerSecrets } from "./redact.js";
 import { mcpNameOf } from "../tool-names.js";
 import { held, heldEndOfRun } from "./held.js";
+import { withheldWorkflowsOf } from "./learning-served.js";
 
 /** What the step reads: the run's store (its agent's learning among it), the data directory (the server's tool settings
  *  a draft's tools are read with), the runner's environment (the host's secrets a draft or
@@ -792,6 +793,17 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   // First by what the run started from (the workflows it was offered): a run not due by them opens no folder, unless one
   // of its workflows is held. Main is read below for the turn itself, and decides again.
   if (!heldNames.size && (stopped || !dueWith(input.seedWorkflows ?? 0))) return undefined;
+  // A workflow the launch hook's host withheld from this run, at any of its claims (runner/learning-served.ts, read back
+  // from the run's learningLaid entries, which its runner reads as the run's own process wrote them), is never asked its
+  // revise here: its text would reach the run's model at its end. When the entries can't be read, nothing is asked.
+  let withheld: ReadonlySet<string> = new Set();
+  if (heldNames.size) {
+    try {
+      withheld = withheldWorkflowsOf(await runEntries(deps.store, input.runId, BACKGROUND_CONTEXT));
+    } catch {
+      return undefined;
+    }
+  }
   const dsl = await import("@parcha/agentrun-dsl");
   // Every text the turn is told passes the check a run's start makes (learning.ts holdsSecret, as chooseWorkflows reads a
   // learned workflow) over what the run must never learn (`refuse`): one that holds a secret is left out whole, never sent
@@ -821,7 +833,7 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
         for (const one of workflows) if (one.status === "active" && heldNames.has(one.name)) { const text = await textOf(one.name); if (text !== undefined) active.push({ name: one.name, workflow: text }); }
         const fitting = revisedFor(active, input, dsl.resolveSchemaForWorkflow as never);
         const record = fitting ? promotionOf(records, fitting.name, fitting.digest) : undefined;
-        if (fitting && record?.decided === "hold" && (!stoppedRecord(record) || restarting(fitting.name, record))) [held, current] = [record, fitting.workflow];
+        if (fitting && !withheld.has(fitting.name) && record?.decided === "hold" && (!stoppedRecord(record) || restarting(fitting.name, record))) [held, current] = [record, fitting.workflow];
       }
       return { workflows: workflows.length, ...(current !== undefined ? { current } : {}), ...(held ? { held } : {}), ...(view?.main ? { main: view.main } : {}) };
     };
