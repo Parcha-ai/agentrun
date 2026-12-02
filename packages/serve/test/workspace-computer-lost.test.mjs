@@ -450,6 +450,18 @@ test("a sandbox no tool call uses is never made: the claim rents nothing, mints 
   assert.deepEqual(await intervalsOf(store), [], "no computer time");
 });
 
+test("a sandbox never made holding an Archil mount or a synced folder: its release records and syncs nothing, through no computer, and does not fail", async () => {
+  for (const [what, options] of [["an Archil mount", { archil: new FakeArchilDisk() }], ["a synced folder", { synced: new FakeArchilDisk() }]]) {
+    const disk = options.archil ?? options.synced;
+    const { record, answer } = await claim({ ...options, lazy: true });
+    const before = disk.calls.length;
+    await answer.release();
+    assert.deepEqual(record.calls, [], `${what}: no call to a computer`);
+    assert.deepEqual(disk.calls.slice(before).filter((call) => call.op === "putObject"), [], `${what}: nothing written to the disk`);
+    assert.deepEqual([record.requests, record.released], [[], []], `${what}: none made, none let go`);
+  }
+});
+
 test("the first call inside a tool call makes it once, as a start at the claim does: its starting and ready lines inside that call, its mount minted then, the run's journal told; concurrent first calls share the one start", async () => {
   const { record, answer, client, inTool, store } = await claim({ lazy: true });
   const answers = await inTool(async () => {
