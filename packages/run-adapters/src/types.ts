@@ -546,8 +546,10 @@ export interface AdapterFacts {
    *  own setup errors carry when installing (`install`) or the pinned build (`pins`) is the fix. */
   readonly install: { npmLine: string; spec: string; codes: { install: string; pins: string } };
   /** The problems it has with a host tool's input schema (`tool` by its name, a run's MCP tool's `mcp__<server>__<tool>`):
-   *  shapes it drops or retypes, measured on its pinned build, so a grant of an MCP tool would offer the model another
-   *  tool than the one granted. None: it takes any schema the kernel's check does. */
+   *  shapes it would still drop, narrow or retype once its adapter has lowered the schema (a shape whose drop only widens
+   *  the model's copy is lowered, and the host checks each call against the whole schema), measured on its pinned build,
+   *  so a grant of an MCP tool would offer the model another tool than the one granted. None: it takes any schema the
+   *  kernel's check does. */
   schemaProblems?(tool: string, schema: Record<string, unknown>): string[];
   /** The host's name for a host tool the model names its own way on this harness's tool channel (Claude's
    *  `mcp__hands__<name>`, OpenCode's `hands_<name>`, Codex's `mcp_<server>__<tool>`). Absent: the model's name is the

@@ -16,7 +16,7 @@ import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, GateCall, Host
 import { abortedOutcome, openDrive, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { codexSchemaProblems, describedDescription } from "./schema.js";
+import { codexSchemaProblems, offeredToCodex } from "./schema.js";
 import { markParked } from "./scripts.js";
 import { withCheckedBinary } from "./host/sandbox.js";
 import { verifyCodex } from "./verify.js";
@@ -173,9 +173,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         else if (twin !== undefined) problems.push(`the tools ${twin} and ${tool.name} both reach Codex as ${given}`);
         if (skills.length && given === READ_SKILL_FILE) problems.push(`the tool name ${READ_SKILL_FILE} is the adapter's own when it has skills`);
         if (twin === undefined) seen.set(given, tool.name);
-        // What no harness takes (an object root, valid 2020-12, no remote $ref), then what Codex would drop or retype in
-        // the tool's schema: refused here, by name, not found out mid-turn. A place the first already refused is not
-        // refused again by the second.
+        // What no harness takes (an object root, valid 2020-12, no remote $ref), then what Codex would still drop, narrow
+        // or retype in the copy of the tool's schema the adapter offers it (lowerForCodex: a shape whose drop only widens
+        // the copy is taken out and described, so it is no refusal): refused here, by name, not found out mid-turn. A place
+        // the first already refused is not refused again by the second.
         // Nothing in it may throw: a tool whose schema cannot be checked is a problem at "/", naming the tool.
         try {
           const shared = toolSchemaProblems(tool.name, tool.inputSchema);
@@ -217,9 +218,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // before it runs such a tool is a second guard, not the one that protects it).
         tools: tools.map((tool) => bridgeTool(tool, {
           name: codexToolName(tool.name),
-          // Codex strips some keywords from the schema its model is given: they are said in plain words in the
-          // description (the schema itself is the host's, and every call is checked against it).
-          description: describedDescription(tool.description, tool.inputSchema),
+          // Codex strips some keywords from the schema its model is given, and drops a few shapes whose loss only widens
+          // it: the adapter offers it a copy without those shapes (lowerForCodex), and says both in plain words in the
+          // description. The tool's own schema is the host's, and every call is checked against it.
+          ...offeredToCodex(tool.description, tool.inputSchema),
           // A tool that nests calls (tools_call) names them by the host's names: the bridge holds them by Codex's.
           nestedName: codexToolName,
           // A call the host parked for a person's approval did not run: recorded so before its answer, the waiting text.

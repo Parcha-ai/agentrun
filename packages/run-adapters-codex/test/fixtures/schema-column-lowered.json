@@ -1,0 +1,325 @@
+{
+ "recordedWith": "codex-cli 0.164.0 (the pinned binary) driven by the adapter for a classic model, its model requests answered by a local fake Responses endpoint that captured them (no provider): each schema the copy the adapter offers for a lowered shape (lowerForCodex), given as a host tool verbatim; the fake model called the tool once with arguments valid against the original schema, and argsIntact says the host tool received them unchanged",
+ "rows": [
+  {
+   "hash": "6df3ed02f849f9d1cf64170da72468ebd6382e492820c44fc8b2d059e872de5a",
+   "source": "lowered: edge: not",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {}
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {}
+    }
+   },
+   "codex": "unchanged",
+   "argsIntact": true
+  },
+  {
+   "hash": "7de70d57e42e6dc89846e4fd0cf5477b18c716a0de9563abea720e554e051777",
+   "source": "lowered: edge: patternProperties",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "object"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "argsIntact": true
+  },
+  {
+   "hash": "7de70d57e42e6dc89846e4fd0cf5477b18c716a0de9563abea720e554e051777",
+   "source": "lowered: edge: if/then",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "object"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "argsIntact": true
+  },
+  {
+   "hash": "23528a17064580076dfe614d3fc35647f0d24b494fd1e4bc87ffe12316255cb6",
+   "source": "lowered: codex-probe: const number",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "const": 5,
+      "type": "integer"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "integer",
+      "enum": [
+       5
+      ]
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "argsIntact": true
+  },
+  {
+   "hash": "745d757d11171ffd223129302e48e1acca8249162bd64d1da3a21923289a42f0",
+   "source": "lowered: codex-probe: const boolean",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "const": true,
+      "type": "boolean"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "boolean",
+      "enum": [
+       true
+      ]
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "argsIntact": true
+  },
+  {
+   "hash": "1e29909deecc5ece675cf34dfb4d0669c8a365df8a96421465fa22ed6d964be2",
+   "source": "lowered: codex-probe: contains",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "codex": "unchanged",
+   "argsIntact": true
+  },
+  {
+   "hash": "7f396b433c5764b341732da775fcbf54352ae39639bbba508b2e5614ed991920",
+   "source": "lowered: codex-probe: dependentRequired",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     },
+     "b": {
+      "type": "string"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string"
+     },
+     "b": {
+      "type": "string"
+     }
+    }
+   },
+   "codex": "unchanged",
+   "argsIntact": true
+  },
+  {
+   "hash": "7de70d57e42e6dc89846e4fd0cf5477b18c716a0de9563abea720e554e051777",
+   "source": "lowered: codex-probe: propertyNames",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "object"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "argsIntact": true
+  },
+  {
+   "hash": "aabf7bd0369a8d4412f8eed71a049329d09f211c51042576def2fb837e037c06",
+   "source": "lowered: codex-probe: enum of integers",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "enum": [
+       1,
+       2,
+       3
+      ],
+      "type": "integer"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "integer",
+      "enum": [
+       1,
+       2,
+       3
+      ]
+     }
+    }
+   },
+   "codex": "key order only",
+   "argsIntact": true
+  },
+  {
+   "hash": "9ca67c6d457292cde82e66fa2e726824d057fc1550726aa6c68c043dbe6d04a8",
+   "source": "lowered: codex-probe: enum of booleans",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "enum": [
+       true,
+       false
+      ],
+      "type": "boolean"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "boolean",
+      "enum": [
+       true,
+       false
+      ]
+     }
+    }
+   },
+   "codex": "key order only",
+   "argsIntact": true
+  },
+  {
+   "hash": "5c9675847414f118d62235094aa75cd4e9a741383814ccc7efbc5407ca046543",
+   "source": "lowered: a body whose outputSchema has propertyNames (monid exa/answer)",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "body": {
+      "type": "object",
+      "properties": {
+       "outputSchema": {
+        "type": "object"
+       }
+      }
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "body": {
+      "type": "object",
+      "properties": {
+       "outputSchema": {
+        "type": "object",
+        "properties": {}
+       }
+      }
+     }
+    }
+   },
+   "codex": "CHANGED",
+   "argsIntact": true
+  },
+  {
+   "hash": "e87825cacfc287079abf73def67db9f55285299ce8c1217bf177efdba85ff703",
+   "source": "lowered: enum of numbers",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "enum": [
+       1.5,
+       2
+      ],
+      "type": "number"
+     }
+    }
+   },
+   "forwarded": {
+    "type": "object",
+    "properties": {
+     "p": {
+      "type": "number",
+      "enum": [
+       1.5,
+       2
+      ]
+     }
+    }
+   },
+   "codex": "key order only",
+   "argsIntact": true
+  }
+ ]
+}

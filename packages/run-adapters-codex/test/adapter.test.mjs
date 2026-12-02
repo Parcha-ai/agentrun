@@ -60,6 +60,38 @@ function adapter(script, extra = {}) {
   return { adapter: a, provider: p };
 }
 
+test("open() offers Codex a tool's lowered copy (lowerForCodex) with its words in the description; the call reaches the tool as the model made it", async () => {
+  const { THREAD_STREAM, rolloutStream } = await import('../dist/rollout.js');
+  const { journalRecords } = await import('@parcha/agentrun-kernel/process');
+  const calls = [];
+  const schema = { type: 'object', properties: { body: { type: 'object', properties: { outputSchema: { type: 'object', propertyNames: { pattern: '^[a-z]+$' } } } } } };
+  const before = JSON.stringify(schema);
+  const answer = { name: 'answer', description: 'Answer a question.', inputSchema: schema, replay: 'safe', call: async (args) => { calls.push(args); return { text: 'answered' }; } };
+  const { adapter: codex } = adapter(['call answer {"body":{"outputSchema":{"abc":1}}}', 'call submit {"value":{"answer":"answered"}}']);
+  const store = memorySessionStore();
+  const runNode = createHarnessRunner(codex, { store, tools: [answer] });
+  const result = await runWorkflow(doc(agent({ tools: ['answer'] })), {}, { runNode });
+  assert.equal(result.status, 'complete', JSON.stringify(result.error ?? null));
+  // What the app-server was given at thread/start, as its rollout's session_meta records it.
+  const metas = [];
+  for (const one of store.keys()) {
+    const state = foldSession(one, await store.read(one));
+    const thread = journalRecords(state, THREAD_STREAM).at(-1)?.data;
+    if (!thread) continue;
+    for (const record of journalRecords(state, rolloutStream(thread.threadId))) {
+      const line = typeof record.data === 'string' ? JSON.parse(record.data) : record.data;
+      if (line?.type === 'session_meta') metas.push(line.payload);
+    }
+  }
+  const offered = metas.flatMap((meta) => meta.dynamic_tools ?? []).find((t) => t.name === 'answer');
+  assert.ok(offered, `the tool was offered: ${JSON.stringify(metas).slice(0, 300)}`);
+  assert.deepEqual(offered.inputSchema, { type: 'object', properties: { body: { type: 'object', properties: { outputSchema: { type: 'object' } } } } }, 'the lowered copy, no propertyNames');
+  assert.ok(offered.description.startsWith('Answer a question.\n\nConstraints on the arguments'), offered.description);
+  assert.ok(offered.description.includes('\n- body.outputSchema: object, property names must match {"pattern":"^[a-z]+$"}'), offered.description);
+  assert.equal(JSON.stringify(answer.inputSchema), before, "the host's schema is the original, unchanged");
+  assert.deepEqual(calls, [{ body: { outputSchema: { abc: 1 } } }]);
+});
+
 test('a DSL agent node runs on Codex: the host tool, then submit, through the proxy to the provider', async () => {
   const calls = [];
   const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async (args) => { calls.push(args); return { text: 'found' }; } };

@@ -182,6 +182,19 @@ test("an endpoint whose input the agent's harness refuses is refused at the save
   assert.deepEqual(Object.keys(await pinOf(store, "tagger-pi")), ["monid:tagger/tag"]);
 });
 
+test("on codex, an endpoint whose input has a shape the adapter only widens (propertyNames, as monid's exa/answer) saves, pinned whole; one with a shape Codex would drop (a tuple items) is still refused in the same words", async (t) => {
+  withEnv(t, { MONID_API_KEY: KEY });
+  const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
+  const saved = await api("POST", "/agents", agent("answer-codex", { harness: "codex", tools: ["monid:shapes/answer"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const pin = await pinOf(store, "answer-codex");
+  assert.deepEqual(pin["monid:shapes/answer"].input.properties.body.properties.outputSchema, { type: "object", propertyNames: { pattern: "^[a-z]+$" } }, "the pin holds the whole input: the host checks each call against it");
+  const pair = await api("POST", "/agents", agent("pair-codex", { harness: "codex", tools: ["monid:shapes/pair"] }));
+  assert.equal(pair.status, 422, JSON.stringify(pair.body));
+  assert.deepEqual(pair.body.error.fields.map(({ field, message }) => ({ field, message })), [{ field: "definition.tools[0]", message: "The tool monid:shapes/pair cannot be offered on codex: /properties/body/properties/pair/items: items (an array) is not supported by Codex 0.164.0 (it drops or retypes it)." }]);
+  assert.equal((await api("GET", "/agents/pair-codex")).status, 404, "nothing saved");
+});
+
 test("a carried pin is still held to the harness when the monid key is gone: a move to a harness that refuses its input is refused, never only the key's warning", async (t) => {
   withEnv(t, {}, ["MONID_API_KEY"]);
   const { api } = await serve(t, { fauxMonid: FAUX_MONID });

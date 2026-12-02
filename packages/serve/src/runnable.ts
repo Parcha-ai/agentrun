@@ -185,9 +185,13 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     const why = "why" in fresh ? `${runnerShell.size ? "new agents run on the runner, because " : ""}the docker box is unavailable here: ${fresh.why}` : "no box runs execute in is available here";
     return { field, reason: "not_an_option", message: `${tool} runs only in a box, and ${where}, ${has} (${runnerShell.size ? tool : "a shell"} needs a sandbox computer), and ${why}. Do that, or keep this agent on the runner: name "place": {"mode": "runner"} and remove "${tool}" from definition.tools.`, fix: `Remove "${tool}" from definition.tools.`, host: false, tool };
   };
-  // A harness's own MCP client may drop or retype a shape of a tool's schema (its facts' schemaProblems, measured on its
-  // pinned build): that would offer the model another tool than the one granted, so its grant is refused here, at the
-  // save. A bound or a format it only strips is not: the server still checks it, and its error reaches the model.
+  // A harness may drop or retype a shape of a tool's schema (its facts' schemaProblems, measured on its pinned build).
+  // A shape whose drop only widens the model's copy is no refusal: the adapter lowers it (Codex's copy is offered without
+  // it, its words in the tool's description) and the host checks each call against the whole schema before it is sent
+  // (toolArgumentsCheck, in the claim's MCP and monid tools). Only a shape whose drop or retype narrows the copy or
+  // changes its type would offer the model another tool than the one granted, so only that grant is refused here, at
+  // the save. A keyword the harness only strips is not refused either: it is described, and a bound or a pattern is
+  // checked with the rest (a format is left to the server the call is sent to).
   const schemaProblems = revision.kind === "agentic" ? harnessOf(env, harness)?.facts?.schemaProblems : undefined;
   // Each MCP grant by the wire name the harnesses call it (catalog.ts wireName, hashed when long), the first to take it:
   // a later grant called by the same name could not be told apart from it, so it is refused by name.

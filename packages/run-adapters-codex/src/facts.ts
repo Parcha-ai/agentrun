@@ -31,8 +31,8 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   toolsFixedAtStart: true,
   normalizeModel: (model: { provider: string; modelId: string }) => model,
   install: Object.freeze({ npmLine: CODEX_INSTALL, spec: `@openai/codex@${CODEX_VERSION}`, codes: Object.freeze({ install: "CODEX_NOT_INSTALLED", pins: "CODEX_PIN_MISMATCH" }) }),
-  // The shapes Codex drops or retypes in a host tool's schema (a run's MCP tool's among them), measured on the pinned
-  // binary (schema.ts).
+  // The shapes Codex would still drop, narrow or retype in a host tool's schema (a run's MCP tool's among them) once the
+  // adapter has lowered it, measured on the pinned binary (schema.ts).
   schemaProblems: codexSchemaProblems,
   // Codex's own tools, each the host's table tool it is.
   nativeTools: Object.freeze({ web_search: "web_search", shell: "bash" }),

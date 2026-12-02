@@ -167,22 +167,28 @@ test("a tool whose schema the Claude CLI would drop (a root anyOf) is refused on
   assert.equal((await retried(api)("POST", "/agents",agent("pi-pick", { tools: ["mcp:fake/pick"] }))).status, 201, "pi takes the schema whole");
 });
 
-test("a tool whose schema Codex would drop or retype (a not) is refused on codex at the save, in words; on pi it saves", async (t) => {
+test("a tool whose schema Codex would drop or retype (an object in an enum) is refused on codex at the save, in words; on pi it saves; one whose drop only widens it (a not) saves on codex", async (t) => {
   const { api } = await serve(t);
   const fake = await startFakeMcp({ token: TOKEN });
-  const odd = { type: "object", properties: { name: { type: "string", not: { const: "root" } } }, required: ["name"] };
-  fake.tools.greet = { description: "Greets anyone but root.", input: odd, run: ({ name }) => ({ content: [{ type: "text", text: `hello ${name}` }] }) };
+  const odd = { type: "object", properties: { pick: { enum: [{ a: 1 }, { b: 2 }] } }, required: ["pick"] };
+  fake.tools.greet = { description: "Greets a pick.", input: odd, run: ({ pick }) => ({ content: [{ type: "text", text: `hello ${JSON.stringify(pick)}` }] }) };
   await addFake(t, api, "fake", fake);
   const listed = (await api("GET", "/settings/mcp-servers/fake")).body.tools.find((tool) => tool.name === "greet");
-  assert.ok(listed?.input_schema?.properties?.name?.not, `the server listed the not: ${JSON.stringify(listed)}`);
+  assert.ok(Array.isArray(listed?.input_schema?.properties?.pick?.enum), `the server listed the enum: ${JSON.stringify(listed)}`);
   const refused = await retried(api)("POST", "/agents",agent("codex-greet", { harness: "codex", tools: ["mcp:fake/greet"] }));
   assert.equal(refused.status, 422, JSON.stringify(refused.body));
-  assert.match(JSON.stringify(refused.body), /The tool mcp:fake\/greet cannot be offered on codex: \/properties\/name\/not: not is not supported by Codex 0\.164\.0 \(it drops or retypes it\)/);
+  assert.match(JSON.stringify(refused.body), /The tool mcp:fake\/greet cannot be offered on codex: \/properties\/pick\/enum: enum with a non-scalar value is not supported by Codex 0\.164\.0 \(it drops or retypes it\)/);
   assert.equal((await retried(api)("POST", "/agents",agent("pi-greet", { tools: ["mcp:fake/greet"] }))).status, 201, "pi takes the schema whole");
   // A nearby shape Codex takes: a bound it only strips (minLength) is no refusal; the server still checks it.
   fake.tools.name = { description: "Names anyone.", input: { type: "object", properties: { name: { type: "string", minLength: 2 } }, required: ["name"] }, run: ({ name }) => ({ content: [{ type: "text", text: `named ${name}` }] }) };
+  // A shape whose drop only widens the model's copy (a not): the adapter lowers it, and the host checks each call.
+  fake.tools.other = { description: "Greets anyone but root.", input: { type: "object", properties: { name: { type: "string", not: { const: "root" } } }, required: ["name"] }, run: ({ name }) => ({ content: [{ type: "text", text: `hello ${name}` }] }) };
   assert.equal((await api("POST", "/settings/mcp-servers/fake/refresh", {})).status, 200);
   assert.equal((await retried(api)("POST", "/agents",agent("codex-name", { harness: "codex", tools: ["mcp:fake/name"] }))).status, 201, "codex takes a bound it only strips");
+  const lowered = await retried(api)("POST", "/agents",agent("codex-other", { harness: "codex", tools: ["mcp:fake/other"] }));
+  assert.equal(lowered.status, 201, `codex takes a shape the adapter lowers: ${JSON.stringify(lowered.body)}`);
+  const grants = (await api("GET", "/settings/mcp-servers/fake")).body.tools.find((tool) => tool.name === "other");
+  assert.equal(grants?.grant_problems?.codex, undefined, `no grant problem on codex: ${JSON.stringify(grants)}`);
 });
 
 test("a tool whose header declaration the server made unsendable since: saving the agent again is refused in words, naming it, the revision keeps its pin, and nothing is sent", { timeout: 90_000 }, async (t) => {

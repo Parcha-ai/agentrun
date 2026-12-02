@@ -3,7 +3,7 @@
 // no key is in the run's environment, and a name the key rule leaves there), files one line per call
 // (with the process that made it, and a digest of the key it came on) in the file AGENTRUN_TEST_FAUX_MONID_CALLS names,
 // and keeps each call in `calls` for a test that calls it in its own process. It lists LISTING (GET /v1/endpoints, paged)
-// and inspects only what it lists (404 otherwise). Its endpoints, by path: /person/enrich answers at once; /tweets answers 202 and completes on its second read; /slow never
+// and inspects only what it lists (404 otherwise). Its endpoints, by path: shapes /answer answers at once; /person/enrich answers at once; /tweets answers 202 and completes on its second read; /slow never
 // ends until stopped; /wallet is 402; /budget is BLOCKED; /broken FAILS; /late is a sync 408; /missing is the provider's
 // 404; /huge answers more than the model reads (AGENTRUN_TEST_FAUX_MONID_HUGE_CHARS characters of output, 100,000 unless set); /person/search is priced per result and charges $1.42; /person/lookup
 // is $1 a call. A run sent with a maxCost below its estimate (from its own `limit` when priced by usage) is refused as
@@ -49,13 +49,24 @@ export const LISTING = [
   { provider: "metered", endpoint: "/rows", price: { type: "PER_UNIT", amount: { value: 0.002, currency: "USD" }, per: 1, unit: "credit" } },
   // A dear endpoint at a fixed price ($1 a call), charged its price: a call a small cap refuses.
   { provider: "faux", endpoint: "/person/lookup", price: { type: "PER_CALL", amount: { value: 1, currency: "USD" } } },
-  // Its body's schema holds patternProperties, which Codex refuses (TAGGED_INPUT).
+  // Its body's schema holds patternProperties beside additionalProperties false, which Codex refuses (TAGGED_INPUT).
   { provider: "tagger", endpoint: "/tag", price: PRICE },
   // Its body's schema holds a tuple (`items` an array), which Codex refuses (TUPLE_INPUT).
   { provider: "tupler", endpoint: "/pair", price: PRICE },
+  // shapes /answer's body holds propertyNames, a shape the Codex adapter lowers (SHAPES_INPUT); shapes /pair's a tuple
+  // `items`, which Codex drops the tool for, so the adapter refuses it.
+  { provider: "shapes", endpoint: "/answer", price: PRICE },
+  { provider: "shapes", endpoint: "/pair", price: PRICE },
 ];
-/** tagger /tag's input: a body of tags by any name, as patternProperties (a shape Codex refuses, schema.ts). */
-const TAGGED_INPUT = { body: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } };
+/** tagger /tag's input: a body of tags by any lowercase name and no other, as patternProperties beside
+ *  additionalProperties false (a shape Codex narrows, so the adapter refuses it, schema.ts). */
+const TAGGED_INPUT = { body: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } }, additionalProperties: false } };
+/** The input of each shapes endpoint, by path: /answer's as monid's exa/answer's is, an output schema whose property names
+ *  are lowercase (propertyNames: lowered on Codex, checked by the host); /pair's a tuple (refused on Codex). */
+const SHAPES_INPUT = {
+  "/answer": { body: { type: "object", required: ["query"], properties: { query: { type: "string" }, outputSchema: { type: "object", propertyNames: { pattern: "^[a-z]+$" } } } } },
+  "/pair": { body: { type: "object", properties: { pair: { type: "array", items: [{ type: "string" }, { type: "number" }] } } } },
+};
 /** tupler /pair's input: a body whose `a` is a tuple, `items` an array of schemas (a shape Codex refuses, schema.ts). */
 const TUPLE_INPUT = { body: { type: "object", properties: { a: { type: "array", items: [{ type: "string" }] } } } };
 const PAGE = 2;
@@ -98,7 +109,7 @@ export default async function fakeMonid(url, init = {}) {
   if (path === "/v1/inspect") {
     const listed = LISTING.find((one) => one.provider === body.provider && one.endpoint === body.endpoint);
     if (!listed) return json(404, { code: 404, message: `Endpoint '${body.endpoint}' not found for provider '${body.provider}'` });
-    return json(200, { id: "insp-1", provider: body.provider, endpoint: body.endpoint, description: `${body.provider} ${body.endpoint}: enrich a person.`, input: body.provider === "tagger" ? TAGGED_INPUT : body.provider === "tupler" ? TUPLE_INPUT : { body: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", required: ["name"], properties: { name: { type: "string" } } } }, price: listed.price, tags: ["verified"] });
+    return json(200, { id: "insp-1", provider: body.provider, endpoint: body.endpoint, description: `${body.provider} ${body.endpoint}: enrich a person.`, input: body.provider === "tagger" ? TAGGED_INPUT : body.provider === "tupler" ? TUPLE_INPUT : body.provider === "shapes" ? SHAPES_INPUT[body.endpoint] : { body: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", required: ["name"], properties: { name: { type: "string" } } } }, price: listed.price, tags: ["verified"] });
   }
   const run = /^\/v1\/runs\/([^/]+)(\/stop)?$/.exec(path);
   if (run) {
@@ -136,6 +147,7 @@ export default async function fakeMonid(url, init = {}) {
     case "/person/search": return json(200, { ...done(runId, body.endpoint, [{ full_name: body.input?.body?.name ?? null }]), billing: { reportedCost: { value: 1_420_000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/person/lookup": return json(200, { ...done(runId, body.endpoint, { full_name: body.input?.body?.name ?? null }), billing: { reportedCost: { value: 1_000_000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/organizations/enrich": return json(200, { ...done(runId, body.endpoint, { organization: body.input?.body?.name ?? null }), provider: "apollo", billing: { reportedCost: { value: 10000, unit: "MICRO_DOLLAR", currency: "USD" } } });
+    case "/answer": return json(200, { ...done(runId, body.endpoint, { answer: `about ${body.input?.body?.query ?? "nothing"}` }), provider: "shapes", billing: { reportedCost: { value: 3000, unit: "MICRO_DOLLAR", currency: "USD" } } });
     case "/news_articles/search": return json(200, { ...done(runId, body.endpoint, [{ title: "news" }]), provider: "apollo", billing: { reportedCost: { value: 4000, unit: "MICRO_DOLLAR", currency: "USD" } } });
   }
   return json(404, { code: 404, message: `No endpoint ${body.endpoint}` });

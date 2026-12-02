@@ -469,6 +469,8 @@ export interface BridgeHooks {
   /** The name the harness gives the tool (Codex's `mcp_` form for an MCP tool); with `nestedName` its inverse for a nested call. */
   name?: string;
   description?: string;
+  /** The input schema the harness offers its model, when it is not the tool's own (Codex's lowered copy). */
+  inputSchema?: Record<string, unknown>;
   /** A tool that nests calls names them by the host's names; the bridge holds them by the harness's: this maps one to the other. */
   nestedName?(name: string): string;
   /** Run once the call's intent is in the records, before the tool runs: the harness's live `tool_start`, its pause check. A throw is the call's error. */
@@ -489,7 +491,7 @@ export function bridgeTool(tool: AdapterTool, hooks: BridgeHooks = {}): HostTool
   return {
     name: hooks.name ?? tool.name,
     description: hooks.description ?? tool.description,
-    inputSchema: tool.inputSchema,
+    inputSchema: hooks.inputSchema ?? tool.inputSchema,
     replay: tool.replay,
     ...(tool.nests ? { nests: true as const } : {}),
     ...(tool.deferred ? { deferred: true as const } : {}),

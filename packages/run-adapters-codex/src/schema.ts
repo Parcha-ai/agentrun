@@ -1,7 +1,14 @@
 // What the Codex adapter does about the schema of a tool, written for AgentRun. Codex 0.164.0 sanitizes the JSON Schema
 // of every tool it offers its model (measured on the pinned binary, test/fixtures/schema-column.json): it drops a set of
 // keywords and it drops or retypes a few shapes. So that no difference is silent:
-//  - a shape Codex drops or retypes is REFUSED when the session is checked, by tool, JSON pointer and keyword;
+//  - a shape whose drop only WIDENS the model's copy (every call valid against the original stays valid against the
+//    copy) is LOWERED: taken out of the copy the adapter offers Codex and said in plain words in the tool's description
+//    (propertyNames, contains, dependentRequired, not, if/then/else, and patternProperties where additionalProperties is
+//    absent or true). An enum or const of non-string scalars of one JSON type with no `type` is given that type first,
+//    since Codex would type it string. The host still checks every call against the original schema;
+//  - a shape whose drop or retype NARROWS the copy, or changes its type, is REFUSED when the session is checked, by
+//    tool, JSON pointer and keyword (a tuple `items`, `prefixItems`, a boolean `items`, a non-scalar or mixed-type enum,
+//    patternProperties beside an additionalProperties that is false or a schema, constraints inside allOf);
 //  - a keyword Codex only strips (a bound, a pattern, a format, a title, a default) is DESCRIBED, in plain words, in the
 //    tool's description, which Codex forwards whole. The host and the DSL still validate against the original schema;
 //    only the model's copy is described.
@@ -98,34 +105,151 @@ function positions(schema: unknown): Position[] {
   return out;
 }
 
-/** The shapes of `schema` Codex would drop or retype, as one refusal each: `<tool>: <pointer>: <keyword> is not supported by
- *  Codex 0.164.0 (it drops or retypes it)`. Empty when Codex carries the schema (less what is described). */
+/** The most characters of a lowered keyword's value said in a line: a longer one is cut, with a marker. */
+const LOWERED_VALUE_CHARS = 200;
+const capped = (v: unknown): string => {
+  const text = show(v);
+  return text.length <= LOWERED_VALUE_CHARS ? text : `${text.slice(0, LOWERED_VALUE_CHARS)}… [${text.length - LOWERED_VALUE_CHARS} more characters]`;
+};
+const quoted = (names: readonly unknown[]) => names.map((name) => JSON.stringify(name)).join(", ");
+
+/** Whether `value` is a schema that allows any property beside the named ones: absent, `true` or `{}`. */
+const allowsAny = (value: unknown) => value === undefined || value === true || (isObject(value) && Object.keys(value).length === 0);
+
+/** The JSON type every value of a scalar enum or const has, for one Codex would otherwise type string: `integer` when
+ *  all are integers, `number`, `boolean`; undefined for strings (Codex's own guess is right), for null, and for a mix. */
+function scalarType(values: readonly unknown[]): string | undefined {
+  if (!values.length) return undefined;
+  if (values.every((v) => typeof v === "number")) return values.every((v) => Number.isInteger(v)) ? "integer" : "number";
+  if (values.every((v) => typeof v === "boolean")) return "boolean";
+  return undefined;
+}
+
+/** Lowers one position of the model's copy in place: each keyword whose drop only widens the copy is taken out, with
+ *  its words; an untyped scalar enum or const of one JSON type is typed. The words, in the order they are said. */
+function lowerNode(node: Record<string, unknown>): string[] {
+  const words: string[] = [];
+  if (node.type === undefined) {
+    const values = Array.isArray(node.enum) ? node.enum : node.const !== undefined ? [node.const] : undefined;
+    const type = values?.every(SCALAR) ? scalarType(values) : undefined;
+    if (type) node.type = type;
+  }
+  if (node.propertyNames !== undefined) {
+    words.push(`property names must match ${capped(node.propertyNames)}`);
+    delete node.propertyNames;
+  }
+  if (isObject(node.patternProperties) && allowsAny(node.additionalProperties) && allowsAny(node.unevaluatedProperties)) {
+    for (const [pattern, sub] of Object.entries(node.patternProperties)) words.push(`a property named like ${pattern} must match ${capped(sub)}`);
+    delete node.patternProperties;
+  }
+  if (node.contains !== undefined) {
+    const least = typeof node.minContains === "number" ? node.minContains : 1;
+    words.push(`${least === 1 ? "at least one item" : `at least ${least} items`} must match ${capped(node.contains)}`);
+    if (typeof node.maxContains === "number") words.push(`at most ${node.maxContains} items may match it`);
+    delete node.contains;
+    delete node.minContains;
+    delete node.maxContains;
+  }
+  if (isObject(node.dependentRequired)) {
+    for (const [name, needs] of Object.entries(node.dependentRequired)) if (Array.isArray(needs) && needs.length) words.push(`with ${JSON.stringify(name)}, ${quoted(needs)} must be given too`);
+    delete node.dependentRequired;
+  }
+  if (node.not !== undefined) {
+    words.push(`must not match ${capped(node.not)}`);
+    delete node.not;
+  }
+  // `then` and `else` mean nothing without `if`: they are dropped without a word.
+  if (node.if !== undefined) {
+    if (node.then !== undefined) words.push(`if it matches ${capped(node.if)}, it must match ${capped(node.then)}`);
+    if (node.else !== undefined) words.push(`if it does not match ${capped(node.if)}, it must match ${capped(node.else)}`);
+  }
+  for (const key of ["if", "then", "else"]) delete node[key];
+  return words;
+}
+
+/** A copy of the JSON value `value` made without recursion, so no depth overflows the call stack; an object reached
+ *  twice (shared, or a cycle only code can build) is copied once and shared in the copy as in the original. */
+function copyOf(value: unknown): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  const copies = new Map<object, unknown>();
+  const make = (from: object) => {
+    const made = Array.isArray(from) ? new Array<unknown>(from.length) : {};
+    copies.set(from, made);
+    return made;
+  };
+  const root = make(value);
+  const stack: [object, Record<string, unknown> | unknown[]][] = [[value, root as Record<string, unknown>]];
+  for (let next = stack.pop(); next; next = stack.pop()) {
+    const [from, to] = next;
+    for (const [key, sub] of Object.entries(from)) {
+      let copied: unknown = sub;
+      if (typeof sub === "object" && sub !== null) {
+        copied = copies.get(sub);
+        if (copied === undefined) {
+          copied = make(sub);
+          stack.push([sub, copied as Record<string, unknown>]);
+        }
+      }
+      (to as Record<string, unknown>)[key] = copied;
+    }
+  }
+  return root;
+}
+
+/** The copy of `schema` the adapter offers Codex, and the description's lines for it. The copy is the original less every
+ *  shape whose drop only widens it (a subschema under one is gone with it), with a scalar enum or const typed; `schema`
+ *  itself is never changed. `lines`: one per position of the copy that has a lowered or a stripped keyword, sorted by
+ *  JSON pointer, `<path>: <type>, <words>`. The host checks each call against the original. */
+export function lowerForCodex(schema: unknown): { schema: unknown; lines: string[] } {
+  const copy = copyOf(schema);
+  const lowered = new Map<object, string[]>();
+  if (isObject(copy)) {
+    // Each position lowered before its children are read, so a subschema under a lowered keyword is never walked.
+    const stack: Position[] = [{ pointer: "", path: "", node: copy, inAllOf: false }];
+    const seen = new WeakSet<object>();
+    for (let here = stack.pop(); here; here = stack.pop()) {
+      if (seen.has(here.node)) continue;
+      seen.add(here.node);
+      const words = lowerNode(here.node);
+      if (words.length) lowered.set(here.node, words);
+      const below = childrenOf(here);
+      for (let i = below.length - 1; i >= 0; i -= 1) stack.push(below[i]!);
+    }
+  }
+  return { schema: copy, lines: linesOf(copy, lowered) };
+}
+
+/** The shapes of `schema` Codex would drop, narrow or retype once the adapter has lowered it (lowerForCodex), as one refusal
+ *  each: `<tool>: <pointer>: <keyword> is not supported by Codex 0.164.0 (it drops or retypes it)`. Empty when Codex
+ *  carries the lowered copy (less what is described). */
 export function codexSchemaProblems(tool: string, schema: unknown): string[] {
   const problems: string[] = [];
   const refuse = (pointer: string, keyword: string) => problems.push(`${tool}: ${pointer || "/"}: ${keyword} is not supported by Codex 0.164.0 (it drops or retypes it)`);
-  for (const { pointer, node } of positions(schema)) {
+  for (const { pointer, node } of positions(lowerForCodex(schema).schema)) {
+    // Codex drops the whole tool for a tuple `items`, and retypes `prefixItems` and a boolean `items`.
     if (Array.isArray(node.items)) refuse(`${pointer}/items`, "items (an array)");
     if (node.prefixItems !== undefined) refuse(`${pointer}/prefixItems`, "prefixItems");
+    // Left by the lowering only beside an additionalProperties that is false or a schema: dropped, it would refuse or
+    // retype the properties it names.
     if (node.patternProperties !== undefined) refuse(`${pointer}/patternProperties`, "patternProperties");
-    const conditional = ["if", "then", "else"].find((key) => node[key] !== undefined);
-    if (conditional) refuse(`${pointer}/${conditional}`, "if/then/else");
-    if (node.not !== undefined) refuse(`${pointer}/not`, "not");
     if ((Array.isArray(node.enum) && node.enum.some((v) => !SCALAR(v))) || (node.const !== undefined && !SCALAR(node.const))) refuse(`${pointer}/${node.const !== undefined && !SCALAR(node.const) ? "const" : "enum"}`, "enum with a non-scalar value");
-    // With no `type`, Codex types an enum or a const `string`: a number, a boolean or a null in it would be mistyped.
+    // With no `type`, Codex types an enum or a const `string`: the lowering types one whose values share a JSON type, so a
+    // number, a boolean or a null left here is in a mix (or a null alone), which would be mistyped.
     const values = Array.isArray(node.enum) ? node.enum : node.const !== undefined ? [node.const] : [];
     if (node.type === undefined && values.every(SCALAR) && values.some((v) => typeof v !== "string")) refuse(`${pointer}/${Array.isArray(node.enum) ? "enum" : "const"}`, "enum with non-string values and no type (Codex types it string)");
-    for (const key of ["contains", "dependentRequired", "propertyNames"]) if (node[key] !== undefined) refuse(`${pointer}/${key}`, key);
     if (node.items === true || node.items === false) refuse(`${pointer}/items`, "items (a boolean)");
     if (Array.isArray(node.allOf) && node.allOf.some((member) => isObject(member) && positions(member).some((p) => CODEX_DESCRIBED_KEYWORDS.some((k) => k !== "title" && k !== "default" && p.node[k] !== undefined)))) refuse(`${pointer}/allOf`, "allOf with constraints in its members");
   }
   return problems;
 }
 
-/** One line per position that has a stripped keyword, sorted by JSON pointer: `<path>: <type>, <words>`. */
-export function describeDropped(schema: unknown): string[] {
+/** One line per position of `schema` with a stripped keyword or lowered words (`lowered`, by node), sorted by JSON pointer:
+ *  `<path>: <type>, <words>`. */
+function linesOf(schema: unknown, lowered: ReadonlyMap<object, readonly string[]> = new Map()): string[] {
   const lines: [string, string][] = [];
   for (const { pointer, path, node } of positions(schema)) {
     const words = ORDER.flatMap((key) => (node[key] === undefined ? [] : [DESCRIBED[key]!(node[key])].filter((w): w is string => w !== undefined)));
+    words.push(...(lowered.get(node) ?? []));
     if (!words.length) continue;
     const type = typeof node.type === "string" ? [node.type] : [];
     lines.push([pointer, `${path || "(the whole value)"}: ${[...type, ...words].join(", ")}`]);
@@ -133,10 +257,22 @@ export function describeDropped(schema: unknown): string[] {
   return lines.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([, line]) => line);
 }
 
-/** The description Codex forwards for a tool: its own, then the described constraints under one heading. */
+/** One line per position that has a stripped keyword, sorted by JSON pointer: `<path>: <type>, <words>`. */
+export function describeDropped(schema: unknown): string[] {
+  return linesOf(schema);
+}
+
+/** The description Codex forwards for a tool: its own, then the lowered and the stripped constraints of the copy it is
+ *  offered (lowerForCodex) under one heading. */
 export function describedDescription(description: string, schema: unknown): string {
-  const lines = describeDropped(schema);
-  return lines.length ? `${description}\n\n${DESCRIBED_HEADING}\n${lines.map((l) => `- ${l}`).join("\n")}` : description;
+  return offeredToCodex(description, schema).description;
+}
+
+/** What the adapter offers Codex for a tool with `description` and input `schema`: the lowered copy (lowerForCodex) as
+ *  its input schema, and its description with that copy's lines under one heading. */
+export function offeredToCodex(description: string, schema: unknown): { description: string; inputSchema: Record<string, unknown> } {
+  const { schema: lowered, lines } = lowerForCodex(schema);
+  return { description: lines.length ? `${description}\n\n${DESCRIBED_HEADING}\n${lines.map((l) => `- ${l}`).join("\n")}` : description, inputSchema: lowered as Record<string, unknown> };
 }
 
 /** `schema` as Codex forwards it, once its strippable keywords are gone: the original less the described keywords, a position
