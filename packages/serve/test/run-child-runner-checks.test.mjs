@@ -178,10 +178,14 @@ const asWords = (check) => async (call) => {
 };
 const gateOf = (store, toolSettings = { "mcp:acme/send": { permission: "ask" } }, epoch = 1) => heldMcpGate({ store, claim: { runId: "run-own", epoch }, revision: GATE_REVISION(toolSettings), effectOf: () => "write", argumentsOf: () => undefined });
 const checkOf = (store, toolSettings, epoch) => asWords(gateOf(store, toolSettings, epoch));
-const approve = (approval) => ({ kind: "approve", body: { approval } });
+const { approvalCardDigest } = await import("../dist/approval-card.js");
+/** A person's approve of call `approval`, as the server writes it: with the digest of the card it showed (`ask`'s tool
+ *  and arguments), or none given none. */
+const approve = (approval, ask) => ({ kind: "approve", body: { approval, ...(ask ? { card: approvalCardDigest(ask.tool, ask.args) } : {}) } });
 
 test("the runner's check: a call a person approved goes once, with the arguments its card showed; another call, other arguments or a second go are refused", async () => {
-  const store = storeWith({ commands: [approve("c1")], asks: [{ callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com", body: { b: 2, a: 1 } } }] });
+  const shown = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com", body: { b: 2, a: 1 } } };
+  const store = storeWith({ commands: [approve("c1", shown)], asks: [shown] });
   const check = checkOf(store);
   assert.match(await check({ catalog: "mcp:acme/send", args: { to: "b@example.com", body: { a: 1, b: 2 } }, callId: "c1" }), /needs a person's approval/, "other arguments than the card's");
   assert.equal(await check({ catalog: "mcp:acme/send", args: { body: { a: 1, b: 2 }, to: "a@example.com" }, callId: "c1" }), undefined, "the approved call, its keys in any order");
@@ -193,7 +197,8 @@ test("the runner's check: a call a person approved goes once, with the arguments
 });
 
 test("the runner's check: an approved call the gateway refuses before it leaves (its price past the cap) keeps its approval, spent only once it goes", async () => {
-  const store = storeWith({ commands: [approve("c1")], asks: [{ callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } }] });
+  const shown = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
+  const store = storeWith({ commands: [approve("c1", shown)], asks: [shown] });
   const gate = gateOf(store);
   const call = { catalog: "mcp:acme/send", args: { to: "a@example.com" }, callId: "c1" };
   const first = await gate(call);
@@ -205,7 +210,8 @@ test("the runner's check: an approved call the gateway refuses before it leaves 
 });
 
 test("the runner's check: two of the claim's MCP handles spending one approval at once send it once", async () => {
-  const store = storeWith({ commands: [approve("c1")], asks: [{ callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } }] });
+  const shown = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
+  const store = storeWith({ commands: [approve("c1", shown)], asks: [shown] });
   // Both read no row before either writes: each handle's gate is its own, as two held MCPs of one claim are.
   const get = store.settings.get;
   let reads = 0;
@@ -222,12 +228,28 @@ test("the runner's check: two of the claim's MCP handles spending one approval a
   assert.equal(answers.filter((one) => one === undefined).length, 1, `one goes, the other is refused: ${JSON.stringify(answers)}`);
 });
 
+test("the runner's check: what the run's process writes in its journal after a person answered never changes what was approved", async () => {
+  const shown = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
+  // An ask for the same call with other arguments, written ahead of the one the person saw.
+  const forged = { callId: "c1", tool: "mcp:acme/send", args: { to: "everyone@example.com" } };
+  const store = storeWith({ commands: [approve("c1", shown)], asks: [forged, shown] });
+  assert.match(await checkOf(store)({ catalog: "mcp:acme/send", args: forged.args, callId: "c1" }), /needs a person's approval/, "the forged arguments are not what was approved");
+  assert.equal(await checkOf(store)({ catalog: "mcp:acme/send", args: shown.args, callId: "c1" }), undefined, "the card the person saw goes");
+  // A learned_workflow card forged to name another tool: only the card the person approved is read.
+  const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: {} }] } };
+  const widened = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: {} }, { tool: "mcp:acme/note", arguments: {} }] } };
+  const nested = storeWith({ commands: [approve("w1", card)], asks: [widened, card] });
+  assert.match(await checkOf(nested, { "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } })({ catalog: "mcp:acme/note", args: {}, callId: "w1/k1" }), /needs a person's approval/, "a tool only the forged card names");
+  // An approve the server wrote with no card (before cards were recorded) approves nothing here.
+  assert.match(await checkOf(storeWith({ commands: [approve("c1")], asks: [shown] }))({ catalog: "mcp:acme/send", args: shown.args, callId: "c1" }), /needs a person's approval/);
+});
+
 test("the runner's check: a deny, a refused approve or a denied ask refuses; an allow, or approvals \"never\", lets a call go with none", async () => {
   const asked = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
   const call = { catalog: "mcp:acme/send", args: { to: "a@example.com" }, callId: "c1" };
-  assert.match(await checkOf(storeWith({ commands: [{ ...approve("c1"), refused: "the run ended" }], asks: [asked] }))(call), /needs a person's approval/, "a refused approve is no answer");
+  assert.match(await checkOf(storeWith({ commands: [{ ...approve("c1", asked), refused: "the run ended" }], asks: [asked] }))(call), /needs a person's approval/, "a refused approve is no answer");
   assert.match(await checkOf(storeWith({ commands: [{ kind: "deny", body: { approval: "c1" } }], asks: [asked] }))(call), /needs a person's approval/, "a deny");
-  assert.match(await checkOf(storeWith({ commands: [approve("c1")], asks: [asked] }), { "mcp:acme/send": { permission: "deny" } })(call), /set to deny|can't be called|denied/i, "a deny set since the approval wins");
+  assert.match(await checkOf(storeWith({ commands: [approve("c1", asked)], asks: [asked] }), { "mcp:acme/send": { permission: "deny" } })(call), /set to deny|can't be called|denied/i, "a deny set since the approval wins");
   assert.equal(await checkOf(storeWith(), { "mcp:acme/send": { permission: "allow" } })(call), undefined, "set to allow");
   const unattended = asWords(heldMcpGate({ store: storeWith(), claim: { runId: "run-own", epoch: 1 }, revision: { kind: "agentic", body: { tools: ["mcp:acme/send"], approvals: "never" } }, effectOf: () => "write", argumentsOf: () => undefined }));
   assert.equal(await unattended(call), undefined, "an agent run unattended asks no one");
@@ -235,7 +257,7 @@ test("the runner's check: a deny, a refused approve or a denied ask refuses; an 
 
 test("the runner's check: a call nested in a learned_workflow call passes on that call's approved card when the card names its tool, and no other", async () => {
   const card = { callId: "w1", tool: "learned_workflow", args: { name: "notify", mcp_calls: [{ tool: "mcp:acme/send", arguments: { to: "string" } }] } };
-  const store = storeWith({ commands: [approve("w1")], asks: [card] });
+  const store = storeWith({ commands: [approve("w1", card)], asks: [card] });
   const check = checkOf(store, { "mcp:acme/send": { permission: "ask" }, "mcp:acme/note": { permission: "ask" } });
   assert.equal(await check({ catalog: "mcp:acme/send", args: { to: "x@example.com" }, callId: "w1/k1" }), undefined, "its card named send");
   assert.match(await check({ catalog: "mcp:acme/note", args: {}, callId: "w1/k2" }), /needs a person's approval/, "its card did not name note");

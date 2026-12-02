@@ -6,15 +6,18 @@
 // - a deny, a pin or a refusal of the gate's refuses the call unsent, in the gate's words;
 // - an allow lets it go;
 // - an ask lets it go only on a person's approval of that very call: an approve command for the call's id in the store
-//   (not refused), the ask the run journaled under that id naming the tool and the arguments the call is sent with; or,
-//   for a call nested in a learned_workflow call, the approved card of that outer call naming the tool, as the adapter
-//   loop passes it (adapter-loop.ts approvedCardOver). Each approved call goes once, its approval spent right before it
+//   (not refused) whose card (approval-card.ts: the digest of the card the server showed the person, recorded on the
+//   command when they answered) is the call's own tool and arguments; or, for a call nested in a learned_workflow call,
+//   that outer call's approve command whose card is an ask of it naming the tool, as the adapter loop passes it
+//   (adapter-loop.ts approvedCardOver). What the run's process writes in its journal never decides what was approved:
+//   only an ask whose digest is the one the server recorded is read. Each approved call goes once, its approval spent right before it
 //   leaves (mcp-gateway.ts `sending`), so a call the gateway refuses unsent first (its price past the cap) keeps it: the
 //   runner keeps the calls it let go on approvals in a store row of its own (runnerApprovalsKey), which the run's process
 //   can neither read nor write, so neither another call nor a later claim spends one again.
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { approvalCardDigest } from "../approval-card.js";
 import { LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
 import { readApprovers } from "../server-approvers.js";
 import type { Store } from "../store/store.js";
@@ -37,16 +40,11 @@ export type HeldCallCheck = (call: { readonly catalog: string; readonly args: un
 /** The words of an asked call that no person approved. */
 export const unapprovedText = (tool: string): string => `${tool} needs a person's approval for this call, and none was given for it; it was not run.`;
 
-/** `value` as JSON with each object's keys in order, so two readings of one input compare equal. */
-function canonical(value: unknown): string {
-  const sorted = (one: unknown): unknown => {
-    if (Array.isArray(one)) return one.map(sorted);
-    if (one && typeof one === "object") return Object.fromEntries(Object.keys(one).sort().map((key) => [key, sorted((one as Record<string, unknown>)[key])]));
-    return one;
-  };
-  const plain = JSON.stringify(value ?? {});
-  return JSON.stringify(sorted(JSON.parse(plain === undefined || plain === "null" ? "{}" : plain)));
-}
+/** The card digest an approve command records (runs-over-store.ts approve); none on one that records none. */
+const cardOf = (command: { readonly body: unknown } | undefined): string | undefined => {
+  const card = (command?.body as { card?: unknown } | null | undefined)?.card;
+  return typeof card === "string" ? card : undefined;
+};
 
 export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | "commands" | "readJournal">; readonly claim: Claim; readonly revision: { readonly kind: string; readonly body: Record<string, unknown> }; readonly effectOf: (name: string) => ToolEffect | undefined; readonly argumentsOf: ArgumentsOf; readonly log?: (line: string) => void }): HeldCallCheck {
   const { store, claim, revision } = options;
@@ -64,20 +62,22 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
   const approved = async (run: RunGate, catalog: string, args: unknown, callId: string): Promise<boolean> => {
     const commands = await store.commands(claim.runId, 0);
     const answerOf = (id: string) => commands.find((command) => (command.kind === "approve" || command.kind === "deny") && command.refused === null && approvalOf(command) === id);
-    // A run with no root yet asked nothing.
-    const entries = await entriesOf(store.readJournal(claim.runId) as never, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT).catch(() => []);
-    const asks = entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => entry.data as unknown as AskData);
-    const askOf = (id: string) => asks.find((ask) => ask?.callId === id);
-    if (answerOf(callId)?.kind === "approve") {
-      const ask = askOf(callId);
-      if (ask && ask.tool === run.askedAs(catalog) && canonical(ask.args) === canonical(args)) return true;
-    }
+    // The call itself: its approve command's card is its own tool and arguments.
+    const direct = answerOf(callId);
+    if (direct?.kind === "approve" && cardOf(direct) === approvalCardDigest(run.askedAs(catalog), args)) return true;
+    // Nested in a learned_workflow call: the outer call's approve command's card is an ask of that call, read from the
+    // journal only by that digest, and it names the tool.
     const at = callId.lastIndexOf("/");
     if (at <= 0) return false;
     const outer = callId.slice(0, at);
-    if (answerOf(outer)?.kind !== "approve") return false;
-    const card = askOf(outer);
-    return card?.tool === run.askedAs(LEARNED_WORKFLOW_TOOL) && learnedApprovedTools(card.args).has(catalog);
+    const answered = answerOf(outer);
+    const card = cardOf(answered);
+    if (answered?.kind !== "approve" || card === undefined) return false;
+    const learnedAs = run.askedAs(LEARNED_WORKFLOW_TOOL);
+    // A run with no root yet asked nothing.
+    const entries = await entriesOf(store.readJournal(claim.runId) as never, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT).catch(() => []);
+    const shown = entries.filter((entry) => entry.kind === KINDS.ask).map((entry) => entry.data as unknown as AskData).find((ask) => ask?.callId === outer && ask.tool === learnedAs && approvalCardDigest(ask.tool, ask.args) === card);
+    return shown !== undefined && learnedApprovedTools(shown.args).has(catalog);
   };
 
   /** Keeps `callId` as let through on its approval, once: false when it was let through already. Written under the claim. */
