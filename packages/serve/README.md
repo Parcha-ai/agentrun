@@ -420,7 +420,7 @@ job carry no content yet: their spans are as they are with capture off.
 | Span | Attribute | Value |
 | --- | --- | --- |
 | `invoke_agent` | `gen_ai.system_instructions` | The session's system prompt, a text part per piece. |
-| `invoke_agent` | `gen_ai.input.messages` | Each message the run's model was given in the claim (its input, a follow-up, a steer), role `user`. |
+| `invoke_agent` | `gen_ai.input.messages` | Each message the run's model was given in the claim (its input, a follow-up, a steer), role `user`, once its session placed it: one placed again under the same request id is one message. |
 | `invoke_agent` | `gen_ai.output.messages` | Each message of the model's text in the claim, role `assistant`. |
 | `execute_tool` | `gen_ai.tool.call.arguments` | The call's arguments, as JSON. A call the harness refused has none. |
 | `execute_tool` | `gen_ai.tool.call.result` | Its result, for a call that succeeded: the conventions keep none for a failed one. |
@@ -428,7 +428,8 @@ job carry no content yet: their spans are as they are with capture off.
 A `chat` span holds none: a request's body is its harness's wire, which the runner passes on unread. Each value is the
 conventions' JSON, sent as a string (the OpenTelemetry JS API holds no structured attribute value). Every string goes
 through the run's redactor first, the one that cuts the run's secrets from its records, so a secret the runner holds is
-`[redacted]`. A secret it does not hold (one the model wrote, or one in a file a tool read) is sent as it is. Each
+`[redacted]`; then each attribute's whole value goes through it again, so a secret split across a value's strings or
+across messages is cut too (the whole attribute is `[redacted]` where it cannot be cut in place). A secret it does not hold (one the model wrote, or one in a file a tool read) is sent as it is. Each
 attribute is at most 16,384 bytes of UTF-8 (`CONTENT_MAX`): a message list keeps its newest 64 messages and cuts each
 one's text to the same length until they fit, any other value is cut at its end, and a cut ends in `…[cut]`. Off, every
 span is byte for byte what it was before the setting existed.

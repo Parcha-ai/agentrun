@@ -15,7 +15,8 @@
 //                 gen_ai.tool.call.result     its result, for a call that succeeded (the conventions' rule)
 // A chat span carries none: a request's body is its harness's wire, which the runner's proxy passes on unread.
 //
-// Every string goes through the run's redactor (the runner's, which holds the run's secrets) before it is cut, and each
+// Every string goes through the run's redactor (the runner's, which holds the run's secrets) before it is cut, and so does
+// each attribute's whole value as it is written (checked), so a value split across strings or messages is cut too; each
 // attribute's value is at most CONTENT_MAX bytes of UTF-8, the JSON the conventions' schemas describe as a string (the
 // OpenTelemetry JS API holds no structured attribute value). A message list keeps its newest messages (MESSAGES_MAX at
 // most) and cuts each message's text alike until it fits; any other value is cut at its end. A cut ends in CUT_MARK.
@@ -89,8 +90,18 @@ function redacted(text: string, redact: Redact, cut: boolean): string {
   return cut && out.length <= HELD_MAX / 2 ? CUT_MARK : out;
 }
 
+/** `text` (an attribute's value, its strings each redacted already) through `redact` once more, whole: a held value
+ *  split across its strings (a JSON value's, a message list's) is one the redactor's whole-text rule finds only here. As
+ *  it was when nothing is found; else the redactor's cut (`[redacted]` whole, where it cannot cut in place), at most
+ *  CONTENT_MAX bytes. */
+function checked(text: string, redact: Redact): string {
+  const out = redact(text);
+  return out === text ? text : cutBytes(out);
+}
+
 /** A tool call's arguments or result as its attribute holds it: JSON text read as JSON has each of its strings (and its
- *  names) through `redact`, and is written again; any other text is redacted whole. Then cut at CONTENT_MAX. */
+ *  names) through `redact`, and is written again, then checked whole (checked); any other text is redacted whole. Then
+ *  cut at CONTENT_MAX. */
 export function capturedValue(text: string, redact: Redact = same): string {
   const cut = text.length >= HELD_MAX;
   let value: unknown;
@@ -100,7 +111,7 @@ export function capturedValue(text: string, redact: Redact = same): string {
     return cutBytes(redacted(text, redact, cut));
   }
   if (cut) return CUT_MARK;
-  return cutBytes(JSON.stringify(cutDeep(value, redact, true)));
+  return checked(cutBytes(JSON.stringify(cutDeep(value, redact, true))), redact);
 }
 
 /** `texts` (each redacted already) as the conventions' JSON of `shape`, at most CONTENT_MAX bytes: the newest of them
@@ -168,11 +179,11 @@ export function claimContent(redact: Redact = same) {
       said();
       const out: Record<string, string> = {};
       const system = instructions?.length ? fitted(instructions, textPart) : undefined;
-      if (system) out["gen_ai.system_instructions"] = system;
+      if (system) out["gen_ai.system_instructions"] = checked(system, redact);
       const given = fitted(inputs, (text) => ({ role: "user", parts: [textPart(text)] }));
-      if (given) out["gen_ai.input.messages"] = given;
+      if (given) out["gen_ai.input.messages"] = checked(given, redact);
       const answered = fitted(outputs, (text) => ({ role: "assistant", parts: [textPart(text)] }));
-      if (answered) out["gen_ai.output.messages"] = answered;
+      if (answered) out["gen_ai.output.messages"] = checked(answered, redact);
       return out;
     },
   };
@@ -190,20 +201,34 @@ export function argumentsText(value: unknown): string | undefined {
   }
 }
 
-/** `session` with each message its model is given (`send`, `steer`) said to `given` first: how a loop hears the input
- *  a claim's content keeps. Every other member is the session's own. */
+/** The request id a `send` (its options' `id`) or a `steer` (its second argument) places its message under, if any. */
+function requestIdOf(key: "send" | "steer", rest: readonly unknown[]): string | undefined {
+  const id = key === "steer" ? rest[0] : (rest[0] as { readonly id?: unknown } | null | undefined)?.id;
+  return typeof id === "string" ? id : undefined;
+}
+
+/** `session` with each message its model is given (`send`, `steer`) said to `given` once the session has placed it: how a
+ *  loop hears the input a claim's content keeps. A message placed again under the same request id (a steer the turn in
+ *  flight never took, placed again for the next: adapter-loop.ts cliSteerAnswered) is said once; one the session refused
+ *  (its call threw) is never said. Every other member is the session's own. */
 export function inputSaid<S extends { send(text: string, ...rest: never[]): Promise<void>; steer?(text: string, ...rest: never[]): Promise<void> }>(session: S, given: (text: string) => void): S {
+  const placed = new Set<string>();
   return new Proxy(session, {
     get(target, key) {
       const value = Reflect.get(target, key, target) as unknown;
       if ((key === "send" || key === "steer") && typeof value === "function") {
-        return (text: string, ...rest: never[]) => {
+        return async (text: string, ...rest: never[]) => {
+          const out = await (value as (text: string, ...rest: never[]) => Promise<void>).call(target, text, ...rest);
           try {
-            if (typeof text === "string") given(text);
+            const id = requestIdOf(key, rest);
+            if (typeof text === "string" && (id === undefined || !placed.has(id))) {
+              if (id !== undefined) placed.add(id);
+              given(text);
+            }
           } catch {
             // A trace's failure is never the run's.
           }
-          return (value as (text: string, ...rest: never[]) => Promise<void>).call(target, text, ...rest);
+          return out;
         };
       }
       return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;

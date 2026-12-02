@@ -92,7 +92,8 @@ no content yet. The run's `invoke_agent` span then
 carries its system prompt (`gen_ai.system_instructions`), the messages its model was given (`gen_ai.input.messages`)
 and the model's text (`gen_ai.output.messages`), and each `execute_tool` span the call's arguments
 (`gen_ai.tool.call.arguments`) and, for a call that succeeded, its result (`gen_ai.tool.call.result`). Every string goes
-through the run's redactor first, and each attribute is at most 16,384 bytes. Details are in
+through the run's redactor first, then each attribute whole (a secret split across strings is cut too), and each
+attribute is at most 16,384 bytes. Details are in
 [AgentRun Server](../packages/serve/README.md#content-capture-opt-in).
 
 Sentry reads these five attributes under these names ([Sentry's conventions][sentry-conventions]). Before you turn it
