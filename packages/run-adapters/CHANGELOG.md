@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.94 (2026-12-02)
+
+- The model proxy's peer check no longer refuses the session's own process when a scan lands while a child it just started is in the middle of its exec. The kernel gives the child its new program before it closes the child's close-on-exec descriptors, so for that moment the child looks exec'd and still holds a copy of the connection. The check now looks again, as it does for a child between fork and exec, while such a child shows only that state: its command line not laid out yet (`/proc/<pid>/cmdline` reads empty), every copy of the socket it holds close-on-exec, and the proxy's own user namespace. A child that has exec'd and kept the socket is still refused at once, even one that marks its copy close-on-exec again. <!-- changes/peer-check-exec-window.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - The model proxy's peer check no longer refuses the session's own process when a scan lands while a child it just started still holds a copy of its connection, between fork and exec. While every holder that is no pin is a pin's own child that has not exec'd yet (it runs the pin's own program, the same executable and command line), the check looks again, a little later each time, for about a second; a child that still holds the socket then (a fork that keeps it) is refused as before, and any other holder, a child that has exec'd included, is refused at once. A refusal's `model_proxy.peer` line says how many times it looked again (`rescans`). <!-- changes/peer-check-fork-window.md -->
