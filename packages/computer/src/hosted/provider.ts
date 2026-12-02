@@ -74,7 +74,7 @@ import { waitUntil } from "../wait.js";
 import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootOf, runToExit, seconds, untilAborted, uploadThroughExec, words } from "./process.js";
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
-import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
+import { dialReachOf, EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
 
 /** The longest each kind of call may take, and the pauses between polls. */
@@ -933,8 +933,11 @@ export class HostedProvider implements ComputerProvider {
 			backstopAt,
 			// The machine has egress where its tools' network is open or a list, which init's proxy holds to the public
 			// internet (./network.ts), and where an Archil computer's root reaches Archil. Its tools' none is init's own
-			// either way, read back by the probe from inside, as the tool user. A dial machine's root reaches this server.
+			// either way, read back by the probe from inside, as the tool user. A dial machine's root reaches this server:
+			// where that is all it reaches (its tools' none, no Archil), it says where (dialOnly), so a vendor with a native
+			// allowlist holds the machine itself to the server, never open for the dial alone.
 			egress: archil || throughProxy(spec.network) || boot !== undefined,
+			...(boot !== undefined && !archil && !throughProxy(spec.network) ? { dialOnly: dialReachOf(boot.value) } : {}),
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),

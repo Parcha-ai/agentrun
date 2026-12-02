@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { create, DaytonaProvider } from "../dist/daytona.js";
+import { create, DaytonaProvider, daytonaNetwork } from "../dist/daytona.js";
 import { dialLaunch } from "../dist/hosted/scripts.js";
 import { AttachHub, checkLifetime, DAYTONA, kindRefusals, MACHINE_TOKEN_SOURCE, MemoryMachineTokens, mountsOf, readFile } from "../dist/index.js";
 import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
@@ -946,6 +946,30 @@ test("connect dial: create sends the boot env as the sandbox's env, AGENTRUN_ATT
 	assert.equal(plain.provider.host.facts.connect, undefined);
 	assert.equal(typeof plain.provider.host.exec, "function");
 	assert.equal(typeof plain.provider.host.upload, "function");
+});
+
+test("connect dial under none: Daytona holds the sandbox to the server's hosts (domainAllowList) or its relay's /32 (networkAllowList); open blocks nothing; where no list holds the dial, its network stays on", async () => {
+	let requests = 0;
+	const bodyOf = async (options, network = "none") => {
+		const rec = refusedCreate();
+		await new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: rec.fetch, timeouts: TIMEOUTS, connect: "dial", ...options }).create({ ...SPEC, image: "agentrun-box-0123456789ab", network }, { requestId: `r-dial-reach-${requests++}` });
+		return posted(rec);
+	};
+	const named = await bodyOf({ dial: { ...dialOf(), url: "https://agentrun.example.com" } });
+	assert.equal(named.domainAllowList, "agentrun.example.com");
+	assert.equal("networkBlockAll" in named, false, "Daytona takes one of its network settings at a time");
+	const relayed = await bodyOf({ dial: dialOf(), attachEgress: "192.0.2.40:18443" });
+	assert.equal(relayed.networkAllowList, "192.0.2.40/32");
+	assert.equal("networkBlockAll" in relayed, false);
+	const plain = await bodyOf({ dial: dialOf() });
+	assert.equal(plain.networkBlockAll, false, "plain http names no host a list holds: the sandbox's network stays on");
+	const open = await bodyOf({ dial: { ...dialOf(), url: "https://agentrun.example.com" } }, "open");
+	assert.equal(open.networkBlockAll, false);
+	assert.equal("domainAllowList" in open, false);
+	assert.deepEqual(daytonaNetwork({ egress: false }), { networkBlockAll: true });
+	assert.deepEqual(daytonaNetwork({ egress: true }), { networkBlockAll: false });
+	assert.deepEqual(daytonaNetwork({ egress: true, dialOnly: { domains: ["a.example.com", "b.example.com"] } }), { domainAllowList: "a.example.com,b.example.com" });
+	assert.deepEqual(daytonaNetwork({ egress: true, dialOnly: { unlisted: "its boot env names no URL" } }), { networkBlockAll: false });
 });
 
 test("connect dial with DAYTONA_ATTACH_EGRESS's attachEgress: the boot env carries the relay as AGENTRUN_ATTACH_EGRESS, the public addresses unchanged; a desktop's too; exec sends no env still", async () => {

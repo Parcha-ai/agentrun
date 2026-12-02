@@ -1531,8 +1531,9 @@ export function buildToolHost(opts: {
   readonly sealKey: Buffer | undefined;
   readonly life: ReturnType<typeof hostLifecycle>;
   readonly redact: HeldRedact;
-  /** The run's launch (its trigger and origin) and its agent's own tool settings, as the email tools read them. */
-  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin">;
+  /** The run's launch (its trigger and origin, as the email tools read them; its browser stealth, as the browser does) and
+   *  its agent's own tool settings. */
+  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "browserStealth">;
   readonly toolSettings?: unknown;
   /** The run's template eval fakes, where the eval's own runner gives them (AdapterSpecDeps.evalFakes). */
   readonly fakes?: EvalFakes;
@@ -1587,6 +1588,8 @@ export function buildToolHost(opts: {
     // The trigger that started the run, and the agent's own settings: an email's run reads its thread alone (email/tools.ts).
     ...(opts.launch?.trigger && opts.launch.inputOrigin?.kind === "trigger" ? { startedBy: { trigger: opts.launch.trigger, source: opts.launch.inputOrigin.source } } : {}),
     ...(opts.toolSettings !== undefined ? { toolSettings: opts.toolSettings } : {}),
+    // The run's launch gives its browser no stealth (run-launch.ts browserStealth): the browser tool asks none and refuses it.
+    ...(opts.launch?.browserStealth === false ? { browserStealth: false as const } : {}),
   };
 }
 

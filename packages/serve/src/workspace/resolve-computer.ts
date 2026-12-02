@@ -306,6 +306,11 @@ export const aLabel = (label: string, start = false): string => `${start ? "A" :
 export const noNetworkRefusal = (label: string, kind: string): string =>
   `This agent's computer is ${aLabel(label)} ${kind}, which needs a network (the vendor's own, or public addresses from this machine), and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network in ${SETTINGS}, or ${restartWith("AGENTRUN_BOX_ALLOW set to a host list")}.`;
 
+/** Why a computer that needs a network is refused on a run whose launch gives it none (run-launch.ts network "none"):
+ *  the run's operator closed its computers' network, and this one can't run without one. A browser is never asked. */
+export const runNetworkRefusal = (label: string, kind: string): string =>
+  `This agent's computer is ${aLabel(label)} ${kind}, which needs a network (the vendor's own, or public addresses), and this run is given no computer network: pick a computer that runs with no network, or a browser, in ${SETTINGS}.`;
+
 /** Whether an agent's computer `setting` can be had in `mode` now, by the answers the claim gives (resolveComputer: the
  *  kind, the provider and what it serves, the mode's mount, the provider's keys by `keyOf`): ok, or its refusal in words
  *  that name the fix. Nothing starts. A run's start asks it before the run is made (runnable.ts).

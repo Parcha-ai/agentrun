@@ -98,6 +98,17 @@ test("a session that is not Verified asks no stealth", async (t) => {
   assert.deepEqual(made.spec.browser, { viewport: SPEC.viewport });
 });
 
+test("a run given no stealth (stealth: false) sees a provider that makes no Verified session: its record says so, and a create that asks one asks the vendor for none", async (t) => {
+  t.after(resetBrowserComputerHoldings);
+  const s = stand(ALL);
+  const provider = claimBrowserProvider(planeBrowser(s.provider, RUN), { headless: true, stealth: false });
+  assert.equal(provider.caps.settings.verified, false, "its record says no session is Verified");
+  assert.deepEqual([provider.caps.settings.proxies, provider.caps.settings.geolocation], [false, false]);
+  await provider.create({ ...SPEC, verified: true }, signal());
+  const [made] = s.calls.filter((c) => c.op === "create");
+  assert.deepEqual(made.spec.browser, { viewport: SPEC.viewport, headless: true }, "no stealth asked of the vendor");
+});
+
 test("an inactivity vendor gets custody's idle release as its lifetime; a feature it does not declare is never asked", async (t) => {
   t.after(resetBrowserComputerHoldings);
   const s = stand({ timeout: "inactivity" });

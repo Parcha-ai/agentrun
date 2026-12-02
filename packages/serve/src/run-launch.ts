@@ -63,6 +63,16 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
+  /** The run's network as its operator launched it (RunCreate `network`, a server token's alone), or this server's floor
+   *  for a launch that names none (StartDeps.closedFloor, a server with a backend in front: "none"). "none": no sandbox,
+   *  desktop or phone of the run reaches out, and its vendor's own network is closed too, save the dial to this server;
+   *  a browser runs as before (its vendor's sandbox). "open": its sandbox and desktop reach the public internet where
+   *  their provider makes open. Absent: `boxAllow` alone, as before. */
+  readonly network?: RunNetwork;
+  /** Whether the run's browser may have a vendor's stealth (a Verified session, a proxy, CAPTCHA solving), as its operator
+   *  launched it (RunCreate `browser_stealth`), or this server's floor (false) for a launch that names none behind a
+   *  backend. Absent: as before, the browser's own policy. */
+  readonly browserStealth?: boolean;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
    *  runner copies them into the run's work/inputs/ at its claim, as the old start copied them before the process ran. */
   readonly files?: readonly string[];
@@ -129,6 +139,10 @@ export interface RunLaunch {
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
  *  its details, kept in its launch for its start to answer the same. */
 export type HeldRefusal = { readonly message: string; readonly fields: readonly InputIssue[]; readonly details: Record<string, unknown> };
+
+/** A run's network (RunLaunch.network): none, or open. */
+export type RunNetwork = "none" | "open";
+export const RUN_NETWORKS: readonly RunNetwork[] = ["none", "open"];
 
 /** Immutable placement identity for a project copied before admission. */
 export interface SourceProjectLaunch {
@@ -221,6 +235,10 @@ const readModel = (value: unknown): { provider: string; modelId: string } | unde
 const readBoxAllow = (value: unknown): readonly string[] | "none" | undefined =>
   value === "none" ? "none" : Array.isArray(value) && value.every((host) => typeof host === "string") ? (value as readonly string[]) : undefined;
 
+/** A launch's network as read back: none or open as kept. One kept that is neither (a corrupt row, another version's)
+ *  is none: read as absent, its computer would reach what the run was never given. */
+const readNetwork = (value: unknown): { network?: RunNetwork } => (value === undefined ? {} : value === "open" ? { network: "open" } : { network: "none" });
+
 /** The input's origin kept through the fail-safe (#1856): the stored one only if it names `trigger` with
  *  owner === (its source is a schedule), else that trigger's own with owner false (its source a best-effort label: the
  *  stored one when it is a known source other than a schedule's, else "webhook"). A run with no trigger keeps none. */
@@ -253,6 +271,8 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
+    ...(launch.network !== undefined ? { network: launch.network } : {}),
+    ...(launch.browserStealth !== undefined ? { browser_stealth: launch.browserStealth } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -336,6 +356,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
+    ...readNetwork(stored.network),
+    ...(stored.browser_stealth === true || stored.browser_stealth === false ? { browserStealth: stored.browser_stealth } : stored.browser_stealth !== undefined ? { browserStealth: false } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),

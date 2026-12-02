@@ -25,6 +25,9 @@ import { dateOf, isWhole } from "./hosted/values.js";
 import type { ComputerResources, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, ok, type Result } from "./result.js";
 
+/** Groundbox's deny list (deny_hosts) for a sandbox with no egress: every IPv4 address, which a denied entry wins over. */
+export const GROUNDBOX_DENY_ALL: readonly string[] = Object.freeze(["0.0.0.0/0"]);
+
 /** The parts of a WebSocket the host uses: Node's global WebSocket, or a stand-in in tests. */
 export interface GroundboxSocket {
 	/** 0 connecting, 1 open, 2 closing, 3 closed. */
@@ -415,7 +418,8 @@ class GroundboxHost implements MachineHost {
 	/**
 	 * POST /v1/sandboxes from the spec's image (a template, a public image, or neither for Groundbox's own), with the labels
 	 * as its metadata, the spec's size when it names one (else Groundbox's own, or the
-	 * template's), and timeout_minutes to the request's backstop: Groundbox's timer is the only one it has, and it ends a
+	 * template's), its deny list of every address where the request has no egress (GROUNDBOX_DENY_ALL), and
+	 * timeout_minutes to the request's backstop: Groundbox's timer is the only one it has, and it ends a
 	 * sandbox whose server is gone. The call carries an Idempotency-Key of this one request, so sent again on no answer
 	 * it never starts a second sandbox. Groundbox answers once the sandbox runs, or with it still starting, which the
 	 * adapter then waits out; one it could not start is refused here in its words.
@@ -432,6 +436,10 @@ class GroundboxHost implements MachineHost {
 			...(this.#diskGb === undefined ? {} : { disk_gb: this.#diskGb }),
 			timeout_minutes: Math.min(MAX_TIMEOUT_MINUTES, Math.max(1, minutes)),
 			metadata: req.labels,
+			// No egress: Groundbox's own deny list closes the sandbox's network too, every IPv4 address (its sandboxes have
+			// no IPv6 route out, https://groundbox.dev/llms-full.txt), so its tools' none is held by the vendor as well as
+			// by init. With egress (open, or a list through init's proxy), Groundbox's default: no list.
+			...(req.egress ? {} : { deny_hosts: [...GROUNDBOX_DENY_ALL] }),
 		};
 		const made = await this.#call<Sandbox>("POST", "/sandboxes", body, ctx, { retry: true }, this.#client({ "Idempotency-Key": `agentrun-${req.name}-${req.backstopAt}` }));
 		if (typeof made?.id !== "string") throw new Error("POST /sandboxes: no sandbox id in the answer");

@@ -22,8 +22,8 @@ export const RENDER = defineProvider({
 	mounts: [],
 	// None: its programs run in init's network of their own, their loopback alone (isolation.ts). Open and a list: their
 	// one way out is init's egress proxy, which reaches the public internet alone, and with a list its hosts alone
-	// (hosted/network.ts). The sandbox itself always reaches out (Render's allow-all): it fetches its daemon from the
-	// server and dials it.
+	// (hosted/network.ts). The sandbox itself fetches its daemon from the server and dials it: under none Render holds it
+	// to the server's hosts (an allow-list, renderNetworkPolicy), under open or a list it reaches out (allow-all).
 	network: ["none", "open", "allow"],
 	// A linux computer alone: no desktop yet.
 	capabilities: [SANDBOX],

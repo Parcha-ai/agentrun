@@ -3179,6 +3179,22 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "network",
+        "type": "string",
+        "enum": [
+          "none",
+          "open"
+        ],
+        "required": false,
+        "description": "The run's computer network, the operator's alone: a request a server token (AGENTRUN_TOKENS) opens outside any workspace names it; any other caller naming it is 403 `forbidden` (details.reason `operator_only`), nothing made. `none`: no sandbox, desktop or phone of the run reaches out, and its vendor's own network is closed too (Render, Daytona, Modal and Groundbox hold a machine that dials this server to its hosts alone); a computer that can't run with no network (a cloud phone) fails its claim in words. `open`: a sandbox and a desktop reach the public internet where their provider makes open. A browser runs on its vendor's network either way. Absent: AGENTRUN_BOX_ALLOW's list, as before, except on a server with a backend in front (AGENTRUN_API_ONLY, or AGENTRUN_WORKSPACE_TOKENS), where it is `none`. Kept in the run's launch, and in its replays and audits. `capabilities.features.per_run_network` says a server takes it."
+      },
+      {
+        "name": "browser_stealth",
+        "type": "boolean",
+        "required": false,
+        "description": "Whether the run's browser may have a vendor's stealth (a Verified session, a residential proxy, CAPTCHA solving), the operator's alone as `network` is. false: none of them; `browser_relaunch` asking for `verified: true` or a `geolocation` is refused in words, and Browserbase is told not to solve CAPTCHAs. true: the browser's own policy, as before. Absent: as true, except on a server with a backend in front, where it is false."
       }
     ],
     "hasBody": true,
@@ -3870,6 +3886,22 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "network",
+        "type": "string",
+        "enum": [
+          "none",
+          "open"
+        ],
+        "required": false,
+        "description": "The run's computer network, the operator's alone: a request a server token (AGENTRUN_TOKENS) opens outside any workspace names it; any other caller naming it is 403 `forbidden` (details.reason `operator_only`), nothing made. `none`: no sandbox, desktop or phone of the run reaches out, and its vendor's own network is closed too (Render, Daytona, Modal and Groundbox hold a machine that dials this server to its hosts alone); a computer that can't run with no network (a cloud phone) fails its claim in words. `open`: a sandbox and a desktop reach the public internet where their provider makes open. A browser runs on its vendor's network either way. Absent: AGENTRUN_BOX_ALLOW's list, as before, except on a server with a backend in front (AGENTRUN_API_ONLY, or AGENTRUN_WORKSPACE_TOKENS), where it is `none`. Kept in the run's launch, and in its replays and audits. `capabilities.features.per_run_network` says a server takes it."
+      },
+      {
+        "name": "browser_stealth",
+        "type": "boolean",
+        "required": false,
+        "description": "Whether the run's browser may have a vendor's stealth (a Verified session, a residential proxy, CAPTCHA solving), the operator's alone as `network` is. false: none of them; `browser_relaunch` asking for `verified: true` or a `geolocation` is refused in words, and Browserbase is told not to solve CAPTCHAs. true: the browser's own policy, as before. Absent: as true, except on a server with a backend in front, where it is false."
       }
     ],
     "hasBody": true,

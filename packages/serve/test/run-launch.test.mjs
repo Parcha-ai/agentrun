@@ -60,6 +60,27 @@ test("box_allow_set round-trips the operator's marker, and a launch without it r
   assert.equal(readLaunchBody({ place: { mode: "runner" }, box_allow: ["pypi.org"], box_allow_set: "yes" }).boxAllowSet, undefined, "only true marks it");
 });
 
+test("network and browser_stealth round-trip the operator's launch; a stored network other than open reads none, a stealth other than a boolean reads false", () => {
+  for (const network of ["none", "open"]) {
+    for (const browserStealth of [true, false]) {
+      const launch = { input: {}, title: "", place: { mode: "runner" }, network, browserStealth };
+      const body = launchBody(launch);
+      assert.equal(body.network, network);
+      assert.equal(body.browser_stealth, browserStealth);
+      assert.deepEqual(readLaunchBody(body), launch);
+    }
+  }
+  const plain = readLaunchBody(launchBody({ input: {}, title: "", place: { mode: "runner" } }));
+  assert.equal(plain.network, undefined, "a launch that names none reads none named");
+  assert.equal(plain.browserStealth, undefined);
+  for (const stored of ["OPEN", "allow", "", null, 1, { allow: ["example.com"] }]) {
+    assert.equal(readLaunchBody({ place: { mode: "runner" }, network: stored }).network, "none", `network ${JSON.stringify(stored)}`);
+  }
+  for (const stored of ["true", 1, null, {}]) {
+    assert.equal(readLaunchBody({ place: { mode: "runner" }, browser_stealth: stored }).browserStealth, false, `browser_stealth ${JSON.stringify(stored)}`);
+  }
+});
+
 test("a built-in learning run's launch body reads without loss", () => {
   // The runner writes this exact body for a learning run; the factory picks by its harness.
   const body = { harness: "learning", input: { runId: "run-1" }, title: "Learn from run-1", place: { mode: "runner" } };

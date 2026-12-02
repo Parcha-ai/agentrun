@@ -271,7 +271,8 @@ class ModalHost implements MachineHost {
 	 * sandboxes.create in the app: the request's image (an im- id opened by fromId, else a registry tag) with HOME and the
 	 * workdir the computer's home, the entrypoint as its command, the lifetime as its timeout in the whole seconds the
 	 * SDK takes, the spec's sizes as limits over Modal's small default request, no network unless the adapter asks egress
-	 * (an Archil computer's root, to reach Archil, or the egress proxy of a network open or a list), and the labels as its tags, on gVisor for a GPU computer.
+	 * (an Archil computer's root, to reach Archil, or the egress proxy of a network open or a list; a dial machine whose
+	 * tools have none reaches the server alone, modalNetwork), and the labels as its tags, on gVisor for a GPU computer.
 	 */
 	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
 		void ctx;
@@ -298,7 +299,7 @@ class ModalHost implements MachineHost {
 			cpuLimit,
 			memoryMiB: Math.min(MEMORY_REQUEST_MIB, memoryMb),
 			memoryLimitMiB: memoryMb,
-			...(req.egress ? {} : { blockNetwork: true as const }),
+			...modalNetwork(req),
 			tags: req.labels,
 		};
 		const image = base.dockerfileCommands([`ENV HOME=${WORK}`, `WORKDIR ${WORK}`]);
@@ -406,6 +407,20 @@ class ModalHost implements MachineHost {
 			},
 		};
 	}
+}
+
+/**
+ * A sandbox's network at create (modal@0.11.1 SandboxCreateParams, which takes one of them): blockNetwork with no egress;
+ * with egress, none of them (open, which init's proxy holds its tools to), except for a dial machine whose tools have no
+ * network (MachineRequest.dialOnly), which Modal holds to the server alone: the hosts of its https URLs
+ * (outboundDomainAllowlist) or its relay (outboundCidrAllowlist). One whose targets no list holds stays open for its dial.
+ */
+export function modalNetwork(req: Pick<MachineRequest, "egress" | "dialOnly">): { blockNetwork?: true; outboundDomainAllowlist?: string[]; outboundCidrAllowlist?: string[] } {
+	if (!req.egress) return { blockNetwork: true };
+	const reach = req.dialOnly;
+	if (reach !== undefined && "domains" in reach) return { outboundDomainAllowlist: [...reach.domains] };
+	if (reach !== undefined && "cidrs" in reach) return { outboundCidrAllowlist: [...reach.cidrs] };
+	return {};
 }
 
 /**

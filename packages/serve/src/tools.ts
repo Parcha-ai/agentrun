@@ -144,6 +144,9 @@ export type ToolHost = {
   startedBy?: { readonly trigger: { readonly id: string; readonly firing_key: string; readonly attrs?: Readonly<Record<string, string>> }; readonly source: string };
   /** The agent's own tool settings (its revision's tool_settings), as its gate reads them: an email read tool's `scope`. */
   toolSettings?: unknown;
+  /** `false`: the run's launch gives its browser no vendor stealth (run-launch.ts browserStealth): no Verified session,
+   *  proxy or CAPTCHA solving, and a relaunch asking for one is refused. Absent: the browser's policy, as before. */
+  browserStealth?: false;
   /** The claim this run is held under: the live-viewer rows are written under it (its epoch fences them), and the run's
    *  saved sign-in is read and its hand kept under it. Present, the run is on the runner: never the process's own pipe. */
   claim?: Claim;
@@ -573,7 +576,7 @@ const browserTool: ToolEntry = {
         })();
     const refused = "refused" in made ? made.refused : undefined;
     const parts = {
-      provider: "browser" in made ? claimBrowserProvider(made.browser, { headless: true, ...(kept ? { signIn: { name: SIGN_IN_KEY, pointer: kept.ref } } : {}) }) : undefined,
+      provider: "browser" in made ? claimBrowserProvider(made.browser, { headless: true, ...(host.browserStealth === false ? { stealth: false as const } : {}), ...(kept ? { signIn: { name: SIGN_IN_KEY, pointer: kept.ref } } : {}) }) : undefined,
       driver: stand ? stand.driver : cdpDriver(),
     };
     // The save flag every session carries is this launch's (asHanded), never the one stored with its conversation.
@@ -733,7 +736,10 @@ const browserTool: ToolEntry = {
     host.install(extension);
     host.onConversation(async (tx, conversationId) => {
       // The profile is the host's choice, never the model's: the agent's one sign-in, when the run was handed it.
-      const policy = kept ? { ...DEFAULT_BROWSER_POLICY, profile: { name: SIGN_IN_KEY, save: kept.save } } : DEFAULT_BROWSER_POLICY;
+      // A run given no stealth (host.browserStealth) says so in its policy: a relaunch asking for Verified or a place is
+      // refused in words (pi-browser relaunchRefusal), and the provider gives none whatever is asked (claimBrowserProvider).
+      const base = host.browserStealth === false ? { ...DEFAULT_BROWSER_POLICY, stealth: false as const } : DEFAULT_BROWSER_POLICY;
+      const policy = kept ? { ...base, profile: { name: SIGN_IN_KEY, save: kept.save } } : base;
       Object.assign(await tx.doc(browser.docs.Config, conversationId as never), { label: "run", run: host.where.ref.id, policy });
     });
     host.beforeResume(async (harness) => {

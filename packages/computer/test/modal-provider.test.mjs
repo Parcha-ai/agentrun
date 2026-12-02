@@ -1148,6 +1148,23 @@ test("connect dial: the sandbox's command is agentrun-dial with the boot env as 
 	assert.equal(typeof plain.provider.host.exec, "function");
 });
 
+test("connect dial under none: Modal holds the sandbox to the server's hosts (outboundDomainAllowlist) or its relay's /32 (outboundCidrAllowlist); open and a dial no list holds leave its network on", async () => {
+	const paramsOf = async (options, network = "none") => {
+		const { provider, rec } = setup({ connect: "dial", ...options });
+		await create(provider, { ...SPEC, network });
+		return rec.params();
+	};
+	const named = await paramsOf({ dial: { ...dialOf(), url: "https://agentrun.example.com" } });
+	assert.deepEqual([named.blockNetwork, named.outboundDomainAllowlist, named.outboundCidrAllowlist], [undefined, ["agentrun.example.com"], undefined]);
+	const relayed = await paramsOf({ dial: dialOf(), attachEgress: "192.0.2.40:18443" });
+	assert.deepEqual([relayed.blockNetwork, relayed.outboundDomainAllowlist, relayed.outboundCidrAllowlist], [undefined, undefined, ["192.0.2.40/32"]]);
+	const plain = await paramsOf({ dial: dialOf() });
+	assert.deepEqual([plain.blockNetwork, plain.outboundDomainAllowlist, plain.outboundCidrAllowlist], [undefined, undefined, undefined], "plain http names no host a list holds");
+	assert.deepEqual(modal.modalNetwork({ egress: false }), { blockNetwork: true });
+	assert.deepEqual(modal.modalNetwork({ egress: true }), {});
+	assert.deepEqual(modal.modalNetwork({ egress: true, dialOnly: { domains: ["a.example.com"] } }), { outboundDomainAllowlist: ["a.example.com"] });
+});
+
 test("connect dial: init is agentrun-dial's child, no Archil mount (refused in words), GPUs still offered; no value but exec or dial", () => {
 	const { provider, rec } = setup({ connect: "dial", dial: dialOf() });
 	const caps = provider.capabilities();

@@ -7,7 +7,8 @@
 // alone, refused before any lookup. Init relays the programs' loopback port 3128 to it and tells them it is their proxy.
 // The machine itself gets the vendor's egress for it. The form is recorded in a label, written to the policy file init
 // leaves beside the socket, and both are read back.
-import { IPV4_PORT } from "../attach.js";
+import { ATTACH_EGRESS_ENV, IPV4_PORT } from "../attach.js";
+import type { DialReach } from "../host.js";
 import { allowOf, MAX_ALLOW } from "../docker/egress.js";
 import { LISTED_PORTS } from "../docker/egress-proxy.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER } from "../drift.js";
@@ -77,6 +78,37 @@ export function networkRefusal(label: string, forms: readonly NetworkForm[], net
 
 /** Whether a spec's network goes out through the proxy: open, or a list. */
 export const throughProxy = (network: unknown): boolean => network === "open" || (typeof network === "object" && network !== null && "allow" in network);
+
+/** A DNS name a vendor's host list takes: dotted labels of letters, digits and hyphens, the last starting with a letter,
+ *  so no IP address is one. */
+const DNS_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * Where a dial machine whose tools have no network reaches out (MachineRequest.dialOnly), from its boot env: the relay
+ * it dials through (AGENTRUN_ATTACH_EGRESS) as a /32; else the host names of the URLs it fetches its daemon from and
+ * dials (AGENTRUN_DAEMON_URL, AGENTRUN_ATTACH_URL), each TLS on port 443 (https, wss) and a DNS name, which is what a
+ * vendor's host list holds (Render's holds https alone). Anything else is `unlisted`, saying why.
+ */
+export function dialReachOf(env: Readonly<Record<string, string>>): DialReach {
+	const relay = env[ATTACH_EGRESS_ENV];
+	if (relay !== undefined && relay !== "") return IPV4_PORT.test(relay) ? { cidrs: [`${relay.slice(0, relay.lastIndexOf(":"))}/32`] } : { unlisted: "its relay is no <IPv4>:<port>" };
+	const domains = new Set<string>();
+	for (const name of ["AGENTRUN_DAEMON_URL", "AGENTRUN_ATTACH_URL"] as const) {
+		const given = env[name];
+		if (given === undefined || given === "") continue;
+		let url: URL;
+		try {
+			url = new URL(given);
+		} catch {
+			return { unlisted: `${name} is no URL` };
+		}
+		if ((url.protocol !== "https:" && url.protocol !== "wss:") || (url.port !== "" && url.port !== "443")) return { unlisted: `${name} is not https or wss on port 443` };
+		const host = url.hostname.toLowerCase();
+		if (!DNS_NAME.test(host)) return { unlisted: `${name} names no DNS host` };
+		domains.add(host);
+	}
+	return domains.size > 0 ? { domains: [...domains] } : { unlisted: "its boot env names no URL" };
+}
 
 /**
  * Reads a public egress, `<IPv4>:<port>` such as 192.0.2.40:8443: the operator's address that a computer's egress proxy

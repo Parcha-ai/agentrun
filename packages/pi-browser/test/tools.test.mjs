@@ -660,6 +660,25 @@ test("sessionSpec takes the run's Verified policy as a floor: an override can ra
   }
 });
 
+test("sessionSpec on a run the host gives no stealth (policy.stealth false) asks for no Verified browser, proxy or CAPTCHA solver, whatever the policy or a relaunch says", () => {
+  const policy = { proxies: true, verified: true, captcha: true, geolocation: { country: "GB" }, region: null, contextId: null, sessionTimeoutS: 1800, idleReleaseS: 0, batchTimeoutMs: 60_000 };
+  const open = sessionSpec({ label: "node-a", run: "run-spec", policy }, "ar-1", { verified: true });
+  assert.deepEqual([open.verified, open.proxies, open.captcha], [true, { geolocation: { country: "GB" } }, true], "absent: the policy's own fields, as before");
+  const closed = sessionSpec({ label: "node-a", run: "run-spec", policy: { ...policy, stealth: false } }, "ar-1", { verified: true, geolocation: { country: "DE" } });
+  assert.deepEqual([closed.verified, closed.proxies, closed.captcha], [false, false, false]);
+});
+
+test("on a run the host gives no stealth, a relaunch asking for Verified or a place is refused in words and nothing is relaunched; a plain one still relaunches", async (t) => {
+  const out = await session(t, [["snapshot"], ["browser_relaunch", { verified: true }], ["browser_relaunch", { geolocation: { country: "GB" } }], ["browser_relaunch", {}]], { policy: { stealth: false } });
+  const [verified, placed, plain] = out.texts.slice(1).map(failure);
+  assert.deepEqual([out.seen[1].isError, verified.code], [true, "refused"], out.texts[1]);
+  assert.match(verified.message, /no Verified session to give, so verified: true can't be honoured\. Nothing was relaunched/);
+  assert.deepEqual([out.seen[2].isError, placed.code], [true, "refused"], out.texts[2]);
+  assert.match(placed.message, /no proxy to give, so a geolocation can't be honoured/);
+  assert.deepEqual([out.seen[3].isError, plain.ok, plain.verified], [false, true, false], out.texts[3]);
+  assert.deepEqual(out.backend.ledger.filter((row) => row.op === "create").map((row) => row.verified), [false, false], "the first session and the plain relaunch alone, neither Verified");
+});
+
 test("a screenshot's question travels with the capture for the host to answer", async (t) => {
   const out = await session(t, [["screenshot", { ask: "What does the filing say?" }]]);
   assert.equal(out.seen[0].isError, false, out.texts[0]);
