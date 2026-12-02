@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { fold, isVersionHeading, loadFragments, ownVersionPackages, PYTHON_PROJECTS, pythonVersionOf, releaseAtTag } from './changes.mjs';
 import { onMain, readCiVerdict } from './release-ci-gate.mjs';
-import { isVersionFile, moved } from './release-gated-cut.mjs';
+import { changelogGains, isVersionFile, moved } from './release-gated-cut.mjs';
 import { compareVersions } from './release-version.mjs';
 import { isMain } from './is-main.mjs';
 
@@ -127,9 +127,12 @@ async function pythonMove(git, previous, sha, dir) {
 /**
  * The changelog `text` at the cut's commit with every released section of `tagged` (the same changelog at the newest release tag)
  * that it lacks, put in below its Unreleased section in the tag's order. A tag cut off main has sections main never got; the next
- * cut's changelog keeps them, and only gains lines over main's. Text with no Unreleased heading, or no tag text, is returned as it is.
+ * cut's changelog keeps them, and only gains lines over main's. The Unreleased section is the tag's when that only gains lines over
+ * `text`'s: a held package's fold goes there, on the tag alone, and its fragments are shipped, so no later fold brings them back; the
+ * package's first published release lists them. One that `text`'s already holds is left as `text` has it; when neither holds the
+ * other, it throws rather than drop either's notes. Text with no Unreleased heading, or no tag text, is returned as it is.
  */
-export function withReleasedSections(text, tagged) {
+export function withReleasedSections(text, tagged, path = 'CHANGELOG.md') {
   if (tagged == null) return text;
   const lines = text.split('\n');
   const unreleased = lines.findIndex(line => /^## \[?Unreleased\]?\s*$/i.test(line));
@@ -147,10 +150,23 @@ export function withReleasedSections(text, tagged) {
     while (block.length && block.at(-1) === '') block.pop();
     missing.push(...block, '');
   }
-  if (!missing.length) return text;
-  let next = lines.findIndex((line, index) => index > unreleased && line.startsWith('## '));
-  if (next < 0) { next = lines.length; if (lines.at(-1) !== '') missing.unshift(''); }
-  lines.splice(next, 0, ...missing);
+  const sectionAt = (all, heading) => { const end = all.findIndex((line, index) => index > heading && line.startsWith('## ')); return [heading + 1, end < 0 ? all.length : end]; };
+  const theirsUnreleased = theirs.findIndex(line => /^## \[?Unreleased\]?\s*$/i.test(line));
+  if (theirsUnreleased >= 0) {
+    const [from, to] = sectionAt(lines, unreleased);
+    const [tagFrom, tagTo] = sectionAt(theirs, theirsUnreleased);
+    const mine = lines.slice(from, to).join('\n');
+    const tag = theirs.slice(tagFrom, tagTo).join('\n');
+    if (mine !== tag && !changelogGains(tag, mine)) {
+      if (!changelogGains(mine, tag)) throw new Error(`${path}: the release tag's Unreleased section is not this commit's with lines added: its notes and this commit's differ, so neither is dropped; fold that changelog by hand`);
+      lines.splice(from, to - from, ...theirs.slice(tagFrom, tagTo));
+    }
+  }
+  if (missing.length) {
+    let next = lines.findIndex((line, index) => index > unreleased && line.startsWith('## '));
+    if (next < 0) { next = lines.length; if (lines.at(-1) !== '') missing.unshift(''); }
+    lines.splice(next, 0, ...missing);
+  }
   return lines.join('\n');
 }
 
@@ -236,7 +252,7 @@ export async function cutFiles({ root = defaultRoot, sha, version, date }) {
     const original = new Map();
     for (const path of [...read, ...fragments.filter(path => !shipped.has(path))]) {
       let text = files.get(path) ?? await show(path);
-      if (path.endsWith('CHANGELOG.md')) { original.set(path, text); text = withReleasedSections(text, under ? await showAt(under.tag, path) : null); }
+      if (path.endsWith('CHANGELOG.md')) { original.set(path, text); text = withReleasedSections(text, under ? await showAt(under.tag, path) : null, path); }
       await mkdir(dirname(join(scratch, path)), { recursive: true });
       await writeFile(join(scratch, path), text);
     }

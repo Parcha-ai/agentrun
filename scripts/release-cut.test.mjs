@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, cutFiles, cutMessage, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, summary, writeCut } from './release-cut.mjs';
+import { bumpText, cutFiles, cutMessage, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, summary, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -192,6 +192,40 @@ test('consecutive cuts off main: main never has a release commit, and each cut m
   assert.match(repo.git('show', `${second.commit}:python/pyproject.toml`), /version = "0\.3\.5"/, 'the client did not change since beta.14: it keeps beta.14\'s version');
   const gated = execFileSync(process.execPath, [join(here, 'scripts/release-gated-cut.mjs'), '--tag', second.tag, '--cut', next], { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: '', GITHUB_STEP_SUMMARY: '' } });
   assert.match(gated, /differ only in the release's own files/, 'the release gate holds the second cut to its parent too');
+});
+
+test('a held package\'s notes a cut off main folded into its Unreleased section stay there in the next cut, and open its first published section', async t => {
+  const repo = repository(t);
+  const held = repo.commit('feat: a held client (#4)', {
+    'packages/client/package.json': `${JSON.stringify({ name: '@parcha/agentrun-client', private: true, version: '0.1.0-beta.13' }, null, 2)}\n`,
+    'packages/client/CHANGELOG.md': '# Changelog\n\n## Unreleased\n',
+    'changes/client-start.md': '---\npackages: @parcha/agentrun-client\nkind: feature\n---\nThe client starts.\n',
+  });
+  const first = await prepareCut({ root: repo.dir, sha: held, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake() });
+  const note = /## Unreleased\n\n- The client starts\. <!-- changes\/client-start\.md -->/;
+  assert.match(repo.git('show', `${first.commit}:packages/client/CHANGELOG.md`), note, 'held: the fold leaves it under Unreleased, on the tag alone');
+  const next = repo.commit('fix: one more (#5)', { 'changes/b-fix.md': '---\npackages: repo\nkind: fix\n---\nAnother fix.\n' });
+  const second = await prepareCut({ root: repo.dir, sha: next, date: '2026-12-03', when: '2026-12-03T10:00:00Z', ...fake() });
+  assert.ok(!second.folded.includes('changes/client-start.md'), 'beta.14 shipped the fragment');
+  assert.match(repo.git('show', `${second.commit}:packages/client/CHANGELOG.md`), note, 'the next cut keeps the tag\'s Unreleased notes');
+  const out = repo.commit('feat: publish the client (#6)', {
+    'packages/client/package.json': `${JSON.stringify({ name: '@parcha/agentrun-client', version: '0.1.0-beta.13' }, null, 2)}\n`,
+    'changes/client-out.md': '---\npackages: @parcha/agentrun-client\nkind: feature\n---\nThe client is published.\n',
+  });
+  const third = await prepareCut({ root: repo.dir, sha: out, date: '2026-12-04', when: '2026-12-04T10:00:00Z', ...fake() });
+  const published = repo.git('show', `${third.commit}:packages/client/CHANGELOG.md`);
+  assert.match(published, /## Unreleased\n\n## 0\.1\.0-beta\.16 \(2026-12-04\)\n[\s\S]*The client starts\.[\s\S]*The client is published\./, 'its first published section lists every note it had held');
+  assert.equal(published.match(/The client starts\./g).length, 1);
+});
+
+test('the tag\'s Unreleased section is taken when it adds lines to the commit\'s, kept when the commit\'s holds it, and refused when neither holds the other', () => {
+  const main = '# Changelog\n\n## Unreleased\n\n- Kept.\n\n## 0.1.0-beta.13 (2026-11-30)\n\n- Older.\n';
+  const tag = '# Changelog\n\n## Unreleased\n\n- Kept.\n- Held at the tag.\n\n## 0.1.0-beta.13 (2026-11-30)\n\n- Older.\n';
+  assert.equal(withReleasedSections(main, tag), tag);
+  assert.equal(withReleasedSections(main, main), main);
+  assert.equal(withReleasedSections(tag, main), tag, 'the commit\'s section already holds every line of the tag\'s');
+  const other = tag.replace('- Kept.\n', '');
+  assert.throws(() => withReleasedSections(main, other, 'packages/x/CHANGELOG.md'), /^Error: packages\/x\/CHANGELOG\.md: the release tag's Unreleased section is not this commit's with lines added/);
 });
 
 /** A fake GitHub: answers each request by its method and path, records them, and makes objects with git's own hashes. */
