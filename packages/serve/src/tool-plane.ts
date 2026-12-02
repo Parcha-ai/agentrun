@@ -71,7 +71,7 @@ const DIRECT_FETCH = "kernel" as const;
  *  provider whose keys the server holds (Browserbase, else Kernel); a browser provider's id (`browserbase`, `kernel`:
  *  BROWSER_VENDOR_IDS), that one alone; `chrome`, a Chrome on the server's own host, which no server sets up yet
  *  (browserBy). */
-export const PROVIDERS = Object.freeze({ web_search: ["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel", "off"] as const, web_fetch: ["auto", "firecrawl-keyless", DIRECT_FETCH, "parallel"] as const, browser: Object.freeze(["auto", ...browserProviderIds(), "chrome"]) });
+export const PROVIDERS = Object.freeze({ web_search: ["auto", "native", "firecrawl", "firecrawl-keyless", "exa-keyless", "parallel", "off"] as const, web_fetch: ["auto", "firecrawl", "firecrawl-keyless", DIRECT_FETCH, "parallel"] as const, browser: Object.freeze(["auto", ...browserProviderIds(), "chrome"]) });
 export type Pickable = keyof typeof PROVIDERS;
 export const PICKABLE = Object.keys(PROVIDERS) as Pickable[];
 /** The permissions `name` may be set to: ask is offered for the tools whose approved call the kernel runs itself, outside
@@ -158,8 +158,9 @@ export const sortedPin = (pin: Pin): Pin => canonicalPin(pin);
 export type ToolSettingsMap = Partial<Record<string, ToolSetting>>;
 /** What a capability resolves to on a run: the native tool, the kernel's own, keyless Firecrawl (keyless Exa behind it),
  *  keyless Exa, Parallel, or why not. */
-export type Resolution = "native" | typeof DIRECT_FETCH | "firecrawl-keyless" | "exa-keyless" | "parallel" | "browserbase" | `unavailable: ${string}`;
+export type Resolution = "native" | typeof DIRECT_FETCH | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "browserbase" | `unavailable: ${string}`;
 export const NO_PARALLEL_KEY: Resolution = "unavailable: parallel picked, no PARALLEL_API_KEY";
+export const NO_FIRECRAWL_KEY: Resolution = "unavailable: firecrawl picked, no FIRECRAWL_API_KEY";
 /** web_search with `off` picked: no search leaves the server. */
 export const SEARCH_OFF: Resolution = "unavailable: web_search is turned off in settings";
 /** A capability set to deny: no provider is asked, and the gate refuses each call, so its run still starts. */
@@ -183,6 +184,7 @@ export type ResolveInput = {
   /** The server holds PARALLEL_API_KEY; `parallelKeyFrom`, where from: its own environment, or saved on Tool keys. */
   parallelKey: boolean;
   parallelKeyFrom?: "server" | "saved";
+  firecrawlKey?: boolean;
   /** Which of the browser's providers the server holds the keys of (BROWSER_KEYS); none given, neither. */
   browserKeys?: Record<BrowserVendor, boolean>;
   /** The run has a spend cap: Codex's own search sends a request with no input bound, which a cap cannot admit. */
@@ -278,7 +280,7 @@ export const SETTINGS_NOT_READ: Resolution = "unavailable: the server's tool set
 /** A capability a claim found past a ceiling where today's resolution (planeFor) gives none in its place, as where its
  *  tool is not granted in today's tooling: it runs nothing, never the value it was kept with (claimPlane). */
 export const CEILING_LEAVES_NONE: Resolution = "unavailable: the server's tool setting keeps it from this run, with nothing it allows in its place";
-const KEYLESS: readonly string[] = ["firecrawl-keyless", "exa-keyless"];
+const KEYLESS: readonly string[] = ["firecrawl", "firecrawl-keyless", "exa-keyless"];
 /** Whether `provider`, as picked or as resolved, goes past ceiling `pick`: a keyless third party or Parallel, under any
  *  ceiling; a native search, under one that is not native search itself (`off`). */
 const pastCeiling = (pick: string, provider: string | undefined): boolean =>
@@ -321,6 +323,7 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   if (input.permission === "deny") return { resolves: DENIED, why: "set to deny: the gate refuses each call" };
   if (chosen === "off") return { resolves: SEARCH_OFF, why: "turned off in settings" };
   if (chosen === "parallel") return input.parallelKey ? { resolves: "parallel", why: `Parallel, ${picked}: ${key}` } : { resolves: NO_PARALLEL_KEY, why: `Parallel is picked, and it needs ${keyNeeded([PARALLEL_KEY_ENV])}` };
+  if (chosen === "firecrawl") return input.firecrawlKey ? { resolves: "firecrawl", why: `Firecrawl on your key, ${picked}` } : { resolves: NO_FIRECRAWL_KEY, why: `Firecrawl is picked, and it needs ${keyNeeded(["FIRECRAWL_API_KEY"])}` };
   if (capability === "web_fetch") {
     if (chosen === DIRECT_FETCH) return { resolves: DIRECT_FETCH, why: `the guarded direct fetch, ${picked}` };
     if (chosen === "firecrawl-keyless") return { resolves: "firecrawl-keyless", why: `keyless Firecrawl, ${picked}: ${FIRECRAWL_FETCH}` };
@@ -439,7 +442,7 @@ const served = (env: NodeJS.ProcessEnv) => {
   const parallelKey = PARALLEL_KEY_ENV in decisionKeysOf(env);
   const jevWhy = jevWebWhy(env, "web_search");
   const jevFetchWhy = jevWebWhy(env, "web_fetch");
-  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}) };
+  return { gateway: Boolean(env.AGENT_MODEL_BASE_URL), parallelKey, firecrawlKey: Boolean(env.FIRECRAWL_API_KEY), browserKeys: browserKeysOf(env), ...(parallelKey ? { parallelKeyFrom: savedIn(env).has(PARALLEL_KEY_ENV) ? ("saved" as const) : ("server" as const) } : {}), ...(jevWhy ? { jevWhy } : {}), ...(jevFetchWhy ? { jevFetchWhy } : {}) };
 };
 
 /** Each pickable capability on each harness under the server's `settings` and an agent's `overrides`, on `model`
@@ -521,13 +524,14 @@ export function recheckPlane(
   browserKeys: Readonly<Record<string, boolean>> = browserKeysOf(env),
 ): Plane {
   const keyed = served(env).parallelKey;
+  const firecrawlKey = served(env).firecrawlKey;
   const { jev: kept, ...resolved } = plane;
   // Jev off is read when the run is created (planeFor) and is never lifted here: `env`'s switch (a runner's own) can add
   // "off", never remove it.
   return withJevSwitch(Object.fromEntries(Object.entries(resolved).map(([name, value]) => {
     const fresh = name === "model" ? undefined : now?.fresh[name as Pickable];
     if (fresh !== undefined && (value === DENIED || (name !== "browser" && now!.permission(name as Pickable) !== "allow"))) return [name, fresh];
-    return [name, name === "browser" && isVendor(value) && !browserKeys[value] ? noBrowserKey(value) : value === "parallel" && !keyed ? NO_PARALLEL_KEY : value];
+    return [name, name === "browser" && isVendor(value) && !browserKeys[value] ? noBrowserKey(value) : value === "parallel" && !keyed ? NO_PARALLEL_KEY : value === "firecrawl" && !firecrawlKey ? NO_FIRECRAWL_KEY : value];
   })) as Plane, env, kept === "off");
 }
 
@@ -609,10 +613,10 @@ export const handsParallel = (plane: Plane): boolean => PICKABLE.some((name) => 
 
 /** What each resolution of web_search its run's Web runs (web-run.ts webOf) asks, in turn: keyless Firecrawl has keyless
  *  Exa behind it. */
-const SEARCH_CHAINS: Readonly<Record<string, readonly SearchProvider[]>> = { parallel: ["parallel"], native: ["native"], "firecrawl-keyless": ["firecrawl-keyless", "exa-keyless"], "exa-keyless": ["exa-keyless"] };
+const SEARCH_CHAINS: Readonly<Record<string, readonly SearchProvider[]>> = { parallel: ["parallel"], native: ["native"], firecrawl: ["firecrawl"], "firecrawl-keyless": ["firecrawl-keyless", "exa-keyless"], "exa-keyless": ["exa-keyless"] };
 /** What each resolution of web_fetch its run's Web runs asks, in turn: the guarded direct fetch behind any provider,
  *  and alone for the direct fetch's own. */
-const FETCH_CHAINS: Readonly<Record<string, readonly FetchProvider[]>> = { parallel: ["parallel", "direct"], "firecrawl-keyless": ["firecrawl-keyless", "direct"], [DIRECT_FETCH]: ["direct"] };
+const FETCH_CHAINS: Readonly<Record<string, readonly FetchProvider[]>> = { parallel: ["parallel", "direct"], firecrawl: ["firecrawl"], "firecrawl-keyless": ["firecrawl-keyless", "direct"], [DIRECT_FETCH]: ["direct"] };
 /** The search order a resolution of web_search names, under no --faux; none for one that runs no search. */
 export const searchChainOf = (resolved: string | undefined): readonly SearchProvider[] => (resolved !== undefined && Object.hasOwn(SEARCH_CHAINS, resolved) ? SEARCH_CHAINS[resolved]! : []);
 /** The fetch order a resolution of web_fetch names, under no --faux: the guarded direct fetch alone for any other. */

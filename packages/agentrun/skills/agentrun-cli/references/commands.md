@@ -231,6 +231,15 @@ Route: `GET /capacity`.
 
 - `--window INTEGER` (integer): The hand-back window in minutes, from 1 to 1440. Default 15.
 
+### `agentrun capabilities list-monid-endpoints`
+
+List Monid endpoints available to this server.
+
+Route: `GET /monid/endpoints`.
+
+- `--cursor STRING` (string)
+- `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
+
 ## cli-learning
 
 ### `agentrun cli-learning complete RUN_ID`

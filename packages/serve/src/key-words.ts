@@ -8,6 +8,7 @@ import { MODEL_KEYS } from "./model.js";
  *  workflow's decision provider. */
 export const TOOL_KEY_ROWS = [
   { id: "parallel", kind: "tool", label: "Parallel", fields: ["PARALLEL_API_KEY"], unlocks: ["web_fetch", "web_search", "decisions.parallel"] },
+  { id: "firecrawl", kind: "tool", label: "Firecrawl", fields: ["FIRECRAWL_API_KEY"], unlocks: ["web_fetch", "web_search"] },
   // Every monid endpoint (`monid:<provider>/<endpoint>`, a provider's wildcard too): `<source>:*` unlocks a source's tools.
   { id: "monid", kind: "tool", label: "Monid", fields: ["MONID_API_KEY"], unlocks: ["monid:*"] },
   { id: "browserbase", kind: "tool", label: "Browserbase", fields: ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"], unlocks: ["browser"] },

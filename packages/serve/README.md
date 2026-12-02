@@ -2436,19 +2436,23 @@ value; the server's own tool settings refuse it, and leaving it out runs Jev as 
 | `web_search`, `native` | Claude's own WebSearch, unavailable on OpenRouter or under a spend cap | Codex's own search, each search booked; unavailable behind a gateway, on OpenRouter or under a spend cap | one request to the run's own model provider with its hosted search (Anthropic, OpenAI direct); unavailable behind a gateway (`AGENT_MODEL_BASE_URL`) or on another provider: never a keyless search |
 | `web_search`, `off` | unavailable (`web_search is turned off in settings`): nothing is searched | the same | the same |
 | `web_search`, `firecrawl-keyless` | Firecrawl's public MCP search, keyless Exa's behind it, a host tool | the same | the same |
+| `web_search`, `firecrawl` | Firecrawl's API search on the run's `FIRECRAWL_API_KEY` | the same | the same |
 | `web_search`, `exa-keyless` | Exa's public MCP search alone, a host tool | the same | the same |
 | `web_fetch`, `auto` (the default) | Parallel's extract where the server holds a Parallel key, the guarded direct fetch behind it; else keyless Firecrawl | the same | the same |
 | `web_fetch`, `firecrawl-keyless` | Firecrawl's public MCP scrape, the guarded direct fetch behind it: Firecrawl is sent each URL | the same | the same |
+| `web_fetch`, `firecrawl` | Firecrawl's API scrape on the run's `FIRECRAWL_API_KEY` | the same | the same |
 | `web_fetch`, `kernel` | the guarded direct fetch | the same | the same |
 | either, `parallel` | Parallel's search and extract, host tools | the same | the same |
+
+With `FIRECRAWL_PROXY_BASE_URL` set, a run's `FIRECRAWL_API_KEY` can be a customer Route bearer rather than a raw Firecrawl key. The server sends only Firecrawl search and scrape to that base's `/r/<route>/op/<operation>` paths. A hosted relay can require the server's `AGENTRUN_TOKEN` in `x-agentrun-service-token`; the Credential Proxy resolves the customer's stored key. Without the proxy base, the server calls Firecrawl directly with the run's key.
 
 `GET /settings/tools` answers the server's settings, `{web_search: {provider}, web_fetch: {provider}, browser: {provider}}`, the default
 where none is set; `PUT /settings/tools` takes the same map and replaces it (a capability it leaves out takes its
 default). An agent's `definition.tool_settings` has the same shape and is over the server's, except under the server's
 `kernel` for `web_fetch`, or its `native` or `off` for `web_search`, a ceiling no agent's pick raises, and a `deny`,
 which no agent's setting reaches past. A provider is one offered
-for its capability (`auto`, `native`, `firecrawl-keyless`, `exa-keyless`, `parallel` or `off` for `web_search`; `auto`,
-`firecrawl-keyless`, `kernel` or `parallel` for `web_fetch`;
+for its capability (`auto`, `native`, `firecrawl`, `firecrawl-keyless`, `exa-keyless`, `parallel` or `off` for `web_search`; `auto`,
+`firecrawl`, `firecrawl-keyless`, `kernel` or `parallel` for `web_fetch`;
 `auto`, `browserbase`, `kernel` or `chrome` for `browser`, [below](#tools)); an
 unknown capability or provider is `422`. Any tool's settings also take a `permission`, `allow`, `ask` or `deny`, which the
 tool gate holds every call to (an ask parks the run for the owner's approval), and an MCP tool's a `pin`, the arguments

@@ -38,7 +38,7 @@ const done = (runId, endpoint, output) => ({ runId, provider: "faux", endpoint, 
  *  at PRICE, and apollo's, /people/match at $0.026 a call, /organizations/enrich at $0.01 and /news_articles/search
  *  priced per result (by usage). */
 export const LISTING = [
-  ...["/person/enrich", "/tweets", "/slow", "/wallet", "/budget", "/broken", "/late", "/missing", "/huge"].map((endpoint) => ({ provider: "faux", endpoint, price: PRICE })),
+  ...["/person/enrich", "/tweets", "/slow", "/wallet", "/budget", "/broken", "/late", "/missing", "/huge"].map((endpoint) => ({ provider: "faux", endpoint, price: PRICE, ...(endpoint === "/person/enrich" ? { providerDisplayName: "Faux data", displayName: "Enrich person", displayDescription: "Find person details", categories: ["people"] } : {}) })),
   { provider: "apollo", endpoint: "/people/match", price: { type: "PER_CALL", amount: { value: 0.026, currency: "USD" } } },
   { provider: "apollo", endpoint: "/organizations/enrich", price: { type: "PER_CALL", amount: { value: 0.01, currency: "USD" } } },
   { provider: "apollo", endpoint: "/news_articles/search", price: { type: "PER_RESULT", amount: { value: 0.001, currency: "USD" } } },
@@ -92,7 +92,7 @@ export default async function fakeMonid(url, init = {}) {
   if (!authorized) return json(401, { code: 401, message: "Missing or invalid API key" });
   if (path === "/v1/endpoints") {
     const from = Number(new URL(String(url)).searchParams.get("cursor") ?? 0);
-    const items = LISTING.slice(from, from + PAGE).map(({ provider, endpoint, price }) => ({ provider, endpoint, displayName: endpoint, price }));
+    const items = LISTING.slice(from, from + PAGE).map(({ provider, endpoint, price, ...details }) => ({ provider, endpoint, displayName: endpoint, price, ...details }));
     return json(200, { items, total: LISTING.length, ...(from + PAGE < LISTING.length ? { cursor: String(from + PAGE) } : {}) });
   }
   if (path === "/v1/inspect") {
