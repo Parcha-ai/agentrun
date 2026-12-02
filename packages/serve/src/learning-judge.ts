@@ -22,8 +22,9 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fetch as undiciFetch } from "undici";
+import { API_ONLY_ENV } from "./env-switch.js";
 import { signedRequest } from "./standard-webhooks.js";
-import { LAUNCH_HOOK_TIMEOUT_MS, type LaunchHook } from "./trigger-launch-hook.js";
+import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_TIMEOUT_MS, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import type { Settings } from "./store/index.js";
 
 /** The store.settings key of whether this server judges what its agents learn: `{ v: 1, judged, relay }`. */
@@ -64,6 +65,19 @@ export type LearningJudge = (question: LearningQuestion) => Promise<LearningVerd
 
 /** Whether this server judges (`judged`: API-only) and whether it has a hook to ask (`relay`). */
 export type LearningJudgeRow = { readonly judged: boolean; readonly relay: boolean };
+
+/** What capabilities.learning says of what this server keeps of what its agents learn (learningKeptOf). */
+export type LearningKept = { readonly kept: boolean; readonly judged_by: "host" | null; readonly not_kept?: "no_launch_hook" };
+
+/** Whether this server keeps what its agents learn, and who judges it first. On an API-only server (`apiOnly`) the launch
+ *  hook's host judges each correction and workflow draft before it is kept; with no hook (`hooked` false) nothing they
+ *  learn is kept (`not_kept: "no_launch_hook"`). Any other server keeps what passes its own checks, judged by no host. */
+export const learningKeptOf = (apiOnly: boolean, hooked: boolean): LearningKept =>
+  !apiOnly ? { kept: true, judged_by: null } : hooked ? { kept: true, judged_by: "host" } : { kept: false, judged_by: "host", not_kept: "no_launch_hook" };
+
+/** The start's warning on an API-only server with no launch hook: it keeps nothing its agents learn. */
+export const LEARNING_JUDGE_UNAVAILABLE = "learning_judge_unavailable";
+export const NO_HOOK_WORDS = `this server serves the run API only (${API_ONLY_ENV}=1) and has no launch hook (${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}), so no host judges what its agents learn and none of it is kept: set the launch hook to keep what the host lets them learn`;
 
 /** Writes whether this server judges what its agents learn: at its start, before any runner reads it. */
 export async function writeLearningJudge(settings: Pick<Settings, "put">, row: LearningJudgeRow): Promise<void> {

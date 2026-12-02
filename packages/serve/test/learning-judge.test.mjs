@@ -148,11 +148,40 @@ test("a runner beside the server asks the server's judge in its process: no ask 
   assert.equal(wrote, 0, "nothing written: the beside runner asked in-process");
 });
 
+const HOOK = { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() };
+// Each start: an API-only server with its hook, one with none, and one not API-only with a hook.
+const STARTS = [{ apiOnly: true, launchHook: HOOK }, { apiOnly: true }, { launchHook: HOOK }];
+const named = (options) => JSON.stringify({ ...options, launchHook: Boolean(options.launchHook) });
+
 test("the server writes the row at its start: an API-only server with its hook judges and relays, one with no hook judges with none, a server not API-only judges nothing", { timeout: 120_000 }, async (t) => {
-  const hook = { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() };
-  for (const [options, want] of [[{ apiOnly: true, launchHook: hook }, { v: 1, judged: true, relay: true }], [{ apiOnly: true }, { v: 1, judged: true, relay: false }], [{ launchHook: hook }, { v: 1, judged: false, relay: true }]]) {
+  const rows = [{ v: 1, judged: true, relay: true }, { v: 1, judged: true, relay: false }, { v: 1, judged: false, relay: true }];
+  for (const [i, options] of STARTS.entries()) {
     const { store, stop } = await serve(t, { runner: false, ...options });
-    assert.deepEqual(await store.settings.get(LEARNING_JUDGE_KEY), want, JSON.stringify(options));
+    assert.deepEqual(await store.settings.get(LEARNING_JUDGE_KEY), rows[i], named(options));
+    await stop();
+  }
+});
+
+test("an API-only server with no launch hook says once at its start that it keeps nothing its agents learn, with the reason and what to set; one with its hook, and one not API-only, say nothing", { timeout: 120_000 }, async (t) => {
+  for (const [i, options] of STARTS.entries()) {
+    const lines = [];
+    const { stop } = await serve(t, { runner: false, log: (line) => lines.push(line), ...options });
+    const said = lines.filter((line) => line.includes("event=learning_judge_unavailable"));
+    assert.equal(said.length, i === 1 ? 1 : 0, `${named(options)}: ${lines.join("\n")}`);
+    if (i === 1) {
+      assert.match(said[0], / reason=no_launch_hook /);
+      for (const name of ["AGENTRUN_API_ONLY=1", "AGENTRUN_LAUNCH_HOOK_URL", "AGENTRUN_LAUNCH_HOOK_SECRET"]) assert.ok(said[0].includes(name), said[0]);
+    }
+    await stop();
+  }
+});
+
+test("capabilities' learning says whether what agents learn is kept and who judges it: not kept on an API-only server with no hook (no_launch_hook), kept and judged by the host with one, kept with no host judge on a server not API-only", { timeout: 120_000 }, async (t) => {
+  const kept = [{ kept: true, judged_by: "host" }, { kept: false, judged_by: "host", not_kept: "no_launch_hook" }, { kept: true, judged_by: null }];
+  for (const [i, options] of STARTS.entries()) {
+    const { api, stop } = await serve(t, { runner: false, ...options });
+    const { pending, approve, approve_needs, ...rest } = (await api("GET", "/capabilities")).body.learning;
+    assert.deepEqual([{ pending, approve, approve_needs }, rest], [{ pending: true, approve: false, approve_needs: "password" }, kept[i]], named(options));
     await stop();
   }
 });

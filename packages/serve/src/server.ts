@@ -239,7 +239,7 @@ import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, DEFAULT_BROWSER_VENDOR, 
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
-import { besideLearningJudge, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
+import { besideLearningJudge, LEARNING_JUDGE_UNAVAILABLE, learningKeptOf, NO_HOOK_WORDS, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadedFile, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
 import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "./run-files.js";
@@ -1852,6 +1852,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // launch hook; with no hook, it keeps nothing it can't judge. Runners read the row at each learning end, and ask the
   // server: one beside it in this process, one apart through the store, which the relay answers.
   await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined });
+  // Said once at the start of an API-only server with no hook, which keeps nothing its agents learn; capabilities.learning
+  // says it too (kept: false), for the console.
+  if (options.apiOnly && !options.launchHook) {
+    const fields = { reason: "no_launch_hook", line: NO_HOOK_WORDS };
+    log ? log(logLine(LEARNING_JUDGE_UNAVAILABLE, fields)) : void process.stderr.write(`agentrun-serve: ${logLine(LEARNING_JUDGE_UNAVAILABLE, fields)}\n`);
+  }
   let learningJudgeStop: (() => Promise<void>) | undefined;
   if (options.apiOnly && options.launchHook) {
     const unbeside = besideLearningJudge(data, options.launchHook);
@@ -5837,7 +5843,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // tools[].held: the server's keyless holds on each web tool now (web-run.ts withHeld), never cached.
       // features.api_keys.routes: false on an API-only server, which serves none of the keys' routes and reads no key.
       // features.computers for a request in a workspace counts no paired computer's kind: none is its to use.
-      return send(res, 200, { ...answer, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
+      // learning.kept and judged_by: whether what agents learn here is kept, and whether the launch hook's host judges it
+      // first (learning-judge.ts learningKeptOf).
+      return send(res, 200, { ...answer, learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
     }
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'

@@ -4580,6 +4580,12 @@ The secret stays the server's: a runner beside the server asks it in its process
 the store (`learning_ask:<event_id>`), which the server sends and answers within the same 10 s. A server that is not
 API-only asks nothing.
 
+An API-only server with no hook says so twice: one `learning_judge_unavailable` line at its start, with
+`reason=no_launch_hook` and the two variables to set, and `GET /capabilities`' `learning` with `kept: false`,
+`judged_by: "host"` and `not_kept: "no_launch_hook"`, so a console can say nothing is learned instead of showing an
+empty learning tab. With the hook set it answers `kept: true, judged_by: "host"`; a server that is not API-only answers
+`kept: true, judged_by: null`. An older server sends none of the three.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:
