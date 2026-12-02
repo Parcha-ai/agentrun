@@ -1,5 +1,5 @@
-// web_search's default, `auto`, is agentrun's own search on every harness: Parallel on the server's key, else keyless
-// Firecrawl (keyless Exa behind it). A harness's own search (Claude's WebSearch, Codex's live search) and pi's request to
+// web_search's default, `auto`, is agentrun's own search on every harness: Firecrawl on the server's Firecrawl key, then
+// Parallel on its Parallel key, else keyless Firecrawl (keyless Exa behind it). A harness's own search (Claude's WebSearch, Codex's live search) and pi's request to
 // its model provider's hosted search run only where `native` is picked, the agent's own setting or the server's.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -11,7 +11,7 @@ import { builtinFacts, resolveOnBuiltin } from "./gate-support.mjs";
 
 const base = { gateway: false, parallelKey: false };
 const KEYLESS = "Firecrawl's free keyless search, no key, keyless Exa behind it";
-const KEY = "your Parallel key (server)";
+const KEY = "your Parallel key (server), keyless Firecrawl and keyless Exa behind it";
 /** The harnesses and models that have a search of their own on a direct key: codex's, and pi's on Anthropic and OpenAI. */
 const OWN = [
   { name: "codex", input: { harness: "codex" }, own: "Codex's own search" },
@@ -33,9 +33,9 @@ test("auto resolves web_search to agentrun's own search on codex and on pi with 
   const direct = { AGENT_MODEL: "anthropic/claude-sonnet-5-5" };
   assert.deepEqual(planeFor(direct, { tools: ["web_search"] }, {}), { web_search: "firecrawl-keyless" }, "a pi run on Anthropic, auto: agentrun's keyless Firecrawl, not Anthropic's hosted search");
   assert.deepEqual(planeFor(direct, { tools: ["web_search"], model: "openai/gpt-6.1-sol" }, {}), { web_search: "firecrawl-keyless" }, "a pi run on OpenAI, auto: agentrun's keyless Firecrawl, not OpenAI's hosted search");
-  assert.deepEqual(planeFor({ ...direct, PARALLEL_API_KEY: "not-a-secret" }, { tools: ["web_search"] }, {}), { web_search: "parallel" }, "a pi run on Anthropic, auto, the server's Parallel key: Parallel");
+  assert.deepEqual(planeFor({ ...direct, PARALLEL_API_KEY: "not-a-secret" }, { tools: ["web_search"] }, {}), { web_search: "parallel", auto: ["web_search"] }, "a pi run on Anthropic, auto, the server's Parallel key: Parallel, the chain behind it");
   assert.deepEqual(planeFor({ OPENAI_API_KEY: "not-a-secret" }, { harness: "codex", tools: ["web_search"] }, {}), { web_search: "firecrawl-keyless" }, "a codex run on OpenAI's key, auto: agentrun's keyless Firecrawl, not Codex's own search");
-  assert.deepEqual(planeFor({ OPENAI_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" }, { harness: "codex", tools: ["web_search"] }, {}), { web_search: "parallel" }, "a codex run on OpenAI's key, auto, the server's Parallel key: Parallel");
+  assert.deepEqual(planeFor({ OPENAI_API_KEY: "not-a-secret", PARALLEL_API_KEY: "not-a-secret" }, { harness: "codex", tools: ["web_search"] }, {}), { web_search: "parallel", auto: ["web_search"] }, "a codex run on OpenAI's key, auto, the server's Parallel key: Parallel, the chain behind it");
 });
 
 test("under auto Codex's own search stays off and agentrun's web_search is offered on codex", () => {
