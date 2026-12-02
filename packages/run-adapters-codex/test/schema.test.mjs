@@ -417,3 +417,45 @@ test('the walk itself ends on a cyclic object, without the shared check in front
   assert.equal(out.description, true);
   assert.equal(out.stripped, 'object');
 });
+
+test('a oneOf with a branch the model\'s copy widens is offered as anyOf, so a value only one branch took is still taken', async () => {
+  const { toolArgumentsCheck } = await import('@parcha/agentrun-kernel');
+  const takes = (schema, value) => toolArgumentsCheck(schema)(value).length === 0;
+  const cases = {
+    'a lowered not': [P({ oneOf: [{ type: 'string', not: { const: 'root' } }, { const: 'root' }] }), 'root'],
+    'a bound Codex strips': [P({ oneOf: [{ type: 'string', maxLength: 3 }, { type: 'string', minLength: 4 }] }), 'abcd'],
+    'a $ref that may reach a widened schema': [{ type: 'object', $defs: { short: { type: 'string', maxLength: 3 } }, properties: { p: { oneOf: [{ $ref: '#/$defs/short' }, { type: 'string', minLength: 4 }] } } }, 'abcd'],
+  };
+  for (const [name, [schema, value]] of Object.entries(cases)) {
+    assert.ok(takes(schema, { p: value }), `${name}: the original takes it`);
+    const { schema: offered, lines } = lowerForCodex(schema);
+    assert.equal(offered.properties.p.oneOf, undefined, name);
+    assert.equal(offered.properties.p.anyOf.length, 2, name);
+    // What Codex forwards of the offered copy (it strips the bounds) still takes the value.
+    assert.ok(takes(stripDescribed(offered), { p: value }), `${name}: the copy Codex forwards takes it`);
+    assert.ok(lines.some((line) => line.startsWith('p: ') && line.includes('exactly one of the alternatives must match')), `${name}: ${lines.join(' | ')}`);
+    assert.deepEqual(codexSchemaProblems('t', schema), [], name);
+  }
+  // Branches nothing widens are left a oneOf, as Codex forwards it (measured).
+  const plain = P({ oneOf: [{ type: 'string' }, { type: 'number' }] });
+  assert.deepEqual(lowerForCodex(plain).schema, plain);
+  // A node with an anyOf of its own keeps it, and the oneOf's branches go under allOf.
+  const both = lowerForCodex(P({ anyOf: [{ type: 'string' }, { type: 'number' }], oneOf: [{ type: 'string', not: { const: 'x' } }, { const: 'x' }] })).schema.properties.p;
+  assert.deepEqual(both.anyOf, [{ type: 'string' }, { type: 'number' }]);
+  assert.equal(both.allOf.length, 1);
+  assert.equal(both.allOf[0].anyOf.length, 2);
+});
+
+test('a lowered keyword that marks what it matches as evaluated is refused beside a restrictive unevaluatedProperties or unevaluatedItems', () => {
+  // The unevaluatedProperties sits above the patternProperties (a member of its allOf), whose matches it counts.
+  const props = { type: 'object', allOf: [{ patternProperties: { '^x-': { type: 'string' } } }], properties: { a: { type: 'string' } }, unevaluatedProperties: false };
+  assert.deepEqual(codexSchemaProblems('t', P(props)), ['t: /properties/p/allOf/0/patternProperties: patternProperties beside unevaluatedProperties or unevaluatedItems is not supported by Codex 0.164.0 (it drops or retypes it)']);
+  const items = { type: 'array', contains: { type: 'string' }, unevaluatedItems: { type: 'number' } };
+  assert.deepEqual(codexSchemaProblems('t', P(items)), ['t: /properties/p/contains: contains beside unevaluatedProperties or unevaluatedItems is not supported by Codex 0.164.0 (it drops or retypes it)']);
+  const conditional = { type: 'object', unevaluatedProperties: false, properties: { kind: { type: 'string' } }, if: { properties: { kind: { const: 'a' } } }, then: { properties: { a: { type: 'string' } } } };
+  assert.deepEqual(codexSchemaProblems('t', conditional), ['t: /if: if beside unevaluatedProperties or unevaluatedItems is not supported by Codex 0.164.0 (it drops or retypes it)']);
+  // A keyword that marks nothing evaluated (propertyNames, not, dependentRequired) is still lowered beside one.
+  assert.deepEqual(codexSchemaProblems('t', P({ type: 'object', propertyNames: { maxLength: 3 }, unevaluatedProperties: false })), []);
+  // unevaluatedProperties true takes any property: nothing is refused.
+  assert.deepEqual(codexSchemaProblems('t', P({ ...props, unevaluatedProperties: true })), []);
+});

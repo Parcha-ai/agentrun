@@ -200,9 +200,10 @@ function copyOf(value: unknown): unknown {
  *  shape whose drop only widens it (a subschema under one is gone with it), with a scalar enum or const typed; `schema`
  *  itself is never changed. `lines`: one per position of the copy that has a lowered or a stripped keyword, sorted by
  *  JSON pointer, `<path>: <type>, <words>`. The host checks each call against the original. */
-export function lowerForCodex(schema: unknown): { schema: unknown; lines: string[] } {
+export function lowerForCodex(schema: unknown): { schema: unknown; lines: string[]; annotating: string[] } {
   const copy = copyOf(schema);
   const lowered = new Map<object, string[]>();
+  const annotating: string[] = [];
   if (isObject(copy)) {
     // Each position lowered before its children are read, so a subschema under a lowered keyword is never walked.
     const stack: Position[] = [{ pointer: "", path: "", node: copy, inAllOf: false }];
@@ -210,13 +211,39 @@ export function lowerForCodex(schema: unknown): { schema: unknown; lines: string
     for (let here = stack.pop(); here; here = stack.pop()) {
       if (seen.has(here.node)) continue;
       seen.add(here.node);
+      const had = ANNOTATING.filter((key) => here!.node[key] !== undefined);
       const words = lowerNode(here.node);
       if (words.length) lowered.set(here.node, words);
+      for (const key of had) if (here.node[key] === undefined) annotating.push(`${here.pointer}/${key}`);
       const below = childrenOf(here);
       for (let i = below.length - 1; i >= 0; i -= 1) stack.push(below[i]!);
     }
+    anyOfWhereWidened(copy, lowered);
   }
-  return { schema: copy, lines: linesOf(copy, lowered) };
+  return { schema: copy, lines: linesOf(copy, lowered), annotating };
+}
+
+/** The keywords whose subschemas mark the properties or items they match as evaluated: lowered, those are no longer
+ *  evaluated, and an `unevaluatedProperties` or `unevaluatedItems` that is false or a schema would refuse or retype them. */
+const ANNOTATING = ["patternProperties", "contains", "if"] as const;
+
+/** The keywords Codex strips that check a value (the rest of DESCRIBED only annotate it). */
+const CHECKING = ["minLength", "maxLength", "maxItems", "minProperties", "maxProperties", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "pattern", "format", "uniqueItems"] as const;
+
+/** Each `oneOf` of `copy` with a branch that is wider in the model's copy than in the original (a lowered keyword, one
+ *  Codex strips that checks a value, or a `$ref` that may reach either) becomes `anyOf`, in place: widened, two branches
+ *  may both match a value only one matched before, which `oneOf` would refuse. `anyOf` takes every value `oneOf` took. Its
+ *  words say exactly one must match; the host checks that against the original. */
+function anyOfWhereWidened(copy: Record<string, unknown>, lowered: Map<object, string[]>): void {
+  const widened = (branch: unknown) => positions(branch).some(({ node }) => lowered.has(node) || typeof node.$ref === "string" || CHECKING.some((key) => node[key] !== undefined));
+  for (const { node } of positions(copy).reverse()) {
+    if (!Array.isArray(node.oneOf) || !node.oneOf.some(widened)) continue;
+    const branches = node.oneOf;
+    delete node.oneOf;
+    if (node.anyOf === undefined) node.anyOf = branches;
+    else node.allOf = [...(Array.isArray(node.allOf) ? node.allOf : []), { anyOf: branches }];
+    lowered.set(node, [...(lowered.get(node) ?? []), "exactly one of the alternatives must match"]);
+  }
 }
 
 /** The shapes of `schema` Codex would drop, narrow or retype once the adapter has lowered it (lowerForCodex), as one refusal
@@ -225,7 +252,13 @@ export function lowerForCodex(schema: unknown): { schema: unknown; lines: string
 export function codexSchemaProblems(tool: string, schema: unknown): string[] {
   const problems: string[] = [];
   const refuse = (pointer: string, keyword: string) => problems.push(`${tool}: ${pointer || "/"}: ${keyword} is not supported by Codex 0.164.0 (it drops or retypes it)`);
-  for (const { pointer, node } of positions(lowerForCodex(schema).schema)) {
+  const { schema: lowered, annotating } = lowerForCodex(schema);
+  // A lowered keyword that marks what it matches as evaluated, beside an `unevaluatedProperties` or `unevaluatedItems`
+  // anywhere in the schema that is false or a schema: dropped, it would leave that keyword refusing or retyping values the
+  // original takes.
+  const unevaluated = positions(schema).some(({ node }) => ["unevaluatedProperties", "unevaluatedItems"].some((key) => node[key] !== undefined && !allowsAny(node[key])));
+  if (unevaluated) for (const at of annotating) refuse(at, `${at.slice(at.lastIndexOf("/") + 1)} beside unevaluatedProperties or unevaluatedItems`);
+  for (const { pointer, node } of positions(lowered)) {
     // Codex drops the whole tool for a tuple `items`, and retypes `prefixItems` and a boolean `items`.
     if (Array.isArray(node.items)) refuse(`${pointer}/items`, "items (an array)");
     if (node.prefixItems !== undefined) refuse(`${pointer}/prefixItems`, "prefixItems");
