@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { getJson } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
+import { npmSpawnSync } from './npm-command.mjs';
 
 /** The artifact name for the archives of a cut whose tree is `tree`. */
 export const artifactName = tree => `release-archives-${tree}`;
@@ -70,7 +71,10 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 function npmPack(directory) {
   const temporary = mkdtempSync(join(tmpdir(), 'agentrun-prebuilt-'));
   try {
-    const [packed] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], { cwd: directory, encoding: 'utf8' }));
+    const packing = npmSpawnSync(['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], { cwd: directory, encoding: 'utf8' });
+    if (packing.error) throw packing.error;
+    if (packing.status !== 0) throw new Error(`npm pack in ${directory} exited with ${packing.status}: ${packing.stderr.trim()}`);
+    const [packed] = JSON.parse(packing.stdout);
     return readFileSync(join(temporary, packed.filename));
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 }
