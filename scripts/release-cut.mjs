@@ -433,27 +433,33 @@ export const UNFINISHED_RUN_STATUSES = ['requested', 'queued', 'pending', 'waiti
  * pending cancels the pending one. beta.86 was tagged and dispatched while beta.85 published; beta.87's dispatch cancelled its pending
  * run, and a tag that is never moved or deleted named a version npm never got. So the cut creates its tag only once no release run
  * is unfinished: its own run is then the only one in the group. Cut runs go one at a time (release-cut's concurrency), and a newer push
- * replaces a cut run still waiting to start, whose fragments its cut carries. Reads the runs in each unfinished status every 30
- * seconds; a read that fails, or a body that is not a list of runs, counts as unfinished. Throws, having created nothing, once `budgetMs` passes. Returns the milliseconds it waited.
+ * replaces a cut run still waiting to start, whose fragments its cut carries. Every 30 seconds it reads the 20 newest runs and the runs
+ * in each unfinished status, and any run either read shows unfinished holds the cut. GitHub's status filter is not the run's status:
+ * beta.90's run, in progress between its jobs, was in no unfinished status's list, and beta.91 was tagged and dispatched behind it.
+ * The filter finds an old release re-run; the newest runs carry their own status. A read that fails, or a body that is not a list of
+ * runs, counts as unfinished. Throws, having created nothing, once `budgetMs` passes. Returns the milliseconds it waited.
  */
 export async function waitForRelease({ repository, token, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = RELEASE_WAIT_MS, log = console.log }) {
   const start = now();
   const headers = { accept: 'application/vnd.github+json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
-  // One read per unfinished status: GitHub filters on a run's status now, so an old release re-run is found however many runs are newer.
+  // The newest runs, each with its own status; and one read per unfinished status, which finds an old release re-run however many runs
+  // are newer. Neither alone: the status filter missed beta.90's run between its jobs.
   const read = async status => {
+    const label = status ?? 'newest';
     try {
-      const response = await fetchImpl(`https://api.github.com/repos/${repository}/actions/workflows/release.yml/runs?status=${status}&per_page=100`, { headers, signal: AbortSignal.timeout(30_000) });
-      if (!response.ok) return { failed: `${status}: ${response.status}` };
+      const query = status ? `status=${status}&per_page=100` : 'per_page=20';
+      const response = await fetchImpl(`https://api.github.com/repos/${repository}/actions/workflows/release.yml/runs?${query}`, { headers, signal: AbortSignal.timeout(30_000) });
+      if (!response.ok) return { failed: `${label}: ${response.status}` };
       const runs = (await response.json())?.workflow_runs;
-      return Array.isArray(runs) ? { runs } : { failed: `${status}: no list of runs` };
+      return Array.isArray(runs) ? { runs } : { failed: `${label}: no list of runs` };
     } catch (error) {
-      return { failed: `${status}: ${error.name}` };
+      return { failed: `${label}: ${error.name}` };
     }
   };
   for (;;) {
-    const reads = await Promise.all(UNFINISHED_RUN_STATUSES.map(read));
+    const reads = await Promise.all([undefined, ...UNFINISHED_RUN_STATUSES].map(read));
     const failed = reads.filter(each => each.failed).map(each => each.failed);
-    const busy = reads.flatMap(each => each.runs ?? []).filter(run => run?.status !== 'completed');
+    const busy = [...new Map(reads.flatMap(each => each.runs ?? []).filter(run => run?.status !== 'completed').map(run => [run.id, run])).values()];
     if (!failed.length && !busy.length) return now() - start;
     const why = [...busy.map(run => `${run.head_branch} (run ${run.id}, ${run.status})`), ...(failed.length ? [`the runs could not be read (${failed.join(', ')})`] : [])].join(', ');
     if (now() - start >= budgetMs) throw new Error(`a release is still unfinished after ${Math.round(budgetMs / 60_000)} minutes: ${why}. Nothing was created; the next push's cut carries this commit's fragments, or dispatch Cut a release once it ends`);
