@@ -644,7 +644,7 @@ export type RunError = {
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -1232,6 +1232,7 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    allowances: boolean;
   };
   learning_model: {
     location: "server" | "native";
@@ -1474,6 +1475,7 @@ export type Features = {
     header: "AgentRun-Workspace";
     enforced: boolean;
     required_for_tokens: boolean;
+    echoed: boolean;
     routes: Array<string>;
   };
   api_keys?: {
@@ -5593,6 +5595,7 @@ export type GetRunUsageResponse = {
     model: string | null;
     provider: string | null;
     charged_by: string | null;
+    charged_by_fallback?: true;
     quantity: number | null;
     unit: "token" | "call" | "second" | "vcpu_second" | "gib_second" | "gpu_second" | "gb_month";
     basis: "reported" | "estimate" | "unpriced";
@@ -5658,6 +5661,8 @@ export type GetRunUsageResponse = {
   credits_charged?: number;
   credits_held?: number;
   charge_state?: "held" | "settled" | "released" | null;
+  purged?: true;
+  purged_at?: string;
 };
 
 /** Complete a backend SDK task (POST /sdk-runs/{run_id}/complete). */

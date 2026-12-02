@@ -16,7 +16,6 @@ import { keyShaped } from "../dist/secret-cut.js";
 import { BOX_IDS } from "../dist/place-offers.js";
 import { providerOptions } from "../dist/computer-keys.js";
 import { computerProviderMakers } from "../dist/workspace/computer-providers.js";
-import { TOOL_FIELDS } from "../dist/tool-keys.js";
 import { toolKeysOverStore } from "../dist/tool-keys-store.js";
 import { ARCHIL_API_KEY_ENV } from "../dist/workspace/archil-key.js";
 import { PROVIDERS as COMPUTER_PROVIDERS } from "@parcha/agentrun-computer";
@@ -24,7 +23,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { STORE_FILE } from "../dist/store/sqlite/store.js";
 import { processAlive } from "@parcha/agentrun-kernel/host";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { agent, answerFlow, client, FAUX, flowAgent, follow, LAUNCH_HOOK_URL, launchHookCanary, linkHarnesses, printed, responsesEndpoint, runDir, scratch } from "./support.mjs";
+import { agent, answerFlow, client, FAUX, flowAgent, follow, LAUNCH_HOOK_URL, launchHookCanary, linkHarnesses, relaySigningCanary, printed, responsesEndpoint, runDir, scratch } from "./support.mjs";
 import { client as pgClient, PG_URL, postgresOnly } from "./store-target.mjs";
 import { CANARY as JEV_CANARY } from "./fixtures/faux-jev.mjs";
 import { CANARY as PARALLEL_CANARY } from "./fixtures/faux-parallel.mjs";
@@ -47,9 +46,9 @@ const CONFINED = existsSync("/usr/bin/setpriv");
 /** Every box's keys, read from the descriptors of the providers that are boxes (place-offers.ts BOX_IDS): each key its
  *  descriptor declares that is named like a key (not DAYTONA_API_URL or FLY_APP), which only its computer provider reads. */
 const BOX_KEYS = BOX_IDS.flatMap((id) => COMPUTER_PROVIDERS.find((entry) => entry.id === id).keys.map((key) => key.name)).filter(keyShaped);
-/** The server's own: its tokens (the token and the token list), the seal key its tool keys are kept under, and the boxes'
- *  keys. */
-const SERVER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", ...BOX_KEYS];
+/** The server's own: its tokens (the token and the token list), the seal key its tool keys are kept under, the key it
+ *  signs its proofs to its runners with, and the boxes' keys. */
+const SERVER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", "AGENTRUN_SEAL_KEY", "AGENTRUN_STORE_URL", "AGENTRUN_RELAY_SIGNING_KEY", ...BOX_KEYS];
 /** Every secret serve and a run's process read: each must be on the launcher's list. */
 /** The decision keys: held by the server like the rest, and handed to a workflow run's process only on its decision
  *  descriptor, for its decision provider (decisions.ts), never with the run's secrets. */
@@ -161,8 +160,9 @@ function canaries() {
   const canary = `nak-${process.pid}-${Date.now().toString(36)}`;
   // The seal key's must be a key the server takes (43 base64url characters: it never starts on a bad one), and is still a
   // canary: the canary is base64url, padded to a key's length. The launch hook's is a whsec_ one holding its canary.
+  // The relay signing key's is an Ed25519 PEM led by its canary.
   const sealKey = (value) => (assert.ok(value.length <= 43, value), value.padEnd(43, "k"));
-  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
+  return { canary, secrets: Object.fromEntries([...new Set([...READ, ...SECRET_NAMES])].map((name, i) => [name, name === "AGENTRUN_TOKEN" ? `${canary}-${name}` : name === "AGENTRUN_TOKENS" ? `rotation:${canary}-${name}` : name === "AGENTRUN_SEAL_KEY" ? sealKey(`${canary}-${i}`) : name === "AGENTRUN_LAUNCH_HOOK_SECRET" ? launchHookCanary(`${canary}-${i}`) : name === "AGENTRUN_RELAY_SIGNING_KEY" ? relaySigningCanary(`${canary}-${i}`) : `${canary}-${i}`])) };
 }
 
 /** The server, started by its launcher in a session of its own, with `env` (its secrets among it) in its environment.
@@ -292,14 +292,15 @@ test("the boxes' keys read from the descriptors hold Daytona's and both of Modal
 
 // A key the launcher does not name stays in the server's environment, where any process of its user reads it and any
 // child spawned with process.env inherits it: every account key serve reads is on the list, and only the server's and the
-// runner's own code reads one, so no run is handed one but a key a run's `browser` tool takes (Browserbase's, Kernel's).
-test("every computer provider's key and Archil's account key is on the launcher's list, and no run is handed one but a browser tool's", async (t) => {
+// runner's own code reads one, so no run is handed one: a browser vendor's (Browserbase's, Kernel's) neither, since the
+// runner opens the run's browser on it (runner/plane-browser.ts).
+test("every computer provider's key and Archil's account key is on the launcher's list, and no run is handed one, a browser vendor's included", async (t) => {
   const { RUN_SECRETS } = await import("../dist/run-secrets.js");
   for (const name of ACCOUNT_KEYS) assert.ok(SECRET_NAMES.includes(name), `${name} is on the launcher's list of secrets`);
-  const serverOnly = ACCOUNT_KEYS.filter((one) => !TOOL_FIELDS.includes(one));
+  const serverOnly = ACCOUNT_KEYS;
   for (const name of serverOnly) assert.ok(!RUN_SECRETS.includes(name), `${name} is the server's own: no run is handed it`);
   // A run's environment as its claim builds it, with every account key both saved in the store and in the runner's own
-  // environment, for a run that binds the browser tool: it gets the browser tool's keys and no other account key.
+  // environment, for a run that binds the browser tool: it gets no account key, the browser vendor's included.
   const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
   const { putSealedKey } = await import("../dist/server-keys.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "account-keys-"));
@@ -312,7 +313,6 @@ test("every computer provider's key and Archil's account key is on the launcher'
   const valueOf = (name) => `not-a-secret-${name.toLowerCase()}`;
   for (const name of ACCOUNT_KEYS) await putSealedKey(store, sealKey, name, valueOf(name));
   const env = await claimSecrets({ store, sealKey, env: Object.fromEntries(ACCOUNT_KEYS.map((name) => [name, valueOf(name)])) }, { kind: "agentic", body: { tools: ["browser"] } }, {});
-  assert.equal(env.BROWSERBASE_API_KEY, valueOf("BROWSERBASE_API_KEY"), "a browser run gets the browser tool's key");
   for (const name of serverOnly) {
     assert.equal(env[name], undefined, `a run's environment has no ${name}`);
     assert.ok(!Object.values(env).includes(valueOf(name)), `no value in a run's environment is ${name}'s`);
@@ -526,7 +526,7 @@ test("under its launcher behind a gateway, with OpenAI's key saved in Settings a
   const { body: started } = await api("POST", "/agents/on-default/runs", { input: { content: "What is six times seven?" } });
   const { last } = await follow(api, started.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed", JSON.stringify((await api("GET", `/runs/${started.run_id}`)).body.error));
-  assert.ok(endpoint.models.length > 0 && endpoint.models.every((model) => model === "openai/gpt-6.1-sol"), `the gateway is asked for the key's default: ${endpoint.models}`);
+  assert.ok(endpoint.models.length > 0 && endpoint.models.every((model) => model === "openai/gpt-6.1-terra"), `the gateway is asked for the key's default: ${endpoint.models}`);
   assert.ok(endpoint.authorizations.every((sent) => sent === `Bearer ${canary}-gateway`), "on the gateway's key");
   assert.ok(!JSON.stringify(endpoint.bodies).includes(`${canary}-openai`), "OpenAI's key is in no request");
 });
@@ -539,7 +539,9 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   const agentic = (tools) => revision("agentic", { instructions: "Answer.", tools });
   const workflow = (flow, tools = []) => revision("workflow", { workflow: flow, tools });
   const without = (...names) => RUN_SECRETS.filter((name) => !names.includes(name) && !MODEL_KEYS.includes(name) && !OWN_KEYS.includes(name));
-  for (const name of [...TOOL_KEYS, ...MODEL_KEYS]) assert.ok(RUN_SECRETS.includes(name), `${name} is among a run's secrets`);
+  for (const name of [...TOOL_KEYS, ...MODEL_KEYS].filter((one) => !BROWSER.includes(one))) assert.ok(RUN_SECRETS.includes(name), `${name} is among a run's secrets`);
+  // A browser vendor's keys are its runner's alone (runner/plane-browser.ts): never a run's, whatever its tools.
+  for (const name of BROWSER) assert.ok(!RUN_SECRETS.includes(name), `${name} is no run's secret`);
 
   // A monid endpoint, or a provider's every endpoint, is unlocked by monid's key (its row's monid:*).
   assert.deepEqual(await secretsOf(agentic(["monid:faux/person/enrich"])), without(...BROWSER));

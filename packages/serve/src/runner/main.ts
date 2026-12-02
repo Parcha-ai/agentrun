@@ -42,7 +42,7 @@ import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 import { FAUX_BROWSER_ENV } from "../tools.js";
 import { claimViewOpener } from "../computer-live.js";
-import { LOOPBACK as LIVE_LOOPBACK, runnerLiveOf } from "../live-reach.js";
+import { LOOPBACK as LIVE_LOOPBACK, RELAY_SIGNING_KEY_ENV, runnerLiveOf } from "../live-reach.js";
 import { LOOPBACK } from "../mcp-oauth.js";
 import { serverOwn } from "../mcp-private-hosts.js";
 import { MCP_ALLOW_LOOPBACK_ENV } from "../mcp-servers-store.js";
@@ -68,9 +68,20 @@ import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspac
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
-import { checkLines, checkRunnerEnv, type CheckRow } from "./runner-check.js";
+import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
+import type { ServesOthersFacts } from "../serves-others.js";
+import { listedHarnesses } from "../harness-allow.js";
+
+/** The role a supervisor starts this process in: `runner` for its runners (serves-others.ts). */
+const SUPERVISOR_ROLE_ENV = "AGENTRUN_SUPERVISOR_ROLE";
+
+/** Whom a runner in its own process counts its server as serving (serves-others.ts), for the harnesses its claims take
+ *  (harness-allow.ts) and claude-agent's Skill arguments (claude-skill-args.ts): `env`'s own words (API-only, a public
+ *  URL), and its position: apart from the server, with no answer from it, the store URL it holds (this process's secret)
+ *  and its supervisor role. Told nothing of whom its server serves, it counts as serving others whatever `env` says. */
+export const runnerFacts = (env: NodeJS.ProcessEnv): ServesOthersFacts => ({ env, storeUrl: secret(STORE_URL_ENV), supervisorRole: env[SUPERVISOR_ROLE_ENV], runner: { placement: "separate" } });
 
 export { RUNNER_RENEW_EVERY_MS } from "./runner.js";
 
@@ -165,7 +176,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
  *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
  *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
  *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_");
+const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name
@@ -235,7 +246,12 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
     ...(loopback ? { mcpLoopback: true, mcpOwn: loopback.own, mcpOwnOf: () => serverOwn(store) } : {}),
+    // Whom its server serves (runnerFacts), for the harnesses its claims take and claude-agent's skills: told nothing of
+    // whom its server serves, it counts as serving others whatever its environment says.
+    serverFacts: () => runnerFacts(env),
   };
+  // A list of the harnesses it offers that names none refuses the runner's start, as it refuses its server's.
+  listedHarnesses(env);
   // `isolation`: each run a process of its own (run-child-host.ts), as the runner subcommand runs them; none, in this one
   // (a test's runner).
   const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : createDispatchLoop({ launchOf: reseededLaunchOf({ store, data: deps.data, shown: runnerShown(deps), log: deps.log, waitMs: roundWaitMsOf(deps.env) }), resolve: resolveRunnerLoop(deps) });

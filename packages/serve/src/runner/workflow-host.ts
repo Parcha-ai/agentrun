@@ -15,6 +15,7 @@ import { type WorkflowTaskHost } from "../workflow/task.js";
 import { decisionRecovery } from "../workflow/decision-recovery.js";
 import { nodeRunner } from "../workflow/node-runner.js";
 import { taskScope } from "../workflow/node.js";
+import { CodeNodesOff } from "./code-nodes-off.js";
 import { judgeFromProviders } from "@parcha/agentrun-dsl";
 import { withRecovery, workspaceFiles } from "@parcha/agentrun-dsl/recovery";
 
@@ -92,6 +93,13 @@ export interface WorkflowHostDeps {
   readonly loadImage?: unknown;
   /** The run's work folder (the DSL's file reads are rooted here: workspaceFiles). */
   readonly workRoot: string;
+  /** This runner runs workflows' `code` nodes (CODE_NODES_ENV set to 1, `--allow-code-nodes`): the DSL compiles and runs
+   *  each in this process. Absent or false, a code node fails at its step with CodeNodesOff, and the interpreter's own
+   *  checks never compile or call one (runCode present: validateWorkflow runs with executeCode false). */
+  readonly codeNodes?: boolean;
+  /** Told of each code node refused with code nodes off, before its step fails: the loop ends the run in its words
+   *  (code_nodes_off), not only "failed at <step>". */
+  readonly onCodeNodesOff?: (error: CodeNodesOff) => void;
   /** A workflow effect's admission made durable before it is dispatched (the loop's flush over A's journal). */
   readonly flush: () => Promise<void>;
   /** The node log's node.start/node.end lines; absent: no log. */
@@ -106,6 +114,15 @@ export interface WorkflowHostDeps {
 }
 
 const identityCap: WorkflowCap = { node: (fn) => fn, effect: (fn) => fn, judge: (fn) => fn };
+
+export { CodeNodesOff };
+/** WorkflowDeps.runCode for a runner that runs no code nodes: every code node fails, its code never compiled, and the
+ *  refusal is told to `refused` first, so the run ends in its words. */
+const refusedCodeOf = (refused: ((error: CodeNodesOff) => void) | undefined) => async (node: { readonly label: string }): Promise<never> => {
+  const error = new CodeNodesOff(node.label);
+  refused?.(error);
+  throw error;
+};
 
 /** `runNode` that tells `told` of each model node's execution (its path and tier) before it runs it. */
 function withModelNode<P extends { executionPath?: string; tier?: unknown }, R>(runNode: (params: P) => Promise<R>, told: WorkflowHostDeps["onModelNode"]): (params: P) => Promise<R> {
@@ -179,6 +196,8 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
         ...(recovered.runJudge ? { runJudge: cap.judge(recovered.runJudge, driver as DecisionDriver) } : {}),
         onEvent,
         ...(cap.held ? { held: (path: string) => cap.held!(path) } : {}),
+        // Code nodes off: the host's executor refuses each, and its presence keeps the DSL from compiling or probing one.
+        ...(deps.codeNodes === true ? {} : { runCode: refusedCodeOf(deps.onCodeNodesOff) }),
         recovery: { ...recovery, decision: decisions.decision },
       } };
     },

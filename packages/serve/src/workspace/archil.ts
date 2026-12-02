@@ -54,9 +54,10 @@ import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from 
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage } from "./archil-disk.js";
 import { ArchilEgressRefused, archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, type ExecJob, MAX_EXEC_MS, spillKeys, spillName } from "./archil-exec.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
+import { foldedBelow } from "./folded.js";
 import { globRegex } from "./glob.js";
 import { stderrLog } from "./computer-intervals.js";
-import { relativeSegments } from "./paths.js";
+import { relativeSegments, skipSegments } from "./paths.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 import {
@@ -563,18 +564,19 @@ class ArchilWorkspace implements Workspace {
     const timeMs = options.timeMs ?? GREP_TIME_MS;
     if (!Number.isFinite(timeMs) || timeMs <= 0) throw new WorkspaceError("REFUSED", "grep's timeMs is a number above 0");
     const from = relativeSegments(options.path ?? "").join("/");
+    const skip = options.skip === undefined ? undefined : skipSegments(options.skip);
     // ONE deadline for all of it, from now: the path's check, the disk's grep, and the size checks' listings. Past it,
     // grep returns what it has (truncated "time"), whatever the disk is still doing.
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), Math.min(timeMs, GREP_TIME_MS) + GREP_CALL_GRACE_MS); });
     try {
-      return await this.#grep(pattern, options, from, max, timeMs, late);
+      return await this.#grep(pattern, options, from, skip, max, timeMs, late);
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async #grep(pattern: string, options: GrepOptions, from: string, max: number, timeMs: number, late: Promise<"late">): Promise<GrepResult> {
+  async #grep(pattern: string, options: GrepOptions, from: string, skip: readonly string[] | undefined, max: number, timeMs: number, late: Promise<"late">): Promise<GrepResult> {
     const kind = await Promise.race([quiet(this.#kind(from)), late]).catch((error: unknown) => { throw this.#failed(error, from, "grep"); });
     if (kind === "late") return { matches: [], truncated: "time" };
     if (kind === undefined) throw new WorkspaceError("NOT_FOUND", `${show(from)} is not there`, { path: from });
@@ -600,6 +602,12 @@ class ArchilWorkspace implements Workspace {
         const regex = globRegex(options.glob);
         only = (path) => regex.test(path);
       }
+    }
+    // The disk's grep takes no folder to skip, and ripgrep's globs never fold names: the skipped folder's matches are
+    // dropped here, from as many as the disk gives (GREP_MAX), before `max` cuts.
+    if (skip !== undefined) {
+      const kept = only;
+      only = (path) => foldedBelow(path.split("/"), skip) === undefined && (kept === undefined || kept(path));
     }
     // The disk's deadline is in whole seconds, at least one.
     const seconds = Math.max(1, Math.ceil(Math.min(timeMs, GREP_TIME_MS) / 1000));

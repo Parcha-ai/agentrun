@@ -37,6 +37,11 @@ export function shellEnv(options: { readonly home?: string; readonly tmpdir?: st
 
 const kindOf = (stat: Stat): "file" | "dir" | "link" => (stat.kind === "dir" ? "dir" : stat.kind === "link" ? "link" : "file");
 
+/** The grep tool's last line for an answer that was cut after `shown` matches: at `max` (more lines match than are
+ *  shown), or at the search's deadline (files it had not reached are not shown). */
+const cutLine = (truncated: "max" | "time", shown: number): string =>
+  truncated === "max" ? `(cut: more lines match than the ${shown} shown)` : "(cut: the search hit its deadline; files it had not reached are not shown)";
+
 /** A computer call's value, or its refusal thrown as the kernel's port says: an error with the computer's `code` and words. */
 async function valueOf<T>(call: Promise<Result<T>>): Promise<T> {
   const result = await call;
@@ -98,7 +103,10 @@ export function handsOf(workspace: Workspace, options: { readonly maxExecS: numb
     async grep(pattern, path, grepOptions = {}) {
       if (grepOptions.ignoreCase) throw new WorkspaceError("REFUSED", "grep here takes a JavaScript regex as it is: ignoreCase is not offered");
       const found = await workspace.grep(pattern, { path, ...(grepOptions.glob === undefined ? {} : { glob: grepOptions.glob }), ...(grepOptions.maxMatches === undefined ? {} : { max: grepOptions.maxMatches }) });
-      return found.matches.map((match) => `${match.path}:${match.line}:${match.text}`).join("\n");
+      const lines = found.matches.map((match) => `${match.path}:${match.line}:${match.text}`);
+      // An answer that was cut says so, and why, in one line after the matches: the agent never takes it for all of them.
+      if (found.truncated) lines.push(cutLine(found.truncated, found.matches.length));
+      return lines.join("\n");
     },
     async exec(command, execOptions, signal) {
       if (!Number.isFinite(execOptions.timeoutS) || execOptions.timeoutS <= 0) throw new WorkspaceError("REFUSED", "exec's timeoutS is a number above 0");

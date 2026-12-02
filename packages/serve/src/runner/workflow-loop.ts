@@ -24,11 +24,13 @@ import type { Models } from "@earendil-works/pi-ai";
 import type { Workflow } from "@parcha/agentrun-dsl";
 import { createWorkflowExtension, type WorkflowTaskHost } from "../workflow/task.js";
 import { readWorkflowRun, startWorkflowRevision, workflowCarry } from "../workflow-run.js";
+import { raisedAllowancesOf } from "../run-limits.js";
 import { type BudgetData, type EndData, type EndReview, KINDS, type RaiseData } from "./journal-kinds.js";
 import { type Claim, type Command, type CommandOutcome, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
 import { type HeldRedact, mustHold } from "./redact.js";
 import type { RunOutcome, RunPatch } from "../store/store.js";
 import { END_PATCH_MS, END_PATCH_UNKNOWN, readAgain } from "./loop.js";
+import { codeNodesOffEnd } from "./code-nodes-off.js";
 
 
 /** A cap refusal, as the kernel cap hands one to parkOf/checkRaise (the loop never imports the cap; its rule is handed in
@@ -110,6 +112,9 @@ export interface WorkflowHostHooks {
   /** Parks the run for its pause where it stands, as park does for a refusal: the loop writes the pause entry and lets the
    *  claim go, and the resume's claim goes on from the journal. The caller must let the node's signal end the step's wait. */
   pause(): void;
+  /** A code node refused at its step (code nodes off on this runner), in the refusal's words: once the workflow fails,
+   *  the run ends `code_nodes_off` in these words (codeNodesOffEnd), the first refusal's. */
+  codeNodesOff(words: string): void;
 }
 
 /** A paused run's words, its row's summary while it waits for a resume. */
@@ -150,7 +155,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   /** The raises this claim has: the rows to take in the raise entry's commit, whether any resumes the paused run, and the
    *  state the ones before it left (the kernel cap's reading, checked in arrival order). Recorded by command() as the
    *  runner delivers each row (returning at once, never blocking the delivery), then committed before the workflow runs. */
-  const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number } = { takes: [], resumes: false };
+  const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"] } = { takes: [], resumes: false };
   let takingDone = false;
   /** The pause and resume rows this claim has, in the order the runner handed them over: the newest says whether a pause
    *  is in force (with none, the journal says: `journalPaused`); each is taken in the commit that applies it (the pause
@@ -237,7 +242,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // The pause the raises answered: the one the newest raise was checked against (lastRaise), as the agentic loop records
     // it. A retry of a raise taken before changes nothing, so it names that raise's pause, never a pause the run stands at
     // since, which would read as answered and let the held step run into the same cap again.
-    const data: RaiseData & { pause?: string } = { capUsd: raising.capUsd ?? raising.state?.capUsd ?? 0, takes: raising.takes, ...(raising.state?.lastRaise?.pause ? { pause: raising.state.lastRaise.pause } : {}) };
+    const data: RaiseData & { pause?: string } = { capUsd: raising.capUsd ?? raising.state?.capUsd ?? 0, takes: raising.takes, ...(raising.allowances ? { allowances: raising.allowances } : {}), ...(raising.state?.lastRaise?.pause ? { pause: raising.state.lastRaise.pause } : {}) };
     await append(journal, context, KINDS.raise, data, { ...(raising.resumes ? { run: { summary: null } } : {}), take: raising.takes });
   };
 
@@ -319,6 +324,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // writes the run parked instead of interrupted. The claim's own signal (a lost claim, a shutdown) aborts it too.
     const parkController = new AbortController();
     let heldRefusal: CapRefusal | undefined;
+    let codeNodesOff: string | undefined;
     const context = withAbortSignal(AbortSignal.any([deps.signal, parkController.signal]), BACKGROUND_CONTEXT);
     spec = await specOf(claim, { redact: deps.redact, journal: () => deps.journal(claim), signal: deps.signal, ...(deps.handBack ? { handBack: deps.handBack } : {}) });
     claimNow = claim;
@@ -347,6 +353,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       park: (refusal) => { heldRefusal ??= refusal; parkController.abort(); },
       paused: pauseInForce,
       pause: () => { heldPause = true; parkController.abort(); },
+      codeNodesOff: (words) => { codeNodesOff ??= words; },
     };
     const { extensions, host } = spec.build(hooks);
     workflows = createWorkflowExtension(host);
@@ -391,6 +398,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // which (stopEnd), with the stop row taken in the end commit. A workflow run is never reopened, either way.
     if (stopReason?.kind === "command") return await writeEnd(endJournal, context, stopEnd(stopReason.cancel));
     const carry = await workflowCarry({ runId: claim.runId, storage: endJournal, revision }, outcome, { context });
+    // A run failed where a code node was refused ends in the refusal's words: which step did not run, and how to turn code
+    // nodes on. A run that went on past one (a map that collects its items' failures) ends as its workflow did.
+    if (carry.state === "failed" && codeNodesOff !== undefined) return await writeEnd(endJournal, context, { state: "failed", summary: codeNodesOffEnd(codeNodesOff) });
     // A completed run's output, read as main's server read it once the workflow completed (runs.ts workflowEnd:
     // readWorkflowRun's `output`, null when it has none), kept on its end for result.output.
     if (carry.state === "completed") {
@@ -482,6 +492,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       if ("raised" in answer && answer.raised) {
         raising.resumes ||= answer.resumes;
         raising.capUsd = usd as number;
+        // A raise of the run's budgets carries them whole: its allowances, when it names any, hold with its cap.
+        raising.allowances = raisedAllowancesOf(command.body) ?? raising.allowances;
         raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, ...(raising.state.pause ? { pause: raising.state.pause } : {}) } };
       }
       return { taken: true };

@@ -276,6 +276,9 @@ export interface ModelUsage {
    *  id such as LiteLLM's `x-litellm-call-id`): what joins this booking to the provider's own log. A cut request has
    *  them only if its response had begun. */
   providerIds?: Record<string, string>;
+  /** The host of the deployment the response's gateway says served the request (LiteLLM's api_base, the model proxy's
+   *  `servedHostOf`): kept on its booking so a reader can say whose money it drew. */
+  servedHost?: string;
   /** A response its client stopped part way, its cost unknown, with what of it the client was sent (the model proxy's
    *  `stoppedAfterBytes`: its content's UTF-8 bytes where the policy reads it): the host counts it by what streamed
    *  (`Admission.stoppedUsd`), never more than its hold. */
@@ -306,6 +309,10 @@ export interface ModelPort {
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
+  /** The host's cut of what its session's model requests carry (ModelProxyHooks.cutRequest): each string of every request
+   *  body the session's model proxy forwards, given here before the body is measured or sent, comes back with every
+   *  secret the host holds cut out of it. Absent: the body goes as its policy shaped it. */
+  cutRequest?(text: string): string;
 }
 
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local

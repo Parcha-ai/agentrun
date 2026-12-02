@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 0.1.0-beta.81 (2026-12-01)
+
+- When a GitHub release's notes open with the packages' Breaking entries, the root `CHANGELOG.md` section that follows them now gets a **Changes:** label if it starts with bare bullets, so its entries no longer read as more breaking changes. A section that starts with its own label (the fold's **Breaking:**) is left as it is, and a release with no package Breaking entries gets the same notes as before. <!-- changes/release-notes-changes-label.md -->
+- The store guard reads a PRAGMA only as a statement (a pragma name that is set, called or ends the statement), so a message quoting the word, such as Codex's `exec pragma must be valid JSON` errors, is no longer taken for SQL outside the store. <!-- changes/store-guard-pragma-statement.md -->
+- Cloud setup now signs into the Console and confirms account funding or a free-credit claim before starting CLI device authorization. It links to Billing and Partner credits, reuses an already funded workspace, and waits for confirmation before generating a device code. <!-- changes/setup-cloud-credits-before-device-auth.md -->
+- Clarify that deploying an agent to Cloud only makes it available in AgentRun and starts no run. Require a clickable public Console link after verifying the saved agent, with the first run left to a separate request. <!-- changes/setup-deployment-handoff.md -->
+
+## 0.1.0-beta.80 (2026-12-01)
+
+- A browser vendor's account keys (`BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID`, `KERNEL_API_KEY`) now stay with the runner. A run that grants `browser` is no longer handed them in its environment or its process's keys, and that includes a run that carries its own browser key. The runner opens the vendor's sessions on those keys for the run, and the run's browser tool reaches them through it. The run gets each session's CDP URL, never the key. A first saved sign-in is made at the vendor on the runner's keys too. <!-- changes/browser-keys-stay-on-runner.md -->
+  - Code a run executes (a code node, a shell command, an extension) no longer finds these variables in its environment. Under uid isolation it cannot read them from the runner's process either; a run that runs as the runner's own user (`AGENTRUN_RUN_USER=same`) still can. A browser key a run carries with its launch is still the one its sessions open on: its runner uses it in place of the server's.
+  - Through the runner, a run reaches only its own run's sessions on the vendor's account. Another run's session is not running to it and has no CDP URL, usage or downloads, and closing it does nothing. A session's profile is the sign-in the runner handed the run, or none.
+  - The sessions a run's process opened and left open end at its claim's release, and the run's end deletes any of its sessions still at the vendor. A Kernel session, which ends only on idle time, is deleted at its lifetime.
+  - An error a vendor answers with reaches the run with the claim's keys cut out in every form, at any depth of the error.
+  - A vendor CDP URL with an account key in its query (`apiKey`, `api_key`, `key`, in any case) or a user and password in it is refused.
+- A GitHub release's notes now open with the Breaking entries of every package changelog's section for the version. Each entry is the top-level bullet of a package's **Breaking:** list, without its nested bullets or fragment markers, led by the packages it breaks, each linked to its `CHANGELOG.md` at the tag. An entry the root `CHANGELOG.md` section already holds (the same fragment marker, or the same words) stays only there, and a fragment that breaks several packages is one entry. A version with no package Breaking entries gets the notes it got before. The publish job's `release-changelog` artifact now keeps `packages/*/CHANGELOG.md` beside `CHANGELOG.md`, and `scripts/release-notes.mjs` reads them with `--changelog-root <folder>`. <!-- changes/release-notes-package-breaking.md -->
+
+## 0.1.0-beta.79 (2026-12-01)
+
+- A server whose models go through a model gateway (`AGENT_MODEL_BASE_URL`) and that holds no TypeSafe key now runs Jev through that gateway's TypeSafe pass-through (`<gateway>/typesafe/v1/systemone`) on each run's own model key. Workflow judge, pick, sift, route and ask nodes and web result ranking work there with no TypeSafe key on the server or its runners. <!-- changes/jev-gateway-route.md -->
+  - `TYPESAFE_API_KEY`, when set, still wins, and the OpenRouter route is unchanged.
+  - A run with no model key of its own, or whose key the gateway reports out of budget, fails its Jev nodes in words, and no other key is tried. A gateway's redirect is never followed.
+  - Capabilities report Jev as available on this route, with a note naming the gateway's TypeSafe route and the run's key.
+  - `createWeb`'s `decider` may be a function, asked at each call for that call's decider or none, so a Web keeps its pages and holds while its decider becomes available later.
+- Recommend AgentRun Cloud in setup with a choice to create a new agent or deploy an existing one. New agents choose their harness, model and compute with no provider keys required; existing agents copy instructions and text skills using their exact harness and model, without transferring tools, repository access or credentials. Verify sign-in and show the destination workspace before preparing either path. Local and self-hosted setup remain available. <!-- changes/cloud-content-setup.md -->
+
 ## 0.1.0-beta.78 (2026-12-01)
 
 **Breaking:**

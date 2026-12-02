@@ -3812,7 +3812,7 @@ class RunError(_RunErrorRequired, total=False):
     limit: Literal["usd", "requests"]
 
 
-RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\"]"
+RunErrorCode: TypeAlias = "Literal[\"run_failed\", \"moderated\", \"agent_not_runnable\", \"needs_connection\", \"needs_reconnect\", \"connection_revoked\", \"output_invalid\", \"spend_cap_reached\", \"wall_clock_timeout\", \"input_expired\", \"internal\", \"computer_unavailable\", \"runner_refused\", \"harness_not_allowed\", \"code_nodes_off\"]"
 
 
 NextAction: TypeAlias = "RequestAction | PersonAction"
@@ -8797,6 +8797,8 @@ class GetRunUsageResponse(_GetRunUsageResponseRequired, total=False):
     credits_charged: int
     credits_held: int
     charge_state: Literal["held", "settled", "released"] | None
+    purged: Literal[True]
+    purged_at: str
 
 
 class _GetRunUsageResponseTotalRequired(TypedDict):
@@ -8823,6 +8825,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
+    charged_by_fallback: Literal[True]
     absorbed: Literal["create_race"]
     so_far_usd: float
     unpriced: int
@@ -9254,6 +9257,7 @@ class FeaturesWorkspaces(TypedDict):
     header: Literal["AgentRun-Workspace"]
     enforced: bool
     required_for_tokens: bool
+    echoed: bool
     routes: list[str]
 
 
@@ -9333,6 +9337,7 @@ Usd: TypeAlias = "float"
 
 class CapabilitiesBudgets(TypedDict):
     limits: bool
+    allowances: bool
 
 
 class CapabilitiesLearningModel(TypedDict):

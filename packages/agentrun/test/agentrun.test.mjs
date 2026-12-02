@@ -5,6 +5,7 @@
 // exec of the packed package runs this bin.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,7 +52,7 @@ async function stopChild(child, exited) {
 function bare(t) {
   const home = mkdtempSync(join(tmpdir(), "agentrun-npx-"));
   removeAtEnd(home);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !MODEL_KEYS.includes(name)));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !MODEL_KEYS.includes(name) && name !== "CODEX_HOME"));
   // AGENTRUN_BOXES=none: the server it starts asks no Docker (on by default when the setting is not set).
   return { home, env: { ...env, HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), CI: "1", AGENTRUN_BOXES: "none" } };
 }
@@ -118,10 +119,12 @@ test("with AGENTRUN_BOXES not set and Docker answering (a fake docker first on P
 test("a subcommand is the server's own, on ~/.agentrun: import --dry-run", { timeout: 60_000 }, async (t) => {
   const { home, env } = bare(t);
   const child = spawn(process.execPath, [BIN, "import", "--dry-run"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  const exited = new Promise((resolve) => child.on("exit", resolve));
+  t.after(() => stopChild(child, exited));
   let out = "";
   child.stdout.on("data", (chunk) => (out += chunk));
   child.stderr.on("data", (chunk) => (out += chunk));
-  assert.equal(await new Promise((resolve) => child.on("exit", resolve)), 0, out);
+  assert.equal(await exited, 0, out);
   assert.match(out, /0 projects, 0 sessions; nothing was written \(dry run\)/);
   assert.equal(existsSync(join(STORE(home), ".token")), false, "a dry run writes nothing");
   assert.equal(existsSync(SERVE_STORE(home)), false, "nor opens the server's own default store");
@@ -873,12 +876,12 @@ test("the setup skill asks every choice with the host's question tool, recommend
   assert.ok(skill.split(/^## /m)[1].startsWith("How to ask\n"), "How to ask is the first section, before anything that could read as 'just tell them'");
   const how = skillSection(skill, "How to ask");
   for (const tool of ["`AskUserQuestion`", "`request_user_input`", "`AskQuestion`", "`question`"]) assert.ok(how.includes(tool), tool);
-  assert.match(how, /Call the tool; don't write the choices as chat text\./);
+  assert.match(how, /Call the tool; don't write the choices as chat text when the tool is available\./);
   assert.match(how, /Reply with a number\." Then stop\./, "a host with no tool gets a numbered fallback that stops the turn");
   assert.match(how, /Never answer a question for the person, and never pass a flag that answers one\./);
   assert.doesNotMatch(skill, /\bbatch/i, "nothing tells the model to batch its questions into one message");
   const questions = setupQuestions(skill);
-  assert.deepEqual(questions.map((q) => q.header), ["Run where", "Scan", "Host", "Local reach", "Agent", "First run", "Model", "First run"], "every choice point, in order");
+  assert.deepEqual(questions.map((q) => q.header), ["Run where", "Host", "Provider", "Scan", "Cloud agent", "Local reach", "Agent", "First run", "Model", "First run"], "every choice point, in order");
   for (const q of questions) {
     assert.ok(q.header.length <= 12, `${q.header}: a header of 12 characters or less`);
     assert.match(q.question, /\?/, `${q.header} asks a question`);
@@ -889,32 +892,29 @@ test("the setup skill asks every choice with the host's question tool, recommend
     for (const label of q.options) assert.ok(label.split(/\s+/).length <= 5, `${q.header}: "${label}" is 1-5 words`);
   }
   const options = Object.fromEntries(questions.map((q) => [q.header, q.options]));
-  assert.deepEqual(options["Run where"], ["This computer", "My always-on machine", "A hosted service"]);
+  assert.deepEqual(options["Run where"], ["AgentRun Cloud", "Deploy locally", "Self host"]);
+  assert.deepEqual(options["Cloud agent"], ["Deploy an existing agent", "Create a new agent"]);
   assert.deepEqual(options.Scan, ["Check", "I'll tell you", "No, start fresh"]);
-  assert.deepEqual(options.Host, ["Railway", "Render", "AgentRun Cloud"]);
+  assert.deepEqual(options.Host, ["My always-on machine", "Other providers"]);
+  assert.deepEqual(options.Provider, ["Railway", "Render"]);
   assert.deepEqual(options["Local reach"], ["Not now", "Yes, only me"], "the start-time switches stay off unless the person says only they use the machine");
   assert.deepEqual(options.Model, ["Continue with ChatGPT", "OpenRouter key", "Local model"], "ChatGPT, then a capped key, then a local model");
   assert.match(questions.find((q) => q.header === "Agent").paragraph, /then \*\*Start\s+fresh\*\*/, "a found agent or a fresh start");
   assert.deepEqual(proseChoices(skill), [], "no choice is written as prose");
 });
-// A person pasted the setup prompt into a hosted cloud session: it installed there, the console sat on a loopback their
-// browser could not reach, and a signed-in provider was taken as a choice. The prompt now reads the session first and
-// asks where before any install or deploy, with each place's cost. In the same call it asks to look, read-only, for the
-// Claude Code and Codex jobs the person already schedules: a found one is the first run, ahead of any model step.
-test("the setup skill asks where AgentRun should run before any install, with a cost for each place, and looks for existing agents first", () => {
+// Destination choice precedes installation. Only local and self-hosted setup discovers scheduled jobs; the Cloud
+// path copies selected content with explicit harness/model authority through the ordinary template API.
+test("the setup skill asks where AgentRun should run before installation and keeps discovery ahead of local model setup", () => {
   const skill = setupSkill();
-  const title = "2. Ask where it runs, and whether to look for their agents";
+  const title = "2. Choose where it runs";
   const where = skillSection(skill, title);
-  assert.match(where, /^Before any install or deploy command, ask these two with the question tool in one call/m);
   const costs = Object.fromEntries(setupQuestions(where).flatMap((q) => [...q.paragraph.matchAll(/^- ([^:(]+?)(?: \(Recommended\))?: (.+)$/gm)]).map((m) => [m[1], m[2]]));
-  assert.match(costs["This computer"], /^free;/);
-  assert.match(costs["My always-on machine"], /^free;/);
-  assert.match(costs.Railway, /^about \$5 a month/);
-  assert.match(costs.Render, /^about \$27\.50 a month/);
-  assert.match(costs["AgentRun Cloud"], /^hosted for you; request access/);
+  assert.match(costs["Deploy locally"], /^free software/);
+  assert.match(costs["AgentRun Cloud"], /usage billing/);
+  for (const provider of ["Railway", "Render"]) assert.match(costs[provider], /plan and price/);
   assert.doesNotMatch(skill, /AgentRun Cloud[^\n]*\$\d/, "AgentRun Cloud names no price");
   assert.match(where, /A provider CLI that is signed in, a deploy button, `render\.yaml` or a README section\s+is never a choice/);
-  assert.match(where, /Never create a service on a provider the person did not name in this conversation/);
+  assert.match(where, /Never create\s+a service on a provider the person did not name/);
   const installs = /npx |curl -fsSL|tailscale serve|docker (run|compose)|render\.com\/deploy|agents create|runs start/;
   const before = skill.slice(0, skill.indexOf(`## ${title}`));
   assert.ok(skill.indexOf(`## ${title}`) > 0);
@@ -934,6 +934,139 @@ test("the setup skill asks where AgentRun should run before any install, with a 
   assert.match(bring, /import --from claude-code\s+--dry-run/);
   assert.match(bring, /need no model key/);
   assert.match(bring, /It is a real run of that job: it may\s+post or write wherever the job does\./, "the first run of a found job is named as a real run");
+});
+test("the setup skill confirms Cloud funding for the selected workspace before device authorization", () => {
+  const cloud = skillSection(setupSkill(), "3. Start it where they chose").split(/^### /m).find((part) => part.startsWith("AgentRun Cloud\n"));
+  const setup = cloud.split(/^#### /m)[0].replace(/\s+/g, " ");
+  const loginAt = setup.indexOf('`~/.agentrun/bin/agentrun login --to "$BASE"`');
+  assert.ok(loginAt > 0, "Cloud setup includes device authorization");
+  const beforeLogin = setup.slice(0, loginAt);
+  assert.match(beforeLogin, /Draft a new agent as soon as you know its task.*before uploading or creating an agent/);
+  assert.match(beforeLogin, /sign in.*Reuse the Console's selected workspace.*funded or has no available credit.*Partner credits/);
+  assert.match(beforeLogin, /until the Console confirms the funding or credit claim and shows available credit/);
+  assert.match(beforeLogin, /use the question tool to confirm completion and wait for the answer/);
+  assert.match(beforeLogin, /Do not generate a device code while the person is signing in, claiming credits or adding funds/);
+  assert.match(beforeLogin, /Do not require every offer or a new payment when the workspace already has funding and available credit/);
+  assert.match(beforeLogin, /Check the saved login with `~\/\.agentrun\/bin\/agentrun api GET \/caller --base-url "\$BASE"`/);
+  assert.match(beforeLogin, /authenticated response's `workspace\.id` and `workspace\.name`/);
+  assert.doesNotMatch(setup, /source_deployment/, "deployment capabilities do not authenticate the caller");
+  assert.match(setup.slice(loginAt), /approve it for the funded workspace\. Then repeat the authenticated caller check/);
+  assert.match(setup.slice(loginAt), /Use the returned workspace as the destination\. Skip a separate confirmation when it matches their choice\. Resolve a mismatch before uploading or creating anything/);
+  assert.match(setup.slice(loginAt), /If the server does not serve `\/caller` or the workspace cannot be verified, open that server's Console/);
+});
+test("the setup skill's new Cloud agent commands discover choices, create once and read back the reviewed definition", (t) => {
+  const cloud = skillSection(setupSkill(), "3. Start it where they chose").split(/^### /m).find((part) => part.startsWith("AgentRun Cloud\n"));
+  const fresh = cloud.split("#### Create a new agent\n")[1].split("#### Deploy an existing agent\n")[0];
+  const commands = [...fresh.matchAll(/`(~\/\.agentrun\/bin\/agentrun [^`]+)`/g)].map((match) => match[1]);
+  assert.equal(commands.length, 4, "capabilities, compute catalogue, one create and readback");
+  const definition = { id: "cloud-new", name: "Review text", description: "Review supplied text", instructions: "Review only the supplied text.", harness: "codex", model: "openai/gpt-5.2-codex", computer: { kind: "none" }, tools: [] };
+  const saved = { agent_id: definition.id, revision: "revision-new", definition, skills: [] };
+  const f = setupFixture(t, {});
+  const bin = join(f.dir, ".agentrun", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(f.dir, "new-agent.json"), JSON.stringify({ definition }));
+  const preload = join(f.dir, "http.mjs");
+  writeFileSync(preload, `import { appendFileSync } from "node:fs";
+globalThis.fetch = async (url, init) => {
+  const route = new URL(url).pathname;
+  const body = init.body === undefined ? null : JSON.parse(init.body);
+  appendFileSync("requests.jsonl", JSON.stringify({ url, method: init.method, body }) + "\\n");
+  if (route === "/v2/capabilities") return Response.json({ harnesses: [{ id: "codex", available: true, ready_models: ["openai/gpt-5.2-codex"] }], computer: { kinds: ["none"] } });
+  if (route === "/v2/computers") return Response.json({ computers: [] });
+  if (route === "/v2/agents" && init.method === "POST") return Response.json(${JSON.stringify(saved)}, { status: 201 });
+  if (route === "/v2/agents/cloud-new" && init.method === "GET") return Response.json(${JSON.stringify(saved)});
+  throw new Error("Unexpected new-agent request: " + route);
+};
+`);
+  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  writeFileSync(join(bin, "agentrun"), `#!/bin/sh\nexec ${quote(process.execPath)} --import ${quote(preload)} ${quote(BIN)} "$@"\n`, { mode: 0o755 });
+  const env = { HOME: f.dir, XDG_CONFIG_HOME: join(f.dir, ".config"), AGENTRUN_API_KEY: "fake-test-key", BASE: "https://agentrun.example/v2", AGENT_ID: definition.id };
+  const outputs = commands.map((command) => {
+    const run = f.run(command, env);
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stderr);
+    assert.doesNotMatch(run.stdout + run.stderr, /fake-test-key/);
+    return JSON.parse(run.stdout);
+  });
+  const requests = readFileSync(join(f.dir, "requests.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(requests, [
+    { url: `${env.BASE}/capabilities`, method: "GET", body: null },
+    { url: `${env.BASE}/computers`, method: "GET", body: null },
+    { url: `${env.BASE}/agents`, method: "POST", body: { definition } },
+    { url: `${env.BASE}/agents/cloud-new`, method: "GET", body: null },
+  ], "the selected destination and definition survive without a model call, local import or implicit tools");
+  assert.deepEqual(outputs[3], saved);
+});
+test("the setup skill's Cloud recipe preserves the exact model and text skills without granting external tools or a checkout", async (t) => {
+  const cloud = skillSection(setupSkill(), "3. Start it where they chose").split(/^### /m).find((part) => part.startsWith("AgentRun Cloud\n"));
+  assert.ok(cloud, "Cloud has its own setup recipe");
+  const block = (language) => {
+    const found = cloud.match(new RegExp("```" + language + "\\n([\\s\\S]*?)```"));
+    assert.ok(found, `the Cloud recipe supplies its ${language} input`);
+    return found[1].replace(/^   /gm, "").trim();
+  };
+  const model = "openai/gpt-5.2-codex";
+  const sha = "a".repeat(64);
+  const instructions = "Read the review skill and its reference before answering.";
+  const manifest = block("yaml").replace("<unique-package-name>", "cloud-review").replace("<reviewed-description>", "Review selected text")
+    .replace("<exact-harness>", "codex").replace("<reviewed-instructions>", instructions);
+  const skills = { "review/SKILL.md": "---\nname: review\ndescription: Review a text using the reference.\n---\nRead reference.md.\n", "review/reference.md": "Résumé: preserve these bytes.\r\n" };
+  const files = [{ path: "agent.md", encoding: "utf8", content: manifest }, ...Object.entries(skills).map(([path, content]) => ({ path: `skills/${path}`, encoding: "utf8", content }))];
+  const body = JSON.parse(block("json").replace("<returned SHA>", sha).replace("<exact provider/model>", model));
+  const { memoryFiles, readPackage, applyBodyOf, compiled, pickComputer } = await import("../../serve/dist/templates.js");
+  const pkg = readPackage(memoryFiles("cloud-review", "fixture", new Map(files.map(({ path, content }) => [path, Buffer.from(content)]))));
+  const apply = applyBodyOf(pkg, body);
+  assert.deepEqual(pkg.harness, ["codex"], "a singleton harness cannot fall back to another");
+  assert.equal(pkg.model, undefined, "no tier or preferred-model fallback");
+  assert.equal(apply.model, model);
+  assert.equal(apply.sha, sha);
+  assert.deepEqual(apply.grants, []);
+  assert.deepEqual(pkg.mcp, []);
+  const result = compiled(pkg, apply.parameters, { harness: pkg.harness[0], model: apply.model, mcp: [], defaultTools: ["bash"], grants: apply.grants, computer: pickComputer(pkg, { none: "no shell" }) });
+  assert.deepEqual(result.agent.skills, skills, "supporting UTF-8 files and line endings survive compilation");
+  assert.deepEqual(result.agent.definition, { name: "cloud-review", description: "Review selected text", instructions, harness: "codex", model, computer: { kind: "none" }, tools: ["read"], skills: ["review"] });
+  assert.deepEqual(result.triggers, []);
+  const inventory = Object.entries(skills).map(([path, content]) => ({ path, sha256: createHash("sha256").update(content).digest("hex"), size_bytes: Buffer.byteLength(content) }));
+  const saved = { revision: "revision-1", definition: result.agent.definition, skills: inventory };
+
+  // Execute the documented shell through the public CLI; only the outbound HTTP boundary is replaced.
+  const f = setupFixture(t, {});
+  const bin = join(f.dir, ".agentrun", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(f.dir, "package.json"), JSON.stringify({ files }));
+  writeFileSync(join(f.dir, "apply.json"), JSON.stringify(body));
+  const preload = join(f.dir, "http.mjs");
+  writeFileSync(preload, `import { appendFileSync } from "node:fs";
+globalThis.fetch = async (url, init) => {
+  const route = new URL(url).pathname;
+  const body = init.body === undefined ? null : JSON.parse(init.body);
+  appendFileSync("requests.jsonl", JSON.stringify({ url, method: init.method, body, key: new Headers(init.headers).get("idempotency-key") }) + "\\n");
+  if (route === "/v2/templates/import") return Response.json({ template: { id: "cloud-review", sha: "${sha}" }, stored: true });
+  if (route === "/v2/templates/cloud-review/apply") return Response.json(body.dry_run ? { plan: { action: "create", missing_secrets: [], unmatched_mcp: [] } } : { agent_id: "agent-1", revision_id: "revision-1" });
+  if (route === "/v2/agents/agent-1") return Response.json(${JSON.stringify(saved)});
+  throw new Error("Unexpected recipe request: " + route);
+};
+`);
+  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  writeFileSync(join(bin, "agentrun"), `#!/bin/sh\nexec ${quote(process.execPath)} --import ${quote(preload)} ${quote(BIN)} "$@"\n`, { mode: 0o755 });
+  const steps = shellBlocks(cloud);
+  assert.equal(steps.length, 4, "upload, plan, one apply and the saved agent readback");
+  const env = { HOME: f.dir, XDG_CONFIG_HOME: join(f.dir, ".config"), AGENTRUN_API_KEY: "fake-test-key", BASE: "https://agentrun.example/v2", TEMPLATE_ID: "cloud-review", APPLY_REQUEST_ID: "11bd72f6-50d9-4ca7-9f04-cb966c999fba", AGENT_ID: "agent-1", REVISION: "revision-1" };
+  const outputs = steps.map((step) => {
+    const run = f.run(step, env);
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stderr);
+    assert.doesNotMatch(run.stdout + run.stderr, /fake-test-key/);
+    return run.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  });
+  const requests = readFileSync(join(f.dir, "requests.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(requests, [
+    { url: `${env.BASE}/templates/import`, method: "POST", body: { files }, key: null },
+    { url: `${env.BASE}/templates/cloud-review/apply`, method: "POST", body: { ...body, dry_run: true }, key: null },
+    { url: `${env.BASE}/templates/cloud-review/apply`, method: "POST", body, key: env.APPLY_REQUEST_ID },
+    { url: `${env.BASE}/agents/agent-1`, method: "GET", body: null, key: null },
+  ], "no login, model call, service start, tool connection or repository mutation");
+  assert.deepEqual(outputs[3], [saved]);
 });
 // The server runs an agent whose tools need no shell (`tools: []`) on the runner, and never asks an unlisted gateway model
 // to stop reasoning, so the first agent's definition names neither a place nor a thinking level. With no tools named it
@@ -971,8 +1104,7 @@ test("the setup skill names a hosted cloud session before the questions, and its
   const look = skillSection(skill, "1. Look at this session");
   assert.match(look, /`CLAUDE_CODE_REMOTE`[^\n]*\n?[^\n]*a \*\*hosted cloud session\*\*/, "the cloud signal is read as a hosted session");
   assert.match(look, /In a hosted cloud session or sandbox, say so first, in one or two sentences, before the questions below/);
-  assert.match(skillSection(skill, "2. Ask where it runs, and whether to look for their agents"),
-    /In a hosted cloud session or sandbox, the options are \*\*A hosted service \(Recommended\)\*\*/, "there, the hosted option comes first");
+  assert.equal(setupQuestions(skillSection(skill, "2. Choose where it runs"))[0].recommended[0], "AgentRun Cloud");
   const [check] = shellBlocks(look);
   assert.ok(check, "the session check is a shell block");
   const f = setupFixture(t, {});

@@ -266,3 +266,46 @@ test('a cross-spawn the consumer requires itself, or one no named package requir
   ];
   for (const [label, entry] of cases) assert.ok(spawnBlocked(crossSpawnReport({ 'cross-spawn': entry })).includes('cross-spawn'), label);
 });
+
+// minimatch 11.0.3 and ws 8.21.0 as the package check's consumer has them: minimatch pinned exactly by pi-coding-agent, and
+// ws installed for chord's exact optional peer beside the server's own fixed copy. The real list's exceptions judge them.
+const minimatchAdvisories = ['GHSA-cf2h-pxjq-68xw', 'GHSA-c859-jr93-m5j4', 'GHSA-hqmv-qgp3-jx75'];
+const wsAdvisory = advisory('GHSA-37g9-w4hg-h9qr', 'high');
+const pinnedReport = (overrides = {}) => ({
+  ...crossSpawnReport(),
+  minimatch: pkg('minimatch', { severity: 'high', via: [advisory(minimatchAdvisories[0], 'high'), advisory(minimatchAdvisories[1], 'moderate'), advisory(minimatchAdvisories[2], 'moderate')], effects: ['@earendil-works/pi-coding-agent'] }),
+  ws: pkg('ws', { severity: 'high', via: [wsAdvisory], effects: ['@earendil-works/chord'] }),
+  '@earendil-works/chord': pkg('@earendil-works/chord', { severity: 'high', via: ['ws'], effects: ['@earendil-works/pi-durable', '@parcha/agentrun-serve', '@parcha/pi-browser'] }),
+  '@earendil-works/pi-durable': pkg('@earendil-works/pi-durable', { severity: 'high', via: ['@earendil-works/chord'], effects: ['@parcha/agentrun-serve', '@parcha/pi-browser'] }),
+  '@parcha/pi-browser': pkg('@parcha/pi-browser', { severity: 'high', isDirect: true, via: ['@earendil-works/chord', '@earendil-works/pi-durable'], effects: ['@parcha/agentrun-serve'] }),
+  '@earendil-works/pi-coding-agent': pkg('@earendil-works/pi-coding-agent', { isDirect: true, via: ['@earendil-works/pi-mcp', 'cross-spawn', 'minimatch'], effects: ['@parcha/agentrun-serve'] }),
+  '@parcha/agentrun-serve': pkg('@parcha/agentrun-serve', { isDirect: true, via: ['@earendil-works/chord', '@earendil-works/pi-coding-agent', '@earendil-works/pi-durable', '@parcha/pi-browser', 'fast-xml-parser'], effects: ['@parcha/agentrun'] }),
+  ...overrides,
+});
+const pinnedInstalled = { ...consumerInstalled, 'node_modules/minimatch': '11.0.3', 'node_modules/ws': '8.21.0', 'node_modules/@earendil-works/chord': '1.5.2',
+  'node_modules/@earendil-works/pi-durable': '1.5.2', 'node_modules/@parcha/pi-browser': '0.1.0-beta.80' };
+const pinnedBlocked = (vulnerabilities, installed = pinnedInstalled, now = beforeSpawnExpiry) => auditBlockers(audit(vulnerabilities), now, AUDIT_EXCEPTIONS, installed).blocking.map(entry => entry.package).sort();
+
+test("minimatch's advisories under pi-coding-agent's exact pin, and ws's under chord's exact peer, are accepted with the chains they reach until 2026-12-31", () => {
+  const { accepted, blocking } = auditBlockers(audit(pinnedReport()), beforeSpawnExpiry, AUDIT_EXCEPTIONS, pinnedInstalled);
+  assert.deepEqual(blocking, []);
+  const of = name => accepted.find(entry => entry.package === name);
+  assert.deepEqual(of('minimatch'), { package: 'minimatch', severity: 'high', advisories: minimatchAdvisories, expires: '2026-12-31' });
+  assert.deepEqual(of('ws'), { package: 'ws', severity: 'high', advisories: ['GHSA-37g9-w4hg-h9qr'], expires: '2026-12-31' });
+  assert.equal(of('@earendil-works/chord').expires, '2026-12-31');
+  assert.equal(of('@earendil-works/pi-coding-agent').expires, '2026-12-15', 'the earlier cross-spawn expiry carries');
+  assert.deepEqual(pinnedBlocked(pinnedReport(), pinnedInstalled, Date.parse('2026-12-14T23:59:59Z')), []);
+});
+
+test('minimatch or ws required by any other package, by their pinning package at another version, or with another advisory, blocks; from 2026-12-31 neither is accepted', () => {
+  const report = pinnedReport();
+  assert.deepEqual(pinnedBlocked(report), [], 'the exact case is accepted');
+  assert.ok(pinnedBlocked(pinnedReport({ minimatch: { ...report.minimatch, effects: ['@earendil-works/pi-coding-agent', 'glob'] }, glob: pkg('glob', { severity: 'high', via: ['minimatch'], effects: [] }) }), { ...pinnedInstalled, 'node_modules/glob': '14.0.4' }).includes('minimatch'), 'minimatch through glob');
+  assert.ok(pinnedBlocked(pinnedReport({ ws: { ...report.ws, effects: ['@earendil-works/chord', '@parcha/agentrun-serve'] } })).includes('ws'), "ws the server's own copy requires");
+  assert.ok(pinnedBlocked(report, { ...pinnedInstalled, 'node_modules/@earendil-works/chord': '1.7.0' }).includes('ws'), 'chord at another version');
+  assert.ok(pinnedBlocked(report, { ...pinnedInstalled, 'node_modules/@earendil-works/pi-coding-agent': '1.7.0' }).includes('minimatch'), 'pi-coding-agent at another version');
+  assert.ok(pinnedBlocked(pinnedReport({ ws: { ...report.ws, via: [wsAdvisory, advisory('GHSA-aaaa-bbbb-cccc', 'high')] } })).includes('ws'), 'another advisory on ws');
+  assert.ok(pinnedBlocked(pinnedReport({ minimatch: { ...report.minimatch, via: [...report.minimatch.via, advisory('GHSA-aaaa-bbbb-cccc', 'high')] } })).includes('minimatch'), 'another advisory on minimatch');
+  const after = pinnedBlocked(pinnedReport(), pinnedInstalled, Date.parse('2026-12-31T00:00:00Z'));
+  for (const name of ['minimatch', 'ws', '@earendil-works/chord']) assert.ok(after.includes(name), `${name} on 2026-12-31`);
+});

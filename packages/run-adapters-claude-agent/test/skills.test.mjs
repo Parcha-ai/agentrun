@@ -121,6 +121,20 @@ test("disableAllHooks runs no command hook that reaches the CLI's plugin, and le
   assert.deepEqual(on.calls, off.calls);
 });
 
+// Each user message reaches the CLI client-composed (verbatim-input.test), which skips the CLI's turn-start attachments,
+// the skill listing among them. The model must still know the session's skills on its first step, before any tool call:
+// the listing is in the request it answers first, and a skill it loads then loads.
+test("on the model's first step, before any tool call, it is shown the host's skills, and one it loads then loads", { skip, timeout: 120_000 }, async (t) => {
+  const { output, main } = await node(t, { skills: [SKILL], call: 'agentrun:research-method' });
+  assert.deepEqual(output, { answer: 'ok' });
+  const first = JSON.stringify(main[0]?.body);
+  assert.ok(first.includes('agentrun:research-method') && first.includes('How this host researches.'), `the first request lists the skill with its description: ${first.slice(0, 400)}`);
+  assert.ok(!first.includes(CANARY), "the skill's body is not in the first request (it is loaded, not listed)");
+  const second = main[1]?.body;
+  assert.ok(JSON.stringify(second).includes(CANARY), "the skill the model loaded on its first step reached it on its second");
+  assert.deepEqual(toolResults(second).filter((r) => r.error), [], 'loading it was no error');
+});
+
 test("a prompt's bare Skill(\"research-method\") loads the host's skill: the call is rewritten to agentrun:research-method and its SKILL.md reaches the model", { skip, timeout: 120_000 }, async (t) => {
   const { output, last } = await node(t, { skills: [SKILL], call: 'research-method' });
   assert.deepEqual(output, { answer: 'ok' });
