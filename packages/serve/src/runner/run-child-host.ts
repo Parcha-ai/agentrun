@@ -1034,7 +1034,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // them: of those, the ones the process asks for (its gate's allowed). Any other provider gets no key.
     decisionKeys: async (providers) => {
       const asked = new Set((providers as readonly unknown[]).filter((one): one is string => typeof one === "string"));
-      return learnsWorkflows(revision.kind, learnedFlows) ? learnedDecisionKeys(keys, learnedFlows, (provider) => asked.has(provider)) : {};
+      return learnsWorkflows(revision.kind, learnedFlows) ? learnedDecisionKeys(keys, learnedFlows, (provider) => asked.has(provider), claim.runId) : {};
     },
     // The claim's own run's key alone (its launch, as the runner reads it), whatever run the process would name.
     runModelKey: () => openRunModelKey(keys, claim.runId),

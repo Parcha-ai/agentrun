@@ -202,7 +202,7 @@ export function underClaimed(env: NodeJS.ProcessEnv, keys: Readonly<Record<strin
  *  lay chose for the run's learned_workflow tool (runner/learning-seed.ts), so this read comes after the lay. A
  *  workflow that does not parse or inspect names no provider: the tool refuses it before any node runs. No workflow, or
  *  no provider left, reads nothing. A fresh object per call, so no run's keys reach another's. */
-export async function learnedDecisionKeys(deps: ClaimSecretsDeps, workflows: readonly Pick<LearnedWorkflow, "workflow">[], allowed: (provider: string) => boolean): Promise<Record<string, string>> {
+export async function learnedDecisionKeys(deps: ClaimSecretsDeps, workflows: readonly Pick<LearnedWorkflow, "workflow">[], allowed: (provider: string) => boolean, runId?: string): Promise<Record<string, string>> {
   if (!workflows.length) return {};
   const { inspectWorkflow } = await import("@parcha/agentrun-dsl");
   const named = new Set<string>();
@@ -216,7 +216,11 @@ export async function learnedDecisionKeys(deps: ClaimSecretsDeps, workflows: rea
     }
     for (const id of providersNamed(nodes)) named.add(id);
   }
-  return hostDecisionKeys(deps, [...named].filter((id) => allowed(id)));
+  const providers = [...named].filter((id) => allowed(id));
+  const saved = await hostDecisionKeys(deps, providers);
+  if (!providers.length || !runId || !deps.sealKey || !deps.store.runs) return saved;
+  const carried = await openRunKeys({ runs: deps.store.runs, sealKey: deps.sealKey }, runId);
+  return { ...saved, ...decisionKeysFor(carried ?? {}, { providers, parallelWeb: false, jevWeb: false }) };
 }
 
 /** The host's keys of the decision providers `providers` (bare ids), read as claimSecrets reads its keys and scoped by
