@@ -617,3 +617,34 @@ test("a first start whose run's folder its sandbox does not read back (the attac
   hands.ending();
   await answer.release();
 });
+
+test("while a first start sets its sandbox up, only the set-up's own calls reach it: a tool call's direct computer call waits for the start and, when the set-up fails, runs nothing and answers its words; the owner's channel gets no computer yet", async () => {
+  const { record, answer, client, inCall, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  // A slow read-back that then finds no mount: the set-up fails once `open` lets it answer.
+  let open;
+  const held = new Promise((resolve) => (open = resolve));
+  let reading = false;
+  record.attachOf = async (ref) => {
+    reading = true;
+    await held;
+    return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none" } } };
+  };
+  const first = inTool(() => hands.workspace.write("note.txt", "written\n")).then(() => undefined, (error) => error);
+  await until(() => reading);
+  assert.ok(reading, "the set-up's read-back is underway");
+  const from = record.sent.length;
+  const direct = inCall(...STAT);
+  const owner = await client.call(...STAT);
+  assert.deepEqual(owner, { ok: false, error: { code: "refused", message: NO_COMPUTER_YET } }, "the owner's channel: no computer yet");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(record.sent.slice(from), [], "nothing reached the sandbox while it was set up");
+  open();
+  const refused = await first;
+  assert.ok(refused instanceof Error, "the start failed");
+  assert.deepEqual(await direct, { ok: false, error: { code: "refused", message: refused.message } }, "the direct call answers the start's words");
+  assert.deepEqual(record.sent.slice(from), [], "and ran nothing on it");
+  assert.deepEqual(record.released, [["c1", "delete"]]);
+  hands.ending();
+  await answer.release();
+});
