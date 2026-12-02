@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: feature
+---
+A run's GenAI trace can now carry its content, opt-in and off by default. With `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` (or the pinned conventions' `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`, which decides whenever it is set) in the runner's environment, a run's `invoke_agent` span carries its system prompt, the messages its model was given and the model's text (`gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`), and each `execute_tool` span the call's arguments and, for a call that succeeded, its result (`gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`). Every string goes through the run's redactor before it is kept, and each attribute is at most 16,384 bytes. No run receives the variable; a run in its own process is told by its runner. Off, every span is byte for byte what it was. With it on, the content is stored in the tracing backend, readable by anyone who can read the project's traces there: see "Content capture" in docs/traces.md.

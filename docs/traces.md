@@ -41,8 +41,9 @@ Then open **Explore → Agents** in Sentry ([Sentry: Agents][sentry-agents]):
 - **Cost**: Sentry prices each `chat` span from its tokens and model when its price list knows the model
   ([Sentry: model costs][sentry-costs]); an unknown model costs 0 there. A request billed to a plan, and every turn of a
   plan harness, has `agentrun.billing=plan` and no token counts, so Sentry gives it no cost.
-- **Conversations**: spans grouped by `gen_ai.conversation.id`, which is the run id. Content is off: no span holds a
-  prompt, a message, or a tool's arguments or result, so a conversation shows its calls and no transcript.
+- **Conversations**: spans grouped by `gen_ai.conversation.id`, which is the run id. Content is off by default: no span
+  holds a prompt, a message, or a tool's arguments or result, so a conversation shows its calls and no transcript.
+  [Content capture](#content-capture), below, puts a run's messages on its spans.
 
 Two attributes Sentry reads are filled in by Sentry rather than sent:
 
@@ -54,6 +55,32 @@ Two attributes Sentry reads are filled in by Sentry rather than sent:
   includes the cache for every provider, Anthropic's too.
 
 Reasoning tokens are not on chat spans yet.
+
+## Content capture
+
+Content capture is opt-in and off by default. Set one variable where the server (and any runner) starts:
+
+```sh
+OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
+```
+
+or the pinned conventions' own, `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`, which decides whenever it is
+set (`NO_CONTENT` or `EVENT_ONLY` keep content off). A run never receives either. It covers a run on a pi or CLI
+harness. The run's `invoke_agent` span then
+carries its system prompt (`gen_ai.system_instructions`), the messages its model was given (`gen_ai.input.messages`)
+and the model's text (`gen_ai.output.messages`), and each `execute_tool` span the call's arguments
+(`gen_ai.tool.call.arguments`) and, for a call that succeeded, its result (`gen_ai.tool.call.result`). Every string goes
+through the run's redactor first, and each attribute is at most 16,384 bytes. Details are in
+[AgentRun Server](../packages/serve/README.md#content-capture-opt-in).
+
+Sentry reads these five attributes under these names ([Sentry's conventions][sentry-conventions]). Before you turn it
+on, know where the content goes. It is stored in Sentry with the trace, for as long as Sentry keeps your traces, and
+anyone in your Sentry organization who can open the project can read every prompt, answer and tool result in it: every
+member while the organization's Open Membership is on (Sentry's default: any member can join any team), else the
+members of the teams that own the project, and always the organization's owners and managers
+([Sentry: membership][sentry-membership]). The runner's redactor cuts
+the secrets the run holds; anything else your runs read or write (a customer's document, a file a tool opened, a value
+the model wrote) is sent as it is. Leave it off unless your Sentry project may hold that data.
 
 ## Any other backend, through a Collector
 
@@ -100,6 +127,8 @@ endpoint's origin alone (`[otel] tracing is off: OTEL_EXPORTER_OTLP_ENDPOINT tak
 https://collector.example:4318`). The server and its runs carry on. Put the credential in `OTEL_EXPORTER_OTLP_HEADERS`.
 
 [genai]: https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0
+[sentry-membership]: https://docs.sentry.io/organization/membership/
+[sentry-conventions]: https://github.com/getsentry/sentry-conventions/tree/main/model/attributes/gen_ai
 [genai-agent]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-agent-spans.md#L213-L272
 [otlp-env]: https://github.com/open-telemetry/opentelemetry-specification/blob/v1.62.0/specification/protocol/exporter.md
 [sentry-otlp]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/concepts/otlp/direct/traces.mdx
