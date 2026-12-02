@@ -118,6 +118,8 @@ const alwaysAllowed = (() => {
   }
 })();
 
+/** The children a step started with spawnHold: kept, so their stdin stays open while this process lives. */
+const held = [];
 const said = (event) => config.countFile && appendFileSync(config.countFile, `${JSON.stringify({ at: Date.now(), pid: process.pid, ...event })}\n`);
 const save = (session) => {
   if (!loads) return;
@@ -394,7 +396,9 @@ async function takeTurn(client, session, prompt, signal) {
       if (allowed && config.nativeLog) appendFileSync(config.nativeLog, `${update.title}\n`);
       if (allowed && Array.isArray(s.spawn)) {
         said({ type: "spawned", command: s.spawn[0] });
-        spawn(s.spawn[0], s.spawn.slice(1), { stdio: "ignore" }).on("error", () => {});
+        // spawnHold: its stdin a pipe this process keeps open, for a program that ends when its stdin does.
+        const child = spawn(s.spawn[0], s.spawn.slice(1), { stdio: s.spawnHold ? ["pipe", "ignore", "ignore"] : "ignore" }).on("error", () => {});
+        if (s.spawnHold) held.push(child);
         // Long enough for a host that reads its processes to see this one before the call says it ended.
         await new Promise((resolve) => setTimeout(resolve, s.spawnWaitMs ?? 0));
       }

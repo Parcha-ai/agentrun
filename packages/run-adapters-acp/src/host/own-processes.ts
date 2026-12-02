@@ -108,3 +108,10 @@ export function agentWay(root: number, rootArgv: readonly string[], below: reado
   }
   return undefined;
 }
+
+/** The first process below the launch that is neither on the way down to the agent (agentWay: the launch's own layers
+ *  and the agent) nor `allowed` (our MCP bridge, for a recipe on MCP over stdio): one the agent started. A layer of the
+ *  launch that forks is on the way, and never a stray; anything else below is, whatever it runs. */
+export function strayOf(below: readonly OwnProcess[], way: ReadonlySet<number>, allowed: (p: OwnProcess) => boolean): OwnProcess | undefined {
+  return below.find((p) => !way.has(p.pid) && !allowed(p));
+}

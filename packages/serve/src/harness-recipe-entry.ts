@@ -78,7 +78,7 @@ export function acpRecipeFor(recipe: Recipe, binary: string, release: RecipeArch
     ...(recipe.announces ? { announces: recipe.announces } : {}),
     ...(recipe.ownTools ? { ownTools: recipe.ownTools } : {}),
     ...(recipe.work ? { work: recipe.work } : {}),
-    ...(recipe.quirks.mcpCall || recipe.quirks.permissionTie ? { quirks: { ...(recipe.quirks.mcpCall ? { mcpCall: recipe.quirks.mcpCall } : {}), ...(recipe.quirks.permissionTie ? { permissionTie: recipe.quirks.permissionTie } : {}) } } : {}),
+    ...(recipe.quirks.mcpCall || recipe.quirks.permissionTie || recipe.quirks.mcpHttp ? { quirks: { ...(recipe.quirks.mcpCall ? { mcpCall: recipe.quirks.mcpCall } : {}), ...(recipe.quirks.permissionTie ? { permissionTie: recipe.quirks.permissionTie } : {}), ...(recipe.quirks.mcpHttp ? { mcpHttp: recipe.quirks.mcpHttp } : {}) } } : {}),
   };
 }
 

@@ -1161,13 +1161,15 @@ test("the Antigravity recipe loads under the five rules: agy CLI 1.5.14, each pl
   assert.deepEqual(Object.entries(recipe.keyEnv), [["ANTIGRAVITY_GEMINI_API_KEY", "GEMINI_API_KEY"]]);
   assert.equal(recipe.keyMethod, "gemini-api-key");
   // As harness-check found agy 1.5.14 (its initialize advertises loadSession and no MCP over http; its conversations are
-  // SQLite files in .gemini/antigravity-cli/conversations, which a new process loads from there).
-  assert.deepEqual(recipe.declares, { load: true, mcp: "stdio" });
+  // SQLite files in .gemini/antigravity-cli/conversations, which a new process loads from there). It takes an http server
+  // session/new names all the same (measured on 1.5.14: initialize, tools/list and tools/call over http, no process
+  // started), so our tools go over http and it starts no bridge: the unadvertised quirk below.
+  assert.deepEqual(recipe.declares, { load: true, mcp: "http" });
   assert.deepEqual(recipe.state, [".gemini/antigravity-cli/conversations"]);
   // agy names a call of ours in its tool_call's `name` (`mcp_agentrun_<tool>`), reports its toolSummary beside the
   // arguments, and asks permission for every MCP call, ours included: the title tie answers those.
   assert.deepEqual(recipe.announces, { tool: "name", prefix: "mcp_agentrun_", extras: ["toolSummary"] });
-  assert.deepEqual(recipe.quirks, { permissionTie: "title" });
+  assert.deepEqual(recipe.quirks, { permissionTie: "title", mcpHttp: "unadvertised" });
   // agy's own tools (its shell, its file edits, its subagents' shells) run on the host that runs it once a request is
   // allowed, and settings.json's deny rules do not hold over ACP (agy 1.5.14, measured): every request is refused. It
   // starts servers listed in <cwd>/.agents/mcp_config.json unasked: its work directory is its own, emptied each start.
@@ -1990,4 +1992,22 @@ test("a run's process on its owner's sign-in, its run stopped while queued: a tr
   } finally {
     await runner();
   }
+});
+
+test("the loader takes quirks.mcpHttp \"unadvertised\" on MCP over http and passes it to the adapter's recipe; any other value, or one on MCP over stdio, is refused", async () => {
+  const { acpRecipeFor } = await import("../dist/harness-recipe-entry.js");
+  const taken = parseRecipe(JSON.stringify(recipeOf(undefined, { quirks: { mcpHttp: "unadvertised" } })));
+  assert.deepEqual(acpRecipeFor(taken, "/opt/agent", taken.release.archives[PLATFORM], { on: "keys" }).quirks, { mcpHttp: "unadvertised" });
+  for (const over of [{ quirks: { mcpHttp: "yes" } }, { declares: { load: true, mcp: "stdio" }, quirks: { mcpHttp: "unadvertised" } }]) {
+    const refused = refusalOf(recipeOf(undefined, over));
+    assert.equal(refused.code, RECIPE_CODES.invalid, JSON.stringify(over));
+    assert.match(refused.message, /mcpHttp/, refused.message);
+  }
+});
+
+test("the bundled Antigravity recipe loads on MCP over http with the unadvertised quirk: its own tools refused, no bridge process of ours for the watch to let be", () => {
+  const recipe = parseRecipe(readFileSync(new URL("../../run-adapters-acp/recipes/bundled/antigravity.json", import.meta.url), "utf8"));
+  assert.deepEqual(recipe.declares, { load: true, mcp: "http" });
+  assert.equal(recipe.quirks.mcpHttp, "unadvertised");
+  assert.equal(recipe.ownTools, "refused");
 });

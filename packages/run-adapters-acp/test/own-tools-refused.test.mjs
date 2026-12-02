@@ -6,7 +6,7 @@
 // host lends or an earlier start left there is read; and only in a session directory no one else can write.
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
@@ -99,12 +99,14 @@ test('(ownTools refused) a call of the agent\'s own with effects that runs unask
   const end = await ended(session);
   assert.equal(end.status, 'failed');
   assert.match(String(end.error), new RegExp(ACP_CODES.ownToolRan), String(end.error));
-  const news = fakeEvents(recipe).filter((e) => e.type === 'new').length;
+  // A start is the agent's process starting at all ('start'), before any session is asked of it.
+  const starts = () => fakeEvents(recipe).filter((e) => e.type === 'start' || e.type === 'new' || e.type === 'load').length;
+  const before = starts();
   await session.send('again');
   const again = await ended(session);
   assert.equal(again.status, 'failed');
   assert.match(String(again.error), new RegExp(ACP_CODES.ownToolRan), 'no agent is started again');
-  assert.equal(fakeEvents(recipe).filter((e) => e.type === 'new' || e.type === 'load').length, news, 'no agent is started again');
+  assert.equal(starts(), before, 'no agent process is started again, not even to be refused after it answers initialize');
 });
 
 test('(ownTools refused) a call of the agent\'s own with no effects (a read) that reports completed is not a trip', async (t) => {
@@ -168,15 +170,18 @@ for (const how of ['shim', 'pdeathsig']) {
 
   test(`(ownTools refused, launched under ${how === 'shim' ? 'the parent-watch shim' : 'setpriv'}) a process the agent starts is a trip, named by the file it runs and never by its arguments`, { skip: (!LINUX && 'reads /proc (Linux)') || (how === 'pdeathsig' && !existsSync('/usr/bin/setpriv') && 'needs setpriv') }, async (t) => {
     // A fake canary in its arguments, as a key would be: it must never reach the run's failure.
+    // The tag is this test's alone: the cleanup never ends another copy's daemon, which shares the canary's text.
     const canary = 'FAKE-CANARY-arg-not-a-key-7f3a';
-    const recipe = fakeRecipe(scratch(), { script: [{ native: 'other', title: 'a daemon', input: {}, spawn: daemon(canary), spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
+    const tag = tagOf();
+    const recipe = fakeRecipe(scratch(), { script: [{ native: 'other', title: 'a daemon', input: {}, spawn: daemon(canary, tag), spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
     const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')], options: { parentWatch: how } });
-    t.after(killTagged(canary));
+    t.after(killTagged(tag));
     await session.send('go');
     const end = await ended(session);
     assert.equal(end.status, 'failed');
     assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own \\("node"\\)`), String(end.error));
     assert.doesNotMatch(String(end.error), /FAKE-CANARY|7f3a/);
+    assert.ok(!String(end.error).includes(tag), 'nor the tag beside it');
   });
 }
 
@@ -395,4 +400,61 @@ test('(ownTools refused) a request for the agent\'s own shell left waiting by a 
   assert.deepEqual(answered.map((r) => [r.callId, r.answer, r.settled]), [[parked, 'deny', true]]);
   assert.match(answered[0].words ?? '', /refused at once, with no person asked/);
   assert.throws(() => readFileSync(nativeLog, 'utf8'), /ENOENT/, 'the shell never ran');
+});
+
+/** Our stdio MCP bridge, as the adapter starts it for a recipe on MCP over stdio. */
+const STDIO_BRIDGE = fileURLToPath(new URL('../dist/host/mcp-stdio.js', import.meta.url));
+
+test('(MCP over http, quirks.mcpHttp "unadvertised") an agent that takes our MCP server over http without advertising it runs our tool over http, under the process watch', { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
+  let ran = 0;
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'lookup', args: { q: 'x' } }, { sayLastResult: true }], style: 'antigravity', advertiseHttp: false, askMcp: true }, { ...REFUSED, quirks: { permissionTie: 'title', mcpHttp: 'unadvertised' } });
+  const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => ((ran += 1), 'found'))] });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'completed', end.error);
+  assert.equal(ran, 1);
+  assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'new').map((e) => e.mcp), [['http']]);
+});
+
+test('(MCP over http, no quirk) the same agent is refused at its start: its initialize does not advertise MCP over http', async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [{ say: 'hi' }], style: 'antigravity', advertiseHttp: false }, REFUSED);
+  const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'failed');
+  assert.match(String(end.error), new RegExp(`${ACP_CODES.capabilityMismatch}.*MCP over http`), String(end.error));
+  assert.equal(fakeEvents(recipe).filter((e) => e.type === 'new').length, 0, 'no session was opened');
+});
+
+test('(ownTools refused, MCP over http) a process with our stdio bridge\'s arguments is a trip: over http the agent starts no bridge, so nothing it starts is let be', { skip: !LINUX && 'reads /proc (Linux)' }, async (t) => {
+  const tag = tagOf();
+  // The bridge itself, its stdin held open so it lives, tagged after its file (it reads no arguments).
+  const recipe = fakeRecipe(scratch(), { script: [{ native: 'other', title: 'a bridge', input: {}, spawn: [process.execPath, STDIO_BRIDGE, tag], spawnHold: true, spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
+  assert.equal(recipe.declares.mcp, 'http');
+  const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')] });
+  t.after(killTagged(tag));
+  await session.send('go');
+  const end = await ended(session);
+  assert.equal(end.status, 'failed', 'a bridge the adapter never asked for is the agent\'s own process');
+  assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own`), String(end.error));
+});
+
+test('recipeProblems takes quirks.mcpHttp "unadvertised" on MCP over http alone, and names any other value', () => {
+  const base = { id: 'x', command: '/bin/true', billing: { kind: 'plan', maxTurns: 1, maxToolCalls: 1 }, declares: { load: true, mcp: 'http' } };
+  assert.deepEqual(recipeProblems({ ...base, quirks: { mcpHttp: 'unadvertised' } }), []);
+  assert.ok(recipeProblems({ ...base, quirks: { mcpHttp: 'yes' } }).some((p) => /mcpHttp/.test(p)));
+  assert.ok(recipeProblems({ ...base, declares: { load: true, mcp: 'stdio' }, quirks: { mcpHttp: 'unadvertised' } }).some((p) => /mcpHttp.*http/.test(p)));
+});
+
+test('strayOf: a layer of the launch that forks, on the way down to the agent, is never a stray; every other process below is, but the one allowed', async () => {
+  const { strayOf } = await import('../dist/host/own-processes.js');
+  const p = (pid, parent, exe) => ({ pid, parent, exe, argv: [exe] });
+  // bwrap (10, the root) forks the shim (11), which forks the agent (12): the way is all three.
+  const way = new Set([10, 11, 12]);
+  const bridge = p(13, 12, '/usr/bin/node');
+  const allowed = (x) => x.pid === bridge.pid;
+  assert.equal(strayOf([p(11, 10, '/usr/bin/node'), p(12, 11, '/opt/agy'), bridge], way, allowed), undefined, 'the shim, the agent and the bridge');
+  assert.equal(strayOf([p(11, 10, '/usr/bin/node'), p(12, 11, '/opt/agy'), bridge], way, () => false)?.pid, 13, 'the bridge, not allowed');
+  assert.equal(strayOf([p(11, 10, '/usr/bin/node'), p(12, 11, '/opt/agy'), p(14, 12, '/bin/sh')], way, allowed)?.pid, 14);
+  assert.equal(strayOf([p(11, 10, '/usr/bin/node'), p(15, 11, '/usr/bin/curl')], way, allowed)?.pid, 15, 'a second child of a layer is no layer');
 });

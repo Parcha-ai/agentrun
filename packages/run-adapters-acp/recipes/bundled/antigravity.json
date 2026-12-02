@@ -39,8 +39,8 @@
   "signIn": { "args": ["--login"], "homeArg": "--gemini-dir", "terms": "https://antigravity.google/terms" },
   "announces": { "tool": "name", "prefix": "mcp_agentrun_", "extras": ["toolSummary"] },
   "state": [".gemini/antigravity-cli/conversations"],
-  "declares": { "load": true, "mcp": "stdio" },
-  "quirks": { "permissionTie": "title" },
+  "declares": { "load": true, "mcp": "http" },
+  "quirks": { "permissionTie": "title", "mcpHttp": "unadvertised" },
   "ownTools": "refused",
   "work": "fresh"
 }

@@ -31,7 +31,7 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { agentWay, argvOf, childrenListed, ownProcesses } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenListed, ownProcesses, strayOf } from "./host/own-processes.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
@@ -865,7 +865,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         else {
           const pid = agent.pid;
           const node = realpathSync(process.execPath);
-          const bridge = (p: { exe: string | undefined; argv: readonly string[] }) => (p.exe === node || p.exe === process.execPath) && p.argv[1] === STDIO_BRIDGE;
+          // Over http the agent is given no bridge to start, so nothing it starts is let be, whatever its arguments say.
+          const stdio = recipe.declares.mcp === "stdio";
+          const bridge = (p: { exe: string | undefined; argv: readonly string[] }) => stdio && (p.exe === node || p.exe === process.execPath) && p.argv[1] === STDIO_BRIDGE;
           // The agent's own process is found once, below the launch's own layers (agentWay), and the way down to it kept:
           // any process off that way but our bridge is one the agent started. Found by the time it answers initialize,
           // or the start is refused (below).
@@ -876,7 +878,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             rt.ownWay ??= agentWay(pid, argvOf(pid), below, layers, own);
             const way = rt.ownWay;
             if (!way) return;
-            const stray = below.find((p) => !way.has(p.pid) && !bridge(p));
+            const stray = strayOf(below, way, bridge);
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
           };
@@ -921,7 +923,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const caps = init.agentCapabilities ?? {};
       const missing: string[] = [];
       if (recipe.declares.load && !caps.loadSession) missing.push("session/load (agentCapabilities.loadSession)");
-      if (recipe.declares.mcp === "http" && !caps.mcpCapabilities?.http) missing.push("MCP over http (agentCapabilities.mcpCapabilities.http)");
+      if (recipe.declares.mcp === "http" && !caps.mcpCapabilities?.http && recipe.quirks?.mcpHttp !== "unadvertised") missing.push("MCP over http (agentCapabilities.mcpCapabilities.http)");
       if (missing.length) throw new Error(`${ACP_CODES.capabilityMismatch}: the recipe declares ${missing.join(" and ")}, which the agent's initialize does not advertise`);
       // The recipe's sign-in method, told before any session opens: one the agent lists, or none is tried.
       if (recipe.authMethod) {

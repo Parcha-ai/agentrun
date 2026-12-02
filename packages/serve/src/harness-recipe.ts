@@ -112,7 +112,9 @@ export interface Recipe {
   readonly declares: { readonly load: boolean; readonly mcp: "http" | "stdio" };
   /** `permissionTie: "title"`: the adapter answers the agent's permission request for one of our announced calls
    *  allow_once (Cursor's way); absent, every request goes to the server's gate. */
-  readonly quirks: { readonly mcpCall?: "match" | "mint"; readonly permissionTie?: "title" };
+  /** `mcpHttp: "unadvertised"`: on MCP over http, the agent takes our server over http though its initialize does not
+   *  advertise it (agy's); absent, such an agent is refused at its start. */
+  readonly quirks: { readonly mcpCall?: "match" | "mint"; readonly permissionTie?: "title"; readonly mcpHttp?: "unadvertised" };
   /** `"refused"`: the agent's own tools never run. The adapter refuses every permission request that is not for one of
    *  our tools without asking the server's gate, and ends the run if the agent runs something of its own anyway (the
    *  adapter's ownTools). */
@@ -350,7 +352,8 @@ export function recipeProblems(parsed: unknown): { code: RecipeCode; words: stri
   // The announces field, and the title tie that needs it: the ACP package's rule (announcesProblems), the one definition.
   // Without that package no recipe runs.
   for (const words of acpPackage()?.announcesProblems(r.announces, isPlain(r.quirks) ? r.quirks.permissionTie : undefined) ?? []) say(RECIPE_CODES.invalid, words);
-  if (r.quirks !== undefined && (!isPlain(r.quirks) || Object.keys(r.quirks).some((k) => k !== "mcpCall" && k !== "permissionTie") || (r.quirks.mcpCall !== undefined && r.quirks.mcpCall !== "match" && r.quirks.mcpCall !== "mint") || (r.quirks.permissionTie !== undefined && r.quirks.permissionTie !== "title"))) say(RECIPE_CODES.invalid, 'quirks is { "mcpCall": "match" or "mint", "permissionTie": "title" }');
+  if (r.quirks !== undefined && (!isPlain(r.quirks) || Object.keys(r.quirks).some((k) => k !== "mcpCall" && k !== "permissionTie" && k !== "mcpHttp") || (r.quirks.mcpCall !== undefined && r.quirks.mcpCall !== "match" && r.quirks.mcpCall !== "mint") || (r.quirks.permissionTie !== undefined && r.quirks.permissionTie !== "title") || (r.quirks.mcpHttp !== undefined && r.quirks.mcpHttp !== "unadvertised"))) say(RECIPE_CODES.invalid, 'quirks is { "mcpCall": "match" or "mint", "permissionTie": "title", "mcpHttp": "unadvertised" }');
+  else if (isPlain(r.quirks) && r.quirks.mcpHttp !== undefined && isPlain(declares) && declares.mcp !== "http") say(RECIPE_CODES.invalid, 'the quirk mcpHttp is for a recipe on MCP over http ("declares": { "mcp": "http" }) alone');
   if (r.ownTools !== undefined && r.ownTools !== "refused") say(RECIPE_CODES.invalid, 'ownTools is "refused"');
   if (r.work !== undefined && r.work !== "fresh") say(RECIPE_CODES.invalid, 'work is "fresh"');
   if (r.description !== undefined && typeof r.description !== "string") say(RECIPE_CODES.invalid, "description is a string");

@@ -128,6 +128,11 @@ export interface AcpRecipe {
      *  that asks for every MCP call whatever its config says (Cursor 2026.11.13: its allowlist with allow: [], which keeps
      *  it from writing files unasked, asks for each). Absent: every permission request goes to the host's gate. */
     readonly permissionTie?: "title";
+    /** `unadvertised`: on MCP over http, the agent takes our server over http though its initialize does not advertise
+     *  mcpCapabilities.http (Antigravity 1.5.14 advertises no mcpCapabilities, and connects to an http server session/new
+     *  names). Our server is then never behind a process the agent starts, so under ownTools "refused" every process it
+     *  starts is its own. Only with declares.mcp "http". Absent: an agent that does not advertise http is refused. */
+    readonly mcpHttp?: "unadvertised";
   };
   /** `refused`: the agent's own tools never run. Every permission request it makes that is not for one of our tools
    *  (the title tie, quirks.permissionTie) is answered reject_once at once: never put to the host's gate, whatever the
@@ -210,7 +215,9 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
     if (typeof allow?.form !== "string" || !Object.hasOwn(ALLOW_FORMS, allow.form)) problems.push(`the allowFile form ${JSON.stringify(allow?.form ?? null)} is none of ${Object.keys(ALLOW_FORMS).join(", ")}`);
     if (path && Object.keys(recipe.files ?? {}).some((file) => homePath(file) === path)) problems.push(`the allowFile ${JSON.stringify(allow!.path)} is also one of the recipe's files`);
   }
-  const quirks = recipe.quirks as { mcpCall?: unknown; permissionTie?: unknown } | undefined;
+  const quirks = recipe.quirks as { mcpCall?: unknown; permissionTie?: unknown; mcpHttp?: unknown } | undefined;
+  if (quirks?.mcpHttp !== undefined && quirks.mcpHttp !== "unadvertised") problems.push(`the quirk mcpHttp ${JSON.stringify(quirks.mcpHttp)} is not "unadvertised"`);
+  else if (quirks?.mcpHttp !== undefined && (recipe.declares as { mcp?: unknown } | undefined)?.mcp !== "http") problems.push(`the quirk mcpHttp is for a recipe on MCP over http (declares.mcp "http") alone`);
   problems.push(...announcesProblems(recipe.announces, quirks?.permissionTie));
   if (quirks?.permissionTie !== undefined && quirks.permissionTie !== "title") problems.push(`the quirk permissionTie ${JSON.stringify(quirks.permissionTie)} is not "title"`);
   const { ownTools, work } = recipe as { ownTools?: unknown; work?: unknown };
