@@ -3,7 +3,7 @@
 // and verifies the cut's archives as the verify job does (.github/actions/release-archives), and keeps `.release/` as the artifact
 // `release-archives-<tree>`, named for the cut's tree. A tag cut off main is that main commit plus the release's own files, so when
 // its tree is the tree the queue's run cut, those are its archives, verified.
-//   node scripts/release-prebuilt.mjs   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT; the checkout is the tag)
+//   node scripts/release-prebuilt.mjs   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT, RELEASE_TAG; the checkout is the tag)
 // It writes prebuilt=true with prebuilt-run and prebuilt-artifact, or prebuilt=false and why. It never fails a release: a
 // lookup that cannot be read, or finds nothing, leaves the verify job to build the archives itself.
 //   node scripts/release-prebuilt.mjs --match   (GITHUB_OUTPUT; the checkout is the tag, built and folded, the queue's .release/ in it)
@@ -20,11 +20,38 @@ import { getJson } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
 import { npmSpawnSync } from './npm-command.mjs';
 
+/** [major, minor, patch, beta] of a release tag (a release sorts after its betas), or undefined. */
+const versionOf = tag => {
+  const match = /^v(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$/.exec(String(tag ?? ''));
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? Infinity : Number(match[4])] : undefined;
+};
+const compareVersions = (a, b) => a.reduce((order, part, index) => order || Math.sign(part - b[index]), 0);
+
+/**
+ * The release before `tag`: the newest version tag below it, as `{ tag, at }`, `at` its commit's committer time (when it was cut;
+ * release tags are lightweight, pushed after their commit), or undefined when there is none or it can't be told.
+ */
+export async function previousRelease({ tag, api }) {
+  const here = versionOf(tag);
+  if (!here) return undefined;
+  const refs = await api('git/matching-refs/tags/v');
+  const below = (Array.isArray(refs) ? refs : [])
+    .map(ref => ({ tag: String(ref?.ref ?? '').replace(/^refs\/tags\//, ''), sha: ref?.object?.sha, type: ref?.object?.type }))
+    .filter(each => each.type === 'commit' && typeof each.sha === 'string' && versionOf(each.tag) && compareVersions(versionOf(each.tag), here) < 0)
+    .sort((a, b) => compareVersions(versionOf(b.tag), versionOf(a.tag)));
+  if (!below.length) return undefined;
+  const at = (await api(`commits/${below[0].sha}`))?.commit?.committer?.date;
+  return typeof at === 'string' && !Number.isNaN(Date.parse(at)) ? { tag: below[0].tag, at } : undefined;
+}
+
 /** The artifact name for the archives of a cut whose tree is `tree`. */
 export const artifactName = tree => `release-archives-${tree}`;
 
 /** ci.yml's job that builds them. */
 export const JOB = 'release-archives';
+
+/** The release-archives step that cuts the commit. It reads the tags the job's checkout fetched, so a release cut after it started is one the queue's cut could not know. */
+export const CUT_STEP = 'Cut this commit as release-cut.yml will, tagged in this checkout only';
 
 const QUEUE_BRANCH = 'gh-readonly-queue/main/';
 const CI = '.github/workflows/ci.yml';
@@ -34,9 +61,11 @@ const CI = '.github/workflows/ci.yml';
  * commit's parents; `api(path)` reads the repository's REST API (`actions/...`). Only a ci.yml merge_group run on main's queue of
  * exactly the tag's one parent counts: that run ran that commit's code, the code the tag carries. The newest such run is read. The
  * queue merges on the jobs main requires, and release-archives is not one, so it may still be running: it is waited for until
- * `deadline` (ms since the epoch), read every `every` ms, and its artifact taken only when it passed.
+ * `deadline` (ms since the epoch), read every `every` ms, and its artifact taken only when it passed. `previous` is the release
+ * before this tag ({ tag, at }, its cut commit's time; previousRelease): when it was cut after the queue's cut step started, the
+ * queue cut without it, so with another version and another tree, and its archives are not waited for.
  */
-export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Date.now, deadline = now() + 12 * 60_000, every = 15_000 }) {
+export async function findPrebuilt({ tree, parents, api, previous, wait = sleep, now = Date.now, deadline = now() + 12 * 60_000, every = 15_000 }) {
   if (parents.length !== 1) return { found: false, reason: `the tag has ${parents.length} parents: only a cut off main (one parent) has queue-built archives` };
   const [parent] = parents;
   const name = artifactName(tree);
@@ -51,6 +80,10 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
     const jobs = await api(`actions/runs/${run}/jobs?per_page=100`);
     const job = (Array.isArray(jobs?.jobs) ? jobs.jobs : []).find(each => each?.name === JOB);
     if (!job) return { found: false, reason: `the merge queue run ${run} of ${parent} has no ${JOB} job` };
+    const cut = (Array.isArray(job.steps) ? job.steps : []).find(step => step?.name === CUT_STEP);
+    if (previous && typeof cut?.started_at === 'string' && Date.parse(previous.at) > Date.parse(cut.started_at)) {
+      return { found: false, reason: `the merge queue run ${run} of ${parent} cut at ${cut.started_at}, before ${previous.tag} was cut at ${previous.at}: its cut is another tree` };
+    }
     if (job.status === 'completed') {
       if (job.conclusion !== 'success') return { found: false, reason: `${JOB} in the merge queue run ${run} of ${parent} concluded ${job.conclusion}` };
       break;
@@ -115,7 +148,10 @@ if (isMain(import.meta) && process.argv.includes('--match')) {
   try {
     const tree = git(['rev-parse', 'HEAD^{tree}']);
     const parents = git(['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
-    said = await findPrebuilt({ tree, parents, api: path => getJson(`https://api.github.com/repos/${repository}/${path}`, { token }) });
+    const api = path => getJson(`https://api.github.com/repos/${repository}/${path}`, { token });
+    // Only a shortcut: a previous release that can't be read leaves the wait as it was.
+    const previous = await previousRelease({ tag: process.env.RELEASE_TAG, api }).catch(() => undefined);
+    said = await findPrebuilt({ tree, parents, api, previous });
   } catch (error) {
     said = { found: false, reason: `the queue's archives could not be looked up (${error instanceof Error ? error.message : 'unknown error'})` };
   }

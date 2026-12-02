@@ -2,11 +2,12 @@
 // tag's one parent, once its release-archives job passed, named for the tag's tree; anything else builds them in the verify job.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
-import { artifactName, findPrebuilt, JOB, matchArchives } from './release-prebuilt.mjs';
+import { parse } from 'yaml';
+import { artifactName, CUT_STEP, findPrebuilt, JOB, matchArchives, previousRelease } from './release-prebuilt.mjs';
 
 const PARENT = 'a'.repeat(40);
 const TREE = 'b'.repeat(40);
@@ -80,6 +81,67 @@ test('a job still running at the deadline, one that did not pass, or none at all
   }
   const none = async path => (path.includes('/jobs?') ? { jobs: [{ name: 'verify', status: 'completed', conclusion: 'success' }] } : fake().api(path));
   assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api: none, ...clock() }), { found: false, reason: `the merge queue run 1 of ${PARENT} has no ${JOB} job` });
+});
+
+// The queue's cut step reads the tags its checkout fetched: a release cut after the step started is one the queue cut without.
+const cutAt = started_at => ({ steps: [{ name: 'Run actions/checkout@v4', status: 'completed', started_at: '2026-12-02T22:00:00Z' }, { name: CUT_STEP, started_at }] });
+const BEFORE = { tag: 'v0.1.0-beta.113', at: '2026-12-02T22:05:00Z' };
+const AFTER = { tag: 'v0.1.0-beta.113', at: '2026-12-02T22:16:00Z' };
+
+test('a release cut after the queue\'s cut step started makes the queue\'s tree another one: no wait, no artifact read', async () => {
+  for (const job of [{ status: 'in_progress', ...cutAt('2026-12-02T22:10:00Z') }, { status: 'completed', conclusion: 'success', ...cutAt('2026-12-02T22:10:00Z') }]) {
+    const { api, read } = fake({ jobs: [job] });
+    const time = clock();
+    const said = await findPrebuilt({ tree: TREE, parents: [PARENT], api, previous: AFTER, ...time });
+    assert.deepEqual(said, { found: false, reason: `the merge queue run 1 of ${PARENT} cut at 2026-12-02T22:10:00Z, before v0.1.0-beta.113 was cut at 2026-12-02T22:16:00Z: its cut is another tree` });
+    assert.equal(time.now(), 0, 'nothing is waited for');
+    assert.ok(!read.some(path => path.includes('/artifacts?')));
+  }
+});
+
+test('a release cut before the cut step started, a cut step not started yet, or no release before waits for the queue as before', async () => {
+  for (const [previous, steps] of [[BEFORE, cutAt('2026-12-02T22:10:00Z')], [AFTER, cutAt(null)], [AFTER, { steps: [] }], [AFTER, {}], [undefined, cutAt('2026-12-02T22:10:00Z')]]) {
+    const { api } = fake({ jobs: [{ status: 'in_progress', ...steps }, { status: 'completed', conclusion: 'success', ...steps }] });
+    const time = clock();
+    assert.deepEqual(await findPrebuilt({ tree: TREE, parents: [PARENT], api, previous, ...time }), { found: true, run: 1, artifact: `release-archives-${TREE}` });
+    assert.equal(time.now(), 15_000);
+  }
+});
+
+test('the release before a tag is the newest version tag below it, by number, with its commit\'s time', async () => {
+  const sha = n => String(n).padStart(40, '0');
+  const refs = [
+    ['v0.1.0-beta.9', 9], ['v0.1.0-beta.112', 112], ['v0.1.0-beta.113', 113], ['v0.1.0-beta.114', 114], ['v0.1.0-beta.115', 115],
+    ['v0.0.9', 1], ['latest', 2], ['v0.1.0-beta.113-x', 3],
+  ].map(([name, n]) => ({ ref: `refs/tags/${name}`, object: { sha: sha(n), type: 'commit' } }));
+  const read = [];
+  const api = (all, dates = {}) => async path => {
+    read.push(path);
+    if (path === 'git/matching-refs/tags/v') return all;
+    const match = /^commits\/(\w+)$/.exec(path);
+    if (match) return { commit: { committer: { date: dates[match[1]] ?? '2026-12-02T22:16:00Z' } } };
+    throw new Error(`unexpected read ${path}`);
+  };
+  assert.deepEqual(await previousRelease({ tag: 'v0.1.0-beta.114', api: api(refs) }), { tag: 'v0.1.0-beta.113', at: '2026-12-02T22:16:00Z' });
+  assert.equal(read.at(-1), `commits/${sha(113)}`);
+  const annotated = refs.map(ref => (ref.ref.endsWith('beta.113') ? { ...ref, object: { ...ref.object, type: 'tag' } } : ref));
+  assert.equal((await previousRelease({ tag: 'v0.1.0-beta.114', api: api(annotated) })).tag, 'v0.1.0-beta.112', 'a tag object is not a release cut');
+  assert.equal((await previousRelease({ tag: 'v0.1.1-beta.1', api: api([...refs, { ref: 'refs/tags/v0.1.0', object: { sha: sha(7), type: 'commit' } }]) })).tag, 'v0.1.0', 'a release follows its betas');
+  const tens = ['v0.1.0-beta.10', 'v0.1.0-beta.99'].map((name, n) => ({ ref: `refs/tags/${name}`, object: { sha: sha(n + 20), type: 'commit' } }));
+  assert.equal((await previousRelease({ tag: 'v0.1.0-beta.100', api: api(tens) })).tag, 'v0.1.0-beta.99', 'by number, not as text');
+  assert.equal(await previousRelease({ tag: 'v0.0.9', api: api(refs) }), undefined, 'nothing below');
+  assert.equal(await previousRelease({ tag: 'v0.1.0-beta.114', api: api(refs, { [sha(113)]: 'not a time' }) }), undefined);
+  read.length = 0;
+  for (const tag of [undefined, '', 'main', 'v1.2']) assert.equal(await previousRelease({ tag, api: api(refs) }), undefined);
+  assert.deepEqual(read, [], 'a tag that is no version reads nothing');
+});
+
+test('ci.yml\'s release-archives job cuts in the step named CUT_STEP', () => {
+  const steps = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')).jobs[JOB].steps;
+  const cut = steps.filter(step => step.name === CUT_STEP);
+  assert.equal(cut.length, 1);
+  assert.match(cut[0].run, /scripts\/release-cut\.mjs --local /);
+  assert.ok(steps.findIndex(step => String(step.uses ?? '').startsWith('actions/checkout@')) < steps.indexOf(cut[0]), 'the checkout that fetches the tags comes first');
 });
 
 test('archives of another tree, or expired ones, are not this tag\'s', async () => {
