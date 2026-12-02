@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
-import { mode2Run } from "./fixtures/mode2-mounted-run.mjs";
+import { KEY, mode2Run } from "./fixtures/mode2-mounted-run.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const { sealMcpCredential } = await import("../dist/store/index.js");
@@ -62,13 +62,16 @@ function filesUnder(dir, at = "") {
   });
 }
 
-/** Each of the three tools called through `call` (a tool by its catalog name), and the run's files under `folder` after:
- *  HELD reaches none of the model's answers, and no file the gateway filed. Every output is read before any is asserted,
- *  so a failure names each one that kept the value. */
-async function assertCut(call, folder) {
+/** Every file of the run's folder `key` on the Archil `disk`, by its path there, with its text. */
+const filesOnDisk = (disk, key) => [...disk.files.entries()].filter(([path]) => path.startsWith(`${key}/`)).map(([path, bytes]) => [path.slice(key.length + 1), Buffer.from(bytes).toString("utf8")]);
+
+/** Each of the three tools called through `call` (a tool by its catalog name), and the run's files after (`filed()`, by
+ *  their paths in the run's folder): HELD reaches none of the model's answers, and no file the gateway filed. Every
+ *  output is read before any is asserted, so a failure names each one that kept the value. */
+async function assertCut(call, filed) {
   const said = {};
   for (const name of GRANTS) said[name] = await call(name);
-  const files = filesUnder(folder).filter(([path]) => path.startsWith("acme-out/") || path.startsWith("evidence/mcp/acme/"));
+  const files = filed().filter(([path]) => path.startsWith("acme-out/") || path.startsWith("evidence/mcp/acme/"));
   const kept = [
     ...Object.entries(said).filter(([, text]) => text.includes(HELD)).map(([name]) => `the model's answer of ${name}`),
     ...files.filter(([, text]) => text.includes(HELD)).map(([path]) => `the run's file ${path.replace(/-[0-9T-]+Z?-[0-9a-f]{8}/, "-<time>-<id>")}`),
@@ -91,10 +94,14 @@ const callOf = (tools, nameOf) => async (catalog) => {
 for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]]) {
   test(`${name}: a tool's answer echoing a value the run's redactor holds is cut of it in the model's answer, the filed answer and the long answer's filed rest`, { timeout: 120_000 }, async (t) => {
     const { fake, register } = await fakeAcme(t);
-    const run = await mode2Run(t, { harness, disk: new FakeArchilDisk(), mcp: { grants: GRANTS, pin: PIN(fake.url), toolSettings: SETTINGS, before: register, deps: { mcpLoopback: true } } });
+    const disk = new FakeArchilDisk();
+    const run = await mode2Run(t, { harness, disk, mcp: { grants: GRANTS, pin: PIN(fake.url), toolSettings: SETTINGS, before: register, deps: { mcpLoopback: true } } });
     const redact = runRedactor();
     const { spec } = await run.claimNext((launch, given, deps, claim) => build(launch, { ...given, redact }, deps, claim));
-    await assertCut(callOf(spec.mcp.tools, (one) => spec.mcp.catalogOf(one.name)), run.scratch);
+    // The run's sandbox starts at its first tool call that uses it, and filing makes none: what the gateway files lands
+    // in the run's folder on the disk.
+    await assertCut(callOf(spec.mcp.tools, (one) => spec.mcp.catalogOf(one.name)), () => filesOnDisk(disk, KEY));
+    assert.deepEqual(run.mounts, [], "the MCP's filing made no sandbox");
   });
 }
 
@@ -116,7 +123,7 @@ test("a run's own process (its runner's MCP, heldFor), Mode 1: the runner's reda
   const mcp = await side.held.mcp({ appendRoot: async () => {} });
   assert.ok(mcp, "the run's MCP");
   assert.ok(!redact(`the credential ${TOKEN}`).includes(TOKEN), "the credential the claim opened joins the runner's redactor (hold)");
-  await assertCut(callOf(mcp.tools, (one) => one.catalog), runFolder(data, "agent-own", "run-own"));
+  await assertCut(callOf(mcp.tools, (one) => one.catalog), () => filesUnder(runFolder(data, "agent-own", "run-own")));
 });
 
 test("the gateway itself: with the run's redactor, an error answer and an answer with a block that is not text (filed whole as JSON) are cut of its value; given none, it does not start", { timeout: 60_000 }, async (t) => {
