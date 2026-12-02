@@ -14,16 +14,18 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: npm-beta-release
-  cancel-in-progress: false
+# No run-wide concurrency group: each upload job (publish, pypi, box) has its own, so a release's gate, verify job and images run
+# while the release before it uploads, and the jobs after its uploads (fresh-install, image-release, chart, github-release, website)
+# hold nothing. The cut tags a release only once every release before it has started its uploads (scripts/release-cut.mjs
+# --wait-for-release), so no more than one run waits for a group, where a newer job would cancel the pending one.
 
 jobs:
   # The release's preconditions, checked once before anything else starts: the tag is a reviewed beta tag, the run was
   # dispatched at it, it is newer than what is out and is the version the manifests at it say, and the tagged commit passed
   # every check main requires, and its tree is the one the release gate ran on (the release pull request's "Gated cut:"
   # line). Every other job needs it. The jobs the npm-release approval holds (publish, pypi, box) wait for it and for the
-  # verify job, so they all ask for approval at the same moment and one approval covers them. Anyone with write access may dispatch the workflow;
+  # verify job, so they all ask for approval at the same moment and one approval covers them: the verify job's last step waits until
+  # the uploads of every older release have finished, so none of the three waits behind another run's in its group. Anyone with write access may dispatch the workflow;
   # the npm-release environment's required reviewers are the approval, and nothing here names a person.
   gate:
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
@@ -182,6 +184,12 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           overwrite: true
+      # Last: until every older release run has finished its uploads (publish, pypi, box), up to 40 minutes, then on. This run's
+      # upload jobs then start together, ask for one approval, and find their concurrency groups free.
+      - name: Wait until the releases before this one have uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-cut.mjs --wait-for-uploads
 
   # Publishes the archives the verify job checked, with the npm OIDC token. It installs no package and runs no code from the
   # registry: npm at an exact version (npm bundles its own dependencies), the repository's scripts, which import nothing but
@@ -189,6 +197,9 @@ jobs:
   publish:
     needs: verify
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    concurrency:
+      group: npm-beta-release
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: npm-release
@@ -438,6 +449,9 @@ jobs:
   pypi:
     needs: verify
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    concurrency:
+      group: pypi-beta-release
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: npm-release
@@ -490,7 +504,7 @@ jobs:
       # action writes <archive>.publish.attestation beside each archive before it uploads and refuses a directory that
       # already holds one, so the first try's attestations go before the second. The first try may have uploaded some of the
       # archives before one was refused, so the second skips a file PyPI already has: every archive here was absent from PyPI
-      # when the probes above asked, and the release's concurrency group lets no other run upload in between.
+      # when the probes above asked, and this job's concurrency group lets no other run's pypi upload in between.
       - name: Upload to PyPI
         id: upload
         if: steps.stage.outputs.publish == 'true'
@@ -655,6 +669,9 @@ jobs:
 
   # Tags the two builds as one image, ghcr.io/parcha-ai/agentrun-server:<tag> and :beta, once the approved publish job has
   # published the packages and their fresh installation (fresh-install) passed. A manifest list over the two digests, each with its SBOM and max provenance: seconds.
+  # :beta follows npm's latest serve, which only moves forward, so an older release's run that ends late (a re-run, a slow fresh
+  # installation) never takes it back (scripts/image-beta.mjs). No concurrency group: GitHub keeps one job pending in a group and a
+  # newer one cancels it, which would skip that release's chart and GitHub release.
   image-release:
     needs: [fresh-install, image]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
@@ -680,6 +697,15 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Match the checkout to the provenance commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
       - name: Tag the release from the two digests
         working-directory: ${{ runner.temp }}/digests
         run: |
@@ -687,8 +713,36 @@ jobs:
           [ "$#" -eq 2 ] || { echo "::error::expected the amd64 and arm64 digests, found $#: $*" >&2; exit 1; }
           refs=()
           for digest in "$@"; do refs+=("$IMAGE@sha256:$digest"); done
-          docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" --tag "$IMAGE:beta" "${refs[@]}"
+          docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "${refs[@]}"
           docker buildx imagetools inspect "$IMAGE:$RELEASE_TAG"
+      # beta names this release, or npm's newer latest serve once its image is tagged. Read again after each move: an answer that
+      # changed means a newer release published in between, and beta moves again, so the last run to write leaves it on the newest.
+      - name: Move beta forward
+        run: |
+          moved=
+          for try in 1 2 3; do
+            target="$(node scripts/image-beta.mjs --tag "$RELEASE_TAG")"
+            [ "$target" = "$moved" ] && exit 0
+            # This run tagged its own image above. A newer release's image may not be tagged yet: only the registry saying so leaves
+            # beta to that release's job; any other failed read is tried again, then fails the job (release-retry.yml re-runs it).
+            if [ "$target" != "$RELEASE_TAG" ]; then
+              found=
+              for read in 1 2 3; do
+                if said="$(docker buildx imagetools inspect "$IMAGE:$target" 2>&1)"; then found=yes; break; fi
+                if grep -qiE ': not found|manifest unknown' <<< "$said"; then found=no; break; fi
+                echo "::warning::$IMAGE:$target could not be read (try $read of 3): $said"
+                sleep 15
+              done
+              if [ "$found" = no ]; then
+                echo "::notice::$IMAGE:beta stays: npm's latest serve is ${target#v}, whose image is not tagged yet; its release moves beta"
+                exit 0
+              fi
+              [ "$found" = yes ] || { echo "::error::$IMAGE:$target could not be read after 3 tries; $IMAGE:beta was not moved"; exit 1; }
+            fi
+            docker buildx imagetools create --tag "$IMAGE:beta" "$IMAGE:$target"
+            moved="$target"
+          done
+          echo "::warning::npm's latest serve changed on each of 3 reads; $IMAGE:beta names $moved"
 
   # The box image (packages/computer/box): what a remote computer with an Archil mount starts from, published once per
   # recipe as ghcr.io/parcha-ai/agentrun-box:<recipe hash> (box/recipe.mjs recipeHash) and tagged with the release, for
@@ -701,6 +755,9 @@ jobs:
   box:
     needs: verify
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
+    concurrency:
+      group: box-beta-release
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: npm-release

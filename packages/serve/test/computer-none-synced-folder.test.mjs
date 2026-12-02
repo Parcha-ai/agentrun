@@ -15,6 +15,7 @@ import { recordedMount } from "../../computer/dist/index.js";
 import { DaytonaProvider } from "../../computer/dist/daytona.js";
 import { unpackLabels } from "../../computer/dist/hosted/values.js";
 import { ModalProvider } from "../../computer/dist/modal.js";
+import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
 import { computerSpecOf } from "../dist/workspace/computer-deps.js";
@@ -87,13 +88,16 @@ test("a Modal sandbox under none holds the run's folder synced, with its network
     const sdk = modalRecorder();
     const { workspace, asked } = folder();
     const lines = [];
+    // The claim makes no sandbox: it starts at the run's first tool call that uses it, made here as that call makes it.
+    const answer = await computerForClaim({ runId: RUN, epoch: 1, network, computer: { kind: "sandbox", provider: "modal" } }, store, {
+      mode: 2, kinds: KINDS, sealKey,
+      providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
+      spec: computerSpecOf({}),
+      workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
+    });
+    assert.equal(sdk.created.length, 0, `${network}: the claim asked Modal for no sandbox`);
     await assert.rejects(
-      computerForClaim({ runId: RUN, epoch: 1, network, computer: { kind: "sandbox", provider: "modal" } }, store, {
-        mode: 2, kinds: KINDS, sealKey,
-        providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
-        spec: computerSpecOf({}),
-        workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
-      }),
+      bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()),
       (error) => error.message === "Modal could not start a sandbox computer: Modal answered with an error. The server log has the details.",
       network,
     );
@@ -118,13 +122,16 @@ test("a Daytona sandbox with its Archil relay under none mounts Archil, held to 
   const keys = { DAYTONA_API_KEY: "fake-test-key", DAYTONA_ARCHIL_EGRESS: EGRESS, AGENTRUN_DAYTONA_SNAPSHOT: SNAPSHOT };
   const api = daytonaRecorder();
   const { workspace, asked } = folder();
+  // The claim makes no sandbox: it starts at the run's first tool call that uses it, made here as that call makes it.
+  const answer = await computerForClaim({ runId: RUN, epoch: 1, network: "none", computer: { kind: "sandbox", provider: "daytona" } }, store, {
+    mode: 2, kinds: KINDS, sealKey: undefined, keyOf: async (name) => keys[name],
+    providers: { daytona: async (options) => new DaytonaProvider({ ...options, apiUrl: "https://api.daytona.test/api", daemonPath: DAEMON_PATH, fetch: api.fetch, connect: "exec" }) },
+    spec: computerSpecOf({ AGENTRUN_DAYTONA_SNAPSHOT: SNAPSHOT }),
+    workspace, check: { readBackOf, epoch: 1 }, log: () => {},
+  });
+  assert.equal(api.posted.length, 0, "the claim asked Daytona for no sandbox");
   await assert.rejects(
-    computerForClaim({ runId: RUN, epoch: 1, network: "none", computer: { kind: "sandbox", provider: "daytona" } }, store, {
-      mode: 2, kinds: KINDS, sealKey: undefined, keyOf: async (name) => keys[name],
-      providers: { daytona: async (options) => new DaytonaProvider({ ...options, apiUrl: "https://api.daytona.test/api", daemonPath: DAEMON_PATH, fetch: api.fetch, connect: "exec" }) },
-      spec: computerSpecOf({ AGENTRUN_DAYTONA_SNAPSHOT: SNAPSHOT }),
-      workspace, check: { readBackOf, epoch: 1 }, log: () => {},
-    }),
+    bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()),
     /Daytona could not start a sandbox computer/,
   );
   assert.equal(api.posted.length, 1, "the provider asked Daytona for one sandbox");

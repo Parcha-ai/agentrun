@@ -1,6 +1,6 @@
 // The run's Archil mount credential is never in a file: after a mint (at a loopback fake of Archil's control API) and a
-// mount (a Mode 2 sandbox started by computerForClaim on a fake provider, the run's folder an Archil Workspace over a fake
-// disk), no file under the server's data dir, the run's scratch or TMPDIR holds the token. The token is a sentinel the
+// mount (a Mode 2 sandbox claimed by computerForClaim on a fake provider and started at the run's first tool call, the
+// run's folder an Archil Workspace over a fake disk), no file under the server's data dir, the run's scratch or TMPDIR holds the token. The token is a sentinel the
 // fake control API mints, so a hit anywhere is this run's.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilClaim, archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
@@ -88,6 +89,8 @@ async function mountedRun(t, { existing = [] } = {}) {
     workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
   });
   assert.equal(answer.computer?.kind, "sandbox");
+  assert.deepEqual(created, [], "the claim made no sandbox: it starts at the run's first tool call that uses it");
+  await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
   assert.equal(created[0].mount?.kind, "archil", "the run's folder was mounted");
   assert.equal(created[0].mount.token, SENTINEL, "with the minted token, in memory");
   return { controller, answer, control, places: [["the server's data dir", dataDir], ["the run's scratch", scratch], ["TMPDIR", tmp]] };

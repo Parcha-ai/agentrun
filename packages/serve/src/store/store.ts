@@ -2168,6 +2168,12 @@ export interface Store {
   /** Reads the store's schema version and its runner floor now, without a lock or a write: a runner reads it at each
    *  renewal (runner/main.ts), and stops once the floor is above the version its build knows. */
   schemaState?(): Promise<StoreSchemaState>;
+  /** The reads the server's readiness check makes (GET /v2/health: host.ts healthOf), on a connection the store keeps for
+   *  them alone: on Postgres a pool of one beside the store's pool (as a renew's lease connection is), so requests holding
+   *  every client of the pool never make a busy server read as not ready. Absent on SQLite, where every call takes its
+   *  turn on the one connection's queue, as these reads always have, and there is no pool to fill; and on a runner's
+   *  store. The server reads the store itself when it is absent. */
+  readonly readiness?: Pick<Store, "agents" | "runners">;
   /** Calls `hint` when the store may have changed under another process's write, so a reader of schemaState reads again
    *  at once rather than at its next timer (runner/main.ts watchFloor). A hint only, which may come for any write, its own
    *  too: SQLite's, from its file. None on Postgres, whose runner reads at each renewal. Answers the unsubscribe. */

@@ -14,6 +14,7 @@ import { after, test } from "node:test";
 import { AttachHub, readBackOf } from "@parcha/agentrun-computer";
 import { FakeUiDriver, serveUiSocket } from "@parcha/agentrun-computer/fake-ui-driver";
 import { putSealedKey } from "../dist/server-keys.js";
+import { bookedIn } from "../dist/paid-calls.js";
 import { computerForClaim, computerSpecOf, localWorkspace } from "../dist/workspace/index.js";
 import { pairedOf, scopedPairedWords } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
@@ -107,19 +108,28 @@ function views(refusal) {
   return { open, opened, closed, holds, gones };
 }
 
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, createRefused } = {}) {
+/** A claim of `setting` on loopback providers. A sandbox starts at the run's first call of it (computer-for-claim.ts
+ *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
+ *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
+ *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, createRefused, lazy = false, startNow = false } = {}) {
   const root = scratch();
   const store = memoryStore();
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
+  const made = [];
   const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}), ...(createRefused ? { check: () => createRefused.checked, create: async (asked) => (record.created.push(asked), { ok: false, error: createRefused.error }) } : {}) })]));
   record.revoked = 0;
   const revokeMount = async () => void (record.revoked += 1);
   const workspace = localWorkspace(root);
   if (workspaceExec) { const execute = workspace.exec.bind(workspace); workspace.exec = (argv, options) => workspaceExec(argv, options, execute); }
-  const run = () => computerForClaim({ runId: "run-1", epoch, computer: setting, ...(boxAllow ? { boxAllow } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
-  return { root, record, run };
+  const run = async () => {
+    const answer = await computerForClaim({ runId: "run-1", epoch, computer: setting, ...(boxAllow ? { boxAllow } : {}) }, store, { mode, kinds, sealKey, providers, spec, workspace, check: { readBackOf, epoch }, revokeMount, onMade: (kind) => void made.push(kind), ...(startNow ? { startNow: true } : {}), ...(view ? { openComputerView: view.open } : {}), ...(onConnected ? { onConnected } : {}), ...(onStarting ? { onStarting } : {}), ...(hostWhy ? { hostWhy } : {}), ...(hadComputer ? { hadComputer } : {}) });
+    if (!lazy && answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    return answer;
+  };
+  return { root, record, run, made };
 }
 
 test("kind none is no computer: nothing made, a release that does nothing", async () => {
@@ -405,11 +415,11 @@ test("a later claim of every kind with no older computer left (a server's stop d
     for (const [had, expected] of [[true, { kind, folderKept: false }], [false, undefined]]) {
       const said = [];
       const asked = [];
-      const { run } = await claim(setting, { ...options, hadComputer: async () => (asked.push(1), had), onConnected: (one) => void said.push(one) });
+      const { run, made } = await claim(setting, { ...options, hadComputer: async () => (asked.push(1), had), onConnected: (one) => void said.push(one) });
       const answer = await run();
       assert.equal(asked.length, 1, `${kind}: the journal asked once`);
       assert.deepEqual(answer.replaced, expected, kind);
-      assert.equal(answer.made, kind, `${kind}: the run's own computer, recorded by the claim's pass`);
+      assert.deepEqual(made, [kind], `${kind}: the run's own computer, told to the run's journal once`);
       assert.equal(computerReadyWords(said[0]), `The ${kind} is ready: ${from}.${had ? ` ${NEW_WORDS(kind)}` : ""}`);
       await answer.release();
     }
@@ -431,7 +441,7 @@ test("a first claim gets no such line and never asks the journal, nor does a lat
   const made = await first.run();
   assert.equal(made.replaced, undefined);
   assert.deepEqual(asked, [], "a first claim has nothing before it to ask about");
-  assert.equal(made.made, "sandbox", "its computer recorded, for a later claim");
+  assert.deepEqual(first.made, ["sandbox"], "its computer recorded, for a later claim");
   assert.equal(made.fresh, true, "one this claim started");
   assert.equal(computerReadyWords(said[0]), "The sandbox is ready: Linux (amd64), from Docker.");
   await made.release();
@@ -440,6 +450,31 @@ test("a first claim gets no such line and never asks the journal, nor does a lat
   assert.equal(remade.replaced, undefined);
   assert.equal(computerReadyWords(said[1]), "The sandbox is ready: Linux (amd64), from Docker.");
   await remade.release();
+});
+
+// A sandbox starts at the run's first call of it (computer-for-claim.ts lazyLaunch); every other kind starts at the
+// claim, and so does a sandbox something needs then: a held run's (startNow) and one whose programs are checked in it
+// (computer.needs).
+test("a sandbox starts at the run's first call of it, not at the claim; a desktop, a held run's sandbox and a sandbox with needs start at the claim", async () => {
+  const lazy = await claim({ kind: "sandbox", provider: "docker" }, { lazy: true });
+  const unmade = await lazy.run();
+  assert.deepEqual(lazy.record.created, [], "the claim made nothing");
+  assert.equal(await unmade.computer.lazy.made(), false);
+  assert.deepEqual(lazy.made, [], "nothing told to the run's journal");
+  await unmade.release();
+  assert.deepEqual(lazy.record.released, [], "nothing to let go");
+  for (const [what, setting, options] of [
+    ["a desktop", { kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "fake-test-key" }, groups: DESKTOP }],
+    ["a held run's sandbox", { kind: "sandbox", provider: "docker" }, { startNow: true }],
+    ["a sandbox with needs", { kind: "sandbox", provider: "docker", needs: ["sh"] }, {}],
+  ]) {
+    const { record, run, made } = await claim(setting, { ...options, lazy: true });
+    const answer = await run();
+    assert.equal(record.created.length, 1, `${what}: made at the claim`);
+    assert.equal(answer.computer.lazy, undefined, `${what}: nothing left to make`);
+    assert.deepEqual(made, [setting.kind], `${what}: told to the run's journal at the claim`);
+    await answer.release();
+  }
 });
 
 /** Two ends of one socket, delivering in order (a paired computer's driver on one, the hub on the other). */
@@ -463,13 +498,16 @@ function socketPair() {
 test("a computer that isn't the run's own is neither recorded nor called a new one, and the journal is not asked for it: kind none, --faux's desktop, a paired computer", async () => {
   const asked = [];
   const hadComputer = async () => (asked.push(1), true);
-  const none = await (await claim({ kind: "none" }, { hadComputer })).run();
-  assert.equal(none.made, undefined, "kind none");
+  const told = [];
+  const onMade = (kind) => void told.push(kind);
+  const none = await claim({ kind: "none" }, { hadComputer });
+  await (await none.run()).release();
+  assert.deepEqual(none.made, [], "kind none");
 
   const faux = fauxComputers();
-  const fauxDeps = { mode: 1, kinds: faux.kinds, keyTable: faux.keyTable, launch: faux.launch, providers: {}, spec: () => ({ image: "faux", lifetimeMs: 60_000, network: "open" }), check: { readBackOf }, workspace: localWorkspace(scratch()), hadComputer };
+  const fauxDeps = { mode: 1, kinds: faux.kinds, keyTable: faux.keyTable, launch: faux.launch, providers: {}, spec: () => ({ image: "faux", lifetimeMs: 60_000, network: "open" }), check: { readBackOf }, workspace: localWorkspace(scratch()), hadComputer, onMade };
   const fauxDesk = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "desktop", provider: "faux-desktop" } }, memoryStore(), fauxDeps);
-  assert.deepEqual([fauxDesk.made, fauxDesk.replaced], [undefined, undefined], "--faux's desktop");
+  assert.deepEqual([told, fauxDesk.replaced], [[], undefined], "--faux's desktop");
   assert.equal(fauxDesk.fresh, true, "--faux's desktop is started by the claim all the same");
   await fauxDesk.release();
 
@@ -482,9 +520,9 @@ test("a computer that isn't the run's own is neither recorded nor called a new o
   try {
     const said = [];
     const store = memoryStore();
-    const pairedDeps = { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: {}, spec: () => ({ image: "attached", lifetimeMs: 60_000, network: "open" }), check: { readBackOf, epoch: 3 }, workspace: localWorkspace(scratch()), attached: { rows: async () => [row], hub }, hadComputer, onConnected: (one) => void said.push(one) };
+    const pairedDeps = { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: {}, spec: () => ({ image: "attached", lifetimeMs: 60_000, network: "open" }), check: { readBackOf, epoch: 3 }, workspace: localWorkspace(scratch()), attached: { rows: async () => [row], hub }, hadComputer, onMade, onConnected: (one) => void said.push(one) };
     const held = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "desktop", provider: row.id } }, store, pairedDeps);
-    assert.deepEqual([held.made, held.replaced], [undefined, undefined], "a paired computer");
+    assert.deepEqual([told, held.replaced], [[], undefined], "a paired computer");
     assert.equal(held.fresh, undefined, "a paired computer is never one the claim started: a person's own machine");
     assert.deepEqual(said.map((one) => one.replaced), [undefined], "its ready line says no new one");
     await held.release();

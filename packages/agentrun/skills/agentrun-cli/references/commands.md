@@ -231,6 +231,12 @@ Route: `GET /capacity`.
 
 - `--window INTEGER` (integer): The hand-back window in minutes, from 1 to 1440. Default 15.
 
+### `agentrun capabilities get-live`
+
+Whether this server's process is up and its event loop turns.
+
+Route: `GET /live`.
+
 ## cli-learning
 
 ### `agentrun cli-learning complete RUN_ID`
