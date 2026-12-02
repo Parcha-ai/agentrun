@@ -12,6 +12,10 @@ export const FIRECRAWL_API_URL = "https://api.firecrawl.dev";
 /** This client's bound on one request: past it, it hangs up. A scrape tells Firecrawl to stop well before it
  *  (FIRECRAWL_SCRAPE_TIMEOUT_MS), so Firecrawl answers first. */
 export const FIRECRAWL_KEYED_MS = 120_000;
+/** A keyed search's own bound (`bounds.firecrawlMs` in its place where given), keyless Firecrawl's (FIRECRAWL_MS): half a
+ *  call's one search deadline (KEYLESS_SEARCH_MS), so a slow failure leaves the providers after it in the order their
+ *  turn, rather than holding the call past its deadline. A scrape keeps FIRECRAWL_KEYED_MS. */
+export const FIRECRAWL_KEYED_SEARCH_MS = 30_000;
 /** The time a scrape gives Firecrawl (its body's `timeout`): below this client's bound by the time its answer, up to
  *  KEYED_MAX_BYTES, takes to come back. A scrape sent with no timeout has no limit at Firecrawl: a PDF is parsed to its
  *  last page asked, and billed, after this client has hung up. With one, a PDF Firecrawl reckons it cannot parse in
@@ -157,10 +161,12 @@ export function firecrawlSearchBody(query: string, n: number, settings: Firecraw
 /** `{objective, queries?, n?}` (searchArgs) searched through `client` (null: the run holds no key) under `settings`:
  *  up to FIRECRAWL_QUERIES_MAX of its queries, one paid request each, all at once, merged (firecrawlMerged), and the
  *  limit Firecrawl answered for the run's key, if any. */
-export async function firecrawlSearched(args: Record<string, unknown>, client: Keyed | null, settings: FirecrawlSettings = {}, signal?: AbortSignal): Promise<Searched> {
+export async function firecrawlSearched(args: Record<string, unknown>, client: Keyed | null, settings: FirecrawlSettings = {}, signal?: AbortSignal, boundMs: number = FIRECRAWL_KEYED_SEARCH_MS): Promise<Searched> {
   const ask = searchArgs(args);
   if (!ask.objective) return { answer: { error: "web_search needs an objective" } };
   const { queries, limit } = firecrawlQueries(ask);
+  // Past its own bound a request is a timeout (TIMEOUT), and the order goes on to the next provider.
+  signal = AbortSignal.any([AbortSignal.timeout(boundMs), ...(signal ? [signal] : [])]);
   const each = await Promise.all(queries.map(async (query): Promise<Hit[] | Failed> => {
     const got = await keyedCall(client, "Firecrawl", "FIRECRAWL_API_KEY", "search", "/v2/search", firecrawlSearchBody(query, limit, settings), signal);
     if ("error" in got) return got;
@@ -203,11 +209,11 @@ export async function firecrawlRead(url: string, client: Keyed | null, settings:
 /** Firecrawl on the run's key, both tools on one client, as keyed Exa is. */
 export const firecrawl = defineProvider(
   { id: "firecrawl", label: "Firecrawl", key: { env: "FIRECRAWL_API_KEY" }, ops: ["search", "fetch"], fetch: { miss: { log: "web_fetch_provider_failed", when: "failed" } }, settings: settingsOf<FirecrawlSettings>(firecrawlSettingsProblems) },
-  ({ key, send, pay, endpoint, settings, ownerPaid }): ProviderRun => {
+  ({ key, send, pay, endpoint, settings, ownerPaid, bounds }): ProviderRun => {
     const asked = (settings ?? {}) as FirecrawlSettings;
     const client = key === undefined ? null : firecrawlClient(key, send ?? fetch, pay, endpoint ?? FIRECRAWL_API_URL, { ownerPaid: ownerPaid === true });
     return {
-      search: (ask, _deadline, signal) => firecrawlSearched(ask, client, asked, signal),
+      search: (ask, _deadline, signal, called) => firecrawlSearched(ask, client, asked, signal, called?.firecrawlMs ?? bounds?.firecrawlMs ?? FIRECRAWL_KEYED_SEARCH_MS),
       read: (url, { signal }) => firecrawlRead(url as string, client, asked, signal),
       unready: () => (!client ? failure("refused", "NO_KEY", "not tried: this run holds no Firecrawl key") : client.live() ? undefined : failure("refused", "KEY_REFUSED", "not tried: refused earlier in this run")),
     };

@@ -40,6 +40,9 @@ export interface ChildInit {
   readonly releaseMarginMs?: number;
   /** The plane the runner capped and chose this process's keys by (run-child-host.ts): the claim's, as it is. */
   readonly plane?: AdapterSpecDeps["claimedPlane"];
+  /** The names of the run's own keys the runner's claim laid (claim-secrets.ts RUN_CARRIED_KEYS_ENV), never their values,
+   *  which come over the keys' pipe: this process opens no sealed key, so it is told which of them the run carried. */
+  readonly carriedKeys?: readonly string[];
   /** The runner found that its server serves its owner alone (serves-others.ts, from its AdapterSpecDeps.serverFacts).
    *  Absent, this process counts it as serving others (claude-skill-args.ts KNOWS_NOTHING). */
   readonly servesOwner?: true;
@@ -167,6 +170,8 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     // web_save's download slots are the runner's, shared by all its runs (save-slots.ts).
     saveSlots: remoteSaveSlots(channel),
     ...(init.plane ? { claimedPlane: init.plane } : {}),
+    // A garbled value is no list: only strings are names.
+    ...(Array.isArray(init.carriedKeys) && init.carriedKeys.every((name) => typeof name === "string") ? { carriedKeys: init.carriedKeys } : {}),
     ...(init.githubApi ? { githubApi: init.githubApi } : {}),
     ...(init.githubWeb ? { githubWeb: init.githubWeb } : {}),
     ...(init.githubMcpOrigin ? { githubMcpOrigin: init.githubMcpOrigin } : {}),

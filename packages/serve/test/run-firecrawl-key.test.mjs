@@ -39,11 +39,11 @@ async function fakeFirecrawl(t) {
 }
 
 /** A --faux server whose keyed Firecrawl goes to a fake, with `env` beside; every log line it and its runner wrote. */
-async function setup(t, env = {}) {
+async function setup(t, env = {}, options = {}) {
   const fc = await fakeFirecrawl(t);
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENTRUN_FIRECRAWL_API_URL: fc.base, ...env }, CLEARED);
   const logs = [];
-  const server = await serve(t, { log: (line) => logs.push(String(line)) });
+  const server = await serve(t, { log: (line) => logs.push(String(line)), ...options });
   return { ...server, fc, logs };
 }
 
@@ -75,8 +75,10 @@ function filesHolding(root, value) {
   return out;
 }
 
-test("a run's own Firecrawl key: auto searches keyed Firecrawl first at the server's endpoint, booked $0 by firecrawl under a cap too small for one priced search; the key is in no file, answer or log", { timeout: 120_000 }, async (t) => {
-  const { api, data, fc, logs } = await setup(t);
+// In the runner's process, and in a process of the run's own (run-child-host.ts childLoops), which holds no seal key: its
+// runner tells it which of the keys it pipes the run carried (ChildInit.carriedKeys).
+for (const [where, options] of [["in the runner's process", {}], ["in a process of the run's own", { childRuns: {} }]]) test(`a run's own Firecrawl key, ${where}: auto searches keyed Firecrawl first at the server's endpoint, booked $0 by firecrawl under a cap too small for one priced search; the key is in no file, answer or log`, { timeout: 120_000 }, async (t) => {
+  const { api, data, fc, logs } = await setup(t, {}, options);
   const key = newKey();
   const run = await searched(api, "owner-paid", { keys: { FIRECRAWL_API_KEY: key }, max_cost_usd: 0.0001 });
   assert.equal(run.last.status, "completed", JSON.stringify(run.view.error ?? run.view));

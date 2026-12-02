@@ -131,3 +131,17 @@ test("auto's order: keyless Firecrawl's daily limit spent, with no key of the ow
   const again = await w.search("gadgets");
   assert.deepEqual(again.receipt.tries.map((one) => [one.provider, one.outcome]), [["firecrawl-keyless", "held"], ["parallel", "ok"]]);
 });
+
+test("auto's order: a keyed search slower than Firecrawl's own bound (bounds.firecrawlMs) is a timeout, and keyless Firecrawl answers inside the call's one deadline", async (t) => {
+  const fc = await keyedServer(t, async () => {
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    return firecrawlResults(FIRECRAWL_HITS, 2);
+  });
+  const free = await firecrawlServer(t, (name) => answers(name));
+  const w = web.createWeb({ order: AUTO, keys: { firecrawl: FIRECRAWL_CANARY }, ownerPaid: ["firecrawl"], endpoints: { firecrawl: fc.url, "firecrawl-keyless": free.url }, bounds: { searchMs: 1_500, firecrawlMs: 300 }, guard: guardOf(network()), now: () => START });
+  const started = performance.now();
+  const found = await w.search("widgets");
+  assert.ok(performance.now() - started < 1_500, "answered inside the call's deadline");
+  assert.equal(found.answer.provider, "firecrawl-keyless");
+  assert.deepEqual(tries(found.receipt), ["firecrawl:error/TIMEOUT", "firecrawl-keyless:ok"]);
+});
