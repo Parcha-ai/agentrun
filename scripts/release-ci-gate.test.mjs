@@ -112,14 +112,16 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   const answers = (sequence) => async (url) => { calls.push(url); const next = sequence.shift(); return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next }; };
   const listed = { workflow_runs: [run({ jobs: undefined })] };
   const none = { workflow_runs: [] };
-  const verdict = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, listed, { jobs: run().jobs }]), wait: async () => {} });
+  const verdict = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, none, listed, { jobs: run().jobs }]), wait: async () => {} });
   assert.deepEqual(verdict, { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] });
   assert.match(calls[0], /repos\/o\/r\/rules\/branches\/main$/);
   assert.match(calls[1], /actions\/workflows\/ci\.yml\/runs\?head_sha=a{40}&event=merge_group/);
-  assert.match(calls[2], /actions\/workflows\/ci\.yml\/runs\?head_sha=a{40}&event=push&branch=main/);
-  assert.match(calls[3], /actions\/runs\/7\/jobs\?filter=latest/);
+  assert.match(calls[2], /actions\/workflows\/ci\.yml\/runs\?per_page=100$/);
+  assert.match(calls[3], /actions\/workflows\/ci\.yml\/runs\?head_sha=a{40}&event=push&branch=main/);
+  assert.match(calls[4], /actions\/runs\/7\/jobs\?filter=latest/);
+  assert.equal(calls.length, 5);
   calls.length = 0;
-  const red = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, listed, { jobs: [job('verify'), job('lean', 'failure')] }]), wait: async () => {} });
+  const red = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, none, listed, { jobs: [job('verify'), job('lean', 'failure')] }]), wait: async () => {} });
   assert.deepEqual(red, { pass: false, reason: 'ci.yml run 7: lean is failure' });
   calls.length = 0;
   // The queue's run of the commit, on main: no push run is read at all.
@@ -153,6 +155,41 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   // A compare that could not be read does not say main lacks the commit: the refusal says only that it could not be read.
   const unread = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, 404, 404, 404, listed, { jobs: [job('verify', 'failure'), job('lean')] }]), wait: async () => {} });
   assert.match(unread.reason, /^the merge-queue run of a{40} could not be read \(GitHub answered 404 for repos\/o\/r\/compare\/a{40}\.\.\.main\); ci\.yml run 7: verify is failure$/);
+  calls.length = 0;
+  // The filtered listings lag behind the runs (a cut refused on 2026-12-02): runs of the commit that only the newest unfiltered
+  // runs hold are found there, newest first, and runs of other commits or other events there count for nothing.
+  const other = 'd'.repeat(40);
+  const recent = { workflow_runs: [run({ id: 12, head_sha: other }), run({ id: 11, event: 'pull_request', head_branch: 'fix' }), queued({ id: 10, jobs: undefined }), queued({ id: 6, jobs: undefined })] };
+  const lagging = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, recent, { jobs: run().jobs }, { status: 'identical' }]), wait: async () => {} });
+  assert.deepEqual(lagging, { pass: true, run: 10, event: 'merge_group', checks: ['verify', 'lean'] });
+  assert.match(calls[2], /ci\.yml\/runs\?per_page=100$/);
+  assert.match(calls[3], /actions\/runs\/10\/jobs/);
+  calls.length = 0;
+  // A filtered listing holding only another commit's run has not found this one's.
+  const strayed = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ id: 3, head_sha: other })] }, recent, { jobs: run().jobs }, { status: 'ahead' }]), wait: async () => {} });
+  assert.deepEqual(strayed, { pass: true, run: 10, event: 'merge_group', checks: ['verify', 'lean'] });
+  calls.length = 0;
+  const pushOnly = { workflow_runs: [run({ id: 13, head_sha: other }), run({ id: 9, jobs: undefined }), run({ id: 8, jobs: undefined })] };
+  const lateQueue = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, pushOnly, none, pushOnly, { jobs: run().jobs }]), wait: async () => {} });
+  assert.deepEqual(lateQueue, { pass: true, run: 9, event: 'push', checks: ['verify', 'lean'] });
+  assert.match(calls[5], /actions\/runs\/9\/jobs/);
+  calls.length = 0;
+  const elsewhere = { workflow_runs: [run({ id: 13, head_sha: other }), run({ id: 11, event: 'pull_request', head_branch: 'fix' }), queued({ id: 4, head_branch: 'gh-readonly-queue/release/x' })] };
+  const absent = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, elsewhere, none, elsewhere]), wait: async () => {} });
+  assert.deepEqual(absent, { pass: false, reason: `ci.yml has no push run on main for ${sha}` });
+  assert.equal(calls.length, 5);
+  calls.length = 0;
+  // An unfiltered listing that is not a list leaves the filtered one's answer; a filtered one that is not a list is unreadable.
+  const noList = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, { total_count: 3 }, none, { total_count: 3 }]), wait: async () => {} });
+  assert.deepEqual(noList, { pass: false, reason: `ci.yml has no push run on main for ${sha}` });
+  calls.length = 0;
+  const unreadable = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { total_count: 1 }, { total_count: 1 }]), wait: async () => {} });
+  assert.deepEqual(unreadable, { pass: false, reason: 'the CI runs could not be read' });
+  assert.equal(calls.length, 3);
+  calls.length = 0;
+  // A filtered listing that holds the run is the answer: the unfiltered one is not read.
+  await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, none, listed, { jobs: run().jobs }]), wait: async () => {} });
+  assert.equal(calls.filter(url => /runs\?per_page=100$/.test(url)).length, 1);
   calls.length = 0;
   // Main's required checks are not the queue's: a failed read of them still stops the release.
   await assert.rejects(readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([502, 502, 502]), wait: async () => {} }), /GitHub answered 502/);

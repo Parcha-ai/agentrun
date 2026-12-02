@@ -101,9 +101,18 @@ export async function onMain({ repository, sha, token, fetchImpl = fetch, wait =
  */
 export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch, wait = sleep }) {
   const required = requiredChecks(await api(`repos/${repository}/rules/branches/main`, token, fetchImpl, wait));
-  const runsOf = async (query) => {
-    const { workflow_runs: runs } = await api(`repos/${repository}/actions/workflows/ci.yml/runs?head_sha=${sha}&${query}&per_page=20`, token, fetchImpl, wait);
+  const listing = async (query) => {
+    const { workflow_runs: runs } = await api(`repos/${repository}/actions/workflows/ci.yml/runs?${query}`, token, fetchImpl, wait);
     return Array.isArray(runs) ? runs : undefined;
+  };
+  // GitHub's filtered run listings lag behind the runs: at 16:42Z on 2026-12-02 every filter (head_sha, event, branch, created)
+  // still ended at a run of 16:12Z, while the unfiltered listing held one of 16:40Z, and a cut started on its push was refused for a
+  // commit whose queue run had passed. A filtered listing without the run is therefore followed by the newest 100 runs (about five
+  // hours of them), newest first, in which ciVerdict finds the runs of `sha` as it does in a filtered listing.
+  const runsOf = async (query, matches) => {
+    const runs = await listing(`head_sha=${sha}&${query}&per_page=20`);
+    if (runs === undefined || runs.some(run => matches(run, sha))) return runs;
+    return (await listing('per_page=100')) ?? runs;
   };
   const withJobs = async (run) => {
     if (run) run.jobs = (await api(`repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, token, fetchImpl, wait)).jobs;
@@ -114,7 +123,7 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
   let held = false;
   let unread = '';
   try {
-    queueRuns = (await runsOf('event=merge_group')) ?? [];
+    queueRuns = (await runsOf('event=merge_group', isQueueRun)) ?? [];
     const queued = queueRuns.find(run => isQueueRun(run, sha));
     if (queued) {
       await withJobs(queued);
@@ -126,7 +135,7 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
     queueRuns = [];
     unread = `the merge-queue run of ${sha} could not be read (${error instanceof Error ? error.message : 'unknown error'}); `;
   }
-  const pushRuns = await runsOf('event=push&branch=main');
+  const pushRuns = await runsOf('event=push&branch=main', isPushRun);
   await withJobs(pushRuns?.find(run => isPushRun(run, sha)));
   const verdict = ciVerdict(sha, pushRuns === undefined ? undefined : [...queueRuns, ...pushRuns], required, { onMain: held });
   return verdict.pass || !unread ? verdict : { pass: false, reason: `${unread}${verdict.reason}` };
