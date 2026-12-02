@@ -107,9 +107,10 @@ An edit is a new revision: `PUT $AGENTRUN_BASE_URL/agents/calc/definition` with
 | `--allow-host NAME` | none | Another `Host` name to accept on a loopback address, on any port. Repeat it. |
 | `--max-runs N` | `AGENTRUN_MAX_RUNS`, else as many pi runs as fit | The most runs the runner beside the server holds at once ([capacity](#capacity-and-health)); a run past that waits `queued` until one ends. Capabilities report the same number (`limits.max_concurrent_runs`), capped by each harness's memory. |
 | `--documents DIR` | `AGENTRUN_SERVE_DOCUMENTS` | A read-only directory of documents a workflow's `pdf_pages` calls read by file name, confined to it. |
-| `--allow-code-nodes` | off (`AGENTRUN_SERVE_CODE_NODES=1` turns it on) | Run workflows' `code` nodes. They run in the run's process through the DSL's `new Function` transform, which is no sandbox, so only turn it on for workflows you wrote. Off, a workflow with a code node saves with a `not_set_up_here` warning and its runs are `409 agent_not_runnable` with `details.code: true`. A call `via: "shell"` or `"executor"` is refused either way. |
+| `--allow-code-nodes` | off (`AGENTRUN_SERVE_CODE_NODES=1` turns it on) | An unsafe escape hatch for a self-hosted server: run workflows' `code` nodes in the runner's own process, through the DSL's `new Function` transform. That is not a security boundary, and the server says so in its log at every start: turn it on only where every workflow's author is trusted with the machine. Off, as by default, each code node runs in a sandbox of its run's own ([Code nodes run in a sandbox](#code-nodes-run-in-a-sandbox)). A hosted (Mode 2) server ignores it. A call `via: "shell"` or `"executor"` is refused either way. |
 | `--learning on\|off` | on (`AGENTRUN_SERVE_LEARNING`) | Whether runs [learn](#learning). On, a run of an agent whose definition says `learning: true` starts from what that agent learned and adds to it; off, no run does, whatever its agent says. Any other value refuses the start. Capabilities report it as `features.learning`. |
 | `--drain-timeout D` | `30s` (the image: `6s`) | How long the runner beside the server lets each busy run finish its turn when the server stops (`8s`, `500ms`, `1m`): a turn that ends within it keeps its outcome, and its model request is never sent again. A run still busy at the bound is stopped where it can resume, and the next claim carries on from its journal (that turn's model request sent again). The stop says how long it waits and for how many runs. A runner of its own (`agentrun-serve runner`) takes `--drain-timeout` too, default `AGENTRUN_DRAIN_TIMEOUT`, else `6s`. |
+
 
 `AGENTRUN_TOKEN`, when set, is the token (32 characters or more), and the server prints `$AGENTRUN_TOKEN` in its
 place: a token from the environment stays out of the logs. `DIR/.token`'s token is printed only by the start that made
@@ -139,6 +140,23 @@ entry in constant time. Each request line names the id of the token used (`token
 An id or a secret given twice, or an entry that is not `id:secret`, stops the start. The list is a secret like the token:
 the launcher hands it over its pipe, and no run's process or runner loop gets it. A rotation adds the new token, moves
 callers, then removes the old one ([deploy/README.md](../../deploy/README.md#rotating-the-api-token)).
+
+### Code nodes run in a sandbox
+
+A workflow's `code` node never runs in the server's or the runner's process unless the operator turns on
+`--allow-code-nodes`. The first code node a run reaches starts a sandbox of the run's own, as an agent's sandbox computer
+starts, holding no folder of the run's; a run that reaches none starts nothing. Each node's function runs there with
+`node`, given its state as JSON and the same globals the DSL's own executor gives it, and its value comes back as JSON.
+A value JSON can't carry (a `BigInt`, a function) fails the node. So does a node that runs past 30 s, a state or result
+over 8 MiB, or a sandbox image with no `node`. The run's end, or its park, lets the sandbox go.
+
+- Which sandbox: the provider `AGENTRUN_CODE_NODES_SANDBOX` names (`docker`, or a sandbox provider's id), else on a
+  self-hosted (Mode 1) server the first provider whose sandbox binds this machine's folders (Docker). A hosted (Mode 2)
+  server has no such default: its operator names the provider agent runs use. With none, a run of a workflow with a code
+  node is refused before it starts: `409 agent_not_runnable` with `details.code_nodes_need_sandbox: true`, in words that
+  name the setting.
+- What it costs: the sandbox's time is booked and priced as an agent run's sandbox time is (its `compute_time` lines in
+  the run's usage), on the run's cap.
 
 ### API keys for your apps
 

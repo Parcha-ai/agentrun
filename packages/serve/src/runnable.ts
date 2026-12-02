@@ -93,9 +93,33 @@ export const NOT_SET_UP = "not_set_up_here";
 /** How a capped run on a model with no price is made to run: the price, where AgentRun starts, or no cap. */
 const PRICE_FIX = "Set AGENT_MODEL_PRICE (USD per million input,output,cacheRead tokens) where AgentRun starts, or run without a spend cap.";
 
-/** Set to 1 (`--allow-code-nodes`), this server runs workflows' `code` nodes: in the run's process, through the DSL's
- *  `new Function` transform, which is no sandbox. Off by default. */
+/** Set to 1 (`--allow-code-nodes`), a Mode 1 (self-hosted) server runs workflows' `code` nodes in the runner's own
+ *  process, through the DSL's `new Function` transform: an unsafe escape hatch, which is NOT a security boundary. Off by
+ *  default; without it code nodes run in a sandbox (CODE_SANDBOX_ENV). A Mode 2 (hosted) server never runs them in
+ *  process, set or not (codeNodesInProcess). */
 export const CODE_NODES_ENV = "AGENTRUN_SERVE_CODE_NODES";
+
+/** The sandbox provider a workflow's `code` nodes run on (a provider's id, such as docker, or the remote sandbox agent
+ *  runs use): each run that reaches a code node gets a sandbox of its own there (runner/code-sandbox.ts). Unset, Mode 1
+ *  takes its default sandbox (Docker, where it answers) and Mode 2 has none, so a workflow with a code node is refused at
+ *  its start (code_nodes_need_sandbox). */
+export const CODE_SANDBOX_ENV = "AGENTRUN_CODE_NODES_SANDBOX";
+
+/** The sandbox setting a workflow's code nodes run on here: the provider CODE_SANDBOX_ENV names, else undefined (the
+ *  mode's default sandbox, resolve-computer.ts defaultSetting). */
+export const codeSandboxSettingOf = (env: NodeJS.ProcessEnv): { readonly kind: "sandbox"; readonly provider: string } | undefined => {
+  const provider = env[CODE_SANDBOX_ENV]?.trim();
+  return provider ? { kind: "sandbox", provider } : undefined;
+};
+
+/** Whether a workflow's code nodes have a sandbox here now, over `env` (the run's environment as the check reads it):
+ *  the server's (server.ts), by the sandbox CODE_SANDBOX_ENV names or the mode's default, checked as an agent's computer
+ *  is (resolve-computer.ts computerReadiness), folderless. A Mode 1 server that runs code nodes in process answers ok. */
+export type CodeSandboxReady = (env: NodeJS.ProcessEnv) => Promise<{ readonly ok: true } | { readonly refused: string }>;
+
+/** Whether a server in `mode` runs code nodes in the runner's own process: CODE_NODES_ENV set to 1 on Mode 1 alone. A
+ *  hosted (Mode 2) server never does, whatever its environment says. */
+export const codeNodesInProcess = (env: NodeJS.ProcessEnv, mode: 1 | 2): boolean => env[CODE_NODES_ENV] === "1" && mode === 1;
 
 /** The kind of an agentic `revision`'s computer setting when every tool that computer serves is set to deny under the
  *  server's tool `settings` (tool-gate.ts computerDenied), with its shell where `shellOf` puts it: a run of it never
@@ -117,7 +141,7 @@ export async function deniedComputer(revision: RevisionShape, settings: ToolSett
  *  which can't mount Archil; `asker`, whose shape that refusal is in (a template package's apply names agent.md's
  *  `computer`). `capUsd`: a save's cap (with `capped`), whose shortfall for one more step and an answer is a warning of
  *  its own (`short`, cap-short.ts); a run's check never names one. */
-export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, monid, decisionPrice, computerReady, shellOf, noExec, asker = "definition" }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
+export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape, settings: ToolSettingsMap = {}, { capped = false, capUsd, boxes = [], offers, mcp, monid, decisionPrice, computerReady, codeSandboxReady, shellOf, noExec, asker = "definition" }: { capped?: boolean; capUsd?: number; asker?: NoExecAsker; boxes?: readonly BoxOffer[]; offers?: readonly HarnessCapability[]; mcp?: (server: string) => readonly (McpTool & { grantable?: false; reason?: string })[] | undefined; monid?: MonidPinBody; decisionPrice?: (model: string) => Promise<unknown>; computerReady?: (setting: RevisionComputer) => Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }>; codeSandboxReady?: CodeSandboxReady; shellOf?: (setting: RevisionComputer) => Promise<ShellPlace>; noExec?: string } = {}): Promise<Blocker[]> {
   const out: Blocker[] = [];
   /** A web tool its run would resolve unavailable (tool-plane.ts): a warning at save, a 409 at a run, never another
    *  provider in its place. One set to deny is not: its run starts, and the gate refuses each call. */
@@ -311,10 +335,15 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     }
     out.push({ field: "definition.workflow", reason: "not_an_option", message: `${runs}; this workflow also needs ${adapter}.`, host: false, adapter });
   }
-  // `code` nodes run here (the DSL's pure transform) when the server allows them; a call through a shell or the executor never does.
+  // `code` nodes run in a sandbox of the run's (runner/code-sandbox.ts), or in the runner's process on a Mode 1 server
+  // whose operator turned the escape hatch on: a workflow with one whose sandbox this server can't give is refused
+  // (code_nodes_need_sandbox), in words that say what to set. A call through a shell or the executor never runs here.
   const shells = nodes.some((node) => node.node === "call" && (node.via === "shell" || node.via === "executor"));
   if (requires.executableCode && shells) out.push({ field: "definition.workflow", reason: "not_an_option", message: `${runs}, code nodes and calls via tool; this workflow also calls a shell or the executor.`, host: false, shell: true });
-  else if (requires.executableCode && env[CODE_NODES_ENV] !== "1") out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: `This server runs no code nodes: start it with --allow-code-nodes (or ${CODE_NODES_ENV}=1) to run this workflow's.`, host: true, codeNodes: true });
+  else if (nodes.some((node) => node.node === "code")) {
+    const ready = codeSandboxReady ? await codeSandboxReady(env) : env[CODE_NODES_ENV] === "1" ? { ok: true as const } : { refused: `this server names no sandbox for them (its operator sets ${CODE_SANDBOX_ENV})` };
+    if ("refused" in ready) out.push({ field: "definition.workflow", reason: NOT_SET_UP, message: sentence(`This workflow's code nodes run in a sandbox, and this server has none for them: ${ready.refused.replace(/[.!?]+$/, "")}`), host: true, codeNodes: true });
+  }
   const named = workflowTools(nodes);
   for (const tool of named.nodes) {
     // A catalog tool is said once, by catalogGrant above.

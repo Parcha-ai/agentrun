@@ -318,10 +318,13 @@ export const needsNetwork = (network: readonly string[] | undefined): boolean =>
  *  sound). `start`: at a sentence's start, "A"/"An". */
 export const aLabel = (label: string, start = false): string => `${start ? "A" : "a"}${/^[AEIOU]/i.test(label) ? "n" : ""} ${label}`;
 
+/** What a refusal calls the computer it is about, by default. */
+const AGENT_COMPUTER = "This agent's computer";
+
 /** Why a computer that needs a network is refused where this server's AGENTRUN_BOX_ALLOW is none, in words that name the
  *  fix: the operator said no network at all, and the computer can't run without one. */
-export const noNetworkRefusal = (label: string, kind: string): string =>
-  `This agent's computer is ${aLabel(label)} ${kind}, which needs a network (the vendor's own, or public addresses from this machine), and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network in ${SETTINGS}, or ${restartWith("AGENTRUN_BOX_ALLOW set to a host list")}.`;
+export const noNetworkRefusal = (label: string, kind: string, subject = AGENT_COMPUTER): string =>
+  `${subject} is ${aLabel(label)} ${kind}, which needs a network (the vendor's own, or public addresses from this machine), and this server's AGENTRUN_BOX_ALLOW is none (no network): pick a computer that runs with no network in ${SETTINGS}, or ${restartWith("AGENTRUN_BOX_ALLOW set to a host list")}.`;
 
 /** Whether an agent's computer `setting` can be had in `mode` now, by the answers the claim gives (resolveComputer: the
  *  kind, the provider and what it serves, the mode's mount, the provider's keys by `keyOf`): ok, or its refusal in words
@@ -337,8 +340,11 @@ export const noNetworkRefusal = (label: string, kind: string): string =>
  *  "none" is refused (noNetworkRefusal), as the claim refuses it. Absent: not asked.
  *
  *  `hostWhy`: why this machine cannot run a provider's computers, in words that say how to fix it (computers.ts
- *  hostCommandRefusals, read at the server's start: the phone's adb not on PATH), or undefined. Absent: not asked. */
-export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, given: KindRegistry, keyOf: (name: string) => Promise<string | undefined>, answers?: (provider: string) => DockerDaemon | Promise<DockerDaemon>, boxAllow?: readonly string[] | "none", hostWhy?: (provider: string) => string | undefined): Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }> {
+ *  hostCommandRefusals, read at the server's start: the phone's adb not on PATH), or undefined. Absent: not asked.
+ *
+ *  `options.folderless`: the computer holds no folder of a run's (a workflow's code nodes: ClaimLaunch.folderless).
+ *  `options.subject`: what the refusals call the computer (default "This agent's computer"). */
+export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, given: KindRegistry, keyOf: (name: string) => Promise<string | undefined>, answers?: (provider: string) => DockerDaemon | Promise<DockerDaemon>, boxAllow?: readonly string[] | "none", hostWhy?: (provider: string) => string | undefined, { subject = AGENT_COMPUTER, ...options }: { readonly folderless?: boolean; readonly subject?: string } = {}): Promise<{ readonly ok: true } | { readonly refused: string; readonly box?: string }> {
   // Each provider as this server has it: the mounts its keys turn on, and whether the operator names its image.
   const registry = await registryHere(given, keyOf);
   const resolved = await resolveComputer(setting, mode, registry, {
@@ -346,18 +352,18 @@ export async function computerReadiness(setting: ComputerSetting, mode: 1 | 2, g
     // A setting is given, so the Mode 1 default (the only asker) is never read; and nothing is launched.
     answers: async () => false,
     launch: async () => { throw new Error("a readiness check starts no computer"); },
-  });
+  }, options);
   if ("refused" in resolved) return { refused: resolved.refused };
   const entry = registry.PROVIDERS.find((one) => one.id === resolved.provider);
   if (entry && entry.mounts.includes("bind") && answers) {
     const said = await answers(entry.id);
     // It names the box whose probe said no (a refusal's details.box), as the box check did.
     if (!said.up && said.absent) return { refused: noDockerWords(resolved.kind, registry.PROVIDERS, mode), box: entry.id };
-    if (!said.up) return { refused: `This agent's computer is ${aLabel(entry.label)} ${resolved.kind}, and this server cannot run it: ${said.reason.replace(/[.!?]+$/, "")}.`, box: entry.id };
+    if (!said.up) return { refused: `${subject} is ${aLabel(entry.label)} ${resolved.kind}, and this server cannot run it: ${said.reason.replace(/[.!?]+$/, "")}.`, box: entry.id };
   }
   const host = entry ? hostWhy?.(entry.id) : undefined;
-  if (host) return { refused: `This agent's computer is a ${entry!.label} ${resolved.kind}, and this server cannot run it: ${host.replace(/[.!?]+$/, "")}.` };
-  if (boxAllow === "none" && entry && needsNetwork(entry.network)) return { refused: noNetworkRefusal(entry.label, resolved.kind) };
+  if (host) return { refused: `${subject} is a ${entry!.label} ${resolved.kind}, and this server cannot run it: ${host.replace(/[.!?]+$/, "")}.` };
+  if (boxAllow === "none" && entry && needsNetwork(entry.network)) return { refused: noNetworkRefusal(entry.label, resolved.kind, subject) };
   return { ok: true };
 }
 
@@ -515,7 +521,7 @@ async function defaultSetting(mode: 1 | 2, registry: KindRegistry, side: ClaimSi
 
 /** The setting resolved for `mode` (none given: the server's default), or a refusal in words that name the setting. A
  *  workflow runs with no computer: its caller gives kind none. */
-export async function resolveComputer(given: ComputerSetting | undefined, mode: 1 | 2, registry: KindRegistry, side: ClaimSide): Promise<ResolvedComputer | { readonly refused: string }> {
+export async function resolveComputer(given: ComputerSetting | undefined, mode: 1 | 2, registry: KindRegistry, side: ClaimSide, { folderless = false }: { readonly folderless?: boolean } = {}): Promise<ResolvedComputer | { readonly refused: string }> {
   const setting = given ?? (await defaultSetting(mode, registry, side));
   const kind = setting.kind as ComputerSettingKind;
   if (!Object.hasOwn(registry.SETTING_KINDS, kind)) {
@@ -556,9 +562,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
   // (of the kinds its GPU computers take, where the setting asks for GPUs), whatever its agent may run there: a desktop
   // whose agent has exec off holds it too, so what it writes at /workspace is in the run's files.
   const gpu = kind === "sandbox" && setting.gpu ? setting.gpu : undefined;
-  const folder = settingFolderOf(setting, kind, entry, configuration, mode);
+  // A folderless sandbox (a workflow's code nodes: their input and output cross as files of its own) holds no folder of
+  // the run's, so any provider's sandbox serves it in either mode.
+  const folder = folderless ? undefined : settingFolderOf(setting, kind, entry, configuration, mode);
   const mounts = folder !== undefined;
-  if (kind === "sandbox" && folder === undefined) {
+  if (kind === "sandbox" && folder === undefined && !folderless) {
     if (mode === 1) return { refused: `Mode 1 runs a sandbox only on Docker: ${aLabel(entry.label)} sandbox can't reach the run's folder on this machine. Pick Docker for this agent's computer in ${SETTINGS}, or another kind of computer.` };
     if (entry.mounts.includes("bind")) return { refused: `Mode 2 keeps workspaces on Archil; a local Docker computer can't mount them. Pick a remote sandbox for this agent's computer in ${SETTINGS}, or no computer.` };
     const why = [entry.unmounted?.archil, entry.unmounted?.sync].filter((one) => one !== undefined).join("; ");
@@ -708,7 +716,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         sync = launched.lazy ? async () => ((await unmade()) ? { ok: true, value: undefined } : synced()) : synced;
       }
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
-      const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync);
+      const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, folderless ? check : undefined);
       if (typeof computer === "string") {
         await launched.release();
         throw unavailable(`${entry.label} could not start a ${kind} computer: ${computer}`);
@@ -749,7 +757,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
  *  exec, as its agent's setting says them. `sync`: a synced folder's delta, which lands on the disk after every call
  *  that may change the folder, before it answers (syncingClient); the tools, the attached Workspace and the owner's door
  *  share the one client, and each call's recorded time holds its sync. */
-function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: () => Promise<Result<void>>): RunComputer | string {
+function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: LaunchedComputer, check: MountCheck | undefined, agent: AgentComputer, sync?: () => Promise<Result<void>>, folderless?: MountCheck): RunComputer | string {
   // The run's browser tool opens a browser's sessions through its provider.
   if (kind === "browser") return launched.browser ? { kind, browser: launched.browser } : "it gave no CDP connection";
   const { hello } = launched;
@@ -761,6 +769,8 @@ function runComputerOf(kind: Exclude<ComputerSettingKind, "none">, launched: Lau
   const readBack = launched.readBack ? (options?: { readonly signal?: AbortSignal }) => launched.readBack!(options) : async (): Promise<Result<MountReadBack>> => ({ ok: false, error: { code: "unsupported", message: "nothing is mounted in this computer" } });
   // A sandbox made at the run's first call of it has its id from then: read when asked.
   const computer = launched.lazy ? { get id() { return launched.id; }, client, readBack } : { id: launched.id, client, readBack };
-  if (kind === "sandbox") return check ? { kind, computer, check, ...(launched.lazy ? { lazy: launched.lazy } : {}) } : "a sandbox mounts the run's folder";
+  // A folderless sandbox (a workflow's code nodes) mounts nothing: it carries the claim's check, which nothing reads.
+  const held = check ?? folderless;
+  if (kind === "sandbox") return held ? { kind, computer, check: held, ...(launched.lazy ? { lazy: launched.lazy } : {}) } : "a sandbox mounts the run's folder";
   return hello ? { kind, computer, hello, ...(check ? { check } : {}), ...agent } : "it gave no hello";
 }

@@ -10,8 +10,10 @@ export const CODE_NODES_OFF_CODE = "code_nodes_off";
  *  itself, so a run that got past that check (a server and a runner set differently) never runs the code. */
 export class CodeNodesOff extends Error {
   readonly code = CODE_NODES_OFF_CODE;
-  constructor(readonly label: string) {
-    super(`This runner runs no code nodes, so the step "${label}" did not run: start the server and its runner with --allow-code-nodes (or ${CODE_NODES_ENV}=1) to run them.`);
+  /** `why`: the words of a run whose code nodes have no sandbox to run in (runner/code-sandbox.ts), in place of the
+   *  default, which names the in-process escape hatch. */
+  constructor(readonly label: string, why?: string) {
+    super(why ?? `This runner runs no code nodes, so the step "${label}" did not run: start the server and its runner with --allow-code-nodes (or ${CODE_NODES_ENV}=1) to run them.`);
     this.name = "CodeNodesOff";
   }
 }

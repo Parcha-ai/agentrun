@@ -75,8 +75,10 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
                     max_concurrent_runs says the same
   --documents DIR   a read-only directory of documents a workflow's pdf_pages calls read by file name (default
                     AGENTRUN_SERVE_DOCUMENTS)
-  --allow-code-nodes run workflows' code nodes, in the run's process with no sandbox (default off, or
-                    AGENTRUN_SERVE_CODE_NODES=1); off, a workflow with one saves with a warning and its runs are refused
+  --allow-code-nodes run workflows' code nodes in the runner's own process, with no sandbox: an unsafe escape hatch
+                    that is not a security boundary (default off, or AGENTRUN_SERVE_CODE_NODES=1). Off, each code node
+                    runs in a sandbox of its run's own (AGENTRUN_CODE_NODES_SANDBOX names the provider, else Docker).
+                    A hosted (Mode 2) server ignores it
   --drain-timeout D how long the runner beside the server lets each busy run finish its turn when the server stops
                     (default 30s; the image's is 6s, inside Docker's 10 s grace); a run still busy then is stopped and
                     resumes at the next start

@@ -9,6 +9,7 @@
 // node log's node.start/node.end lines (onEvent); and the `createWorkflowExtension` wiring — the effect-admission flush,
 // `withRecovery` over the driver with runNode/runEffect/runJudge/recordDecision, and the cap's wrappers around them. The
 // per-run process's pause gate is gone: a cap hold parks the run through the loop (workflow-loop.ts), not a file gate.
+import type { RunCode } from "./code-sandbox.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { Extension } from "@earendil-works/pi-durable";
 import { type WorkflowTaskHost } from "../workflow/task.js";
@@ -93,9 +94,13 @@ export interface WorkflowHostDeps {
   readonly loadImage?: unknown;
   /** The run's work folder (the DSL's file reads are rooted here: workspaceFiles). */
   readonly workRoot: string;
-  /** This runner runs workflows' `code` nodes (CODE_NODES_ENV set to 1, `--allow-code-nodes`): the DSL compiles and runs
-   *  each in this process. Absent or false, a code node fails at its step with CodeNodesOff, and the interpreter's own
-   *  checks never compile or call one (runCode present: validateWorkflow runs with executeCode false). */
+  /** Where the workflow's `code` nodes run: the run's own sandbox (runner/code-sandbox.ts), each node's transform run
+   *  there and its value merged as the DSL merges one. Given, it wins over `codeNodes`. */
+  readonly runCode?: RunCode;
+  /** The OSS escape hatch (CODE_NODES_ENV set to 1, `--allow-code-nodes`, Mode 1 alone): with no `runCode`, the DSL
+   *  compiles and runs each code node in this process, which is no security boundary. Absent or false with no `runCode`,
+   *  a code node fails at its step with CodeNodesOff. Either way the interpreter's own checks never compile or call one
+   *  (runCode present: validateWorkflow runs with executeCode false). */
   readonly codeNodes?: boolean;
   /** Told of each code node refused with code nodes off, before its step fails: the loop ends the run in its words
    *  (code_nodes_off), not only "failed at <step>". */
@@ -197,7 +202,7 @@ export function workflowHost(deps: WorkflowHostDeps): { readonly extensions: rea
         onEvent,
         ...(cap.held ? { held: (path: string) => cap.held!(path) } : {}),
         // Code nodes off: the host's executor refuses each, and its presence keeps the DSL from compiling or probing one.
-        ...(deps.codeNodes === true ? {} : { runCode: refusedCodeOf(deps.onCodeNodesOff) }),
+        ...(deps.runCode ? { runCode: deps.runCode } : deps.codeNodes === true ? {} : { runCode: refusedCodeOf(deps.onCodeNodesOff) }),
         recovery: { ...recovery, decision: decisions.decision },
       } };
     },
