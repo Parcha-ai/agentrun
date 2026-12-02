@@ -80,19 +80,33 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
     return shown !== undefined && learnedApprovedTools(shown.args).has(catalog);
   };
 
-  /** Keeps `callId` as let through on its approval, once: false when it was let through already. Written under the claim. */
+  /** The calls in the approvals row as read now, and the row itself (the compare of the next write). */
+  const readCalls = async (): Promise<{ was: unknown; calls: string[] }> => {
+    const was = await store.settings.get(key);
+    const listed = (was as { calls?: unknown } | undefined)?.calls;
+    return { was, calls: Array.isArray(listed) ? listed.filter((one): one is string => typeof one === "string") : [] };
+  };
+  /** Writes `calls` over the row read as `was`, once: true when it landed. Each write carries a token of its own, so a
+   *  first write that landed is told apart from another writer's of the same calls; a later one is a compare-and-set. */
+  const writeCalls = async (was: unknown, calls: string[]): Promise<boolean> => {
+    const next = { calls, write: randomUUID() };
+    if (was === undefined) return (await store.settings.putIfAbsent(key, next, undefined, claim) as { write?: unknown } | undefined)?.write === next.write;
+    return store.settings.replaceIf(key, was, next, claim);
+  };
+  /** How many times a spend or a give-back reads the row again after another write landed first: the row is shared by
+   *  every check of the claim (each MCP handle's, the monid calls'), so a write for another call may come between. */
+  const TRIES = 8;
+
+  /** Keeps `callId` as let through on its approval, once: false when it was let through already (its id in the row).
+   *  Written under the claim; a write for another call that lands first is read and written over again. */
   const spend = (callId: string): Promise<boolean> => {
     const turn = spending.then(async () => {
-      const was = (await store.settings.get(key)) as { calls?: unknown } | undefined;
-      const calls = Array.isArray(was?.calls) ? (was.calls as unknown[]).filter((one): one is string => typeof one === "string") : [];
-      if (calls.includes(callId)) return false;
-      // Each write carries a token of its own, so a write that landed is told apart from one another writer (another of
-      // the claim's MCP handles, spending the same approval at once) made with the same calls: only the one whose token
-      // is in the row spends it. A later write is a compare-and-set of the row it read.
-      const next = { calls: [...calls, callId], write: randomUUID() };
-      const landed = was === undefined ? (await store.settings.putIfAbsent(key, next, undefined, claim) as { write?: unknown } | undefined)?.write === next.write : await store.settings.replaceIf(key, was, next, claim);
-      if (!landed) throw new Error("the record of its approval was written meanwhile");
-      return true;
+      for (let tries = 0; tries < TRIES; tries += 1) {
+        const { was, calls } = await readCalls();
+        if (calls.includes(callId)) return false;
+        if (await writeCalls(was, [...calls, callId])) return true;
+      }
+      throw new Error("the record of its approval kept being written meanwhile");
     });
     spending = turn.catch(() => undefined);
     return turn;
@@ -100,13 +114,15 @@ export function heldMcpGate(options: { readonly store: Pick<Store, "settings" | 
 
   /** Gives `callId`'s spent approval back, for a call its spend let go that is then known not to have run (monid's
    *  estimate read, refused unrun, then the call refused for room): a later go of it may spend it again. Its own turn
-   *  after every spend asked before it, a compare-and-set of the row read; one that does not land leaves it spent. */
+   *  after every spend asked before it; a write for another call that lands first is read and written over again. */
   const release = (callId: string): Promise<void> => {
     const turn = spending.then(async () => {
-      const was = (await store.settings.get(key)) as { calls?: unknown } | undefined;
-      const calls = Array.isArray(was?.calls) ? (was.calls as unknown[]).filter((one): one is string => typeof one === "string") : [];
-      if (was === undefined || !calls.includes(callId)) return;
-      await store.settings.replaceIf(key, was, { calls: calls.filter((one) => one !== callId), write: randomUUID() }, claim);
+      for (let tries = 0; tries < TRIES; tries += 1) {
+        const { was, calls } = await readCalls();
+        if (was === undefined || !calls.includes(callId)) return;
+        if (await writeCalls(was, calls.filter((one) => one !== callId))) return;
+      }
+      throw new Error("the record of its approval kept being written meanwhile");
     });
     spending = turn.catch(() => undefined);
     return turn.catch((error: unknown) => options.log?.(`run ${claim.runId}: the approval of call ${callId} could not be given back (${String((error as Error)?.message ?? error).slice(0, 200)})`));

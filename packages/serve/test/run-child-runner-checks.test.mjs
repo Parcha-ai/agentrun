@@ -346,3 +346,39 @@ test("a usage-priced monid call whose estimate monid read refused unrun, then re
   assert.deepEqual(told, ["sending", "unsent"], "spent at the estimate's read, given back once the call was refused unrun");
   assert.deepEqual(searches().slice(before).map((one) => one.body.maxCost), [0], "only the estimate's read (maxCost 0) reached monid");
 });
+
+test("the runner's check: a spend or a give-back for one call never fails because another check of the claim wrote the row for another call meanwhile", async () => {
+  const one = { callId: "c1", tool: "mcp:acme/send", args: { to: "a@example.com" } };
+  const two = { callId: "c2", tool: "mcp:acme/send", args: { to: "b@example.com" } };
+  const store = storeWith({ commands: [approve("c1", one), approve("c2", two)], asks: [one, two] });
+  // Another check (another MCP handle's, the monid calls') spends c2 between this check's read and its write.
+  const mcp = gateOf(store);
+  const other = gateOf(store);
+  const get = store.settings.get;
+  let interleaved = false;
+  store.settings.get = async (key) => {
+    const value = await get(key);
+    if (!interleaved) {
+      interleaved = true;
+      assert.equal(await (await other({ catalog: "mcp:acme/send", args: two.args, callId: "c2" })).spend(), undefined, "the other call goes");
+    }
+    return value;
+  };
+  const first = await mcp({ catalog: "mcp:acme/send", args: one.args, callId: "c1" });
+  assert.equal(await first.spend(), undefined, "c1 is spent over c2's write, not refused");
+  // A give-back over another write: c1 can go again, c2 stays spent.
+  interleaved = false;
+  store.settings.get = async (key) => {
+    const value = await get(key);
+    if (!interleaved) {
+      interleaved = true;
+      const row = await get(key);
+      await store.settings.replaceIf(key, row, { ...row, write: "another" });
+    }
+    return value;
+  };
+  await first.release();
+  store.settings.get = get;
+  assert.equal(await (await mcp({ catalog: "mcp:acme/send", args: one.args, callId: "c1" })).spend(), undefined, "given back over the other write");
+  assert.match(await (await mcp({ catalog: "mcp:acme/send", args: two.args, callId: "c2" })).spend(), /approved for one call, which has run/, "c2 stays spent");
+});
