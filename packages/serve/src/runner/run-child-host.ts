@@ -724,7 +724,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const granted = ((revision.body as { tools?: unknown }).tools as readonly string[] | undefined) ?? [];
   const admitAuxiliary = sourceAuxiliaryAdmitter(store, { data: deps.data, sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } });
   // No hand-back on these readers: a plan they give the run's process is wrapped as it crosses (handed, below).
-  const keys = { store, sealKey, env: deps.env, handBack: undefined, signal: undefined };
+  const keys = { store, sealKey, env: deps.env, redact: cut, handBack: undefined, signal: undefined };
   // The plane's browser for the claim (plane-browser.ts): its vendors' keys read here, once, and never handed to the run.
   // A session the run's process opens on it has the profile of the sign-in this runner handed it (runSignIn, below), or
   // none; its sessions still open at the claim's release end there.

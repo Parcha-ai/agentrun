@@ -20,7 +20,7 @@ import { handsJevWeb, handsParallel } from "../tool-plane.js";
 import type { Revision } from "../agent-rows.js";
 import { held, held as runnerSeam } from "./held.js";
 import { savedGatewayIn } from "../model-gateway.js";
-import type { HeldRedact } from "./redact.js";
+import { mustHold, type HeldRedact } from "./redact.js";
 import { type HeldModelKey, noServerKeyWords, runKeyEndedFor, runModelOrigin, withRunModelKey, withRunModelKeyLater } from "../run-model-key.js";
 import { openRunLaunch, type RunModelKey, type RunToolKeys } from "../store/seal.js";
 import { declaredFrom } from "../run-keys.js";
@@ -48,6 +48,8 @@ export interface ClaimSecretsDeps {
   /** The runner's seal key: with none, no saved key is opened, and only the environment's values are read. */
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv;
+  /** The run's journal cut when opening its own decision key after the claim. */
+  readonly redact?: HeldRedact;
 }
 
 /** A claimed run's hand-back for its plan readers (chatgpt-plan.ts handingBack): its loop's handBack and abort signal, so a
@@ -220,7 +222,9 @@ export async function learnedDecisionKeys(deps: ClaimSecretsDeps, workflows: rea
   const saved = await hostDecisionKeys(deps, providers);
   if (!providers.length || !runId || !deps.sealKey || !deps.store.runs) return saved;
   const carried = await openRunKeys({ runs: deps.store.runs, sealKey: deps.sealKey }, runId);
-  return { ...saved, ...decisionKeysFor(carried ?? {}, { providers, parallelWeb: false, jevWeb: false }) };
+  const own = decisionKeysFor(carried ?? {}, { providers, parallelWeb: false, jevWeb: false });
+  if (Object.keys(own).length) mustHold(deps.redact, "learned decision keys").carry(runId, Object.values(own));
+  return { ...saved, ...own };
 }
 
 /** The host's keys of the decision providers `providers` (bare ids), read as claimSecrets reads its keys and scoped by
