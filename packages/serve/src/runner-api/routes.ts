@@ -96,7 +96,11 @@ class LiveRunners {
   async touch(key: string, runner: string, now: number, holdsClaims: (runner: string) => Promise<boolean>): Promise<boolean> {
     const runners = this.#byKey.get(key) ?? new Map<string, number>();
     if (!runners.has(runner) && runners.size >= this.maxLive) {
-      for (const [name, at] of runners) if (now - at > RUNNER_STALE_MS && !(await holdsClaims(name))) runners.delete(name);
+      for (const [name, at] of runners) {
+        if (now - at <= RUNNER_STALE_MS || (await holdsClaims(name))) continue;
+        // Dropped only when it was not heard meanwhile: a runner heard (and so free to claim) during the read keeps its slot.
+        if (runners.get(name) === at) runners.delete(name);
+      }
       // Checked again after the reads, with the mark below in the same step: two new runners at once never both take the
       // one slot a stale runner gave up.
       if (!runners.has(runner) && runners.size >= this.maxLive) return false;
@@ -193,7 +197,6 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
     }),
     // Up to `free` runs claimed for the runner, each with its claim token, held open up to `waitMs` while there is none.
     route("POST", "/claims:wait", "runner", async (request) => {
-      await heard(request);
       const { free, waitMs = 0 } = request.body;
       const except = Array.isArray(request.body.except) ? request.body.except.filter((one): one is string => typeof one === "string") : [];
       if (!intIn(free, 1, 100_000)) throw new RunnerApiError(400, "bad_request", "claims:wait takes { free }: how many runs the runner has room for, 1 or more");
@@ -202,6 +205,9 @@ export function runnerRoutes(deps: RunnerApiDeps): { readonly routes: readonly R
       for (;;) {
         // A runner that stopped waiting (its close) is handed nothing: a claim made now would reach no one.
         if (request.signal.aborted) return { claims: [] };
+        // Heard again before each claim: a wait that outlived its runner's slot (another runner took it meanwhile) claims
+        // nothing, so the key's live cap holds across a long wait.
+        await heard(request);
         // The claim cap: what the runner already holds counts against it, whatever it says it has room for. The count and
         // the claim are one step per runner (oneAtATime), so two waits at once never both claim up to the cap.
         const { claims, tokens } = await oneAtATime(request.runner, async () => {

@@ -238,6 +238,23 @@ test("the live cap holds while a runner holds claims: a runner unheard past RUNN
   assert.equal((await call("POST", "/v2/runner/hello", { runner: "runner-c" })).status, 200);
 });
 
+test("the live cap holds across a long claims:wait: a wait whose runner lost its slot meanwhile claims nothing, and the run stays queued", async (t) => {
+  const { server } = await stores({ runners: 0 });
+  let heardAt = Date.now();
+  const { call } = await apiOver(t, server, { caps: { maxClaims: 1, maxLive: 1 }, now: () => heardAt, waitMaxMs: 10_000 });
+  // runner-a waits with nothing to claim, then goes quiet past the stale mark holding no claim: runner-b takes the slot.
+  const waiting = call("POST", "/v2/runner/claims:wait", { runner: "runner-a", body: { free: 1, waitMs: 10_000 } });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  heardAt += RUNNER_STALE_MS + 1_000;
+  assert.equal((await call("POST", "/v2/runner/hello", { runner: "runner-b" })).status, 200);
+  // A run queued now wakes runner-a's wait, which is refused before it claims.
+  await queue(server, "long-wait");
+  const answer = await waiting;
+  assert.equal(answer.status, 429, JSON.stringify(answer.body));
+  assert.equal(answer.body.error.code, "live_cap");
+  assert.equal((await server.runs.get("long-wait")).state, "queued", "the run stays for runner-b");
+});
+
 test("the claim cap holds a revival too: a runner that let a claim lapse, claimed another in its place and then revives the first is answered fenced for it; with room again, the revival renews it", async (t) => {
   const { server, clock } = await stores({ runners: 0 });
   const leaseMs = 30_000;
