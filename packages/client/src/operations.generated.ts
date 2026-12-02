@@ -2532,7 +2532,7 @@ export type GetCapacityResponse = {
   };
 };
 
-/** List Monid endpoints available to this server (GET /monid/endpoints). */
+/** List the Monid endpoints this server can use (GET /monid/endpoints). */
 export interface ListMonidEndpointsParams {
   cursor?: string;
 }
@@ -2540,10 +2540,10 @@ export type ListMonidEndpointsResponse = {
   items: Array<{
     provider: string;
     endpoint: string;
+    categories: Array<string>;
     providerDisplayName?: string;
     displayName?: string;
     displayDescription?: string;
-    categories?: Array<string>;
   }>;
   cursor: string | null;
 };
@@ -8260,7 +8260,7 @@ export function resources(call: Call) {
     capabilities: {
       /** The runs waiting and held, the live runners and the recent hand-backs (GET /capacity). */
       getCapacity: (params?: GetCapacityParams, options?: RequestOptions): Promise<GetCapacityResponse> => call("getCapacity", [], undefined, params, options),
-      /** List Monid endpoints available to this server (GET /monid/endpoints). */
+      /** List the Monid endpoints this server can use (GET /monid/endpoints). */
       listMonidEndpoints: (params?: ListMonidEndpointsParams, options?: RequestOptions): Promise<ListMonidEndpointsResponse> => call("listMonidEndpoints", [], undefined, params, options),
     },
     cliLearning: {

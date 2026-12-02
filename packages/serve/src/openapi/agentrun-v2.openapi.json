@@ -59,32 +59,6 @@
     }
   ],
   "paths": {
-    "/monid/endpoints": {
-      "get": {
-        "operationId": "listMonidEndpoints",
-        "tags": ["capabilities"],
-        "summary": "List Monid endpoints available to this server",
-        "description": "Returns one page of Monid endpoint names using this server's Monid key. Follow cursor until it is null.",
-        "security": [{"bearer": []}],
-        "x-agentrun-backends": ["hosted", "local"],
-        "parameters": [
-          {"name": "cursor", "in": "query", "required": false, "schema": {"type": "string"}}
-        ],
-        "responses": {
-          "200": {
-            "description": "One page of Monid endpoints.",
-            "content": {"application/json": {"schema": {
-              "type": "object",
-              "required": ["items", "cursor"],
-              "properties": {
-                "items": {"type": "array", "items": {"type": "object", "required": ["provider", "endpoint"], "properties": {"provider": {"type": "string"}, "endpoint": {"type": "string"}, "providerDisplayName": {"type": "string"}, "displayName": {"type": "string"}, "displayDescription": {"type": "string"}, "categories": {"type": "array", "items": {"type": "string"}}}}},
-                "cursor": {"type": ["string", "null"]}
-              }
-            }}}
-          }
-        }
-      }
-    },
     "/capabilities": {
       "get": {
         "operationId": "getCapabilities",

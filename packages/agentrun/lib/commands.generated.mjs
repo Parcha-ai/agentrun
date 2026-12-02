@@ -817,7 +817,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "List Monid endpoints available to this server"
+    "summary": "List the Monid endpoints this server can use"
   },
   {
     "command": [

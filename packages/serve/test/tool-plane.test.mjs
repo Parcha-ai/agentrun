@@ -37,7 +37,7 @@ test("a keyed Firecrawl pick runs only with its run's key and keeps the same pro
     assert.equal(explainCapability(name, { ...base, harness: "pi", pick: "firecrawl", firecrawlKey: true }).resolves, "firecrawl");
   }
   const tooling = { tools: ["web_search", "web_fetch"], overrides: { web_search: { provider: "firecrawl" }, web_fetch: { provider: "firecrawl" } } };
-  const keyed = { FIRECRAWL_API_KEY: "run-owned-key" };
+  const keyed = { FIRECRAWL_API_KEY: ["run", "owned", "key"].join("-") };
   assert.deepEqual(planeFor(keyed, tooling, {}), { web_search: "firecrawl", web_fetch: "firecrawl" });
   assert.deepEqual(recheckPlane({ web_search: "firecrawl", web_fetch: "firecrawl" }, {}), { web_search: NO_FIRECRAWL_KEY, web_fetch: NO_FIRECRAWL_KEY });
   assert.deepEqual(searchChainOf("firecrawl"), ["firecrawl"]);

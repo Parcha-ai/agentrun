@@ -2534,6 +2534,21 @@ const SHARE_BUNDLE = closed({
 });
 
 const EXTENSIONS: Record<string, Record<string, Json>> = {
+  "/monid/endpoints": {
+    get: {
+      operationId: "listMonidEndpoints", tags: ["capabilities"], summary: "List the Monid endpoints this server can use",
+      description: "One page of Monid endpoints using this server's Monid key. Follow cursor until it is null.",
+      security: [{ bearer: [] }],
+      parameters: [{ name: "cursor", in: "query", required: false, schema: { type: "string" } }],
+      responses: {
+        "200": json(closed({
+          items: { type: "array", items: closedWith({ provider: { type: "string" }, endpoint: { type: "string" }, categories: { type: "array", items: { type: "string" } } }, { providerDisplayName: { type: "string" }, displayName: { type: "string" }, displayDescription: { type: "string" } }) },
+          cursor: { type: ["string", "null"] },
+        }), "One page of Monid endpoints."),
+        ...errors(401, 403, 429, 503),
+      },
+    },
+  },
   "/agents/{agent_id}": {
     delete: {
       operationId: "deleteAgent", tags: ["agents"], summary: "Delete an agent another system owns, or purge an archived agent made here",

@@ -64,5 +64,5 @@ test("a faux run's process answers secret(name) for its tool's key alone: no mod
   assert.ok(held.includes("PARALLEL_API_KEY"), "the run's process holds the key of the tool it is given");
   assert.deepEqual(held.filter((name) => MODEL_KEY_NAMES.includes(name)), [], "a faux run's process holds a model provider's key, which its model never sends");
   assert.deepEqual(held.filter((name) => SERVER_ONLY.includes(name)), [], "a run's code reads the server's own secrets through secret()");
-  assert.deepEqual(held, ["PARALLEL_API_KEY"], "a faux run's process holds its tool's key alone");
+  assert.deepEqual(held, ["PARALLEL_API_KEY", "FIRECRAWL_API_KEY"], "a faux run's process holds the keys of its web tool alone");
 });

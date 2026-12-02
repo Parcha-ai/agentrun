@@ -233,7 +233,7 @@ Route: `GET /capacity`.
 
 ### `agentrun capabilities list-monid-endpoints`
 
-List Monid endpoints available to this server.
+List the Monid endpoints this server can use.
 
 Route: `GET /monid/endpoints`.
 

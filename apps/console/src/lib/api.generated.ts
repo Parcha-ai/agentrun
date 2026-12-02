@@ -5617,10 +5617,10 @@ export interface operations {
       items: {
         provider: string;
         endpoint: string;
+        categories: string[];
         providerDisplayName?: string;
         displayName?: string;
         displayDescription?: string;
-        categories?: string[];
       }[];
       cursor: string | null;
     };

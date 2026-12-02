@@ -4141,13 +4141,13 @@ class ListMonidEndpointsResponse(TypedDict):
 class _ListMonidEndpointsResponseItemsItemRequired(TypedDict):
     provider: str
     endpoint: str
+    categories: list[str]
 
 
 class ListMonidEndpointsResponseItemsItem(_ListMonidEndpointsResponseItemsItemRequired, total=False):
     providerDisplayName: str
     displayName: str
     displayDescription: str
-    categories: list[str]
 
 
 class _CompleteCliLearningRunBodyRequired(TypedDict):
@@ -13042,7 +13042,7 @@ class CapabilitiesResource(Group):
         return self._call("getCapacity", (), None, {"window": window}, timeout=timeout)
 
     def list_monid_endpoints(self, *, cursor: str | None = None, timeout: float | None = None) -> ListMonidEndpointsResponse:
-        """List Monid endpoints available to this server (GET /monid/endpoints)."""
+        """List the Monid endpoints this server can use (GET /monid/endpoints)."""
         return self._call("listMonidEndpoints", (), None, {"cursor": cursor}, timeout=timeout)
 
 
