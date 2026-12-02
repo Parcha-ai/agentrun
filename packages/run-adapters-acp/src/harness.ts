@@ -15,7 +15,7 @@
 // ACP's own report of a tool call (its status, its content) is never trusted: what ran is what the bridge recorded.
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, normalize } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
 import type { GateAnswer, GateCall } from "@parcha/agentrun-kernel";
@@ -31,7 +31,7 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { childrenListed, ownProcesses } from "./host/own-processes.js";
+import { argvOf, childrenListed, ownProcesses, strayProcesses } from "./host/own-processes.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
@@ -860,9 +860,13 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const pid = agent.pid;
           const node = realpathSync(process.execPath);
           const bridge = (p: { exe: string | undefined; argv: readonly string[] }) => (p.exe === node || p.exe === process.execPath) && p.argv[1] === STDIO_BRIDGE;
+          // The agent's own process is the one with its command and arguments: the process spawned where its launcher
+          // execs in place (setpriv), else the one that launcher (the parent-watch shim, a confinement that forks) started.
+          const own = [recipe.command, ...(recipe.args ?? [])];
           const watch = setInterval(() => {
-            const stray = ownProcesses(pid).find((p) => !bridge(p));
-            if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.argv.join(" ").slice(0, 160))}) though its own tools are refused`, { pid: stray.pid, exe: stray.exe ?? null });
+            const stray = strayProcesses(argvOf(pid), pid, ownProcesses(pid), own)?.find((p) => !bridge(p));
+            // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
+            if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
           }, OWN_WATCH_MS);
           watch.unref();
           const stop = () => clearInterval(watch);

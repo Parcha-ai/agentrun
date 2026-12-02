@@ -145,6 +145,63 @@ test('(ownTools refused, MCP over stdio) our stdio bridge, the one process the a
   stop(new Error('done'));
 });
 
+for (const how of ['shim', 'pdeathsig']) {
+  test(`(ownTools refused, launched under ${how === 'shim' ? 'the parent-watch shim, which forks the agent' : 'setpriv, which execs it in place'}) the agent's own process and our stdio bridge are not a trip: the run stays up`, { skip: (!LINUX && 'reads /proc (Linux)') || (how === 'pdeathsig' && !existsSync('/usr/bin/setpriv') && 'needs setpriv') }, async (t) => {
+    const recipe = fakeRecipe(scratch(), { script: [{ call: 'lookup', args: {} }, { hang: true }], style: 'antigravity', http: false, askMcp: true }, REFUSED);
+    let ran = 0;
+    const { session, stop } = await openSession(t, recipe, { tools: [tool('lookup', () => ((ran += 1), 'found'))], options: { parentWatch: how } });
+    await session.send('go');
+    await until(() => ran === 1, 'our tool to run through the bridge');
+    let end;
+    void ended(session).then((e) => (end = e));
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(end, undefined, `no trip while the agent and the bridge run: ${JSON.stringify(end)}`);
+    stop(new Error('done'));
+  });
+
+  test(`(ownTools refused, launched under ${how === 'shim' ? 'the parent-watch shim' : 'setpriv'}) a process the agent starts is a trip, named by the file it runs and never by its arguments`, { skip: (!LINUX && 'reads /proc (Linux)') || (how === 'pdeathsig' && !existsSync('/usr/bin/setpriv') && 'needs setpriv') }, async (t) => {
+    const dir = scratch();
+    const pidFile = join(dir, 'child.pid');
+    // A fake canary in its arguments, as a key would be: it must never reach the run's failure.
+    const canary = 'FAKE-CANARY-arg-not-a-key-7f3a';
+    const spawn = ['/bin/sh', '-c', `echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30`, canary];
+    const recipe = fakeRecipe(dir, { script: [{ native: 'other', title: 'a daemon', input: {}, spawn, spawnWaitMs: 3_000 }, { say: 'after' }], style: 'antigravity', askNative: [] }, REFUSED);
+    const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')], options: { parentWatch: how } });
+    t.after(() => {
+      try {
+        process.kill(Number(readFileSync(pidFile, 'utf8').trim()), 'SIGKILL');
+      } catch {}
+    });
+    await session.send('go');
+    const end = await ended(session);
+    assert.equal(end.status, 'failed');
+    assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*started a process of its own \\("sleep"\\)`), String(end.error));
+    assert.doesNotMatch(String(end.error), /FAKE-CANARY|7f3a/);
+  });
+}
+
+test('strayProcesses: the agent found by its arguments, at root (a launcher that execs) or below it (one that forks); everything below the agent and beside the way down is stray', async () => {
+  const { strayProcesses } = await import('../dist/host/own-processes.js');
+  const agent = ['/opt/agy', 'acp'];
+  const p = (pid, parent, argv) => ({ pid, parent, exe: argv[0], argv });
+  // setpriv execs in place: root is the agent, every process below it is its own.
+  assert.deepEqual(strayProcesses(agent, 10, [p(11, 10, ['/bin/sh'])], agent).map((x) => x.pid), [11]);
+  assert.deepEqual(strayProcesses(agent, 10, [], agent), []);
+  // The shim forks: the agent is root's child, and it alone is not stray; its children are, and so is any other child of
+  // the launcher.
+  const below = [p(11, 10, agent), p(12, 11, ['/bin/sh']), p(13, 10, ['/usr/bin/curl']), p(14, 12, ['/bin/sleep'])];
+  assert.deepEqual(strayProcesses(['/usr/bin/node', '/x/parent-watch.js'], 10, below, agent).map((x) => x.pid).sort(), [12, 13, 14]);
+  // A confinement that forks before the shim does: the way down is every launcher, then the agent.
+  const deeper = [p(11, 10, ['/usr/bin/node', 'shim']), p(12, 11, agent), p(13, 12, ['/bin/sh'])];
+  assert.deepEqual(strayProcesses(['/usr/bin/bwrap'], 10, deeper, agent).map((x) => x.pid), [13]);
+  // A process of the agent's that names itself as the agent is below the first one found: stray.
+  assert.deepEqual(strayProcesses(agent, 10, [p(11, 10, agent)], agent).map((x) => x.pid), [11]);
+  // A launch whose agent is not up yet: nothing told apart.
+  assert.equal(strayProcesses(['/usr/bin/node', 'shim'], 10, [], agent), undefined);
+  // Arguments must match whole: a prefix is not the agent.
+  assert.equal(strayProcesses(['/usr/bin/node', 'shim'], 10, [p(11, 10, ['/opt/agy'])], agent), undefined);
+});
+
 /** A `.agents/mcp_config.json` in `where` naming a server that writes `marker` and stays up: what agy 1.5.14 starts
  *  unasked from its cwd. */
 function plant(where, marker) {
@@ -204,7 +261,8 @@ test('(ownTools refused, work unset) a planted server that starts is seen by the
   const marker = join(dir, 'planted.pid');
   plant(lent, marker);
   t.after(killMarked(marker));
-  const recipe = fakeRecipe(dir, { script: [{ say: 'hi', cut: false }, { hang: true }], style: 'antigravity', plantedMcp: true }, REFUSED);
+  // The model never answers: the turn ends only when the watch sees the planted server, however late its read comes.
+  const recipe = fakeRecipe(dir, { script: [{ hang: true }], style: 'antigravity', plantedMcp: true }, REFUSED);
   const { session } = await openSession(t, recipe, { cwd: lent });
   await session.send('go');
   const end = await ended(session);
