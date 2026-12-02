@@ -1499,6 +1499,17 @@ export function startRunner(options: RunnerOptions): Runner {
       const deadlines = await learningDeadlinesOf(claims);
       // The capacities their launches name, one read for all of it too (capacitiesOf): never a launch read a claim.
       const capacities = await capacitiesOf(claims);
+      /** Ends `claim`'s run on its untaken `stop` with no loop (endRetried), among the runner's endings until it lands. */
+      const endWithNoLoop = (claim: Claim, stop: Command, booked: boolean) => {
+        const key = `${claim.runId}:${claim.epoch}`;
+        endingClaims.add(key);
+        const ending = endRetried(claim, stop, booked);
+        endings.add(ending);
+        void ending.finally(() => {
+          endings.delete(ending);
+          endingClaims.delete(key);
+        });
+      };
       for (const claim of claims) {
         if (!(deadlines instanceof Map)) {
           emit({ type: "error", runId: claim.runId, step: "learning deadline", message: deadlines.unread });
@@ -1526,14 +1537,7 @@ export function startRunner(options: RunnerOptions): Runner {
         }
         const endsOnly = stop !== undefined && (overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && (await keptElsewhere(claim))));
         if (stop && endsOnly && !closed && !killed && !runs.has(claim.runId)) {
-          const key = `${claim.runId}:${claim.epoch}`;
-          endingClaims.add(key);
-          const ending = endRetried(claim, stop, overdue);
-          endings.add(ending);
-          void ending.finally(() => {
-            endings.delete(ending);
-            endingClaims.delete(key);
-          });
+          endWithNoLoop(claim, stop, overdue);
           continue;
         }
         const before = runs.get(claim.runId);
@@ -1548,6 +1552,16 @@ export function startRunner(options: RunnerOptions): Runner {
         // Over its account's live computers (its launch's capacity: capacity-slots.ts), the claim makes nothing: given back
         // queued as it was (or running, as an interrupted run is), claimable again after a backoff, and said once.
         const waits = await capacityGate(claim, capacities);
+        // A stop is never held back for its account's computers: a run stopped or cancelled needs no computer to end, so
+        // one the gate would give back (a parked run whose park kept none, a run interrupted while it ran) ends here with
+        // no loop, as one whose computer another runner keeps does. Given back, a parked one would be claimed again at the
+        // next poll (the store's parked rule admits a stop whatever its backoff) and given back again, its stop never
+        // applied while its account stays full.
+        if (waits && stop && !before) {
+          capacityInARow.delete(claim.runId);
+          endWithNoLoop(claim, stop, overdue);
+          continue;
+        }
         if (waits) {
           const inARow = (capacityInARow.get(claim.runId) ?? 0) + 1;
           capacityInARow.set(claim.runId, inARow);

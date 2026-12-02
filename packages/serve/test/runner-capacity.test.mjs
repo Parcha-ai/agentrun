@@ -7,6 +7,8 @@
 //   - a launch with no capacity, a run in no account, and an agent with no computer, a browser or a person's paired
 //     computer take no slot and never wait; a fetch group counts with the workspace of its name, other accounts apart;
 //   - a parked run woken past the limit is given back parked, its wake kept;
+//   - a run stopped while its account is full (parked with no computer kept, or interrupted while it ran) ends stopped
+//     with no loop and no slot: a stop is never held back;
 //   - a batch whose capacities can't be read is given back with a backoff: nothing is made on a guess;
 //   - a poll's claims read their capacities in one store read, never a launch a claim.
 import assert from "node:assert/strict";
@@ -76,7 +78,7 @@ function spied(store, counts) {
 }
 
 async function setUp(t, options = {}) {
-  const { server, runners: [store], now } = await stores();
+  const { server, runners: [store], now, clock } = await stores();
   await agentWith(server, "agent-sandbox", { kind: "sandbox", provider: "faux-sandbox" });
   const loops = heldLoops();
   const events = [];
@@ -89,7 +91,7 @@ async function setUp(t, options = {}) {
     await runner.close();
   });
   const capacityBacks = (runId) => events.filter((event) => event.type === "handed-back" && event.cause === "capacity" && (!runId || event.runId === runId));
-  return { server, store, now, loops, events, runner, capacityBacks, counts };
+  return { server, store, now, clock, loops, events, runner, capacityBacks, counts };
 }
 
 test("under computers 5, a workspace's sixth concurrent run waits queued (4-5 s at first, said once) and starts once one of the five ends", { timeout: 60_000 }, async (t) => {
@@ -186,6 +188,52 @@ test("a parked run woken while its account is full is given back parked, its wak
   assert.ok(row.backoffUntil > now(), "the answer waits for the backoff");
   assert.equal(loops.started.has("run-parked"), false);
 });
+
+// A stopped run needs no computer to end. Given back for its account's computers instead, a parked one would be claimed
+// again at the next poll (the store's parked rule admits a stop whatever its backoff) and given back again, its stop
+// never applied while the account stays full; an interrupted one would wait out each backoff the same way.
+for (const [from, before, due] of [
+  [
+    "a parked run whose park kept no computer",
+    async (server, now) => {
+      await run(server, "run-stopped");
+      const claim = await server.claim("run-stopped", "runner-other", { leaseMs: 30_000 });
+      await server.release(claim, { state: "parked", wakeAt: now() + 3_600_000 });
+    },
+    () => {},
+  ],
+  [
+    "a running run whose runner went after its first turn began",
+    async (server) => {
+      await run(server, "run-stopped");
+      // Claimed by a runner that wrote its first turn's conversation and is gone: claimable once its lease runs out.
+      const claim = await server.claim("run-stopped", "runner-other", { leaseMs: 30_000 });
+      const journal = server.journal(claim);
+      const id = await journal.mintId();
+      await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: { id, conversationId: 1, kind: "message" } }], BACKGROUND_CONTEXT);
+    },
+    // Past that lease, well within the five's own (60 s, renewed every 50 ms): their slots stay held.
+    (clock) => void (clock.skewMs += 31_000),
+  ],
+]) {
+  test(`${from}, stopped while its account is full, ends stopped with no loop and takes no slot: a stop is never held back`, { timeout: 60_000 }, async (t) => {
+    const { server, clock, loops, capacityBacks } = await setUp(t, { before });
+    for (let i = 1; i <= 5; i++) await run(server, `run-${i}`);
+    await until(async () => loops.started.size === 5, "the five start and fill the account");
+    await server.command("run-stopped", { kind: "stop" });
+    due(clock);
+    const stopped = async () => (await server.runs.get("run-stopped")).state === "stopped";
+    await until(async () => (await stopped()) || capacityBacks("run-stopped").length > 0, "its stop is claimed", 15_000);
+    assert.deepEqual(capacityBacks("run-stopped"), [], "never given back for its account's computers");
+    await until(stopped, "it ends stopped");
+    const row = await server.runs.get("run-stopped");
+    assert.equal(row.outcome, "stopped");
+    assert.equal(row.runner, null, "its claim released");
+    assert.equal(loops.started.has("run-stopped"), false, "no loop started on it");
+    assert.deepEqual((await server.settings.all({ prefix: "capacity:computer:" })).map((slot) => slot.value.run).sort(), ["run-1", "run-2", "run-3", "run-4", "run-5"], "it took no slot");
+    assert.deepEqual((await server.commands("run-stopped", 0)).map((command) => [command.kind, command.takenAt !== null]), [["stop", true]], "its stop taken");
+  });
+}
 
 test("a batch whose capacities can't be read is given back with a backoff, said as an error: nothing is made on a guess", { timeout: 60_000 }, async (t) => {
   let failing = true;
