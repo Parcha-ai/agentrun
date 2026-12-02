@@ -765,7 +765,8 @@ test("on a named data volume the Docker provider's host addresses are the read's
 // server in a container (its host root shows /.dockerenv), its data on a named volume. With the Docker host's addresses
 // found, the claim makes the default allow-list's Docker computer: the run's folder, the daemon's directory and the
 // egress proxy's code all mount as the volume's subpaths, nothing is bound from this process's paths, and the proxy
-// refuses the host's addresses. With none found, the provider refuses the allow-list in its words, and nothing is made.
+// refuses the host's addresses. With none found, the provider's check() refuses the allow-list, nothing is made, and the
+// run is told so in serve's words: which field and why, and that starting it again gives the same answer.
 test("on compose, the default allow-list's Docker computer is made with every mount the data volume's subpath and the proxy refusing the host's addresses; with none found, it is refused", async () => {
   const VOLUME = "agentrun_agentrun-data";
   const { fakeDocker, valuesOf } = await import("../../computer/test/fake-docker.mjs");
@@ -795,9 +796,15 @@ test("on compose, the default allow-list's Docker computer is made with every mo
     });
     const claim = computerForClaim({ runId: "run-1", epoch: 1, computer: { kind: "sandbox", provider: "docker" }, boxAllow: [...DEFAULT_BOX_ALLOW] }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(work), sealKey });
     if (!found) {
-      // The provider's refusal (code refused) reaches the run in serve's sentence; its words, which name the fix, go to
-      // the runner log, and Settings → Computers says the fix before any run (place-offers.ts).
-      await assert.rejects(claim, { code: "computer_unavailable", message: "Docker could not start a sandbox computer: Docker refused the sandbox, or no longer has it. Try again, and a new one starts." });
+      // The provider's refusal (code refused) is its check()'s of this spec, so the run is told the field and why, in
+      // serve's sentence (specRefusedWords), never "Try again": a new start gets the same answer. Settings → Computers
+      // says the same fix before any run (place-offers.ts).
+      await assert.rejects(claim, (error) => {
+        assert.equal(error.code, "computer_unavailable");
+        assert.match(error.message, /^Docker could not start a sandbox computer: its provider won't make a computer of this run's spec \(network: this provider runs in a container \(\/\.dockerenv exists\).*pass them as egress\.hostAddresses, or ask for network none\)\. Starting the run again gives the same answer: change this agent's computer in Settings → Computers$/);
+        assert.doesNotMatch(error.message, /Try again|no longer has it/);
+        return true;
+      });
       assert.deepEqual(calls().filter((args) => args[0] === "run"), [], "nothing is made");
       continue;
     }
