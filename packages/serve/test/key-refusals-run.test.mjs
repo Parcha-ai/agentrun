@@ -3,7 +3,8 @@
 // `run_refusal`, the provider's words as the run's harness was sent them (the key cut), its status, when, and the run.
 // Heard by a pi run's and a workflow model node's proxy, in the runner's process or in a run's own; the key's next
 // request the provider takes clears it, a key saved again hides one heard before, and a run still on the key it replaced
-// never marks the new one. No network: Anthropic's Messages API on loopback.
+// never marks the new one, nor replaces the new one's refusal with its own. No network: Anthropic's Messages API on
+// loopback.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -194,4 +195,32 @@ test("a run claimed before its key was saved again keeps sending the key it open
   const shown = (await anthropicRow(api, (one) => one.run_refusal?.run_id === after.runId)).run_refusal;
   assert.deepEqual(Object.keys(shown).sort(), ["at", "kind", "run_id", "status", "words"], "the version is the runner's, never the API's");
   assert.deepEqual([shown.kind, shown.run_id], ["no_credit", after.runId], "a run claimed after the save is of the key in use");
+});
+
+test("a run still on a key saved again since, refused after a run on the new key was, leaves the new key's refusal in Settings", { timeout: 180_000 }, async (t) => {
+  const { api, standIn, key } = await onSavedKey(t);
+  let arrived;
+  const came = new Promise((resolve) => (arrived = resolve));
+  let release;
+  const released = new Promise((resolve) => (release = resolve));
+  Object.assign(standIn.mode, { now: "held", held: { arrived, released, sent: [] } });
+  const old = await api("POST", "/agents/on-key/runs", { input: { content: "Report." } });
+  assert.ok(old.status === 201 || old.status === 202, `the run starts: ${old.status} ${JSON.stringify(old.body)}`);
+  await came;
+  // Saved again while the old run's request is with its provider; then a run on the new key is refused for credit.
+  await answered(api("PUT", "/settings/tool-keys/anthropic", { values: { ANTHROPIC_API_KEY: `${key}-new` } }), 204);
+  standIn.mode.now = "credit";
+  const fresh = await ran(api, "on-key", { content: "Report again." });
+  assert.equal(fresh.status, "failed");
+  assert.equal((await anthropicRow(api, (row) => row.run_refusal?.run_id === fresh.runId)).run_refusal?.run_id, fresh.runId, "the new key's refusal is shown");
+  // Then the old run's request is refused, on the key its claim opened.
+  release();
+  const { last } = await follow(api, old.body.run_id, ["completed", "failed", "cancelled", "input_required"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "failed");
+  assert.ok(standIn.mode.held.sent.length > 0 && standIn.mode.held.sent.every((sent) => sent === key), "the old run sent the key its claim opened, and only it");
+  // Its runner keeps a refusal as the request ends, a moment after the run's end at most: the new key's stays throughout.
+  for (let i = 0; i < 20; i++) {
+    assert.equal((await anthropicRow(api)).run_refusal?.run_id, fresh.runId, "the old key's refusal never takes the new key's place");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 });

@@ -14,7 +14,8 @@
 // the row for GET /v2/settings/tool-keys (tool-keys-store.ts view), showing a refusal of the key in use alone, never a
 // key, a body, or more of the provider's words than its harness was sent (the credential cut, the runner's redactor).
 // A request the provider takes (a 2xx) on the same version clears it, so a key saved again hides an older refusal and
-// a run still on the key it replaced neither shows one on the new key nor clears one.
+// a run still on the key it replaced neither shows one on the new key nor clears one, nor puts its own refusal in the
+// place of the new key's.
 import type { ProviderError } from "@parcha/agentrun-kernel/host";
 import { MODEL_KEYS } from "./model.js";
 import type { SealedKeys, Settings } from "./store/index.js";
@@ -53,6 +54,13 @@ const KEY_IDS: ReadonlySet<string> = new Set(MODEL_KEYS.map((row) => row.id));
  *  key in use's the same way. */
 export function keyVersion(inEnv: boolean, savedAt: number | undefined): string | undefined {
   return inEnv ? "env" : savedAt === undefined ? undefined : `saved:${savedAt}`;
+}
+
+/** Whether key version `ours` is of a saved key that the saved key of version `kept` replaced: both saved keys', ours
+ *  saved first. A key the environment holds was saved neither before nor after one. */
+function savedBefore(ours: string, kept: string): boolean {
+  const savedAt = (version: string) => (version.startsWith("saved:") ? Number(version.slice("saved:".length)) : Number.NaN);
+  return savedAt(ours) < savedAt(kept);
 }
 
 /** What a provider's error answer says of the key it was sent with: refused, out of credit, or nothing (undefined: a rate
@@ -127,10 +135,11 @@ async function keyVersionsNow(sealedKeys: Pick<SealedKeys, "all">, env: NodeJS.P
 /** A runner's writer of the row for the claim of run `runId`, made as the claim begins, before it opens its keys from
  *  `env` (the environment it reads first) and the store: the version of each key (keyVersion) is read then, so what
  *  its runs hear is of the key they send, even when another is saved while they run. A refusal it is told is kept as
- *  the key's latest, with that version; a request taken clears the key's refusal when one of the same version, older
- *  than it, is kept (another run's as late or later, or one of another key, stays). Each write is a compare-and-set of
- *  the row, read again when another writer changed it first, in the order told; one that fails is said on `log` and
- *  dropped, never the request's. */
+ *  the key's latest, with that version, unless the one kept is of a key saved after it (savedBefore: this claim's key
+ *  was replaced since, and Settings shows the key in use's refusal alone); a request taken clears the key's refusal
+ *  when one of the same version, older than it, is kept (another run's as late or later, or one of another key,
+ *  stays). Each write is a compare-and-set of the row, read again when another writer changed it first, in the order
+ *  told; one that fails is said on `log` and dropped, never the request's. */
 export function keyRefusalsWriter(store: { readonly settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">; readonly sealedKeys: Pick<SealedKeys, "all"> }, env: NodeJS.ProcessEnv, runId: string, log: (line: string) => void): KeyHeard {
   const versions = keyVersionsNow(store.sealedKeys, env);
   // Held, so a failed read is said at the first write, never an unhandled rejection of a claim that heard nothing.
@@ -144,11 +153,12 @@ export function keyRefusalsWriter(store: { readonly settings: Pick<Settings, "ge
       for (let tries = 0; tries < WRITE_TRIES; tries++) {
         const was = await store.settings.get(KEY_REFUSALS_KEY);
         const refusals = keyRefusalsOf(was);
+        const kept = refusals.get(key);
         if ("taken" in heard) {
-          const kept = refusals.get(key);
           if (!kept || kept.key_version !== version || kept.at >= at) return;
           refusals.delete(key);
         } else {
+          if (kept && savedBefore(version, kept.key_version)) return;
           refusals.set(key, { kind: heard.refused, status: heard.status, words: heard.words, at, run_id: runId, key_version: version });
         }
         const value = { v: 1, keys: Object.fromEntries(refusals) };

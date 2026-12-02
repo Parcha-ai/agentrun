@@ -203,6 +203,42 @@ test("a writer names each refusal by the version of the key its claim read as it
   assert.equal(refusalIn(rows, "openai"), undefined);
 });
 
+test("a refusal of a key saved again since never replaces one of the key saved after it: a run still on the old key leaves the new key's refusal for Settings, whichever was told first", async () => {
+  const never = (line) => assert.fail(line);
+  const shown = (rows) => [refusalIn(rows, "anthropic")?.run_id, refusalIn(rows, "anthropic")?.key_version];
+  for (const order of ["new first", "old first"]) {
+    const { store, rows, saved } = fakeStore();
+    const old = keyRefusalsWriter(store, {}, "run-old", never);
+    await settle();
+    saved.ANTHROPIC_API_KEY = 500; // the key saved again while run-old runs on the one it replaced
+    const fresh = keyRefusalsWriter(store, {}, "run-new", never);
+    await settle();
+    const tell = { old: () => old("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" }), fresh: () => fresh("anthropic", { refused: "no_credit", status: 400, words: CREDIT }) };
+    for (const who of order === "new first" ? ["fresh", "old"] : ["old", "fresh"]) {
+      tell[who]();
+      await settle();
+    }
+    assert.deepEqual(shown(rows), ["run-new", "saved:500"], `${order}: the row keeps the refusal of the key in use`);
+    // Told again by the run on the old key, any number of times: still the new key's.
+    tell.old();
+    await settle();
+    assert.deepEqual(shown(rows), ["run-new", "saved:500"], order);
+  }
+  // Between a key the runner's environment holds and a saved one neither was saved after the other: the latest is kept.
+  const { store, rows } = fakeStore();
+  const onSaved = keyRefusalsWriter(store, {}, "run-saved", never);
+  const onEnv = keyRefusalsWriter(store, { ANTHROPIC_API_KEY: fakeKey("env-a") }, "run-env", never);
+  await settle();
+  onSaved("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" });
+  await settle();
+  onEnv("anthropic", { refused: "no_credit", status: 400, words: CREDIT });
+  await settle();
+  assert.deepEqual(shown(rows), ["run-env", "env"]);
+  onSaved("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" });
+  await settle();
+  assert.deepEqual(shown(rows), ["run-saved", "saved:100"]);
+});
+
 test("an Anthropic model's route marks the server's own key it sends, and a watched route's proxy callbacks tell what its provider says of it; never where the model gateway fills ANTHROPIC_API_KEY", async () => {
   const own = await routeOf("anthropic/claude-sonnet-5-5", { ANTHROPIC_API_KEY: fakeKey("own") }, "default");
   assert.equal(own.provider.key, "anthropic");
