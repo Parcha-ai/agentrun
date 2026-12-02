@@ -428,9 +428,9 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   // And a prelude: git run only where it holds the whole lock-down (policyPrelude).
   const prelude = policyPrelude(options.bashPolicy);
   // And on Archil's serverless exec, no network for the shell's commands: a bash policy's ("deny", said when Archil's plan
-  // can't hold it), else the run's own none ("none").
+  // can't hold it), else the run's own none ("none"), and its registries, which Archil's exec holds to no list ("none").
   const onArchilExec = mounted === undefined && options.mode === 2;
-  const network: { readonly network?: ExecNetwork } = !onArchilExec ? {} : options.bashPolicy !== undefined ? { network: "deny" } : options.network === "none" ? { network: "none" } : {};
+  const network: { readonly network?: ExecNetwork } = !onArchilExec ? {} : options.bashPolicy !== undefined ? { network: "deny" } : options.network === "none" || options.network === "registries" ? { network: "none" } : {};
   // What the run's tools write through: never under .agents/, and read there from the claim's skills (agentsShut).
   const tooled = agentsShut(attached, options.skills);
   const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });

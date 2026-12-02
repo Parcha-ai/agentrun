@@ -5,7 +5,12 @@ import type { ComputerClient, ComputerKind, ComputerOs, Group, HelloResult, Netw
 import type { Result } from "./result.js";
 import type { ScreenWatch, ScreenWatchHandlers, WatchOptions } from "./screen-watch.js";
 
-export type NetworkSpec = "none" | "open" | { allow: string[] };
+/**
+ * none; open; or a list, which init's egress proxy holds the computer's programs to. A list with `vendor` true asks the
+ * vendor's own network to hold the machine itself to it too (with what the machine's root must reach: the server a dial
+ * machine dials), where the provider says it can (capabilities().allow.vendor); one that can't refuses it at check.
+ */
+export type NetworkSpec = "none" | "open" | { allow: string[]; vendor?: true };
 /** A network's form, as a provider declares the ones it makes (capabilities().network, its descriptor's network): "allow"
  *  is NetworkSpec's allowlist. */
 export type NetworkForm = "none" | "open" | "allow";
@@ -142,6 +147,14 @@ export interface AllowCapability {
 	cidrs?: AllowRule;
 	/** Whether one allowlist may hold domains and CIDRs together. */
 	mixed: boolean;
+	/**
+	 * The vendor's own network holds a machine to a list of host names too (NetworkSpec's `vendor`), beside init's proxy
+	 * holding its programs to it: the list and what the machine's root reaches (the server a dial machine dials), as the
+	 * vendor's host list (Daytona's domainAllowList, Modal's outboundDomainAllowlist, Render's allow-list, which holds
+	 * https alone). Only names (no `*.`, no CIDR), and no Archil mount, whose relay is an address. Absent: it can't (no
+	 * host list at the vendor, or the machine must reach an address: the operator's public egress or attach relay).
+	 */
+	vendor?: true;
 }
 
 /**

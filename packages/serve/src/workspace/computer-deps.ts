@@ -26,7 +26,7 @@ import { type HostRead, unionOf } from "../docker-host-addresses.js";
 import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
-import { boxAllowOf, boxAllowSetIn, closedFloorIn } from "../box-settings.js";
+import { boxAllowOf, boxAllowSetIn, closedFloorIn, REGISTRY_HOSTS } from "../box-settings.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV } from "../start-switches.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
@@ -262,7 +262,14 @@ function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun,
   // box_allow for every kind but a browser, which runs on its vendor's network (or Local Chrome's list) as below whatever
   // it says. None: "none", and a computer whose provider makes no none (a cloud phone) is refused in its words, never
   // given a network. Open: "open" where the provider makes it; one that makes no open takes what box_allow gives below.
-  if (run.network === "none" && kind !== "browser") {
+  // Registries: the package registries alone (REGISTRY_HOSTS), a list init's proxy holds the computer's programs to and
+  // its vendor's own network holds the machine to (NetworkSpec's vendor), where the provider says its vendor can for this
+  // computer (run.vendorList: capabilities().allow.vendor) and the run's folder on it is no Archil mount, whose relay is
+  // an address no host list holds. Anywhere else as under none: never a list held at the proxy alone, with the machine
+  // open at its vendor.
+  const registries = run.network === "registries" && kind !== "browser";
+  if (registries && run.vendorList && run.folder !== "archil" && run.networks?.includes("allow")) return { allow: [...REGISTRY_HOSTS], vendor: true };
+  if ((run.network === "none" || registries) && kind !== "browser") {
     if (needsNetwork(run.networks)) throw refused(runNetworkRefusal(entry.label, kind));
     return "none";
   }

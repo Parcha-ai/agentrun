@@ -473,6 +473,8 @@ export class DockerProvider implements ComputerProvider {
 		if (typeof network === "object" && network !== null && "allow" in network) {
 			const allow = allowOf((network as { allow: unknown }).allow);
 			if ("problem" in allow) refuse("network", allow.problem);
+			// No vendor's network is between a Docker computer and the internet: its list is the proxy's alone.
+			else if ((network as { vendor?: unknown }).vendor !== undefined) refuse("network", "a Docker computer's network is this machine's own, which no vendor holds to a list: ask for the list without vendor");
 		} else if (network !== "none" && network !== "open") refuse("network", NETWORKS);
 		if (cpus !== undefined && !(isNumber(cpus) && cpus >= 0.01)) refuse("cpus", "cpus must be a number of CPUs of at least 0.01");
 		// Its CFS quota is a whole number of microseconds per period: a count too large for one is no quota Docker takes.
@@ -1343,6 +1345,8 @@ export class DockerProvider implements ComputerProvider {
 		if (typeof policy === "object" && policy !== null && "allow" in policy) {
 			const allow = allowOf(policy.allow);
 			if ("problem" in allow) return fail("refused", `${allow.problem}; ${FIXED}`);
+			// As check: no vendor's network holds a Docker computer to a list, so one asked to is refused, never read as the list.
+			if ((policy as { vendor?: unknown }).vendor !== undefined) return fail("refused", `a Docker computer's network is this machine's own, which no vendor holds to a list: ask for the list without vendor; ${FIXED}`);
 			asked = { allow: allow.list };
 		} else if (policy !== undefined && policy !== "none" && policy !== "open") return fail("refused", `${FIXED}; ${NETWORKS}`);
 		const found = await this.#inspect([ref.name], signal);

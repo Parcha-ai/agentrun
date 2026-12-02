@@ -49,7 +49,8 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
 A computer's spec (`ComputerSpec`):
 - `image`;
 - `lifetimeMs`, required for a run's computer; an agent's computer (`owner`) has none;
-- `network`: `none`, `open` or an allowlist;
+- `network`: `none`, `open` or an allowlist (`{ allow }`, held by the egress proxy in the machine; `{ allow, vendor: true }`,
+  held by the vendor's network as well, where the provider's `allow.vendor` says it can, else refused);
 - `cpus`, `memoryMb`, `pids`, `labels`, `workdir`;
 - `user`: a uid, or `uid:gid`; unset is a non-root default, and root only when asked;
 - `mount`: the run's folder at `/workspace`, of a kind the provider declares: `{ kind: "bind", path }`,
@@ -75,6 +76,9 @@ fallback that makes one up: serve passes the run's claim (`<run>#<epoch>`), and 
   (Docker: every field its drift check reads, the network and the mount among them; a phone: its labels and image;
   Orgo: its labels, image and sizes from its labels file; Browserbase and Kernel: its labels; the local browser: its
   labels and network); one that differs is refused `exists`. A retry never gets a wider network, another folder or another user than it asked.
+  A hosted computer the vendor holds to its list (`vendor: true`) carries the label `agentrun.computer.vendor`: a retry
+  that asks for `vendor` is refused `exists` on a computer without it, and one that asks for the list alone takes it.
+  `network(ref, { allow, vendor: true })` is refused `refused` the same way, and answers the list on a computer with it.
   A size (`cpus`, `memoryMb`) is compared only where the vendor reads one back; on a vendor that reads none back
   (Modal), a retry asking another size after a restart answers the request's computer as it was made.
   The GPUs are compared likewise: the hosted adapter records them at create in the label `agentrun.computer.gpu`
@@ -115,7 +119,7 @@ it and expects the same id refused `exists`. Both are Full.
 | `groups` | What each computer offers; each computer's `hello` repeats it. |
 | `lifetime` | Who ends a computer at its deadline: the vendor, or our janitor by label. |
 | `maxLifetimeMs` | The longest lifetime it gives: the vendor's hard cap, measured where the vendor documents none, or the janitor's where the vendor never ends a computer. |
-| `network` | The networks it takes: `none`, `open`, `allow`. With `allow`, `allow` says what a list may hold. `networkReadBack` says whether the vendor reads the policy back from outside. |
+| `network` | The networks it takes: `none`, `open`, `allow`. With `allow`, `allow` says what a list may hold, and `allow.vendor: true` that the vendor's own network can hold the machine to a list of host names too (a spec's `{ allow, vendor: true }`): at most 100 names, no wildcard and no address, the provider adding its own server's. `networkReadBack` says whether the vendor reads the policy back from outside. |
 | `isolation` | `container`, `gvisor`, `microvm`, `vm`, `machine` or `host` (processes of the provider's own machine, such as the local browser's). |
 | `release` | `delete`, and `stop` where a stopped computer is kept; `stopDeletes` where a stop ends in deletion. |
 | `user` | What `spec.user` may ask for beyond the non-root default: `root`, another `uid`. |

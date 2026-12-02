@@ -372,6 +372,8 @@ test("archil: a run launched with network none runs each of its shell's commands
   assert.deepEqual(await shellNetworks("open"), [undefined, undefined, undefined], "open: no network field at all");
   assert.deepEqual(await shellNetworks(undefined), [undefined, undefined, undefined], "none named: no network field at all");
   assert.deepEqual(await shellNetworks("open", "read-only"), [DENY, DENY, undefined], "open under a bash policy: the policy's deny");
+  // Registries: Archil's exec holds the shell to no list, so as under none, never open.
+  assert.deepEqual(await shellNetworks("registries"), [DENY, DENY, undefined], "registries: no list on Archil's exec, so none");
 });
 
 test("archil: a none run's command on a plan that takes no network policy runs with the network open as before, nothing said to the agent, and the runner's log says once that its network went unenforced", async () => {

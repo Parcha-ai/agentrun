@@ -649,6 +649,7 @@ export interface components {
     tool_quotas?: boolean;
     caller_run_id?: boolean;
     per_run_network?: boolean;
+    registry_network?: boolean;
     none_synced_folder?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -1222,7 +1223,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
-    network?: "none" | "open";
+    network?: "none" | "registries" | "open";
     browser_stealth?: boolean;
     trigger_firing?: {
       trigger_id: string;
@@ -1269,7 +1270,7 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
-    network?: "none" | "open";
+    network?: "none" | "registries" | "open";
     browser_stealth?: boolean;
   };
   RunError: {

@@ -415,8 +415,9 @@ class ModalHost implements MachineHost {
  * A sandbox's network at create (modal@0.11.1 SandboxCreateParams, which takes one of them): blockNetwork with no egress;
  * with egress, none of them (open, which init's proxy holds its tools to), except for a machine whose tools have no
  * network (MachineRequest.egressOnly), which Modal holds to where its root reaches alone: the hosts of its https URLs
- * (outboundDomainAllowlist) or its relays, the dial's and the Archil egress's (outboundCidrAllowlist). A dial whose
- * targets no list holds stays open for it.
+ * (outboundDomainAllowlist) or its relays, the dial's and the Archil egress's (outboundCidrAllowlist), and a machine
+ * whose tools' list Modal holds too, to that list and the dial's hosts (outboundDomainAllowlist). A dial whose targets no
+ * list holds stays open for it.
  */
 export function modalNetwork(req: Pick<MachineRequest, "egress" | "egressOnly">): { blockNetwork?: true; outboundDomainAllowlist?: string[]; outboundCidrAllowlist?: string[] } {
 	if (!req.egress) return { blockNetwork: true };

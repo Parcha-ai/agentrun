@@ -89,7 +89,7 @@ test("check refuses what a local browser does not take, and a start as root, in 
 	// A listed range the fence refuses (loopback, private) is refused at check: a list never opens the fence.
 	const loopbackRange = "127.0.0.0/8"; // key-gate: loopback-rule a range the fence refuses, refused at check
 	const privateRange = "10.0.0.0/8"; // key-gate: denylist a range the fence refuses, refused at check
-	for (const [network, words] of [[{ allow: [] }, /needs at least one name or CIDR/], [{ allow: ["not a host"] }, /not a name/], ["none", /"open" or \{ allow/], [{ allow: [loopbackRange] }, /covers addresses the egress proxy refuses/], [{ allow: [privateRange] }, /covers addresses the egress proxy refuses/]]) {
+	for (const [network, words] of [[{ allow: [] }, /needs at least one name or CIDR/], [{ allow: ["not a host"] }, /not a name/], ["none", /"open" or \{ allow/], [{ allow: [loopbackRange] }, /covers addresses the egress proxy refuses/], [{ allow: [privateRange] }, /covers addresses the egress proxy refuses/], [{ allow: ["example.com"], vendor: true }, /no vendor holds to a list: ask for the list without vendor/]]) {
 		const said = provider().check({ ...SPEC, network });
 		assert.deepEqual(said.map((r) => r.field), ["network"], JSON.stringify(network));
 		assert.match(said[0].message, words);
@@ -201,6 +201,7 @@ test("a browser made with an allowlist: its proxy reaches only the listed hosts,
 	assert.deepEqual((await p.network(made.value)).value, { allow });
 	assert.deepEqual((await p.network(made.value, { allow: [...allow].reverse() })).value, { allow }, "the same list, in another order, is the same");
 	assert.equal((await p.network(made.value, "open")).error.code, "refused", "the list is set when the browser starts");
+	assert.equal((await p.network(made.value, { allow, vendor: true })).error.code, "refused", "no vendor holds a local browser to its list");
 	assert.ok((await p.release(made.value, "delete")).ok);
 });
 

@@ -66,8 +66,11 @@ export interface RunLaunch {
   /** The run's network as its operator launched it (RunCreate `network`, a server token's alone), or this server's floor
    *  for a launch that names none (StartDeps.closedFloor, a server with a backend in front: "none"). "none": no sandbox,
    *  desktop or phone of the run reaches out, and its vendor's own network is closed too, save the dial to this server;
-   *  a browser runs as before (its vendor's sandbox). "open": its sandbox and desktop reach the public internet where
-   *  their provider makes open. Absent: `boxAllow` alone, as before. */
+   *  a browser runs as before (its vendor's sandbox). "registries": its sandbox and desktop reach the package registries
+   *  alone (box-settings.ts REGISTRY_HOSTS), held there by its vendor's own network too, where its provider can hold the
+   *  computer to that list (computer-deps.ts networkOf); elsewhere, and on Archil's serverless exec, as under none.
+   *  "open": its sandbox and desktop reach the public internet where their provider makes open. Absent: `boxAllow`
+   *  alone, as before. */
   readonly network?: RunNetwork;
   /** Whether the run's browser may have a vendor's stealth (a Verified session, a proxy, CAPTCHA solving), as its operator
    *  launched it (RunCreate `browser_stealth`), or this server's floor (false) for a launch that names none behind a
@@ -140,9 +143,9 @@ export interface RunLaunch {
  *  its details, kept in its launch for its start to answer the same. */
 export type HeldRefusal = { readonly message: string; readonly fields: readonly InputIssue[]; readonly details: Record<string, unknown> };
 
-/** A run's network (RunLaunch.network): none, or open. */
-export type RunNetwork = "none" | "open";
-export const RUN_NETWORKS: readonly RunNetwork[] = ["none", "open"];
+/** A run's network (RunLaunch.network): none, registries, or open. */
+export type RunNetwork = "none" | "registries" | "open";
+export const RUN_NETWORKS: readonly RunNetwork[] = ["none", "registries", "open"];
 
 /** Immutable placement identity for a project copied before admission. */
 export interface SourceProjectLaunch {
@@ -235,9 +238,9 @@ const readModel = (value: unknown): { provider: string; modelId: string } | unde
 const readBoxAllow = (value: unknown): readonly string[] | "none" | undefined =>
   value === "none" ? "none" : Array.isArray(value) && value.every((host) => typeof host === "string") ? (value as readonly string[]) : undefined;
 
-/** A launch's network as read back: none or open as kept. One kept that is neither (a corrupt row, another version's)
- *  is none: read as absent, its computer would reach what the run was never given. */
-const readNetwork = (value: unknown): { network?: RunNetwork } => (value === undefined ? {} : value === "open" ? { network: "open" } : { network: "none" });
+/** A launch's network as read back: none, registries or open as kept. One kept that is none of them (a corrupt row,
+ *  another version's) is none: read as absent, its computer would reach what the run was never given. */
+const readNetwork = (value: unknown): { network?: RunNetwork } => (value === undefined ? {} : value === "open" || value === "registries" ? { network: value } : { network: "none" });
 
 /** The input's origin kept through the fail-safe (#1856): the stored one only if it names `trigger` with
  *  owner === (its source is a schedule), else that trigger's own with owner false (its source a best-effort label: the

@@ -86,6 +86,8 @@ export function browserNetworkOf(network: unknown): { allow?: string[] } | { pro
 		return { problem: (error as Error).message };
 	}
 	if (allow.length === 0) return { problem: 'a local browser\'s allowlist needs at least one name or CIDR; for every public host ask for "open"' };
+	// No vendor's network is between a local browser and the internet: its list is its egress proxy's alone.
+	if ((network as { vendor?: unknown }).vendor !== undefined) return { problem: "a local browser's network is this machine's own, which no vendor holds to a list: ask for the list without vendor" };
 	return { allow };
 }
 

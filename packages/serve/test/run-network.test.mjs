@@ -52,8 +52,37 @@ test("capabilities say the server takes a run's network and browser stealth (fea
   assert.ok(doc.components.schemas.Features.properties.per_run_network?.description, "the served document describes it");
   assert.ok(doc.components.schemas.Features.properties.none_synced_folder?.description, "and the synced folder under none");
   const create = doc.components.schemas.RunCreate.properties;
-  assert.deepEqual(create.network.enum, ["none", "open"]);
+  assert.deepEqual(create.network.enum, ["none", "registries", "open"]);
   assert.equal(create.browser_stealth.type, "boolean");
+});
+
+test("capabilities say the server takes network registries (features.registry_network), and the served document describes it", { timeout: 120_000 }, async (t) => {
+  const server = await backend(t);
+  const answer = await send(server, "GET", "/v2/capabilities");
+  assert.equal(answer.status, 200, answer.text);
+  assert.equal(answer.body.features.registry_network, true);
+  const doc = (await send(server, "GET", "/v2/openapi.json", { token: SCOPED, workspace: W1 })).body;
+  assert.match(doc.components.schemas.Features.properties.registry_network?.description ?? "", /registries/);
+  assert.match(doc.components.schemas.RunCreate.properties.network.description, /`registries`: a sandbox and a desktop reach only the package registries, pypi\.org, files\.pythonhosted\.org, registry\.npmjs\.org, github\.com and codeload\.github\.com/);
+});
+
+test("behind a backend the operator's registries is stamped on the launch of a stored agent's run and an inline one, and kept on a replay's read; a workspace's request naming it is 403 operator_only", { timeout: 120_000 }, async (t) => {
+  const server = await backend(t);
+  const agent = await send(server, "POST", "/v2/agents", { token: SCOPED, workspace: W1, body: { definition: DEFINITION } });
+  assert.equal(agent.status, 201, agent.text);
+  const runs = `/v2/agents/${agent.body.agent_id}/runs`;
+  const started = await send(server, "POST", runs, { body: { input: { content: "Go." }, network: "registries", browser_stealth: false } });
+  assert.equal(started.status, 202, started.text);
+  assert.deepEqual([(await launchOf(server, started.body.run_id)).network, (await launchOf(server, started.body.run_id)).browser_stealth], ["registries", false]);
+  const inlined = await send(server, "POST", "/v2/runs", { body: inline({ network: "registries" }) });
+  assert.equal(inlined.status, 202, inlined.text);
+  assert.equal((await launchOf(server, inlined.body.run_id)).network, "registries", "an inline run's");
+  const { readLaunchBody } = await import("../dist/run-launch.js");
+  assert.equal(readLaunchBody(await launchOf(server, started.body.run_id)).network, "registries", "read back as kept");
+  const before = await runIds(server);
+  const scoped = await send(server, "POST", runs, { token: SCOPED, workspace: W1, body: { input: { content: "Go." }, network: "registries" } });
+  assert.deepEqual([scoped.status, scoped.body.error?.details?.reason, scoped.body.error?.details?.fields], [403, "operator_only", ["network"]], scoped.text);
+  assert.deepEqual(await runIds(server), before, "nothing started");
 });
 
 test("behind a backend the operator's network and browser stealth are stamped on the launch, on a stored agent's run and an inline one; a launch that names neither is stamped none and false", { timeout: 120_000 }, async (t) => {
@@ -99,13 +128,13 @@ test("a workspace's request that names a network or browser stealth is 403 opera
   assert.deepEqual([launch.network, launch.browser_stealth], ["none", false]);
 });
 
-test("a network other than none or open, or a browser_stealth that is no boolean, is 422 at its field, nothing started", { timeout: 120_000 }, async (t) => {
+test("a network other than none, registries or open, or a browser_stealth that is no boolean, is 422 at its field, nothing started", { timeout: 120_000 }, async (t) => {
   const server = await backend(t);
   const agent = await send(server, "POST", "/v2/agents", { token: SCOPED, workspace: W1, body: { definition: DEFINITION } });
   assert.equal(agent.status, 201, agent.text);
   const runs = `/v2/agents/${agent.body.agent_id}/runs`;
   const before = await runIds(server);
-  for (const [sent, field, reason] of [[{ network: "allow" }, "network", "not_an_option"], [{ network: { allow: ["example.com"] } }, "network", "not_an_option"], [{ network: null }, "network", "not_an_option"], [{ browser_stealth: "yes" }, "browser_stealth", "wrong_type"], [{ browser_stealth: 1 }, "browser_stealth", "wrong_type"]]) {
+  for (const [sent, field, reason] of [[{ network: "allow" }, "network", "not_an_option"], [{ network: "Registries" }, "network", "not_an_option"], [{ network: { allow: ["example.com"] } }, "network", "not_an_option"], [{ network: null }, "network", "not_an_option"], [{ browser_stealth: "yes" }, "browser_stealth", "wrong_type"], [{ browser_stealth: 1 }, "browser_stealth", "wrong_type"]]) {
     for (const [path, body] of [[runs, { input: { content: "Go." }, ...sent }], ["/v2/runs", inline(sent)]]) {
       const answer = await send(server, "POST", path, { body });
       assert.equal(answer.status, 422, `${path} ${JSON.stringify(sent)}: ${answer.text}`);

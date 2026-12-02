@@ -137,7 +137,7 @@ test("capabilities: a linux computer with init a child of Daytona's toolbox, a v
 		kind: "linux",
 		lifetime: "vendor",
 		network: ["none", "open", "allow"],
-		allow: { domains: { max: 256, ports: [80, 443] }, cidrs: { max: 256, ports: [80, 443] }, mixed: true },
+		allow: { domains: { max: 256, ports: [80, 443] }, cidrs: { max: 256, ports: [80, 443] }, mixed: true, vendor: true },
 		networkReadBack: false,
 		isolation: "container",
 		os: "linux",
@@ -972,6 +972,31 @@ test("connect dial under none: Daytona holds the sandbox to the server's hosts (
 	assert.deepEqual(daytonaNetwork({ egress: true }), { networkBlockAll: false });
 	assert.deepEqual(daytonaNetwork({ egress: true, egressOnly: { domains: ["a.example.com", "b.example.com"] } }), { domainAllowList: "a.example.com,b.example.com" });
 	assert.deepEqual(daytonaNetwork({ egress: true, egressOnly: { unlisted: "its boot env names no URL" } }), { networkBlockAll: false });
+});
+
+test("a list Daytona holds too (network vendor): domainAllowList is the list on exec, and the list with the server's host on dial; the same list without vendor leaves its network on; with the operator's public egress it is refused before Daytona is called", async () => {
+	let requests = 0;
+	const bodyOf = async (options, network) => {
+		const rec = refusedCreate();
+		const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: rec.fetch, timeouts: TIMEOUTS, ...options });
+		const made = await provider.create({ ...SPEC, image: "agentrun-box-0123456789ab", network }, { requestId: `r-vendor-list-${requests++}` });
+		return { body: posted(rec), made, provider, rec };
+	};
+	const VENDOR_LIST = { allow: ["pypi.org", "github.com"], vendor: true };
+	const exec = await bodyOf({}, VENDOR_LIST);
+	assert.equal(exec.provider.capabilities().allow.vendor, true);
+	assert.equal(exec.body.domainAllowList, "pypi.org,github.com");
+	assert.equal("networkBlockAll" in exec.body, false, "Daytona takes one of its network settings at a time");
+	const dial = await bodyOf({ connect: "dial", dial: { ...dialOf(), url: "https://agentrun.example.com" } }, VENDOR_LIST);
+	assert.equal(dial.body.domainAllowList, "pypi.org,github.com,agentrun.example.com");
+	const plain = await bodyOf({}, { allow: ["pypi.org", "github.com"] });
+	assert.equal(plain.body.networkBlockAll, false, "a list init's proxy alone holds: open at Daytona, as before");
+	assert.equal("domainAllowList" in plain.body, false);
+	const relayed = await bodyOf({ publicEgress: "192.0.2.40:8443" }, VENDOR_LIST);
+	assert.equal(relayed.provider.capabilities().allow.vendor, undefined);
+	assert.equal(relayed.made.error?.code, "refused");
+	assert.match(relayed.made.error.message, /public egress, an address no host list holds/);
+	assert.equal(relayed.body, undefined, "Daytona is never asked");
 });
 
 test("connect dial with DAYTONA_ATTACH_EGRESS's attachEgress: the boot env carries the relay as AGENTRUN_ATTACH_EGRESS, the public addresses unchanged; a desktop's too; exec sends no env still", async () => {

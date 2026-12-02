@@ -18,7 +18,7 @@ import { DAYTONA_DEFAULT_SNAPSHOT, DEFAULT_DOCKER_IMAGE, PROVIDERS, providerFor 
 import { LocalBrowserProvider } from "@parcha/agentrun-computer/local-chrome";
 import { dockerHost } from "./docker-host-fake.mjs";
 import { fauxComputers } from "../dist/faux-computers.js";
-import { DEFAULT_BOX_ALLOW } from "../dist/box-settings.js";
+import { DEFAULT_BOX_ALLOW, REGISTRY_HOSTS } from "../dist/box-settings.js";
 import { startServe } from "../dist/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
@@ -510,6 +510,50 @@ test("the claim reads the run's network from its launch row: none closes a sandb
     const answer = await computerForClaim({ runId: "run-1", epoch: 3, revisionId: "rev-1", place }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey });
     await firstCall(answer);
     assert.equal(record.created[0].network, expected, `network ${network}`);
+    await answer.release();
+  }
+});
+
+// A run's network "registries": the package registries alone, a list the vendor's own network holds the machine to too
+// (NetworkSpec's vendor), where the provider's capabilities() say its vendor can (allow.vendor) and the run's folder on
+// the computer is no Archil mount; anywhere else none, never a list held at init's proxy alone with the machine open.
+test("a run's network registries: the package registries, held at the vendor too, where the provider says its vendor can and the folder is no Archil mount; else none, a phone refused as under none, a browser its own", async () => {
+  assert.deepEqual(REGISTRY_HOSTS, ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "github.com", "codeload.github.com"]);
+  const daytona = entryOf("daytona"), e2b = entryOf("e2b"), docker = entryOf("docker"), local = entryOf("local-chrome");
+  const env = { AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-0123456789ab", AGENTRUN_DOCKER_IMAGE: "example.org/desktop@sha256:" + "a".repeat(64) };
+  const spec = (entry, kind, run) => computerSpecOf(env)(entry, kind, { networks: entry.network, maxLifetimeMs: 3_600_000, boxAllow: [...DEFAULT_BOX_ALLOW], network: "registries", ...run }).network;
+  const held = { allow: [...REGISTRY_HOSTS], vendor: true };
+  for (const kind of daytona.kinds.filter((one) => one === "sandbox" || one === "desktop")) {
+    assert.deepEqual(spec(daytona, kind, { vendorList: true }), held, `Daytona ${kind}, its vendor holding the list`);
+    assert.deepEqual(spec(daytona, kind, { vendorList: true, folder: "sync" }), held, `Daytona ${kind} with a synced folder`);
+    assert.equal(spec(daytona, kind, { vendorList: true, folder: "archil" }), "none", `Daytona ${kind} on Archil: its relay is an address no host list holds`);
+    assert.equal(spec(daytona, kind, {}), "none", `Daytona ${kind} whose provider says its vendor can't (a public egress, an attach relay)`);
+  }
+  for (const entry of [e2b, docker]) {
+    for (const kind of entry.kinds.filter((one) => one === "sandbox" || one === "desktop")) assert.equal(spec(entry, kind, {}), "none", `${entry.id} ${kind}: no host list at its vendor`);
+  }
+  assert.equal(spec(daytona, "sandbox", { vendorList: true, networks: ["none", "open"] }), "none", "a provider that makes no list");
+  const phone = await providerFor("phone-harness", { apiKey: "fake-test-key" });
+  const { network: networks, maxLifetimeMs } = phone.capabilities();
+  assert.throws(() => computerSpecOf({})(entryOf("phone-harness"), "phone", { network: "registries", networks, maxLifetimeMs }), { code: "computer_unavailable", message: RUN_NONE_PHONE });
+  assert.equal(spec(local, "browser", {}), "open", "Local Chrome under the default list, as under none and open");
+});
+
+test("the claim gives a run under registries the vendor-held list where its provider's capabilities() say allow.vendor, and none where they don't", async () => {
+  for (const [declared, expected] of [
+    [{ network: ["none", "open", "allow"], allow: { mixed: true, vendor: true } }, { allow: [...REGISTRY_HOSTS], vendor: true }],
+    [{ network: ["none", "open", "allow"], allow: { mixed: true } }, "none"],
+  ]) {
+    const root = scratch();
+    const sealKey = randomBytes(32);
+    const place = { mode: "sandbox", box: "docker" };
+    const store = { ...(await savedKeysStore(sealKey)), runs: { launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, box_allow: [...DEFAULT_BOX_ALLOW], network: "registries" }, sealed: null, createdAt: 0 }) } };
+    const record = { created: [], released: [], loaded: [] };
+    const load = async (id, options) => (record.loaded.push([id, options]), fakeSandbox(root, record, declared));
+    const { computerForClaim, computerDeps } = computerDepsFrom({ env: ENV, store, sealKey, kinds: KINDS, load });
+    const answer = await computerForClaim({ runId: "run-1", epoch: 3, revisionId: "rev-1", place }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey });
+    await firstCall(answer);
+    assert.deepEqual(record.created[0].network, expected, JSON.stringify(declared.allow));
     await answer.release();
   }
 });

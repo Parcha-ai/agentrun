@@ -1443,6 +1443,16 @@ passes the binding's conformance cases (below) needs no change here.
   20,000 entries and 2 GiB; a larger folder's computer is refused at the claim in words. Behind a backend, `folder` says
   what a run that names no network holds. Capabilities say a server does this with `features.none_synced_folder`.
 
+  A run's computer network `registries` (its launch's `network: "registries"`) holds a sandbox or desktop to the package
+  registries and GitHub (`pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`, `github.com`,
+  `codeload.github.com`) by the vendor's own network, not only by the proxy in the machine: Daytona's
+  `domainAllowList`, Modal's `outboundDomainAllowlist` and Render's allow-list (https alone on Render). A provider says
+  it can hold one with `vendor: true` in its capabilities' `allow`. Where the vendor can't (Agent37, E2B, Groundbox,
+  Docker), where the machine reaches an address no host list holds (a Daytona target with `publicEgress`, an attach
+  relay, an Archil mount through `DAYTONA_ARCHIL_EGRESS`), and on a Mode 2 run with no computer (Archil's exec), the
+  run's computer network is `none` instead, with the same refusals. The folder is picked as under `none`. Capabilities
+  say a server takes it with `features.registry_network`.
+
   The PUT is a secret write, so it takes the owner's signed-in session. A server with none to give it (API only, or
   `AGENTRUN_ACCOUNTS=0` reached beyond loopback) is set where it is started instead: `AGENTRUN_ARCHIL_REGION`,
   `AGENTRUN_ARCHIL_S3_URL` for a region serve doesn't know (or to use another endpoint than a known region's), and

@@ -16,6 +16,9 @@ import type { AllowCapability, NetworkForm, NetworkPolicy, NetworkSpec } from ".
 
 /** The label a computer whose network is open or a list carries: its form, as init was given it. None carries none. */
 export const NETWORK_LABEL = `${COMPUTER_LABEL}.network`;
+/** "1" on a machine whose vendor holds it to its list too (NetworkSpec's vendor): a retry of its request that asks the
+ *  vendor to hold it is refused unless the machine carries it (provider.ts #labelDiffer). */
+export const VENDOR_LABEL = `${COMPUTER_LABEL}.vendor`;
 
 const EGRESS_DIR = `${DAEMON_IN_COMPUTER.slice(0, DAEMON_IN_COMPUTER.lastIndexOf("/"))}/egress`;
 /** Where init's proxy listens, and where it writes the form it serves (daemon/internal/egress/serve.go). */
@@ -71,7 +74,9 @@ export function networkRefusal(label: string, forms: readonly NetworkForm[], net
 	if (typeof network === "object" && network !== null && !Array.isArray(network) && "allow" in network) {
 		if (!forms.includes("allow")) return `${label} can't limit the network to a list; choose ${choices(forms)}`;
 		const allow = allowOf((network as { allow: unknown }).allow, `${label}'s allowlist`);
-		return "problem" in allow ? allow.problem : undefined;
+		if ("problem" in allow) return allow.problem;
+		const vendor = (network as { vendor?: unknown }).vendor;
+		return vendor === undefined || vendor === true ? undefined : `a list's vendor is true (the vendor's own network holds the machine to it too) or left out, not ${JSON.stringify(vendor)}`;
 	}
 	return `network is required: ${choices(forms)}`;
 }
@@ -79,9 +84,21 @@ export function networkRefusal(label: string, forms: readonly NetworkForm[], net
 /** Whether a spec's network goes out through the proxy: open, or a list. */
 export const throughProxy = (network: unknown): boolean => network === "open" || (typeof network === "object" && network !== null && "allow" in network);
 
+/** Whether a spec's network is a list the vendor's own network holds the machine to as well as init's proxy holding its
+ *  tools to it (NetworkSpec's `vendor`). */
+export const vendorHeld = (network: unknown): network is { allow: string[]; vendor: true } =>
+	typeof network === "object" && network !== null && "allow" in network && (network as { vendor?: unknown }).vendor === true;
+
+/** The most host names a list the vendor holds too may have, the server's own among them: Daytona's limit on a
+ *  sandbox's domainAllowList, the least of the vendors that keep one. */
+export const VENDOR_LIST_MAX = 100;
+
+/** A list's entries as init's proxy holds them (allowOf: lower case, no trailing dot, no repeats), or why it is none. */
+export const listOf = (allow: unknown): { list: string[] } | { problem: string } => allowOf(allow);
+
 /** A DNS name a vendor's host list takes: dotted labels of letters, digits and hyphens, the last starting with a letter,
  *  so no IP address is one. */
-const DNS_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+export const DNS_NAME = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 /**
  * Where a dial machine whose tools have no network reaches out (MachineRequest.egressOnly), from its boot env: the relay
