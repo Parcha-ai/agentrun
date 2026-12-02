@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/heaven`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -717,6 +717,7 @@ live under:
   | `NORTHFLANK_API_TOKEN`, `NORTHFLANK_COMPUTER_PROJECT_ID`, `NORTHFLANK_COMPUTER_TEAM_ID` | Northflank's `token` (the name Northflank's own client reads), `projectId` (required, no default) and `teamId` (an organisation token's alone) |
   | `MARITIME_API_KEY` | Maritime's `apiKey`: the name Maritime's own SDK reads |
   | `FREESTYLE_API_KEY` | Freestyle's `apiKey`: the name Freestyle's own SDK and CLI read |
+  | `HEAVEN_API_KEY`, `HEAVEN_SSH_KEY`, `HEAVEN_POOL` | Heaven's `apiKey` (the name Heaven's own CLI reads), `sshKey` (the contents of a private key registered on the account) and `pool`, all required |
 
 - **the conformance CLI and the live harness** (`src/conformance/`: the CLI, each provider's conformance module and the
   sweeps) read their own `COMPUTER_<ID>_*` names, the ones the live scripts set, through each module's
@@ -3648,6 +3649,49 @@ ping; output trailing the `completion` message, and the socket closing after it;
 name answering 409; a service's id being its name; the annotations read back on `get` as given; the quickstart's scale
 call after create being needed or harmless; a deleted service answering 404; amd64, with no vendor agent on TCP; and
 root making a network namespace.
+
+## Heaven
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+// The keys are the caller's to pass (serve's HEAVEN_API_KEY, HEAVEN_SSH_KEY and HEAVEN_POOL).
+const heaven = await providerFor("heaven", { apiKey, sshKey, pool: "agents" });
+const image = await heaven.prepareImage(); // the box image's public registry tag
+```
+
+A Heaven computer is a [Heaven](https://heaven.dev/docs) Computer: a persistent KVM virtual machine with root, in one
+pool of the key's account, whose CPUs and memory the account buys by the pool, not by the minute. It starts from the
+box image's public registry tag, which Heaven pulls (`prepareImage()` answers it with no call), or any `linux/amd64`
+registry reference or image of Heaven's. It is a sandbox, or a desktop (`kind: "desktop"`) on the box image's Xvfb and
+xfwm4; no Archil mount. Heaven runs on the shared machine-host adapter ([PROVIDERS.md](PROVIDERS.md)): `src/heaven.ts`
+is its `MachineHost`, over Heaven's API (`https://heaven.dev/v1`, `Authorization: Bearer <key>`) with `fetch` and the
+shared REST client, and over SSH with the host's `ssh2` package, as Agent37 and Morph (no SDK).
+
+| MachineHost | Heaven |
+| --- | --- |
+| `create` | `POST /v1/computer/create` under an `Idempotency-Key` of the request, with its name, the pool, the image, the size (`cpu`, `memory` in MiB), `wait: false`, the tag `agentrun`, and the labels as JSON deflated: their first 141 bytes in the comment (one line of 200 bytes), the rest in up to 15 tags of 32 characters; a name the account or another holds is Heaven's 409, `exists` |
+| `get` | `GET /v1/computer/?computer=<name>`: creating, preparing_image, starting and the states Heaven is bringing a Computer back from are starting, running is running, stopping, stopped, paused, held, failed and image_failed are stopped (the last three with Heaven's words), deleting is gone; a 404 is none |
+| `list` | `GET /v1/computer/?pool=<pool>&tag=agentrun`, every page, then each Computer read by `get`, a few at a time, since the listing answers no comment; a listing by name reads that one alone |
+| `delete` | `POST /v1/computer/delete` of the name under a fresh `Idempotency-Key`, a 404 done; then the Computer's SSH connections end |
+| `exec` | SSH through Heaven's gateway (`heaven.dev:22`) with `SshExec`, as the Computer's name with the account's key, landing as root; the gateway's host key pinned to the one [Heaven publishes](https://heaven.dev/docs/ssh#verify-the-host-key), and the pin required; a login refused in a Computer's first minute is tried again (`deniedUntil`) |
+
+No `upload` (the daemon goes through exec's stdin) and no `extend` (Heaven never ends a Computer by itself, so the
+janitor ends each at its deadline label; the lifetime cap is a day). `check()` takes a registry reference or an image of
+Heaven's, whole vCPUs and whole MiB, up to the pool's, which Heaven holds a create to. `payment_required`,
+`rate_limited` and `access_list_full` are a `limit`; `unauthenticated` and `denied` are `denied`. A deleted Computer's
+name stays the account's for 12 hours.
+
+Measured on heaven.dev: a create from the box image's tag runs in under 20 s; a create sent again under its
+`Idempotency-Key` answers the first's operation; a taken name answers 409; a deleted Computer reads deleting, then 404
+within seconds; SSH by the name lands as root on amd64, where root makes a network namespace, the one TCP listener is
+the platform's sshd on port 22, and an exec silent for 75 s runs to its end.
+
+On 2026-12-02, from the box image in a pool of 2 vCPUs: the exec pre-check passed all ten checks (8 MiB through `cat` in
+2.5 s, `no-timeout` 75 s silent); `--long` passed Core 67/67 and Full 13/41 (the rest not declared) in 17 minutes, with
+at most 5 computers alive at once; `--kind desktop` with `computerd-fixture` passed the kind, every one of its 74 Core
+cases (screen, input and `apps.launch-terminate` among them) and Full 12/40, in 12 minutes. The sweep after each read
+`{"swept":0,"gone":0,"stillThere":[],"leftAlone":0}`.
 
 ## Conformance
 

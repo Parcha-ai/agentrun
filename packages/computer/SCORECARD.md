@@ -28,7 +28,7 @@ Of 31 rows (27 vendors; Google, Fly.io, Beam and boxes.dev have two rows each): 
 Vercel's (`src/vercel.ts`), Fly.io Sprites' (`src/sprites.ts`), InstaBox's (`src/instabox.ts`), Northflank's
 (`src/northflank.ts`) and Freestyle's (`src/freestyle.ts`, a dial sandbox), hosted sandboxes whose unverified facts
 wait on their live runs. Maritime's row came after that count, built (`src/maritime.ts`, a dial sandbox whose
-unverified facts wait on its live run).
+unverified facts wait on its live run), and so did Heaven's, built (`src/heaven.ts`, its Core suite and its desktop kind passed live).
 
 | Vendor | Rents | Fit | Size (estimate) | Shared pieces it would use |
 | --- | --- | --- | --- | --- |
@@ -49,6 +49,7 @@ unverified facts wait on its live run).
 | [Freestyle VMs](https://www.freestyle.sh/docs/vms.md) | Linux VMs | built (`src/freestyle.ts`, a dial sandbox: its SSH gateway publishes no host key to pin and its exec answers once the command ends, so one exec as root starts agentrun-dial, the boot env its env, and the VM dials AgentRun; prepareImage builds the box image's snapshot on freestyle/ubuntu once per account; unverified until the live run: exec's env and a setsid process outliving the call, a taken slug's 409, a deleted VM's 404, the metadata filter, amd64 and root's network namespace) | 576, built | [dial-out][dl], [packed labels][pl], [backstopAt][bs], [prepareImage][pi] |
 | [Google Agent Platform sandboxes](https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale/sandbox?hl=en) | Google-managed gVisor containers | blocked (`exec`: one-shot, not root) | n/a | none |
 | [Google GKE Agent Sandbox](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/agent-sandbox) | gVisor pods on the user's cluster | needs a workaround (a Kubernetes client and GKE auth in the host; unverified: root makes a network namespace under GKE's gVisor, the exec stream has no idle cut) | 300-380 | [framedExec][fe], [packed labels][pl], [prepareImage][pi] |
+| [Heaven](https://heaven.dev/docs) | persistent KVM virtual machines with root, in a pool the account buys | built (`src/heaven.ts`, a sandbox or a desktop: exec over Heaven's SSH gateway as the Computer's name with the account's key, the gateway's published host key pinned; the labels deflated into the comment and tags, since Heaven keeps no key-value labels; the box image by its public registry tag; Core 67/67 and the desktop kind passed live) | 490, built | [ssh-exec][se], [prepareImage][pi] |
 | [Hugging Face Sandboxes](https://huggingface.co/docs/huggingface_hub/main/concepts/sandbox) | a VM per Job | blocked (network fence: no nested namespaces, per the vendor's docs) | about 240 if the fence held | [ssh-exec][se], [packed labels][pl], [backstopAt][bs], [prepareImage][pi] |
 | [Hyperbrowser Sandboxes](https://hyperbrowser.ai/docs/sandboxes/introduction.md) | Firecracker microVMs | blocked (the sandbox record has no name or label, per the vendor's OpenAPI, so a listing finds nothing of ours: the vendor, or our side, would have to keep the labels) | 230-260 if labels were kept | [framedExec][fe] with [sse][ss], [prepareImage][pi] |
 | [InstaBox](https://instabox.sh/llms-full.txt) | Firecracker microVMs from InstaBox's templates | built (`src/instabox.ts`, a sandbox alone: exec over InstaBox's SSH gateway as a token the API mints per machine, the gateway's host key pinned; no upload, since its file API writes as the machine's user; no desktop or Archil, since a create names InstaBox's templates alone; a paid plan, since the free one won't switch the idle pause off; unverified until the live run: the token's none auth and host key, a taken name's 409, a deleted machine's read, sshd the one vendor listener, `minimal` on every paid plan, the 8 KiB metadata on compact JSON, 75 s of SSH silence) | 459, built | [ssh-exec][se], [packed labels][pl], [backstopAt][bs] |
@@ -312,6 +313,26 @@ provider spec.
   ([shell quickstart](https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale/sandbox/shell-sandbox-quickstart)):
   blocked on `exec`. Whether `bidiExecute` keeps a process open is unverified
   ([REST](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1beta1/projects.locations.reasoningEngines.sandboxEnvironments)).
+
+### Heaven
+
+- **Rents:** persistent KVM virtual machines with root ("Computers") in a pool whose CPUs and memory the account buys
+  by the hour or the month, not by the minute ([docs](https://heaven.dev/docs),
+  [API reference](https://heaven.dev/docs/reference)).
+- **Exec:** SSH through Heaven's gateway with [`SshExec`](PROVIDERS.md#exec-shapes-that-work), as the Computer's name
+  with an SSH key registered on the account, landing as root. The gateway's host key is
+  [published](https://heaven.dev/docs/ssh#verify-the-host-key) and pinned. The REST exec takes its stdin whole and ends
+  a streamed command after an hour, so it is not used.
+- **Labels and lifetime:** no key-value labels: a comment of one line of 200 bytes and at most 16 tags of 32 lowercase
+  letters, digits and dashes. Every Computer carries the tag `agentrun`, which the listing filters by, and the labels
+  go as JSON deflated into the comment and the other 15 tags (411 bytes). The listing answers no comment, so `list`
+  reads each Computer. Heaven never ends or pauses a Computer by itself; the janitor ends each at its deadline.
+- **Image:** the box image's public registry tag (any `linux/amd64` image; shells open as root unless the image's
+  `heaven.dev/login-user` label names another), so a sandbox or a desktop; no Archil mount.
+- **Built:** `src/heaven.ts`, keys `HEAVEN_API_KEY`, `HEAVEN_SSH_KEY` and `HEAVEN_POOL`; its tests run on a fake of the
+  REST API and the SSH gateway, the exec pre-check and the provider's Core cases included. No `upload` and no `extend`.
+- **Live:** the exec pre-check, Core 67/67 with `--long`, and the desktop kind's 74 Core cases passed on heaven.dev
+  (2026-12-02), each leaving nothing behind.
 
 ### Hugging Face Sandboxes
 

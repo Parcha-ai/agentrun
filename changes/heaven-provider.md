@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-computer, @parcha/agentrun-serve
+kind: feature
+---
+A new computer provider, `heaven`: a Linux sandbox or desktop on a Heaven Computer (a persistent KVM virtual machine with root), over Heaven's API and SSH, with no SDK. It takes `HEAVEN_API_KEY` (the name Heaven's own CLI reads), `HEAVEN_SSH_KEY` (the contents of a private key registered on the account) and `HEAVEN_POOL` (the pool the Computers are made in), and loads from `@parcha/agentrun-computer/heaven` or `providerFor("heaven", { apiKey, sshKey, pool })`. A computer starts from the box image's public registry tag, which `prepareImage()` answers with no call. The exec is SSH through Heaven's gateway as the Computer's name with the account's key, the gateway's published host key pinned. Heaven keeps no key-value labels, so every Computer carries the tag `agentrun` and its labels go as JSON deflated into its comment and tags. Serve offers it as a box once `AGENTRUN_BOXES` lists `heaven` and the keys are set, and the launcher holds `HEAVEN_API_KEY` and `HEAVEN_SSH_KEY` with the other secrets.
