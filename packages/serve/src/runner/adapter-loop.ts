@@ -31,7 +31,7 @@ import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { genAiTracing, type GenAiTracing, type RunTrace } from "../otel/tracer.js";
 import { inputSaid } from "../otel/content.js";
-import { tracedAgent, tracedEvent, tracedModel, type AgentOfRun, type RouteTrace } from "../otel/genai.js";
+import { requestModel, type SpecTrace, tracedAgent, tracedEvent } from "../otel/genai.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made): read past when a claim asks
@@ -319,7 +319,7 @@ export interface AdapterRunSpec {
    *  model is named by, the host its requests go to, its model. Each where the spec knows it; absent, its spans name none.
    *  `routes`: the session's other routes (a subagent's tier), by the name its requests carry (ModelRequest.route).
    *  `agent`: the agent the run is of, its id and its name as its row has them (the loop cuts them: tracedAgent). */
-  readonly trace?: RouteTrace & { readonly routes?: ReadonlyMap<string, RouteTrace>; readonly agent?: AgentOfRun };
+  readonly trace?: SpecTrace;
 }
 
 /** A tool host's lifecycle, as its bindings registered it: run by the adapter loop (AdapterRunSpec.lifecycle). */
@@ -2937,12 +2937,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             unbooked += 1;
             // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
             // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
-            // body's model is the client's words), else its route's model; whichever, cut (genai.ts tracedModel).
+            // body's model is the client's words), else its route's model; whichever, cut (genai.ts requestModel).
             if (ticket && trace && request.paid === undefined) {
-              const traced = specNow?.trace;
-              const routed = request.route === undefined ? traced?.model : traced?.routes?.get(request.route)?.model;
-              const known = (asked: string) => asked === traced?.model || [...(traced?.routes?.values() ?? [])].some((via) => via.model === asked) || specNow?.runCap.modelOf(asked)?.id === asked;
-              const model = tracedModel(request.model, { known, ...(routed ? { routed } : {}), redact: deps.redact });
+              const model = requestModel(request.model, request.route, { ...(specNow?.trace ? { trace: specNow.trace } : {}), priced: (asked) => specNow?.runCap.modelOf(asked)?.id, redact: deps.redact });
               chats.set(ticket.turn, trace.request(model, request.route));
             }
             // The conversation that asked, as its client named it (pi's, one of several asking at once): whose answer reads

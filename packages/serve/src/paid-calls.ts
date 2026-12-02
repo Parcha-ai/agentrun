@@ -56,12 +56,15 @@ export type PaidBooking = {
   /** `chargedBy`: who charges for it (the charge's `charged_by` on main's records: parallel, monid, an MCP server, a
    *  browser vendor), named on its runner.request. `under`: the model session whose tool call it runs in (RunTools.admit),
    *  whose requests in flight it is judged beside and never waits on. `reported`: it settles at the provider's own figure
-   *  for the call, written on its runner.request (GET /runs/{run_id}/usage says a `tools` line's basis by it). `pending`:
+   *  for the call, written on its runner.request (GET /runs/{run_id}/usage says a `tools` line's basis by it). `onModelKey`:
+   *  it was sent on the run's own model key, whose gateway bills that key for it (a fal job through the model gateway,
+   *  fal-gateway.ts), written on its runner.request as `on_model_key`: its `tools` line says so, and `tools_usd` leaves it
+   *  out. `pending`:
    *  it may settle after its call returns (RunTools.admit's `pending`: a fal job its submit left running, settled by a
    *  later call that names it), judged by the cap like any paid step and never waited on while open. `least`:
    *  the least it can be sent at (Fee.least): a cap that does not hold `holdUsd` but holds that holds what it has left,
    *  and its answer's `fitUsd` says what it held (Admission.fitUsd); absent, it was held at its price or not at all. */
-  admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
+  admit(request: { id: string; name: string; holdUsd: number; basis: string; call?: string; chargedBy?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }): Promise<unknown>;
   /** `givenBack`: the hold let go unused, nothing sent (RunTools.settle). */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<unknown>;
 };
@@ -180,11 +183,11 @@ export const stopRunWith = (pause: NonNullable<Ledger["pause"]>) => async (words
  *  for room pauses the run through `pause`, else through the ledger of the call it runs in (bookedIn's), as main's
  *  paidCall pauses: a step outside any host tool call (a pi-native tool's, the browser's) passes the run's own. A settle
  *  that could not be written leaves the step at its hold, and its result says so (`unsettled`). */
-export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"]): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
+export async function paidStep<T>(paid: PaidBooking, call: string | undefined, fee: { name: string; holdUsd: number; basis: string; by: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; reported?: true; onModelKey?: true; least?: { usd: number; basis: string } }, run: (heldUsd: number) => Promise<T>, chargeOf: (outcome: { result: T } | { thrown: unknown }) => number | null | typeof GIVEN_BACK | typeof LEFT_OPEN, pause?: Ledger["pause"]): Promise<{ refused: string } | { result: T; unsettled?: true; open?: string }> {
   const id = `${call ?? fee.ref ?? fee.name}#${(paidSeq += 1)}`;
   let admitted: unknown;
   try {
-    admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.pending ? { pending: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }), ...(fee.reported ? { reported: true as const } : {}), ...(fee.least ? { least: fee.least } : {}) });
+    admitted = await paid.admit({ id, name: fee.name, holdUsd: fee.holdUsd, basis: fee.basis, ...(call === undefined ? {} : { call }), chargedBy: fee.by, ...(fee.tool ? { tool: fee.tool } : {}), ...(fee.tag ? { tag: fee.tag } : {}), ...(fee.owed ? { owed: true as const } : {}), ...(fee.hold ? { hold: true as const } : {}), ...(fee.pending ? { pending: true as const } : {}), ...(fee.ref === undefined ? {} : { ref: fee.ref }), ...(fee.reported ? { reported: true as const } : {}), ...(fee.onModelKey ? { onModelKey: true as const } : {}), ...(fee.least ? { least: fee.least } : {}) });
   } catch (error) {
     await pauseOn(error, pause);
     return { refused: (error as { code?: unknown })?.code === "spend_cap_reached" ? String((error as Error).message) : holdRefusal(fee.name, error) };

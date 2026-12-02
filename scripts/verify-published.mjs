@@ -16,30 +16,39 @@ import { npmTree } from './pnpm-lock.mjs';
 const exec = promisify(execFile);
 
 // npm can take well over five minutes to show a version it has just accepted (beta.10: about 5 minutes; beta.11: 16 minutes for the
-// first package). A wait for registry visibility therefore gets a wall budget of 20 minutes, polled with a backoff of 5 s rising by half
-// each time to 30 s, so a slow registry is asked a few dozen times, not every 5 s.
+// first package). A wait for registry visibility therefore gets a wall budget of 20 minutes.
 export const REGISTRY_WAIT_MS = 20 * 60_000;
+// Within it, a registry in trouble (429, 5xx, a failed request, a body it can't read) is asked again after a backoff of 5 s rising by
+// half each time to 30 s, so it is asked a few dozen times, not every 5 s.
 export const registryBackoffMs = attempt => Math.min(30_000, Math.round(5000 * 1.5 ** attempt));
+// A registry that answers, but does not list the version yet (404, or a packument without it), is npm still processing the upload, and
+// is asked every 5 s: these waits are the release's critical path, and with the backoff they ended 25 to 30 s after npm listed the last
+// pin (beta.89 to beta.100) and up to 28 s after it served the tarball (beta.102). Each poll asks only for what is still missing.
+export const LISTING_POLL_MS = 5000;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// 404 is registry lag only when the caller says the version must exist (`retryNotFound`); 429, 5xx and a failed request always are, and
-// every other status is final. Without `retryNotFound` a request is tried six times; with it, until `budgetMs` of wall time is spent.
+// 404 is registry lag only when the caller says the version must exist (`retryNotFound`), asked again every LISTING_POLL_MS; 429, 5xx
+// and a failed request always are, with the backoff, and every other status is final. Without `retryNotFound` a request is tried six
+// times; with it, until `budgetMs` of wall time is spent.
 // `elapsed` counts the time spent in requests as well as in waits, and the waits an injected `wait` was asked for, so a test clock works.
 export async function registryResponse(url, { fetchImpl = fetch, wait = sleep, now = Date.now, retryNotFound = false, timeoutMs = 10_000, budgetMs = REGISTRY_WAIT_MS } = {}) {
   const started = now();
   let waited = 0;
+  let troubled = 0;
   for (let attempt = 0; ; attempt++) {
-    const delay = registryBackoffMs(attempt);
-    const exhausted = () => retryNotFound ? Math.max(waited, now() - started) + delay > budgetMs : attempt === 5;
+    const exhausted = delay => retryNotFound ? Math.max(waited, now() - started) + delay > budgetMs : attempt === 5;
     let response;
     try { response = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) }); }
     catch (error) {
-      if (exhausted()) throw error;
+      const delay = registryBackoffMs(troubled++);
+      if (exhausted(delay)) throw error;
       await wait(delay); waited += delay;
       continue;
     }
-    const transient = response.status === 429 || response.status >= 500 || (retryNotFound && response.status === 404);
-    if (!transient || exhausted()) return response;
+    const unlisted = retryNotFound && response.status === 404;
+    const transient = response.status === 429 || response.status >= 500 || unlisted;
+    const delay = unlisted ? LISTING_POLL_MS : registryBackoffMs(troubled++);
+    if (!transient || exhausted(delay)) return response;
     await response.body?.cancel();
     await wait(delay); waited += delay;
   }
@@ -53,30 +62,34 @@ export const PACKUMENT_ACCEPT = { full: 'application/json', abbreviated: 'applic
 export async function waitForRegistryVersions(registry, packages, { fetchImpl = fetch, wait = sleep, now = Date.now, timeoutMs = 10_000, budgetMs = REGISTRY_WAIT_MS } = {}) {
   // One probe per package and view, run together so a poll costs at most one request timeout. Anything
   // that can be registry lag (404, 429, 5xx, a failed request, an unreadable body) is retried; any other
-  // HTTP status is permanent. The wall budget also bounds time spent in requests, not just in waits, and polls back off like `registryResponse`.
+  // HTTP status is permanent. The wall budget also bounds time spent in requests, not just in waits. A packument once listed is not asked again.
   const probe = async (pkg, view, accept) => {
     let response;
     try { response = await fetchImpl(`${registry}${encodeURIComponent(pkg.name)}`, { headers: { accept }, signal: AbortSignal.timeout(timeoutMs) }); }
-    catch { return `${pkg.name}@${pkg.version} (${view}: request failed)`; }
+    catch { return { why: `${pkg.name}@${pkg.version} (${view}: request failed)`, trouble: true }; }
     const transient = response.status === 404 || response.status === 429 || response.status >= 500;
     if (!response.ok && !transient) throw new Error(`Registry rejected the ${view} packument of ${pkg.name}: HTTP ${response.status}`);
-    if (!response.ok) { await response.body?.cancel().catch(() => {}); return `${pkg.name}@${pkg.version} (${view}: HTTP ${response.status})`; }
+    if (!response.ok) { await response.body?.cancel().catch(() => {}); return { why: `${pkg.name}@${pkg.version} (${view}: HTTP ${response.status})`, trouble: response.status !== 404 }; }
     let packument;
     try { packument = await response.json(); }
-    catch { return `${pkg.name}@${pkg.version} (${view}: unreadable body)`; }
-    return packument?.versions && Object.hasOwn(packument.versions, pkg.version) ? null : `${pkg.name}@${pkg.version} (${view})`;
+    catch { return { why: `${pkg.name}@${pkg.version} (${view}: unreadable body)`, trouble: true }; }
+    return packument?.versions && Object.hasOwn(packument.versions, pkg.version) ? null : { why: `${pkg.name}@${pkg.version} (${view})`, trouble: false };
   };
   const started = now();
   let waited = 0;
+  let pending = packages.flatMap(pkg => Object.entries(PACKUMENT_ACCEPT).map(([view, accept]) => ({ pkg, view, accept })));
   let missing = [];
+  let troubled = 0;
   for (let attempt = 0; ; attempt++) {
-    missing = (await Promise.all(packages.flatMap(pkg => Object.entries(PACKUMENT_ACCEPT).map(([view, accept]) => probe(pkg, view, accept))))).filter(Boolean);
+    const results = await Promise.all(pending.map(({ pkg, view, accept }) => probe(pkg, view, accept)));
+    pending = pending.filter((_, index) => results[index]);
+    missing = results.filter(Boolean);
     if (!missing.length) return { attempts: attempt + 1 };
-    const delay = registryBackoffMs(attempt);
+    const delay = missing.some(each => each.trouble) ? registryBackoffMs(troubled++) : LISTING_POLL_MS;
     if (Math.max(waited, now() - started) + delay > budgetMs) break;
     await wait(delay); waited += delay;
   }
-  throw new Error(`Registry packuments never listed ${missing.join(', ')}`);
+  throw new Error(`Registry packuments never listed ${missing.map(each => each.why).join(', ')}`);
 }
 
 /** Waits until the registry lists, in both packuments, every release package an install of `selected` needs at the plan's version:
