@@ -219,6 +219,27 @@ test("a plan's $0 listing never prices a metered model (a stub catalog): the bar
   assert.deepEqual(catalogPrice(paidToo, "deepseek-v4-flash", undefined), METERED);
 });
 
+// A gateway id with a namespace, on the gateway's route prefix (agent-model/fireworks/kimi-k3): the prefix names no vendor,
+// so the id is priced as its vendor's model, as the bare id (agent-model/kimi-k3) is. Unpriced, a capped run on it was
+// refused ("has no price here, so a run's spend cap cannot be kept on it") while the bare id ran.
+test("a namespaced gateway id on the route prefix (agent-model/fireworks/kimi-k3) is priced as its vendor's model, as the bare id is", async () => {
+  const { catalogPrice, unpricedModels, MODEL_PROVIDER } = modelModule;
+  const stub = new Map([
+    ["kimi-k3", [{ provider: "moonshotai", cost: METERED }]],
+    ["accounts/fireworks/models/kimi-k3", [{ provider: "fireworks", cost: METERED_HIGH }]],
+  ]);
+  for (const id of ["agent-model/kimi-k3", "agent-model/fireworks/kimi-k3", "fireworks/kimi-k3", "kimi-k3"]) assert.deepEqual(catalogPrice(stub, id, MODEL_PROVIDER), METERED, id);
+  assert.equal(catalogPrice(stub, "agent-model/fireworks/not-listed", MODEL_PROVIDER), undefined, "an id the catalog does not list stays unpriced");
+  // Through a gateway, on each harness that sends the run there (claude-agent's Messages where ANTHROPIC_BASE_URL names it).
+  const env = { ...GATEWAY, AGENT_MODEL: "gpt-6-luna", AGENT_MODEL_API_KEY: "test", ANTHROPIC_BASE_URL: GATEWAY.AGENT_MODEL_BASE_URL, ANTHROPIC_API_KEY: "test" };
+  for (const harness of ["claude-agent", "pi"]) {
+    for (const ref of ["agent-model/fireworks/kimi-k3", "agent-model/cerebras/qwen-3.8-27b", "agent-model/kimi-k3"]) {
+      assert.deepEqual(await unpricedModels(env, ref, ["default"], harness), [], `${harness} on ${ref}: priced`);
+    }
+    assert.deepEqual(await unpricedModels(env, "agent-model/fireworks/not-a-catalog-model", ["default"], harness), ["agent-model/fireworks/not-a-catalog-model"], `${harness}: an unlisted id stays unpriced`);
+  }
+});
+
 test("pi-ai's own catalog, read through a gateway: deepseek-v4-flash is never priced $0, and an id it lists only at $0 has no price", async () => {
   for (const ref of ["deepseek-v4-flash", "deepseek/deepseek-v4-flash"]) {
     const cost = (await costOf({}, ["default"], ref)).default;
