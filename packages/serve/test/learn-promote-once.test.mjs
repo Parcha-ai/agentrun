@@ -427,12 +427,19 @@ test("(c) once per hold: the run after the hold is asked the revise; nothing lan
   assert.deepEqual(w.asks.get("run-3"), [], "the hold's one revise was asked: none again");
 });
 
-// Review on #4600 (PRRT_kwDOUmdVMs6-sVnb): `answer` promoted, then its revision held, so the champion is on the run's tool
-// and main's held revision is due its one revise. The launch hook's host withholds `answer` from a run
-// (runner/learning-served.ts): that run's end asks no revise of it (runner/learning-end.ts compileAskOf, from the run's
-// learningLaid entries), so neither text is in any of its requests. Kept for the next run, its revise is asked: the end
-// reads the host's verdict for its own run. In process, and in a process of its own, whose end its runner takes.
-for (const [where, childRuns] of [["", false], [" (a run in a process of its own: its runner takes the end)", true]]) test(`(c) a held workflow the launch hook's host withheld from the run is not asked its revise at the run's end, and its text is in none of the run's requests; kept for the next run, its revise is asked${where}`, { timeout: 240_000 }, async (t) => {
+// Reviews on #4600 (PRRT_kwDOUmdVMs6-sVnb, PRRT_kwDOUmdVMs6-xchm): main's held revision of `answer` is due its one revise
+// at a run's end, and that turn would show its text to the run's model. No claim of the run asked the launch hook's host
+// about that text: a claim asks about what the run's tool runs, the champion's text when `answer` has one (promoted, then
+// revised), nothing when it has none. So the end asks the host about main's held text, alone (runner/learning-end.ts
+// compileAskOf, learning-served.ts revisionWithheld), unless a claim of the run withheld `answer` already (its learningLaid
+// entries). Refused: no revise is asked, and neither text is in any of the run's requests. Kept, on the next run: the
+// revise is asked, carrying main's held text. In process, and in a process of its own, whose end its runner takes.
+const HELD_CASES = [
+  // [case, a champion serves, main's held text, the host's asks on a refusing run, then on a keeping one]
+  ["(c) a held revision whose champion is on the run's tool: the claim asks about the champion, withholds it, and the end asks nothing", true, /Answer the question exactly; say whether you are sure\./, [["run-1", "workflow:answer@first"]], [["run-2", "workflow:answer@first"], ["run-2", "workflow:answer@revised"]]],
+  ["(d) a held workflow with no champion, on no claim's ask: the end asks about main's held text before its revise", false, /Answer the question; say whether you are sure\./, [["run-1", "workflow:answer@first"]], [["run-2", "workflow:answer@first"]]],
+];
+for (const [name, champion, heldText, refusing, keeping] of HELD_CASES) for (const [where, childRuns] of [["", false], [" (a run in a process of its own: its runner takes the end)", true]]) test(`${name}: refused, no revise is asked and its text is in none of the run's requests; kept for the next run, its revise is asked${where}`, { timeout: 240_000 }, async (t) => {
   let answer = "refuse";
   const hook = await hookServer(t, (res, sent) => {
     res.writeHead(200, { "content-type": "application/json" });
@@ -441,28 +448,32 @@ for (const [where, childRuns] of [["", false], [" (a run in a process of its own
   const w = await world(t, { learning: { compile_after: 5 }, prior: 5, landsRevision: true, hook, childRuns });
   const bar = { compile_after: 5, agree_min: 0.8, alone_min: 0.7 };
   const at = () => new Date().toISOString();
-  // Promoted at the save that landed it (the record's commit, where its champion's text is read), then main revised.
-  const landed = (await w.server.learning.seed("agent-1")).save.id;
-  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: landed, at: at(), decided: "promote", reason: "promoted", check: { ...bar, attempt: 1, n: 5, alone: 5, agreed: 5 } }, () => true);
-  await landRevision(w.server, answerFlow(REVISED), "land-revision");
-  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST_2, at: at(), decided: "hold", reason: "held", check: { ...bar, attempt: 1, n: 5, alone: 4, agreed: 2 } }, () => true);
-  const servedAsks = () => hook.got.filter(({ sent }) => sent?.kind === "learning_served").map(({ sent }) => [sent.run_id, sent.items.map(({ id }) => id)]);
+  if (champion) {
+    // Promoted at the save that landed it (the record's commit, where its champion's text is read), then main revised.
+    const landed = (await w.server.learning.seed("agent-1")).save.id;
+    await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: landed, at: at(), decided: "promote", reason: "promoted", check: { ...bar, attempt: 1, n: 5, alone: 5, agreed: 5 } }, () => true);
+    await landRevision(w.server, answerFlow(REVISED), "land-revision");
+  }
+  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: champion ? DIGEST_2 : DIGEST, at: at(), decided: "hold", reason: "held", check: { ...bar, attempt: 1, n: 5, alone: 4, agreed: 2 } }, () => true);
+  // Each learning_served ask's items, each by its id and which text it carries.
+  const textOf = (item) => (item.kind !== "workflow" ? "text" : /exactly/.test(item.workflow) ? "revised" : "first");
+  const servedAsks = () => hook.got.filter(({ sent }) => sent?.kind === "learning_served").flatMap(({ sent }) => sent.items.map((item) => [sent.run_id, `${item.id}@${textOf(item)}`]));
   const sentFor = (from) => w.gw.requests.slice(from).map(({ body }) => JSON.stringify(body)).join("\n");
 
   let from = w.gw.requests.length;
   const first = await w.start("run-1", "Question 10");
   assert.equal(first.state, "ended", JSON.stringify(first));
-  assert.deepEqual(servedAsks(), [["run-1", ["workflow:answer"]]], "the run's claim put the held workflow to the host");
-  assert.deepEqual(w.asks.get("run-1"), [], "withheld: no revise asked at the run's end");
-  assert.equal(first.metrics?.path, "agent", `withheld: its champion does not serve the run: ${JSON.stringify(first.metrics)}`);
-  assert.doesNotMatch(sentFor(from), /say whether you are sure/, "neither the champion's text nor main's held revision is in any of the run's requests");
+  assert.deepEqual(servedAsks(), refusing, "the host's asks on the run");
+  assert.deepEqual(w.asks.get("run-1"), [], "refused: no revise asked at the run's end");
+  assert.equal(first.metrics?.path, "agent", `nothing of it serves the run: ${JSON.stringify(first.metrics)}`);
+  assert.doesNotMatch(sentFor(from), /say whether you are sure/, "neither the champion's text nor main's held text is in any of the run's requests");
 
   answer = "keep";
   from = w.gw.requests.length;
   await w.start("run-2", "Question 11");
-  assert.deepEqual(servedAsks().at(-1), ["run-2", ["workflow:answer"]]);
+  assert.deepEqual(servedAsks().slice(refusing.length), keeping, "the host's asks on the next run");
   assert.ok(w.asks.get("run-2")[0]?.startsWith("One more turn: revise your learned workflow `answer`"), `kept: its revise is asked: ${w.asks.get("run-2")[0]?.slice(0, 160)}`);
-  assert.match(sentFor(from), /Answer the question exactly; say whether you are sure\./, "the revise ask carries main's held revision");
+  assert.match(sentFor(from), heldText, "the revise ask carries main's held text");
 });
 
 /** Two learned workflows of an agent: `answer` stopped (its one recompile's check held it too) and `second` held (its

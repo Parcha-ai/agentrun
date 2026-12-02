@@ -4623,7 +4623,10 @@ is withheld as `refused`; one the answer leaves out, and every item on any other
 `unjudged`. The run is never held: it runs without what was withheld, and the model is told nothing of it. Withheld
 corrections leave the run's `# Learned` section empty; a withheld workflow is off the tool, is not served first and is
 not asked to be revised, at the claim (`first_choice.reason` `withheld` when it would have been) or in the run's
-end-of-run turn, so none of its text reaches the run's model; a replay run of it is refused.
+end-of-run turn, so none of its text reaches the run's model; a replay run of it is refused. Main's held revision of a
+workflow, which no claim asks about (the tool runs its champion, or nothing when it has none), is put to the host in an
+ask of its own, one `workflow:<name>` item, before the end-of-run revise turn would show it; not kept, the revise is
+not asked.
 `GET /runs/{id}/learning` lists `withheld` (`[{ "item", "why" }]`), and `learned_chars` is 0 when the corrections were.
 This ask goes only from an API-only server with a hook (its `learning_judge` row `{ judged, relay }` both true); a
 server that is not API-only, or one with no hook, or a run that learns nothing or has nothing learned to give, asks

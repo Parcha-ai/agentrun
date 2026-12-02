@@ -10,6 +10,10 @@
 // no score is kept for a revision that never ran. What was withheld, and why, goes on the claim's learningLaid entry,
 // which the run's learning read says back (store-reads/learning.ts laidOf).
 //
+// The one learned text a run's model is shown outside its claim is main's held revision, in the revise turn at the run's
+// end; no claim asked about that text (a claim asks about what the tool runs). It is put to the host there, alone, in an
+// ask of its own (revisionWithheld): not kept, its revise is not asked.
+//
 // A server with no launch hook asks nothing (servedCheckOf answers undefined), and neither does a run that learns
 // nothing, or one with nothing to give: what such a run is given is the same, byte for byte, as before this check.
 import type { ServedCheck, ServedItem } from "../learning-judge.js";
@@ -62,21 +66,40 @@ export function servedItems(learned: Pick<Learned, "section" | "workflows">): Se
   return items;
 }
 
-/** What run `run` (of agent `agentId`, `launch`) is given of `learned`, once `check` has had its say (see the file's
- *  head). With no check (a server with no hook), or nothing to ask about, `learned` whole. Throws ClaimRefused for a replay
- *  run whose workflow is withheld. */
-export async function servedLearning(check: ServedCheck, run: { readonly agentId: string; readonly runId: string; readonly labels: Readonly<Record<string, string>> }, learned: Learned, launch: Pick<RunLaunch, "replay">): Promise<Served> {
-  const items = servedItems(learned);
-  if (!items.length) return { ...learned, withheld: [] };
+/** The run a `learning_served` ask is about: its agent, id and labels, as its start gave them. */
+export type ServedRun = { readonly agentId: string; readonly runId: string; readonly labels: Readonly<Record<string, string>> };
+
+/** What `check` withholds of `items` from run `run`, in one ask: each item it does not keep, and why (refused by the host,
+ *  or unjudged: left out of its answer, or no answer in shape, in time or at all). Undefined when the server judges
+ *  nothing (a server with no hook): nothing is withheld. */
+async function withheldBy(check: ServedCheck, run: ServedRun, items: readonly ServedItem[]): Promise<Withheld[] | undefined> {
   const verdict = await check({ kind: "learning_served", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, items }).catch((): { unjudged: string } => ({ unjudged: "the check failed" }));
-  if (verdict === undefined) return { ...learned, withheld: [] };
+  if (verdict === undefined) return undefined;
   const said = new Map("keep" in verdict ? (verdict.items ?? []).map(({ id, verdict: one }) => [id, one] as const) : []);
   const withheld: Withheld[] = [];
   for (const { id } of items) {
     if ("keep" in verdict && said.get(id) === "keep") continue;
     withheld.push({ item: id, why: "refused" in verdict || said.get(id) === "refuse" ? "refused" : "unjudged" });
   }
-  if (!withheld.length) return { ...learned, withheld };
+  return withheld;
+}
+
+/** Why main's held revision of a learned workflow (`flow`, its text as main holds it) may not be shown to run `run`'s
+ *  model in the run's end-of-run revise turn (learning-end.ts compileAskOf), or undefined when `check` keeps it or the
+ *  server judges nothing. No claim of the run was asked about this text: a claim asks about what the run's tool runs, a
+ *  champion's text in place of a held revision, and nothing for a held workflow with no champion. */
+export async function revisionWithheld(check: ServedCheck, run: ServedRun, flow: LearnedWorkflow): Promise<Withheld["why"] | undefined> {
+  return (await withheldBy(check, run, servedItems({ section: undefined, workflows: [flow] })))?.[0]?.why;
+}
+
+/** What run `run` (of agent `agentId`, `launch`) is given of `learned`, once `check` has had its say (see the file's
+ *  head). With no check (a server with no hook), or nothing to ask about, `learned` whole. Throws ClaimRefused for a replay
+ *  run whose workflow is withheld. */
+export async function servedLearning(check: ServedCheck, run: ServedRun, learned: Learned, launch: Pick<RunLaunch, "replay">): Promise<Served> {
+  const items = servedItems(learned);
+  if (!items.length) return { ...learned, withheld: [] };
+  const withheld = await withheldBy(check, run, items);
+  if (!withheld?.length) return { ...learned, withheld: [] };
   const out = new Set(withheld.map(({ item }) => item));
   const kept = (name: string | undefined) => name === undefined || !out.has(workflowItem(name));
   const { serve, revise, champion, ...rest } = learned.choice;
