@@ -281,6 +281,12 @@ test("sentry-check sends one test issue the way a fault goes (where=check, its s
   const off = await sentryCheck({});
   assert.equal(off.code, 2);
   assert.match(off.stderr, /SENTRY_DSN names no DSN/);
+
+  // As the agentrun bin passes it on (lib/start.mjs SERVER_COMMANDS), with --data first: taken, and read by nothing.
+  const passed = await sentryCheck({ SENTRY_DSN: sentry.dsn }, ["--data", "/nonexistent/agentrun-data", "--message", "through the bin"]);
+  assert.equal(passed.code, 0, passed.stderr);
+  assert.equal(sentry.events().length, 2);
+  assert.equal(sentry.events()[1].exception.values[0].value, "through the bin");
 });
 
 test("sentry-check says what Sentry answered when it refuses the issue, and exits 1 within its bound when Sentry is down", { timeout: 60_000 }, async (t) => {
