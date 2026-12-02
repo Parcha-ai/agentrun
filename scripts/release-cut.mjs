@@ -356,17 +356,26 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 export async function createCommitOnGitHub({ root = defaultRoot, tree, parent, message, author, committer, repository, token, fetchImpl = fetch, wait = sleep, unless = 'nothing points at it' }) {
   const git = gitIn(root);
   const options = { token, fetchImpl, wait };
-  const entries = [];
+  const changed = [];
   const raw = (await git(['diff-tree', '-r', '--no-renames', '--raw', '-z', '--no-abbrev', parent, tree])).split('\0');
   for (let i = 0; i + 1 < raw.length; i += 2) {
     const [, mode, , blob, status] = raw[i].replace(/^:/, '').split(' ');
-    const path = raw[i + 1];
-    if (status === 'D') { entries.push({ path, mode: '100644', type: 'blob', sha: null }); continue; }
-    const content = (await git(['cat-file', 'blob', blob], { raw: true })).toString('base64');
-    const made = await post(`repos/${repository}/git/blobs`, { content, encoding: 'base64' }, options);
-    if (made?.sha !== blob) throw new Error(`GitHub made blob ${made?.sha} for ${path}, not ${blob}`);
-    entries.push({ path, mode, type: 'blob', sha: blob });
+    changed.push({ path: raw[i + 1], mode, blob, status });
   }
+  // The blobs go up eight at a time (a release changes about forty files); the tree lists them in diff order whatever order they land in.
+  const entries = new Array(changed.length);
+  let next = 0;
+  const upload = async () => {
+    for (let at = next++; at < changed.length; at = next++) {
+      const { path, mode, blob, status } = changed[at];
+      if (status === 'D') { entries[at] = { path, mode: '100644', type: 'blob', sha: null }; continue; }
+      const content = (await git(['cat-file', 'blob', blob], { raw: true })).toString('base64');
+      const made = await post(`repos/${repository}/git/blobs`, { content, encoding: 'base64' }, options);
+      if (made?.sha !== blob) throw new Error(`GitHub made blob ${made?.sha} for ${path}, not ${blob}`);
+      entries[at] = { path, mode, type: 'blob', sha: blob };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, changed.length) }, upload));
   const parentTree = (await git(['rev-parse', `${parent}^{tree}`])).trim();
   const madeTree = await post(`repos/${repository}/git/trees`, { base_tree: parentTree, tree: entries }, options);
   if (madeTree?.sha !== tree) throw new Error(`GitHub made tree ${madeTree?.sha}, not the checked tree ${tree}; ${unless}`);

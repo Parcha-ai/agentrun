@@ -153,6 +153,12 @@ test('each refusal stops the cut before anything is written or tagged', async t 
   assert.deepEqual(tags().split('\n'), ['v0.1.0-beta.13'], 'no tag was made');
 });
 
+test('a checkout with no main refuses to cut: it could not tell a tag cut off main from a release on main', async t => {
+  const repo = repository(t);
+  repo.git('branch', '-m', 'main', 'trunk');
+  await assert.rejects(cutFiles({ root: repo.dir, sha: repo.sha, date: '2026-12-02' }), /this checkout has no main \(refs\/heads\/main or refs\/remotes\/origin\/main\)/);
+});
+
 test('a main commit with no fragment is not cut', async t => {
   const repo = repository(t);
   const bare = repo.commit('docs: no change to release', { 'changes/a-fix.md': null, 'changes/dsl-feature.md': null });
