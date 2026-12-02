@@ -371,8 +371,9 @@ export async function testGateway(deps: ModelGatewayDeps, body: unknown, signal?
   return listModels(root, key, deps.fetch ?? fetch, signal);
 }
 
-/** The ids GET <root>/v1/models lists (OpenAI's shape: `{ data: [{ id }] }`), or why not, with `key` cut from any words. */
-async function listModels(root: string, key: string | undefined, fetcher: typeof fetch, signal?: AbortSignal): Promise<GatewayTest> {
+/** The ids GET <root>/v1/models lists (OpenAI's shape: `{ data: [{ id }] }`), the first `limit` of them, or why not, with
+ *  `key` cut from any words. */
+async function listModels(root: string, key: string | undefined, fetcher: typeof fetch, signal?: AbortSignal, limit = MAX_LISTED): Promise<GatewayTest> {
   const url = `${root}/v1/models`;
   const scrub = (text: string): string => (key ? text.split(key).join("[the key]") : text).replace(/\s+/g, " ").slice(0, 300);
   let answer: Response;
@@ -404,7 +405,7 @@ async function listModels(root: string, key: string | undefined, fetcher: typeof
   const data = isObject(parsed) && Array.isArray(parsed.data) ? parsed.data : undefined;
   if (!data) return { ok: false, why: `The gateway's answer to GET ${url} lists no models (no "data" array): is this an OpenAI-compatible gateway's address?` };
   // An id that holds the key is left out: the answer, and the console's model list, never show it.
-  const ids = [...new Set(data.flatMap((entry) => (isObject(entry) && typeof entry.id === "string" && !idIssue(entry.id) && !(key && entry.id.includes(key)) ? [entry.id] : [])))].slice(0, MAX_LISTED);
+  const ids = [...new Set(data.flatMap((entry) => (isObject(entry) && typeof entry.id === "string" && !idIssue(entry.id) && !(key && entry.id.includes(key)) ? [entry.id] : [])))].slice(0, limit);
   return { ok: true, models: ids };
 }
 
@@ -427,7 +428,8 @@ export async function gatewayLists(env: NodeJS.ProcessEnv, id: string, fetcher: 
   const key = env[GATEWAY_KEY_ENV] || undefined;
   const at = `${root}\n${key ? createHash("sha256").update(key).digest("hex") : ""}`;
   const read = (): Promise<GatewayTest> => {
-    const reading = listModels(root, key, fetcher).catch((error): GatewayTest => ({ ok: false, why: String((error as Error)?.message ?? error) }));
+    // The whole list (MAX_TEST_BYTES bounds it), not the settings page's first MAX_LISTED: a model past those is listed.
+    const reading = listModels(root, key, fetcher, undefined, Infinity).catch((error): GatewayTest => ({ ok: false, why: String((error as Error)?.message ?? error) }));
     listings.set(at, reading);
     void reading.then((answer) => { if (!answer.ok && listings.get(at) === reading) listings.delete(at); });
     return reading;

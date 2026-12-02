@@ -12,6 +12,8 @@ import * as modelGateway from "../dist/model-gateway.js";
 const forgetGatewayLists = () => modelGateway.forgetGatewayLists?.();
 
 const KEY = "fake-test-key";
+/** A key the gateway refuses. */
+const WRONG = "fake-other-key";
 
 /** A gateway on this machine that lists `models()` at GET /v1/models to a request with KEY (401 to any other), and
  *  counts the reads. */
@@ -59,9 +61,9 @@ test("a gateway whose list can't be read skips the preferred model, saying so", 
   assert.equal(skipped.model, undefined);
   assert.match(skipped.warning ?? "", /through a gateway, and the gateway's list of models could not be read: The gateway answered 500/);
   const refused = await gateway(t, () => SERVED);
-  const wrongKey = await packageModel({ ...refused.bare, AGENT_MODEL_API_KEY: "fake-other-key" }, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi");
+  const wrongKey = await packageModel({ ...refused.bare, AGENT_MODEL_API_KEY: WRONG }, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi");
   assert.match(wrongKey.warning ?? "", /could not be read: The gateway refused the key \(401\)/);
-  assert.doesNotMatch(wrongKey.warning ?? "", /fake-other-key/);
+  assert.ok(!(wrongKey.warning ?? "").includes(WRONG), "the words never hold the key");
 });
 
 test("a model the harness does not run is not kept, though the gateway lists it", async (t) => {
@@ -97,4 +99,10 @@ test("a tier's model the gateway lists is the subagents' model; one it does not 
   const tiers = await packageTiers(bare, { tier: "balanced", fast: "agent-model/particle-1", strong: "agent-model/particle-9" }, "pi");
   assert.deepEqual(tiers.modelTiers, { fast: "agent-model/particle-1" });
   assert.match(tiers.warning ?? "", /model\.strong agent-model\/particle-9 is not used: this server reaches its models through a gateway, and the gateway does not list particle-9/);
+});
+
+test("a model past the first 500 the gateway lists is found: the whole list is read, not the settings page's first 500", async (t) => {
+  const many = [...Array.from({ length: 600 }, (_, i) => `filler-${i}`), "particle-1"];
+  const { bare } = await gateway(t, () => many);
+  assert.deepEqual(await packageModel(bare, { tier: "balanced", prefer: "agent-model/particle-1" }, "pi"), { model: "agent-model/particle-1" });
 });
