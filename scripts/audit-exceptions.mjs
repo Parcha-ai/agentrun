@@ -17,11 +17,14 @@ export const AUDIT_EXCEPTIONS = [
   // 8.23.1, but chord 1.5.2 names ws 8.21.0 exactly as an optional peer, and npm installs that copy beside the server's for
   // it. Taken out when chord's peer range admits a fixed ws.
   { package: 'ws', requiredBy: { '@earendil-works/chord': '1.5.2' }, advisories: ['GHSA-37g9-w4hg-h9qr'], expires: '2026-12-31' },
-  // tar 7.5.22 up to 8.0.0 can leave a synchronous extraction unfinished after a failing entry. e2b requires ^7.5.22 through
-  // its latest release (2.67.1), so a consumer installs a 7.x copy, and npm hoists it to the top level. e2b only packs
-  // with it (tar.create, a template's build context) and never extracts. This repository and its images run 8.0.4
-  // (pnpm-workspace.yaml's overrides). Taken out when e2b's range admits tar 8.
-  { package: 'tar', requiredBy: { e2b: '2.63.0' }, advisories: ['GHSA-25mm-r35j-6hgm'], expires: '2026-12-15' },
+  // tar before 8.0.0 can leave an extraction unfinished (a failing entry in a synchronous one, a linkpath relative to its
+  // own path in an asynchronous one) and lets an extracted symlink reach outside the target (nested or chained symlinks,
+  // `..` after an in-archive symlink, an entry path ending in `/.`, a backslash separator). e2b requires ^7.5.22
+  // through its latest release (2.67.1), so a consumer installs a 7.x copy, and npm hoists it to the top level. e2b imports
+  // only tar.create (packing a template's build context for upload) and never extracts, and every advisory here is about
+  // extraction. This repository and its images run 8.0.4 (pnpm-workspace.yaml's overrides). Taken out when e2b's range
+  // admits tar 8.
+  { package: 'tar', requiredBy: { e2b: '2.63.0' }, advisories: ['GHSA-25mm-r35j-6hgm', 'GHSA-mhqm-9wj8-w7r4', 'GHSA-jmj2-9c5q-vw73', 'GHSA-hqgx-p3r3-2cfg', 'GHSA-gvrf-jx37-rjv5', 'GHSA-6wwr-g865-f46r', 'GHSA-4pf9-5fpx-xmr6', 'GHSA-3wwj-8j6r-q339', 'GHSA-98v3-7xjr-fg83'], expires: '2026-12-15' },
 ];
 
 const advisoryId = via => typeof via === 'object' && via !== null ? String(via.url ?? '').match(/GHSA(?:-[a-z0-9]{4}){3}$/)?.[0] : undefined;
