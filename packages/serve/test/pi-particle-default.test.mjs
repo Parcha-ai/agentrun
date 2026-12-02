@@ -112,6 +112,25 @@ test("AGENT_MODEL_PI names a pi agent's default ahead of AGENT_MODEL and every k
   assert.deepEqual(await runModelRef(gateway, { kind: "workflow", body: { workflow: FLOW } }), { provider: MODEL_PROVIDER, modelId: "gpt-6.1-terra" });
 });
 
+test("the hosted shape: behind the gateway with AGENT_MODEL=claude-sonnet-5-5, AGENT_MODEL_PI=particle-1 gives pi Particle-1, priced; claude-agent, codex, a workflow and models.default are what they were without it", async () => {
+  const hosted = { ...GATEWAY, AGENT_MODEL: "claude-sonnet-5-5", ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_API_KEY: KEYS.ANTHROPIC_API_KEY };
+  const withPi = { ...hosted, AGENT_MODEL_PI: "particle-1" };
+  assert.equal(hostModel(hosted, "default", "pi"), "claude-sonnet-5-5", "without it pi takes AGENT_MODEL");
+  assert.equal(hostModel(withPi, "default", "pi"), "particle-1");
+  assert.deepEqual(await runModelRef(withPi, { kind: "agentic", body: { instructions: "Answer." } }), { provider: MODEL_PROVIDER, modelId: "particle-1" });
+  assert.deepEqual(await unpricedModels(withPi, undefined, ["default"], "pi"), [], "pi's Particle-1 is priced");
+  const blockers = await blockersOf(withPi, { kind: "agentic", instructions: "Answer.", harness: "pi" }, {}, { capped: true, offers: [{ id: "pi", available: true }] });
+  assert.deepEqual(blockers.filter((b) => b.model), [], `a capped pi launch is not refused on its model: ${JSON.stringify(blockers)}`);
+  assert.deepEqual(["claude-agent", "codex"].map((h) => hostModel(withPi, "default", h)), [SONNET, "claude-sonnet-5-5"]);
+  for (const harness of ["claude-agent", "codex"]) {
+    assert.equal(hostModel(withPi, "default", harness), hostModel(hosted, "default", harness), harness);
+    assert.deepEqual(await unpricedModels(withPi, undefined, ["default"], harness), await unpricedModels(hosted, undefined, ["default"], harness), `${harness}'s pricing`);
+  }
+  assert.equal(hostModel(withPi), "claude-sonnet-5-5", "a workflow");
+  assert.deepEqual(await runModelRef(withPi, { kind: "workflow", body: { workflow: FLOW } }), { provider: MODEL_PROVIDER, modelId: "claude-sonnet-5-5" });
+  assert.equal(modelSource(withPi).default, `${MODEL_PROVIDER}/claude-sonnet-5-5`);
+});
+
 test("capabilities name Particle-1 as pi's default_model, claude-agent keeps Anthropic's, and models.default stays where it was, on Particle's key and on OpenRouter's", { timeout: 60_000 }, async (t) => {
   for (const ids of [["anthropic", "openai", "particle"], ["anthropic", "openrouter"], ["openrouter"]]) {
     await t.test(named(ids), async (t) => {
@@ -137,6 +156,7 @@ const ROUTES = [
   { what: "Particle's key", env: keyed("anthropic", "openai", "particle"), ref: undefined, named: DIRECT },
   { what: "OpenRouter's key", env: keyed("anthropic", "openai", "openrouter"), ref: undefined, named: ROUTER },
   { what: "the gateway's AGENT_MODEL_PI", env: { ...GATEWAY, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PI: "particle-1" }, ref: undefined, named: `${MODEL_PROVIDER}/particle-1` },
+  { what: "the hosted shape's AGENT_MODEL_PI, AGENT_MODEL a Claude", env: { ...GATEWAY, AGENT_MODEL: "claude-sonnet-5-5", AGENT_MODEL_PI: "particle-1" }, ref: undefined, named: `${MODEL_PROVIDER}/particle-1` },
   { what: "the gateway's agent-model/particle-1", env: GATEWAY, ref: `${MODEL_PROVIDER}/particle-1`, named: `${MODEL_PROVIDER}/${MODEL_PROVIDER}/particle-1` },
 ];
 
@@ -216,7 +236,7 @@ test("a capped pi run on Particle-1 through the gateway is accepted and complete
       if (!ref) {
         const caps = (await api("GET", "/capabilities")).body;
         assert.equal(caps.harnesses.find((h) => h.id === "pi").default_model, `${MODEL_PROVIDER}/particle-1`, `${what}: capabilities name it pi's`);
-        assert.equal(caps.models.default, `${MODEL_PROVIDER}/gpt-6.1-terra`, `${what}: the server's own default stays AGENT_MODEL`);
+        assert.equal(caps.models.default, `${MODEL_PROVIDER}/${env.AGENT_MODEL}`, `${what}: the server's own default stays AGENT_MODEL`);
       }
       assert.equal((await api("POST", "/agents", agent("capped", ref ? { model: ref } : {}))).status, 201);
       const started = await api("POST", "/agents/capped/runs", { input: { content: "Say hi." }, max_cost_usd: 5 });
