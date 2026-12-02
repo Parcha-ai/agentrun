@@ -343,7 +343,8 @@ for (const { release, proven, tree, date } of golden) {
   });
 }
 
-// The release workflow's runs as GitHub lists them: newest first, `per_page` at a time, only runs in `status` when it is given. Each poll
+// The release workflow's runs as GitHub lists them: newest first, `per_page` at a time, only runs filed under `status` when it is given
+// (a run's `filedAs`, the status GitHub's filter matches, is its status unless the test says otherwise). Each poll
 // (until the cut waits) answers from the next state of all runs, the last one again once they run out; a number is an HTTP error.
 const releaseRuns = states => {
   const asked = [];
@@ -354,7 +355,7 @@ const releaseRuns = states => {
     if (typeof state === 'number') return new Response(null, { status: state });
     if (typeof state === 'function') return state(new URL(url));
     const query = new URL(url).searchParams;
-    const runs = state.filter(run => !query.get('status') || run.status === query.get('status')).slice(0, Number(query.get('per_page') ?? 30));
+    const runs = state.filter(run => !query.get('status') || (run.filedAs === undefined ? run.status : run.filedAs) === query.get('status')).slice(0, Number(query.get('per_page') ?? 30));
     return Response.json({ total_count: runs.length, workflow_runs: runs });
   };
   let clock = 0;
@@ -365,11 +366,11 @@ const releaseRuns = states => {
 const run = (id, tag, status) => ({ id, head_branch: tag, status, conclusion: status === 'completed' ? 'success' : null });
 const done = count => Array.from({ length: count }, (_, at) => run(100 + count - at, `v0.1.0-beta.${100 + count - at}`, 'completed'));
 
-test('the cut goes on at once when no release run is unfinished, reading each unfinished status once', async () => {
+test('the cut goes on at once when no release run is unfinished, reading the newest runs and each unfinished status once', async () => {
   const runs = releaseRuns([done(3)]);
   assert.equal(await waitForRelease({ repository: 'o/r', token: 't', ...runs, log: () => {} }), 0);
   assert.deepEqual(UNFINISHED_RUN_STATUSES, ['requested', 'queued', 'pending', 'waiting', 'in_progress']);
-  assert.deepEqual(runs.asked.map(each => each.url).sort(), UNFINISHED_RUN_STATUSES.map(status => `https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?status=${status}&per_page=100`).sort());
+  assert.deepEqual(runs.asked.map(each => each.url).sort(), ['https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?per_page=20', ...UNFINISHED_RUN_STATUSES.map(status => `https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?status=${status}&per_page=100`)].sort());
   assert.ok(runs.asked.every(each => each.auth === 'Bearer t'));
   assert.deepEqual(runs.waits, []);
 });
@@ -393,6 +394,18 @@ test('an older release run that is unfinished again (a re-run) holds the cut how
   assert.match(lines[0], /v0\.1\.0-beta\.60 \(run 7, in_progress\)/);
 });
 
+// beta.90's run was in progress between its jobs while GitHub's status filter listed it under no unfinished status; the cut tagged
+// beta.91 behind it. The newest runs carry each run's own status.
+test('a run the status filter files under no unfinished status, or under another, still holds the cut while it is unfinished', async () => {
+  for (const filedAs of [null, 'completed', 'queued']) {
+    const busy = [{ ...run(90, 'v0.1.0-beta.90', 'in_progress'), filedAs }, ...done(2)];
+    const runs = releaseRuns([busy, [run(90, 'v0.1.0-beta.90', 'completed'), ...done(2)]]);
+    const lines = [];
+    assert.equal(await waitForRelease({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 30_000, String(filedAs));
+    assert.equal(lines[0], 'Waiting for the release before this one: v0.1.0-beta.90 (run 90, in_progress).', `named once (${filedAs})`);
+  }
+});
+
 test('runs that cannot be read count as unfinished: an HTTP error, no answer, a body with no list, a body that is not JSON', async () => {
   const answers = [
     502,
@@ -404,7 +417,7 @@ test('runs that cannot be read count as unfinished: an HTTP error, no answer, a 
     const runs = releaseRuns([answer, done(1)]);
     const lines = [];
     assert.equal(await waitForRelease({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 30_000, String(answer));
-    assert.match(lines[0], /the runs could not be read \(requested: /, String(answer));
+    assert.match(lines[0], /the runs could not be read \(newest: /, String(answer));
   }
 });
 
