@@ -205,7 +205,7 @@ export interface CodexMachine {
   commandTimeoutMs?: number;
 }
 
-export const DEFAULT_MODEL = 'openai/gpt-6-luna';
+export const DEFAULT_MODEL = 'openai/gpt-6.1-terra';
 
 const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 

@@ -115,11 +115,11 @@ import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
-import { createLister } from "./run-listing.js";
+import { createLister, listerTimesOf } from "./run-listing.js";
 import { HELD_WAITS } from "./runner/journal-kinds.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
-import { servedRunUsage } from "./run-usage.js";
+import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
@@ -1309,9 +1309,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       sdk_runs: { started_at: true, title: true, labels: true, max_open_s: SDK_MAX_OPEN_MS / 1000 },
       triggers: { routes: true, sources: [...SOURCE_KINDS], targets: [...TARGET_KINDS], min_every_s: MIN_EVERY_S, history_kept: HISTORY_KEPT, catchup_window_s: CATCHUP_WINDOW_S, failures_to_pause: FAILURES_TO_PAUSE, webhook: { signing: "standard-webhooks/v1", signatures: [...SCHEME_NAMES], tolerance_s: HOOK_TOLERANCE_S, max_body_bytes: webhook.push!.maxBodyBytes, payload_kept_bytes: PAYLOAD_KEPT_BYTES, at_rest: "sealed" } },
     },
-    /** A run's budgets (run-limits.ts): kept, shown and raised, never enforced yet; `limits` turns true once the server
-     *  enforces each budget, and a caller sends them only then. */
-    budgets: { limits: false },
+    /** A run's budgets (run-limits.ts): `allowances` is true because each provider's allowance is enforced (a charge
+     *  draws its provider's allowance, then the run's pool); `limits` stays false while the pool's split between
+     *  `time_usd` and `other_usd` is not, and turns true once every budget is. */
+    budgets: { limits: false, allowances: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -1483,6 +1484,10 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   const minFreeMib = minFreeMibOf(process.env);
   if (minFreeMib === undefined) throw new Error("AGENTRUN_MIN_FREE_MB is a number of MiB, 0 or more");
   const minFreeBytes = options.minFreeBytes ?? minFreeMib * 2 ** 20;
+  // How often the lister rebuilds a working run's listing, and how long one pass of it builds (run-listing.ts): a value
+  // that is no number of ms stops the start, naming its variable.
+  const listerTimes = listerTimesOf(process.env);
+  if (typeof listerTimes === "string") throw new Error(listerTimes);
   // The template packages, each checked whole (templates.ts readPackage): a broken one stops the start.
   const templates = readPackages(options.templates);
   // One server per data root: the store's owner lock (StoreOwned), then the data root's own (server-lock.ts), both taken
@@ -1493,7 +1498,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // would write the next server's outbox.
   const stops: Array<() => Promise<void>> = [];
   try {
-    return await startHolding(options, data, { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
+    return await startHolding(options, data, { maxRuns, minFreeBytes, listerTimes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
   } catch (error) {
     for (const stop of stops) await stop().catch(() => undefined);
     throw error;
@@ -1520,7 +1525,7 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
   }
 }
 
-async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
+async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
   // Read again once it listens, from the address it is bound to.
   let boundLoopback = checked.boundLoopback;
@@ -1978,6 +1983,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Once per start: whether it relisted the failed runs' listings, and how many rows it marked (run-listing.ts).
     relisted: ({ keyed, marked }) => log?.(logLine("run_listing_relist", { keyed: String(keyed), marked })),
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
+    minMs: checked.listerTimes.minMs,
+    passMs: checked.listerTimes.passMs,
   });
   /** Whether the offers held now were made from `inputs` (offersInputs). */
   const offersMadeFrom = (inputs: readonly (string | undefined)[]): boolean => offersFrom !== undefined && sameInputs(inputs, offersFrom);
@@ -3738,8 +3745,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetSdkCopies(store, agentId, runId);
       await notYetWith(() => forgetLegacyRunLearning(data, agentId, runId, store), ["unavailable"], "The agent's old learning folder keeps the run's text until the DELETE is sent again.");
     },
-    // /usage's meters and a live read's spend, from its journal, as they read now (store-reads/cap.ts), and how its
-    // learning ended as /stats counts it (its state and reason alone).
+    // /usage's meters and a live read's spend, from its journal, as they read now (store-reads/cap.ts), how its
+    // learning ended as /stats counts it (its state and reason alone), and its GET /runs/{run_id}/usage answer as served
+    // now (run-usage.ts keptRunUsage), which that route answers once the run is purged: a billing record outlives the run.
     kept: async (runId) => {
       const spend = await spendOverStore(store, runId, ctx);
       const learning = await runLearningEnd(store, runId);
@@ -3747,6 +3755,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         meters: await metersOverStore(store, runId, ctx),
         spend: { usd: spend.usd, ...(spend.basis === undefined ? {} : { basis: spend.basis }) },
         learning: learning ? { state: learning.state, reason: learning.reason } : null,
+        usage: await keptRunUsage({ serverSecrets, signIns, sealKey }, store, runId),
       };
     },
     turnOver: async (runId) => {
@@ -6059,11 +6068,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (found.pattern.source.startsWith("^\\/triggers\\/([^/]+)") && (await triggerOutOfScope(id))) throw new ApiError("not_found", `no trigger ${id}`);
     }
     // A purged run or agent (DELETE /runs/{id}, /agents/{id}): every route of it but its DELETE answers 410 purged, with
-    // its tombstone in the details.
+    // its tombstone in the details. A purged run's usage is the one read kept: the answer its purge kept, with `purged`
+    // and when (run-usage.ts purgedRunUsage); 410 too when it kept none (a withheld run, a tombstone from before it).
     if (id && ID.test(id)) {
       if (found.name !== "deleteRun" && found.pattern.source.startsWith("^\\/runs\\/([^/]+)")) {
         const row = await store.runs.get(id);
-        if (row && row.purgedAt !== null) throw purgedRun(row);
+        if (row && row.purgedAt !== null) {
+          const usage = found.name === "getRunUsage" ? purgedRunUsage(row) : undefined;
+          if (usage) return send(res, 200, usage);
+          throw purgedRun(row);
+        }
       }
       if (found.name !== "deleteAgent" && found.pattern.source.startsWith("^\\/agents\\/([^/]+)")) {
         const agent = await store.agents.get(id);

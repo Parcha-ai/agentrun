@@ -35,32 +35,47 @@ const priced = <M extends { id: string }>(list: readonly M[], overrides: typeof 
 
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 
-/** Models serve lists that pi-ai's catalog does not: OpenRouter's free variants of models that take tools, each a copy of
- *  `like` (a catalog entry on the same provider and wire: its api, base URL, compat and reasoning settings) under its own
- *  id, name, input, context window and output ceiling, at $0, taking its tools natively (the `like` entry's `toolsAs` is
- *  not copied). Context and output ceiling are OpenRouter's (GET https://openrouter.ai/api/v1/models, read 2026-11-15:
- *  context_length and top_provider.max_completion_tokens; pricing "0" prompt and completion). Each one answered a request
- *  that defined a tool with a call to that tool, through OpenRouter, on 2026-11-15, billed $0. `mustReason` is that list's
- *  `reasoning.mandatory` (read 2026-11-16): a model that must reason has thinking off mapped to no effort (thinkingLevelMap
- *  `off: null`, as pi-ai's catalog maps Claude Sonnet 5.5's), so pi-ai never sends it `reasoning: {effort: "none"}`, which
- *  OpenRouter refuses with "Reasoning is mandatory for this endpoint and cannot be disabled", and the model reasons at
- *  its default. A model that lists `reasoning` among its supported parameters need not reason (Ling 3.2 Flash): only
- *  `mandatory` says so. */
-export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly mustReason: boolean }[] = [
-  { provider: "openrouter", id: "baidu/ernie-5.5-flash-preview:free", like: "inclusionai/ling-3.1-flash", name: "Baidu: ERNIE 5.5 Flash Preview (free)", input: ["text"], contextWindow: 1_024_000, maxTokens: 921_600, mustReason: true },
-  { provider: "openrouter", id: "inclusionai/ling-3.2-flash:free", like: "inclusionai/ling-3.1-flash", name: "inclusionAI: Ling 3.2 Flash (free)", input: ["text"], contextWindow: 1_048_576, maxTokens: 262_144, mustReason: false },
+/** OpenAI's list prices of GPT-6.2 Sol and Astra, USD per million tokens, with the higher price of a request whose input
+ *  passes 272k tokens, as pi-ai 1.7.0's catalog gives them (openai and openrouter's openai/ entries alike). */
+const GPT_6_2_SOL_PRICE = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5, tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }] };
+const GPT_6_2_ASTRA_PRICE = { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10, tiers: [{ inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 }] };
+
+/** Models serve lists that pi-ai's catalog does not, each a copy of `like` (a catalog entry on the same provider and wire:
+ *  its api, base URL, compat, reasoning settings and thinking levels) under its own id, name, input, context window,
+ *  output ceiling and price, taking its tools natively (the `like` entry's `toolsAs` is not copied).
+ *
+ *  OpenRouter's free variants of models that take tools, at $0: context and output ceiling are OpenRouter's (GET
+ *  https://openrouter.ai/api/v1/models, read 2026-11-15: context_length and top_provider.max_completion_tokens; pricing
+ *  "0" prompt and completion). Each one answered a request that defined a tool with a call to that tool, through
+ *  OpenRouter, on 2026-11-15, billed $0. `mustReason` is that list's `reasoning.mandatory` (read 2026-11-16): a model that
+ *  must reason has thinking off mapped to no effort (thinkingLevelMap `off: null`, as pi-ai's catalog maps Claude Sonnet
+ *  5.5's), so pi-ai never sends it `reasoning: {effort: "none"}`, which OpenRouter refuses with "Reasoning is mandatory
+ *  for this endpoint and cannot be disabled", and the model reasons at its default. A model that lists `reasoning` among
+ *  its supported parameters need not reason (Ling 3.2 Flash): only `mandatory` says so.
+ *
+ *  GPT-6.2 Sol and Astra, on OpenAI's provider and OpenRouter's, until the pi-ai serve installs lists them (1.7.0 does):
+ *  the model gateway serves them, and a gateway model is priced from this catalog (model.ts gatewayPrices), so without
+ *  them a capped run on either is refused at launch. Each is a copy of GPT-6.1 Sol on the same provider, whose context
+ *  window, output ceiling, input kinds and thinking levels pi-ai 1.7.0 gives GPT-6.2 too, at its own list price. */
+export const ADDED_MODELS: readonly { readonly provider: string; readonly id: string; readonly like: string; readonly name: string; readonly input: readonly ("text" | "image")[]; readonly contextWindow: number; readonly maxTokens: number; readonly cost: Model<Api>["cost"]; readonly mustReason: boolean }[] = [
+  { provider: "openrouter", id: "baidu/ernie-5.5-flash-preview:free", like: "inclusionai/ling-3.1-flash", name: "Baidu: ERNIE 5.5 Flash Preview (free)", input: ["text"], contextWindow: 1_024_000, maxTokens: 921_600, cost: ZERO, mustReason: true },
+  { provider: "openrouter", id: "inclusionai/ling-3.2-flash:free", like: "inclusionai/ling-3.1-flash", name: "inclusionAI: Ling 3.2 Flash (free)", input: ["text"], contextWindow: 1_048_576, maxTokens: 262_144, cost: ZERO, mustReason: false },
+  { provider: "openai", id: "gpt-6.2-sol", like: "gpt-6.1-sol", name: "GPT-6.2 Sol", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_2_SOL_PRICE, mustReason: false },
+  { provider: "openai", id: "gpt-6.2-astra", like: "gpt-6.1-sol", name: "GPT-6.2 Astra", input: ["text", "image"], contextWindow: 272_000, maxTokens: 128_000, cost: GPT_6_2_ASTRA_PRICE, mustReason: false },
+  { provider: "openrouter", id: "openai/gpt-6.2-sol", like: "openai/gpt-6.1-sol", name: "OpenAI: GPT-6.2 Sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_2_SOL_PRICE, mustReason: false },
+  { provider: "openrouter", id: "openai/gpt-6.2-astra", like: "openai/gpt-6.1-sol", name: "OpenAI: GPT-6.2 Astra", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000, cost: GPT_6_2_ASTRA_PRICE, mustReason: false },
 ];
 
 /** `list` with ADDED_MODELS appended, each built on its `like` entry in `list` (one whose `like` the list lacks is left
  *  out) and never twice: once pi-ai lists an id itself, its own entry stands. */
 const added = <M extends { id: string }>(list: readonly M[], adds: typeof ADDED_MODELS): readonly M[] => [
   ...list,
-  ...adds.flatMap(({ id, like, name, input, contextWindow, maxTokens, mustReason }) => {
+  ...adds.flatMap(({ id, like, name, input, contextWindow, maxTokens, cost, mustReason }) => {
     const base = list.find((model) => model.id === like);
     if (!base || list.some((model) => model.id === id)) return [];
     const { toolsAs: _base, ...rest } = base as M & { toolsAs?: ToolsAs; thinkingLevelMap?: Record<string, string | null> | null };
     const levels = (rest as { thinkingLevelMap?: Record<string, string | null> | null }).thinkingLevelMap;
-    return [{ ...rest, id, name, input: [...input], contextWindow, maxTokens, cost: { ...ZERO }, ...(mustReason ? { reasoning: true, thinkingLevelMap: { ...levels, off: null } } : {}) } as unknown as M];
+    return [{ ...rest, id, name, input: [...input], contextWindow, maxTokens, cost: { ...cost }, ...(mustReason ? { reasoning: true, thinkingLevelMap: { ...levels, off: null } } : {}) } as unknown as M];
   }),
 ];
 

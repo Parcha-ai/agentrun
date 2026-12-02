@@ -302,7 +302,7 @@ test("with only a model key, a run that names no model searches on the key's def
   const openai = { OPENAI_API_KEY: "not-a-secret" };
   assert.deepEqual(planeFor(anthropic, { tools: ["web_search"] }, { web_search: { provider: "native" } }), { web_search: "native", model: "anthropic/claude-sonnet-5-5" });
   assert.deepEqual(planeFor(openai, { tools: ["web_search"] }, {}), { web_search: "firecrawl-keyless" }, "auto: keyless Firecrawl, not the hosted search on the key's default");
-  assert.deepEqual(planeFor(openai, { tools: ["web_search"] }, { web_search: { provider: "native" } }), { web_search: "native", model: "openai/gpt-6.1-sol" }, "native: on the key's default");
+  assert.deepEqual(planeFor(openai, { tools: ["web_search"] }, { web_search: { provider: "native" } }), { web_search: "native", model: "openai/gpt-6.1-terra" }, "native: on the key's default");
   assert.deepEqual(planeFor(openai, { tools: ["web_search"], model: "anthropic/claude-sonnet-5-5" }, { web_search: { provider: "native" } }), { web_search: "native", model: "anthropic/claude-sonnet-5-5" }, "the revision's model over the key's default");
   // What capabilities and the tool catalog show: per harness, on that harness's default.
   assert.equal(explainsView(openai, {}).web_search.resolves.pi, "firecrawl-keyless");

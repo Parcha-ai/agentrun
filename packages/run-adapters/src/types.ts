@@ -276,6 +276,9 @@ export interface ModelUsage {
    *  id such as LiteLLM's `x-litellm-call-id`): what joins this booking to the provider's own log. A cut request has
    *  them only if its response had begun. */
   providerIds?: Record<string, string>;
+  /** The host of the deployment the response's gateway says served the request (LiteLLM's api_base, the model proxy's
+   *  `servedHostOf`): kept on its booking so a reader can say whose money it drew. */
+  servedHost?: string;
   /** A response its client stopped part way, its cost unknown, with what of it the client was sent (the model proxy's
    *  `stoppedAfterBytes`: its content's UTF-8 bytes where the policy reads it): the host counts it by what streamed
    *  (`Admission.stoppedUsd`), never more than its hold. */
