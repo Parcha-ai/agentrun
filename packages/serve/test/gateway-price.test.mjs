@@ -241,6 +241,25 @@ test("a namespaced gateway id on the route prefix (agent-model/fireworks/kimi-k3
   }
 });
 
+test("a run pinned to a namespaced gateway id (agent-model/fireworks/kimi-k3) is priced as the ref that chose it was", async () => {
+  const { catalogPrice, MODEL_PROVIDER } = modelModule;
+  // A claimed run's model is its pin, which carries no named provider (pinnedChoice when no ref chooses it back, as
+  // claude-agent's wire model is resolved: wireModels). Its prefix is the gateway's route, not a vendor: priced as named.
+  const stub = new Map([["kimi-k3", [{ provider: "moonshotai", cost: METERED_HIGH }, { provider: "fireworks", cost: METERED }]]]);
+  assert.deepEqual(catalogPrice(stub, "agent-model/fireworks/kimi-k3", undefined), METERED, "its vendor's price, as with the prefix named");
+  assert.deepEqual(catalogPrice(stub, "agent-model/kimi-k3", undefined), METERED_HIGH, "a bare id: the highest, as before");
+  assert.equal(catalogPrice(stub, "agent-model/fireworks/not-listed", undefined), undefined, "an unlisted id stays unpriced");
+  const env = { ...GATEWAY, AGENT_MODEL: "gpt-6-luna", AGENT_MODEL_API_KEY: "test", ANTHROPIC_BASE_URL: GATEWAY.AGENT_MODEL_BASE_URL, ANTHROPIC_API_KEY: "test" };
+  for (const harness of ["claude-agent", "pi"]) {
+    for (const modelId of ["agent-model/fireworks/kimi-k3", "agent-model/cerebras/qwen-3.8-27b", "fireworks/kimi-k3", "agent-model/kimi-k3"]) {
+      const { unpriced } = await runModels(env, { pinned: { provider: MODEL_PROVIDER, modelId } }, ["default"], harness);
+      assert.deepEqual([...unpriced], [], `${harness} pinned to ${modelId}: priced, as its ref is`);
+    }
+    const unlisted = "agent-model/fireworks/not-a-catalog-model";
+    assert.deepEqual([...(await runModels(env, { pinned: { provider: MODEL_PROVIDER, modelId: unlisted } }, ["default"], harness)).unpriced], [unlisted], `${harness}: an unlisted pin stays unpriced`);
+  }
+});
+
 test("pi-ai's own catalog, read through a gateway: deepseek-v4-flash is never priced $0, and an id it lists only at $0 has no price", async () => {
   for (const ref of ["deepseek-v4-flash", "deepseek/deepseek-v4-flash"]) {
     const cost = (await costOf({}, ["default"], ref)).default;
