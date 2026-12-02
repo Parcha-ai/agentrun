@@ -21,7 +21,8 @@ import { harnessAllow, HarnessListInvalid, harnessRefusal, notAllowedEnd } from 
 import { servesOthers } from "../serves-others.js";
 // A runner told nothing of its server (AdapterSpecDeps.serverFacts absent) knows only that it is apart: serving others.
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
-import { personStarted, type RunLaunch } from "../run-launch.js";
+import { launchUnderFloor, personStarted, type RunLaunch } from "../run-launch.js";
+import { closedFloorIn } from "../box-settings.js";
 import { resolveHarness } from "./adapters/index.js";
 import { adapterRunSpecFromLaunch, type AdapterSpecDeps, PI_WIRES } from "./adapter-run-spec.js";
 import { createAdapterLoop } from "./adapter-loop.js";
@@ -93,7 +94,10 @@ export function resolveRunnerLoop(given: AdapterSpecDeps, options: { readonly ke
     // environment as its variables would be, so a gateway saved or removed since reaches the next run with no restart. A
     // gateway the runner's environment names wins, and nothing saved is read over it.
     const deps = await withSavedGatewayDeps(given);
-    const made = await loopOn(deps, harness, launch, runId);
+    // Under the runner's closed floor, a launch that names no network or browser stealth runs under none and gives its
+    // browser none (run-launch.ts launchUnderFloor), one written before its server stamped them too: in the runner's
+    // process and in a run's own, whose environment carries the floor (runEnv).
+    const made = await loopOn(deps, harness, launchUnderFloor(launch, closedFloorIn(given.env)), runId);
     return made && holdingGatewayKey(made, deps.env);
   };
 }

@@ -175,6 +175,23 @@ test("create posts the template, type, region, name, labels as metadata, deny-al
 	assert.equal(rest.calls[1].body.resources, undefined, "no size asked, none sent");
 });
 
+test("an Archil computer under network none is refused in words before any call to Agent37, whose network is allow-all or deny-all, so nothing would hold the instance to Archil alone; under open it is taken, and made allow-all", async () => {
+	// Before, taken, and the instance made allow-all for the mount's root steps: open to the internet under its tools' none.
+	const { rest, provider } = restOnly();
+	assert.deepEqual(provider.capabilities().archilNetwork, ["open", "allow"]);
+	const token = "tok-agent37-archil-0123456789abcdef";
+	const spec = { image: "agent37-base", lifetimeMs: 600_000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "1" }, mount: { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", folder: "agents/a1/runs/r1/work", token } };
+	const [none, open] = [provider.check(spec), provider.check({ ...spec, network: "open" })];
+	assert.deepEqual(open, [], "under open the tools' proxy holds them");
+	assert.deepEqual(none.map(({ field }) => field), ["mount"]);
+	assert.match(none[0].message, /^an Archil mount reaches Archil over the machine's own network, and an Agent37 machine's network is open or closed with no address list to hold it to Archil alone/);
+	const refused = await provider.create(spec, { requestId: "r-archil-none" });
+	assert.equal(refused.error?.code, "refused");
+	assert.ok(refused.error.message.includes(none[0].message), refused.error.message);
+	assert.ok(!JSON.stringify([none, refused]).includes(token), "no refusal holds the token");
+	assert.deepEqual(rest.calls, [], "no call to Agent37");
+});
+
 test("get reads an instance back as a machine; an unknown id is none; list answers the whole workspace, which the adapter matches by labels; delete twice is done", async () => {
 	const { rest, host, provider } = restOnly();
 	const value = await host.create(request({ "agentrun.conformance": "run-1" }), CTX);

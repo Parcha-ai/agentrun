@@ -268,7 +268,8 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 		const attempt = { [ATTEMPT_LABEL]: newAttempt() };
 		const written = { [CREATE_LABEL]: request, ...attempt, ...spec.labels };
 		const body = {
-			...(options !== undefined ? { stealth: false } : {}),
+			// Never Kernel's stealth mode (its own proxy and CAPTCHA solving), options or none: it is not declared.
+			stealth: false,
 			...(options?.viewport ? { viewport: { width: options.viewport.width, height: options.viewport.height } } : {}),
 			...(options?.headless !== undefined ? { headless: options.headless } : {}),
 			...(options?.profile ? { profile: { name: options.profile.pointer, save_changes: options.profile.save } } : {}),

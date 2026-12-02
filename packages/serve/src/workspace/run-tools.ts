@@ -15,9 +15,12 @@
 // The shell's environment is fixed (hands.ts shellEnv): never a variable of this server's. Under a bash policy
 // (`bashPolicy`, the revision's tool_settings.bash.policy) it adds the policy's (bash-read-only.ts policyEnv): git's
 // config locked down, and a prelude that runs git only where git holds the whole lock-down (policyPrelude). On Archil's
-// serverless exec (Mode 2, no computer) each of its commands runs with no network (ExecOptions.network "deny"), or, where
-// the owner's Archil plan takes no network policy, with it open and a line saying so (archil.ts). Only the shell's
-// commands: the server's own execs on the folder (a checkout's fetch) keep theirs. TMPDIR is .agentrun/tmp in
+// serverless exec (Mode 2, no computer), under a bash policy or in a run whose launch names network none (`network`),
+// each of the shell's commands runs with no network (ExecOptions.network "deny" or "none"): the command runs, offline,
+// never refused. Where the owner's Archil plan takes no network policy it runs with the network open: a bash policy's
+// with a line saying so, a none run's as it did before its network was closed, the runner's log saying so (archil.ts).
+// An open run's, or one whose launch names no network, keep Archil's default. Only the shell's commands: the server's
+// own execs on the folder (a checkout's fetch) keep theirs. TMPDIR is .agentrun/tmp in
 // the run's folder, and bash's full output goes to .agentrun/output/<id> there; the run's end sweeps both.
 //
 // The computer's check: `check` is the mount check attach takes (attach.ts MountCheck), which the caller builds with
@@ -66,8 +69,9 @@ import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } fro
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
 import { type ClaimBrowser, noPrograms, type ShellPlace, shellPlaceOf } from "./resolve-computer.js";
 import { readingSkills } from "./revision-skills.js";
+import type { RunNetwork } from "../run-launch.js";
 import type { SkillTexts } from "../skills.js";
-import { type Workspace, WorkspaceError } from "./workspace.js";
+import { type ExecNetwork, type Workspace, WorkspaceError } from "./workspace.js";
 
 /**
  * The run's computer, as runTools takes it, by its kind:
@@ -394,8 +398,9 @@ export type RunHands = {
  *  refused; never the shell's, the files' or a browser's (its take-over is pi-browser's own). `replaced`: the computer
  *  replaced an earlier claim's (ClaimComputer.replaced), so a desktop's or a phone's act is held to what it showed.
  *  `skills`: the claim's skill files (layOwnSkills'), from which the run's reads under .agents/skills/ are answered
- *  (agentsShut). */
-export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts }): Promise<RunHands> {
+ *  (agentsShut). `network`: the run's, as its launch names it (run-launch.ts network); under none its shell's commands on
+ *  Archil's exec run with no network. */
+export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly network?: RunNetwork; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts }): Promise<RunHands> {
   // The folder's own path on this machine, Mode 1's bind. A Mode 2 folder (Archil) has none, and asking its mount would
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
   const spec = options.mode === 1 ? await workspace.mountSpec() : undefined;
@@ -422,8 +427,10 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const env = { ...shellEnv({ tmpdir: `${cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...policyEnv(options.bashPolicy) };
   // And a prelude: git run only where it holds the whole lock-down (policyPrelude).
   const prelude = policyPrelude(options.bashPolicy);
-  // And on Archil's serverless exec, no network for the shell's commands.
-  const network = options.bashPolicy !== undefined && mounted === undefined && options.mode === 2 ? { network: "deny" as const } : {};
+  // And on Archil's serverless exec, no network for the shell's commands: a bash policy's ("deny", said when Archil's plan
+  // can't hold it), else the run's own none ("none").
+  const onArchilExec = mounted === undefined && options.mode === 2;
+  const network: { readonly network?: ExecNetwork } = !onArchilExec ? {} : options.bashPolicy !== undefined ? { network: "deny" } : options.network === "none" ? { network: "none" } : {};
   // What the run's tools write through: never under .agents/, and read there from the claim's skills (agentsShut).
   const tooled = agentsShut(attached, options.skills);
   const fileEnv = piEnv(tooled, { cwd, aliases: names.slice(1), env, defaultTimeoutS: maxExecS, ...(prelude ? { prelude } : {}), ...network });
@@ -606,7 +613,7 @@ async function stillSaid(sweep: (() => boolean | Promise<boolean>) | undefined):
  * their executors to the run. A browser computer brings none of the registry's: the run's browser tool (tools.ts,
  * pi-browser's durable extension) drives it.
  */
-export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts }): Promise<RunTools> {
+export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The run's network, as its launch names it (runHands). */ readonly network?: RunNetwork; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
   const registry = createRegistry({ maxExecS: run.maxExecS, shell: run.shell, kinds: run.kinds, groups: run.groups, executors: run.executors });
   const brought: ReadonlySet<string> = new Set(COMPUTER_TOOLS);

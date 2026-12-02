@@ -58,11 +58,14 @@ function labelsFor(t: CaseContext, folder: RunFolder, epoch: number, name: strin
 }
 
 /** A computer made with the folder's mount under `epoch`, and `extra` (a GPU case's gpu), after check() takes it; and its
- *  read-back, checked. */
+ *  read-back, checked. An Archil mount the provider takes under fewer networks (capabilities().archilNetwork) is made
+ *  under open where the run's none is not one: its tools' network is archil:none's case to check. */
 export async function mounted(t: CaseContext, folder: RunFolder, epoch: number, name: string, extra: Partial<ComputerSpec> = {}): Promise<{ ref: ComputerRef; labels: Record<string, string> }> {
 	const asked = folder.mount;
 	const labels = labelsFor(t, folder, epoch, name);
-	const spec = t.spec({ labels, mount: asked, ...extra });
+	const base = t.spec({ labels, mount: asked, ...extra });
+	const takes = asked.kind === "archil" ? t.provider.capabilities().archilNetwork : undefined;
+	const spec = takes !== undefined && typeof base.network === "string" && !takes.includes(base.network) && takes.includes("open") ? { ...base, network: "open" as const } : base;
 	const refusals = t.provider.check(spec);
 	tokenless(t, asked, refusals, "check's refusal of a spec that mounts the run's folder");
 	// A provider that declares the kind but whose host cannot give it (a Docker host that remaps user ids, for a bind)
@@ -239,7 +242,7 @@ const archilIsolatedDurable = mount(
 		t.ok(await connected.client.call("files.write", { path: `${WORKSPACE}/write-${nonce}.txt`, data: b64(body) }), "files.write");
 		t.equal(text(await folder.read(`write-${nonce}.txt`)), body, `write-${nonce}.txt, written by files.write, read through the file API right after it returned`);
 	},
-	{ needs: ["mount:archil", "exec", "files"], timeoutMs: 600_000 },
+	{ needs: ["mount:archil", "archil:none", "exec", "files"], timeoutMs: 600_000 },
 );
 
 /** What the tool runs: the line ($1) appended to the file ($2), as the computer's user, with no shell quoting of either. */
@@ -437,6 +440,32 @@ function undeclaredMount(kind: MountKind, token: string): MountSpec {
 	return kind === "bind" ? { kind, path: "/" } : { kind, disk: "conformance-disk", region: "conformance-region", folder: "agents/conformance/runs/r/work", token };
 }
 
+/**
+ * An Archil mount under network none where nothing holds the machine to Archil alone (capabilities().archilNetwork leaves
+ * none out): check() refuses the mount in words, where it takes the same computer under open, and create refuses it for
+ * what check() refused, so no machine is made open for its mount's root steps under its tools' none.
+ */
+const archilUnheld = mount(
+	"archil-unheld",
+	async (t) => {
+		const takes = t.provider.capabilities().archilNetwork;
+		if (takes === undefined || takes.includes("none")) t.skip("the provider takes an Archil mount under network none (capabilities().archilNetwork)");
+		const folder = await t.runFolder("archil");
+		const spec = t.spec({ labels: labelsFor(t, folder, EPOCH, "mount-archil-unheld"), mount: folder.mount, network: "none" });
+		const [none, open] = [t.provider.check(spec), t.provider.check({ ...spec, network: "open" })];
+		tokenless(t, folder.mount, none, "check's refusal of an Archil mount under none");
+		t.deepEqual(open, [], "check takes the Archil computer under open");
+		const [refusal] = none;
+		t.assert(none.length === 1 && refusal!.field === "mount" && refusal!.message !== "", `check refuses the Archil mount under none, in words: ${JSON.stringify(none)}`);
+		// create refuses it for what check() refuses, before any vendor call; a computer it makes anyway is deleted.
+		const error = t.refused(await t.attempt(spec), "create of an Archil computer under none", ["refused"]);
+		tokenless(t, folder.mount, error, "create's refusal of an Archil mount under none");
+		t.assert(error.message.includes(refusal!.message), `create's refusal names what check() refused (${refusal!.message}), not: ${error.message}`);
+		t.deepEqual(t.ok(await t.provider.list(spec.labels ?? {}), "list").map((info) => info.ref.name), [], "the computers the refused create made");
+	},
+	{ needs: ["mount:archil", "network:none", "network:open"] },
+);
+
 export const mountCases: Case[] = [
 	runFolder("bind"),
 	runFolder("archil"),
@@ -444,6 +473,7 @@ export const mountCases: Case[] = [
 	archilTakeover,
 	archilToken,
 	archilIsolatedDurable,
+	archilUnheld,
 	archilLoopToolEdit,
 	syncDurable,
 	syncPush,

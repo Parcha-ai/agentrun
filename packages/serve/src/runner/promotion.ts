@@ -1087,6 +1087,8 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
     ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    ...(launch.network !== undefined ? { network: launch.network } : {}),
+    ...(launch.browserStealth !== undefined ? { browserStealth: launch.browserStealth } : {}),
     ...(launch.learning ? { learning: launch.learning } : {}),
     ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
   };

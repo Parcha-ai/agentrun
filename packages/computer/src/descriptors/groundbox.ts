@@ -23,7 +23,8 @@ export const GROUNDBOX = defineProvider({
 	// None yet: the guest kernel has FUSE, and Archil's client there is untried.
 	mounts: [],
 	// All three are ours: root in the guest makes a network namespace, so init's fence holds none and its egress proxy
-	// open and a list (hosted/network.ts). Groundbox's own allowlist (allow_hosts) is not used.
+	// open and a list (hosted/network.ts). Groundbox's own deny list (deny_hosts) holds none at the vendor too; its allowlist
+	// (allow_hosts) is not used.
 	network: ["none", "open", "allow"],
 	// A linux computer, or a desktop (create()'s kind: "desktop"): the box image's Xvfb and xfwm4, started through computerd
 	// over the exec, as on E2B and boxd. Groundbox's own desktop (desktop: true, its own X server and Chrome) is not used.

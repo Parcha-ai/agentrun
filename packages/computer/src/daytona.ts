@@ -306,6 +306,8 @@ class DaytonaHost implements MachineHost {
 			// kernel.apparmor_restrict_unprivileged_userns=1, measured 11-19).
 			windowManager: true,
 			...(options.connect === "dial" ? { connect: options.connect } : {}),
+			// domainAllowList and networkAllowList (daytonaNetwork).
+			egressLists: ["domains", "cidrs"],
 		};
 		if (options.connect === "exec") {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
@@ -359,7 +361,8 @@ class DaytonaHost implements MachineHost {
 	/**
 	 * POST /sandbox: its native name and labels, the lifetime as a TTL in whole minutes, the idle stop and auto-delete,
 	 * no public port, and network none (block-all) unless the adapter asks egress (a network open or a list, or an Archil
-	 * computer's root, which reaches Archil through the operator's relay). A GPU computer is made from the GPU snapshot in region earth, ephemeral (its stop deletes it). Never cancelled: the adapter
+	 * computer's root, which reaches Archil through the operator's relay); a dial machine whose tools have no network is
+	 * held to the server alone (daytonaNetwork). A GPU computer is made from the GPU snapshot in region earth, ephemeral (its stop deletes it). Never cancelled: the adapter
 	 * races it, and deletes by name one whose answer never comes. A name Daytona already holds (409) made nothing: exists,
 	 * and the adapter adopts the sandbox the name lists, as a retry does. req.backstopAt is left: the TTL is Daytona's own
 	 * timer at the deadline (lifetime "vendor"), and autoDeleteInterval counts from a stop, not from create. A dial
@@ -384,7 +387,7 @@ class DaytonaHost implements MachineHost {
 			// A GPU sandbox's stop deletes it (no pause, no snapshot): autoDeleteInterval 0 is Daytona's ephemeral (its SDK's
 			// ephemeral sets it; CreateSandbox has no ephemeral field).
 			autoDeleteInterval: gpu ? 0 : this.#autoDelete,
-			networkBlockAll: !req.egress,
+			...daytonaNetwork(req),
 			// No resource field (cpu, gpu, gpuType, memory, disk): a snapshot carries its own, and Daytona refuses a create that
 			// names a snapshot and sends any (400 "Cannot specify Sandbox resources when using a snapshot"). A GPU computer's
 			// GPU is the snapshot's, held by the adapter's GPU label.
@@ -760,6 +763,21 @@ interface Command {
 	held: string;
 	killed: boolean;
 	removed?: Promise<void>;
+}
+
+/**
+ * A sandbox's network fields at create (https://www.daytona.io/docs/en/network-limits.md, which takes at most one of
+ * them): block-all with no egress; with egress, none of them (open, which init's proxy holds its tools to), except for a
+ * machine whose tools have no network (MachineRequest.egressOnly), which Daytona holds to where its root reaches alone:
+ * the hosts of its https URLs as domainAllowList, or its relays (the dial's, the Archil egress's) as networkAllowList,
+ * each a comma list. A dial whose targets no list holds stays open for it. Daytona's Tiers 1 and 2 keep their own list
+ * whatever a sandbox asks.
+ */
+export function daytonaNetwork(req: Pick<MachineRequest, "egress" | "egressOnly">): { networkBlockAll: boolean } | { domainAllowList: string } | { networkAllowList: string } {
+	const reach = req.egressOnly;
+	if (req.egress && reach !== undefined && "domains" in reach) return { domainAllowList: reach.domains.join(",") };
+	if (req.egress && reach !== undefined && "cidrs" in reach) return { networkAllowList: reach.cidrs.join(",") };
+	return { networkBlockAll: !req.egress };
 }
 
 /**

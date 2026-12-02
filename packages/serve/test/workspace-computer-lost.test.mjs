@@ -80,13 +80,14 @@ function syncedComputer() {
  * which this claim takes back. `synced`: a fake disk; the sandbox is then Daytona's with no DAYTONA_ARCHIL_EGRESS, each
  * one holding the run's folder synced from that disk (syncedComputer). `archil`: a fake disk whose sync.json the Archil
  * mount's park and release record the folder's modes and links in (syncStore), the sandbox Modal's as without it.
+ * `on`: the vendor, over that choice; `network`: the run's computer network (open by default).
  * `keys`: the provider's saved keys (dummies), in place of the default ones. The runner log lines are `record.lines`.
  * The sandbox starts at the run's first call of it (computer-for-claim.ts lazyLaunch): the claim makes it as such a call
  * does, inside a tool call, before it answers, unless `lazy`, which leaves it unmade. The Timeline's starting and ready
  * lines are `record.said`, each kind told to the run's journal `record.made`, and every call the provider's machines
  * were sent `record.calls` (method names).
  */
-async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false } = {}) {
+async function claim({ recreates, kept = false, synced, archil, keys: saved, on, network = "open", lazy = false } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -100,7 +101,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     settings: memorySettings(),
   };
   const sealKey = randomBytes(32);
-  const vendor = synced ? "daytona" : "modal";
+  const vendor = on ?? (synced ? "daytona" : "modal");
   for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
   // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
   const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
@@ -178,7 +179,8 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     kinds: KINDS,
     sealKey,
     providers: { [vendor]: () => provider },
-    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+    // Open unless `network` says: under none Agent37, E2B and Modal take the run's folder synced, not mounted from Archil.
+    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network }),
     workspace: synced ? archilWorkspace(synced, SYNCED) : workspace,
     check: { readBackOf, epoch },
     revokeMount: async () => void (record.revoked += 1),
@@ -199,6 +201,24 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
   const inCall = (method, params) => inTool(() => client.call(method, params));
   if (!lazy && answer.computer.lazy) await inTool(() => answer.computer.lazy.make());
   return { record, answer, client, inCall, inTool, paused, store, at, workspace };
+}
+
+for (const [vendor, keys] of [["agent37", { AGENT37_API_KEY: "fake-test-key" }], ["e2b", { E2B_API_KEY: "fake-test-key" }], ["modal", { MODAL_TOKEN_ID: "fake-test-key", MODAL_TOKEN_SECRET: "fake-test-key" }]]) {
+  test(`a Mode 2 run under network none on ${vendor} launches, its folder synced from the disk in place of an Archil mount (which would need the machine's own network), and a file an exec writes is put back on the disk`, async () => {
+    const disk = new FakeArchilDisk();
+    disk.files.set(`${SYNCED}/a.txt`, Buffer.from("on the disk"));
+    const { record, answer, inCall } = await claim({ synced: disk, on: vendor, keys, network: "none" });
+    assert.ok(answer.computer, "the run has its computer: launched, not refused");
+    assert.equal(record.created.length, 1);
+    const [made] = record.created;
+    assert.equal(made.network, "none", "its network stays closed");
+    assert.equal(made.mount?.kind, "sync", "its folder is synced, not an Archil mount");
+    assert.equal(record.minted, 0, "no Archil mount credential");
+    const ran = await inCall("exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 });
+    assert.equal(ran.ok, true, JSON.stringify(ran));
+    assert.equal(Buffer.from(disk.files.get(`${SYNCED}/out.txt`) ?? "").toString("utf8"), "made by the exec\n", "written back to the run's disk");
+    await answer.release();
+  });
 }
 
 const STAT = ["files.stat", { path: "/workspace" }];

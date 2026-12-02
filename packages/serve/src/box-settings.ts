@@ -3,6 +3,23 @@
 // naming it: the start checks it, so no run meets one. A Docker computer's size (AGENTRUN_BOX_CPUS, _MEMORY, _PIDS) is
 // workspace/computer-deps.ts dockerLimitsOf.
 
+import { API_ONLY_ENV, switchFrom } from "./env-switch.js";
+import { WORKSPACE_TOKENS_ENV } from "./workspace-scope.js";
+
+/** Whether a server started with `env` has a backend in front: API-only (AGENTRUN_API_ONLY on, or set to a value that is
+ *  neither on nor off, which its start refuses) or holding workspace tokens (AGENTRUN_WORKSPACE_TOKENS). There a run whose
+ *  launch names no network runs under none, and its browser gets no stealth (run-launch.ts network, browserStealth): the
+ *  operator's launch alone opens either. A server of its own keeps box_allow, as before. */
+export function closedFloorIn(env: NodeJS.ProcessEnv): boolean {
+  let apiOnly: boolean;
+  try {
+    apiOnly = switchFrom(API_ONLY_ENV, env);
+  } catch {
+    apiOnly = true;
+  }
+  return apiOnly || (env[WORKSPACE_TOKENS_ENV] ?? "").trim() !== "";
+}
+
 /** The setting that names the hosts a box may reach: a comma list of hosts, each a name or `*.` and a name, which
  *  replaces the default list; `none` for no network at all. Unset or empty, the default. */
 export const BOX_ALLOW_ENV = "AGENTRUN_BOX_ALLOW";

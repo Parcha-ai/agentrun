@@ -8,7 +8,7 @@
 // (providerFor), through computer-keys.ts (providerOptions, testConnection), which maps a key's name onto the option it
 // fills. A run's claim is refused by the workspace's resolver (workspace/resolve-computer.ts resolveComputer).
 import { type ComputerProvider, connectOf, type GpuCapability, type HostCommand, imagesOf, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
-import { BOX_ALLOW_ENV, boxAllowOf } from "./box-settings.js";
+import { BOX_ALLOW_ENV, boxAllowOf, closedFloorIn } from "./box-settings.js";
 import { KEY_TABLE, type KeyChoice, keyChoices, type KeyTable, type ProviderFactories, type ProviderSettings, providerOptions, settingOptions, testConnection } from "./computer-keys.js";
 import { COMPUTER_KINDS, type ComputerKind, type ComputerSetting, kindSettings, recordOf, type RecordView } from "./computer-setting.js";
 import { inArchilMode } from "./archil-settings.js";
@@ -109,8 +109,8 @@ export interface ComputerRoutesOptions {
  *  runs in a process of its own, why no run here can use it and the fix, for a computer whose socket the server's
  *  process takes (a dial provider's, a paired one's); else null. `folder`: the kind of the run's folder a run of an agent
  *  with this computer holds on this server now (resolve-computer.ts runFolderOf, the claim's rule, in this server's mode
- *  and with the provider as this server has it): a bind of this machine, an Archil mount or a synced folder; null where
- *  it holds none. */
+ *  and with the provider as this server has it, for a run that names no network: under none behind a backend): a bind of
+ *  this machine, an Archil mount or a synced folder; null where it holds none. */
 export type ProviderView = { id: string; name: string; metered: boolean; secrets: KeyMeta[]; required: string[]; picked?: string[]; ready: boolean; why?: string; runs_refused: string | null; folder: MountKind | null; network?: string; images?: string[]; persistent?: { images?: string[] }; gpu?: GpuView } & ShellChoice;
 /** A choice's shell (workspace runShellOf, in this server's mode), the host tools it gives (the kernel registry's
  *  hostToolDefs for that shell) and what it leaves out in words (absent on a computer that mounts the folder). */
@@ -261,8 +261,10 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const kinds = { ...listed, PROVIDERS: listed.PROVIDERS.map((provider) => entryHere(provider, (name) => saved.has(name) || envValue(env, name) !== undefined, settingOptions(provider.id, settings, keyTable))) };
     const noExec = mode === "disk" ? await options.noExec?.() : undefined;
     const choice = (setting: ComputerSetting): ShellChoice => shellChoiceOf(setting, mode === "disk" ? 2 : 1, kinds, noExec);
-    // The run's folder a computer of this choice holds, by the rule the claim picks it by, over the same providers.
-    const folderOf = (setting: ComputerSetting): MountKind | null => runFolderOf(setting, mode === "disk" ? 2 : 1, kinds) ?? null;
+    // The run's folder a computer of this choice holds, by the rule the claim picks it by, over the same providers, for a
+    // run that names no network: behind a backend that run is under none (box-settings.ts closedFloorIn), which gives a
+    // synced folder where an Archil mount needs the machine's own network (Agent37, E2B, Modal).
+    const folderOf = (setting: ComputerSetting): MountKind | null => runFolderOf(setting, mode === "disk" ? 2 : 1, kinds, closedFloorIn(env as NodeJS.ProcessEnv) ? "none" : undefined) ?? null;
     // Under this server's AGENTRUN_BOX_ALLOW none, a computer that needs a network is refused at a
     // run's start and its claim (resolve-computer.ts noNetworkRefusal), so it is never ready here, whatever its keys.
     const refusedOpen = (provider: ProviderEntry): boolean => boxAllowOf(env as NodeJS.ProcessEnv) === "none" && needsNetwork(provider.network);

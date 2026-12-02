@@ -84,9 +84,9 @@ test("Browserbase: spec.browser rides its create body as browserSettings", async
 	assert.ok(fake.sessions.has(made.id));
 	value(await a.create(spec({ viewport: { width: 1280, height: 800 } }), newRequest()), "a second create");
 	assert.deepEqual(fake.only("POST", "/v1/sessions")[1].body.browserSettings, { viewport: { width: 1280, height: 800 }, solveCaptchas: false }, "the solver is off unless stealth asks it, as Browserbase's default is on");
-	// A create that asks no browser options sends the body as before.
+	// A create that asks no browser options (a computer that is a browser) still turns the solver off.
 	value(await a.create(spec(), newRequest()), "a plain create");
-	assert.equal(fake.only("POST", "/v1/sessions")[2].body.browserSettings, undefined);
+	assert.deepEqual(fake.only("POST", "/v1/sessions")[2].body.browserSettings, { solveCaptchas: false });
 });
 
 test("behind a gateway (hostEnv) each provider calls it, and Browserbase sends no project: the gateway's key names it", async () => {
@@ -153,6 +153,9 @@ test("Kernel: spec.browser rides its create body; a profile it does not know is 
 	assert.ok(fake.profiles.has("agentrun-p1"), "the profile was made before the browser named it");
 	value(await a.create(spec({ profile: { pointer: "agentrun-p1", save: false } }), newRequest()), "a second create");
 	assert.equal(fake.only("POST", "/profiles").length, 1, "a profile Kernel knows is not made again");
+	// A create that asks no browser options still says no stealth mode, which is Kernel's own proxy and CAPTCHA solver.
+	value(await a.create(spec(), newRequest()), "a plain create");
+	assert.equal(fake.only("POST", "/browsers").at(-1).body.stealth, false);
 });
 
 test("Kernel: profiles are Kernel profiles under a random name, which is the pointer; a pointer is in no error's words", async () => {

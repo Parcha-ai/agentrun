@@ -57,7 +57,7 @@
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
-import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
+import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, NetworkPolicy, NetworkSpec, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
@@ -67,6 +67,7 @@ import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "..
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
+import type { RunNetwork } from "../run-launch.js";
 import type { Claim, Store } from "../store/index.js";
 import { type AgentComputerHold, agentComputerOf, forgetAgentComputer, holdAgentComputer, keepAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
 import { claimCutClient } from "../computer-calls.js";
@@ -104,6 +105,8 @@ export interface ClaimLaunch {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet), not the default. */
   readonly boxAllowSet?: true;
+  /** The run's network as its launch names it (run-launch.ts network): none or open, over boxAllow. Absent: boxAllow. */
+  readonly network?: RunNetwork;
   /** The runner this claim runs in: its name and its process's presence incarnation (runner/presence.ts). A park that
    *  keeps a computer only this runner can reach again (computer-kept.ts pinnedOf) names both on its row, so the claim
    *  rule gives the run back to this runner while it is there. Absent: nothing kept is pinned. */
@@ -116,6 +119,8 @@ export interface ClaimLaunch {
 export interface ComputerRun {
   readonly boxAllow?: readonly string[] | "none";
   readonly boxAllowSet?: true;
+  /** The run's network (run-launch.ts network), over boxAllow for every kind but a browser. */
+  readonly network?: RunNetwork;
   readonly networks?: readonly ("none" | "open" | "allow")[];
   readonly maxLifetimeMs?: number;
 }
@@ -703,7 +708,7 @@ async function providerLaunch(
   const created = await provider.create(spec, { requestId: claimRequestId(claim), ...(signal ? { signal } : {}) });
   if (!created.ok) {
     void ahead?.drop();
-    throw createRefusal(created.error, claim.runId, entry, log);
+    throw createRefusal(created.error, claim.runId, entry, log, [], created.error.code === "refused" ? provider.check(spec) : []);
   }
   const ref = { id: created.value.id, name: created.value.name };
   // What it was made with: its provider's figures where it said them, else what was asked. Metered from here.
@@ -994,13 +999,29 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
 }
 
+/** Whether a computer made with network `made` (as attach reads it back) reaches no more than `wanted`, the network this
+ *  claim's spec makes one with: open holds any; none, only none; a list, none or a list within it, each entry compared
+ *  as the egress proxy reads it (lower case, a name's trailing dot dropped). One whose network could not be read as a
+ *  form (`other`) is within open alone. */
+export function networkWithin(made: NetworkPolicy, wanted: NetworkSpec): boolean {
+  if (wanted === "open" || made === "none") return true;
+  if (wanted === "none" || typeof made === "string" || "other" in made) return false;
+  const entry = (host: string) => host.toLowerCase().replace(/\.$/, "");
+  const allowed = new Set(wanted.allow.map(entry));
+  return made.allow.every((host) => allowed.has(entry(host)));
+}
+
 /** The computer an earlier claim of the run kept at its park (`kept`), attached again through `provider` and connected;
- *  `refused`, the provider's words, when it refuses to attach it; or undefined when its provider no longer has it or it
- *  does not connect (one that does not is deleted). */
-async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: () => Promise<void>): Promise<ProviderComputer | { readonly refused: string } | undefined> {
+ *  `refused`, the provider's words, when it refuses to attach it; `wider`, in words, when it was made reaching more than
+ *  `wanted` (the network this claim's spec makes one with, absent when the spec is refused now): one kept before its
+ *  run's launch or its server's floor closed it (run-launch.ts network), which this claim never takes or connects, and
+ *  its caller deletes; or undefined when its provider no longer has it or it does not connect (one that does not is
+ *  deleted). */
+async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: () => Promise<void>, wanted: NetworkSpec | undefined): Promise<ProviderComputer | { readonly refused: string } | { readonly wider: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   const found = await provider.attach({ id: ref.id }, signal ? { signal } : {});
   if (!found.ok) return found.error.code === "refused" ? { refused: found.error.message } : undefined;
+  if (wanted !== undefined && !networkWithin(found.value.spec.network, wanted)) return { wider: `${ref.name} was made with network ${JSON.stringify(found.value.spec.network)}, more than this claim's ${JSON.stringify(wanted)}` };
   const connected = await provider.connect(ref);
   if (!connected.ok) {
     const released = await provider.release(ref, "delete").catch(() => undefined);
@@ -1103,7 +1124,7 @@ async function ownedStart(
     note(`Attached this agent's computer ${ref.name}, kept from its last run.`);
   } else {
     const created = await provider.create(spec, { ...call, requestId: claimRequestId(claim) });
-    if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.tell.log, context.tell.secrets);
+    if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.tell.log, context.tell.secrets, created.error.code === "refused" ? provider.check(spec) : []);
     ref = { id: created.value.id, name: created.value.name };
     made = true;
     note(record
@@ -1285,14 +1306,22 @@ export async function computerForClaim(
    *  `provider` declares it makes, from the image it prepares (readyImage) or the spec's, under the claim's labels. */
   /** What the run asks of a computer from `provider`: what the launch allows, within what the provider declares it makes
    *  (its networks, its lifetime: computer-deps.ts computerSpecOf). */
-  const runOf = (provider: ComputerProvider): ComputerRun => {
-    const { network: networks, maxLifetimeMs } = provider.capabilities();
-    return {
-      ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }),
-      ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
-      ...(networks ? { networks } : {}),
-      ...(typeof maxLifetimeMs === "number" ? { maxLifetimeMs } : {}),
-    };
+  const runWith = ({ network: networks, maxLifetimeMs }: { readonly network?: ComputerRun["networks"]; readonly maxLifetimeMs?: number }): ComputerRun => ({
+    ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }),
+    ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    ...(launch.network !== undefined ? { network: launch.network } : {}),
+    ...(networks ? { networks } : {}),
+    ...(typeof maxLifetimeMs === "number" ? { maxLifetimeMs } : {}),
+  });
+  const runOf = (provider: ComputerProvider): ComputerRun => runWith(provider.capabilities());
+  /** The network a computer of `kind` from `provider` is made with under this launch (specOf's, the run's network or its
+   *  server's floor on it: computer-deps.ts), read without its image; undefined when this server refuses the spec now. */
+  const specNetwork = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities): NetworkSpec | undefined => {
+    try {
+      return deps.spec(entry, kind, runOf(provider), configuration.image).network;
+    } catch {
+      return undefined;
+    }
   };
   /** Where a computer of `kind` from `provider` made under this launch reaches (ClaimComputer.reach): the spec's network,
    *  read without its image. A spec this server refuses now says nothing. */
@@ -1340,10 +1369,11 @@ export async function computerForClaim(
       }
       const call = deps.signal ? { signal: deps.signal } : {};
       const ahead = await meter?.before(entry.id, figuresOf(spec));
-      const created = await provider.create({ ...spec, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call });
+      const asked = { ...spec, ...(mount ? { mount } : {}) };
+      const created = await provider.create(asked, { requestId: lostRequestId(launch, times), ...call });
       if (!created.ok) {
         void ahead?.drop();
-        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
+        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys), created.error.code === "refused" ? provider.check(asked) : []);
       }
       const ref = { id: created.value.id, name: created.value.name };
       const figures = figuresOf(spec, created.value.resources);
@@ -1468,15 +1498,16 @@ export async function computerForClaim(
   /** The computer this runner's lost claim left (`back`, taken from computer-left.ts), attached and connected again as a
    *  park's kept one is (keptLaunch): metered again from its interval, its mount credential this claim's from here
    *  (inheritMount), started again when lost if a sandbox (lostAware), and kept at a later park. Never said to be new or
-   *  kept: to the run it is the computer it had. Not reached (its provider no longer has it, refuses it, or it does not
-   *  connect): dropped (deleted where it is still there, its interval ended, its credential removed), and the claim goes
-   *  on to make a new one, said replaced as any is. */
+   *  kept: to the run it is the computer it had. Not reached (its provider no longer has it, refuses it, it does not
+   *  connect, or it reaches more than this claim's spec lets one: keptLaunch): dropped (deleted where it is still there,
+   *  its interval ended, its credential removed), and the claim goes on to make a new one, said replaced as any is. */
   const leftBack = async (entry: ProviderEntry, back: Left, { kind, keys, configuration, folder, gpu, signal }: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: ComputerSpec["gpu"]; readonly signal?: AbortSignal }): Promise<(ProviderComputer & { readonly epoch: number }) | undefined> => {
     try {
       const provider = await vendorProvider(entry, keys, configuration);
-      const taken = await keptLaunch(provider, back, signal, () => writes.ended(entry.id, back.id));
-      if (!taken || "refused" in taken) {
-        if (taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${back.name}, left by this runner's lost claim, could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
+      const taken = await keptLaunch(provider, back, signal, () => writes.ended(entry.id, back.id), specNetwork(entry, provider, back.kind, configuration));
+      if (!taken || "refused" in taken || "wider" in taken) {
+        if (taken && "refused" in taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${back.name}, left by this runner's lost claim, could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
+        if (taken && "wider" in taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${taken.wider}: deleted, and the claim goes on on a new one`);
         await back.drop();
         return undefined;
       }
@@ -1502,6 +1533,19 @@ export async function computerForClaim(
     keysOf: providerKeys(kinds, keyOf),
     answers: deps.answers ?? (async () => false),
     ...(deps.daemon ? { daemon: deps.daemon } : {}),
+    // The network a computer of the setting is made with under this launch, as specOf asks the deps' spec for it, within
+    // the network forms its entry declares (which its built providers declare too: the computer package's kinds test), so
+    // the run's folder is picked by it (resolve-computer.ts folderKindOf): under none, a synced folder on a provider whose
+    // Archil mount needs the machine's own network. A spec refused says nothing here; specOf refuses it in its own words.
+    networkOf(entry, kind, configuration) {
+      if (kind === "none") return undefined;
+      try {
+        const network = deps.spec(entry, kind, runWith({ network: entry.network }), configuration.image).network;
+        return network === "none" || network === "open" ? network : typeof network === "object" ? "allow" : undefined;
+      } catch {
+        return undefined;
+      }
+    },
     // The computer an earlier claim kept at the run's park, when it is this setting's (its provider and kind, holding the
     // run's folder the same way) and its time is not over: marked taking on its row first (computer-kept.ts takeKept),
     // then attached and connected again, then the mark taken off (keptTaken), so its end and this claim never both have
@@ -1575,12 +1619,21 @@ export async function computerForClaim(
           return undefined;
         }
         const provider = await vendorProvider(entry, keys, configuration);
-        const taken = await keptLaunch(provider, record, signal, () => writes.ended(entry.id, record.id));
-        if (!taken || "refused" in taken) {
+        const taken = await keptLaunch(provider, record, signal, () => writes.ended(entry.id, record.id), specNetwork(entry, provider, record.kind, configuration));
+        if (!taken || "refused" in taken || "wider" in taken) {
           // The provider's words name host paths and its settings: the runner's log alone hears them.
-          if (taken) {
+          if (taken && "refused" in taken) {
             refused = true;
             (deps.log ?? stderrLog)(`run ${launch.runId}'s kept ${record.kind} ${record.name} could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
+          }
+          // Made reaching more than this claim's network: deleted now, not left running to its time (its row, given back
+          // ending, ends as any does: its mount credential removed then).
+          if (taken && "wider" in taken) {
+            const deleted = await deleteKept(provider, record).then(
+              async (ok) => (ok ? (await writes.ended(entry.id, record.id), "deleted") : "already gone"),
+              (error: unknown) => `its delete failed, so it ends with its row (${error instanceof Error ? error.message : String(error)})`,
+            );
+            (deps.log ?? stderrLog)(`run ${launch.runId}'s kept ${record.kind} ${taken.wider}: ${deleted}, and the claim goes on on a new one`);
           }
           const there = await giveBack();
           heldThere = there === true;

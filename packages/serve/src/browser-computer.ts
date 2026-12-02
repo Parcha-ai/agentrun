@@ -39,6 +39,9 @@ export interface BrowserComputerOptions {
   readonly signIn?: { readonly name: string; readonly pointer: string };
   /** A headless browser where the provider offers one. */
   readonly headless?: boolean;
+  /** `false`: the run is given no vendor stealth (run-launch.ts browserStealth): no session is Verified, whatever custody
+   *  asks, and the provider says it makes none. Absent: stealth where the provider offers it and custody asks it. */
+  readonly stealth?: false;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -108,7 +111,8 @@ async function claimSaver(key: string, tag: string, owner: string, signal: Abort
 
 /** pi-browser's provider over `computer`, a browser computer the claim or the plane opened. */
 export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserComputerOptions = {}): BrowserProvider {
-  const features = computer.features;
+  // A run given no stealth sees a provider that offers none: no session of it is Verified (options.stealth).
+  const features = options.stealth === false ? { ...computer.features, stealth: false } : computer.features;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const held = (id: string) => `${computer.provider}|${id}`;
   const mine = heldBy.get(computer) ?? new Set<string>();

@@ -126,7 +126,7 @@ import { keptRunUsage, purgedRunUsage, servedRunUsage } from "./run-usage.js";
 import { servedRunDiff, servedRunLearning } from "./run-learning-served.js";
 import { agentPointers, cutHanded, handedSecretValues, launchOf, launchValuesOf, RETIRED_MAX, retiredValues, WITHHELD_LEARNING, WITHHELD_MESSAGE } from "./handed-values.js";
 import { runCutValues } from "./run-cut.js";
-import { type HeldRefusal, readLaunchBody } from "./run-launch.js";
+import { type HeldRefusal, readLaunchBody, RUN_NETWORKS } from "./run-launch.js";
 import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelOrigin, serverKeyMissing } from "./run-model-key.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
@@ -1304,6 +1304,17 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
        *  read serves them with `used`. */
       tool_quotas: true,
+      /** POST /agents/{agent_id}/runs and POST /runs take `network` ("none" or "open") and `browser_stealth` (true or
+       *  false) from the operator alone (a server token, outside any workspace): "none" closes every sandbox's, desktop's
+       *  and phone's network, its vendor's too, a browser excepted; "open" opens a sandbox's and a desktop's. Behind a
+       *  backend (API-only, or workspace tokens) a run that names neither runs under none with no browser stealth
+       *  (run-launch.ts network, browserStealth). */
+      per_run_network: true,
+      /** Under a run's computer network none, a Mode 2 sandbox or desktop whose vendor can't hold its machine to Archil
+       *  alone (an Archil mount needs the machine's own network: Agent37, E2B, Modal, by their descriptors' archilNetwork)
+       *  holds the run's folder as a synced folder in place of an Archil mount, its vendor's network closed; one that can
+       *  (Daytona with its Archil relay) mounts Archil through the relay (resolve-computer.ts folderKindOf). */
+      none_synced_folder: true,
       /** GET /caller (caller/1): who opened the request, its kind, key and workspace, read on each request. */
       caller: true,
       /** POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true` (replayonly/1): a read of the answer
@@ -2818,6 +2829,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     // Whether that is the operator's own setting, not the default: a browser is held to an operator's list alone.
     ...(boxAllowSetIn(process.env) ? { boxAllowSet: true as const } : {}),
+    // Behind a backend (API-only, or workspace tokens), a run its launch names no network for runs under none, and no
+    // browser stealth: only the operator's launch opens either (runs-over-store.ts launchNetworkOf).
+    ...(options.apiOnly || (options.workspaceTokens ?? []).length > 0 ? { closedFloor: true as const } : {}),
     modelOf,
     // The run's learning start: the server's learning switch, the agent's seed read now from its learning rows, and
     // the host's secrets as they are shown now to cut the corrections a run is given, a loopback address kept (local): the
@@ -5074,9 +5088,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return keyAtWork(req, `/agents/${agentId}/runs`, () => startCreatedRun(req, agentId));
   }
 
+  /** A run create's `network` and `browser_stealth` are the operator's (run-launch.ts network, browserStealth): taken from
+   *  a request a server token (AGENTRUN_TOKENS) opens outside any workspace alone. Any other caller naming either (a
+   *  workspace's request, a console key's, the owner's session) is refused in words before anything is read or started,
+   *  so no one the operator fronts opens a run's network or its browser's stealth. */
+  function refuseLaunchPolicy(req: IncomingMessage, body: unknown): void {
+    if (!isObject(body)) return;
+    const named = (["network", "browser_stealth"] as const).filter((field) => body[field] !== undefined);
+    // The console's session rides on the server token (page.ts answerPage), so it is told apart: the owner's console,
+    // like a console API key and a workspace's request, is no operator's launch.
+    if (named.length === 0 || (bearerOf(req.headers.authorization) !== undefined && !byOwnerSession(req) && !byConsoleSession(req) && workspaceNow() === undefined)) return;
+    const both = named.length > 1;
+    throw new ApiError("forbidden", `${named.join(" and ")} ${both ? "are" : "is"} this server's operator's to set: only a request a server token (AGENTRUN_TOKENS) opens, outside any workspace, names ${both ? "them" : "it"}. Send the run without ${named.join(" or ")}.`, { details: { reason: "operator_only", fields: [...named] } });
+  }
+
   async function startCreatedRun(req: IncomingMessage, agentId: string) {
     const entry = await needRunnableAgent(agentId);
     const raw = await bodyOf(req);
+    refuseLaunchPolicy(req, raw);
     // A run that asks to learn with its own settings spends its own key inside its own cap, all its learning work with it:
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
     // learning is off it could learn nothing: refused in words, never started given nothing.
@@ -5140,7 +5169,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await bodyOf(req), handedBy(req));
+    const raw = await bodyOf(req);
+    refuseLaunchPolicy(req, raw);
+    const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
     if (isObject(body.definition) && body.definition.cli_learning !== undefined) throw new ApiError("input_invalid", "CLI learning references are registered only through /cli-learning/connections on the source machine.");
     if (isObject(body.definition) && body.definition.native !== undefined) throw new ApiError("input_invalid", "Native references are registered only through /native/connect on the source machine; an inline definition cannot create one.");
     const { external, definition, skills, note, revision: pinned, ...run } = body;
@@ -5277,7 +5308,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas"]);
+    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "network", "browser_stealth"]);
+    if (body.network !== undefined && !(RUN_NETWORKS as readonly unknown[]).includes(body.network)) issues.push({ field: "network", reason: "not_an_option", message: `network is ${RUN_NETWORKS.map((one) => `"${one}"`).join(" or ")}: none closes every computer's network but a browser's, open opens a sandbox's and a desktop's` });
+    if (body.browser_stealth !== undefined && typeof body.browser_stealth !== "boolean") issues.push({ field: "browser_stealth", reason: "wrong_type", message: "browser_stealth is true or false" });
     issues.push(...holdIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });

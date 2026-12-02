@@ -453,6 +453,67 @@ test("Local Chrome at the claim: an operator's list is its allowlist, the defaul
   for (const network of ["open", { allow: ["api.example.com"] }]) assert.deepEqual(provider.check({ ...computerSpecOf({})(local, "browser", asked), network }).filter((one) => one.field === "network"), []);
 });
 
+// A run's network (run-launch.ts network: the operator's launch, or the floor behind a backend) is over box_allow for a
+// sandbox, a desktop and a phone, and never for a browser, which runs on its vendor's network (or Local Chrome's list) as
+// before. None closes the computer, and one that can't run without a network (a cloud phone) is refused in words; open
+// opens it where its provider makes open, and one that makes no open (Orgo's) keeps what box_allow gives it.
+const RUN_NONE_PHONE = "This agent's computer is a Phone harness phone, which needs a network (the vendor's own, or public addresses), and this run is given no computer network: pick a computer that runs with no network, or a browser, in Settings → Computers.";
+
+test("a run's network is over box_allow for a sandbox, a desktop and a phone: none closes each (a phone refused in words), open opens each that makes open; a browser keeps its own", async () => {
+  const daytona = entryOf("daytona"), e2b = entryOf("e2b"), docker = entryOf("docker"), orgo = entryOf("orgo"), local = entryOf("local-chrome");
+  const env = { AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-0123456789ab", AGENTRUN_DOCKER_IMAGE: "example.org/desktop@sha256:" + "a".repeat(64) };
+  const spec = (entry, kind, run) => computerSpecOf(env)(entry, kind, { networks: entry.network, maxLifetimeMs: 3_600_000, ...run }).network;
+  for (const entry of [daytona, e2b, docker]) {
+    for (const kind of entry.kinds.filter((one) => one === "sandbox" || one === "desktop")) {
+      assert.equal(spec(entry, kind, { boxAllow: [...DEFAULT_BOX_ALLOW], network: "none" }), "none", `${entry.id} ${kind}: none over the default list`);
+      assert.equal(spec(entry, kind, { boxAllow: ["example.com"], boxAllowSet: true, network: "none" }), "none", `${entry.id} ${kind}: none over the operator's list`);
+      assert.equal(spec(entry, kind, { boxAllow: "none", network: "open" }), "open", `${entry.id} ${kind}: open over box_allow none`);
+      assert.equal(spec(entry, kind, { boxAllow: [...DEFAULT_BOX_ALLOW], network: "open" }), "open", `${entry.id} ${kind}: open over the default list`);
+    }
+  }
+  assert.equal(spec(orgo, "desktop", { boxAllow: [...DEFAULT_BOX_ALLOW], network: "open" }), "none", "Orgo makes none alone: none, never widened");
+  const phone = await providerFor("phone-harness", { apiKey: "fake-test-key" });
+  const { network: networks, maxLifetimeMs } = phone.capabilities();
+  assert.throws(() => computerSpecOf({})(entryOf("phone-harness"), "phone", { boxAllow: [...DEFAULT_BOX_ALLOW], network: "none", networks, maxLifetimeMs }), { code: "computer_unavailable", message: RUN_NONE_PHONE });
+  assert.equal(computerSpecOf({})(entryOf("phone-harness"), "phone", { network: "open", networks, maxLifetimeMs }).network, "open");
+  // A browser: as its box_allow says, whatever the run's network.
+  for (const network of ["none", "open"]) {
+    assert.equal(spec(local, "browser", { boxAllow: [...DEFAULT_BOX_ALLOW], network }), "open", `Local Chrome under the default list, network ${network}`);
+    assert.deepEqual(spec(local, "browser", { boxAllow: ["api.example.com"], boxAllowSet: true, network }), { allow: ["api.example.com"] }, `Local Chrome under the operator's list, network ${network}`);
+    assert.equal(computerSpecOf({})({ ...local, id: "hosted-browser", network: ["open"] }, "browser", { networks: ["open"], network }).network, "open", `a hosted browser, network ${network}`);
+  }
+});
+
+test("behind a backend (AGENTRUN_API_ONLY on, or workspace tokens) a launch that names no network runs its sandbox and desktop under none at the claim; a server of its own keeps box_allow", () => {
+  const daytona = entryOf("daytona");
+  const asked = { networks: daytona.network, maxLifetimeMs: 3_600_000, boxAllow: [...DEFAULT_BOX_ALLOW] };
+  for (const env of [{ AGENTRUN_API_ONLY: "1" }, { AGENTRUN_API_ONLY: "true" }, { AGENTRUN_WORKSPACE_TOKENS: "tenant" }, { AGENTRUN_API_ONLY: "maybe" }]) {
+    const spec = computerSpecOf({ AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-0123456789ab", ...env });
+    assert.equal(spec(daytona, "sandbox", asked).network, "none", JSON.stringify(env));
+    assert.equal(spec(daytona, "desktop", asked).network, "none", `${JSON.stringify(env)}: desktop`);
+    assert.equal(spec(daytona, "sandbox", { ...asked, network: "open" }).network, "open", `${JSON.stringify(env)}: the operator's open`);
+  }
+  for (const env of [{}, { AGENTRUN_API_ONLY: "0" }, { AGENTRUN_WORKSPACE_TOKENS: " " }]) {
+    assert.deepEqual(computerSpecOf(env)(daytona, "sandbox", asked).network, { allow: [...DEFAULT_BOX_ALLOW] }, `${JSON.stringify(env)}: box_allow, as before`);
+  }
+});
+
+test("the claim reads the run's network from its launch row: none closes a sandbox under the default list, open opens it", async () => {
+  for (const [network, expected] of [["none", "none"], ["open", "open"]]) {
+    const root = scratch();
+    const sealKey = randomBytes(32);
+    const place = { mode: "sandbox", box: "docker" };
+    const store = { ...(await savedKeysStore(sealKey)), runs: { launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t", place, box_allow: [...DEFAULT_BOX_ALLOW], network }, sealed: null, createdAt: 0 }) } };
+    const record = { created: [], released: [], loaded: [] };
+    const load = async (id, options) => (record.loaded.push([id, options]), fakeSandbox(root, record, { network: ["none", "open", "allow"] }));
+    const { computerForClaim, computerDeps } = computerDepsFrom({ env: ENV, store, sealKey, kinds: KINDS, load });
+    const answer = await computerForClaim({ runId: "run-1", epoch: 3, revisionId: "rev-1", place }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey });
+    await firstCall(answer);
+    assert.equal(record.created[0].network, expected, `network ${network}`);
+    await answer.release();
+  }
+});
+
 // The computer's spec by kind (computerSpecOf): box_allow is the computer's egress list, so a sandbox with none (or
 // "none") has no network; a browser, a desktop or a phone whose launch names none reaches what this server allows now
 // (AGENTRUN_BOX_ALLOW, the default list when unset); an explicit list applies to any kind. These specs carry no
@@ -716,7 +777,8 @@ test("on a named data volume the Docker provider's host addresses are the read's
 // server in a container (its host root shows /.dockerenv), its data on a named volume. With the Docker host's addresses
 // found, the run's first tool call makes the claim's default allow-list's Docker computer: the run's folder, the daemon's directory and the
 // egress proxy's code all mount as the volume's subpaths, nothing is bound from this process's paths, and the proxy
-// refuses the host's addresses. With none found, the provider refuses the allow-list in its words, and nothing is made.
+// refuses the host's addresses. With none found, the provider's check() refuses the allow-list, nothing is made, and the
+// run is told so in serve's words: which field and why, and that starting it again gives the same answer.
 test("on compose, the default allow-list's Docker computer is made with every mount the data volume's subpath and the proxy refusing the host's addresses; with none found, it is refused", async () => {
   const VOLUME = "agentrun_agentrun-data";
   const { fakeDocker, valuesOf } = await import("../../computer/test/fake-docker.mjs");
@@ -748,9 +810,15 @@ test("on compose, the default allow-list's Docker computer is made with every mo
     assert.deepEqual(calls().filter((args) => args[0] === "run"), [], "the claim ran nothing: the run's first tool call makes the sandbox");
     const claim = firstCall(claimed).then(() => claimed);
     if (!found) {
-      // The provider's refusal (code refused) reaches the run in serve's sentence; its words, which name the fix, go to
-      // the runner log, and Settings → Computers says the fix before any run (place-offers.ts).
-      await assert.rejects(claim, { code: "computer_unavailable", message: "Docker could not start a sandbox computer: Docker refused the sandbox, or no longer has it. Try again, and a new one starts." });
+      // The provider's refusal (code refused) is its check()'s of this spec, so the run is told the field and why, in
+      // serve's sentence (specRefusedWords), never "Try again": a new start gets the same answer. Settings → Computers
+      // says the same fix before any run (place-offers.ts).
+      await assert.rejects(claim, (error) => {
+        assert.equal(error.code, "computer_unavailable");
+        assert.match(error.message, /^Docker could not start a sandbox computer: its provider won't make a computer of this run's spec \(network: this provider runs in a container \(\/\.dockerenv exists\).*pass them as egress\.hostAddresses, or ask for network none\)\. Starting the run again gives the same answer: change this agent's computer in Settings → Computers$/);
+        assert.doesNotMatch(error.message, /Try again|no longer has it/);
+        return true;
+      });
       assert.deepEqual(calls().filter((args) => args[0] === "run"), [], "nothing is made");
       continue;
     }

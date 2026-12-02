@@ -13,7 +13,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { Hands, ProcessInfo, Processes as KernelProcesses } from "@parcha/agentrun-kernel/kernel";
 import type { Result } from "@parcha/agentrun-computer";
 import type { Processes } from "./attach.js";
-import { type Stat, type Workspace, WorkspaceError } from "./workspace.js";
+import { type ExecNetwork, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
 export type { Hands } from "@parcha/agentrun-kernel/kernel";
 
@@ -88,7 +88,7 @@ export function processesOf(processes: Processes): KernelProcesses {
 /** The run's hands over `workspace`: its files, its shell with `env` for at most `maxExecS` a command, and the
  *  computer's processes when it has one (`processes`, the attached Workspace's); `prelude`, shell text each command runs
  *  after (a bash policy's). */
-export function handsOf(workspace: Workspace, options: { readonly maxExecS: number; readonly env: Readonly<Record<string, string>>; readonly processes?: Processes; /** Shell text run before each command (a bash policy's, bash-read-only.ts policyPrelude). */ readonly prelude?: string; /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */ readonly network?: "deny" }): Hands {
+export function handsOf(workspace: Workspace, options: { readonly maxExecS: number; readonly env: Readonly<Record<string, string>>; readonly processes?: Processes; /** Shell text run before each command (a bash policy's, bash-read-only.ts policyPrelude). */ readonly prelude?: string; /** Each command's network (a bash policy's, or the run's none, on Archil's exec: run-tools.ts). */ readonly network?: ExecNetwork }): Hands {
   return {
     maxExecS: options.maxExecS,
     ...(options.processes ? { processes: processesOf(options.processes) } : {}),

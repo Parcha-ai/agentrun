@@ -88,6 +88,8 @@ test("capabilities come from the host's descriptor (network, mounts, the kind's 
 		maxLifetimeMs: 24 * HOUR,
 		release: ["delete"],
 		mount: ["archil", "sync"],
+		// Under none nothing holds its machine to Archil alone, and none is all it offers.
+		archilNetwork: [],
 		vendorAgentPorts: [7777],
 	});
 	assert.deepEqual(setup().provider.capabilities().groups, LINUX_GROUPS, "linux by default");
@@ -1804,12 +1806,13 @@ test("initFlags gives --public-egress after the network form it goes with, and n
 	assert.deepEqual(initFlags({ deadline: "t", user: "2510:2510", network: "open" }), ["--deadline", "t", "--user", "2510:2510", "--own-network", "--network", "open"], "unset: as before");
 });
 
-test("Archil under open and under none: the root still gets egress and mounts before init starts, and init gets the network form alone under open", async () => {
+test("Archil under open and under none: the root still gets egress and mounts before init starts, init gets the network form alone under open, and under none the vendor holds the machine to the Archil relay alone", async () => {
 	for (const network of ["none", "open"]) {
-		const { provider, fake } = setup(OPEN, { box: { reached: [] } });
+		const { provider, fake } = setup({ ...OPEN, ...HELD }, { facts: HELD_FACTS, box: { reached: [] } });
 		const ref = made(await create(provider, { ...ARCHIL_SPEC, network }));
 		const m = only(fake);
 		assert.equal(m.request.egress, true, `${network}: the root reaches Archil`);
+		assert.deepEqual(m.request.egressOnly, network === "none" ? { cidrs: ["192.0.2.40/32"] } : undefined, `${network}: the machine's own network`);
 		const runs = runsOf(fake, m.id);
 		assert.ok(runs.indexOf("run mount") < runs.indexOf("run serve") && runs.indexOf("run serve") < runs.indexOf("run start"), runs.join(", "));
 		assert.equal(m.init.network, network === "open" ? "open" : "");
@@ -1909,10 +1912,15 @@ test("a listing as the vendor reads it (more machines than carry the labels): li
 const TOKEN = "tok-hosted-archil-0123456789abcdef";
 const MOUNT = { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", folder: "agents/a1/runs/r1/work", token: TOKEN };
 const ARCHIL_SPEC = { image: "agentrun-archil", lifetimeMs: 600_000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "3" }, mount: MOUNT };
+// An Archil computer's root reaches Archil over the machine's own network: under its tools' none, only through the
+// operator's Archil relay, on a vendor that holds a machine to addresses (HostedProvider.check). The cases below are that
+// one unless they say otherwise.
+const HELD = { archilEgress: "192.0.2.40:18100:42050" };
+const HELD_FACTS = { egressLists: ["domains", "cidrs"] };
 const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
 
 test("Archil: install, then preflight, mount with the token on stdin alone, and serve, as root, before init starts; the mount read back; list reports it", async () => {
-	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const { provider, fake } = setup(HELD, { facts: HELD_FACTS, box: { reached: [] } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	const m = only(fake);
 	assert.equal(m.request.egress, true, "egress: the vendor's network is root's, to reach Archil");
@@ -1931,7 +1939,7 @@ test("Archil: install, then preflight, mount with the token on stdin alone, and 
 });
 
 test("Archil: the mount's label records the folder's agent alone, since agentrun.run holds its run; list and attach read the whole folder back", async () => {
-	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const { provider, fake } = setup(HELD, { facts: HELD_FACTS, box: { reached: [] } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	const m = only(fake);
 	assert.equal(m.labels["agentrun.mount"], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1" }));
@@ -1959,7 +1967,7 @@ test("facts.labels.count: the adapter counts the caller's labels with its own as
 	assert.equal(refused.error.message, `labels: ${over[0].message}`);
 	assert.deepEqual(fake.calls, [], "create made no host call");
 	// An Archil mount's label and a GPU's count as create gives them; a count past the bound is the labels' to fix, even on an Archil computer.
-	const archil = setup({}, { facts: { labels: { count: own + 1 + Object.keys(ARCHIL_SPEC.labels).length } } });
+	const archil = setup(HELD, { facts: { ...HELD_FACTS, labels: { count: own + 1 + Object.keys(ARCHIL_SPEC.labels).length } } });
 	assert.deepEqual(archil.provider.check(ARCHIL_SPEC), []);
 	const more = archil.provider.check({ ...ARCHIL_SPEC, labels: { ...ARCHIL_SPEC.labels, a: "1" } });
 	assert.deepEqual(more.map(({ field }) => field), ["labels"]);
@@ -1983,7 +1991,7 @@ test("facts.labels.bytes: the adapter prices the caller's labels with its own at
 	assert.deepEqual(pairs.fake.calls, [], "no host call");
 	// Archil: the mount's own label is priced too, and the mount is the field.
 	const archilOwn = pairBytes(ownLongest(ARCHIL_SPEC.image, { "agentrun.mount": JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1" }) })) + pairBytes(ARCHIL_SPEC.labels);
-	const archil = setup({}, { facts: { labels: { bytes: archilOwn } } });
+	const archil = setup(HELD, { facts: { ...HELD_FACTS, labels: { bytes: archilOwn } } });
 	assert.deepEqual(archil.provider.check(ARCHIL_SPEC), [], "an Archil computer's labels at the bound fit");
 	const long = archil.provider.check({ ...ARCHIL_SPEC, mount: { ...MOUNT, folder: "agents/a12/runs/r1/work" } });
 	assert.deepEqual(long.map(({ field }) => field), ["mount"]);
@@ -2113,7 +2121,7 @@ test("facts.labels.packed at the edge: check() answers a spec the same every tim
 });
 
 test("Archil: a higher epoch fences the create: nothing mounted, init never starts, and the machine is deleted", async () => {
-	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const { provider, fake } = setup(HELD, { facts: HELD_FACTS, box: { reached: [] } });
 	made(await create(provider, { ...ARCHIL_SPEC, labels: { "agentrun.run": "r1", "agentrun.epoch": "5" } }));
 	const fenced = await create(provider, ARCHIL_SPEC);
 	assert.equal(fenced.ok, false);
@@ -2124,7 +2132,7 @@ test("Archil: a higher epoch fences the create: nothing mounted, init never star
 });
 
 test("Archil: a failed root step refuses in words that never hold the token, init never starts, and the machine is deleted", async () => {
-	const { provider, fake } = setup({}, { box: { reached: [] }, archil: { mount: { exitCode: 3, output: `mount failed for ${TOKEN.slice(0, 4)}` } } });
+	const { provider, fake } = setup(HELD, { facts: HELD_FACTS, box: { reached: [] }, archil: { mount: { exitCode: 3, output: `mount failed for ${TOKEN.slice(0, 4)}` } } });
 	const failed = await create(provider, ARCHIL_SPEC);
 	assert.equal(failed.ok, false);
 	noToken(failed, "the refusal");
@@ -2134,7 +2142,7 @@ test("Archil: a failed root step refuses in words that never hold the token, ini
 
 test("Archil: release lets the folder go (the final sync, then checkin as root), then deletes; a failed checkin still deletes, and says so through onNote", async () => {
 	const notes = [];
-	const { provider, fake } = setup({ onNote: (note) => notes.push(note) }, { box: { reached: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
+	const { provider, fake } = setup({ ...HELD, onNote: (note) => notes.push(note) }, { facts: HELD_FACTS, box: { reached: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	assert.equal((await provider.release(ref, "delete")).ok, true);
 	const verbs = fake.rootRuns.map(({ verb }) => verb);
@@ -2146,19 +2154,51 @@ test("Archil: release lets the folder go (the final sync, then checkin as root),
 });
 
 test("Archil: archilEgress (a documentation address here, RFC 5737) goes to the helper's mount as its last word; unset, the mount names no gateway; a malformed one is refused at construction", async () => {
-	const { provider, fake } = setup({ archilEgress: "192.0.2.40:18100:42050" }, { box: { reached: [] } });
+	const { provider, fake } = setup(HELD, { facts: HELD_FACTS, box: { reached: [] } });
 	made(await create(provider, ARCHIL_SPEC));
 	const mount = fake.rootRuns.find(({ verb }) => verb === "mount");
 	assert.equal(mount.argv.at(-1), "egress=192.0.2.40:18100:42050");
 	noToken(mount.argv, "the mount's argv");
-	const plain = setup({}, { box: { reached: [] } });
-	made(await create(plain.provider, ARCHIL_SPEC));
+	// Unset, the machine reaches Archil as its network allows: open, since under none no list holds it.
+	const plain = setup(OPEN, { box: { reached: [] } });
+	made(await create(plain.provider, { ...ARCHIL_SPEC, network: "open" }));
 	assert.ok(!plain.fake.rootRuns.find(({ verb }) => verb === "mount").argv.some((word) => word.startsWith("egress=")));
 	assert.throws(() => setup({ archilEgress: "192.0.2.40:8100:42050" }), /the Archil egress is <IPv4 gateway>:<mount lane>:<data lane>/);
 });
 
+test("Archil under network none is refused in words, at check() and at create before any host call, where no vendor list holds the machine to Archil alone: a vendor with no address list, or one with no Archil relay; under open or a list it is taken", async () => {
+	// Before, the machine was asked for egress for the mount's root steps and nothing held it: its tools' none was init's
+	// alone, and the machine itself reached the internet.
+	const words = (provider, spec) => provider.check(spec).map(({ field, message }) => `${field}: ${message}`);
+	const noList = setup({ ...OPEN, ...HELD });
+	const domainsOnly = setup({ ...OPEN, ...HELD }, { facts: { egressLists: ["domains"] } });
+	const unlisted =
+		"mount: an Archil mount reaches Archil over the machine's own network, and a Fakehost machine's network is open or closed with no address list to hold it to Archil alone, so under network none the machine would still reach the internet: ask for network open, or for no Archil mount";
+	assert.deepEqual(words(noList.provider, ARCHIL_SPEC), [unlisted]);
+	assert.deepEqual(words(domainsOnly.provider, ARCHIL_SPEC), [unlisted], "a list of names alone holds no relay's address");
+	const noRelay = setup(OPEN, { facts: HELD_FACTS });
+	assert.deepEqual(words(noRelay.provider, ARCHIL_SPEC), [
+		"mount: an Archil mount reaches Archil over the machine's own network, which Fakehost holds to listed addresses alone under network none, and Archil's servers are no fixed list: the provider needs an Archil egress relay (archilEgress) to hold it to, and has none; ask for network open, or for no Archil mount",
+	]);
+	for (const [what, { provider, fake }] of Object.entries({ noList, domainsOnly, noRelay })) {
+		const refused = await create(provider, ARCHIL_SPEC);
+		assert.equal(refused.error?.code, "refused", what);
+		assert.match(refused.error.message, /^mount: an Archil mount reaches Archil over the machine's own network/, what);
+		noToken(refused.error, `${what}: the refusal`);
+		assert.deepEqual(fake.calls, [], `${what}: no host call`);
+		// Its tools' proxy holds them under open or a list; the machine has egress for them either way.
+		assert.deepEqual(words(provider, { ...ARCHIL_SPEC, network: "open" }), [], `${what}: open`);
+		assert.deepEqual(words(provider, { ...ARCHIL_SPEC, network: LIST }), [], `${what}: a list`);
+	}
+	// A computer with no Archil mount is no business of this rule.
+	assert.deepEqual(words(noList.provider, SPEC), []);
+	// capabilities() says so: the forms an Archil mount takes, where none is not one.
+	for (const { provider } of [noList, domainsOnly, noRelay]) assert.deepEqual(provider.capabilities().archilNetwork, ["open", "allow"]);
+	assert.equal(setup({ ...OPEN, ...HELD }, { facts: HELD_FACTS }).provider.capabilities().archilNetwork, undefined, "held to the Archil relay: every form");
+});
+
 test("Archil: connect gives a client that syncs after each call that may change the folder", async () => {
-	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const { provider, fake } = setup(HELD, { facts: HELD_FACTS, box: { reached: [] } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	const before = fake.syncs.length;
 	const connected = made(await provider.connect(ref));
@@ -2283,7 +2323,7 @@ test("the pid1 entrypoint, run by sh, never starts a daemon already at the path 
 });
 
 test("pid1 Archil: the entrypoint waits for the gate, which root makes once the folder is mounted", async () => {
-	const { provider, fake } = setup({}, { facts: { daemon: "pid1" }, box: { reached: [] } });
+	const { provider, fake } = setup(HELD, { facts: { ...HELD_FACTS, daemon: "pid1" }, box: { reached: [] } });
 	made(await create(provider, ARCHIL_SPEC));
 	const m = only(fake);
 	assert.ok(m.request.command.includes("--gate"));
@@ -2366,7 +2406,7 @@ test("pid1: a daemon that never answers reads no start log, which a pid1 machine
 // --- a host that takes a spec's user, and a host's runtime ---
 
 test("a host that takes a spec's user: the daemon runs as the one the spec names (a uid alone is its own gid); root, a name and another user for an Archil computer are refused", async () => {
-	const { provider, fake } = setup({}, { facts: USER_FACTS });
+	const { provider, fake } = setup(HELD, { facts: { ...USER_FACTS, ...HELD_FACTS } });
 	const ref = made(await create(provider, { ...SPEC, user: "65534" }));
 	const m = only(fake);
 	assert.equal(m.init.user, "65534:65534", "init's --user");

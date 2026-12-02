@@ -853,11 +853,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   const loopComputer = loopComputerOf(computer.computer, computer.held);
   const heldComputer = heldSpecOf(launch, loopComputer);
   // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
+  // Under the launch's network none, its shell's commands on Archil's exec run with no network (run-tools.ts).
   const bashPolicy = bashPolicyOf(body.toolSettings);
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(launch.network ? { network: launch.network } : {}), ...(computer.replaced ? { replaced: true } : {}) });
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
   // files, for the same reason.
@@ -1546,8 +1547,9 @@ export function buildToolHost(opts: {
   readonly sealKey: Buffer | undefined;
   readonly life: ReturnType<typeof hostLifecycle>;
   readonly redact: HeldRedact;
-  /** The run's launch (its trigger and origin) and its agent's own tool settings, as the email tools read them. */
-  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin">;
+  /** The run's launch (its trigger and origin, as the email tools read them; its browser stealth, as the browser does) and
+   *  its agent's own tool settings. */
+  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "browserStealth">;
   readonly toolSettings?: unknown;
   /** The run's template eval fakes, where the eval's own runner gives them (AdapterSpecDeps.evalFakes). */
   readonly fakes?: EvalFakes;
@@ -1602,6 +1604,8 @@ export function buildToolHost(opts: {
     // The trigger that started the run, and the agent's own settings: an email's run reads its thread alone (email/tools.ts).
     ...(opts.launch?.trigger && opts.launch.inputOrigin?.kind === "trigger" ? { startedBy: { trigger: opts.launch.trigger, source: opts.launch.inputOrigin.source } } : {}),
     ...(opts.toolSettings !== undefined ? { toolSettings: opts.toolSettings } : {}),
+    // The run's launch gives its browser no stealth (run-launch.ts browserStealth): the browser tool asks none and refuses it.
+    ...(opts.launch?.browserStealth === false ? { browserStealth: false as const } : {}),
   };
 }
 

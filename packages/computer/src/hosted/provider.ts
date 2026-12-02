@@ -74,7 +74,7 @@ import { waitUntil } from "../wait.js";
 import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootOf, runToExit, seconds, untilAborted, uploadThroughExec, words } from "./process.js";
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
-import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
+import { dialReachOf, EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
 
 /** The longest each kind of call may take, and the pauses between polls. */
@@ -461,6 +461,8 @@ export class HostedProvider implements ComputerProvider {
 			// A synced folder is derived for this configuration alone (descriptor.ts syncs), whatever the descriptor's list
 			// says: a dial machine takes one too, its /workspace made by the box image's agentrun-dial.
 			mount: [...this.#mounts.mounts.filter((kind) => kind !== "sync"), ...(syncs(descriptor, this.#configuration) ? (["sync"] as const) : [])],
+			// Under none an Archil computer's machine is held to Archil's relay alone, or the mount is refused (#archilReach).
+			...(this.#mounts.mounts.includes("archil") && "problem" in this.#archilReach() ? { archilNetwork: descriptor.network.filter((form) => form !== "none") } : {}),
 			vendorAgentPorts: [...facts.vendorAgentPorts],
 			...(gpu === undefined ? {} : { gpu: structuredClone(gpu) }),
 			...(facts.user === undefined ? {} : { user: [...facts.user] }),
@@ -477,6 +479,12 @@ export class HostedProvider implements ComputerProvider {
 		// An Archil mount's own rules hold only where the provider takes one; elsewhere checkMount's refusal says why alone.
 		const archil = (mount as { kind?: unknown } | undefined)?.kind === "archil" && (capabilities.mount ?? []).includes("archil");
 		refusals.push(...checkMount(mount, capabilities.mount ?? [], this.#mounts.unmounted), ...(archil ? archilRefusals(given as unknown as ComputerSpec) : []));
+		// An Archil computer's root reaches Archil over the machine's own network, whatever its tools' is: under none, only
+		// where the vendor holds the machine to Archil's relay alone (#archilReach), never open for the mount.
+		if (archil && !throughProxy(network)) {
+			const reach = this.#archilReach();
+			if ("problem" in reach) refuse("mount", reach.problem);
+		}
 		// A synced folder reads back under the run's claim epoch, as an Archil mount does: nothing in the computer holds one.
 		if ((mount as { kind?: unknown } | undefined)?.kind === "sync" && (capabilities.mount ?? []).includes("sync")) {
 			const epoch = epochOf(typeof labels === "object" && labels !== null ? (labels as Record<string, string>) : undefined);
@@ -525,6 +533,25 @@ export class HostedProvider implements ComputerProvider {
 		}
 		if (this.host.check) refusals.push(...this.host.check(given as Partial<ComputerSpec>));
 		return refusals;
+	}
+
+	/**
+	 * Where an Archil computer whose tools have no network may reach (MachineRequest.egressOnly): the operator's Archil
+	 * relay (archilEgress) as a /32, which the vendor holds the machine to by address. Archil's own servers are no list
+	 * a vendor holds (its file servers are not named ahead), so without that relay, or on a vendor with no address list
+	 * (facts.egressLists), the machine would be open for its mount alone, and the mount is refused, saying why. A dial
+	 * machine takes no Archil mount (mountsOf), so the relay is all such a machine's root reaches.
+	 */
+	#archilReach(): { cidrs: string[] } | { problem: string } {
+		const label = this.#label;
+		const way = "ask for network open, or for no Archil mount";
+		if (!(this.host.facts.egressLists ?? []).includes("cidrs")) {
+			return { problem: `an Archil mount reaches Archil over the machine's own network, and ${a(label)} machine's network is open or closed with no address list to hold it to Archil alone, so under network none the machine would still reach the internet: ${way}` };
+		}
+		if (this.#archilEgress === undefined) {
+			return { problem: `an Archil mount reaches Archil over the machine's own network, which ${label} holds to listed addresses alone under network none, and Archil's servers are no fixed list: the provider needs an Archil egress relay (archilEgress) to hold it to, and has none; ${way}` };
+		}
+		return { cidrs: [`${this.#archilEgress.gateway}/32`] };
 	}
 
 	/** Whether the host's machines dial this server (facts.connect "dial"): every connection goes over that socket. */
@@ -925,6 +952,10 @@ export class HostedProvider implements ComputerProvider {
 		const run = spec.labels?.[RUN_LABEL];
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
+		// Where its tools have no network, where the machine's root alone reaches (MachineRequest.egressOnly). check()
+		// refused an Archil mount no list holds; this refuses it again, as create's own last word before the vendor.
+		const egressOnly = throughProxy(spec.network) ? undefined : archil ? this.#archilReach() : boot === undefined ? undefined : dialReachOf(boot.value);
+		if (egressOnly !== undefined && "problem" in egressOnly) return this.#fail("refused", `mount: ${egressOnly.problem}`);
 		const request: MachineRequest = {
 			name,
 			image: spec.image,
@@ -934,7 +965,10 @@ export class HostedProvider implements ComputerProvider {
 			// The machine has egress where its tools' network is open or a list, which init's proxy holds to the public
 			// internet (./network.ts), and where an Archil computer's root reaches Archil. Its tools' none is init's own
 			// either way, read back by the probe from inside, as the tool user. A dial machine's root reaches this server.
+			// Where its tools have no network, the machine says where its root alone reaches (egressOnly), so a vendor with a
+			// native list holds the machine itself to it, never open for its dial or its mount alone.
 			egress: archil || throughProxy(spec.network) || boot !== undefined,
+			...(egressOnly === undefined ? {} : { egressOnly }),
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),

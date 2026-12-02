@@ -361,6 +361,10 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 				}
 			} else if (need.startsWith("mount:")) {
 				if (!capabilities.mount?.includes(need.slice("mount:".length) as MountKind)) return `the provider does not declare ${need}`;
+			} else if (need === "archil:none") {
+				if (!capabilities.mount?.includes("archil") || !capabilities.network.includes("none") || !(capabilities.archilNetwork?.includes("none") ?? true)) {
+					return "the provider takes no Archil mount under network none (capabilities().archilNetwork): nothing holds its machine to Archil alone";
+				}
 			} else if (need.startsWith("network:")) {
 				if (!capabilities.network.includes(need.slice("network:".length) as "none")) return `the provider does not declare ${need}`;
 			} else if (need === "lifetime:janitor" && capabilities.lifetime !== "janitor") {

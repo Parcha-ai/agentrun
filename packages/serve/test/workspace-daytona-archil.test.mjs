@@ -112,7 +112,8 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
   const run = async () => {
     const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider } }, claimStore, {
       mode: 2, kinds: REAL_KINDS, sealKey, providers, ...(settings ? { settings } : {}),
-      spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }),
+      // Open: under none Agent37, E2B and Modal take the run's folder synced, not mounted from Archil.
+      spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "open" }),
       workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
     });
     assert.deepEqual(record.created, [], "the claim made no sandbox");

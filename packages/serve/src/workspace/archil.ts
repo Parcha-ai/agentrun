@@ -8,11 +8,13 @@
 // output while the exec runs (archil-exec.ts); the workspace's own calls are rooted at the root, so they never meet it,
 // each exec's files are deleted on every path, and sweep() clears what a killed exec left.
 //
-// An exec asked to run with no network (ExecOptions.network "deny", a bash policy's shell: run-tools.ts) is sent with
-// its egress denied (DENY_EGRESS): the container reaches the two mounted folders and nothing else. Archil refuses a
-// network policy on a plan without one (its Free plan). Then the command runs with the network open, as the owner's
-// plan allows, and its stderr starts with one line saying so and why, Archil's words included. The workspace remembers
-// the refusal, so its later execs are sent without the policy and say the same.
+// An exec asked to run with no network (ExecOptions.network: "deny", a bash policy's shell; "none", the shell of a run
+// whose launch names network none: run-tools.ts) is sent with its egress denied (DENY_EGRESS): the container reaches
+// the two mounted folders and nothing else. Archil refuses a network policy on a plan without one (its Free plan).
+// Then the command runs with the network open, as the owner's plan allows. Under "deny" its stderr starts with one line
+// saying so and why, Archil's words included; under "none" it runs as it did before the run's network was closed,
+// nothing said to the agent. Either way the runner's log says so once (archil_exec_network_unenforced). The workspace
+// remembers the refusal, so its later execs are sent without the policy and say the same.
 //
 // Durability. Archil commits a put, an append or a delete before it answers 200, so each call returns once the API
 // has answered. A write is one put; a create (writeNew) is one conditional put, which never replaces (archil-disk.ts
@@ -795,7 +797,7 @@ class ArchilWorkspace implements Workspace {
           root: this.#root, spill: this.#spill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
           stdin: options.stdin !== undefined, tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
-        const deny = options.network === "deny";
+        const deny = options.network !== undefined;
         let read: ExecResult | undefined;
         if (deny && this.#egressOpen === undefined) {
           try {
@@ -804,14 +806,15 @@ class ArchilWorkspace implements Workspace {
             // Archil's plan takes no network policy: nothing ran, so the command runs again with the network open.
             if (!(error instanceof ArchilEgressRefused)) throw error;
             this.#egressOpen = error.message;
+            this.#tell.log(`run ${this.#tell.runId} archil_exec_network_unenforced: ${options.network}: ${error.message}`);
             // The caller gave up while Archil answered: the command it no longer waits for is not started now.
             if (signal?.aborted) throw abortError(signal);
           }
         }
         read ??= await archilExec(this.#disk, job);
         // Archil answers once the command has ended: each stream once, whole. An error the caller's callback throws is
-        // not the call's.
-        const warning = deny && this.#egressOpen !== undefined ? `agentrun: this command ran with the network open. ${this.#egressOpen}\n` : "";
+        // not the call's. A bash policy's command says it ran open; a run's none, as before it was closed, does not.
+        const warning = options.network === "deny" && this.#egressOpen !== undefined ? `agentrun: this command ran with the network open. ${this.#egressOpen}\n` : "";
         const stderr = Buffer.from(`${warning}${read.stderr}`, "utf8");
         for (const chunk of [{ stream: "stdout", data: read.stdout }, { stream: "stderr", data: stderr }] as const) {
           try { options.onOutput?.(chunk); } catch { /* the caller's callback */ }

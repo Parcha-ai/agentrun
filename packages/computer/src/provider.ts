@@ -193,6 +193,13 @@ export interface ComputerCapabilities {
 	/** The kinds of spec.mount this provider takes: bind (a host folder), archil (a folder of an Archil disk). Absent: none. */
 	mount?: MountKind[];
 	/**
+	 * With mount archil: the network forms a computer with an Archil mount is made under, where they are fewer than
+	 * network's. Under none the machine's own network still reaches Archil, for the mount's root steps, and only a vendor
+	 * list held to the operator's Archil relay keeps it closed beside that: a provider with none leaves none out, and
+	 * check() refuses such a mount under none in words. Absent: every form of network.
+	 */
+	archilNetwork?: NetworkForm[];
+	/**
 	 * Present when the provider keeps computers for agents (spec.owner): release(ref, "detach") stops one with its state
 	 * kept, and attach with a claim brings it back. keepsState: its files survive a detach. resume: true when it comes
 	 * back as it was, its processes running; false when it boots again from its kept disk. Absent: spec.owner and detach

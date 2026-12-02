@@ -8053,6 +8053,8 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
+    network: Literal["none", "open"]
+    browser_stealth: bool
 
 
 class ExternalRef(TypedDict):
@@ -8560,6 +8562,8 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
+    network: Literal["none", "open"]
+    browser_stealth: bool
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -9201,6 +9205,8 @@ class Features(_FeaturesRequired, total=False):
     replay_only: bool
     tool_quotas: bool
     caller_run_id: bool
+    per_run_network: bool
+    none_synced_folder: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
     computers: FeaturesComputers

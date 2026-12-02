@@ -542,6 +542,11 @@ export interface StartDeps {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet). */
   readonly boxAllowSet?: true;
+  /** A server with a backend in front (AGENTRUN_API_ONLY, or workspace tokens): a launch that names no `network` runs
+   *  under "none" and one that names no `browser_stealth` gets none (run-launch.ts network, browserStealth), so only the
+   *  operator's launch opens either. Absent, a server of its own: such a launch keeps box_allow and its browser's policy,
+   *  as before. */
+  readonly closedFloor?: true;
   /** The run's model, pinned at start: resolved exactly as the old per-run process resolved it from the revision and agent
    *  (app.ts's runModels / wireModels over revision.body.model on its harness). The runner reads launch.model alone, so one
    *  resolution happens, here. Required. */
@@ -1083,6 +1088,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
     ...(deps.boxAllow !== undefined ? { boxAllow: deps.boxAllow } : {}),
     ...(deps.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    ...launchNetworkOf(body, deps),
     ...(fileIds.length ? { files: fileIds } : {}),
     ...(learning ? { learning } : {}),
     ...(body.workflow_first === false ? { workflowFirst: false as const } : {}),
@@ -1095,6 +1101,15 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(toolQuotas ? { toolQuotas } : {}),
   };
   return { launch, revision };
+}
+
+/** A launch's network and browser stealth (run-launch.ts network, browserStealth): what the body names (runBodyIssues
+ *  took only none or open, true or false, and the route only from the operator), else this server's floor behind a
+ *  backend (StartDeps.closedFloor): none, and no stealth. A server of its own stamps neither for a body that names neither. */
+export function launchNetworkOf(body: Json, deps: Pick<StartDeps, "closedFloor">): Pick<RunLaunch, "network" | "browserStealth"> {
+  const network = body.network === "none" || body.network === "open" ? body.network : deps.closedFloor ? "none" : undefined;
+  const stealth = typeof body.browser_stealth === "boolean" ? body.browser_stealth : deps.closedFloor ? false : undefined;
+  return { ...(network !== undefined ? { network } : {}), ...(stealth !== undefined ? { browserStealth: stealth } : {}) };
 }
 
 /** For tests and the switch: the issue list an input refusal carries. */

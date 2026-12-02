@@ -655,6 +655,8 @@ export interface components {
     replay_only?: boolean;
     tool_quotas?: boolean;
     caller_run_id?: boolean;
+    per_run_network?: boolean;
+    none_synced_folder?: boolean;
     run_learning?: boolean;
     browser_live?: {
       read_only: boolean;
@@ -1228,6 +1230,8 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
+    network?: "none" | "open";
+    browser_stealth?: boolean;
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1273,6 +1277,8 @@ export interface components {
       ask?: boolean;
       reason?: string;
     }[];
+    network?: "none" | "open";
+    browser_stealth?: boolean;
   };
   RunError: {
     code: components["RunErrorCode"];

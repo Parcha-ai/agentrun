@@ -117,8 +117,9 @@ const mountingComputer = async (_launch, _store, given) => {
  *  run's model route (the stub by default). `fails`: the build is expected to throw, and its error is answered.
  *  `controlFetch`: the claim's fetch to the control fake, given the fake's own (a test that loses an answer wraps it).
  *  `controlOptions`: the control fake's own (its users before the claim, `existing`; a forced answer; a lagging list).
- *  `prepare(dir)`: called with the data directory before the build (a test that breaks a folder the build makes). */
-async function mode2Spec(t, { harness, build, watch = false, use = async () => {}, computer = async () => ({ release: async () => {} }), signal, phase, tools = ["read", "write"], monid, routeOf = stubRoute, fails = false, controlFetch = (fetch) => fetch, controlOptions = {}, prepare = async () => {} }) {
+ *  `prepare(dir)`: called with the data directory before the build (a test that breaks a folder the build makes).
+ *  `launch`: fields the run's launch adds (its network). */
+async function mode2Spec(t, { harness, build, launch: moreLaunch = {}, watch = false, use = async () => {}, computer = async () => ({ release: async () => {} }), signal, phase, tools = ["read", "write"], monid, routeOf = stubRoute, fails = false, controlFetch = (fetch) => fetch, controlOptions = {}, prepare = async () => {} }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-mode2-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -135,7 +136,7 @@ async function mode2Spec(t, { harness, build, watch = false, use = async () => {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: AGENT, name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", ...(harness ? { harness } : {}), tools }, ...(monid ? { monidPin: MONID_PIN } : {}) });
-  const launch = { input: { content: "Do the thing." }, title: "t", place: { mode: "runner" }, ...(harness ? { harness, model: { provider: "openai", modelId: "gpt-5" } } : { model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } }) };
+  const launch = { input: { content: "Do the thing." }, title: "t", place: { mode: "runner" }, ...(harness ? { harness, model: { provider: "openai", modelId: "gpt-5" } } : { model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } }), ...moreLaunch };
   await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: launch });
   // Mode 2: the server's Archil settings, and its account key sealed under the runner's seal key, as the server saves them.
   // No disk token is kept any more (places/computers): the mount credential is minted per run from the account key.
@@ -231,6 +232,19 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     assert.match(back.text, /^\{"status":"COMPLETED","output":\{"results":\[\{"slug":"widgets"/, `the run's read finds it: ${back.text.slice(0, 120)}`);
     assert.deepEqual(outbound, [], "nothing left this machine");
   });
+
+  // The shell's commands of a none run (the hosted low tier's) reach nothing but the run's folder; they still run, offline.
+  for (const [launched, launch, network] of [["network none", { network: "none" }, { egress: { default: "deny" } }], ["network open", { network: "open" }, undefined], ["no network (a server of its own)", {}, undefined]]) {
+    test(`${name} in Mode 2 with no computer, launched with ${launched}: each bash command runs on Archil's exec ${network ? "with its egress denied" : "with Archil's default network"}, and runs`, async (t) => {
+      const { spec, disk } = await mode2Spec(t, { harness, build, tools: ["read", "write", "bash"], launch });
+      const bash = spec.session.tools.find((one) => one.name === "bash");
+      assert.ok(bash, `bash is the run's tool: ${spec.session.tools.map((one) => one.name)}`);
+      const ran = await bash.call({ command: "printf offline > ran.txt" }, { callId: "c-bash", signal: new AbortController().signal });
+      assert.notEqual(ran.isError, true, ran.text);
+      assert.equal(Buffer.from(disk.files.get(`${KEY}/ran.txt`) ?? "").toString("utf8"), "offline", "the command ran");
+      assert.deepEqual(disk.calls.filter((call) => call.op === "exec" && call.command.includes("printf offline")).map((call) => call.network), [network]);
+    });
+  }
 
   test(`${name} in Mode 2 with no computer: the run's mount credential is never minted, so Archil's control plane hears only the claim's read of its disk, from its build to its end`, async (t) => {
     const { spec, control, outbound } = await mode2Spec(t, { harness, build, use: async (built) => void (await built.gate(reflectWrite)) });

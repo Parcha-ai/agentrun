@@ -302,8 +302,9 @@ test("archil: a plan that takes no network policy (403 network_plan_required) ru
   assert.equal(text(ran.stdout), "ran\n", "the command ran, once");
   const [warning, ...rest] = ran.stderr.split("\n");
   assert.equal(warning, "agentrun: this command ran with the network open. Archil refused the exec's network policy (403 network_plan_required): the Archil account's plan takes none.");
-  assert.equal(lines.length, 1, "Archil's own words on one runner log line");
+  assert.equal(lines.length, 2, "Archil's own words on one runner log line, and one saying the deny went unenforced");
   assert.match(lines[0], /^run run-1 exec: quota: .*network policies need the Developer plan$/);
+  assert.equal(lines[1], "run run-1 archil_exec_network_unenforced: deny: Archil refused the exec's network policy (403 network_plan_required): the Archil account's plan takes none.");
   assert.deepEqual(rest, ["own", ""], "the program's own stderr after the one line");
   assert.deepEqual(seen.find(([stream]) => stream === "stderr")?.[1], ran.stderr, "the stream a caller reads carries the line too");
   assert.deepEqual(execNetworks(disk), [DENY, undefined], "refused with the policy (nothing ran), then run without it");
@@ -354,6 +355,44 @@ test("archil: a run's shell under a bash policy runs each command with no networ
   };
   assert.deepEqual(await shellNetworks("read-only"), [DENY, DENY, undefined], "the shell's two paths (the kernel's hands, pi's bash) deny egress; the server's own exec does not");
   assert.deepEqual(await shellNetworks(undefined), [undefined, undefined, undefined], "no policy: no network field at all");
+});
+
+test("archil: a run launched with network none runs each of its shell's commands with no network, a bash policy or not; an open run's, or one naming none, with Archil's default; the server's own execs keep theirs", async () => {
+  const shellNetworks = async (network, bashPolicy) => {
+    const disk = new FakeArchilDisk();
+    const workspace = archilWorkspace(disk, ROOT);
+    const run = await runHands(workspace, undefined, { mode: 2, context: BACKGROUND_CONTEXT, ...(network === undefined ? {} : { network }), ...(bashPolicy === undefined ? {} : { bashPolicy }) });
+    assert.equal((await run.hands.exec("true", { timeoutS: 10 })).exitCode, 0, "the command ran");
+    await run.executors.bash({ command: "true" }, {});
+    await workspace.exec(["true"], { env: ENV, timeoutMs: 10_000 });
+    return execNetworks(disk);
+  };
+  assert.deepEqual(await shellNetworks("none"), [DENY, DENY, undefined], "none: the shell's two paths deny egress; the server's own exec does not");
+  assert.deepEqual(await shellNetworks("none", "read-only"), [DENY, DENY, undefined], "none under a bash policy: the same");
+  assert.deepEqual(await shellNetworks("open"), [undefined, undefined, undefined], "open: no network field at all");
+  assert.deepEqual(await shellNetworks(undefined), [undefined, undefined, undefined], "none named: no network field at all");
+  assert.deepEqual(await shellNetworks("open", "read-only"), [DENY, DENY, undefined], "open under a bash policy: the policy's deny");
+});
+
+test("archil: a none run's command on a plan that takes no network policy runs with the network open as before, nothing said to the agent, and the runner's log says once that its network went unenforced", async () => {
+  const disk = new FakeArchilDisk();
+  disk.refuseNetwork = PLAN_REFUSAL;
+  const lines = [];
+  const workspace = archilWorkspace(disk, ROOT, { tell: { runId: "run-1", log: (line) => lines.push(line) } });
+  const ran = await workspace.exec(["sh", "-c", "echo ran; echo own >&2"], { env: ENV, timeoutMs: 10_000, network: "none" });
+  assert.equal(text(ran.stdout), "ran\n", "the command ran, once");
+  assert.equal(ran.stderr, "own\n", "the program's own stderr alone: no line for the agent");
+  assert.deepEqual(execNetworks(disk), [DENY, undefined], "refused with the policy (nothing ran), then run without it");
+  const unenforced = lines.filter((line) => line.includes("archil_exec_network_unenforced"));
+  assert.deepEqual(unenforced, ["run run-1 archil_exec_network_unenforced: none: Archil refused the exec's network policy (403 network_plan_required): the Archil account's plan takes none."]);
+  // Remembered: the next is sent without the policy, says nothing, and logs nothing more.
+  const again = await workspace.exec(["true"], { env: ENV, timeoutMs: 10_000, network: "none" });
+  assert.equal(again.stderr, "");
+  assert.deepEqual(execNetworks(disk), [DENY, undefined, undefined]);
+  assert.equal(lines.filter((line) => line.includes("archil_exec_network_unenforced")).length, 1, "logged once");
+  // A bash policy's command on the same workspace still says it ran open.
+  const policy = await workspace.exec(["true"], { env: ENV, timeoutMs: 10_000, network: "deny" });
+  assert.match(policy.stderr, /^agentrun: this command ran with the network open\./);
 });
 
 test("a Workspace that cannot deny a command's network refuses the exec and runs nothing", async () => {

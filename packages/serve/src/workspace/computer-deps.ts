@@ -26,7 +26,7 @@ import { type HostRead, unionOf } from "../docker-host-addresses.js";
 import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
-import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
+import { boxAllowOf, boxAllowSetIn, closedFloorIn } from "../box-settings.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV } from "../start-switches.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
@@ -37,7 +37,7 @@ import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefu
 import { storeLedger } from "./computer-ledger.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
-import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
+import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, runNetworkRefusal, vendorNetworkOnly } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
 
@@ -208,6 +208,9 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
   // This server's allow setting, as a launch is stamped with it (box-settings.ts boxAllowOf; its start checks the setting).
   const current = (): readonly string[] | "none" => boxAllowOf(env as NodeJS.ProcessEnv);
   const currentSet = (): boolean => boxAllowSetIn(env as NodeJS.ProcessEnv);
+  // Behind a backend, a launch that names no network (one from before launches carried it, or a run no start stamped)
+  // runs under none at its claim too: only the operator's launch opens a computer's network there.
+  const floor = closedFloorIn(env as NodeJS.ProcessEnv);
   const imageOf = (entry: ProviderEntry, kind: ComputerKindOf): string | undefined => {
     // A computer on this machine's container engine (Docker's): the owner's AGENTRUN_DOCKER_IMAGE, else for a sandbox
     // the package's own recipe, which its prepareImage() builds; a desktop needs an image with an X server.
@@ -232,7 +235,7 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
       ...(image === undefined ? {} : { image }),
       // The leak bound, within the longest the provider makes (E2B's is an hour): a longer one it refuses at create.
       lifetimeMs: Math.min(COMPUTER_LIFETIME_MS, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
-      network: networkOf(entry, kind, run, current, currentSet),
+      network: networkOf(entry, kind, run.network === undefined && floor ? { ...run, network: "none" } : run, current, currentSet),
       // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf); a vendor's sizes itself.
       ...(entry.local ? limits : {}),
     };
@@ -255,6 +258,15 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
  *  default list, which is a sandbox's package-install list and no browsing policy. A desktop, whose browser is one, is
  *  "open" under the default list too, where its provider makes "open" (Docker's, Agent37's, E2B's, Modal's, Daytona's). */
 function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun, current: () => readonly string[] | "none", currentSet: () => boolean): ComputerSpec["network"] {
+  // The run's network as its operator launched it, or this server's floor behind a backend (run-launch.ts network), over
+  // box_allow for every kind but a browser, which runs on its vendor's network (or Local Chrome's list) as below whatever
+  // it says. None: "none", and a computer whose provider makes no none (a cloud phone) is refused in its words, never
+  // given a network. Open: "open" where the provider makes it; one that makes no open takes what box_allow gives below.
+  if (run.network === "none" && kind !== "browser") {
+    if (needsNetwork(run.networks)) throw refused(runNetworkRefusal(entry.label, kind));
+    return "none";
+  }
+  if (run.network === "open" && kind !== "browser" && (run.networks === undefined || run.networks.includes("open"))) return "open";
   const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
   const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
   if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
@@ -348,17 +360,18 @@ export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | 
   return `${SERVER_NOTE_LABEL}this ${kind} reaches only these hosts on the internet, on ports 80 and 443: ${reach.allow.join(", ")}. Anything else from it is refused. ${after}`;
 };
 
-/** The claim's computer as the runner's specs call it: what the run's launch lets the computer reach (its box_allow),
- *  read from the launch row when the store has one and the claim does not say, then computerForClaim. */
+/** The claim's computer as the runner's specs call it: what the run's launch lets the computer reach (its box_allow and
+ *  its network), read from the launch row when the store has one and the claim does not say, then computerForClaim. */
 export const claimComputer = async (
   launch: ClaimLaunch,
   store: Parameters<typeof computerForClaim>[1] & { readonly runs?: Pick<Store["runs"], "launch"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> => {
-  if (launch.boxAllow !== undefined || !store.runs) return computerForClaim(launch, store, deps);
+  if ((launch.boxAllow !== undefined && launch.network !== undefined) || !store.runs) return computerForClaim(launch, store, deps);
   const body = readLaunchBody((await store.runs.launch(launch.runId)).body);
-  const boxAllow = body?.boxAllow;
-  return computerForClaim(boxAllow === undefined ? launch : { ...launch, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
+  const boxAllow = launch.boxAllow === undefined ? body?.boxAllow : undefined;
+  const network = launch.network ?? body?.network;
+  return computerForClaim({ ...launch, ...(boxAllow !== undefined ? { boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) } : {}), ...(network !== undefined ? { network } : {}) }, store, deps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer

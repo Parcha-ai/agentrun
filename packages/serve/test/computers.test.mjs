@@ -168,6 +168,18 @@ test("Mode 2: Docker's sandbox can't mount the owner's disk; Daytona's holds a s
   assert.equal(kindOf(view, "phone").offered, true);
 });
 
+test("Mode 2 behind a backend (workspace tokens or API-only), where a run that names no network runs under none: Agent37, E2B and Modal say their runs hold a synced folder, and a server of its own says Archil", async (t) => {
+  const keys = { MODAL_TOKEN_ID: "good-id", MODAL_TOKEN_SECRET: "good-secret", E2B_API_KEY: "fake-test-key", AGENT37_API_KEY: "not-a-secret" };
+  const folders = async (env) => {
+    const view = await (await setup(t, { mode: "disk", env: { ...keys, ...env } })).routes.view();
+    return Object.fromEntries([["modal", "sandbox"], ["e2b", "sandbox"], ["e2b", "desktop"], ["agent37", "sandbox"], ["agent37", "desktop"]].map(([id, kind]) => [`${id} ${kind}`, providerOf(view, kind, id).folder]));
+  };
+  const all = (folder) => ({ "modal sandbox": folder, "e2b sandbox": folder, "e2b desktop": folder, "agent37 sandbox": folder, "agent37 desktop": folder });
+  assert.deepEqual(await folders({}), all("archil"), "a server of its own: Archil, as before");
+  assert.deepEqual(await folders({ AGENTRUN_WORKSPACE_TOKENS: "w1:fake-test-workspace-token" }), all("sync"));
+  assert.deepEqual(await folders({ AGENTRUN_API_ONLY: "1" }), all("sync"));
+});
+
 test("Mode 1: an E2B or Agent37 desktop mounts nothing, so it is never refused for Archil's image; E2B's key is all it needs", async (t) => {
   const { routes } = await setup(t, { env: { E2B_API_KEY: "fake-test-key", AGENT37_API_KEY: "not-a-secret" } });
   const view = await routes.view();

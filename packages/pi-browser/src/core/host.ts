@@ -34,6 +34,10 @@ export type BrowserPolicy = {
   navigation?: { allow?: string[]; block?: string[] };
   /** A request judged irreversible (or not judged) is sent, refused or put to the host. Absent: no observer. */
   actions?: "allow" | "deny" | "ask";
+  /** `false`: the host gives this run none of a vendor's stealth (a Verified browser, a proxy, CAPTCHA solving), whatever
+   *  `verified`, `proxies` and `captcha` say, and a relaunch asking for Verified or a place is refused in words. Absent:
+   *  the policy's own fields, as before. */
+  stealth?: false;
 };
 
 export type SessionSpec = {

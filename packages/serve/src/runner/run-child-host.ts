@@ -95,7 +95,8 @@ import { exposeSaveSlots } from "./save-slots.js";
 import { type RunBigWrites, runBigWrites } from "./big-writes.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
-import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
+import { launchOnItsDisk, launchUnderFloor, readLaunchBody, type RunLaunch } from "../run-launch.js";
+import { closedFloorIn } from "../box-settings.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, Store } from "../store/store.js";
 import type { MonidPinBody } from "../store/index.js";
@@ -853,7 +854,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           checkpoint = runProjectCheckpoint({ store, agentId: run.agentId, claim, launch, computer: projectComputer, ioHeld: true,
             tools: { get workspace() { if (!tools) throw new ClaimRefused("Project settlement has not opened its workspace."); return tools.workspace; },
               settleProject: async (options) => {
-                tools = await runTools(projectWorkspace!, projectComputer!.computer, { mode: projectMode, noExec: projectNoExec, context: BACKGROUND_CONTEXT });
+                tools = await runTools(projectWorkspace!, projectComputer!.computer, { mode: projectMode, noExec: projectNoExec, context: BACKGROUND_CONTEXT, ...(launch.network ? { network: launch.network } : {}) });
                 return tools.settleProject(options);
               } },
             // The settle's sweep asks projectOwns once the project's processes are ended, as the end's does (below).
@@ -1490,9 +1491,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       return (started ??= (async (): Promise<LoopEnd> => {
         const runRow = await deps.store.runs.get(claim.runId);
         if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
-        // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
+        // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk), and
+        // under the runner's closed floor (launchUnderFloor), as the run's own process reads it (harness-loops.ts).
         const read = readLaunchBody((await deps.store.runs.launch(claim.runId)).body);
-        const launch = read && launchOnItsDisk(read);
+        const launch = read && launchUnderFloor(launchOnItsDisk(read), closedFloorIn(deps.env));
         if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
         const revisionRow = await deps.store.agents.revision(runRow.revisionId);
         if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);

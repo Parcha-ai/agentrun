@@ -123,13 +123,13 @@ test("create posts the labels as metadata, Groundbox's timer at the backstop, a 
 	const backstopAt = new Date(Date.now() + 3_600_000).toISOString();
 	assert.deepEqual(await host.create(request({ backstopAt }), CTX), { id: ID });
 	assert.deepEqual([calls[0].method, calls[0].path], ["POST", "/v1/sandboxes"]);
-	assert.deepEqual(calls[0].body, { timeout_minutes: 60, metadata: LABELS });
+	assert.deepEqual(calls[0].body, { timeout_minutes: 60, metadata: LABELS, deny_hosts: ["0.0.0.0/0"] });
 	assert.equal(calls[0].headers.Authorization, `Bearer ${KEY}`);
 	assert.equal(calls[0].headers["Idempotency-Key"], `agentrun-${NAME}-${backstopAt}`);
 	// A template, a size and the provider's disk: memory in the whole GB Groundbox takes.
 	const sized = hostOf(() => [200, sandbox()], undefined, { diskGb: 40 });
 	await sized.host.create(request({ image: "python-ml:3", cpus: 4, memoryMb: 8192, backstopAt }), CTX);
-	assert.deepEqual(sized.calls[0].body, { template: "python-ml:3", cpus: 4, memory_gb: 8, disk_gb: 40, timeout_minutes: 60, metadata: LABELS });
+	assert.deepEqual(sized.calls[0].body, { template: "python-ml:3", cpus: 4, memory_gb: 8, disk_gb: 40, timeout_minutes: 60, metadata: LABELS, deny_hosts: ["0.0.0.0/0"] });
 	// A second create of the same computer is another request: its backstop, and so its key, differ.
 	await sized.host.create(request({ backstopAt: new Date(Date.parse(backstopAt) + 1).toISOString() }), CTX);
 	assert.notEqual(sized.calls[1].headers["Idempotency-Key"], sized.calls[0].headers["Idempotency-Key"]);
@@ -138,8 +138,18 @@ test("create posts the labels as metadata, Groundbox's timer at the backstop, a 
 	for (const image of ["ghcr.io/parcha-ai/agentrun-box:87f44537b8b7", "ubuntu:24.04", "python@sha256:abc"]) await imaged.host.create(request({ image, backstopAt }), CTX);
 	assert.deepEqual(
 		imaged.calls.map((call) => call.body),
-		["ghcr.io/parcha-ai/agentrun-box:87f44537b8b7", "ubuntu:24.04", "python@sha256:abc"].map((image) => ({ image, timeout_minutes: 60, metadata: LABELS })),
+		["ghcr.io/parcha-ai/agentrun-box:87f44537b8b7", "ubuntu:24.04", "python@sha256:abc"].map((image) => ({ image, timeout_minutes: 60, metadata: LABELS, deny_hosts: ["0.0.0.0/0"] })),
 	);
+});
+
+test("create denies a machine without the vendor's egress every IPv4 host, and one with it (open, a list, an Archil root) none", async () => {
+	const closed = hostOf(() => [200, sandbox()]);
+	await closed.host.create(request({ egress: false }), CTX);
+	assert.deepEqual(closed.calls[0].body.deny_hosts, ["0.0.0.0/0"]);
+	const open = hostOf(() => [200, sandbox()]);
+	await open.host.create(request({ egress: true }), CTX);
+	assert.equal("deny_hosts" in open.calls[0].body, false);
+	assert.equal("allow_hosts" in open.calls[0].body, false);
 });
 
 test("create is sent again on no answer under the same Idempotency-Key and body, so Groundbox starts one sandbox", async () => {

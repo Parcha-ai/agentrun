@@ -460,15 +460,16 @@ export class BrowserbaseProvider implements ComputerProvider, BrowserComputerPro
 		// The request's label, which a retry and a converge find it by, and this POST's own, which its recovery finds it by.
 		const attempt = { [ATTEMPT_LABEL]: newAttempt() };
 		const written = { [CREATE_LABEL]: request, ...attempt, ...spec.labels };
-		// Browserbase solves CAPTCHAs unless told not to: a browser's options say so either way, the solver only with stealth.
+		// Browserbase solves CAPTCHAs unless told not to (https://docs.browserbase.com/platform/identity/captcha-solving), so
+		// every create says so, options or none: the solver only with stealth, which the caller asks for alone.
 		const browserSettings = {
 			...(browser?.viewport ? { viewport: { width: browser.viewport.width, height: browser.viewport.height } } : {}),
-			...(browser !== undefined ? { solveCaptchas: browser.stealth === true } : {}),
+			solveCaptchas: browser?.stealth === true,
 			...(browser?.stealth ? { verified: true } : {}),
 			...(browser?.profile ? { context: { id: browser.profile.pointer, persist: browser.profile.save } } : {}),
 		};
 		const body = {
-			...(Object.keys(browserSettings).length > 0 ? { browserSettings } : {}),
+			browserSettings,
 			timeout: Math.ceil(runLifetimeMs(spec) / 1000),
 			keepAlive: true,
 			userMetadata: toMetadata(written),

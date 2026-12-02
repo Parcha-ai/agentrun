@@ -87,6 +87,8 @@ function fakeProvider(root, record, groups, machine = "linux") {
 }
 
 const SPEC = () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" });
+/** SPEC under open, for a Mode 2 Archil mount: under none Agent37, E2B and Modal take the run's folder synced, not mounted from Archil (computer-none-synced-folder.test.mjs). */
+const SPEC_OPEN = () => ({ ...SPEC(), network: "open" });
 
 /** A stand-in for openComputerView (computer-live.ts), in its exact type: records each open and each close,
  *  and answers `refusal` when given. Test fixture only. */
@@ -110,14 +112,14 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, createRefused, lazy = false, startNow = false } = {}) {
   const root = scratch();
   const store = memoryStore();
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
   const made = [];
-  const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}) })]));
+  const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}), ...(createRefused ? { check: () => createRefused.checked, create: async (asked) => (record.created.push(asked), { ok: false, error: createRefused.error }) } : {}) })]));
   record.revoked = 0;
   const revokeMount = async () => void (record.revoked += 1);
   const workspace = localWorkspace(root);
@@ -205,7 +207,7 @@ test("an Agent37 desktop starts from the template its prepareImage() answers, wh
 });
 
 test("a Mode 2 Modal sandbox starts from the image its prepareImage() answers (the box image), with the run's folder mounted", async () => {
-  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const spec = () => ({ lifetimeMs: 60_000, network: "open" });
   const { record, run } = await claim({ kind: "sandbox", provider: "modal" }, { mode: 2, keys: { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }, spec });
   const answer = await run();
   assert.equal(answer.computer.kind, "sandbox");
@@ -215,7 +217,7 @@ test("a Mode 2 Modal sandbox starts from the image its prepareImage() answers (t
 });
 
 test("a Mode 2 E2B sandbox and desktop start from the template its prepareImage() answers (the box template), each with the run's folder mounted", async () => {
-  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const spec = () => ({ lifetimeMs: 60_000, network: "open" });
   for (const [kind, groups] of [["sandbox", ["exec", "files", "processes"]], ["desktop", ["exec", "files", "processes", "screen", "input.pointer", "input.keys"]]]) {
     const { record, run } = await claim({ kind, provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, groups, spec });
     const answer = await run();
@@ -557,7 +559,7 @@ test("a run of an agent in a workspace never takes a paired computer: its claim 
 
 test("a Mode 2 computer that mounts the run's folder says the run folder is kept; Mode 1 never claims it", async () => {
   const said = [];
-  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const spec = () => ({ lifetimeMs: 60_000, network: "open" });
   const { record, run } = await claim({ kind: "desktop", provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, groups: DESKTOP, spec, existing: [OLDER], onConnected: (one) => void said.push(one) });
   const answer = await run();
   assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted");
@@ -589,6 +591,25 @@ async function refusal(setting, options) {
   assert.deepEqual(record.created, [], "nothing made");
   return error.message;
 }
+
+test("a create its provider refused for what its check() refuses of the same spec is said in serve's own words, as a choice to change, never as a machine to try again; a refusal check() does not make keeps the provider's class", async () => {
+  // A computer this run's spec can't be (an Archil mount under network none where nothing holds the machine to Archil
+  // alone): starting again gives the same answer, so "try again, and a new one starts" would send the person in a loop.
+  const checked = [{ field: "mount", message: "an Archil mount reaches Archil over the machine's own network, so under network none the machine would still reach the internet" }];
+  const refusedFor = async (checks) => {
+    const { record, run } = await claim({ kind: "sandbox", provider: "docker" }, { createRefused: { checked: checks, error: { code: "refused", message: checks.map(({ field, message }) => `${field}: ${message}`).join("; ") || "the vendor refused it" } } });
+    const error = await run().then(() => undefined, (thrown) => thrown);
+    assert.ok(error, "refused");
+    assert.equal(record.created.length, 1, "the create was asked once");
+    return error;
+  };
+  const spec = await refusedFor(checked);
+  assert.equal(spec.code, "computer_unavailable");
+  assert.equal(spec.message, `Docker could not start a sandbox computer: its provider won't make a computer of this run's spec (mount: ${checked[0].message}). Starting the run again gives the same answer: change this agent's computer in Settings → Computers`);
+  assert.doesNotMatch(spec.message, /no longer has it|Try again/);
+  const machine = await refusedFor([]);
+  assert.equal(machine.message, "Docker could not start a sandbox computer: Docker refused the sandbox, or no longer has it. Try again, and a new one starts.");
+});
 
 test("a provider whose descriptor says it prepares its image and that has no prepareImage() breaks the contract: refused in words, nothing made", async () => {
   assert.match(await refusal({ kind: "sandbox", provider: "docker" }, { unprepared: true }), /Docker's descriptor says it prepares its image, but its provider has no prepareImage\(\)/);
@@ -633,7 +654,7 @@ test("a desktop whose setting names an image is made with that configuration's o
 test("a sandbox's GPUs go into the spec its provider makes the computer with; GPUs its provider does not give are refused before anything is made", async () => {
   // A GPU computer that takes the Archil mount (Modal's, once its FUSE mount is proven there), in Mode 2.
   const MODAL_KEYS = { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" };
-  const { record, run } = await claim({ kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 1 } }, { mode: 2, keys: MODAL_KEYS, kinds: GPU_ARCHIL_KINDS });
+  const { record, run } = await claim({ kind: "sandbox", provider: "modal", gpu: { type: "H100", count: 1 } }, { mode: 2, keys: MODAL_KEYS, kinds: GPU_ARCHIL_KINDS, spec: SPEC_OPEN });
   const answer = await run();
   assert.deepEqual(record.created[0].gpu, { type: "H100", count: 1 });
   assert.equal(record.created[0].mount?.kind !== undefined, true, "with the run's folder mounted beside them");

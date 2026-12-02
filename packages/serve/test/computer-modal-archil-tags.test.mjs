@@ -63,7 +63,8 @@ test("a Modal sandbox with the run's Archil folder, for the longest agent id, is
   // The recorder refuses the create, as Modal refuses one, so the run's first tool call gets no computer: what was asked
   // is the point. The run reads serve's words; the recorder's are on the runner log line.
   const lines = [];
-  const answer = await computerForClaim({ runId: RUN, epoch: 1, computer: { kind: "sandbox", provider: "modal" } }, store, {
+  // Open: under none Modal takes no Archil mount, since nothing holds the sandbox to Archil alone (archilNetwork).
+  const answer = await computerForClaim({ runId: RUN, epoch: 1, network: "open", computer: { kind: "sandbox", provider: "modal" } }, store, {
     mode: 2, kinds: KINDS, sealKey,
     providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
     spec: computerSpecOf({}),

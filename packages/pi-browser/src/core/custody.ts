@@ -204,10 +204,12 @@ export function sessionSpec(config: BrowserConfig, tag: string, overrides: Overr
   if (policy.profile && !PROFILE_NAME.test(policy.profile.name)) throw refusedError("browser profile: a profile name is 1 to 64 characters of letters, digits, dot, underscore and dash, starting with a letter or digit. No session was started.");
   if (policy.profile && policy.contextId) throw refusedError("browser profile: a saved profile and a context id are two ways to ask for the same saved state; set one. No session was started.");
   const geolocation = overrides.geolocation === undefined ? policy.geolocation : overrides.geolocation;
+  // A run the host gives no stealth (policy.stealth false) asks for none of it, whatever else the policy or a relaunch says.
+  const stealth = policy.stealth !== false;
   return {
     tag, maxLifetimeS: policy.sessionTimeoutS, idleTimeoutS: policy.idleReleaseS,
-    proxies: !policy.proxies ? false : geolocation ? { geolocation } : true,
-    verified: policy.verified || overrides.verified === true, captcha: policy.captcha,
+    proxies: !stealth || !policy.proxies ? false : geolocation ? { geolocation } : true,
+    verified: stealth && (policy.verified || overrides.verified === true), captcha: stealth && policy.captcha,
     ...(policy.region ? { region: policy.region } : {}),
     viewport: { ...VIEWPORT },
     ...(policy.contextId ? { contextId: policy.contextId } : {}),
@@ -240,8 +242,12 @@ export function profileRefusal(spec: SessionSpec, caps: ProviderCaps): BrowserFa
 export const FIXED_SESSION_RELAUNCH: BrowserFailure = Object.freeze(browserFailure("refused", "browser_relaunch: this task's browser is the one session its host assigned it, and there is no other to relaunch onto. Nothing was relaunched and your session is unchanged; keep using it."));
 
 /** With proxies off a geolocation is refused up front: the session would browse from the provider's default place,
- *  silently. */
+ *  silently. On a run the host gives no stealth (policy.stealth false), Verified and a place are refused alike: the
+ *  session would start without them, silently. */
 export function relaunchRefusal(policy: BrowserConfig["policy"], overrides: Overrides): BrowserFailure | null {
+  if (policy.stealth === false && (overrides.verified === true || overrides.geolocation)) {
+    return browserFailure("refused", `browser_relaunch: this run's browser has no ${overrides.verified === true ? "Verified session" : "proxy"} to give, so ${overrides.verified === true ? "verified: true" : "a geolocation"} can't be honoured. Nothing was relaunched and your session is unchanged; browser_relaunch with neither starts a fresh plain session.`);
+  }
   if (!overrides.geolocation || policy.proxies) return null;
   return browserFailure("refused", "browser_relaunch: geolocation needs a proxy, and this run's browser policy has proxies off, so no session can browse from a chosen place. Nothing was relaunched and your session is unchanged; browser_relaunch can still change verified, with geolocation left out.");
 }

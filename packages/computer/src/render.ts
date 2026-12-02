@@ -332,6 +332,18 @@ function explain({ status, bytes, what }: { status: number; bytes: Uint8Array; w
 /** The last words of a run's output, for a failure: its stderr, else its stdout. */
 const lastWords = ({ stdout, stderr }: RunAnswer) => (stderr.trim() || stdout.trim()).slice(-300);
 
+/**
+ * A sandbox's networkPolicy at create (https://render.com/docs/sandboxes-creating): where its tools have no network and
+ * the hosts it fetches its daemon from and dials are names (MachineRequest.egressOnly, https alone, which is all Render's
+ * list carries), an allow-list of those hosts, so Render itself holds the sandbox to the server and it reaches nothing
+ * else; otherwise allow-all, since it must reach the server, and its programs keep to init's network (open, a list, or
+ * none whose dial targets no Render list holds: a relay's address, plain http).
+ */
+export function renderNetworkPolicy(req: Pick<MachineRequest, "egressOnly">): { type: "allow-all" } | { type: "allow-list"; rules: { domain: string }[] } {
+	const reach = req.egressOnly;
+	return reach !== undefined && "domains" in reach ? { type: "allow-list", rules: reach.domains.map((domain) => ({ domain })) } : { type: "allow-all" };
+}
+
 /** Render Sandboxes as a dial MachineHost (../host.ts): no exec, no upload. */
 class RenderHost implements MachineHost {
 	readonly descriptor = RENDER;
@@ -353,6 +365,8 @@ class RenderHost implements MachineHost {
 		// A sandbox's name carries its run's hash and its epoch (sandboxName): a create's sweeps for the sandbox it made ask
 		// for both, so list asks Render for the whole name rather than reading the workspace's every page.
 		labels: { named: true },
+		// The networkPolicy's allow-list of domains (renderNetworkPolicy): no addresses.
+		egressLists: ["domains"],
 	};
 	readonly #api: Rest;
 	readonly #apiKey: string;
@@ -480,8 +494,8 @@ class RenderHost implements MachineHost {
 
 	/**
 	 * POST /v1/sandboxes (S, sandboxPOST): the workspace, the request's name with its run's hash and epoch (sandboxName),
-	 * the smallest plan holding its size, the lifetime as timeoutSeconds (at least 60), no idle suspension (0), egress
-	 * allow-all (the sandbox must reach the server; the computer's own programs keep to init's network), the boot env but
+	 * the smallest plan holding its size, the lifetime as timeoutSeconds (at least 60), no idle suspension (0), its network
+	 * policy (renderNetworkPolicy: the server's hosts alone where its tools have no network, else allow-all), the boot env but
 	 * AGENTRUN_ATTACH_URL as its env, and the build. Only a 429, a refusal that made nothing, is sent again: a create that
 	 * got no answer may have made a sandbox, which the adapter finds by its name. Then, once the sandbox reads running
 	 * within ctx.timeoutMs, one runs/sync call writes the labels file and starts agentrun-dial, the URL in its launch
@@ -506,7 +520,7 @@ class RenderHost implements MachineHost {
 					plan: planOf(req.cpus, req.memoryMb),
 					timeoutSeconds: Math.max(LEAST_TIMEOUT_S, Math.ceil(req.lifetimeMs / 1000)),
 					idleTimeoutSeconds: 0,
-					networkPolicy: { type: "allow-all" },
+					networkPolicy: renderNetworkPolicy(req),
 					env,
 					...(BUILD_ID.test(req.image) ? { buildId: req.image } : { buildName: req.image }),
 				},

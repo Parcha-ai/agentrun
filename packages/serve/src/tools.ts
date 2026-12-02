@@ -145,6 +145,9 @@ export type ToolHost = {
   startedBy?: { readonly trigger: { readonly id: string; readonly firing_key: string; readonly attrs?: Readonly<Record<string, string>> }; readonly source: string };
   /** The agent's own tool settings (its revision's tool_settings), as its gate reads them: an email read tool's `scope`. */
   toolSettings?: unknown;
+  /** `false`: the run's launch gives its browser no vendor stealth (run-launch.ts browserStealth): no Verified session,
+   *  proxy or CAPTCHA solving, and a relaunch asking for one is refused. Absent: the browser's policy, as before. */
+  browserStealth?: false;
   /** The claim this run is held under: the live-viewer rows are written under it (its epoch fences them), and the run's
    *  saved sign-in is read and its hand kept under it. Present, the run is on the runner: never the process's own pipe. */
   claim?: Claim;
@@ -574,7 +577,7 @@ const browserTool: ToolEntry = {
         })();
     const refused = "refused" in made ? made.refused : undefined;
     const parts = {
-      provider: "browser" in made ? claimBrowserProvider(made.browser, { headless: true, ...(kept ? { signIn: { name: SIGN_IN_KEY, pointer: kept.ref } } : {}) }) : undefined,
+      provider: "browser" in made ? claimBrowserProvider(made.browser, { headless: true, ...(host.browserStealth === false ? { stealth: false as const } : {}), ...(kept ? { signIn: { name: SIGN_IN_KEY, pointer: kept.ref } } : {}) }) : undefined,
       driver: stand ? stand.driver : cdpDriver(),
     };
     // The save flag every session carries is this launch's (asHanded), never the one stored with its conversation.
@@ -734,11 +737,31 @@ const browserTool: ToolEntry = {
     host.install(extension);
     host.onConversation(async (tx, conversationId) => {
       // The profile is the host's choice, never the model's: the agent's one sign-in, when the run was handed it.
-      const policy = kept ? { ...DEFAULT_BROWSER_POLICY, profile: { name: SIGN_IN_KEY, save: kept.save } } : DEFAULT_BROWSER_POLICY;
+      // A run given no stealth (host.browserStealth) says so in its policy: a relaunch asking for Verified or a place is
+      // refused in words (pi-browser relaunchRefusal), and the provider gives none whatever is asked (claimBrowserProvider).
+      const stated = host.browserStealth === false ? { ...DEFAULT_BROWSER_POLICY, stealth: false as const } : DEFAULT_BROWSER_POLICY;
+      const policy = kept ? { ...stated, profile: { name: SIGN_IN_KEY, save: kept.save } } : stated;
       Object.assign(await tx.doc(browser.docs.Config, conversationId as never), { label: "run", run: host.where.ref.id, policy });
     });
     host.beforeResume(async (harness) => {
       opened = harness;
+      // A conversation keeps the policy written at its create (onConversation above). One made on an earlier claim of a
+      // run its launch now gives no stealth (a launch from before its server stamped one, claimed under the closed floor:
+      // run-launch.ts launchUnderFloor) is told so here, before anything resumes, so a relaunch asking for Verified or a
+      // place is refused in words and its session kept, as on a conversation made now.
+      if (host.browserStealth === false) {
+        await harness.commit(async (tx) => {
+          for (let cursor: Parameters<Tx["scanConversations"]>[2] | undefined; ; ) {
+            const page = await tx.scanConversations({ order: "ascending" }, 200, cursor);
+            for (const record of page.items) {
+              const config = (await tx.doc(browser.docs.Config, record.id as never)) as { label: string; policy: { stealth?: false } };
+              if (config.label === "run" && config.policy.stealth !== false) Object.assign(config, { policy: { ...config.policy, stealth: false as const } });
+            }
+            if (page.next === undefined) return;
+            cursor = page.next;
+          }
+        }, context);
+      }
       // A hand-over still waiting from an earlier pass or claim (its waiting entry, no answer yet): its answer, in this
       // pass, clears the row's waiting summary too, as the pass that asked would have.
       // A first claim has no root yet (the session creates it): nothing waits then.
