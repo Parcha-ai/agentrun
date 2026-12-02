@@ -173,6 +173,9 @@ test('the archives are built, checked and verified by one composite action, its 
     /^actions\/setup-go@/,
     /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/,
     /^node scripts\/changes\.mjs --fold "\$\{RELEASE_VERSION#v\}"$/,
+    /^node scripts\/release-prebuilt\.mjs --match$/,
+    /^rm -rf \.release$/,
+    /^node scripts\/generate-author-contract\.mjs --check$/,
     /^pnpm run export:source$/,
     /^pnpm run verify:packages --console$/,
     /^pnpm run verify:source$/,
@@ -183,30 +186,52 @@ test('the archives are built, checked and verified by one composite action, its 
   assert.equal(archives.runs.steps[archiveStep(/--fold/)].env.RELEASE_VERSION, '${{ inputs.version }}');
   assert.equal(archives.runs.steps[archiveStep(/^pnpm run verify:packages --console$/)].env.AGENTRUN_AUDIT, 'report', 'the audit is report only in a release');
   assert.match(archives.runs.steps.at(-1).run, /cp "\$file" "\.release\/changelog\/\$file"/, 'the folded changelogs go with the archives');
+  assert.equal(archives.runs.steps[archiveStep(/build:daemon$/)].env.GOFLAGS, '-buildvcs=false', 'the daemon\'s bytes do not depend on the commit holding the tree');
 });
 
-test('the publish job takes the merge queue\'s archives when the gate found them for this tree, else builds them with the same action, and checks the tree either way', () => {
+test('with the queue\'s archives, the action still builds the tree, and skips the checks and the verification only when its build packs those archives', () => {
+  assert.deepEqual(archives.inputs.prebuilt, { description: archives.inputs.prebuilt.description, required: false, default: 'false' });
+  const match = archives.runs.steps[archiveStep(/--match$/)];
+  assert.equal(match.id, 'match');
+  assert.equal(match.if, "inputs.prebuilt == 'true'");
+  assert.equal(archives.runs.steps[archiveStep(/^rm -rf \.release$/)].if, "steps.match.outputs.matched != 'true'", 'whatever is not matched goes, a partial download too');
+  const verifying = [
+    /^node scripts\/generate-author-contract\.mjs --check$/,
+    /^node scripts\/check-typescript-floor\.mjs$/,
+    /^node scripts\/check-codex-pins\.mjs$/,
+    /^node scripts\/generate-schema\.mjs --check$/,
+    /^pnpm run export:source$/,
+    /^node scripts\/check-generated\.mjs$/,
+    /^pnpm run verify:packages --console$/,
+    /^pnpm run verify:source$/,
+  ];
+  for (const pattern of verifying) assert.equal(archives.runs.steps[archiveStep(pattern)].if, "inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'", `${pattern} runs unless the queue's archives matched`);
+  const always = [/^pnpm install /, /^pnpm run build$/, /^actions\/setup-go@/, /build:daemon$/, /--fold/, /\.release\/tree/];
+  for (const pattern of always) assert.equal(archives.runs.steps[archiveStep(pattern)].if, undefined, `${pattern} always runs`);
+  assert.equal(archives.runs.steps.filter(step => step.if !== undefined).length, verifying.length + 2, 'nothing else is conditional');
+});
+
+test('the publish job downloads the queue\'s archives when the gate found them, and builds the tag with the same action either way', () => {
   const steps = jobs.publish.steps;
   const at = pattern => steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
   const download = steps[at(/^actions\/download-artifact@[0-9a-f]{40}$/)];
   assert.ok(download, 'pinned by commit: the job holds the npm OIDC token');
+  assert.equal(download.id, 'download');
   assert.equal(download.if, "needs.gate.outputs.prebuilt == 'true'");
+  assert.equal(download['continue-on-error'], true, 'an artifact that is gone by the approval, or on a re-run, leaves the job to verify its own build');
   assert.deepEqual(download.with, { name: '${{ needs.gate.outputs.prebuilt-artifact }}', 'run-id': '${{ needs.gate.outputs.prebuilt-run }}', 'github-token': '${{ github.token }}', path: '.release' });
-  const build = steps[at(/^\.\/\.github\/actions\/release-archives$/)];
-  assert.equal(build.if, "needs.gate.outputs.prebuilt != 'true'", 'exactly one of the two runs');
-  assert.equal(build.with.version, '${{ inputs.tag }}');
-  const tree = at(/test "\$\(cat \.release\/tree\)" = "\$\(git rev-parse 'HEAD\^\{tree\}'\)"/);
-  assert.ok(tree > at(/^actions\/download-artifact@/) && tree > at(/^\.\/\.github\/actions\/release-archives$/), 'after both');
-  assert.equal(steps[tree].if, undefined, 'whichever ran');
-  assert.match(steps[tree].run, /cp -R \.release\/changelog\/\. \./, 'the folded changelogs back into the checkout, for the notes and the preflight');
-  const kept = steps[tree + 1];
+  const built = at(/^\.\/\.github\/actions\/release-archives$/);
+  assert.ok(built > at(/^actions\/download-artifact@/), 'after the download');
+  assert.equal(steps[built].if, undefined, 'the tag is built on this runner every time');
+  assert.deepEqual(steps[built].with, { version: '${{ inputs.tag }}', prebuilt: "${{ steps.download.outcome == 'success' }}" }, 'the queue\'s archives only when they downloaded');
+  const kept = steps[built + 1];
   assert.match(kept.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/, 'the next step; pinned by commit');
   assert.equal(kept.with.name, 'release-changelog');
   assert.equal(kept.with.path, 'CHANGELOG.md\npackages/*/CHANGELOG.md\n', 'the root changelog and each package\'s, under their paths from the workspace root (the least common ancestor)');
   assert.equal(kept.with['if-no-files-found'], 'error');
   assert.equal(kept.with.overwrite, true, 'a re-run of publish keeps its own fold');
-  assert.ok(at(/^node scripts\/release-preflight\.mjs /) > tree, 'the preflight checks what either path left');
-  assert.equal(steps.filter(step => /^pnpm run (?:build|verify:packages)/.test(step.run ?? '')).length, 0, 'the job builds nothing itself');
+  assert.ok(at(/^node scripts\/release-preflight\.mjs /) > built, 'the preflight repacks this build and checks it against the archives');
+  assert.equal(steps.filter(step => /^pnpm run (?:build|verify:packages)/.test(step.run ?? '')).length, 0, 'the job builds nothing outside the action');
   assert.deepEqual(jobs.publish.permissions, { contents: 'read', 'id-token': 'write', actions: 'read' }, 'actions: read, to download another run\'s artifact');
 });
 

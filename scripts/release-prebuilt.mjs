@@ -6,8 +6,15 @@
 //   node scripts/release-prebuilt.mjs   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT; the checkout is the tag)
 // It writes prebuilt=true with prebuilt-run and prebuilt-artifact, or prebuilt=false and why. It never fails a release: a
 // lookup that cannot be read, or finds nothing, leaves the publish job to build the archives itself.
+//   node scripts/release-prebuilt.mjs --match   (GITHUB_OUTPUT; the checkout is the tag, built and folded, the queue's .release/ in it)
+// The publish job still builds the tag, on its own runner; it takes the queue's archives only when this build packs every one of
+// them byte for byte (matched=true). Then the queue's verification is of these bytes. Anything else is matched=false: the job
+// verifies its own build, as it did before the queue built any.
 import { execFileSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { getJson } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
@@ -57,7 +64,47 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
   return { found: true, run, artifact: name };
 }
 
-if (isMain(import.meta)) {
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+/** The archive `npm pack` makes of the package at `directory`, as the verification packs it (scripts/verify-packages.mjs). */
+function npmPack(directory) {
+  const temporary = mkdtempSync(join(tmpdir(), 'agentrun-prebuilt-'));
+  try {
+    const [packed] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], { cwd: directory, encoding: 'utf8' }));
+    return readFileSync(join(temporary, packed.filename));
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+}
+
+/**
+ * Whether the build in `root` packs exactly the archives the merge queue verified (`root/.release`): `{ matched: true }` or
+ * `{ matched: false, reason }`. Every package the receipt lists is packed here with `pack(directory)` and its sha256 compared with
+ * the receipt's, and the queue's archive file with it. A receipt that did not pass, or names a package this checkout lacks, is no match.
+ */
+export async function matchArchives({ root, pack = npmPack }) {
+  let receipt;
+  try { receipt = JSON.parse(readFileSync(join(root, '.release', 'verification.json'), 'utf8')); } catch { return { matched: false, reason: 'the queue\'s archives have no readable verification.json' }; }
+  if (receipt?.status !== 'passed' || !Array.isArray(receipt.packages) || !receipt.packages.length) return { matched: false, reason: 'the queue\'s verification did not pass' };
+  const directories = new Map();
+  for (const directory of readdirSync(join(root, 'packages'))) {
+    const manifest = join(root, 'packages', directory, 'package.json');
+    if (existsSync(manifest)) directories.set(JSON.parse(readFileSync(manifest, 'utf8')).name, directory);
+  }
+  for (const { name, filename, sha256: verified } of receipt.packages) {
+    const directory = directories.get(name);
+    if (!directory) return { matched: false, reason: `${name} is not a package of this checkout` };
+    const archive = join(root, '.release', 'packages', String(filename));
+    if (!existsSync(archive) || sha256(readFileSync(archive)) !== verified) return { matched: false, reason: `the queue's archive of ${name} is not the one it verified` };
+    if (sha256(await pack(join(root, 'packages', directory))) !== verified) return { matched: false, reason: `${name} packed here differs from the queue's verified archive` };
+  }
+  return { matched: true };
+}
+
+if (isMain(import.meta) && process.argv.includes('--match')) {
+  let said;
+  try { said = await matchArchives({ root: process.cwd() }); } catch (error) { said = { matched: false, reason: `the archives could not be compared (${error instanceof Error ? error.message : 'unknown error'})` }; }
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `matched=${said.matched}\n`);
+  console.log(said.matched ? 'This build packs every archive the merge queue verified, byte for byte: those are published.' : `${said.reason}: this job verifies its own build.`);
+} else if (isMain(import.meta)) {
   const { GITHUB_REPOSITORY: repository, GH_TOKEN: token, GITHUB_OUTPUT: output } = process.env;
   const git = args => execFileSync('git', args, { encoding: 'utf8' }).trim();
   let said;

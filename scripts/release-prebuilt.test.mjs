@@ -1,8 +1,12 @@
 // Which merge queue archives a release takes (scripts/release-prebuilt.mjs): only those of a ci.yml merge_group run of exactly the
 // tag's one parent, once its release-archives job passed, named for the tag's tree; anything else builds them in the publish job.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
-import { artifactName, findPrebuilt, JOB } from './release-prebuilt.mjs';
+import { artifactName, findPrebuilt, JOB, matchArchives } from './release-prebuilt.mjs';
 
 const PARENT = 'a'.repeat(40);
 const TREE = 'b'.repeat(40);
@@ -82,5 +86,54 @@ test('archives of another tree, or expired ones, are not this tag\'s', async () 
   for (const artifacts of [[], [{ name: artifactName('f'.repeat(40)), expired: false }], [{ name: artifactName(TREE), expired: true }], [{ name: artifactName(TREE) }]]) {
     const said = await findPrebuilt({ tree: TREE, parents: [PARENT], api: fake({ artifacts }).api, ...clock() });
     assert.deepEqual(said, { found: false, reason: `the merge queue run 1 of ${PARENT} kept no release-archives-${TREE}: its cut was another tree` });
+  }
+});
+
+// The publish job's own build against the queue's archives (matchArchives): a checkout of packages a and b, the queue's .release/.
+function checkout(t, { receipt, archives } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'release-prebuilt-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bytes = { a: Buffer.from('archive of a'), b: Buffer.from('archive of b') };
+  const sha = data => createHash('sha256').update(data).digest('hex');
+  for (const name of ['a', 'b']) {
+    mkdirSync(join(root, 'packages', name), { recursive: true });
+    writeFileSync(join(root, 'packages', name, 'package.json'), JSON.stringify({ name: `@x/${name}`, version: '1.0.0' }));
+  }
+  mkdirSync(join(root, 'packages', 'docs'));
+  mkdirSync(join(root, '.release', 'packages'), { recursive: true });
+  const files = archives ?? { 'x-a-1.0.0.tgz': bytes.a, 'x-b-1.0.0.tgz': bytes.b };
+  for (const [file, data] of Object.entries(files)) writeFileSync(join(root, '.release', 'packages', file), data);
+  const listed = receipt !== undefined ? receipt : { status: 'passed', packages: [{ name: '@x/a', filename: 'x-a-1.0.0.tgz', sha256: sha(bytes.a) }, { name: '@x/b', filename: 'x-b-1.0.0.tgz', sha256: sha(bytes.b) }] };
+  if (listed !== null) writeFileSync(join(root, '.release', 'verification.json'), JSON.stringify(listed));
+  const packed = [];
+  const pack = (here = bytes) => async directory => { packed.push(basename(directory)); return here[basename(directory)]; };
+  return { root, bytes, packed, pack };
+}
+
+test('the queue\'s archives are taken when this build packs every one of them byte for byte', async t => {
+  const { root, packed, pack } = checkout(t);
+  assert.deepEqual(await matchArchives({ root, pack: pack() }), { matched: true });
+  assert.deepEqual(packed, ['a', 'b'], 'every package the receipt lists is packed here');
+});
+
+test('a package this build packs differently, or a queue archive that is not the one verified, is no match', async t => {
+  const one = checkout(t);
+  assert.deepEqual(await matchArchives({ root: one.root, pack: one.pack({ ...one.bytes, b: Buffer.from('built here') }) }), { matched: false, reason: '@x/b packed here differs from the queue\'s verified archive' });
+  const changed = checkout(t, { archives: { 'x-a-1.0.0.tgz': Buffer.from('archive of a'), 'x-b-1.0.0.tgz': Buffer.from('swapped') } });
+  assert.deepEqual(await matchArchives({ root: changed.root, pack: changed.pack() }), { matched: false, reason: 'the queue\'s archive of @x/b is not the one it verified' });
+  const gone = checkout(t, { archives: { 'x-a-1.0.0.tgz': Buffer.from('archive of a') } });
+  assert.deepEqual(await matchArchives({ root: gone.root, pack: gone.pack() }), { matched: false, reason: 'the queue\'s archive of @x/b is not the one it verified' });
+});
+
+test('no receipt, one that did not pass or lists nothing, or a package this checkout lacks, is no match, and nothing is packed', async t => {
+  for (const [receipt, reason] of [
+    [null, 'the queue\'s archives have no readable verification.json'],
+    [{ status: 'failed', packages: [{ name: '@x/a', filename: 'x-a-1.0.0.tgz', sha256: '0' }] }, 'the queue\'s verification did not pass'],
+    [{ status: 'passed', packages: [] }, 'the queue\'s verification did not pass'],
+    [{ status: 'passed', packages: [{ name: '@x/c', filename: 'x-c-1.0.0.tgz', sha256: '0' }] }, '@x/c is not a package of this checkout'],
+  ]) {
+    const { root, packed, pack } = checkout(t, { receipt });
+    assert.deepEqual(await matchArchives({ root, pack: pack() }), { matched: false, reason });
+    assert.deepEqual(packed, []);
   }
 });
