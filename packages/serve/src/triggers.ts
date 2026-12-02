@@ -36,7 +36,8 @@ import { EFFORTS } from "./model.js";
 import { AgentArchived, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
 import { carriesPrevious, type Clock, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
-import { type Handed, handToHost, HookFailed, type HookFiring, LAUNCH_HOOK_LATE_START_MS, type LaunchHook } from "./trigger-launch-hook.js";
+import { type Handed, handToHost, HookFailed, type HookFiring, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
+import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
 import { capOfBody, type KnownProviders, limitsBody, limitsIssues, runLimitsOf } from "./run-limits.js";
@@ -220,7 +221,15 @@ export type TriggerDeps = {
   /** The launch hook (AGENTRUN_LAUNCH_HOOK_URL): set, a firing that would start a run here is handed to the host
    *  instead (trigger-launch-hook.ts); a message_run firing starts no run and is sent here as ever. */
   launchHook?: LaunchHook;
+  /** The server serves the run API only (AGENTRUN_API_ONLY=1, api-only.ts): its runs are its backend's to start. With no
+   *  launch hook, a firing that would start a run here fails in HOOKLESS words, never started: a trigger kept from before
+   *  the hook went (a restart without its settings) never starts a run on this server's own keys. */
+  hostOnly?: boolean;
 };
+
+/** Why a start_run firing failed on an API-only server with no launch hook (TriggerDeps.hostOnly): never retried, it
+ *  counts toward its trigger's streak, so the trigger turns itself off at FAILURES_TO_PAUSE. */
+export const HOOKLESS = `This server serves the run API only (${API_ONLY_ENV}=1) and has no launch hook, so its trigger firings have nowhere to go and start no run here: set ${LAUNCH_HOOK_URL_ENV} and ${LAUNCH_HOOK_SECRET_ENV}, or start the runs through the API.`;
 
 const REAL_CLOCK: TriggerClock = {
   now: () => Date.now(),
@@ -1155,7 +1164,8 @@ export class Triggers {
   }
 
   /** A start_run firing drive found room for: its run started, or it handed to the launch hook's host, on the target as it
-   *  is now (an edit during the overlap check may have made it a message, sent instead). */
+   *  is now (an edit during the overlap check may have made it a message, sent instead). On an API-only server with no
+   *  hook (hostOnly) it fails in HOOKLESS words instead. */
   private async roomFound(triggerId: string, firing: FiringRow): Promise<void> {
     const { key } = firing;
     if (this.closed) return;
@@ -1163,6 +1173,8 @@ export class Triggers {
     if (!now) return;
     if (now.target.kind === "message_run") return void (await this.send(now, firing));
     if (this.deps.launchHook) return void (await this.handed(now, firing, this.deps.launchHook));
+    // An API-only server's runs are its backend's: with no hook to hand the firing to, it fails, never started here.
+    if (this.deps.hostOnly) return void (await this.answered(triggerId, key, new ApiError("unsupported_here", HOOKLESS)));
     let started: { run_id: string };
     try {
       const attrs = firing.attrs as Record<string, string> | null | undefined;

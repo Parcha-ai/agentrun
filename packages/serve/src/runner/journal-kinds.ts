@@ -97,7 +97,8 @@ export const KINDS = {
    *  name). Written once per claim, on the root; the newest is what the run was given. Neither a call nor a message. */
   learningLaid: "agentrun.learning.laid",
   /** The claim made the run a computer of its own (`computer`: its kind, desktop, sandbox or phone; computer-for-claim.ts
-   *  ClaimComputer.made): written on the root at the claim's first pass. A later claim's computer is a new one, and this
+   *  ComputerForClaimDeps.onMade): written on the root once per claim (adapter-loop.ts AdapterRun.computerMade), at the
+   *  claim, or when a sandbox made at the run's first call of it is made. A later claim's computer is a new one, and this
    *  entry is how that claim knows the run had one when nothing of the earlier claim's is left to let go (a server's
    *  stop, a park): computer-journal.ts hadComputer. Neither a call nor a message, and never on the Timeline. */
   computerMade: "agentrun.computer.made",
@@ -353,8 +354,12 @@ export interface AnswerData {
 export type ToolCalls = { readonly ran: ReadonlySet<string>; readonly unnamed: number; readonly ended: ReadonlySet<string>; readonly args: ReadonlyMap<string, unknown> };
 
 /** The calls of `tool` `entries` show: a CLI's (agentrun.call.start and its end) and pi's (a pi.tool-result of it), each
- *  call id once, however many records say it. Run to a good end: a CLI's end done, a pi result that is no error. */
-export function toolCalls(entries: readonly { readonly kind: string; readonly data?: unknown; readonly model?: unknown }[], tool: string): ToolCalls {
+ *  call id once, however many records say it. Run to a good end: a CLI's end done, a pi result that is no error. `tool`
+ *  is a name, or a test of the name a record gives and the call's arguments (a run's tool quota, tool-quotas.ts: every
+ *  call of the tools it covers, counted together, a script's computer op by the tool its arguments hold it to): a CLI's
+ *  start's input, pi's model's tool call's arguments (none for a result whose call is not on the record). */
+export function toolCalls(entries: readonly { readonly kind: string; readonly data?: unknown; readonly model?: unknown }[], tool: string | ((name: string, args: unknown) => boolean)): ToolCalls {
+  const named = typeof tool === "string" ? (name: unknown) => name === tool : (name: unknown, args?: unknown) => typeof name === "string" && tool(name, args);
   const started = new Set<string>();
   const ran = new Set<string>();
   const ended = new Set<string>();
@@ -362,27 +367,31 @@ export function toolCalls(entries: readonly { readonly kind: string; readonly da
   // Each id's latest arguments not yet run: those a good end then fixes as the call's own. A call reusing an id that
   // already ran changes nothing, and one whose id a refused or denied call had reads its own.
   const asked = new Map<string, unknown>();
+  // Each pi tool call's arguments by its id, whatever its tool: what its result is tested with.
+  const piArgs = new Map<string, unknown>();
   const done = (id: string) => {
     ran.add(id);
     if (!args.has(id) && asked.has(id)) args.set(id, asked.get(id));
   };
   let unnamed = 0;
   for (const entry of entries) {
-    if (entry.kind === KINDS.callStart && (entry.data as CallStartData).tool === tool) {
+    if (entry.kind === KINDS.callStart && named((entry.data as CallStartData).tool, (entry.data as CallStartData).input)) {
       started.add((entry.data as CallStartData).callId);
       asked.set((entry.data as CallStartData).callId, (entry.data as CallStartData).input);
     } else if (entry.kind === "pi.assistant") {
       const content = (entry.model as { content?: unknown }[] | undefined)?.[0]?.content;
       for (const block of Array.isArray(content) ? (content as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown }[]) : []) {
-        if (block?.type === "toolCall" && block.name === tool && typeof block.id === "string" && block.id) asked.set(block.id, block.arguments);
+        if (block?.type !== "toolCall" || typeof block.id !== "string" || !block.id) continue;
+        piArgs.set(block.id, block.arguments);
+        if (named(block.name, block.arguments)) asked.set(block.id, block.arguments);
       }
     } else if (entry.kind === KINDS.callEnd && started.has((entry.data as CallEndData).callId)) {
       ended.add((entry.data as CallEndData).callId);
       if ((entry.data as CallEndData).status === "done") done((entry.data as CallEndData).callId);
     } else if (entry.kind === "pi.tool-result") {
       const result = (entry.model as { toolName?: unknown; toolCallId?: unknown; isError?: unknown }[] | undefined)?.[0];
-      if (result?.toolName !== tool) continue;
-      const id = typeof result.toolCallId === "string" && result.toolCallId ? result.toolCallId : undefined;
+      const id = typeof result?.toolCallId === "string" && result.toolCallId ? result.toolCallId : undefined;
+      if (!result || !named(result.toolName, id === undefined ? undefined : piArgs.get(id))) continue;
       if (id) ended.add(id);
       if (result.isError === true) continue;
       if (id) done(id);
