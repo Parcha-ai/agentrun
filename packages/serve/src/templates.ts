@@ -18,7 +18,8 @@ import type { GitHubConnectionView } from "./github-connection.js";
 import { HARNESSES } from "./harness.js";
 import { TOOL_KEY_ROWS } from "./key-words.js";
 import { harnessOf } from "./harness-table.js";
-import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
+import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, MODEL_PROVIDER, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
+import { gatewayLists } from "./model-gateway.js";
 import { harnessModel } from "./runnable.js";
 import { isPinKeys, type PinKeys, type PinScalar, type PinValue } from "./tool-gate.js";
 import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
@@ -1199,17 +1200,19 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
 
 /** The model a package's agent gets here, as `{model?, warning?}`: its `prefer` when this server runs it on `harness`
  *  with a key for its provider, else `refused` (preferUnrunnable): apply makes nothing, never the tier's model in its
- *  place. Through a gateway (AGENT_MODEL_BASE_URL), which never said it serves `prefer`, it is not used and a warning says
- *  so. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
+ *  place. Through a gateway (AGENT_MODEL_BASE_URL), `prefer` when the gateway lists it as `harness` sends it there
+ *  (gatewayUnserved), else it is not used and a warning says why. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
  *  or AGENT_MODEL_STRONG, else the default of a model key it holds), unless that is a gateway's own id with no provider,
  *  which no definition can name: then no model, and the agent runs on the server's default (a warning when the tier's
  *  model is not that default). No model either when the package names none or the server has none. */
 export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model"], harness: string): Promise<{ model?: string; warning?: string; refused?: { why: string; fix: string } }> {
   if (!model) return {};
-  // Through a gateway, only the gateway knows what it serves: a preferred model it never named is not picked, and the
+  // Through a gateway, only the gateway knows what it serves: a preferred model it does not list is not picked, and the
   // owner is told (overrides.model picks one it serves).
   const gateway = Boolean(env.AGENT_MODEL_BASE_URL);
-  const skipped = model.prefer && gateway ? `model.prefer ${model.prefer} is not used: this server reaches its models through a gateway, which has not said it serves that model.` : undefined;
+  const unserved = model.prefer && gateway ? await gatewayUnserved(env, model.prefer, harness) : undefined;
+  if (model.prefer && gateway && unserved === undefined) return { model: model.prefer };
+  const skipped = unserved ? `model.prefer ${model.prefer} is not used: this server reaches its models through a gateway, and ${unserved}.` : undefined;
   if (model.prefer && !gateway) {
     const refused = await preferUnrunnable(env, model.prefer, harness, Boolean(model.choices?.length));
     return refused ? { refused } : { model: model.prefer };
@@ -1225,6 +1228,25 @@ export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model
     : undefined;
   const warning = [skipped, runsOn, skipped ? "overrides.model picks another the gateway serves." : undefined].filter(Boolean).join(" ");
   return { ...(id && !bare ? { model: id } : {}), ...(warning ? { warning } : {}) };
+}
+
+/** Why serve's gateway does not run `model` on `harness`, in words; undefined when it does. The harness's own rule comes
+ *  first (harnessRuns): a model the harness does not run is never taken because the gateway lists it. Then the model as a
+ *  save and a run take it on the harness's route (harnessModel): one it sends to the gateway is served when the gateway
+ *  lists the id it is sent as (gatewayLists, GET <base>/v1/models; with AGENT_MODEL_GATEWAY_IDS=bare, the part after the
+ *  provider); one the harness reaches on a key of its own is asked as without a gateway (modelHere). */
+async function gatewayUnserved(env: NodeJS.ProcessEnv, model: string, harness: string): Promise<string | undefined> {
+  if (!harnessRuns(env, model, harness)) return `${harness} does not run that model`;
+  const chosen = await harnessModel(env, harness, model, true);
+  if (chosen === undefined) return `${harness} does not run here`;
+  if ("refused" in chosen) return chosen.refused.replace(/\.$/, "");
+  if ("why" in chosen) return chosen.why.replace(/\.$/, "");
+  if (chosen.model.provider !== MODEL_PROVIDER) {
+    const here = await modelHere(env, harness, model);
+    return here && "model" in here ? undefined : here === undefined ? `${harness} does not run here` : ("refused" in here ? here.refused : here.why).replace(/\.$/, "");
+  }
+  const listed = await gatewayLists(env, chosen.model.modelId);
+  return listed.listed ? undefined : listed.why;
 }
 
 /** `model` on `harness` as a save and a run take it (runnable.ts harnessModel, on the harness's own route), and where it
@@ -1259,11 +1281,15 @@ async function preferUnrunnable(env: NodeJS.ProcessEnv, prefer: string, harness:
 /** Why this server can't run a model choice's model on its harness, in words; undefined when it can. As with `prefer`
  *  (packageModel), a choice is never swapped for the tier's model: the owner who picked it gets it, or apply refuses. The
  *  harness is the server's offer of it (`offer`, capabilities' harnesses): one not available here runs nothing. The model
- *  is asked of the harness's own route, as a save and a run ask it (runnable.ts harnessModel). A gateway
- *  (AGENT_MODEL_BASE_URL) never said it serves the model, so a choice is refused there, as `prefer` is skipped. */
+ *  is asked of the harness's own route, as a save and a run ask it (runnable.ts harnessModel). Through a gateway
+ *  (AGENT_MODEL_BASE_URL), a choice runs where the gateway lists its model as its harness sends it (gatewayUnserved), and
+ *  is refused otherwise, as `prefer` is then skipped. */
 export async function choiceUnrunnable(env: NodeJS.ProcessEnv, choice: ModelChoice, offer: { available: boolean; reason?: string } | undefined): Promise<string | undefined> {
   if (!offer?.available) return `${choice.harness} is not available here${offer?.reason ? `: ${offer.reason.replace(/\.$/, "")}` : ""}`;
-  if (env.AGENT_MODEL_BASE_URL) return "this server reaches its models through a gateway, which has not said it serves that model; overrides.model picks one it serves";
+  if (env.AGENT_MODEL_BASE_URL) {
+    const unserved = await gatewayUnserved(env, choice.model, choice.harness);
+    return unserved && `this server reaches its models through a gateway, and ${unserved}; overrides.model picks one it serves`;
+  }
   if (!harnessRuns(env, choice.model, choice.harness)) return `${choice.harness} does not run that model here`;
   const chosen = await modelHere(env, choice.harness, choice.model);
   return chosen === undefined ? `${choice.harness} does not run here` : "refused" in chosen ? chosen.refused : "why" in chosen ? chosen.why : undefined;
@@ -1324,7 +1350,7 @@ export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "n
 
 /** The model of each tier a package's subagents run on here (the definition's model_tiers), as `{modelTiers?, warning?}`:
  *  a tier's model the package names (`model.fast`, `model.strong`) when this server runs it on `harness` with a key for its
- *  provider, never through a gateway, as packageModel keeps `prefer`; else none, the tier then this server's own
+ *  provider, or through a gateway one it lists (gatewayUnserved), as packageModel keeps `prefer`; else none, the tier then this server's own
  *  (AGENT_MODEL_FAST, AGENT_MODEL_STRONG), and a warning says so. The agent's own tier, named nowhere else, is the model
  *  the agent itself got (`own`), so a subagent on the agent's tier runs on the agent's model. */
 export async function packageTiers(env: NodeJS.ProcessEnv, model: Package["model"], harness: string, own?: string): Promise<{ modelTiers?: Record<string, string>; warning?: string }> {
@@ -1335,8 +1361,9 @@ export async function packageTiers(env: NodeJS.ProcessEnv, model: Package["model
   for (const tier of MODEL_TIER_NAMES) {
     const named = model[tier];
     if (!named) continue;
-    if (!gateway && harnessRuns(env, named, harness) && !("why" in (await chooseModel(env, named, tier, harness)))) tiers[tier] = named;
-    else skipped.push(`model.${tier} ${named} is not used: ${gateway ? "this server reaches its models through a gateway, which has not said it serves that model" : "this server cannot run it"}, so the agent's ${tier} subagents run on this server's model for the tier.`);
+    const unserved = gateway ? await gatewayUnserved(env, named, harness) : undefined;
+    if (gateway ? unserved === undefined : harnessRuns(env, named, harness) && !("why" in (await chooseModel(env, named, tier, harness)))) tiers[tier] = named;
+    else skipped.push(`model.${tier} ${named} is not used: ${gateway ? `this server reaches its models through a gateway, and ${unserved}` : "this server cannot run it"}, so the agent's ${tier} subagents run on this server's model for the tier.`);
   }
   const mine = (MODEL_TIER_NAMES as readonly string[]).includes(model.tier) ? (model.tier as (typeof MODEL_TIER_NAMES)[number]) : undefined;
   if (mine && !model[mine] && own) tiers[mine] = own;

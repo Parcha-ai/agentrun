@@ -136,6 +136,14 @@ test("agentrun deploy DIR --to B: plan, apply and lock; up to date sends nothing
   assert.equal(given.code, 0, given.err);
   assert.deepEqual([given.json().status, given.json().agent_change, given.json().revision_id], ["deployed", "unchanged", lock.revision_id]);
   assert.equal((await b.api("GET", `/agents/${lock.agent_id}/revisions`)).body.revisions.length, 1);
+  // --force is never up to date either: the same package is applied again (so what the target decides now, such as a
+  // model its gateway has listed since, is taken), and the revision is kept when nothing differs.
+  proxy.seen.length = 0;
+  const reapplied = await deploy(pkg, "--yes", "--force");
+  assert.equal(reapplied.code, 0, reapplied.err);
+  assert.deepEqual([reapplied.json().status, reapplied.json().agent_change, reapplied.json().revision_id], ["deployed", "unchanged", lock.revision_id]);
+  assert.ok(proxy.seen.some((line) => /^POST \/v2\/templates\/[^ ]+\/apply$/.test(line)), proxy.seen.join("\n"));
+  assert.equal((await b.api("GET", `/agents/${lock.agent_id}/revisions`)).body.revisions.length, 1);
 
   // A changed skill: revision n+1 of the same agent.
   writeFileSync(join(pkg, "skills", "check", "SKILL.md"), SKILL("Say what changed, and who changed it."));
