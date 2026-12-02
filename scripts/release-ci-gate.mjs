@@ -93,7 +93,8 @@ export async function onMain({ repository, sha, token, fetchImpl = fetch, wait =
 
 /**
  * Reads main's required checks and the merge-queue runs of `sha`; when the newest finished one is on main, its latest jobs.
- * Only when that run does not pass does it read the push runs on main and the newest one's jobs. Returns `ciVerdict`.
+ * Only when that run does not pass, or cannot be read, does it read the push runs on main and the newest one's jobs. Returns
+ * `ciVerdict`.
  */
 export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch, wait = sleep }) {
   const required = requiredChecks(await api(`repos/${repository}/rules/branches/main`, token, fetchImpl, wait));
@@ -104,18 +105,28 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
   const withJobs = async (run) => {
     if (run?.status === 'completed') run.jobs = (await api(`repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`, token, fetchImpl, wait)).jobs;
   };
-  const queueRuns = (await runsOf('event=merge_group')) ?? [];
-  const queued = queueRuns.find(run => isQueueRun(run, sha));
+  // The queue's run is the fast path, never a new way to fail: a read of it that fails after its retries leaves the verdict
+  // to the push run, and a refusal names both.
+  let queueRuns = [];
   let held = false;
-  if (queued?.status === 'completed') {
-    await withJobs(queued);
-    held = await onMain({ repository, sha, token, fetchImpl, wait });
-    const verdict = ciVerdict(sha, queueRuns, required, { onMain: held });
-    if (verdict.pass) return verdict;
+  let unread = '';
+  try {
+    queueRuns = (await runsOf('event=merge_group')) ?? [];
+    const queued = queueRuns.find(run => isQueueRun(run, sha));
+    if (queued?.status === 'completed') {
+      await withJobs(queued);
+      held = await onMain({ repository, sha, token, fetchImpl, wait });
+      const verdict = ciVerdict(sha, queueRuns, required, { onMain: held });
+      if (verdict.pass) return verdict;
+    }
+  } catch (error) {
+    queueRuns = [];
+    unread = `the merge-queue run of ${sha} could not be read (${error instanceof Error ? error.message : 'unknown error'}); `;
   }
   const pushRuns = await runsOf('event=push&branch=main');
   await withJobs(pushRuns?.find(run => isPushRun(run, sha)));
-  return ciVerdict(sha, pushRuns === undefined ? undefined : [...queueRuns, ...pushRuns], required, { onMain: held });
+  const verdict = ciVerdict(sha, pushRuns === undefined ? undefined : [...queueRuns, ...pushRuns], required, { onMain: held });
+  return verdict.pass || !unread ? verdict : { pass: false, reason: `${unread}${verdict.reason}` };
 }
 
 if (isMain(import.meta)) {

@@ -127,6 +127,22 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   assert.deepEqual(dropped, { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] });
   assert.match(calls[4], /event=push&branch=main/);
   calls.length = 0;
+  // A queue read that fails after its retries (the listing, the run's jobs, or the compare) leaves the verdict to the push run.
+  for (const [failing, at] of [['listing', [502, 502, 502]], ['jobs', [{ workflow_runs: [queued({ jobs: undefined })] }, 502, 502, 502]], ['compare', [{ workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, 404, 404, 404]]]) {
+    const fallback = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), ...at, listed, { jobs: run().jobs }]), wait: async () => {} });
+    assert.deepEqual(fallback, { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] }, `the queue's ${failing} failed`);
+    calls.length = 0;
+  }
+  // When the push run does not pass either, the refusal names the unread queue run and the push run.
+  const both = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), 502, 502, 502, listed, { jobs: [job('verify', 'failure'), job('lean')] }]), wait: async () => {} });
+  assert.equal(both.pass, false);
+  assert.match(both.reason, /^the merge-queue run of a{40} could not be read \(GitHub answered 502 for .*event=merge_group.*\); ci\.yml run 7: verify is failure$/);
+  calls.length = 0;
+  // A compare that could not be read does not say main lacks the commit: the refusal says only that it could not be read.
+  const unread = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, 404, 404, 404, listed, { jobs: [job('verify', 'failure'), job('lean')] }]), wait: async () => {} });
+  assert.match(unread.reason, /^the merge-queue run of a{40} could not be read \(GitHub answered 404 for repos\/o\/r\/compare\/a{40}\.\.\.main\); ci\.yml run 7: verify is failure$/);
+  calls.length = 0;
+  // Main's required checks are not the queue's: a failed read of them still stops the release.
   await assert.rejects(readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([502, 502, 502]), wait: async () => {} }), /GitHub answered 502/);
   assert.equal(calls.length, 3);
 });
