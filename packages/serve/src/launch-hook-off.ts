@@ -20,7 +20,7 @@ export const HOOK_DECISIONS: readonly { readonly id: string; readonly without: s
   },
   {
     id: "learning",
-    without: "no correction or workflow draft an agent learns is judged by the host, so none of it is kept (learning-judge.ts)",
+    without: "no correction or workflow draft an agent learns is judged by the host, so none of it is kept",
   },
 ];
 
