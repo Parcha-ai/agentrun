@@ -14,7 +14,9 @@
 //   - a run that waits records its wait (capacity-wait:<run>: since, kept across its give-backs, and the backoff its
 //     latest one set), which its read says (waiting_for); a claim that takes a computer deletes it, and so does a cancel
 //     (the route's own, which an owner's cancel, an erasure and a ban all send) that ends the waiting run;
-//   - a wait a delete missed is never said under another backoff, nor while a runner holds the run.
+//   - a wait a delete missed is never said under another backoff, nor while a runner holds the run;
+//   - a runner that lost its claim (paused past its lease, the run claimed and given back by another since) neither
+//     overwrites nor deletes the later claim's wait: its write and its delete are fenced by its claim.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -345,4 +347,83 @@ test("a recorded wait is said only under the backoff it recorded, with no runner
   const again = await server.claim("run-w", "runner-other", { leaseMs: 30_000 });
   await server.release(again, { state: "queued", backoffUntil: recorded });
   assert.deepEqual(await read(), { waiting_for: { reason: "capacity", since: new Date(since).toISOString(), retry_at: new Date(recorded).toISOString() } }, "under the backoff it recorded: said");
+});
+
+/** A store wrapper (setUp's `store`) whose first settings call on `key` waits until the test opens it: `reached` resolves
+ *  as that call is made, before the store sees it; `open()` lets it go on. */
+function heldAt(key) {
+  let open;
+  const opened = new Promise((resolve) => (open = resolve));
+  let reach;
+  const reached = new Promise((resolve) => (reach = resolve));
+  let armed = true;
+  const wrap = (store) => {
+    const settings = new Proxy(store.settings, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== "function") return value;
+        return async (...args) => {
+          if (armed && args[0] === key) {
+            armed = false;
+            reach();
+            await opened;
+          }
+          return value.apply(target, args);
+        };
+      },
+    });
+    return new Proxy(store, {
+      get(target, prop) {
+        if (prop === "settings") return settings;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+  return { wrap, reached, open: () => open() };
+}
+
+const ONE = { computers: 1, browsers: 1 };
+const iso = (at) => new Date(at).toISOString();
+
+/** While the first runner is held at its settings call on run `runId`'s wait, the runner pauses past its lease: another
+ *  runner claims the run, records its own wait and gives it back under that wait's backoff. That wait, as recorded. */
+async function laterClaimWaits({ server, store, clock, now }, runId) {
+  clock.skewMs += TIMING.leaseMs + 1_000;
+  const later = await store.claim(runId, "runner-later", { leaseMs: TIMING.leaseMs });
+  assert.ok(later, "claimable again once the first claim's lease ran out");
+  const wait = { since: now() - 1_000, retryAt: now() + 3_600_000 };
+  await server.settings.put(`capacity-wait:${runId}`, wait);
+  await store.release(later, { state: "queued", backoffUntil: wait.retryAt });
+  return wait;
+}
+
+test("a runner that lost its claim while it gave the run back for capacity never overwrites the wait a later claim recorded: its write is fenced", { timeout: 60_000 }, async (t) => {
+  const held = heldAt("capacity-wait:run-x");
+  const set = await setUp(t, { store: held.wrap });
+  const { server, loops, events } = set;
+  await run(server, "run-a", { capacity: ONE });
+  await until(async () => loops.started.has("run-a"), "run-a starts, its account's one computer taken");
+  await run(server, "run-x", { capacity: ONE });
+  await held.reached;
+  const wait = await laterClaimWaits(set, "run-x");
+  held.open();
+  await until(async () => events.some((event) => event.type === "error" && event.runId === "run-x" && event.step === "capacity give-back"), "the first runner's give-back is refused");
+  assert.deepEqual(await waitRow(server, "run-x"), wait, "the later claim's wait stays as it recorded it");
+  assert.deepEqual(await capacityWaitOf(server.settings, await server.runs.get("run-x")), { waiting_for: { reason: "capacity", since: iso(wait.since), retry_at: iso(wait.retryAt) } }, "its read says the later wait");
+  assert.equal(events.some((event) => event.type === "error" && event.runId === "run-x" && event.step === "capacity wait"), false, "a fenced write is no error of its own");
+});
+
+test("a runner that lost its claim after its gate took a computer never deletes the wait a later claim recorded: its delete is fenced", { timeout: 60_000 }, async (t) => {
+  const held = heldAt("capacity-wait:run-y");
+  const set = await setUp(t, { store: held.wrap });
+  const { server, loops, events } = set;
+  await run(server, "run-y", { capacity: ONE });
+  await held.reached;
+  const wait = await laterClaimWaits(set, "run-y");
+  held.open();
+  await until(async () => loops.started.has("run-y"), "the first runner's gate goes on to its loop");
+  assert.deepEqual(await waitRow(server, "run-y"), wait, "the later claim's wait stays");
+  assert.deepEqual(await capacityWaitOf(server.settings, await server.runs.get("run-y")), { waiting_for: { reason: "capacity", since: iso(wait.since), retry_at: iso(wait.retryAt) } }, "its read says the later wait");
+  assert.equal(events.some((event) => event.type === "error" && event.runId === "run-y" && event.step === "capacity wait"), false, "a fenced delete is no error of its own");
 });

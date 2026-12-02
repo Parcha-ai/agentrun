@@ -21,7 +21,7 @@
 import { randomUUID } from "node:crypto";
 import type { InputIssue } from "./errors.js";
 import type { Json } from "./validate.js";
-import { FINAL_STATES, type RunRow, type Settings, type Store, StoreLaunchMissing } from "./store/store.js";
+import { type Claim, FINAL_STATES, type RunRow, type Settings, type Store, StoreLaunchMissing } from "./store/store.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { browserHeld } from "./browser-hold.js";
 import { KEPT_DELETE_MS, keptKeyOf, keptOf } from "./workspace/computer-kept.js";
@@ -219,7 +219,8 @@ export const capacityBackoffMs = (inARow: number, random: () => number = Math.ra
 /** The settings row of run `runId`'s wait for its account's computers, which its read says (`waiting_for`, capacityWaitOf):
  *  when the wait began and the backoff its latest give-back set. The give-back writes it before it releases the claim
  *  (markCapacityWait); a claim that passes the gate, and an end with no loop (a stop or cancel of a run that waits),
- *  delete it (clearCapacityWait). */
+ *  delete it (clearCapacityWait). A claim's write and delete are fenced by that claim (the store's epoch and lease check,
+ *  in the write's own transaction): a runner that lost the run writes and deletes nothing of a later claim's wait. */
 export const capacityWaitKey = (runId: string): string => `capacity-wait:${part(runId)}`;
 /** A wait's row: `since`, when its first give-back in a row was written (kept by the ones after); `retryAt`, the
  *  backoff_until its latest give-back released the run with. */
@@ -229,16 +230,44 @@ const capacityWaitOfRow = (value: unknown): CapacityWait | undefined => {
   return Number.isSafeInteger(since) && Number.isSafeInteger(retryAt) ? { since: since as number, retryAt: retryAt as number } : undefined;
 };
 
-/** Records that run `runId` waits for its account's computers until `retryAt` (the backoff its give-back is about to
- *  release it with), at `at`: its `since` kept from a wait already recorded, so it says when the wait began. */
-export async function markCapacityWait(settings: Pick<Settings, "get" | "put">, runId: string, retryAt: number, at: number): Promise<void> {
-  const was = capacityWaitOfRow(await settings.get(capacityWaitKey(runId)));
-  await settings.put(capacityWaitKey(runId), { since: was?.since ?? Math.round(at), retryAt });
+/** How many times a wait's write or delete reads the row again when another writer changed it in between. */
+const WAIT_WRITE_TRIES = 5;
+
+/** Records that `claim`'s run waits for its account's computers until `retryAt` (the backoff its give-back is about to
+ *  release it with), at `at`: its `since` kept from a wait already recorded, so it says when the wait began. Written only
+ *  while `claim` still holds the run, in one transaction with that check (Settings.putIfAbsent and replaceIf under a
+ *  claim): a runner that paused past its lease, the run claimed and given back by another since, throws Fenced and writes
+ *  nothing, so the later claim's wait (the backoff the run's row carries) is the one its read says. */
+export async function markCapacityWait(settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">, claim: Claim, retryAt: number, at: number): Promise<void> {
+  const key = capacityWaitKey(claim.runId);
+  for (let tries = 0; tries < WAIT_WRITE_TRIES; tries++) {
+    const raw = await settings.get(key);
+    const value = { since: capacityWaitOfRow(raw)?.since ?? Math.round(at), retryAt };
+    if (raw === undefined) {
+      const saved = capacityWaitOfRow(await settings.putIfAbsent(key, value, undefined, claim));
+      if (saved?.since === value.since && saved.retryAt === retryAt) return;
+    } else if (await settings.replaceIf(key, raw, value, claim)) return;
+  }
+  throw new Error(`run ${claim.runId}'s capacity wait changed under each of ${WAIT_WRITE_TRIES} writes`);
 }
 
-/** Deletes run `runId`'s wait for its account's computers, if one is recorded. */
-export async function clearCapacityWait(settings: Pick<Settings, "remove">, runId: string): Promise<void> {
-  await settings.remove(capacityWaitKey(runId));
+/** Deletes run `runId`'s wait for its account's computers, if one is recorded. Under `claim` (a claim whose gate took the
+ *  run's computer), only while that claim still holds the run: the row is first set to null under the claim's fence
+ *  (Settings.replaceIf), then deleted only while it still holds that null (removeIf), so a runner that lost the run
+ *  throws Fenced and deletes nothing, and a wait a later claim records in between stays. A null left behind reads as no
+ *  wait. With no claim (an end with no loop, the run final, so its wait is never said again), deleted outright. */
+export async function clearCapacityWait(settings: Pick<Settings, "get" | "replaceIf" | "removeIf" | "remove">, runId: string, claim?: Claim): Promise<void> {
+  const key = capacityWaitKey(runId);
+  if (!claim) return settings.remove(key);
+  for (let tries = 0; tries < WAIT_WRITE_TRIES; tries++) {
+    const raw = await settings.get(key);
+    if (raw === undefined) return;
+    if (raw === null || (await settings.replaceIf(key, raw, null, claim))) {
+      await settings.removeIf(key, null);
+      return;
+    }
+  }
+  throw new Error(`run ${runId}'s capacity wait changed under each of ${WAIT_WRITE_TRIES} deletes`);
 }
 
 /** What the read of run `row` says of its wait for its account's computers (runcapacity/1 `waiting_for`): `since`, when it

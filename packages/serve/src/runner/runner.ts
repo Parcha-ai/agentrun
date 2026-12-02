@@ -1367,7 +1367,7 @@ export function startRunner(options: RunnerOptions): Runner {
       if (!setting || !SLOTTED_KINDS.has(setting.kind) || namesPaired(setting)) return undefined;
       if ((await takeComputerSlot({ settings: store.settings, runs: { get: (id) => runs.get!(id) }, now }, { scope, runId: claim.runId, capacity })) === "full") return { wait: "full", wakeAt };
       // Its computer is counted now: a wait an earlier give-back recorded for it (this runner's or another's) is over.
-      await clearWait(claim.runId);
+      await clearWait(claim.runId, claim);
       return undefined;
     } catch {
       return { wait: "unread", ...(wakeAt !== undefined ? { wakeAt } : {}) };
@@ -1384,18 +1384,26 @@ export function startRunner(options: RunnerOptions): Runner {
     return { state: "parked", backoffUntil: until, wakeAt: wakeAt === null ? null : wakeAt === undefined || wakeAt <= now() ? until : wakeAt };
   };
 
+  /** A wait's write or delete that failed, said as an error; one refused as Fenced is not (this runner lost the run: its
+   *  release is refused too, and said there). */
+  const waitFailed = (runId: string) => (error: unknown): void => {
+    if (!isFenced(error)) emit({ type: "error", runId, step: "capacity wait", message: message(error) });
+  };
   /** Records that claim `claim`'s run waits for its account's computers until `until` (capacity-slots.ts markCapacityWait),
-   *  before its give-back releases it, so its read never finds it unclaimed with that backoff and no wait said; never
-   *  throws (a run whose wait could not be written still waits, its read saying none until its next give-back). */
+   *  before its give-back releases it, so its read never finds it unclaimed with that backoff and no wait said; fenced by
+   *  the claim, so a claim another runner took over writes nothing; never throws (a run whose wait could not be written
+   *  still waits, its read saying none until its next give-back). */
   const markWait = async (claim: Claim, until: number): Promise<void> => {
     if (!store.settings) return;
-    await markCapacityWait(store.settings, claim.runId, until, now()).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "capacity wait", message: message(error) }));
+    await markCapacityWait(store.settings, claim, until, now()).catch(waitFailed(claim.runId));
   };
-  /** Deletes run `runId`'s recorded wait for its account's computers (capacity-slots.ts clearCapacityWait); never throws (a
-   *  wait left behind is never said: its read wants the backoff it recorded, which a claim clears). */
-  const clearWait = async (runId: string): Promise<void> => {
+  /** Deletes run `runId`'s recorded wait for its account's computers (capacity-slots.ts clearCapacityWait): under `claim`,
+   *  fenced by it, so a claim another runner took over deletes nothing of that runner's wait; with none (the run ended),
+   *  outright. Never throws (a wait left behind is never said: its read wants the backoff it recorded, which a claim
+   *  clears). */
+  const clearWait = async (runId: string, claim?: Claim): Promise<void> => {
     if (!store.settings) return;
-    await clearCapacityWait(store.settings, runId).catch((error: unknown) => emit({ type: "error", runId, step: "capacity wait", message: message(error) }));
+    await clearCapacityWait(store.settings, runId, claim).catch(waitFailed(runId));
   };
 
   /** Lets go of run `runId`'s slots no live hold keeps (capacity-slots.ts settleRunSlots), for a run this runner claimed
