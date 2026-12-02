@@ -1,0 +1,23 @@
+{
+  "id": "agy",
+  "label": "Antigravity",
+  "args": ["acp", "--disable-telemetry"],
+  "env": {
+    "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
+    "AGY_ACP_FORCE_FILE_STORAGE": "1",
+    "HTTPS_PROXY": "http://127.0.0.1:9",
+    "HTTP_PROXY": "http://127.0.0.1:9",
+    "https_proxy": "http://127.0.0.1:9",
+    "http_proxy": "http://127.0.0.1:9",
+    "NO_PROXY": "127.0.0.1,localhost",
+    "no_proxy": "127.0.0.1,localhost"
+  },
+  "authMethod": "gemini-api-key",
+  "announces": { "tool": "name", "prefix": "mcp_agentrun_", "extras": ["toolSummary"] },
+  "state": [".gemini/antigravity-cli/conversations"],
+  "declares": { "load": true, "mcp": "stdio" },
+  "quirks": { "permissionTie": "title" },
+  "ownTools": "refused",
+  "work": "fresh",
+  "billing": { "kind": "proxy" }
+}

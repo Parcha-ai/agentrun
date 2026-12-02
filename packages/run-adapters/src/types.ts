@@ -490,10 +490,13 @@ export interface AdapterSession {
 
 /** The API a harness's model proxy speaks: what its provider, its keys and its catalog follow from. */
 export type Wire = "anthropic-messages" | "openai-responses";
-/** What a harness's facts say its model is reached on: a Wire of the host's proxy, or `plan`: none, its model is its
+/** A wire a harness's proxy speaks: a Wire, or `gemini-generate`, Google's Gemini API
+ *  (`/v1beta/models/<model>:streamGenerateContent`), which only a harness speaks, on serve's gateway alone. */
+export type ProxyWire = Wire | "gemini-generate";
+/** What a harness's facts say its model is reached on: a ProxyWire of the host's proxy, or `plan`: none, its model is its
  *  vendor's, billed to its owner's plan on the owner's own key (Cursor), so no request of it reaches a proxy of the host's
  *  and no provider, key or catalog of the host's is its. */
-export type HarnessWire = Wire | "plan";
+export type HarnessWire = ProxyWire | "plan";
 
 /** What a harness is, as its adapter states it: the host reads these and never branches on a harness's name. They
  *  describe the harness; none renames or reshapes what its model sees, and none turns its own built-ins, sandbox or
