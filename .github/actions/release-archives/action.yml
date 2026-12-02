@@ -1,9 +1,9 @@
 name: Release archives
 description: >-
   Builds the release's archives from the checkout (a release tag, or a cut tagged in this checkout) and verifies them, as the
-  publish job publishes them: the build, the daemon, the fold, the source checks, verify:packages and verify:source. It leaves
+  release publishes them: the build, the daemon, the fold, the source checks, verify:packages and verify:source. It leaves
   .release/ with the archives and their receipts, the folded changelogs under .release/changelog/, and the tree it built in
-  .release/tree. Used by release.yml's publish job and by ci.yml's release-archives job in the merge queue, so both make the
+  .release/tree. Used by release.yml's verify job and by ci.yml's release-archives job in the merge queue, so both make the
   archives the same way. Node and the repository's pnpm are set up by the caller. With prebuilt, .release/ already holds the
   queue's verified archives: the checkout is still built, and when it packs every one of them byte for byte the checks and the
   verification are the queue's and are skipped; otherwise those archives are dropped and this build is checked and verified.
@@ -12,7 +12,7 @@ inputs:
     description: The release version the fold writes (a leading v, as in the tag, is dropped).
     required: true
   prebuilt:
-    description: "'true' when .release/ holds the merge queue's archives of this tree (release.yml's publish job)."
+    description: "'true' when .release/ holds the merge queue's archives of this tree (release.yml's verify job)."
     required: false
     default: 'false'
 runs:
@@ -23,12 +23,12 @@ runs:
     - shell: bash
       run: pnpm run build
     # @parcha/agentrun-computer publishes the daemon, dist/computerd-linux-amd64 and -arm64, which Go builds;
-    # verify:packages stops the release without them. Pinned by commit: the publish job holds the npm OIDC token.
+    # verify:packages stops the release without them. Pinned by commit, as every action of a workflow that holds an OIDC token.
     - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       with:
         go-version-file: packages/computer/daemon/go.mod
         cache: false
-    # No VCS stamp: the queue builds its own cut of the tag's tree, a commit the tag may not be, and the publish job takes the queue's
+    # No VCS stamp: the queue builds its own cut of the tag's tree, a commit the tag may not be, and the verify job takes the queue's
     # archives only when its own build packs the same bytes. The daemon's version is its -X main.version, not the commit.
     - shell: bash
       env:
@@ -86,7 +86,7 @@ runs:
     - shell: bash
       if: inputs.prebuilt != 'true' || steps.match.outputs.matched != 'true'
       run: pnpm run verify:source
-    # What the publish job needs besides the archives: the folded changelogs (the release notes, and release-preflight's check
+    # What the release needs besides the archives: the folded changelogs (the release notes, and release-preflight's check
     # that the tree is the tag plus the fold) and the tree these archives are of.
     - name: Keep the folded changelogs and the tree with the archives
       shell: bash

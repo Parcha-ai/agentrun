@@ -585,7 +585,7 @@ test('a tag that carries no fragment needs a clean tree, as before', () => tagge
 }));
 
 test('the release workflow folds what its tag carries after the daemon is built from the tagged tree, before it packs anything, and the preflight checks it after', () => {
-  // The build, the fold and the checks are .github/actions/release-archives, run by the publish job or by the merge queue's run.
+  // The build, the fold and the checks are .github/actions/release-archives, run by the verify job or by the merge queue's run.
   const archives = readFileSync(new URL('../.github/actions/release-archives/action.yml', import.meta.url), 'utf8');
   const inArchives = text => { const index = archives.indexOf(text); assert.ok(index > 0, `the archives action runs ${text}`); return index; };
   const foldStep = inArchives('run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"');

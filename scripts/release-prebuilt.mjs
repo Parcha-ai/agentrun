@@ -1,13 +1,13 @@
-// The archives the merge queue built for a release cut, so the publish job need not build them again. ci.yml's release-archives
+// The archives the merge queue built for a release cut, so the verify job need not build them again. ci.yml's release-archives
 // job, in the merge queue's run of a main commit, cuts that commit as release-cut.yml will (scripts/release-cut.mjs --local), builds
-// and verifies the cut's archives as the publish job does (.github/actions/release-archives), and keeps `.release/` as the artifact
+// and verifies the cut's archives as the verify job does (.github/actions/release-archives), and keeps `.release/` as the artifact
 // `release-archives-<tree>`, named for the cut's tree. A tag cut off main is that main commit plus the release's own files, so when
 // its tree is the tree the queue's run cut, those are its archives, verified.
 //   node scripts/release-prebuilt.mjs   (GITHUB_REPOSITORY, GH_TOKEN, GITHUB_OUTPUT; the checkout is the tag)
 // It writes prebuilt=true with prebuilt-run and prebuilt-artifact, or prebuilt=false and why. It never fails a release: a
-// lookup that cannot be read, or finds nothing, leaves the publish job to build the archives itself.
+// lookup that cannot be read, or finds nothing, leaves the verify job to build the archives itself.
 //   node scripts/release-prebuilt.mjs --match   (GITHUB_OUTPUT; the checkout is the tag, built and folded, the queue's .release/ in it)
-// The publish job still builds the tag, on its own runner; it takes the queue's archives only when this build packs every one of
+// The verify job still builds the tag, on its own runner; it takes the queue's archives only when this build packs every one of
 // them byte for byte (matched=true). Then the queue's verification is of these bytes. Anything else is matched=false: the job
 // verifies its own build, as it did before the queue built any.
 import { execFileSync } from 'node:child_process';
@@ -121,5 +121,5 @@ if (isMain(import.meta) && process.argv.includes('--match')) {
   }
   const lines = said.found ? [`prebuilt=true`, `prebuilt-run=${said.run}`, `prebuilt-artifact=${said.artifact}`] : ['prebuilt=false'];
   if (output) appendFileSync(output, `${lines.join('\n')}\n`);
-  console.log(said.found ? `The merge queue's run ${said.run} built and verified this tree's archives (${said.artifact}): the publish job takes those.` : `${said.reason}: the publish job builds the archives.`);
+  console.log(said.found ? `The merge queue's run ${said.run} built and verified this tree's archives (${said.artifact}): the verify job takes those.` : `${said.reason}: the verify job builds the archives.`);
 }
