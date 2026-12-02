@@ -196,8 +196,9 @@ export interface ProviderPolicy {
   readonly refusedStatus?: number;
   /** An error answer of the provider's that no retry can mend (a subscription plan's limit reached), read from its status
    *  and its body: the words and code its client is answered with instead, at `refusedStatus`, so the client never asks
-   *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. */
-  finalError?(status: number, body: string): { message: string; code: string } | undefined;
+   *  again and its run ends in those words. Undefined: the provider's answer goes through as it came. `request.answering`:
+   *  whether the request is the turn's answer request (`answers`) or a side call beside it. */
+  finalError?(status: number, body: string, request: { answering: boolean }): { message: string; code: string } | undefined;
 }
 
 export interface ModelUsageReport extends ProxyUsage {
@@ -2123,7 +2124,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const text = await upstream.text();
         let final: { message: string; code: string } | undefined;
         try {
-          final = policy.finalError?.(upstream.status, text);
+          final = policy.finalError?.(upstream.status, text, { answering });
         } catch (error) {
           say(`model proxy (${policy.id}): whether an error answer is final could not be read`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
         }
