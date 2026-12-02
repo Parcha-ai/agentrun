@@ -44,7 +44,7 @@ test("a run on two models, a decision, two paid tools and a browser: a line per 
   assert.deepEqual(lines.map((one) => `${one.meter}/${nameOf(one)}`), ["tokens/anthropic/claude-sonnet-5-5", "tokens/jev", "tokens/openai/gpt-6.1-mini", "tools/fake", "tools/monid", "browser_time/browserbase"], "tokens first, then tools, then browser time, each by its name");
 
   const sonnet = line(lines, "tokens", "anthropic/claude-sonnet-5-5");
-  assert.deepEqual(sonnet, { meter: "tokens", model: "anthropic/claude-sonnet-5-5", provider: "anthropic", charged_by: null, quantity: 2700, unit: "token", basis: "reported", attempt: null, billable: true, usd: 0.05, requests: 2, tokens: { input: 1800, output: 300, cache_read: 500, cache_write: 100 }, unmetered_requests: 0 });
+  assert.deepEqual(sonnet, { meter: "tokens", model: "anthropic/claude-sonnet-5-5", provider: "anthropic", charged_by: "anthropic", quantity: 2700, unit: "token", basis: "reported", attempt: null, billable: true, usd: 0.05, requests: 2, tokens: { input: 1800, output: 300, cache_read: 500, cache_write: 100 }, unmetered_requests: 0 });
   const mini = line(lines, "tokens", "openai/gpt-6.1-mini");
   assert.equal(mini.basis, "estimate", "priced from a table");
   assert.equal(mini.quantity, 350);

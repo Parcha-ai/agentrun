@@ -9,6 +9,10 @@
 //                                                no Workspace: a harness's working directory, and its private files
 //                                                in harness/<claim's epoch>, swept at that claim's end
 //                                                (runner/cli-run-spec.ts)
+//   <data>/scratch-aside/<run>.<epoch>.<ms>.<hex>
+//                                                a run's scratch folder moved aside whole, in one rename under the
+//                                                scratch's hold, and removed after the hold is let go
+//                                                (scratchAsideFolder; runner/cli-run-spec.ts setAside)
 //   <data>/disk/agents/<agent>/runs/<run>/recordings
 //                                                a run's screen recordings (recordingsFolder): beside work/, never in
 //                                                its Workspace, so the agent neither reads nor changes them; on this
@@ -74,6 +78,10 @@ export const sourceRunControlFolder = (dataDir: string, agentId: string, runId: 
 export const scratchFolder = (dataDir: string, agentId: string, runId: string): string =>
   join(dataDir, "scratch", agentDirName(agentId), checkId(runId, "run"));
 
+/** Where a run's scratch folder goes, whole, in one rename under the scratch's hold, to be removed once the hold is let
+ *  go: `<data>/scratch-aside` (0700). Beside `<data>/scratch`, on the same file system, so the move is one rename. */
+export const scratchAsideFolder = (dataDir: string): string => join(dataDir, "scratch-aside");
+
 /**
  * The segments of relative path `path`: "" and "." are the root itself (no segments). Anything that could name a place
  * outside the root, or name one place two ways, is ESCAPE: an absolute path, a "." or ".." segment, an empty segment
@@ -91,6 +99,14 @@ export function relativeSegments(path: string): string[] {
     if (segment === "") refuse("has an empty segment");
     if (segment === "." || segment === "..") refuse(`has a "${segment}" segment`);
   }
+  return segments;
+}
+
+/** The segments of grep's `skip` (GrepOptions skip), checked as every path is (relativeSegments): a folder below the
+ *  root. "" and "." name the root, and a grep that skips the root would answer nothing, so they are REFUSED. */
+export function skipSegments(skip: string): string[] {
+  const segments = relativeSegments(skip);
+  if (segments.length === 0) throw new WorkspaceError("REFUSED", `grep's skip ${JSON.stringify(skip)} names the root: it names a folder below the root, never the root itself`, { path: skip });
   return segments;
 }
 

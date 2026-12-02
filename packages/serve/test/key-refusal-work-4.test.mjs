@@ -5,4 +5,4 @@
 import { test } from "node:test";
 import { costlyWork } from "./fixtures/key-refusal-work.mjs";
 
-test("the texts the reads cost most on visit at most WORK characters per character, each read at most READ_MOST, 32 KiB to 512 KiB (part 4 of 4: runs of HTML's &#8203;; runs of percent-encoded zero-width spaces; a call's stop inside an OSC title never ended; runs of empty literals joined by +)", (t) => costlyWork(t, 4));
+test("the texts the reads cost most on visit at most WORK characters per character, each read at most READ_MOST, 32 KiB to 512 KiB (part 4 of 4: runs of HTML's &#8203;; runs of percent-encoded zero-width spaces; a call's stop inside an OSC title never ended; runs of empty literals joined by +)", { timeout: 600_000 }, (t) => costlyWork(t, 4));

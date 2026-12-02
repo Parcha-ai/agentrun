@@ -264,3 +264,14 @@ test("the two-line refusal split across both its lines and three network chunks 
   assert.ok(first > 0 && second > event.indexOf('\ndata: "error"') && event.indexOf('\n\n') > second, 'each chunk boundary sits inside its line');
   await refusedOnce(t, [event.slice(0, first + 4), event.slice(first + 4, second), event.slice(second)], 'three chunks');
 });
+
+test("a booked request's record keeps the host its gateway says served it, so a reader can say whose money it drew; one that names none keeps none", async (t) => {
+  const answered = (headers) => async () => new Response('data: {"done":true,"usage":{"in":7,"out":2}}\n\n', { status: 200, headers: { 'content-type': 'text/event-stream', ...headers } });
+  for (const [headers, served] of [[{ 'x-litellm-model-api-base': 'https://acme-east.openai.azure.com/openai' }, 'acme-east.openai.azure.com'], [{ 'x-litellm-model-api-base': 'https://api.openai.com/v1' }, 'api.openai.com'], [{}, undefined]]) {
+    const { store } = await booked(t, answered(headers));
+    const turns = (await store.read('chat:b')).filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data);
+    assert.equal(turns.length, 1);
+    assert.equal(turns[0].servedHost, served, String(served));
+    assert.equal('servedHost' in turns[0], served !== undefined, 'none named: no key');
+  }
+});

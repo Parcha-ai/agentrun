@@ -92,8 +92,8 @@ async function deadClaim(store, dir) {
 
 /** A run of `harness` stored with its launch (`launch`: more of its body, as the server writes it), and a runner whose
  *  dispatch resolves a CLI harness to cliRunSpecFromLaunch. `crashed`: a first claim died with its folder in place
- *  (deadClaim) before this runner starts. `body`: more of the revision's body. */
-async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}, crashed = false, body = {} }) {
+ *  (deadClaim) before this runner starts. `body`: more of the revision's body. `deps`: more of the spec's deps. */
+async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}, crashed = false, body = {}, deps: given = {} }) {
   assert.equal(typeof spec.cliRunSpecFromLaunch, "function", "runner/cli-run-spec.js exports cliRunSpecFromLaunch");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-spec-"));
   await prepare?.(dir);
@@ -113,7 +113,7 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
   await server.flush?.();
   const dead = crashed ? await deadClaim(store, dir) : undefined;
   const computers = noComputer();
-  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: computers.forClaim, serverFacts: OWN_MACHINE };
+  const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: computers.forClaim, serverFacts: OWN_MACHINE, ...given };
   runner = startRunner({
     store,
     name: "runner-a",
@@ -191,7 +191,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   const env = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }), ...more };
   const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, ...(archil ? { makeArchilDisk: () => archil, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } : {}), serverFacts: OWN_MACHINE, ...given };
   built = await spec.cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given) }, deps, claim);
-  return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead };
+  return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead, server, store };
 }
 
 /** The shared computerForClaim(launch, store, deps), stood in for a runner place: no computer, and its release counted.
@@ -420,35 +420,43 @@ test("a CLI claim's start sweeps every earlier claim's folder of its run, never 
   assert.equal(existsSync(other(dir)), true, "another run's folder stays");
 });
 
-test("a claim's sweep removes its own private folder, and the scratch folder only once no other claim's is in it", async (t) => {
+// The store's word on the run (its epoch, the runner holding it), as recorded() reads it.
+const recordedAt = (epoch, runner = null) => async () => ({ epoch, runner });
+
+test("a claim's end sweep keeps the scratch for a later claim the store records holding it, else takes it whole, and the agent's folder once no run's is in it", async (t) => {
   assert.equal(typeof spec.sweepScratch, "function", "runner/cli-run-spec.js exports sweepScratch");
+  const { scratchHold } = await import("../dist/store/scratch-hold.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-sweep-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hold = scratchHold(dir, "run-1");
   const agent = join(dir, "scratch", "agent-1");
   const scratch = join(agent, "run-1");
   const harnesses = join(scratch, "harness");
   const parents = [harnesses, scratch, agent];
-  for (const epoch of ["1", "2"]) mkdirSync(join(harnesses, epoch, "codex-home"), { recursive: true });
+  for (const epoch of ["1", "3"]) mkdirSync(join(harnesses, epoch, "codex-home"), { recursive: true });
   mkdirSync(join(agent, "run-2", "harness", "1"), { recursive: true });
-  await spec.sweepScratch(harnesses, 1, parents);
-  assert.equal(existsSync(join(harnesses, "1")), false, "the late claim's own folder is gone");
-  assert.equal(existsSync(join(harnesses, "2", "codex-home")), true, "the next claim's folder stays, whole");
-  await spec.sweepScratch(harnesses, 2, parents);
-  assert.equal(existsSync(scratch), false, "the last claim's sweep takes the scratch folder with it");
+  // Claim 1 lets go late: the run ended (epoch 2) and a follow-up's claim 3 holds it, its folder laid.
+  await spec.sweepScratch(harnesses, 1, parents, recordedAt(3, "runner-b"), hold);
+  assert.equal(existsSync(join(harnesses, "3", "codex-home")), true, "the later claim's folder stays, whole");
+  // The same, with the store recording no runner at 3 (released): the folder named 3 keeps nothing.
+  await spec.sweepScratch(harnesses, 1, parents, recordedAt(3), hold);
+  assert.equal(existsSync(scratch), false, "the scratch goes whole");
   assert.equal(existsSync(join(agent, "run-2", "harness", "1")), true, "another run's folder stays, and the agent's folder with it");
-  await spec.sweepScratch(harnesses, 3, parents);
   rmSync(join(agent, "run-2"), { recursive: true });
-  await spec.sweepScratch(join(agent, "run-3", "harness"), 1, [join(agent, "run-3", "harness"), join(agent, "run-3"), agent]);
+  mkdirSync(join(agent, "run-3", "harness", "1"), { recursive: true });
+  await spec.sweepScratch(join(agent, "run-3", "harness"), 1, [join(agent, "run-3", "harness"), join(agent, "run-3"), agent], recordedAt(2), scratchHold(dir, "run-3"));
   assert.equal(existsSync(agent), false, "the agent's scratch folder goes once no run's is in it");
 });
 
-// A killed runner's claim, and a sweep cut off partway (the runner killed while it removed): whatever is left of an
-// earlier claim's folder, a later claim of the run removes at its start (sweepEarlier) or its end (sweepScratch), and a
-// sweep run twice over the same state does nothing more. A later claim's folder is never touched.
+// A killed runner's claim, and a sweep cut off partway (the runner killed while it removed): whatever is left, a later
+// claim of the run removes at its start (sweepAtStart) or its end (sweepScratch), and a sweep run twice over the same
+// state does nothing more.
 test("a sweep cut off partway is finished by the run's next sweep, and an earlier claim's leftovers never outlive the run", async (t) => {
-  assert.equal(typeof spec.sweepEarlier, "function", "runner/cli-run-spec.js exports sweepEarlier");
+  assert.equal(typeof spec.sweepAtStart, "function", "runner/cli-run-spec.js exports sweepAtStart");
+  const { scratchHold } = await import("../dist/store/scratch-hold.js");
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-sweep-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hold = scratchHold(dir, "run-1");
   const scratch = join(dir, "scratch", "agent-1", "run-1");
   const harnesses = join(scratch, "harness");
   const parents = [harnesses, scratch, dirname(scratch)];
@@ -456,17 +464,55 @@ test("a sweep cut off partway is finished by the run's next sweep, and an earlie
   mkdirSync(join(harnesses, "1", "home", "sessions"), { recursive: true });
   writeFileSync(join(harnesses, "1", "home", "sessions", "a.jsonl"), "{}\n");
   mkdirSync(join(harnesses, "2", "home"), { recursive: true });
-  mkdirSync(join(harnesses, "4", "home"), { recursive: true });
-  await spec.sweepEarlier(harnesses, 3);
-  assert.deepEqual(readdirSync(harnesses), ["4"], "claim 3's start sweeps 1 and 2, never the later claim 4's folder");
-  await spec.sweepEarlier(harnesses, 3);
-  assert.deepEqual(readdirSync(harnesses), ["4"], "run again, it does nothing more");
-  // Claim 4's end sweep cut off after its own folder went, before its parents did: the next sweep finishes it.
-  rmSync(join(harnesses, "4"), { recursive: true });
-  await spec.sweepScratch(harnesses, 4, parents);
+  await spec.sweepAtStart(harnesses, 3, recordedAt(3, "runner-a"), hold);
+  assert.deepEqual(readdirSync(harnesses), ["3"], "claim 3's start sweeps 1 and 2 and lays its own");
+  await spec.sweepAtStart(harnesses, 3, recordedAt(3, "runner-a"), hold);
+  assert.deepEqual(readdirSync(harnesses), ["3"], "run again, it does nothing more");
+  // Claim 3's end sweep cut off after its own folder went, before its parents did: the next sweep finishes it.
+  rmSync(join(harnesses, "3"), { recursive: true });
+  await spec.sweepScratch(harnesses, 3, parents, recordedAt(4), hold);
   assert.equal(existsSync(dirname(scratch)), false, "the run's and the agent's scratch folders are gone");
-  await spec.sweepScratch(harnesses, 4, parents);
-  await spec.sweepEarlier(harnesses, 5);
+  await spec.sweepScratch(harnesses, 3, parents, recordedAt(4), hold);
+});
+
+// A claim's end reads the store again, under the hold, never the row its spec read at the build: a follow-up claimed on
+// another runner after this claim's run ended holds the scratch then, and this claim's release leaves it to that claim.
+test("a CLI claim's release reads the store at its end: a follow-up claimed since its run ended keeps the run's scratch", async (t) => {
+  const { spec: built, cwd, claim, server, store } = await specOn(t, "opencode");
+  await store.runs.update(claim, { state: "ended", summary: "done" });
+  await server.runs.reopen(RUN, { kind: "steer", body: { text: "go on" } });
+  const [next] = await store.runs.claimMany("runner-b", 1, { leaseMs: 60_000 });
+  assert.equal(next?.epoch, claim.epoch + 2, "the follow-up's claim, on runner-b");
+  mkdirSync(join(cwd, "harness", String(next.epoch), "home"), { recursive: true });
+  writeFileSync(join(cwd, "notes.md"), "the follow-up's own file\n");
+  await built.release();
+  assert.equal(readFileSync(join(cwd, "notes.md"), "utf8"), "the follow-up's own file\n", "the follow-up's working directory stays");
+  assert.equal(existsSync(join(cwd, "harness", String(next.epoch), "home")), true, "with its folder");
+});
+
+// A claim whose start cannot have its run's scratch hold within the wait (another claim or sweep keeps it) is refused for
+// good: the run fails in words that say so, its harness never started, and the runner does not take it up again unseen.
+test("a CLI claim whose scratch hold stays taken past its wait is refused: the run fails in words, its harness never started", async (t) => {
+  const { scratchHold } = await import("../dist/store/scratch-hold.js");
+  const gateway = await responsesGateway(t, "Never asked.");
+  const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
+  let letGo;
+  const keeping = new Promise((resolve) => (letGo = resolve));
+  let other;
+  t.after(() => {
+    letGo();
+    return other;
+  });
+  const prepare = (dir) => new Promise((taken) => {
+    other = scratchHold(dir, RUN)(async () => {
+      taken();
+      await keeping;
+    });
+  });
+  const { row } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, prepare, deps: { scratchHoldWaitMs: 200 } });
+  assert.equal(row.state, "failed", `the run failed: ${JSON.stringify(row)}`);
+  assert.match(JSON.stringify(row), /could not be swept before its harness started: run run-1: its scratch folder stayed held by another claim or sweep for 200 ms/);
+  assert.equal(gateway.seen.length, 0, "no model request: the harness never started");
 });
 
 // A run whose effort is above its harness's highest level (a revision's or the host's "max"; OpenCode's and Codex's

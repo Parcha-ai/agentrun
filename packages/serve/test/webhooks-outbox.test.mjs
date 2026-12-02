@@ -363,7 +363,9 @@ describe("the outbound webhook: the outbox, its tries and its durability", { con
     const run = await startRun(api, "soon", `Answer once ${gate} exists.`);
     // The first read comes late, as on a starved runner: the run is still working then.
     await new Promise((resolve) => setTimeout(resolve, 2_000));
-    await follow(api, run.run_id, ["working"]);
+    // The run waits on `gate`, so a longer bound costs nothing when it starts at once. A starved runner (CI under load)
+    // once took over 30 s to start it: the run still read queued at follow's default bound.
+    await follow(api, run.run_id, ["working"], { deadlineMs: 120_000 });
     // The stop drains the run's turn: it answers, and is carried back, while the server closes.
     writeFileSync(gate, "");
     await first.close();

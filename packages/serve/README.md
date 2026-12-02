@@ -601,6 +601,12 @@ entry (`max_concurrent_runs`, beside `run_memory_mib`).
 A data directory serves one AgentRun Server at a time: a second server on the same data root is refused at start
 (`server.lock`).
 
+A runs list reads each run's listing from the run's row. The server rebuilds a working run's listing at most once per
+`AGENTRUN_LISTING_MIN_MS` (default 2000 ms), and each pass of that rebuild stops once its builds took
+`AGENTRUN_LISTER_PASS_MS` (default 50 ms), so it never takes the server's CPU by itself, however many runs work at once.
+A list that finds a listing behind builds it before answering. `GET /v2/runs/{id}` and the timeline read the run itself.
+A run that ends gets its final listing in the next pass.
+
 `GET /v2/capacity`, with the token, says how much room the runners have, read from the store alone. A server with no
 runner beside it (`--no-runner`, `AGENTRUN_API_ONLY=1`) answers it for every runner on its store. Read it to size the
 runners by backlog, not by CPU. It gives:
@@ -1462,8 +1468,12 @@ owner's.
 - **Before you upgrade.** In Archil mode, an agent's files from before this release stay on the old server disk at
   Archil; the agent starts on a new disk of its own. `diskId` is no longer a setting: there is no server-wide disk, and
   no agent falls back to one.
-- **Later, narrower tokens.** Archil's tokens reach a whole disk; nothing narrower exists today. If Archil ships
-  path-scoped tokens, a run's token narrows from its disk to its own folder with no other change.
+- **Who holds a run's token.** Archil's tokens reach a whole disk; nothing narrower exists today (a token user names
+  no folder, and a mount names its folder on the client's side). So the token stays out of the run's reach: the runner
+  mints it for the computer that mounts the run's folder, whose root helper alone takes it, and the run's tools in that
+  computer never see it. The folder Workspace a runner hands a run's own process refuses `mountSpec()` and mints
+  nothing. If Archil ships path-scoped tokens, a run's token narrows from its disk to its own folder with no other
+  change.
 
 **A Daytona computer's snapshot.** `AGENTRUN_DAYTONA_SNAPSHOT` names the snapshot (its id or name) every Daytona
 computer is made from, as `AGENTRUN_DOCKER_IMAGE` names Docker's image; unset, it is Daytona's default snapshot. One of
@@ -2218,7 +2228,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `bash_signal` | Send a background process's group `TERM`, `INT` or `KILL`: `{id, signal}` | an agentic definition whose place is a sandbox | no, no |
 | `bash_list` | List the run's background processes: id, state or exit code, output size, start time and command | an agentic definition whose place is a sandbox | no, no |
 | `ask_person` | Ask the person who started the run; the turn ends until a message answers | nothing | no, no |
-| `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
+| `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
 | `web_search` | Search the web, natively where the harness or the model's provider can, else through Parallel where the server holds its key, else keyless through Exa, or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
 | `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
@@ -2258,7 +2268,8 @@ absolute http(s) only, each once without its fragment, are the page's link targe
 text (a JSON body's: those of its string values, so an API's `url` or `shortlink` field is one; an XML body's, an Atom
 or RSS feed's, read with its entities undone, so an entry's `<link href>` is one); an HTML page fetched
 directly gives its link targets alone. They come with the part at offset 0: at most 200, in 20,000 characters, with
-`links_omitted` counting those left out. A page is fetched once a run, at the first call for its URL, through either provider, and the
+`links_omitted` counting those left out. An HTML page fetched directly with more links than its reader resolves (20,000,
+or 4,000,000 characters of links) adds `links_truncated: true`: the links and the count are then of its first links. A page is fetched once a run, at the first call for its URL, through either provider, and the
 run keeps what it read of its last 8 pages by the URL asked for: every later part of that URL comes from it, with no
 request, so a page's parts are always one read's. Through Parallel that is one billed extract a page a run, asked for
 its first 1,000,001 characters (the extract has no offset: its text always starts at the page's start). A refusal or a
@@ -2651,10 +2662,13 @@ every browser call is refused. Under a cap the browser's time is held before it 
 
 The owner watches a run's browser live from the console, and takes it over: the same view for every vendor (pi-browser's
 own viewer, a screencast of the page the agent is on), never the vendors' own live-view links, which stay in the run's
-process. As a session opens, the run's process runs its viewer on a loopback port of its own and hands it to the server in
-one file in the run's directory, outside `work/` (`browser-live/<session>.json`, one file per session, 0600), which goes
-when that session ends: a session's end never touches another's, so a relaunch's old session never hides its new one's
-view. A session a restarted process keeps (it was still running at the vendor) gets its viewer handed over again by the
+process. As a session opens, the run's process runs its viewer and its runner hands it to the server through the store,
+under the run's claim (one row per session, its token sealed), which goes when that session ends: a session's end never
+touches another's, so a relaunch's old session never hides its new one's view. Where the viewer listens is the
+runner's choice, never the run's: for a run in a process of its own, the runner makes the listening socket (on loopback,
+or on its `AGENTRUN_RUNNER_LIVE_HOST` address) and hands it to the process, and every hand-over names that socket's port
+and the runner's host, whatever the process says. The server connects only to loopback or to a host its
+`AGENTRUN_RUNNER_HOSTS` lists; a row naming any other host is refused, said once on its log (`live_host_refused`). A session a restarted process keeps (it was still running at the vendor) gets its viewer handed over again by the
 new process, with a new token, and nobody holding the browser. `GET /v2/runs/{id}/browser` answers `{state: "live", viewer}` while a session is open (`viewer`, a link on this server
 with its token in the fragment), `{state: "none"}` when the run has a browser but no session is open, and
 `{state: "off", reason}` when it has none: its agent has no `browser` tool, or its browser resolves unavailable here (the
@@ -4373,6 +4387,16 @@ token without the header is refused, not served every workspace's rows) and the 
 A proxy checks it before it forwards, on each instance: during a rolling deploy an instance of an earlier build ignores
 the header and serves every row. The backend names the workspace itself: it overwrites, never passes through, an
 `AgentRun-Workspace` header its own callers send.
+
+Every answer to a request served in a workspace carries the `AgentRun-Workspace` response header, its value the
+request's workspace exactly, whatever the answer: JSON, a timeline's event stream, a file's bytes, `HEAD`, an
+idempotent replay, and errors too. No answer to a request without the header carries it, nor one refused before it is
+served in its workspace (a malformed name, no server token, an operation outside the scoped routes).
+`features.workspaces.echoed` is true where this holds, as `enforced` is, and absent on an earlier build. A proxy that
+caches what `GET /capabilities` said can then check each answer instead of trusting the cache: once an instance says
+`echoed`, an answer below 400 without the header, or naming another workspace, came from a server that did not keep the
+request in its workspace (an earlier build reached during a rollback or a mixed-version deploy), so the proxy drops it
+and asks the instance again.
 
 `agentrun-serve workspace-backfill FILE [--apply]` puts agents made before the backend sent the header in a workspace:
 FILE is `{"<agent id>": "<workspace>"}`. It sets an agent with none, refuses one in another workspace and keeps it, and
@@ -6310,8 +6334,10 @@ carries no cost at all, as from a provider that does not price the model. The te
   run needs are read from the store at its claim, opened with the seal key, and are put on that run's environment alone.
   It gets none of the computer providers' account keys ([Sandbox](#sandbox)), not the Archil account key
   (`ARCHIL_API_KEY`), from which the claim mints the run's own mount credential, and not the Composio account key
-  (`COMPOSIO_API_KEY` and `AGENTRUN_COMPOSIO_API_KEY`), which the runner sends only as a granted Composio server's MCP header. A tool key reaches it only when its
-  revision names a tool the key unlocks (`MONID_API_KEY` a monid tool, `BROWSERBASE_API_KEY` and `KERNEL_API_KEY` `browser`; a workflow's
+  (`COMPOSIO_API_KEY` and `AGENTRUN_COMPOSIO_API_KEY`), which the runner sends only as a granted Composio server's MCP header. A run in a
+  process of its own never gets the monid key (`MONID_API_KEY`) either: its runner holds it and makes each of the run's
+  monid calls for it, only to an endpoint the run's revision pinned, booked on the run's ledger. A tool key reaches it only when its
+  revision names a tool the key unlocks (`MONID_API_KEY` a monid tool in the runner's process, `BROWSERBASE_API_KEY` and `KERNEL_API_KEY` `browser`; a workflow's
   tools are those its model and call nodes name), and a model key only when its model needs it ([Models](#models)), read
   from the revision at each claim, a resume after a restart included.
 - A variable named like a key that is not on the launcher's list (`capabilities.secrets.names`) is left out of every

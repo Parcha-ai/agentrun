@@ -250,6 +250,42 @@ test("the timeout option is the bound: a signal the caller fires, asked for each
 	assert.deepEqual((await cut.api.call("GET", "https://api.example.test/c", { timeoutMs: 5437 })).error, { code: "timeout", message: "GET /c did not answer within 5.4 s" });
 });
 
+test("maxBytes holds an accepted body to its cap: one past it by Content-Length or as it comes fails limit, is cancelled, and is never sent again; one within it, and every call without it, comes whole", async () => {
+	const cap = 1024;
+	let pulled = 0;
+	let cancelled = false;
+	const endless = () =>
+		new ReadableStream({
+			pull(controller) {
+				pulled += 256;
+				controller.enqueue(new Uint8Array(256));
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+	const calls = [];
+	const { api } = client(async (url) => {
+		calls.push(String(url));
+		if (url.endsWith("/endless")) return new Response(endless());
+		if (url.endsWith("/declared")) return new Response(new Uint8Array(cap + 1), { headers: { "content-length": String(cap + 1) } });
+		return new Response(new Uint8Array(cap));
+	});
+	const flowing = await api.call("GET", api.url("/endless"), { retry: true, maxBytes: cap });
+	assert.equal(flowing.ok, false);
+	assert.equal(flowing.error.code, "limit");
+	assert.equal(flowing.error.message, "GET /endless: the answer is past 1024 bytes");
+	assert.ok(pulled <= cap + 4 * 256, `pulled ${pulled} bytes of an endless body`);
+	assert.equal(cancelled, true, "the body is cancelled at the cap");
+	const declared = await api.call("GET", api.url("/declared"), { retry: true, maxBytes: cap });
+	assert.equal(declared.error?.code, "limit", "a Content-Length past the cap is refused unread");
+	assert.deepEqual(calls.map((url) => new URL(url).pathname), ["/endless", "/declared"], "neither is sent again, though retry is on");
+	const fits = await api.call("GET", api.url("/fits"), { maxBytes: cap });
+	assert.equal(fits.value?.bytes.length, cap, "a body of the cap's size comes whole");
+	const unbounded = await api.call("GET", api.url("/fits"));
+	assert.equal(unbounded.value?.bytes.length, cap, "no maxBytes, no cap");
+});
+
 test("allPages reads every page, refuses a repeated cursor, and refuses a listing past max", async () => {
 	const pages = { undefined: { items: [1], next: "b" }, b: { items: [2], next: "c" }, c: { items: [3] } };
 	const all = await allPages(async (cursor) => ({ ok: true, value: pages[cursor] }), 5, { vendor: "acme", what: "GET /things" });

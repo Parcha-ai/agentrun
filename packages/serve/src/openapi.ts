@@ -449,7 +449,8 @@ const RUN_USAGE_LINE = {
     meter: { enum: ["tokens", "tools", "browser_time", "compute_time"], description: "`tokens`: model requests, by model. `tools`: paid tool calls, by who charged for them; a workflow decision Parallel answered on its own API (this server's PARALLEL_API_KEY) is one, on the `parallel` line, never on `tokens`. `browser_time`: browser session time, by browser provider. `compute_time`: the time of the computers the run made, by provider and resource (`resource`, a GPU's `gpu_type`), priced by the operator's per-resource settings; sum a provider's lines for its compute figure.", "x-agentrun-serve": "runusage/5" },
     model: { type: ["string", "null"], description: "On `tokens`: the model the requests were sent on, as the run's booking names it (a workflow decision's model too, but for a decision Parallel charged, which is on the `parallel` `tools` line). One line per model and route: the same model reached two ways is two lines. Null on the other meters, and when the record names none." },
     provider: { type: ["string", "null"], description: "On `tokens`: the provider the requests went to, named only when this server sent them there itself (the run's own model on a provider's key). Null behind a model gateway, whose upstream this server does not know, and for a model it did not route (a workflow decision's). On `tools`: the vendor that charged for the calls, the same name as `charged_by` (the vendor that charges for a call is its provider). On `browser_time`: the browser provider. On `compute_time`: the computer provider, as this server's registry names it. Null where the record names none." },
-    charged_by: { type: ["string", "null"], description: "On `tools`: who charged for the calls, whose invoice they land on (`monid`, an MCP server's name, `parallel`). On `compute_time`: the computer provider, the same name as `provider`. Null on the other meters, and when the record names none." },
+    charged_by: { type: ["string", "null"], description: "On `tokens`: whose money the run's own model requests drew, the name a run's allowance for it is kept under (`openai`, `azure`, `anthropic`): the provider of the deployment the model gateway's response said served them (LiteLLM's api_base: `*.openai.azure.com` and `*.services.ai.azure.com` are `azure`, `api.openai.com` is `openai`, `api.anthropic.com` is `anthropic`), else the provider this server sent them to, else the model's primary provider, marked `charged_by_fallback`. The same model served by two deployments is a line each. Null for a workflow decision's and for a model no provider's money pays (a ChatGPT plan's, a Claude login's, a local or faux model). On `tools`: who charged for the calls, whose invoice they land on (`monid`, an MCP server's name, `parallel`). On `compute_time`: the computer provider, the same name as `provider`. Null on `browser_time`, and when the record names none." },
+    charged_by_fallback: { const: true, description: "On `tokens`: `charged_by` is the model's primary provider, because the requests' responses named no deployment that served them. Absent when `charged_by` is the deployment's or this server's own route's.", "x-agentrun-serve": "runusage/8" },
     quantity: { type: ["number", "null"], minimum: 0, description: "In `unit`, as measured: never rounded to a billing increment, never topped up to a minimum. On `tokens`, the requests' input, cache read, cache write and output tokens as each reported them (a workflow decision's as its receipt does; a request that reported none is in `unmetered_requests`, in no token); on `tools`, the charges booked, one per paid call (a decision Parallel charged is one); on `browser_time`, the seconds this server's clock charged the provider's sessions for, its minimum per session included as the browser charged it; on `compute_time`, every second of every such computer of the run's times its figure (vCPUs, GiB of memory, GPUs, or GB of disk over a 730-hour month), a computer still open counted up to `measured_to`. Null when nothing measured it, or when a computer's figure is unknown (its provider said none and its create asked none)." },
     unit: { enum: ["token", "call", "second", "vcpu_second", "gib_second", "gpu_second", "gb_month"] },
     basis: { enum: ["reported", "estimate", "unpriced"], description: "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null." },
@@ -1554,14 +1555,14 @@ const TRIGGER_SOURCE_SENT = sentOf(TRIGGER_ADAPTERS);
 /** budgets/1: a run's budgets (run-limits.ts), as a run body, a trigger's target, a raise's answer and a run's cost carry
  *  them. */
 const RUN_LIMITS_FIGURES = {
-  time_usd: { type: "number", minimum: 0, description: "The dollars of computer and browser time the run may spend beyond its providers' allowances. 0 or more." },
-  other_usd: { type: "number", minimum: 0, description: "The dollars of everything else (model requests, paid tool calls) the run may spend beyond its providers' allowances. 0 or more." },
+  time_usd: { type: "number", minimum: 0, description: "The dollars of computer and browser time the run may spend beyond its providers' allowances. 0 or more. With `other_usd`, one pool every charge its provider's allowance does not cover draws: the split between them is kept and shown, not enforced (`capabilities.budgets.limits` false)." },
+  other_usd: { type: "number", minimum: 0, description: "The dollars of everything else (model requests, paid tool calls) the run may spend beyond its providers' allowances. 0 or more. With `time_usd`, one pool every charge its provider's allowance does not cover draws: the split between them is kept and shown, not enforced (`capabilities.budgets.limits` false)." },
 };
 const RUN_LIMITS_ALLOWANCE = {
   type: "object", additionalProperties: false, required: ["provider", "usd"],
   properties: {
-    provider: { type: "string", minLength: 1, description: "The provider whose charges it pays, named letter for letter as its charges name it: a computer or browser provider GET /v2/settings/prices lists, or a model provider whose key this server takes (anthropic, openai, particle, openrouter). Any other name, another case among them, is `422 not_an_option`." },
-    usd: { type: "number", exclusiveMinimum: 0, description: "Its dollars, above 0." },
+    provider: { type: "string", minLength: 1, description: "The provider whose charges it pays, named letter for letter as its charges name it: a computer or browser provider GET /v2/settings/prices lists, or a model provider (anthropic, openai, azure, particle, openrouter). A model request's charge names the provider that served it, as the model gateway's answer says (the deployment it was routed to), else the model's own provider, marked as a fallback. Any other name, another case among them, is `422 not_an_option`." },
+    usd: { type: "number", exclusiveMinimum: 0, description: "Its dollars, above 0: what only this provider's charges draw, before the rest of the cap." },
   },
 };
 const RUN_LIMITS = {
@@ -1570,7 +1571,7 @@ const RUN_LIMITS = {
     ...RUN_LIMITS_FIGURES,
     allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "What each provider's own allowance pays: each provider at most once (422 `duplicate` at its `provider`). Absent: none. Always sent on a read, `[]` for none." },
   },
-  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. This server enforces only the cap they add up to: `capabilities.budgets.limits` is false while it does, and turns true once it enforces each budget.",
+  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. Each provider's allowance is enforced: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to. A model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider); computer or browser time that neither covers winds the run down, as its cap does. The split of the pool between `time_usd` and `other_usd` is not enforced (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false). A run without allowances is held to its cap alone, as before.",
   "x-agentrun-serve": "budgets/1",
 };
 const START_RUN = closedWith(
@@ -4369,7 +4370,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Cost: {
     ...SO_FAR,
     ...CREDIT_FIELDS,
-    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here: this server enforces only `cap_usd` (`capabilities.budgets.limits` false)." },
+    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false)." },
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.
@@ -4805,8 +4806,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Capabilities: {
     budgets: {
-      type: "object", additionalProperties: false, required: ["limits"],
-      properties: { limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}). False: it takes, keeps, shows and raises them, and enforces only the cap they add up to, so a caller that needs each budget held sends none." } },
+      type: "object", additionalProperties: false, required: ["limits", "allowances"],
+      properties: {
+        limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}), the split of the pool between `time_usd` and `other_usd` included. False: it takes, keeps, shows and raises them, and enforces each provider's allowance (`allowances`) and the cap they add up to, never the split of the pool." },
+        allowances: { type: "boolean", description: "Whether this server enforces each provider's allowance (`limits.allowances`). True: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to; a model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider), and computer or browser time that neither covers winds the run down, as the cap does. A model request's charge names the provider that served it, as the model gateway's answer says, else the model's own provider, marked as a fallback." },
+      },
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
     },
@@ -4875,7 +4879,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           permission: { ...PERMISSION, description: "The server's permission of the tool: its setting, else the owner's default.", "x-agentrun-serve": "approvals/1" },
           default_permission: { enum: [...PERMISSIONS], description: "The owner's default: allow for this server's tools, ask for a catalog tool.", "x-agentrun-serve": "approvals/1" },
           permissions: { type: "array", items: { enum: [...PERMISSIONS] }, description: "The permissions it may be set to.", "x-agentrun-serve": "approvals/1" },
-          ask_needs: { const: "password", description: "Present on a server with accounts off (AGENTRUN_ACCOUNTS=0), on each tool ask is offered for: an approval takes the owner's password sign-in, which this server has none of, so an ask is refused at each call (`needs the owner's approval, and this server has accounts off`), never parked. Absent with accounts on.", "x-agentrun-serve": "approvals/1" },
+          ask_needs: { const: "password", description: "Present on a server with accounts off (AGENTRUN_ACCOUNTS=0), on each tool ask is offered for: an approval takes the owner's password sign-in, which this server has none of, so an ask is refused at each call (`needs the owner's approval, and this server has no owner sign-in`), never parked. Absent with accounts on.", "x-agentrun-serve": "approvals/1" },
           key: { enum: TOOL_KEYS.map((row) => row.id), description: "The tool key that unlocks it (GET /settings/tool-keys' id; the browser's, its vendor's: kernel where Kernel is picked or resolved, else browserbase): saved there, it is read by name like a secret the server is started with, and the tool's `missing` goes at once. Absent when no tool key does.", "x-agentrun-serve": "toolkeys/1" },
         },
       },
@@ -5027,11 +5031,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "webhook/1",
     },
     workspaces: {
-      type: "object", additionalProperties: false, required: ["header", "enforced", "required_for_tokens", "routes"],
+      type: "object", additionalProperties: false, required: ["header", "enforced", "required_for_tokens", "echoed", "routes"],
       properties: {
         header: { const: "AgentRun-Workspace", description: "The request header that names a request's workspace: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, sent with a server token." },
         enforced: { type: "boolean", description: "Whether this server keeps workspaces apart: true on an API-only server (AGENTRUN_API_ONLY=1), where a request that names a workspace reaches that workspace's agents, runs, imported template packages, files and MCP servers alone (and the shared MCP servers' names), another workspace's reading as missing (404), and is refused any operation outside `routes` (403 not_scoped). False on any other server, which refuses the header (400). A proxy that forwards one tenant's requests checks this first, on each instance it sends to: a server of an earlier build ignores the header." },
         required_for_tokens: { type: "boolean", description: "Whether a request without the header is refused (403) for some token: true when the server names the tokens that must send it (AGENTRUN_WORKSPACE_TOKENS). False when every token may leave it out, and a request without it is served every workspace's rows." },
+        echoed: { type: "boolean", description: "Whether every answer to a request served in a workspace carries the `AgentRun-Workspace` response header, its value the request's workspace exactly: JSON, an event stream, a file's bytes, `HEAD`, an idempotent replay and an error alike. True wherever `enforced` is; false on a server that refuses the header. No answer to a request without the header carries it, nor one refused before it is served in its workspace (a malformed name, no server token, an operation outside `routes`). A proxy that forwards one tenant's requests may require the header on each answer below 400 once the instance said `echoed`: an answer without it, or naming another workspace, came from a server that did not keep the request in its workspace. A server of an earlier build leaves this field out.", "x-agentrun-serve": "workspaces/2" },
         routes: { type: "array", items: { type: "string" }, description: "The operationIds a request in a workspace is served, sorted." },
       },
       description: "Workspaces: how a backend in front of this server keeps each of its tenants to its own rows.",
@@ -5228,6 +5233,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const fields: string[] = [];
   // composioperrun/1 again: capabilities' mcp_client.composio_per_run says this server takes that binding (Features).
   fields.push("Features.mcp_client.composio_per_run");
+  // workspaces/2: every answer served in a workspace names it (Features.workspaces.echoed).
+  fields.push("Features.workspaces.echoed");
   for (const [where, added] of Object.entries(FIELD_EXTENSIONS)) {
     const [name, ...down] = where.split("/");
     let object = schemas[name!] as Json & { properties: Record<string, Json> };

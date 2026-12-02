@@ -8824,6 +8824,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 
 
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
+    charged_by_fallback: Literal[True]
     absorbed: Literal["create_race"]
     so_far_usd: float
     unpriced: int
@@ -9255,6 +9256,7 @@ class FeaturesWorkspaces(TypedDict):
     header: Literal["AgentRun-Workspace"]
     enforced: bool
     required_for_tokens: bool
+    echoed: bool
     routes: list[str]
 
 
@@ -9334,6 +9336,7 @@ Usd: TypeAlias = "float"
 
 class CapabilitiesBudgets(TypedDict):
     limits: bool
+    allowances: bool
 
 
 class CapabilitiesLearningModel(TypedDict):

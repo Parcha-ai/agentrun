@@ -77,7 +77,7 @@ import { type Lookup, loopbackAddress, loopbackBind, loopbackBound, servesOthers
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
 import { claudeCliOf, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
-import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, takeOver, urlOf } from "./listen-first.js";
+import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, requestIdOf, takeOver, urlOf } from "./listen-first.js";
 import { IMPORT_ASKED, IMPORT_HEAP_MB, type ImportCandidate, MAX_CANDIDATES } from "./import.js";
 import type { ImportAnswer, ImportTask } from "./import-worker.js";
 import { answerStoreCall, type StoreCall } from "./import-proxy.js";
@@ -101,7 +101,7 @@ import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, 
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
-import { dialHost, liveReachOf, reachForRun, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
+import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
@@ -115,7 +115,7 @@ import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { acknowledgeProjects } from "./source-sync/checkpoint-gate.js";
 import { LocalSources } from "./source-sync/local.js";
 import { beginSourceIO } from "./source-sync/io.js";
-import { createLister } from "./run-listing.js";
+import { createLister, listerTimesOf } from "./run-listing.js";
 import { HELD_WAITS } from "./runner/journal-kinds.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { servedRunTrace } from "./run-trace.js";
@@ -1246,8 +1246,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       files: { upload: true, read: true, range: true, during_run: true },
       /** Whether a request's workspace keeps it to its own agents, runs, imported packages and files (workspace-scope.ts):
        *  the header that names it, `enforced` on an API-only server alone and `required_for_tokens` when a token must send
-       *  it (both set at the answer, as api_keys.routes is), and the operations a scoped request is served (WORKSPACE_ROUTES). */
-      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, routes: [...WORKSPACE_ROUTES].sort() },
+       *  it (both set at the answer, as api_keys.routes is), `echoed` where every answer served in a workspace names it in
+       *  the header (onRequest), as `enforced` is, and the operations a scoped request is served (WORKSPACE_ROUTES). */
+      workspaces: { header: WORKSPACE_NAME, enforced: false, required_for_tokens: false, echoed: false, routes: [...WORKSPACE_ROUTES].sort() },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "learning"] },
       efforts: [...EFFORTS],
@@ -1309,9 +1310,10 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       sdk_runs: { started_at: true, title: true, labels: true, max_open_s: SDK_MAX_OPEN_MS / 1000 },
       triggers: { routes: true, sources: [...SOURCE_KINDS], targets: [...TARGET_KINDS], min_every_s: MIN_EVERY_S, history_kept: HISTORY_KEPT, catchup_window_s: CATCHUP_WINDOW_S, failures_to_pause: FAILURES_TO_PAUSE, webhook: { signing: "standard-webhooks/v1", signatures: [...SCHEME_NAMES], tolerance_s: HOOK_TOLERANCE_S, max_body_bytes: webhook.push!.maxBodyBytes, payload_kept_bytes: PAYLOAD_KEPT_BYTES, at_rest: "sealed" } },
     },
-    /** A run's budgets (run-limits.ts): kept, shown and raised, never enforced yet; `limits` turns true once the server
-     *  enforces each budget, and a caller sends them only then. */
-    budgets: { limits: false },
+    /** A run's budgets (run-limits.ts): `allowances` is true because each provider's allowance is enforced (a charge
+     *  draws its provider's allowance, then the run's pool); `limits` stays false while the pool's split between
+     *  `time_usd` and `other_usd` is not, and turns true once every budget is. */
+    budgets: { limits: false, allowances: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -1483,6 +1485,10 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   const minFreeMib = minFreeMibOf(process.env);
   if (minFreeMib === undefined) throw new Error("AGENTRUN_MIN_FREE_MB is a number of MiB, 0 or more");
   const minFreeBytes = options.minFreeBytes ?? minFreeMib * 2 ** 20;
+  // How often the lister rebuilds a working run's listing, and how long one pass of it builds (run-listing.ts): a value
+  // that is no number of ms stops the start, naming its variable.
+  const listerTimes = listerTimesOf(process.env);
+  if (typeof listerTimes === "string") throw new Error(listerTimes);
   // The template packages, each checked whole (templates.ts readPackage): a broken one stops the start.
   const templates = readPackages(options.templates);
   // One server per data root: the store's owner lock (StoreOwned), then the data root's own (server-lock.ts), both taken
@@ -1493,7 +1499,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // would write the next server's outbox.
   const stops: Array<() => Promise<void>> = [];
   try {
-    return await startHolding(options, data, { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
+    return await startHolding(options, data, { maxRuns, minFreeBytes, listerTimes, learning, boxAllow, templates, ollamaHost, notOwn, lookup, boundLoopback }, stops);
   } catch (error) {
     for (const stop of stops) await stop().catch(() => undefined);
     throw error;
@@ -1520,7 +1526,7 @@ async function whileReplaced<T>(take: () => Promise<T> | T, held: (error: unknow
   }
 }
 
-async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
+async function startHolding(options: ServeOptions, data: string, checked: { maxRuns: number; minFreeBytes: number; listerTimes: { minMs: number; passMs: number }; learning: LearningMode; boxAllow: readonly string[] | "none"; templates: Package[]; ollamaHost: string | undefined; notOwn: readonly string[]; lookup: Lookup; boundLoopback: boolean }, stops: Array<() => Promise<void>>): Promise<Serve> {
   const { maxRuns, minFreeBytes, learning, boxAllow, templates, ollamaHost, notOwn, lookup } = checked;
   // Read again once it listens, from the address it is bound to.
   let boundLoopback = checked.boundLoopback;
@@ -1666,7 +1672,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (AGENTRUN_RELAY_SIGNING_KEY, a secret, so read as the launcher hands it over; a bad one stops the start); any other
   // host is never dialled. A hosted machine a runner in a process of its own made is relayed to that runner's attach
   // listener the same way (dial-relay.ts).
-  const reach = liveReachOf({ AGENTRUN_RUNNER_HOSTS: process.env.AGENTRUN_RUNNER_HOSTS, [RELAY_SIGNING_KEY_ENV]: secret(RELAY_SIGNING_KEY_ENV) }, seal.key);
+  // A host a row names that is none of these is refused in words on the log, once per host.
+  const refusedHosts = new Set<string>();
+  const reach = { ...liveReachOf({ AGENTRUN_RUNNER_HOSTS: process.env.AGENTRUN_RUNNER_HOSTS, [RELAY_SIGNING_KEY_ENV]: secret(RELAY_SIGNING_KEY_ENV) }, seal.key), refused: (host: string) => {
+    if (refusedHosts.has(host) || refusedHosts.size >= 256) return;
+    refusedHosts.add(host);
+    const line = refusedHostWords(host);
+    log ? log(logLine("live_host_refused", { host, line })) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+  } };
   // A runner in a process of its own that relays its dials (dial-relay.ts): one whose attach listener said it is there
   // within RUNNER_STALE_MS on the store's clock (liveRelays), at a host this server dials.
   const relayedNow = async (): Promise<boolean> => (await liveRelays(store.runners)).some((row) => dialHost(row.host, reach) !== undefined);
@@ -1978,6 +1991,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Once per start: whether it relisted the failed runs' listings, and how many rows it marked (run-listing.ts).
     relisted: ({ keyed, marked }) => log?.(logLine("run_listing_relist", { keyed: String(keyed), marked })),
     ...(options.listerIdleMs !== undefined ? { idleMs: options.listerIdleMs } : {}),
+    minMs: checked.listerTimes.minMs,
+    passMs: checked.listerTimes.passMs,
   });
   /** Whether the offers held now were made from `inputs` (offersInputs). */
   const offersMadeFrom = (inputs: readonly (string | undefined)[]): boolean => offersFrom !== undefined && sameInputs(inputs, offersFrom);
@@ -4125,16 +4140,42 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
 
-  /** A definition being saved: refused (422 by field) when it can never run here; else what this host still lacks, and
-   *  its pins (mcpListingOf, monidPinOf), each carrying from `previous` what its grants did not change. A revision that
-   *  names no place is checked where it would run (fallbackPlace). `toolsUnnamed`: a create whose definition names no tools
-   *  (the store has given it its empty list by now), which would get a shell in the default box. `workspace`: the agent's
-   *  (null: in none), whoever asks: its MCP servers are the ones its runs call, and one in a workspace names no paired
-   *  computer. A revision that asks to learn, on a server whose learning switch is off, saves with a warning that its runs
-   *  learn nothing (`unlearned`), whatever kind of agent it is: every run's learning start reads the same switch and the
-   *  same setting (runs-over-store.ts learningStartFor). `asker`: "package" for a template package's apply, whose
-   *  refusal for want of a shell names agent.md's `computer` (place.ts noExecIssue), not a definition's. */
-  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition" }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
+  /** A definition being saved: refused (422 by field) when it can never run here (saveRefusals); else what this host
+   *  still lacks, and its pins (mcpListingOf, monidPinOf), each carrying from `previous` what its grants did not change.
+   *  `toolsUnnamed`, `workspace` and `asker` are saveRefusals'. */
+  async function saveable(revision: NewRevision, previous: RevisionRow | null | undefined, options: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }): Promise<{ warnings: InputIssue[]; stamp: SaveStamp }> {
+    const { unlearned, checked } = await saveRefusals(revision, previous, options);
+    if (!checked) return { warnings: unlearned, stamp: {} };
+    const { blockers, listing, monid, usage, shape, harnessId } = checked;
+    // An agent on a harness that installs on first use starts its install, if it is not in yet: its first run waits for less.
+    const install = harnessId !== undefined && Object.hasOwn(installs, harnessId) ? installs[harnessId] : undefined;
+    if (install) {
+      void install.ensure().catch((error: Error) => log?.(logLine("harness_install_failed", { harness: install.entry.id, message: error.message })));
+    }
+    const mcpPin = listing.pin();
+    // A computer every tool of which is set to deny, here or in the agent's own settings: its runs never start it.
+    const denied = await deniedComputer(shape, settings.get(), shellOf);
+    const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
+    // A model the harness's own catalog has no metadata for runs on its fallback metadata: a warning, never a refusal.
+    const metadata = harnessId === undefined ? undefined : await catalogMissWarning(envAtPlace(env, shape.place), harnessId, (revision.body as AgenticBody).model);
+    return { warnings: [...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+  }
+
+  /** What refuses a definition being saved (422 by field) because it can never run here, thrown in the save's words: the
+   *  checks a save (saveable) and an apply's plan (planTemplate) both make, so a plan never says a create or a revise the
+   *  apply refuses. It writes nothing: it lists the MCP servers the revision grants and pins its Monid grants (mcpListingOf,
+   *  monidPinOf, reads that charge nothing), and the save stamps the pins. A revision that names no place is checked
+   *  where it would run (fallbackPlace). `toolsUnnamed`: a create whose definition names no tools (the store has given it
+   *  its empty list by now), which would get a shell in the default box. `workspace`: the agent's (null: in none), whoever
+   *  asks: its MCP servers are the ones its runs call, and one in a workspace names no paired computer. A revision that
+   *  asks to learn, on a server whose learning switch is off, saves with a warning that its runs learn nothing
+   *  (`unlearned`), whatever kind of agent it is: every run's learning start reads the same switch and the same setting
+   *  (runs-over-store.ts learningStartFor). `asker`: "package" for a template package's apply, whose refusal for want of a
+   *  shell names agent.md's `computer` (place.ts noExecIssue), not a definition's. Answers `unlearned` and, for an agent
+   *  this host runs (none for a native, CLI-learning or SDK agent, which runs elsewhere), what the save goes on with
+   *  (`checked`): the blockers it warns of, its MCP listing, its Monid pin and usage warnings, the shape it checked and its
+   *  harness. */
+  async function saveRefusals(revision: NewRevision, previous: RevisionRow | null | undefined, { toolsUnnamed = false, workspace, asker = "definition" }: { toolsUnnamed?: boolean; workspace: string | null; asker?: NoExecAsker }) {
     // The store's NewRevision keeps the revision's fields under `body` (AgenticBody|WorkflowBody); build the flat shape the
     // host checks (runnable.ts RevisionShape) from it, as shapeOf does for a run's Revision.
     const body = revision.body as AgenticBody & Partial<WorkflowBody>;
@@ -4147,12 +4188,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (overrides.length) throw invalid(overrides.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_MODEL_SETTINGS_UNSUPPORTED })));
       const execution = nativeExecutionOverrides(body);
       if (execution.length) throw invalid(execution.map(field => ({ field: `definition.${field}`, reason: "not_allowed", message: NATIVE_EXECUTION_SETTINGS_UNSUPPORTED })));
-      return { warnings: unlearned, stamp: {} };
+      return { unlearned };
     }
     // A harness this server does not offer (harness-allow.ts), first: an agent's create and save, an inline agent's and a
     // template's agent come through here before anything is written, a CLI-learning or SDK agent's too.
     await refuseHarness(harnessOfBody(body));
-    if (cliLearningOf(body) || sdkOf(body)) return { warnings: unlearned, stamp: {} };
+    if (cliLearningOf(body) || sdkOf(body)) return { unlearned };
     const noPlace = await noPlaceOf(revision, toolsUnnamed, asker);
     await loginNow();
     // A workflow's own issues, as POST /workflows/validate lists them (workflowIssues: the DSL's checks, the durable
@@ -4164,12 +4205,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const { issues } = await workflowIssues(body.workflow);
       if (issues.length) throw invalid(issues.map(({ path, code, message }) => ({ field: `definition.workflow${path}`, reason: "invalid", code, message })));
     }
-    // An agent on a harness that installs on first use starts its install, if it is not in yet: its first run waits for less.
     const harnessId = revision.kind === "agentic" ? harnessOfBody(body) : undefined;
-    const install = harnessId !== undefined && Object.hasOwn(installs, harnessId) ? installs[harnessId] : undefined;
-    if (install) {
-      void install.ensure().catch((error: Error) => log?.(logLine("harness_install_failed", { harness: install.entry.id, message: error.message })));
-    }
     const named = (revision.kind === "agentic" ? { kind: "agentic" as const, ...(body as AgenticBody) } : workflowShape(body as never)) as unknown as RevisionShape;
     const shape = named.place ? named : { ...named, place: await fallbackPlace(named.kind, named.tools ?? []), unnamed: true as const };
     const listing = await mcpListingOf(revision, previous?.mcpPin, workspace);
@@ -4195,17 +4231,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const never = blockers.filter((b) => !b.host).map(issueOf);
     if (noPlace && !never.some((issue) => issue.field === noPlace.field)) never.unshift(noPlace);
     if (never.length) throw invalid(never);
-    const mcpPin = listing.pin();
-    // A computer every tool of which is set to deny, here or in the agent's own settings: its runs never start it.
-    const denied = await deniedComputer(shape, settings.get(), shellOf);
-    const off: InputIssue[] = denied ? [{ field: "definition.computer", reason: "not_allowed", message: computerDeniedWords(denied) }] : [];
-    // A model the harness's own catalog has no metadata for runs on its fallback metadata: a warning, never a refusal.
-    const metadata = harnessId === undefined ? undefined : await catalogMissWarning(envAtPlace(env, shape.place), harnessId, body.model);
-    return { warnings: [...blockers.map(issueOf), ...off, ...unlearned, ...(metadata ? [metadata] : []), ...usage], stamp: { ...(mcpPin ? { mcpPin } : {}), ...(monid ? { monidPin: monid } : {}) } };
+    return { unlearned, checked: { blockers, listing, monid, usage, shape, harnessId } };
   }
 
-  /** Why a new `revision` cannot be saved for want of a place, the one check a save (saveable) and an apply's plan
-   *  (planTemplate) both make, so a plan never says a create the apply refuses: an agentic revision that names no place
+  /** Why a new `revision` cannot be saved for want of a place, one of the checks a save and an apply's plan both make
+   *  (saveRefusals), so a plan never says a create the apply refuses: an agentic revision that names no place
    *  and would be given Docker's box (no tools named, `toolsUnnamed`, or a shell tool), where this server has none and the
    *  runner has no shell (Mode 1), is refused, naming a box or the runner, never given another box (place.ts
    *  noBoxRefusal). On Mode 2 it saves for the runner, as it always did, except on an Archil region with no serverless
@@ -4394,12 +4424,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const was = p.onto?.revision?.kind === "agentic" ? p.onto.revision : undefined;
     const unread = !env[MONID_KEY_ENV]?.trim() && (await pinMonid(tools, { key: undefined, ...(was ? { previous: { grants: (was.body as AgenticBody).tools ?? [], pin: was.monidPin ?? null } } : {}) }));
     const missing = unread && "refused" in unread && !p.missing.includes(MONID_KEY_ENV) ? [...p.missing, MONID_KEY_ENV] : p.missing;
-    // An apply refused for want of a place (its save: createAgentOf's, or an update's reviseAgentOf) is refused here, in
-    // the same words: no plan of a create or a revise the apply would refuse. An update's revision is built as its commit
-    // builds it (updateDefinition, then editOn over the agent's current revision, whose place and computer it carries), and
-    // checked with its tools as named, as its save checks it. Only once the plan lists nothing the apply refuses first:
-    // the keys and required MCP servers this server lacks (409, before anything is built) and monid's key (its save's pin,
-    // before the place), which the plan lists, as the apply names them first.
+    // An apply its save refuses (createAgentOf's, or an update's reviseAgentOf: saveRefusals, for want of a place, a
+    // catalog grant its harness can't offer, a Monid grant that can't be pinned, a tool a cap rules out) is refused here,
+    // in the same words: no plan of a create or a revise the apply would refuse. An update's revision is built as its
+    // commit builds it (updateDefinition, then editOn over the agent's current revision, whose place and computer it
+    // carries), and checked with its tools as named and the current revision's pins, as its save checks it. Only once the
+    // plan lists nothing the apply refuses first: the keys and required MCP servers this server lacks (409, before
+    // anything is built) and monid's key (its save's pin, before the place), which the plan lists, as the apply names
+    // them first.
     if (!missing.length && !p.unsaved.some((need) => need.required)) {
       let revision: NewRevision;
       if (p.onto) {
@@ -4409,8 +4441,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const { definition: made, skills } = checkDefinitionBody(p.made.agent, { harnesses });
         revision = makeRevision(made, skills ?? {}, undefined);
       }
-      const refused = await noPlaceOf(revision, p.onto ? false : p.toolsUnnamed, "package");
-      if (refused) throw invalid([refused]);
+      const workspace = p.onto ? (await store.agents.workspace(p.onto.agent.id)) ?? null : workspaceNow() ?? null;
+      await saveRefusals(revision, p.onto?.revision ?? null, { toolsUnnamed: p.onto ? false : p.toolsUnnamed, workspace, asker: "package" });
     }
     // A skip's `code` is the apply's warning's for it: not_set_up_here for one this server makes once it is set up (a
     // connection, a feed's URLs, a launch hook), not_an_option for one it never makes.
@@ -5790,7 +5822,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // tools[].held: the server's keyless holds on each web tool now (web-run.ts withHeld), never cached.
       // features.api_keys.routes: false on an API-only server, which serves none of the keys' routes and reads no key.
       // features.computers for a request in a workspace counts no paired computer's kind: none is its to use.
-      return send(res, 200, { ...answer, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0 } } });
+      return send(res, 200, { ...answer, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
     }
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'
@@ -7757,7 +7789,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The listener: the CLI's, bound early and answering warming until the takeover below (listen-first.ts), or a new one.
   const server = options.listener ?? createServer();
   const onRequest = (req: IncomingMessage, res: ServerResponse) => {
-    const requestId = `req_${randomBytes(8).toString("hex")}`;
+    const requestId = requestIdOf(req);
     res.setHeader("x-request-id", requestId);
     if (log && !quiet) {
       const started = performance.now();
@@ -7817,6 +7849,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const served = servedScoped(ROUTES, req.method, raw);
       if (served === "none") return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
       if (served === "not_scoped") return fail(new ApiError("forbidden", `${raw} is not served to a request in a workspace (${WORKSPACE_NAME}).`, { details: { reason: "not_scoped" } }));
+      // Every answer served in the workspace names it (capabilities.features.workspaces.echoed), whatever its status or
+      // body (JSON, an event stream, a file's bytes): set before the route writes a byte, so a proxy in front can check
+      // that the server it reached kept the request in the workspace it sent, not one that ignores the header.
+      res.setHeader(WORKSPACE_NAME, named);
       return void inWorkspace(named, () => route(req, res, url, raw.slice(3))).catch(fail);
     }
     if (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "")) return fail(new ApiError("forbidden", `This token's every request carries the ${WORKSPACE_NAME} header (${WORKSPACE_TOKENS_ENV}): send it.`));

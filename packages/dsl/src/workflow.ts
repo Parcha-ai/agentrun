@@ -7,6 +7,7 @@ import { validateAnswers, answerConfidence, answersSidecar, answersToValue, comp
 import { chargedCost, DecisionProviderError, type CostBasis, type DecisionEvidence, type DecisionProvider } from "./decision-provider.js";
 import { DECISION_ERROR_MAX, DECISION_RECEIPT_VERSION, DECISION_INTERRUPTED, DECISION_REFUSED, DECISION_STATE_MAX_BYTES, type DecisionImageDigest, type DecisionKind, type DecisionReceipt, type DecisionRule, type DecisionStateSent } from "./decision-receipts.js";
 import { Compile } from "typebox/compile";
+import { riskyPatterns } from "./pattern-screen.js";
 import { compileTransform, compileTransformSyntax } from "./code-exec.js";
 import { workflowShapeIssues } from "./workflow-shape.js";
 import { resolveSchemaForWorkflow } from "./schema-references.js";
@@ -274,7 +275,18 @@ export type HostPolicy = {
   afterNode?: (context: HostPolicyContext & { state: Record<string, unknown> }) => Record<string, unknown> | undefined;
 };
 
+/** What one map node may fan out to: at most `items` items, and at most `copiedChars` characters of state copied for them
+ *  in all. Each item runs on its own copy of the workflow's state (the list it maps over included), so a map's copies
+ *  cost its items times its state: ten thousand items over a state that holds them is a hundred million values. Past
+ *  either limit the map fails before it runs an item (WorkflowStateError, reason "map_too_large"). The state is measured
+ *  as JSON would write it, about its bytes. */
+export type MapLimits = { items: number; copiedChars: number };
+/** The limits a map runs under when WorkflowDeps.mapLimits sets none. */
+export const MAP_LIMITS: Readonly<MapLimits> = { items: 10_000, copiedChars: 256 * 2 ** 20 };
+
 export type WorkflowDeps = {
+  /** Either of a map node's limits (MapLimits), each MAP_LIMITS's unless given as a number. */
+  mapLimits?: Partial<MapLimits>;
   maxQuestionsPerRequest?: number;
   /** Most UTF-8 bytes of JSON state one judge request may carry (the Jev adapter's `maxStateBytes`
    *  measure). A `sift` that would exceed it, or `maxQuestionsPerRequest`, is split into several
@@ -477,6 +489,29 @@ const loopBodyWrites = (body: WorkflowNode | undefined): Set<string> | null => {
   return out;
 };
 const routeBodies = (node: WorkflowNode): WorkflowNode[] => node.node === "route" ? Object.values(node.branches || {}).map((b) => b?.body).filter(Boolean) as WorkflowNode[] : [];
+/** `given`'s map limits, each MAP_LIMITS's unless given as a number. */
+const mapLimitsOf = (given: Partial<MapLimits> = {}): MapLimits => ({
+  items: typeof given.items === "number" ? given.items : MAP_LIMITS.items,
+  copiedChars: typeof given.copiedChars === "number" ? given.copiedChars : MAP_LIMITS.copiedChars,
+});
+/** About how many characters `value` takes as JSON (each string's, each key's, and a few for each value), counted only
+ *  until past `cap`: a state far larger than a map may copy is never walked whole. */
+function jsonCharsUpTo(value: unknown, cap: number): number {
+  let chars = 0;
+  const seen = new Set<object>();
+  const stack: unknown[] = [value];
+  while (stack.length && chars <= cap) {
+    const next = stack.pop();
+    chars += 4;
+    if (typeof next === "string") chars += next.length;
+    else if (next !== null && typeof next === "object" && !seen.has(next)) {
+      seen.add(next);
+      if (Array.isArray(next)) { for (const item of next) stack.push(item); }
+      else for (const key in next) { chars += key.length; stack.push((next as Record<string, unknown>)[key]); }
+    }
+  }
+  return chars;
+}
 const snapshotState = (state: Record<string, unknown>): Record<string, unknown> => {
   try { return structuredClone(state); }
   catch (cause) { throw new Error("Workflow state must be structured-cloneable", { cause }); }
@@ -977,6 +1012,7 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
   if (!workflow?.schemas || typeof workflow.schemas !== "object") fail("WORKFLOW_FIELD_INVALID", "", "workflow.schemas is required");
   if (workflow?.input !== undefined && (!workflow.input || typeof workflow.input.schemaId !== "string" || !Object.hasOwn(workflow.schemas, workflow.input.schemaId))) fail("WORKFLOW_FIELD_INVALID", "", "workflow.input.schemaId must name a schema");
   if (!workflow?.output?.schemaId || !Object.hasOwn(workflow.schemas, workflow.output.schemaId)) fail("WORKFLOW_FIELD_INVALID", "", "workflow.output.schemaId must name a schema");
+  let riskyPattern = false;
   for (const [id, schema] of Object.entries(workflow?.schemas || {})) {
     if (!isRecord(schema)) { fail("SCHEMA_INVALID", `/schemas/${pointerKey(id)}`, `schema "${id}" must be a JSON-schema object (got ${schema === null ? "null" : Array.isArray(schema) ? "array" : typeof schema})`); continue; }
     // Fail closed on refs: typebox compiles an unresolvable $ref to a never-matching schema
@@ -1000,11 +1036,17 @@ export function validateWorkflow(workflow: Workflow, opts?: ValidateWorkflowOpti
       if (!match) fail("SCHEMA_INVALID", `/schemas/${pointerKey(id)}`, `schema "${id}": unsupported $ref form "${ref}" — only "#/definitions/<name>" resolves (against inline definitions or a sibling schema)`);
       else if (!Object.hasOwn(definitions, match[1])) fail("SCHEMA_INVALID", `/schemas/${pointerKey(id)}`, `schema "${id}": $ref "${ref}" resolves to no inline definition and no sibling schema`);
     }
+    // A pattern that may backtrack exponentially is refused before any string is tested against it (pattern-screen.ts).
+    for (const { pattern, why } of riskyPatterns(schema)) {
+      riskyPattern = true;
+      fail("SCHEMA_INVALID", `/schemas/${pointerKey(id)}`, `schema "${id}": pattern ${JSON.stringify(pattern.length > 80 ? `${pattern.slice(0, 80)}...` : pattern)} is refused: ${why}. Rewrite it so no repeated part can match the same text two ways`);
+    }
     try { Compile(resolved as never); } catch (e: any) { fail("SCHEMA_INVALID", `/schemas/${pointerKey(id)}`, `schema "${id}" does not compile: ${e?.message || e}`); }
   }
   if (opts?.input !== undefined) {
     if (!isRecord(opts.input)) fail("INPUT_INVALID", "", "input must be a JSON object");
-    else if (declaredInput) {
+    // Never tested against a refused pattern.
+    else if (declaredInput && !riskyPattern) {
       try {
         const validator = Compile(declaredInput as never);
         if (!validator.Check(opts.input)) for (const problem of schemaProblems(validator, opts.input)) fail("INPUT_INVALID", "", `input: ${problem}`);
@@ -1702,7 +1744,7 @@ export class WorkflowCodeError extends Error {
 export class WorkflowStateError extends Error {
   readonly code = "state_invalid";
   constructor(summary: string, readonly stage: string, readonly path: string,
-    readonly reason: "required_nonempty" | "missing_interpolation" | "expected_list" | "empty_selection" | "missing_map_result" | "parallel_write_conflict" | "reserved_state_key" | "route_missing" | "route_unknown" | "route_type") {
+    readonly reason: "required_nonempty" | "missing_interpolation" | "expected_list" | "empty_selection" | "missing_map_result" | "map_too_large" | "parallel_write_conflict" | "reserved_state_key" | "route_missing" | "route_unknown" | "route_type") {
     super(summary);
     this.name = "WorkflowStateError";
   }
@@ -2856,6 +2898,11 @@ async function runNodeBody(node: WorkflowNode, state: Record<string, unknown>, w
     case "map": {
       const items = getPath(state, node.itemsPath);
       if (!Array.isArray(items)) throw new WorkflowStateError(`map node "${node.label}": ${node.itemsPath} is not a list`, node.label, node.itemsPath, "expected_list");
+      // Refused before any item runs: past either limit the copies alone would hold the host's memory and thread.
+      const limits = mapLimitsOf(deps.mapLimits);
+      if (items.length > limits.items) throw new WorkflowStateError(`map node "${node.label}": ${node.itemsPath} holds ${items.length} items, more than the ${limits.items} a map takes; map over a shorter list, or raise WorkflowDeps.mapLimits.items`, node.label, node.itemsPath, "map_too_large");
+      const copied = items.length * jsonCharsUpTo(state, Math.floor(limits.copiedChars / Math.max(items.length, 1)) + 1);
+      if (copied > limits.copiedChars) throw new WorkflowStateError(`map node "${node.label}": each of its ${items.length} items runs on a copy of the state, more than the ${limits.copiedChars} characters a map may copy in all; keep less in state, map over a shorter list, or raise WorkflowDeps.mapLimits.copiedChars`, node.label, node.itemsPath, "map_too_large");
       const results: unknown[] = new Array(items.length);
       // With `collect`, an item that ends on an item failure is a row here and `null` in its slot of `as`: the slots stay
       // aligned with the items, so a later node reads item i's result at i.
