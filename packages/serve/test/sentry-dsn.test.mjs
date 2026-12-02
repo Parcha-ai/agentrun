@@ -19,6 +19,11 @@ const { otelOn } = await import("../dist/otel/tracer.js");
 const { logsOn } = await import("../dist/otel/logs.js");
 const { openStore } = await import("../dist/store/open.js");
 const { outLine } = await import("../dist/line-out.js");
+const { StoreDeadline } = await import("../dist/store/store.js");
+const { routeTag } = await import("../dist/sentry.js");
+const { runEnv } = await import("../dist/runner/main.js");
+const { traceIdOf } = await import("../dist/otel/tracer.js");
+const { SHARE_ID } = await import("../dist/share-host.js");
 
 const CHILD = fileURLToPath(new URL("./fixtures/sentry-crash-child.mjs", import.meta.url));
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -108,7 +113,11 @@ test("a server with SENTRY_DSN alone: a fault it did not answer on purpose is on
     const runs = new Proxy(real.runs, {
       get(target, key) {
         const inner = Reflect.get(target, key);
-        if (key === "get") return (id, ...rest) => (id === "run-boom" ? Promise.reject(new Error(`the store broke reading run-boom (${KEY})`)) : inner.call(target, id, ...rest));
+        if (key === "get")
+          return (id, ...rest) =>
+            id === "run-boom" ? Promise.reject(new Error(`the store broke reading run-boom (${KEY})`))
+            : id === "run-late" ? Promise.reject(new StoreDeadline(5_000))
+            : inner.call(target, id, ...rest);
         return typeof inner === "function" ? inner.bind(target) : inner;
       },
     });
@@ -126,6 +135,10 @@ test("a server with SENTRY_DSN alone: a fault it did not answer on purpose is on
   assert.equal(boom.status, 500, JSON.stringify(boom.body));
   const missing = await server.api("GET", "/runs/run-nope");
   assert.equal(missing.status, 404, JSON.stringify(missing.body));
+  // A store past its deadline: the log says it (a fault), but its answer is home_busy (409, retryable), not a 5xx, so
+  // it is no issue.
+  const late = await server.api("GET", "/runs/run-late");
+  assert.equal(late.status, 409, JSON.stringify(late.body));
 
   const [event] = await until(() => (sentry.events().length ? sentry.events() : undefined), "the fault's issue reached Sentry", 20_000);
   assert.equal(event.level, "error");
@@ -146,7 +159,7 @@ test("a server with SENTRY_DSN alone: a fault it did not answer on purpose is on
   assert.equal(resource["service.name"], "agentrun-server");
   assert.equal(resource["deployment.environment.name"], "development");
   await new Promise((resolve) => setTimeout(resolve, 500));
-  assert.equal(sentry.events().length, 1, "the 404 is no issue");
+  assert.equal(sentry.events().length, 1, "the 404 and the 409 are no issue");
   assert.equal(process.env.OTEL_EXPORTER_OTLP_ENDPOINT, undefined, "the environment was never written");
 });
 
@@ -270,4 +283,42 @@ test("sentry-check says what Sentry answered when it refuses the issue, and exit
   assert.equal(down.code, 1);
   assert.match(down.stderr, /no answer from Sentry/);
   assert.ok(down.ms < 10_000, `exited in ${down.ms} ms`);
+});
+
+test("an issue's route is the request's path less its query, with a share's id (the capability its URL is) masked", () => {
+  const share = "abcdefghijklmnopqrstuvwxyz".slice(0, 26).replace(/[01]/g, "2");
+  assert.match(share, SHARE_ID);
+  assert.equal(routeTag(`/r/${share}`), "/r/<share>");
+  assert.equal(routeTag(`/r/v2/shares/${share}?x=1`), "/r/v2/shares/<share>");
+  assert.equal(routeTag("/v2/runs/run-boom?wait=1"), "/v2/runs/run-boom");
+  assert.equal(routeTag("/v2/agents/agent-1/runs"), "/v2/agents/agent-1/runs");
+});
+
+test("a run's environment holds no SENTRY_ and no OTEL_ variable: a Sentry SDK in a run never reports to the operator's project", () => {
+  const env = runEnv({ PATH: "/bin", SENTRY_DSN: `https://${KEY}@o1.ingest.sentry.invalid/42`, SENTRY_ENVIRONMENT: "staging", SENTRY_RELEASE: "r", OTEL_SERVICE_NAME: "agentrun-runner" });
+  assert.deepEqual(Object.keys(env), ["PATH"]);
+});
+
+test("SENTRY_DSN alone traces: the tracing a runner makes with no argument sends a run's spans to the DSN's OTLP traces endpoint, with its header, service and environment", { timeout: 60_000 }, async (t) => {
+  const sentry = await fakeSentry(t);
+  const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("OTEL_") && !name.startsWith("SENTRY_")));
+  const child = fileURLToPath(new URL("./fixtures/sentry-trace-child.mjs", import.meta.url));
+  const out = await new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [child], { env: { ...base, SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "staging", OTEL_SERVICE_NAME: "agentrun-runner" }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    proc.stdout.on("data", (chunk) => (stdout += chunk));
+    proc.on("error", reject);
+    proc.on("close", (code) => resolve({ code, stdout }));
+  });
+  assert.equal(out.code, 0);
+  assert.match(out.stdout, /REPORT \{"on":true\}/);
+  const traces = sentry.otlp("traces");
+  assert.ok(traces.length > 0, "the spans reached the DSN's OTLP traces endpoint");
+  assert.equal(traces[0].headers["x-sentry-auth"], `sentry sentry_key=${KEY}`);
+  const body = JSON.parse(traces[0].body);
+  const resource = attrs(body.resourceSpans[0].resource.attributes);
+  assert.equal(resource["service.name"], "agentrun-runner");
+  assert.equal(resource["deployment.environment.name"], "staging");
+  const spans = body.resourceSpans.flatMap((each) => each.scopeSpans.flatMap((scope) => scope.spans));
+  assert.ok(spans.some((span) => span.traceId === traceIdOf("run-dsn-1")), "the run's own trace");
 });
