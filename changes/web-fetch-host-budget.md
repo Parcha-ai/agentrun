@@ -6,4 +6,5 @@ kind: feature
 - A run in a process of its own asks its runner, which counts the claim's run and the workspace it reads from the store. A run cannot name another run's workspace. A run in no workspace is held to its own budget alone.
 - Counts are kept in memory by each runner process. A host is its whole hostname, so a site's subdomains are counted apart.
 - Each refusal is logged once as `web_fetch_budget`, with the run, the scope, the window, the limit and when it lifts. The line never carries the host or the URL.
+- Where a run's tools run in the server's own process, a refusal's log line names the run's id, and a run's counts carry across its claims.
 - `@parcha/agentrun-web`: `WebConfig.admit(host)` is asked before a fetch sends a read. Words refuse the read; a throw refuses it too. `hostOf(url)` gives the host it is asked with.

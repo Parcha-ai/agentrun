@@ -15,7 +15,7 @@ import { paidRequest } from "./paid-calls.js";
 import { logLine } from "./print.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
 import { activeHolds, type HeldView, heldViewOf, holdsFromEnv, reportHold } from "./web-holds.js";
-import { admitFetchOf } from "./fetch-budget.js";
+import { admitFetchOf, fetchRunOf } from "./fetch-budget.js";
 
 /** pi-browser's guard and reader, loaded at the first fetch, so a run that never fetches never loads pi-browser. */
 export const GUARD: Guard = {
@@ -148,10 +148,10 @@ const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
  *  entry names. It starts with the server's keyless holds (web-holds.ts: its spawn environment's, and the server's own
  *  where it runs in the server), and hands each hold it meets back (reportHold), each logged as web_provider_held. Each
  *  page web_fetch would send for is counted first against web_fetch's budget for its host (fetch-budget.ts: the run's
- *  and its workspace's, kept by its runner; where the run's tools run in the server, by the server, for this Web). Made,
- *  it writes the run's one start line, web_destinations: each tool's order, keyed or keyless, any hold known then,
- *  and its classifier (Jev's model and policy, or off); never a key. A search's deadlines are its call's
- *  (web-search.ts), never the Web's. */
+ *  and its workspace's, kept by its runner; where the run's tools run in the server, by the server, for the run its
+ *  claim named, fetchRunOf). Made, it writes the run's one start line, web_destinations: each tool's order, keyed or
+ *  keyless, any hold known then, and its classifier (Jev's model and policy, or off); never a key. A search's deadlines
+ *  are its call's (web-search.ts), never the Web's. */
 export function webOf(env: NodeJS.ProcessEnv): Web {
   const made = webs.get(env);
   if (made) return made;
@@ -179,7 +179,9 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     },
     words: { rateLimited: RATE_LIMITED },
     log: (event, fields) => serverLog(logLine(event, fields)),
-    admit: admitFetchOf(randomUUID()),
+    // Counted, and a refusal logged, under the run its claim names (fetchRunOf); an id of this Web's own where no claim made
+    // the environment.
+    admit: admitFetchOf(fetchRunOf(env) ?? randomUUID()),
     holds: [...holdsFromEnv(env), ...activeHolds()],
     onHold: (hold) => {
       serverLog(logLine("web_provider_held", { provider: hold.provider, tool: hold.tool, kind: hold.kind, until: Number.isFinite(hold.until) ? new Date(hold.until).toISOString() : "run" }));

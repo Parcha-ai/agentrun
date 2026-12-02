@@ -173,9 +173,10 @@ async function dialledFile(t) {
 // this process; in a process of its own (the CLI's start, the runner subcommand), its Web asks the runner across the
 // channel (run-child.ts, run-child-host.ts "fetchBudget"), and the runner counts in this process too.
 for (const [where, options] of [["in the runner beside it", {}], ["in a run's own process", { childRuns: {} }]]) {
-  test(`${where}, web_fetch past the run's budget refuses the read unsent in the budget's words, and the run goes on to complete`, { timeout: 120_000 }, async (t) => {
+  test(`${where}, web_fetch past the run's budget refuses the read unsent in the budget's words, logged once under the run's own id, and the run goes on to complete`, { timeout: 120_000 }, async (t) => {
     // The runner beside this test's server is this process's: its budgets made small, so a run of three pages reaches one.
-    forgetFetchBudgets({ run: { minute: 2, hour: 100 } });
+    const logged = [];
+    forgetFetchBudgets({ run: { minute: 2, hour: 100 }, log: (line) => logged.push(line) });
     t.after(() => forgetFetchBudgets());
     const dialled = await dialledFile(t);
     const { api, data } = await serve(t, { fauxWeb: FAUX_WEB, ...options });
@@ -188,6 +189,9 @@ for (const [where, options] of [["in the runner beside it", {}], ["in a run's ow
     assert.deepEqual(pages.map((page) => page.ok), [true, true, false], JSON.stringify(pages));
     assert.match(pages[2].refused ?? "", /^refused: this run reached web_fetch's limit of 2 new pages a minute from public\.example, so this page was not fetched\./, JSON.stringify(pages[2]));
     assert.deepEqual(await dialled(), urls.slice(0, 2), "the refused page was never dialled");
+    // The id someone looking into the refusal finds the run by, wherever its tools ran.
+    assert.equal(logged.length, 1, logged.join("\n"));
+    assert.match(logged[0], new RegExp(`event=web_fetch_budget run=${started.body.run_id} scope=run window=minute limit=2 until=`), logged[0]);
   });
 }
 
