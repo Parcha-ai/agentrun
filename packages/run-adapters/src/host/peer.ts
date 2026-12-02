@@ -9,8 +9,9 @@
 //    child of a pin is not a pin: the harness's own tools don't call the provider with the session's key. But a child a
 //    pin starts holds a copy of every descriptor of the pin's, the socket's too, from fork until exec closes it (it is
 //    close-on-exec): a scan that lands in that window looks again, a little later each time, for about a second, while
-//    every holder that is no pin is a pin's own child. A child that still holds it then (a fork that keeps it) is refused,
-//    and a holder that is anything else is refused at once.
+//    every holder that is no pin is a pin's own child still running the pin's own program (not exec'd yet, so only the
+//    pin's code has run in it). A child that still holds it then (a fork that keeps it) is refused, and a holder that is
+//    anything else, a child that has exec'd and kept it included, is refused at once.
 //  - A process can hide its open files (not dumpable: an unreadable binary, or prctl). When no holder can be read, the
 //    socket can only be a pin's that can't be read either, and only while no other process of the user hides its files
 //    (this process and its parents aside). A pin of another session that hides its files counts: it could be the caller.
@@ -323,6 +324,16 @@ export interface PeerVerdict {
   readonly rescans?: number;
 }
 
+/** The program `pid` runs and the words it was started with. A child forked and not yet exec'd shows its parent's both. */
+async function imageOf(pid: number): Promise<string | undefined> {
+  try {
+    const [exe, cmdline] = await Promise.all([readlink(`/proc/${pid}/exe`), readFile(`/proc/${pid}/cmdline`, "latin1")]);
+    return `${exe}\0\0${cmdline}`;
+  } catch {
+    return undefined;
+  }
+}
+
 const samePin = (a: ProcessPin, b: ProcessPin): boolean => a.pid === b.pid && a.start === b.start;
 
 /**
@@ -347,14 +358,21 @@ export async function peerOf(conn: ProxyConnection, pins: readonly ProcessPin[],
     const held = (await Promise.all(found.map(pinOf))).filter((pin): pin is ProcessPin => pin !== undefined);
     return { held, stranger: held.length < found.length || held.some((pin) => !live.some((own) => samePin(own, pin))) };
   };
-  /** Whether every holder in `found` that is no pin is a live pin's own child, or gone: one that may be between fork and
-   *  exec. */
+  /** Whether every holder in `found` that is no pin is a live pin's own child that still runs the pin's own program (not
+   *  exec'd yet: only the pin's code has run in it), or has let go of the socket since, or is gone. A child that runs
+   *  another program and still holds the socket kept it across exec: it is refused at once, even if it lets go later. One
+   *  that runs another program and holds it no more exec'd after the scan read it, and its exec closed it. */
   const pinsChildren = async (found: number[]): Promise<boolean> => {
     for (const pid of found) {
       const stat = await statOf(pid);
       if (!stat) continue;
       if (live.some((own) => samePin(own, { pid, start: stat.start }))) continue;
       if (!live.some((own) => own.pid === stat.ppid)) return false;
+      const [its, parents] = await Promise.all([imageOf(pid), imageOf(stat.ppid)]);
+      if (its !== undefined && its === parents) continue;
+      const holds = holdsIn(`/proc/${pid}/fd`, `socket:[${inode}]`);
+      if (holds === null || (holds === undefined && exited(pid))) continue;
+      if (holds !== false) return false;
     }
     return true;
   };

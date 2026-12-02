@@ -89,6 +89,15 @@ for raw in sys.stdin:
                 time.sleep(int(args[0]) / 1000)
                 os.execv("/bin/sleep", ["sleep", "120"])
             say("CHILD %d" % pid)
+        elif cmd == "exec-keep":
+            # exec-keep <ms>: a child that execs at once into a program that keeps the socket (made inheritable, as fd 9),
+            # then lets go of it <ms> later and keeps running: another program's code with the pin's connection.
+            pid = os.fork()
+            if pid == 0:
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+                os.dup2(sock.fileno(), 9)
+                os.execv("/bin/sh", ["sh", "-c", "sleep %s 9>&-; exec sleep 120 9>&-" % (int(args[0]) / 1000)])
+            say("CHILD %d" % pid)
         elif cmd == "give":
             # give <unix path>: hand this socket to whoever connects there, and keep it too.
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
