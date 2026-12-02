@@ -231,6 +231,10 @@ export type DefinitionInput = {
     web_save?: {
       permission?: "allow" | "ask" | "deny";
     };
+    fal?: {
+      permission?: "allow" | "ask" | "deny";
+      models?: Record<string, number>;
+    };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
       scope?: "thread" | "mailbox";
@@ -5633,6 +5637,7 @@ export type GetRunUsageResponse = {
     attempt: number | null;
     billable: boolean;
     absorbed?: "create_race";
+    on_model_key?: true;
     usd: number | null;
     so_far_usd?: number;
     unpriced?: number;
@@ -6581,6 +6586,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  fal?: {
     permission?: "allow" | "ask" | "deny";
   };
   email_search?: {

@@ -2242,6 +2242,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
 | `web_search` | Search the web, natively where the harness or the model's provider can, else through Parallel where the server holds its key, else keyless through Exa, or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
+| `fal` | Make one fal job (an image, a video, audio) through the model gateway at `AGENT_MODEL_BASE_URL` on the run's own model key, at the agent's own price for the model (`tool_settings.fal.models`): `{model, input}` or `{model, request_id}` in; `{ok: true, request_id, usd, files: [{path, bytes, content_type, duration_s?, url}], result}`, `{ok: false, pending: true, request_id}` or `{ok: false, refused \| error}` out, each output saved under `media/` as `web_save` saves ([fal on the model gateway](#fal-on-the-model-gateway)) | `AGENT_MODEL_BASE_URL` | no, no |
 | `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
 | `monid:<provider>/<endpoint>`, `monid:<provider>/*` | One monid endpoint, or every endpoint monid lists for a provider (at most 50), each pinned at the save and run as a tool of its own, paid per call from the monid wallet: `{body?, queryParams?, pathParams?}` in, the run's `output`, `price` and `cost` out ([monid](#monid)) | `MONID_API_KEY` | no, no |
 | `pdf_pages` | A workflow call only: `{path, maxPages?, dpi?}` in, `{name, pageCount, dpi, pages: [{page, image}], text}` out. Draws a document's first pages (3 by default, at 110 dpi) as PNGs under the run's `work/pages/<stem>/<dpi>/` (`<stem>`: the document's path below its directory made one name, with a short hash, so two documents of one file name never share pages), the dpi lowered so a page's long side is at most 1568 px, with its text (`pdftotext`, cut at 20,000 characters). A PNG or JPEG passes through as one page, scaled down to 1568 px. `path` is under `--documents` or the run's `work/`, never outside | `pdftoppm`, `pdftotext` | no, yes |
@@ -2297,6 +2298,36 @@ declared type and the path's extension agree (`media/card.png`, never `media/car
 extension names the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
 its bytes (`media-duration.ts`); other files answer none. It makes no paid request and is never run again after a crash.
 Only an agent that names `web_save` has it; no workflow node or call node may name it.
+
+#### fal on the model gateway
+
+`fal {model, input}` makes one fal job through the model gateway the run's model requests go to (`AGENT_MODEL_BASE_URL`,
+a LiteLLM proxy that serves fal's queue under `/fal-queue`), on the run's own model key (`model_key`): this server holds
+no fal key and sends none. The gateway holds the fal key, charges the run's key the price of the model's route, and
+bills it beside the run's model requests. A run with no model key of its own makes no job, and no key of the server's
+is used in its place.
+
+- **The agent's models.** An agent lists the models it may use and the price of one job of each in its own tool settings,
+  `definition.tool_settings.fal.models` (`{"fal-ai/flux/schnell": 0.003}`), set to what the gateway charges for each
+  route. The gateway's owner sends that list with the agent, so a price change is a new revision. A model not listed is
+  refused unsent. Each id reaches its own route alone (`/fal-queue/<model>`): an id with `%`, a dot or empty segment, a
+  query or a trailing slash is refused.
+- **One call.** The submit goes to the model's route. Its status and result are read on its app's request routes
+  (`/fal-queue/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the URLs fal answers.
+  Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
+  result names (at most 16) is saved under `media/` through `web_save`'s guard, and the key never goes to fal's file
+  host. Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for `web_save` to save.
+- **Long jobs.** A job still running after 10 minutes answers `{ok: false, pending: true, request_id}`. A call with
+  `{model, request_id}` collects it with no new submit and no new charge.
+- **Booked once.** The submit is a paid step on the run's ledger. The run's cap holds the model's price before it is sent
+  and refuses it unsent in the cap's words when it does not fit. It settles at that price when the gateway takes the
+  job, at nothing when the gateway or fal refuses it (a 4xx, such as a spent key budget, which also ends the call in
+  words), and at its hold when its answer is lost, in which case it is never sent again. Its usage line is fal's
+  `tools` line marked `on_model_key`, and `cost.tools_usd` leaves it out: the gateway has billed the key for it, so a
+  caller that bills the key's spend has billed it already.
+- **Crashes.** A call a crash cut off is answered interrupted and never sent again.
+
+Only an agent that names `fal` has it; no workflow node or call node may name it.
 
 On another harness, every host tool's result reaches the model within the host's bound of 120,000 characters
 (`HOST_RESULT_MAX_CHARS`, `@parcha/agentrun-kernel`): the kernel's tool bridge cuts a longer one, its start with a line

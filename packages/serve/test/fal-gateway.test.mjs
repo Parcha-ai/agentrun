@@ -239,14 +239,28 @@ test("a job fal failed: its words, the submit's charge stands", async () => {
   assert.deepEqual(book.settles.map(([, usd]) => usd), [0.003]);
 });
 
+const PRIVATE_IP = "10.0.0.5"; // key-gate: denylist an address the public guard must refuse
 test("an output the guard refuses is named, never fetched another way; the other outputs are saved", async () => {
-  const other = "http://10.0.0.5/files/x.png"; // key-gate: a private address the public guard must refuse
+  const other = `http://${PRIVATE_IP}/files/x.png`;
   const gw = gateway(completes({ images: [{ url: other, content_type: "image/png" }, { url: CDN, content_type: "image/png" }] }));
   const net = network({ [CDN]: () => new Response(PNG, { status: 200, headers: { "content-type": "image/png" } }) });
-  net.guard.lookup = async (host) => (host === "10.0.0.5" ? ["10.0.0.5"] : ["93.184.216.34"]);
+  net.guard.lookup = async (host) => (host === PRIVATE_IP ? [PRIVATE_IP] : ["93.184.216.34"]);
   const answer = await run(ledger(), { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: net.guard }));
   assert.equal(answer.files.length, 1);
   assert.equal(answer.unsaved.length, 1);
   assert.equal(answer.unsaved[0].url, other);
-  assert.ok(!net.dialled.some((d) => d.url.startsWith("http://10.")), "the private address is never dialled");
+  assert.ok(!net.dialled.some((d) => d.url.includes(PRIVATE_IP)), "the private address is never dialled");
+});
+
+test("only images, audio and video are saved: any other output is answered with its URL, never written", async () => {
+  const mesh = "https://v3.fal.media/files/zebra/model.glb";
+  const data = "https://v3.fal.media/files/zebra/meta.json";
+  const gw = gateway(completes({ images: [{ url: CDN, content_type: "image/png" }], model_mesh: { url: mesh, content_type: "model/gltf-binary" }, meta: { url: data, content_type: "application/json" } }));
+  const net = png();
+  const answer = await run(ledger(), { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: net.guard }));
+  assert.equal(answer.ok, true);
+  assert.deepEqual(answer.files.map((f) => f.content_type), ["image/png"]);
+  assert.deepEqual(answer.unsaved.map((u) => u.url).sort(), [data, mesh].sort());
+  for (const u of answer.unsaved) assert.match(u.refused, /web_save/);
+  assert.deepEqual(net.dialled.map((d) => d.url), [CDN], "nothing else is downloaded");
 });
