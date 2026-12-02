@@ -17,6 +17,9 @@
 //   node scripts/release-cut.mjs --wait-for-uploads
 //       release.yml's verify job: waits until every older unfinished release run has finished pypi and box and uploaded its release
 //       packages, up to 40 minutes, then goes on. GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID.
+//   node scripts/release-cut.mjs --earlier-launcher-tag --package <directory>
+//       release.yml's verify step, for a launcher a re-run found on npm already: prints the tag an earlier attempt of this run logged
+//       it went out under, or nothing (earlierLauncherTag). GITHUB_REPOSITORY, GH_TOKEN, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT.
 //   node scripts/release-cut.mjs --wait-for-older-launchers --tag <latest|next|superseded>
 //       release.yml's launcher step, before the upload: waits until every older unfinished release run has ended its launcher step,
 //       up to 40 minutes, then prints the tag to upload under: the one given, or superseded for latest when a newer release's launcher
@@ -626,6 +629,56 @@ export async function newerLaunchers({ repository, token, runId, fetchImpl = fet
 }
 
 /**
+ * The tag this run's launcher `directory` went out under on an earlier attempt of the run, from that attempt's publish job log
+ * (`The launcher <directory> went out under <tag>.`), the latest attempt first; undefined when no earlier attempt logged it (attempt 1, an attempt of an
+ * older workflow, a log GitHub no longer keeps). npm's dist-tags can't say it: a later release moves next, and an older launcher can
+ * take latest. GitHub answers a log with a redirect to its own URL, which is read without the token. A read that fails is tried
+ * NEWER_READ_TRIES times, then throws.
+ */
+export async function earlierLauncherTag({ repository, token, runId, attempt, directory, fetchImpl = fetch, wait = sleep }) {
+  if (!/^[1-9]\d*$/.test(String(runId ?? ''))) throw new Error(`the release run's id is ${JSON.stringify(runId)}, not a run id`);
+  if (!/^[1-9]\d*$/.test(String(attempt ?? ''))) throw new Error(`the run's attempt is ${JSON.stringify(attempt)}, not an attempt number`);
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(String(directory ?? ''))) throw new Error(`${JSON.stringify(directory)} is not a package directory`);
+  const headers = { accept: 'application/vnd.github+json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  const tried = async (what, read) => {
+    let why;
+    for (let attempt = 1; attempt <= NEWER_READ_TRIES; attempt++) {
+      try {
+        return await read();
+      } catch (error) {
+        why = error.message;
+      }
+      if (attempt < NEWER_READ_TRIES) await wait(NEWER_READ_RETRY_MS);
+    }
+    throw new Error(`${what} could not be read (${why}, after ${NEWER_READ_TRIES} tries)`);
+  };
+  const api = `https://api.github.com/repos/${repository}/actions`;
+  const line = new RegExp(`The launcher ${directory} went out under (latest|next|superseded)\\.`, 'g');
+  for (let earlier = Number(attempt) - 1; earlier >= 1; earlier--) {
+    const jobs = await tried(`attempt ${earlier}'s jobs`, async () => {
+      const response = await fetchImpl(`${api}/runs/${runId}/attempts/${earlier}/jobs?per_page=100`, { headers, signal: AbortSignal.timeout(30_000) });
+      const list = response.ok ? (await response.json())?.jobs : undefined;
+      if (!Array.isArray(list)) throw new Error(response.ok ? 'no list of jobs' : String(response.status));
+      return list;
+    });
+    const publish = jobs.find(job => job?.name === 'publish');
+    if (!publish?.id) continue;
+    const log = await tried(`attempt ${earlier}'s publish log`, async () => {
+      const located = await fetchImpl(`${api}/jobs/${publish.id}/logs`, { headers, redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+      if (located.status === 404 || located.status === 410) return '';
+      const where = located.headers.get('location');
+      if (located.status !== 302 || !where) throw new Error(String(located.status));
+      const response = await fetchImpl(where, { redirect: 'error', signal: AbortSignal.timeout(60_000) });
+      if (!response.ok) throw new Error(String(response.status));
+      return response.text();
+    });
+    const found = [...log.matchAll(line)].at(-1);
+    if (found) return found[1];
+  }
+  return undefined;
+}
+
+/**
  * The launcher step's tag (release.yml): waits for the older launchers (waitForOlderLaunchers), then returns what the step uploads under,
  * as its two lines: the tag it was given, or, for latest, `superseded` and the line saying why when a newer release's launcher went out
  * already (newerLaunchers). `log` gets the wait's lines.
@@ -690,6 +743,10 @@ if (isMain(import.meta)) {
     } else if (args.includes('--wait-for-uploads')) {
       const waited = await waitForUploads({ repository, token, runId: process.env.GITHUB_RUN_ID });
       console.log(waited ? `The releases before this one have finished their uploads, after ${Math.round(waited / 1000)} s.` : 'No release before this one is uploading.');
+    } else if (args.includes('--earlier-launcher-tag')) {
+      // stdout is the tag, or nothing when no earlier attempt of this run logged it.
+      const tag = await earlierLauncherTag({ repository, token, runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, directory: flag('--package') });
+      if (tag) console.log(tag);
     } else if (args.includes('--wait-for-older-launchers')) {
       // stdout is the tag to publish under, then, when it is not the one asked, the line saying why; the rest goes to stderr.
       console.log(await launcherTag({ tag: flag('--tag'), repository, token, runId: process.env.GITHUB_RUN_ID }));

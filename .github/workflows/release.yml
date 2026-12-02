@@ -419,7 +419,9 @@ jobs:
               printf '%s' "${out#*$'\n'}" > "$dir/note"
               echo "${out#*$'\n'}"
             fi
-            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/
+            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ || return
+            # The record a re-run reads back from this attempt's log (release-cut.mjs --earlier-launcher-tag): the tag it went out under.
+            echo "The launcher $1 went out under $tag."
           }
           for package in $launchers; do
             [ "$(cat ".release/check/$package/action" 2> /dev/null || true)" = publish ] || continue
@@ -437,6 +439,9 @@ jobs:
       # names the `npm dist-tag add` an npm owner runs.
       - name: Verify every package published against the registry
         shell: bash
+        env:
+          # A re-run reads the tag its launcher went out under from the earlier attempts' logs.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mapfile -t published < .release/publish/published
@@ -456,11 +461,19 @@ jobs:
           done
           behind=()
           launchers="$(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))")"
-          # A launcher a re-run found on npm already (skipped above) is read back too, from npm's dist-tags alone: its earlier try's tag is
-          # gone with that try, so a re-run after a failed read-back fails again until an npm owner moves latest (publish-dist-tag.mjs).
+          # A launcher a re-run found on npm already (skipped above) went out on an earlier attempt of this run, under the tag that
+          # attempt's log records (release-cut.mjs --earlier-launcher-tag). Under latest, it is read back as after an upload, so a re-run
+          # after a failed read-back fails again until an npm owner moves latest. Under next or superseded, it was kept off latest on
+          # purpose and is not read back. With no record (an attempt of an older workflow, or logs that can't be read), npm's dist-tags
+          # alone decide (publish-dist-tag.mjs --resumed).
           for package in $launchers; do
             if [ "$(cat ".release/check/$package/action" 2> /dev/null || true)" = skip ]; then
-              resumed=--resumed
+              earlier="$(node scripts/release-cut.mjs --earlier-launcher-tag --package "$package")" || { echo "::warning::The earlier attempts' logs could not be read for $package's tag, so npm's dist-tags alone decide."; earlier=''; }
+              case "$earlier" in
+                latest) resumed='' ;;
+                next | superseded) echo "$package went out under $earlier on an earlier attempt of this run, kept off latest: latest is not read back."; continue ;;
+                *) resumed=--resumed ;;
+              esac
             elif grep -qx "$package" .release/publish/published && [ "$(cat ".release/check/$package/tag")" = latest ]; then
               resumed=''
             else

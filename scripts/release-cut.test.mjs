@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, commitsSinceRelease, launcherTag, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, newerLaunchers, NEWER_READ_RETRY_MS, NEWER_READ_TRIES, prepareCut, publishCut, PUBLISH_STEPS, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForOlderLaunchers, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
+import { bumpText, commitsSinceRelease, earlierLauncherTag, launcherTag, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, newerLaunchers, NEWER_READ_RETRY_MS, NEWER_READ_TRIES, prepareCut, publishCut, PUBLISH_STEPS, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForOlderLaunchers, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -677,6 +677,55 @@ test('the second cut is skipped when no commit before it since the last release 
   assert.equal(repo.git('rev-parse', 'v0.1.0-beta.15^1'), own);
   assert.equal(repo.git('rev-parse', 'v0.1.0-beta.16^1'), third);
   assert.ok(bare);
+});
+
+// A re-run's verify step reads the tag its launcher went out under from the earlier attempts' publish logs (release.yml): attempt
+// n's publish job is n * 10, and its log is the text `attempts[n]` gives (a status for no log), served at the URL GitHub redirects to.
+// `fail` names URLs answered 502 that many times first.
+const attemptLogs = (attempts, { fail = {} } = {}) => {
+  const asked = [];
+  const fetchImpl = async (url, options = {}) => {
+    asked.push({ url, authorization: options.headers?.authorization, redirect: options.redirect });
+    if (fail[url] > 0) { fail[url]--; return new Response(null, { status: 502 }); }
+    let match = url.match(/\/runs\/100\/attempts\/(\d+)\/jobs\?per_page=100$/);
+    if (match) return Response.json({ jobs: [{ id: 1, name: 'verify' }, ...(attempts[match[1]] === undefined ? [] : [{ id: Number(match[1]) * 10, name: 'publish' }])] });
+    match = url.match(/\/actions\/jobs\/(\d+)\/logs$/);
+    if (match) {
+      if (typeof attempts[Number(match[1]) / 10] === 'number') return new Response(null, { status: attempts[Number(match[1]) / 10] });
+      const location = `https://logs.test/${match[1]}`;
+      // Unless told not to, fetch follows the redirect itself, headers and all, and hands back the log host's answer.
+      return options.redirect === 'manual' ? new Response(null, { status: 302, headers: { location } }) : fetchImpl(location, options);
+    }
+    match = url.match(/^https:\/\/logs\.test\/(\d+)$/);
+    if (match) return new Response(attempts[Number(match[1]) / 10]);
+    return new Response(null, { status: 404 });
+  };
+  return { fetchImpl, asked, wait: async () => {} };
+};
+const record = (directory, tag) => `2026-12-02T20:00:00.0000000Z The launcher ${directory} went out under ${tag}.\n`;
+const earlier = (attempt, logs, more = {}) => earlierLauncherTag({ repository: 'o/r', runId: 100, attempt, directory: 'launcher', ...logs, ...more });
+
+test('a re-run reads the tag its launcher went out under from the newest earlier attempt whose publish log records it', async () => {
+  const logs = attemptLogs({ 1: record('launcher', 'latest'), 2: 'npm refused\n' + record('launcher', 'next') + record('launcher', 'superseded'), 3: 'nothing here\n' });
+  assert.equal(await earlier(4, logs, { token: 't' }), 'superseded');
+  assert.ok(!logs.asked.some(each => each.url.includes('/attempts/1/')), 'an older attempt is not read once a newer one recorded the tag');
+  const read = logs.asked.filter(each => each.url.startsWith('https://logs.test/'));
+  assert.deepEqual(read.map(each => [each.url, each.authorization, each.redirect]), [['https://logs.test/30', undefined, 'error'], ['https://logs.test/20', undefined, 'error']], 'each log is read where GitHub redirects, without the token');
+  assert.ok(logs.asked.filter(each => each.url.startsWith('https://api.github.com/')).every(each => each.authorization === 'Bearer t'));
+  assert.equal(await earlier(2, attemptLogs({ 1: 'echo "The launcher $1 went out under $tag."\n' })), undefined, 'the step\'s own script, as the log prints it, is no record');
+  assert.equal(await earlier(2, attemptLogs({ 1: record('serve', 'next') })), undefined, 'another package\'s record');
+});
+
+test('a first attempt reads nothing; an attempt with no publish job or no log is passed over; a log read that keeps failing throws', async () => {
+  const first = attemptLogs({ 1: record('launcher', 'next') });
+  assert.equal(await earlier(1, first), undefined);
+  assert.deepEqual(first.asked, []);
+  assert.equal(await earlier(4, attemptLogs({ 1: record('launcher', 'next'), 2: 410 })), 'next', 'attempt 3 has no publish job, attempt 2 no log');
+  assert.equal(await earlier(2, attemptLogs({ 1: 404 })), undefined);
+  assert.equal(await earlier(2, attemptLogs({ 1: record('launcher', 'next') }, { fail: { 'https://logs.test/10': NEWER_READ_TRIES - 1 } })), 'next');
+  await assert.rejects(earlier(2, attemptLogs({ 1: record('launcher', 'next') }, { fail: { 'https://api.github.com/repos/o/r/actions/jobs/10/logs': NEWER_READ_TRIES } })), /^Error: attempt 1's publish log could not be read \(502, after 3 tries\)$/);
+  await assert.rejects(earlier(2, attemptLogs({ 1: record('launcher', 'next') }, { fail: { 'https://api.github.com/repos/o/r/actions/runs/100/attempts/1/jobs?per_page=100': NEWER_READ_TRIES } })), /^Error: attempt 1's jobs could not be read \(502, after 3 tries\)$/);
+  for (const [bad, why] of [[{ runId: 'x' }, /not a run id/], [{ attempt: 0 }, /not an attempt number/], [{ attempt: undefined }, /not an attempt number/], [{ directory: '../x' }, /not a package directory/]]) await assert.rejects(earlier(2, attemptLogs({}), bad), why);
 });
 
 // The launcher step's answer (release-cut.mjs --wait-for-older-launchers --tag <tag>): its first line is the tag the step uploads under.

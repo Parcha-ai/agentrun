@@ -121,6 +121,13 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.deepEqual(firstUploads, ['serve']);
   assert.ok(firstUploads.every(each => releasePackages.includes(each) && !ownVersionPackages.includes(each)), 'a package the release packages step publishes');
   assert.match(run, /import \{ firstUploads \} from '\.\/scripts\/release-preflight\.mjs'/);
+  // A re-run's verify step reads the tag each launcher went out under from the earlier attempts' publish logs: the step that
+  // uploads it logs the record, and the verify step reads it with the job's token, which may read the run's jobs.
+  const verify = publish.steps.find(step => step.name === 'Verify every package published against the registry');
+  assert.equal(verify.env?.GH_TOKEN, '${{ github.token }}');
+  assert.equal(publish.permissions.actions, 'read');
+  assert.match(verify.run, /node scripts\/release-cut\.mjs --earlier-launcher-tag --package "\$package"/);
+  assert.match(launcher, /^ *echo "The launcher \$1 went out under \$tag\."$/m);
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
   assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install box image image-release chart chart-public');

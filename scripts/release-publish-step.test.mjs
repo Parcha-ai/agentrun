@@ -84,8 +84,18 @@ process.exitCode = code;
 // Stub of the launcher's wait for older releases' launchers (scripts/release-cut.mjs --wait-for-older-launchers --tag <tag>): logs it
 // with its tag, fails for a run that sets OLDER_LAUNCHERS_FAIL, as a wait that can't read the runs would, and prints the tag to
 // upload under: the one given, or for latest, superseded and the line saying why when NEWER_LAUNCHER names a newer release's launcher.
-const cut = `import { appendFileSync } from 'node:fs';
+const cut = `import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 const [flag, tagFlag, tag, ...rest] = process.argv.slice(2);
+// --earlier-launcher-tag reads the earlier runs' output in this directory (attempts.log), as the real one reads the earlier attempts'
+// publish logs; NO_RECORD stands for attempts that logged no record, EARLIER_FAIL for logs that can't be read.
+if (flag === '--earlier-launcher-tag') {
+  if (tagFlag !== '--package' || !tag || rest.length) { console.error('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
+  appendFileSync('events.log', 'earlier-tag ' + tag + '\\n');
+  if (process.env.EARLIER_FAIL) { console.error('attempt 1\\'s publish log could not be read (500, after 3 tries)'); process.exit(1); }
+  const found = process.env.NO_RECORD || !existsSync('attempts.log') ? [] : [...readFileSync('attempts.log', 'utf8').matchAll(new RegExp('The launcher ' + tag + ' went out under (latest|next|superseded)\\\\.', 'g'))];
+  if (found.length) console.log(found.at(-1)[1]);
+  process.exit(0);
+}
 if (flag !== '--wait-for-older-launchers' || tagFlag !== '--tag' || !tag || rest.length) { console.error('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
 appendFileSync('events.log', 'older-launchers ' + tag + '\\n');
 console.error('No release before this one has a launcher to upload.');
@@ -194,6 +204,8 @@ async function publishRuns(runs) {
         receipts: { a: await receipt('a'), b: await receipt('b'), c: await receipt('c') } });
       seen = events.length;
       seenNpm = npm.length;
+      // What a re-run reads of the earlier attempts' logs (release-cut.mjs --earlier-launcher-tag).
+      appendFileSync(join(dir, 'attempts.log'), result.stdout);
     }
     return results;
   } finally {
@@ -593,11 +605,50 @@ test('a re-run after a failed read-back fails again with the same command, and p
   assert.ok(moved.stdout.includes("npm's latest @scope/launcher is 0.4.38, the version this release published."));
 });
 
-test('a re-run after the launcher went out under superseded reads it back from the superseded tag, and passes', async () => {
+// A re-run reads the tag its launcher went out under from the earlier attempt's log: a launcher kept off latest (next or
+// superseded) is not read back, whatever npm's tags say since; one that went out as latest is read back as after its upload.
+const keptOff = tag => `c went out under ${tag} on an earlier attempt of this run, kept off latest: latest is not read back.`;
+
+test('a re-run after the launcher went out as latest reads latest back, though npm\'s next names its version since', async () => {
+  const landed = { '@scope/launcher': { latest: '0.4.37' } };
+  const [first, again] = await publishRuns([{ landed }, { landed: { '@scope/launcher': { latest: '0.4.37', next: '0.4.38' } } }]);
+  assert.equal(first.status, 1);
+  assert.ok(first.stdout.split('\n').includes('The launcher c went out under latest.'), first.stdout);
+  assert.equal(again.status, 1, 'the record says latest, so next naming 0.4.38 does not pass it');
+  assert.ok(again.events.includes('earlier-tag c'));
+  assert.ok(again.stdout.includes("::error::npm's latest @scope/launcher is 0.4.37"), again.stdout);
+  assert.ok(!again.stdout.includes('an earlier try of this release published it under next'), again.stdout);
+});
+
+test('a re-run after the launcher went out under superseded passes without reading latest back', async () => {
   const [first, again] = await publishRuns([{ NEWER_LAUNCHER: 'v0.1.0-beta.100 (run 100)', BAD: 'a' }, {}]);
   assert.equal(first.status, 1);
+  assert.ok(first.stdout.split('\n').includes('The launcher c went out under superseded.'), first.stdout);
   assert.equal(again.status, 0, again.stderr);
-  assert.ok(again.stdout.includes("npm's superseded @scope/launcher is 0.4.38: an earlier try of this release published it under superseded, not latest."), again.stdout);
+  assert.ok(again.events.includes('earlier-tag c'));
+  assert.ok(again.stdout.includes(keptOff('superseded')), again.stdout);
+  assert.deepEqual(again.registryAsked, [], 'npm\'s dist-tags are not read for a launcher kept off latest');
+});
+
+test('a re-run after the launcher went out at next passes once a later release has moved next on', async () => {
+  const [first, again] = await publishRuns([{ hosted: 404, BAD: 'a' }, { distTags: { '@scope/launcher': { latest: '0.4.37', next: '0.4.39' } } }]);
+  assert.equal(first.status, 1);
+  assert.ok(first.stdout.split('\n').includes('The launcher c went out under next.'), first.stdout);
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(again.npm, []);
+  assert.ok(again.stdout.includes(keptOff('next')), again.stdout);
+  assert.deepEqual(again.registryAsked, []);
+});
+
+test('a re-run whose earlier attempts logged no tag, or whose logs cannot be read, reads npm\'s dist-tags alone', async () => {
+  const [, none] = await publishRuns([{ NEWER_LAUNCHER: 'v0.1.0-beta.100 (run 100)', BAD: 'a' }, { NO_RECORD: '1' }]);
+  assert.equal(none.status, 0, none.stderr);
+  assert.ok(none.stdout.includes("npm's superseded @scope/launcher is 0.4.38: an earlier try of this release published it under superseded, not latest."), none.stdout);
+  assert.deepEqual(warnings(none.stdout), []);
+  const [, unread] = await publishRuns([{ NEWER_LAUNCHER: 'v0.1.0-beta.100 (run 100)', BAD: 'a' }, { EARLIER_FAIL: '1' }]);
+  assert.equal(unread.status, 0, unread.stderr);
+  assert.ok(unread.stdout.includes("npm's superseded @scope/launcher is 0.4.38: an earlier try"), unread.stdout);
+  assert.deepEqual(warnings(unread.stdout), ['The earlier attempts\' logs could not be read for c\'s tag, so npm\'s dist-tags alone decide.']);
 });
 
 // serve goes up alone before the other release packages (firstUploads): npm listed it last in each release measured.
