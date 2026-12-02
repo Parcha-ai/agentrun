@@ -8,13 +8,14 @@ import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 import "./quiet-sqlite-warning.js";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
-import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./server-fs.js";
 import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
 import { errLine, flushLogRecords, LINES_FLUSH_MS, outLine } from "./line-out.js";
+import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "./sentry.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
@@ -42,6 +43,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
        agentrun-serve install-harness --recipe FILE [--data DIR]
        agentrun-serve sign-in-harness --recipe FILE [--data DIR]
+       agentrun-serve sentry-check [--data DIR] [--message TEXT]
        agentrun-serve check-harness --recipe FILE [--model PROVIDER/MODEL] [--data DIR] [--report FILE] [--cap USD]
        agentrun-serve eval-template DIR [--case NAME ...] [--runs N] [--server URL | --on-data DIR] [--grader-model PROVIDER/MODEL] [--report FILE] [--faux MODULE]
        agentrun-serve import [--data DIR] [--from claude-code,codex,pi,opencode,copilot,cursor] [--dry-run] [--include-deleted] [--all] [--verbose] [--port N]
@@ -353,6 +355,26 @@ if (process.argv[2] === "sign-in-harness") {
 // (resume, tool_gate, billing) printed. 0 when every stage passed, 1 when the recipe was refused, its binary is not the
 // installed and pinned one, or a stage failed, 2 for usage. It spends: four short turns on --model, under --cap.
 // `agentrun harness-check` runs it; its own word is check-harness, as install-harness is `agentrun harness install`'s.
+// SENTRY_DSN checked the way a fault goes (sentry.ts sentryCheck): one test issue, where=check, from this environment.
+// 0 once Sentry took it, 1 when Sentry refused it or did not answer within 2 s, 2 when SENTRY_DSN names no DSN.
+if (process.argv[2] === "sentry-check") {
+  const usage = (message: string): never => (console.error(`agentrun-serve sentry-check: ${message}\n\n${USAGE}`), process.exit(2));
+  const read = () => {
+    try {
+      // --data, which the agentrun bin passes every server command (its lib/start.mjs), is taken and read by nothing:
+      // the check reads the environment alone.
+      return parseArgs({ args: process.argv.slice(3), options: { message: { type: "string" }, data: { type: "string" } } });
+    } catch (error) {
+      return usage((error as Error).message);
+    }
+  };
+  const { values } = read();
+  const { code, line } = await sentryCheck(values.message ?? "agentrun-serve sentry-check: a test issue, sent on purpose");
+  if (code === 0) console.log(line);
+  else console.error(line);
+  process.exit(code);
+}
+
 if (process.argv[2] === "check-harness") {
   const usage = (message: string): never => (console.error(`agentrun-serve check-harness: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
@@ -676,6 +698,13 @@ if (process.argv[2] === "eval-template") {
     process.exit(1);
   }
   if (early) console.log(`Starting ${publicUrl ?? urlOf(early, values.listen ?? DEFAULT_HOST)}/ (warming: health says so and the API answers 503 until the server is ready)`);
+  // With SENTRY_DSN set, an error nothing handled is a fatal Sentry issue before the exit (sentry.ts crashExit), as Node
+  // would exit on it anyway; with none, no handler is added and Node's own end stands.
+  if (sentryOn(process.env)) {
+    const crashed = crashExit((line) => void writeSync(2, line), (code) => process.exit(code));
+    process.on("uncaughtException", crashed);
+    process.on("unhandledRejection", crashed);
+  }
   const [{ fauxEnvOf, startServe }, { besideRunnerOptions, besideStopping, runnerBeside }, { earlierDataRefusal, startedWith }, { canOpen }] = await Promise.all([import("./server.js"), import("./runner/beside.js"), import("./adapters.js"), import("./host.js")]);
   // How it was started, for the hints that start it again (adapters.ts npxLine): itself and its runs read it.
   Object.assign(process.env, startedWith({ ...(values.port !== undefined ? { port: values.port } : {}), open: values.open === true }));
@@ -790,7 +819,10 @@ if (process.argv[2] === "eval-template") {
       // The counts' last write (telemetry.ts) is waited for once the runner has said its last run's end.
       // Then the log records still batched (line-out.ts), within the lines' own bound: a server alone (no runner beside
       // it) flushes nothing else at its stop.
-      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()]).then(() => flushLogRecords(LINES_FLUSH_MS)).then(() => undefined);
+      // With SENTRY_DSN, the issues of faults met just before the stop, within the same bound (sentry.ts flushFaults).
+      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()])
+        .then(() => Promise.all([flushLogRecords(LINES_FLUSH_MS), flushFaults(SENTRY_FLUSH_MS)]))
+        .then(() => undefined);
     },
     // The stop's deadline waits out the runner's whole close: its drain, then the stop of the loops left, so a run's end
     // and release are never cut short (besideStopping).

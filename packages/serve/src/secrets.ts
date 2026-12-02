@@ -648,10 +648,11 @@ export const otlpHeaderValues = (env: NodeJS.ProcessEnv, held: boolean): string[
     })).filter((value) => value.trim() !== "");
 
 /** The credentials the OTLP endpoints `env` names write into their URLs (OTEL_EXPORTER_OTLP_ENDPOINT,
- *  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and OTEL_EXPORTER_OTLP_LOGS_ENDPOINT; urlCredentials): a user and password, and the value of each query parameter
+ *  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and OTEL_EXPORTER_OTLP_LOGS_ENDPOINT; urlCredentials), and the DSN's (SENTRY_DSN:
+ *  its key, the user of its URL, from which the OTLP header is made, sentry.ts and otel/sentry-env.ts): a user and password, and the value of each query parameter
  *  whose name says it is one, each as written and decoded. An exporter's error may quote the URL it posted to. */
 export const otlpEndpointValues = (env: NodeJS.ProcessEnv): string[] =>
-  [env.OTEL_EXPORTER_OTLP_ENDPOINT, env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT].flatMap((text) => urlCredentials((text ?? "").trim())).filter((value) => value.trim() !== "");
+  [env.OTEL_EXPORTER_OTLP_ENDPOINT, env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, env.SENTRY_DSN].flatMap((text) => urlCredentials((text ?? "").trim())).filter((value) => value.trim() !== "");
 
 /** Every OTLP credential `env` names: its header values (otlpHeaderValues, a cut-only header's only when not `held`) and
  *  its endpoints' (otlpEndpointValues). */

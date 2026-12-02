@@ -445,6 +445,43 @@ backend may hold what your runs see.
 [otel-content]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-spans.md#L531-L569
 [sentry-membership]: https://docs.sentry.io/organization/membership/
 
+### Sentry: `SENTRY_DSN`
+
+`SENTRY_DSN` alone sends all three to one Sentry project: errors as issues, and the traces and log lines over OTLP.
+
+- **Errors.** A fault the server did not answer on purpose becomes an issue: a request's or an MCP call's error that the
+  log already prints with its stack (`agentrun-serve: Error: ...`) and answers with a 5xx. A store past its deadline is
+  printed too, but its answer is `home_busy` (409, retryable), so it is no issue. So does a crash, meaning an error nothing handled in
+  the runner process (its last resort) or in the server process. A crash's issue is fatal, and the exit waits for it at
+  most 2 s; a Sentry that is down costs that wait, never the exit. A run's own failure, a 4xx, and every other answer
+  given on purpose are no issue. An issue is tagged `service` (`OTEL_SERVICE_NAME`, else `agentrun`) and `where`
+  (`request`, `mcp` or `crash`), with the request's `method`, `route` (its path, no query, a share's id in it as
+  `<share>`, since a share's URL is its capability) and `request_id`, or the crash's `runner` or `process`.
+- **Environment and release.** The environment is `SENTRY_ENVIRONMENT`, else the resource's
+  `deployment.environment.name`, else `production`, Sentry's default. The release is `SENTRY_RELEASE`, else
+  `agentrun@<version>`.
+- **What is cut.** Before an issue leaves, every string in it is cut by the runner's redactor and of every OTLP
+  credential, the DSN's key among them. A share's id (26 base32 letters) is cut to `<share>` there and in every log
+  record, since a share's URL is its capability. The DSN's key is cut from the runner's logs and from what runs write,
+  as an OTLP header value is. A stop waits up to 2 s for the issues of faults it met just before.
+- **How it is sent.** The errors go through `@sentry/core` alone, with no integration: no global handler (the server's
+  crash handler is added only with a DSN), no instrumentation and no OpenTelemetry provider of its own.
+- **Traces and logs.** With no OTLP endpoint of its own (`OTEL_EXPORTER_OTLP_ENDPOINT`, `_TRACES_ENDPOINT` or
+  `_LOGS_ENDPOINT`), the server reads the DSN's OTLP endpoint and header from it. `https://<key>@<host>/<project>` gives
+  `https://<host>/api/<project>/integration/otlp` and `x-sentry-auth=sentry sentry_key=<key>`; a path before the project
+  stays before `/api`. The resource's `deployment.environment.name` is the same environment, unless
+  `OTEL_RESOURCE_ATTRIBUTES` names one. These are read into a view of the environment and never written to it, so no
+  process the server starts is handed the header. An OTLP endpoint of the operator's wins, and `OTEL_SDK_DISABLED=true`
+  keeps traces and logs off with errors on.
+- **Unset.** Nothing of Sentry loads and no handler is added.
+- **Check a DSN.** `agentrun-serve sentry-check [--message TEXT]` (or `agentrun sentry-check`, whose `--data` it takes and does not read) sends one test issue the way a fault goes
+  (`where=check`), from the environment it runs in, and names its event, project, environment and service. It exits 0
+  once Sentry took it, 1 when Sentry refused it (it says the status) or gave no answer within 2 s, and 2 when
+  `SENTRY_DSN` names no DSN. Run it where the server or a runner runs, to prove that place reports.
+
+`SENTRY_*` is the runner's own, as `OTEL_*` is: no run's harness, tool or computer is handed a `SENTRY_` variable, so a
+Sentry SDK inside a run never reports to the operator's project.
+
 To send traces to Sentry (two variables: its OTLP endpoint and its `x-sentry-auth` header) or to any other backend
 through an OpenTelemetry Collector, and for what Sentry's Agents view shows of a run, see
 [Send run traces to Sentry or any OpenTelemetry backend](../../docs/traces.md).
