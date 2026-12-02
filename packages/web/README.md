@@ -37,7 +37,12 @@ const page = await web.fetch("https://example.org/", { offset: 0, maxChars: 20_0
 - A page's `links` come with its first part. A page a provider read as markdown (Parallel, Firecrawl, Exa) writes each of
   its links in its text, so that part lists only the links its own text does not write, within the caps, and
   `links_omitted` counts those of them the caps left out. A page fetched directly lists its link targets as before.
-- `keys.parallel` is Parallel's key. `pay(fee, send)` is the run's cap: it sends the request when the fee fits, or
+- `keys.parallel` is Parallel's key, `keys.firecrawl` Firecrawl's. `ownerPaid: ["firecrawl"]` says the Firecrawl key
+  is the run owner's own account, which Firecrawl bills: each request is handed to `pay` at $0, `by: "firecrawl"`, its
+  receipt line naming the credits Firecrawl reported (`Firecrawl reported 2 credits, paid on the run owner's Firecrawl
+  account`), and is never fitted smaller to a cap. Without it, a Firecrawl request is priced at the plan and charged
+  the credits it reports. `endpoints.firecrawl` is the base keyed Firecrawl's requests go to (`<base>/v2/search`,
+  `<base>/v2/scrape`, the key as a bearer token), `https://api.firecrawl.dev` by default. `pay(fee, send)` is the run's cap: it sends the request when the fee fits, or
   throws a `PaidRefused`. Without it, a request is unmetered. A request on a call already stopped is never handed to
   `pay`. One whose send failed before it left (stopped as the send began, or a fetch that failed connecting: a name
   not resolved, a connection refused or not made, a TLS certificate or handshake refused) gives `pay` a 400 to settle at

@@ -1,11 +1,12 @@
 // The tool plane: the capabilities a pack or a revision may grant, the providers a user may pick for the two that reach
 // the web, and what each resolves to on a run. A capability resolves in one order: (1) the provider the user picked, the
-// agent's own (`definition.tool_settings`) over the server's (`PUT /v2/settings/tools`), optional; (2) for web_search,
-// Parallel where the server holds its key (env or saved, which then bills it); (3) the keyless fallback: Firecrawl's
-// public keyless MCP endpoint (@parcha/agentrun-web providers/firecrawl-keyless.ts), with Exa's
-// (providers/exa-keyless.ts) behind it. web_fetch's `auto` is Parallel's extract where the server holds a Parallel key,
-// with the guarded direct fetch behind it, else keyless Firecrawl with the guarded direct fetch behind it. Both tools'
-// `auto` order is one table, DEFAULT_WEB_ORDER. Through Firecrawl web_fetch sends each URL to a third party, and its
+// agent's own (`definition.tool_settings`) over the server's (`PUT /v2/settings/tools`), optional; (2) else `auto`,
+// which resolves both web tools to `firecrawl`, one order, DEFAULT_WEB_ORDER: keyed Firecrawl where the run holds a
+// Firecrawl key (its own `keys`, which its owner's Firecrawl account pays and the run's cap books at $0, or the
+// server's, priced), then Firecrawl's public keyless endpoint (@parcha/agentrun-web providers/firecrawl-keyless.ts), then
+// Parallel where the server holds its key (env or saved, which then bills it), then for web_search keyless Exa
+// (providers/exa-keyless.ts) and for web_fetch the guarded direct fetch. A provider the run holds no key for is left out
+// of the order (web-run.ts ordersOf). Through Firecrawl web_fetch sends each URL to a third party, and its
 // `why` says so; a URL the public-host guard refuses never goes (web-fetch.ts). The native search, a harness's own
 // (Claude's WebSearch, Codex's live search) or on pi one request to the run's own model provider with its hosted search
 // (hosted-search.ts), runs only where it is picked, `native`: `auto` never resolves to it, on any harness.
@@ -59,10 +60,10 @@ export const CAPABILITIES = ["read", "write", "edit", "web_search", "web_fetch",
 /** web_fetch's guarded direct fetch, by its id: "kernel", the kernel's own fetch, never the Kernel browser provider.
  *  Named once here, so the scan of vendor ids (scripts/check-vendor-ids.mjs) counts it once. */
 const DIRECT_FETCH = "kernel" as const;
-/** The providers a user may pick for each capability that has a choice, its default first: `auto`, for web_search the
- *  Parallel where the server holds its key, else keyless Firecrawl, on every harness (a native search is never `auto`,
- *  only `native`); for web_fetch Parallel's extract where the server holds a Parallel key (the guarded direct fetch
- *  behind it), else keyless Firecrawl (both in DEFAULT_WEB_ORDER); `native`, the harness's own tool or its model
+/** The providers a user may pick for each capability that has a choice, its default first: `auto`, both web tools' one
+ *  order, DEFAULT_WEB_ORDER (the run's keyed Firecrawl, keyless Firecrawl, Parallel where the server holds its key, then
+ *  keyless Exa for web_search and the guarded direct fetch for web_fetch), on every harness (a native search is never
+ *  `auto`, only `native`); `native`, the harness's own tool or its model
  *  provider's hosted one, and nothing else; `firecrawl-keyless`, Firecrawl's public MCP endpoint, no key, with keyless Exa behind it for
  *  web_search and the guarded direct fetch behind it for web_fetch; `exa-keyless`, Exa's public MCP endpoint alone, no
  *  key; `kernel`, the guarded direct fetch; `parallel`, Parallel's Search and Extract APIs on PARALLEL_API_KEY; `off`,
@@ -156,9 +157,9 @@ export const sortedPin = (pin: Pin): Pin => canonicalPin(pin);
 /** The tools' settings, the server's (`/v2/settings/tools`) and an agent's own (`definition.tool_settings`), one shape:
  *  by settings key. */
 export type ToolSettingsMap = Partial<Record<string, ToolSetting>>;
-/** What a capability resolves to on a run: the native tool, the kernel's own, keyless Firecrawl (keyless Exa behind it),
- *  keyless Exa, Parallel, or why not. */
-export type Resolution = "native" | typeof DIRECT_FETCH | "firecrawl-keyless" | "exa-keyless" | "parallel" | "browserbase" | `unavailable: ${string}`;
+/** What a capability resolves to on a run: the native tool, the kernel's own, `auto`'s order led by Firecrawl
+ *  (`firecrawl`, DEFAULT_WEB_ORDER), keyless Firecrawl (keyless Exa behind it), keyless Exa, Parallel, or why not. */
+export type Resolution = "native" | typeof DIRECT_FETCH | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "browserbase" | `unavailable: ${string}`;
 export const NO_PARALLEL_KEY: Resolution = "unavailable: parallel picked, no PARALLEL_API_KEY";
 /** web_search with `off` picked: no search leaves the server. */
 export const SEARCH_OFF: Resolution = "unavailable: web_search is turned off in settings";
@@ -279,10 +280,10 @@ export const SETTINGS_NOT_READ: Resolution = "unavailable: the server's tool set
  *  tool is not granted in today's tooling: it runs nothing, never the value it was kept with (claimPlane). */
 export const CEILING_LEAVES_NONE: Resolution = "unavailable: the server's tool setting keeps it from this run, with nothing it allows in its place";
 const KEYLESS: readonly string[] = ["firecrawl-keyless", "exa-keyless"];
-/** Whether `provider`, as picked or as resolved, goes past ceiling `pick`: a keyless third party or Parallel, under any
- *  ceiling; a native search, under one that is not native search itself (`off`). */
+/** Whether `provider`, as picked or as resolved, goes past ceiling `pick`: a keyless third party, Parallel or `auto`'s
+ *  Firecrawl-led order, under any ceiling; a native search, under one that is not native search itself (`off`). */
 const pastCeiling = (pick: string, provider: string | undefined): boolean =>
-  provider !== undefined && (KEYLESS.includes(provider) || provider === "parallel" || (provider === "native" && pick !== "native"));
+  provider !== undefined && (KEYLESS.includes(provider) || provider === "parallel" || provider === "firecrawl" || (provider === "native" && pick !== "native"));
 /** The ceiling `pick` (the server's setting for `capability`) sets over a run's capability, where it goes past it; else
  *  undefined. Past it: the agent's `choice` named past it, whatever it resolves to (Parallel with no key, a native
  *  search the harness lacks), or `resolves`, what it resolves to (the agent's auto, or a kept run's from before the
@@ -339,26 +340,34 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
   return autoWeb("web_search", input);
 }
 
-/** The order `auto` asks for each web tool: the first provider here the server can run is what auto resolves to
- *  (Parallel only where the server holds its key; keyless Firecrawl always), keyless Firecrawl where none can.
- *  Capabilities' `why` and every run's plane read it (autoWeb). Parallel is first for both. To put Firecrawl first, swap
- *  the two ids in a list: that one line is the whole change. */
-export const DEFAULT_WEB_ORDER: Readonly<Record<"web_search" | "web_fetch", readonly AutoWeb[]>> = Object.freeze({ web_search: Object.freeze(["parallel", "firecrawl-keyless"] as const), web_fetch: Object.freeze(["parallel", "firecrawl-keyless"] as const) });
-/** What `auto` may resolve either web tool to: the ids DEFAULT_WEB_ORDER holds. */
-type AutoWeb = "parallel" | "firecrawl-keyless";
+/** The order `auto` asks for each web tool, the chain its resolution `firecrawl` names (searchChainOf, fetchChainOf):
+ *  keyed Firecrawl (where the run holds a Firecrawl key: its own, paid on its owner's Firecrawl account, or the
+ *  server's), keyless Firecrawl, Parallel (where the server holds its key), then keyless Exa for web_search and the
+ *  guarded direct fetch for web_fetch. A keyed provider the run holds no key for is left out where its Web is made
+ *  (web-run.ts ordersOf). Capabilities' `why` and every run's plane read it (autoWeb). */
+export const DEFAULT_WEB_ORDER = Object.freeze({
+  web_search: Object.freeze(["firecrawl", "firecrawl-keyless", "parallel", "exa-keyless"] as const satisfies readonly SearchProvider[]),
+  web_fetch: Object.freeze(["firecrawl", "firecrawl-keyless", "parallel", "direct"] as const satisfies readonly FetchProvider[]),
+});
 
-/** What `auto` resolves `capability` to on a run of `input`, and why, by DEFAULT_WEB_ORDER. `auto` never resolves
- *  native, on any harness: where a native search would run, web_search's why names it as the pick it is; where none
- *  runs (noNative), it says why not. */
+/** `auto`'s order in words, for `capability` on a run of `input`: Parallel named only where the server holds its key. */
+const autoWords = (capability: "web_search" | "web_fetch", input: ResolveInput): string => {
+  const parallel = input.parallelKey ? `, then ${capability === "web_fetch" ? "Parallel's extract" : "Parallel"} on your Parallel key (${input.parallelKeyFrom ?? "server"})` : "";
+  const first = "Firecrawl on the run's own Firecrawl key where it carries one (paid on its owner's Firecrawl account) or on the server's, else Firecrawl's free keyless service";
+  return capability === "web_fetch"
+    ? `${first}${parallel}, the guarded direct fetch last. web_fetch sends each URL to Firecrawl (never a private or local one); choose kernel to fetch directly`
+    : `${first}${parallel}, keyless Exa last`;
+};
+
+/** What `auto` resolves `capability` to on a run of `input`, and why: `firecrawl`, DEFAULT_WEB_ORDER (keyless Firecrawl
+ *  always runs). `auto` never resolves native, on any harness: where a native search would run, web_search's why names it
+ *  as the pick it is; where none runs (noNative), it says why not. */
 export function autoWeb(capability: "web_search" | "web_fetch", input: ResolveInput): { resolves: Resolution; why: string } {
-  const runs = (id: AutoWeb): boolean => id !== "parallel" || input.parallelKey;
-  const id = DEFAULT_WEB_ORDER[capability].find(runs) ?? "firecrawl-keyless";
-  const key = `your Parallel key (${input.parallelKeyFrom ?? "server"})`;
-  if (capability === "web_fetch") return id === "parallel" ? { resolves: "parallel", why: `Parallel's extract on ${key}, the guarded direct fetch behind it` } : { resolves: "firecrawl-keyless", why: FIRECRAWL_FETCH };
-  const said = id === "parallel" ? key : FIRECRAWL_SEARCH;
+  const said = autoWords(capability, input);
+  if (capability === "web_fetch") return { resolves: "firecrawl", why: said };
   const without = noNative(input);
-  if (without !== undefined) return { resolves: id, why: `${without.why}; ${said}` };
-  return { resolves: id, why: id === "parallel" ? said : `${said}; ${ownSearch(input)} is an explicit pick` };
+  if (without !== undefined) return { resolves: "firecrawl", why: `${without.why}; ${said}` };
+  return { resolves: "firecrawl", why: `${said}; ${ownSearch(input)} is an explicit pick` };
 }
 
 /** What `capability` resolves to on a run of `input`. */
@@ -604,15 +613,16 @@ export function planeOf(env: NodeJS.ProcessEnv): Plane {
   }
 }
 
-/** Whether a run is handed Parallel's key: one of its capabilities resolves to Parallel. */
-export const handsParallel = (plane: Plane): boolean => PICKABLE.some((name) => plane[name] === "parallel");
+/** Whether a run is handed Parallel's key: Parallel is anywhere in one of its capabilities' orders, as picked or
+ *  behind `auto`'s Firecrawl (DEFAULT_WEB_ORDER). */
+export const handsParallel = (plane: Plane): boolean => PICKABLE.some((name) => plane[name] === "parallel") || searchChainOf(plane.web_search).includes("parallel") || fetchChainOf(plane.web_fetch).includes("parallel");
 
-/** What each resolution of web_search its run's Web runs (web-run.ts webOf) asks, in turn: keyless Firecrawl has keyless
- *  Exa behind it. */
-const SEARCH_CHAINS: Readonly<Record<string, readonly SearchProvider[]>> = { parallel: ["parallel"], native: ["native"], "firecrawl-keyless": ["firecrawl-keyless", "exa-keyless"], "exa-keyless": ["exa-keyless"] };
-/** What each resolution of web_fetch its run's Web runs asks, in turn: the guarded direct fetch behind any provider,
- *  and alone for the direct fetch's own. */
-const FETCH_CHAINS: Readonly<Record<string, readonly FetchProvider[]>> = { parallel: ["parallel", "direct"], "firecrawl-keyless": ["firecrawl-keyless", "direct"], [DIRECT_FETCH]: ["direct"] };
+/** What each resolution of web_search its run's Web runs (web-run.ts webOf) asks, in turn: `auto`'s `firecrawl` its
+ *  order (DEFAULT_WEB_ORDER); keyless Firecrawl has keyless Exa behind it. */
+const SEARCH_CHAINS: Readonly<Record<string, readonly SearchProvider[]>> = { firecrawl: DEFAULT_WEB_ORDER.web_search, parallel: ["parallel"], native: ["native"], "firecrawl-keyless": ["firecrawl-keyless", "exa-keyless"], "exa-keyless": ["exa-keyless"] };
+/** What each resolution of web_fetch its run's Web runs asks, in turn: `auto`'s `firecrawl` its order (DEFAULT_WEB_ORDER),
+ *  the guarded direct fetch behind any provider, and alone for the direct fetch's own. */
+const FETCH_CHAINS: Readonly<Record<string, readonly FetchProvider[]>> = { firecrawl: DEFAULT_WEB_ORDER.web_fetch, parallel: ["parallel", "direct"], "firecrawl-keyless": ["firecrawl-keyless", "direct"], [DIRECT_FETCH]: ["direct"] };
 /** The search order a resolution of web_search names, under no --faux; none for one that runs no search. */
 export const searchChainOf = (resolved: string | undefined): readonly SearchProvider[] => (resolved !== undefined && Object.hasOwn(SEARCH_CHAINS, resolved) ? SEARCH_CHAINS[resolved]! : []);
 /** The fetch order a resolution of web_fetch names, under no --faux: the guarded direct fetch alone for any other. */

@@ -51,20 +51,21 @@ function searchRun(env, now = Date.now, bounds) {
   return (query) => tool.execute({ query }, { callId: `call-${(n += 1)}` }, {});
 }
 
-test("with no key, web_search and web_fetch resolve to keyless Firecrawl on every harness that has no native search; a Parallel key wins for both, Parallel first with the guarded direct fetch behind it for web_fetch; explicit picks keep their meaning", () => {
+test("auto resolves web_search and web_fetch to the Firecrawl-led order on every harness that has no native search, key or not, keyless Firecrawl ahead of Parallel; explicit picks keep their meaning", () => {
   assert.deepEqual(PROVIDERS.web_fetch, ["auto", "firecrawl-keyless", "kernel", "parallel"]);
   assert.ok(PROVIDERS.web_search.includes("firecrawl-keyless"));
   for (const harness of ["pi", "opencode"]) {
-    assert.equal(explainCapability("web_search", { ...base, harness }).resolves, "firecrawl-keyless", harness);
-    assert.equal(explainCapability("web_fetch", { ...base, harness }).resolves, "firecrawl-keyless", harness);
+    assert.equal(explainCapability("web_search", { ...base, harness }).resolves, "firecrawl", harness);
+    assert.equal(explainCapability("web_fetch", { ...base, harness }).resolves, "firecrawl", harness);
   }
-  assert.deepEqual(planeFor({}, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" }, "a run's plane on a server with no key");
+  assert.deepEqual(planeFor({}, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "firecrawl", web_fetch: "firecrawl" }, "a run's plane on a server with no key");
   const keyed = { PARALLEL_API_KEY: "not-a-secret" };
-  assert.deepEqual(planeFor(keyed, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "parallel", web_fetch: "parallel" }, "the Parallel key wins for both: search and fetch on it, and no URL goes to a keyless service");
+  assert.deepEqual(planeFor(keyed, { tools: ["web_search", "web_fetch"] }, {}), { web_search: "firecrawl", web_fetch: "firecrawl" }, "a Parallel key changes no resolution: Parallel is behind keyless Firecrawl in auto's order");
   // The privacy line, where the resolution is shown.
   const fetchWhy = explainCapability("web_fetch", { ...base, harness: "pi" }).why;
-  assert.match(fetchWhy, /web_fetch sends each URL to Firecrawl's keyless service/);
-  // A Parallel key now sends each URL to Parallel's extract (auto on a keyed server), so the way to fetch directly is kernel.
+  assert.match(fetchWhy, /web_fetch sends each URL to Firecrawl/);
+  assert.match(fetchWhy, /Firecrawl's free keyless service/);
+  // auto sends each URL to Firecrawl (and Parallel's extract behind it on a keyed server), so the way to fetch directly is kernel.
   assert.match(fetchWhy, /choose kernel to fetch directly/);
   assert.doesNotMatch(fetchWhy, /PARALLEL_API_KEY/, "the keyless fetch's why never advises a key that sends each URL to Parallel");
   assert.equal(explainCapability("web_fetch", { ...base, harness: "pi", pick: "kernel" }).resolves, "kernel");

@@ -198,7 +198,7 @@ test("a check never follows a redirect: a provider that answers 302 to another o
   }
 });
 
-const ROWS = { monid: "Monid", parallel: "Parallel", browserbase: "Browserbase", kernel: "Kernel", typesafe: "TypeSafe (Jev)", anthropic: "Anthropic", openai: "OpenAI", openrouter: "OpenRouter", particle: "Particle" };
+const ROWS = { monid: "Monid", parallel: "Parallel", firecrawl: "Firecrawl", browserbase: "Browserbase", kernel: "Kernel", typesafe: "TypeSafe (Jev)", anthropic: "Anthropic", openai: "OpenAI", openrouter: "OpenRouter", particle: "Particle" };
 
 test("each provider's check is one documented call that costs nothing, on the key, at the base this server sends that provider's calls to", async () => {
   const { KEY_CHECKS, checkKey } = await import("../dist/key-check.js");
@@ -207,6 +207,7 @@ test("each provider's check is one documented call that costs nothing, on the ke
   const expected = {
     monid: ["GET", "https://api.monid.ai/v1/endpoints?limit=1", { authorization: `Bearer ${key}` }],
     parallel: ["GET", "https://api.parallel.ai/v1/monitors?limit=1", { "x-api-key": key }],
+    firecrawl: ["GET", "https://api.firecrawl.dev/v2/team/credit-usage", { authorization: `Bearer ${key}` }],
     browserbase: ["GET", "https://api.browserbase.com/v1/projects", { "x-bb-api-key": key }],
     kernel: ["GET", "https://api.onkernel.com/browsers?limit=1", { authorization: `Bearer ${key}` }],
     typesafe: ["GET", "https://api.typesafe.ai/v1/models", { authorization: `Bearer ${key}` }],
@@ -231,8 +232,8 @@ test("each provider's check is one documented call that costs nothing, on the ke
   const { at: _, ...openai } = await checkKey({ id: "openai", label: ROWS.openai }, key, {}, none);
   assert.deepEqual([openai, none.sent.length], [{ state: "not_checked", reason: "OpenAI keys aren't checked here: a restricted key can work without listing models" }, 0], "no call, and why");
   // A base URL the server sends a provider's calls to (a gateway, a proxy) is where its key is checked.
-  const env = { BROWSERBASE_BASE_URL: "https://bb.proxy.example/", TYPESAFE_BASE_URL: "https://ts.gateway.example", ANTHROPIC_BASE_URL: "https://claude.gateway.example/" };
-  for (const [id, url] of [["browserbase", "https://bb.proxy.example/v1/projects"], ["typesafe", "https://ts.gateway.example/v1/models"], ["anthropic", "https://claude.gateway.example/v1/models?limit=1"]]) {
+  const env = { BROWSERBASE_BASE_URL: "https://bb.proxy.example/", TYPESAFE_BASE_URL: "https://ts.gateway.example", ANTHROPIC_BASE_URL: "https://claude.gateway.example/", AGENTRUN_FIRECRAWL_API_URL: "https://edge.example/web/firecrawl/" };
+  for (const [id, url] of [["firecrawl", "https://edge.example/web/firecrawl/v2/team/credit-usage"], ["browserbase", "https://bb.proxy.example/v1/projects"], ["typesafe", "https://ts.gateway.example/v1/models"], ["anthropic", "https://claude.gateway.example/v1/models?limit=1"]]) {
     const fetcher = recorder(json(200, {}));
     await checkKey({ id, label: ROWS[id] }, key, env, fetcher);
     assert.equal(fetcher.sent[0].url, url, id);
@@ -245,7 +246,7 @@ test("a base URL a key may not go to is never sent the key: one with a user or p
   // The credentialed URL is made at run time, so no source line holds a URL with a password in it.
   const FAKE = "not-a-secret";
   const credentialed = "https://agent:" + FAKE + "@gateway.example";
-  for (const [id, variable] of [["browserbase", "BROWSERBASE_BASE_URL"], ["kernel", "KERNEL_BASE_URL"], ["typesafe", "TYPESAFE_BASE_URL"], ["anthropic", "ANTHROPIC_BASE_URL"]]) {
+  for (const [id, variable] of [["firecrawl", "AGENTRUN_FIRECRAWL_API_URL"], ["browserbase", "BROWSERBASE_BASE_URL"], ["kernel", "KERNEL_BASE_URL"], ["typesafe", "TYPESAFE_BASE_URL"], ["anthropic", "ANTHROPIC_BASE_URL"]]) {
     for (const url of [credentialed, "https://gateway.example/?key=not-a-secret", "https://gateway.example/#not-a-secret", "http://gateway.example"]) {
       const fetcher = recorder(json(200, {}));
       const { at, ...outcome } = await checkKey({ id, label: ROWS[id] }, key, { [variable]: url }, fetcher);

@@ -306,7 +306,7 @@ test("a run's kept Jev off holds when its runner checks the plane again: a runne
 test("capabilities' why says what Jev does with web_search: on with TypeSafe's key, off with an OpenRouter key alone or AGENTRUN_WEB_JEV_OFF; nothing with no key", () => {
   const why = (env) => explainsView(env, {}).web_search.why;
   const resolves = explainsView({}, {}).web_search.resolves;
-  const ours = Object.keys(resolves).find((harness) => resolves[harness] === "firecrawl-keyless");
+  const ours = Object.keys(resolves).find((harness) => resolves[harness] === "firecrawl");
   assert.ok(ours, `a harness whose web_search is the run's own: ${JSON.stringify(resolves)}`);
   assert.ok(says(why({ TYPESAFE_API_KEY: JEV_KEY })[ours], ON), why({ TYPESAFE_API_KEY: JEV_KEY })[ours]);
   const openRouter = why({ OPENROUTER_API_KEY: JEV_KEY })[ours];
@@ -326,7 +326,7 @@ test("capabilities' why for web_fetch says what goes to TypeSafe where Jev picks
     assert.ok(says(on, FETCH_ON), `${harness}: a server holding TypeSafe's key says web_fetch sends the page's text to TypeSafe: ${on}`);
     const keyedEnv = { TYPESAFE_API_KEY: JEV_KEY, PARALLEL_API_KEY: PARALLEL_KEY };
     const keyed = why(keyedEnv)[harness];
-    assert.ok(explainsView(keyedEnv, {}).web_fetch.resolves[harness] === "parallel" && says(keyed, FETCH_ON), `${harness}: Parallel first, and the same TypeSafe facts: ${keyed}`);
+    assert.ok(explainsView(keyedEnv, {}).web_fetch.resolves[harness] === "firecrawl" && /Parallel's extract on your Parallel key/.test(keyed) && says(keyed, FETCH_ON), `${harness}: Firecrawl first, Parallel behind it, and the same TypeSafe facts: ${keyed}`);
     const off = why({ TYPESAFE_API_KEY: JEV_KEY, AGENTRUN_WEB_JEV_OFF: "1" })[harness];
     assert.ok(/\bJev off\b/.test(off) && /AGENTRUN_WEB_JEV_OFF/.test(off) && !/page's text/.test(off), `${harness}: Jev off claims nothing goes to TypeSafe: ${off}`);
     const openRouter = why({ OPENROUTER_API_KEY: JEV_KEY })[harness];

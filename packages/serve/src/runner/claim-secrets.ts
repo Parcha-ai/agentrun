@@ -23,6 +23,7 @@ import { savedGatewayIn } from "../model-gateway.js";
 import type { HeldRedact } from "./redact.js";
 import { type HeldModelKey, noServerKeyWords, runKeyEndedFor, runModelOrigin, withRunModelKey, withRunModelKeyLater } from "../run-model-key.js";
 import { openRunLaunch, type RunModelKey, type RunToolKeys } from "../store/seal.js";
+import { RUN_CARRIED_KEYS_ENV } from "../carried-keys.js";
 import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
@@ -79,6 +80,8 @@ type RunModelKeyReader = { launch(runId: string): Promise<{ readonly sealed: Uin
  *  apart, as it lays OpenRouter's for a decision node that runs on it. */
 export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { readonly redact: HeldRedact }, revision: Revision, launch: Pick<RunLaunch, "plane" | "model" | "hold">, runId?: string): Promise<NodeJS.ProcessEnv> {
   const base = withoutSecrets(deps.env ?? {});
+  // Which keys the run carried is the claim's to say (below), never the runner's environment's.
+  delete base[RUN_CARRIED_KEYS_ENV];
   const needs = await needsOf(revision);
   const keyless = sendsNoModelKey(launch, deps.env ?? {});
   const modelRefused = launch.hold?.refused !== undefined;
@@ -127,6 +130,10 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
     // A browser vendor's field (run-secrets.ts BROWSER_FIELDS) the run carries is cut by its redactor, and never laid: its
     // runner opens the vendor's browser on it (runner/plane-browser.ts planeBrowserKeys).
     for (const [name, value] of laid) if (!BROWSER_FIELDS.includes(name)) env[name] = value;
+    // Their names, never their values, for the tools that bill a carried key apart: a Firecrawl key the run carried is its
+    // owner's account, which the run's Web books at $0 (web-run.ts webOf).
+    const names = laid.map(([name]) => name).filter((name) => !BROWSER_FIELDS.includes(name));
+    if (names.length) env[RUN_CARRIED_KEYS_ENV] = names.join(",");
   }
   // The server's ChatGPT sign-in, read from the store for this claim: its token is asked at each request the run's model
   // proxy sends (chatgpt-plan.ts), never put on the environment its tools run under (a symbol no spawn copies). Only for

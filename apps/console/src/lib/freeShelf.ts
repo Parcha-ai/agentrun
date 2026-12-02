@@ -35,7 +35,7 @@ export function freeHarness(harnesses: readonly HarnessInfo[] | undefined): stri
   return (free.find((h) => h.id === "pi") ?? free[0])?.id ?? null;
 }
 
-/** A web tool as the shelf says it: what it resolves to on the harness (`firecrawl-keyless`, `exa-keyless`, `native`,
+/** A web tool as the shelf says it: what it resolves to on the harness (`firecrawl`, `firecrawl-keyless`, `exa-keyless`, `native`,
  *  `kernel`, `unavailable: …`), and the server's own sentence for why, never reworded. */
 export type ShelfTool = { name: string; resolves: string; why: string };
 const WEB_TOOLS = ["web_search", "web_fetch"] as const;

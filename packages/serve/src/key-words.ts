@@ -8,6 +8,10 @@ import { MODEL_KEYS } from "./model.js";
  *  workflow's decision provider. */
 export const TOOL_KEY_ROWS = [
   { id: "parallel", kind: "tool", label: "Parallel", fields: ["PARALLEL_API_KEY"], unlocks: ["web_fetch", "web_search", "decisions.parallel"] },
+  // web_search's and web_fetch's `auto` asks keyed Firecrawl first where a run holds this key (tool-plane.ts
+  // DEFAULT_WEB_ORDER). Carried in a run's own `keys`, it is the run owner's account, which Firecrawl bills: the run's
+  // cap books its requests at $0 (web-run.ts webOf). Held by the server, they are priced at the plan.
+  { id: "firecrawl", kind: "tool", label: "Firecrawl", fields: ["FIRECRAWL_API_KEY"], unlocks: ["web_search", "web_fetch"] },
   // Every monid endpoint (`monid:<provider>/<endpoint>`, a provider's wildcard too): `<source>:*` unlocks a source's tools.
   { id: "monid", kind: "tool", label: "Monid", fields: ["MONID_API_KEY"], unlocks: ["monid:*"] },
   { id: "browserbase", kind: "tool", label: "Browserbase", fields: ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"], unlocks: ["browser"] },

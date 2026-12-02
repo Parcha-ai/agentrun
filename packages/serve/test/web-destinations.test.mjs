@@ -24,12 +24,12 @@ test("a run's Web writes one start line naming each tool's order, keyed or keyle
   assert.doesNotMatch(lines[0], new RegExp(CANARY));
 });
 
-test("on a server holding a Parallel key, a run with no pick (auto) asks Parallel first for both tools, the guarded direct fetch behind its fetch", (t) => {
+test("on a server holding a Parallel key, a run with no pick (auto) asks keyless Firecrawl first and Parallel behind it for both tools, keyed Firecrawl left out with no key, the guarded direct fetch last", (t) => {
   const keyed = { PARALLEL_API_KEY: CANARY };
   const plane = planeFor(keyed, { tools: ["web_search", "web_fetch"] }, {});
   const lines = stderrOf(t, () => webOf({ ...keyed, [TOOL_PLANE_ENV]: JSON.stringify(plane) }));
   assert.equal(lines.length, 1, lines.join("\n"));
-  assert.match(lines[0], /^agentrun-serve: at=\S+ event=web_destinations search="parallel \(keyed\)" fetch="parallel \(keyed\) > direct" classifier=off$/, "auto on a keyed server: Parallel's extract first, the direct fetch its fallback");
+  assert.match(lines[0], /^agentrun-serve: at=\S+ event=web_destinations search="firecrawl-keyless \(keyless\) > parallel \(keyed\) > exa-keyless \(keyless\)" fetch="firecrawl-keyless \(keyless\) > parallel \(keyed\) > direct" classifier=off$/, "auto on a keyed server: keyless Firecrawl, then Parallel, then keyless Exa or the direct fetch");
   const keyless = stderrOf(t, () => webOf({ [TOOL_PLANE_ENV]: JSON.stringify(planeFor({}, { tools: ["web_search", "web_fetch"] }, {})) }));
   assert.match(keyless[0], /search="firecrawl-keyless \(keyless\) > exa-keyless \(keyless\)" fetch="firecrawl-keyless \(keyless\) > direct"/, "no key: keyless Firecrawl, as before");
 });

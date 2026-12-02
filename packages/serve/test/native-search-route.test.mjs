@@ -19,30 +19,30 @@ const base = { gateway: false, parallelKey: false };
 const search = (input) => resolveOnBuiltin("web_search", { ...base, ...input });
 
 test("the resolver: on OpenRouter, auto never picks a harness's own search, and native says why it can't", () => {
-  assert.equal(search({ harness: "codex", openRouter: true }), "firecrawl-keyless", "codex on OpenRouter, auto: keyless Firecrawl");
-  assert.equal(search({ harness: "codex", openRouter: true, parallelKey: true }), "parallel", "codex on OpenRouter, auto, Parallel's key held");
+  assert.equal(search({ harness: "codex", openRouter: true }), "firecrawl", "codex on OpenRouter, auto: its Firecrawl-led order");
+  assert.equal(search({ harness: "codex", openRouter: true, parallelKey: true }), "firecrawl", "codex on OpenRouter, auto, Parallel's key held: behind keyless Firecrawl");
   assert.equal(search({ harness: "codex", openRouter: true, override: "native" }), "unavailable: no native search for codex on OpenRouter");
   assert.equal(search({ harness: "claude-agent", openRouter: true, override: "native" }), "unavailable: no native search for claude-agent on OpenRouter");
-  assert.equal(search({ harness: "claude-agent", openRouter: true }), "firecrawl-keyless", "claude-agent's auto already skips its own search");
+  assert.equal(search({ harness: "claude-agent", openRouter: true }), "firecrawl", "claude-agent's auto already skips its own search");
   // Off OpenRouter: auto is agentrun's own search, and Codex's own search, picked, runs.
-  assert.equal(search({ harness: "codex" }), "firecrawl-keyless", "codex on OpenAI's own API, auto: Codex's own search an explicit pick");
+  assert.equal(search({ harness: "codex" }), "firecrawl", "codex on OpenAI's own API, auto: Codex's own search an explicit pick");
   assert.equal(search({ harness: "codex", override: "native" }), "native", "codex on OpenAI's own API, native picked");
   assert.equal(search({ harness: "claude-agent", override: "native" }), "native");
 });
 
-test("capabilities: on OPENROUTER_API_KEY alone codex's web_search resolves to keyless Firecrawl (or Parallel), and native picked is unavailable with its reason", () => {
+test("capabilities: on OPENROUTER_API_KEY alone codex's web_search resolves to auto's Firecrawl-led order (Parallel behind keyless Firecrawl), and native picked is unavailable with its reason", () => {
   const view = (env, settings = {}) => explainsView(env, settings).web_search;
   const or = view({ OPENROUTER_API_KEY: fake("or") });
-  assert.equal(or.resolves.codex, "firecrawl-keyless", or.why.codex);
+  assert.equal(or.resolves.codex, "firecrawl", or.why.codex);
   assert.notEqual(or.why.codex, "Codex's own search", "capabilities no longer claim Codex's own search");
   assert.match(or.why.codex, /OpenRouter.*not run.*keyless/, or.why.codex);
-  assert.equal(view({ OPENROUTER_API_KEY: fake("or"), PARALLEL_API_KEY: fake("parallel") }).resolves.codex, "parallel");
+  assert.equal(view({ OPENROUTER_API_KEY: fake("or"), PARALLEL_API_KEY: fake("parallel") }).resolves.codex, "firecrawl");
   const native = view({ OPENROUTER_API_KEY: fake("or") }, { web_search: { provider: "native" } });
   assert.equal(native.resolves.codex, "unavailable: no native search for codex on OpenRouter");
   assert.equal(native.resolves["claude-agent"], "unavailable: no native search for claude-agent on OpenRouter");
   assert.match(native.why.codex, /OpenRouter/);
   // OpenAI's own key: Codex's own search where it is picked; auto is agentrun's own search.
-  assert.equal(view({ OPENAI_API_KEY: fake("openai") }).resolves.codex, "firecrawl-keyless");
+  assert.equal(view({ OPENAI_API_KEY: fake("openai") }).resolves.codex, "firecrawl");
   assert.equal(view({ OPENAI_API_KEY: fake("openai") }, { web_search: { provider: "native" } }).resolves.codex, "native");
 });
 

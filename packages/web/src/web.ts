@@ -46,6 +46,10 @@ export type Receipt = {
 export type WebConfig = {
   order: { search: readonly SearchProvider[]; fetch: readonly FetchProvider[] };
   keys?: Partial<Record<KeyedProvider, string>>;
+  /** The keyed providers whose key in `keys` is the run owner's own, billed by the provider to that account, never the
+   *  host's (Firecrawl alone takes one): each request is booked through `pay` at $0, its receipt line saying the credits
+   *  the provider reported, and is never fitted smaller to a cap. A key the host holds is left out, and priced. */
+  ownerPaid?: readonly "firecrawl"[];
   settings?: ProviderSettings;
   native?: NativeSearch;
   guard?: Guard;
@@ -270,8 +274,10 @@ export function createWeb(config: WebConfig): Web {
       const endpoint = config.endpoints?.[id];
       const send = config.send?.[id];
       const settings = (config.settings as Partial<Record<string, unknown>> | undefined)?.[id];
+      const ownerPaid = key !== undefined && (config.ownerPaid as readonly string[] | undefined)?.includes(id) === true;
       run = providerOf(id).make({
         ...(key === undefined ? {} : { key }),
+        ...(ownerPaid ? { ownerPaid: true as const } : {}),
         ...(endpoint ? { endpoint } : {}),
         ...(send ? { send } : {}),
         ...(settings === undefined ? {} : { settings }),
