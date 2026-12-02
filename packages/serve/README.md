@@ -387,12 +387,13 @@ URL`). Put a credential in `OTEL_EXPORTER_OTLP_HEADERS` instead.
 `SENTRY_DSN` alone sends all three to one Sentry project: errors as issues, and the traces and log lines over OTLP.
 
 - **Errors.** A fault the server did not answer on purpose becomes an issue: a request's or an MCP call's error that the
-  log already prints with its stack (`agentrun-serve: Error: ...`). So does a crash, meaning an error nothing handled in
+  log already prints with its stack (`agentrun-serve: Error: ...`) and answers with a 5xx. A store past its deadline is
+  printed too, but its answer is `home_busy` (409, retryable), so it is no issue. So does a crash, meaning an error nothing handled in
   the runner process (its last resort) or in the server process. A crash's issue is fatal, and the exit waits for it at
   most 2 s; a Sentry that is down costs that wait, never the exit. A run's own failure, a 4xx, and every other answer
   given on purpose are no issue. An issue is tagged `service` (`OTEL_SERVICE_NAME`, else `agentrun`) and `where`
-  (`request`, `mcp` or `crash`), with the request's `method`, `route` (its path, no query) and `request_id`, or the
-  crash's `runner` or `process`.
+  (`request`, `mcp` or `crash`), with the request's `method`, `route` (its path, no query, a share's id in it as
+  `<share>`, since a share's URL is its capability) and `request_id`, or the crash's `runner` or `process`.
 - **Environment and release.** The environment is `SENTRY_ENVIRONMENT`, else the resource's
   `deployment.environment.name`, else `production`, Sentry's default. The release is `SENTRY_RELEASE`, else
   `agentrun@<version>`.

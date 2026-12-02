@@ -176,7 +176,9 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
  *  runner's claim alone reads (composio-made.ts composioEnvKey) and sends only as a granted Composio server's MCP header.
  *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
  *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
- *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. */
+ *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. And every Sentry
+ *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
+ *  operator's project. */
 const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
@@ -751,7 +753,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   // the login's folder (claude-login-token.ts sayLoginRunner), for a runner whose runs are users of their own to read.
   sayLoginRunner(args.dataDir, runnerOf, isolation.kind === "uid" ? "uid" : "process");
   // The last resort, in this process only (never the library, the server's CLI or the runner beside a server): an error
-  // nothing handled is said with its stack, and the process exits 1 at once (lastResort: crashing is the safe failure).
+  // nothing handled is said with its stack, and the process exits 1 (lastResort: crashing is the safe failure), at once,
+  // or with SENTRY_DSN set once its issue is sent, within SENTRY_FLUSH_MS. The server's CLI adds its own only with a DSN.
   const fatal = lastResort(runnerOf);
   process.on("unhandledRejection", fatal);
   process.on("uncaughtException", fatal);

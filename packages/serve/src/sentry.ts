@@ -26,6 +26,13 @@ export interface Fault {
   readonly tags?: Readonly<Record<string, string | undefined>>;
 }
 
+/** A share's id as its URL carries it (share-host.ts SHARE_ID): the URL is the capability, so no tag holds one. */
+const SHARE_SEGMENT = /^[a-z2-7]{26}$/;
+
+/** The `route` tag of a request's issue: its path less its query, each share id in it masked. */
+export const routeTag = (path: string): string =>
+  path.split("?")[0]!.split("/").map((segment) => (SHARE_SEGMENT.test(segment) ? "<share>" : segment)).join("/");
+
 /** Whether `env` names a DSN Sentry issues go to. */
 export const sentryOn = (env: NodeJS.ProcessEnv): boolean => Boolean(env.SENTRY_DSN?.trim() && otlpOfDsn(env.SENTRY_DSN));
 

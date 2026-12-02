@@ -145,7 +145,7 @@ import { analytics as analyticsOverStore } from "./store-reads/analytics.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type AgenticBody, type AgentRow, LearningRecordRefused, type McpCredentialMark, type MonidPinBody, type NewRevision, openStore, type RevisionPlace, type RevisionRow, type LaunchSealed, openRunLaunch, type RunMcpAuth, RUNNER_STALE_MS, type RunRow, sealRunLaunch, type Store, StoreLaunchMissing, StoreOwned, storeTarget, type TemplatePackage, type WorkflowBody } from "./store/index.js";
 import { agentDeleting, answerOf, logged, purgedAgent } from "./agents.js";
-import { captureFault } from "./sentry.js";
+import { captureFault, routeTag } from "./sentry.js";
 import { keepGrade } from "./runner/feedback-round.js";
 import { gradeRow, notAuditableOf } from "./runner/audit.js";
 import { auditsOffWords, auditWriterOf, isShadowRun, readAudits, servingLinesOf, shadowRunId } from "./learn/audit.js";
@@ -7863,8 +7863,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const known = answerOf(error);
       if (logged(error)) {
         process.stderr.write(`agentrun-serve: ${(error as Error)?.stack ?? String(error)}\n`);
-        // A Sentry issue too, with SENTRY_DSN set (sentry.ts): its route (the path, no query), method and request id.
-        void captureFault(error, { where: "request", tags: { method: req.method ?? "GET", route: (req.url ?? "/").split("?")[0], request_id: requestId } });
+        // A Sentry issue too, with SENTRY_DSN set (sentry.ts), when its answer is a 5xx: a store past its deadline is
+        // said here but answers home_busy (409, retryable), no issue. Tagged with its route, method and request id.
+        if (known.status >= 500) void captureFault(error, { where: "request", tags: { method: req.method ?? "GET", route: routeTag(req.url ?? "/"), request_id: requestId } });
       }
       send(res, known.status, known.body(requestId), known.headers);
     };

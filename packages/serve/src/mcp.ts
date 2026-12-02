@@ -8,7 +8,7 @@ import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable, Writable } from "node:stream";
 import { answerOf, logged } from "./agents.js";
-import { captureFault } from "./sentry.js";
+import { captureFault, routeTag } from "./sentry.js";
 import { ApiError, invalid } from "./errors.js";
 import { DEFAULT_HARNESS, HARNESSES } from "./harness.js";
 import { isJson, ownOrigin } from "./page.js";
@@ -296,8 +296,8 @@ export function mcpEndpoint({ route, authorized, authFailed, version }: { route:
       const known = answerOf(error);
       if (logged(error)) {
         process.stderr.write(`agentrun-serve: mcp: ${(error as Error)?.stack ?? String(error)}\n`);
-        // A Sentry issue too, with SENTRY_DSN set (sentry.ts): the call's route (the path, no query) and method.
-        void captureFault(error, { where: "mcp", tags: { method: call.method, route: target.split("?")[0], request_id: requestId } });
+        // A Sentry issue too, with SENTRY_DSN set (sentry.ts), when its answer is a 5xx, as the HTTP route's.
+        if (known.status >= 500) void captureFault(error, { where: "mcp", tags: { method: call.method, route: routeTag(target), request_id: requestId } });
       }
       return { status: known.status, headers: { "content-type": "application/json" }, bytes: Buffer.from(JSON.stringify(known.body(requestId))), tooBig: false };
     }
