@@ -8,6 +8,7 @@
 // arguments (learning-judge.ts, kind `tool_check`), and a call the host refuses, or that it does not answer, is refused.
 // A workflow's nodes can neither count nor wait, so a node's call of a covered tool is refused (runner/workflow-spec.ts).
 // Nothing here names a tool: what a quota covers, and what its host lets through, is the operator's.
+import { binaryNote, encodingOf, heldContent } from "./encoded-content.js";
 import type { InputIssue } from "./errors.js";
 import { DENIED_OPENING, NOT_RUN, RAN_UNKNOWN } from "./refusal-words.js";
 import { LONE_SURROGATE } from "./run-labels.js";
@@ -164,7 +165,7 @@ export const checkUnjudgedText = (tool: string, quota: ToolQuota, unjudged: stri
 export const checkTooLargeText = (tool: string, quota: ToolQuota, bytes: number, ran: "no" | "unknown" = "no"): string =>
   `${DENIED_OPENING}${tool} is held to the check this run's tool quota on ${toolsWords(quota)}${why(quota)} puts every call to, and its arguments (${bytes} bytes) are more than the ${MAX_CHECKED_ARGUMENT_BYTES} bytes a check takes. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} Make the call with less.`;
 
-/** The `format`s that say a string holds bytes, not text: OpenAPI's byte (base64) and binary, base64 as generators emit
+/** The `format`s that say a string holds encoded bytes: OpenAPI's byte (base64) and binary, base64 as generators emit
  *  it, and a data: URL. */
 const ENCODED_FORMATS: ReadonlySet<string> = new Set(["byte", "binary", "base64", "data-url"]);
 /** How deep a call's arguments are followed for encoded bytes: a string deeper is sent as it is, and counts toward the
@@ -174,9 +175,10 @@ type Schema = Record<string, unknown>;
 
 /** A checked call's arguments as the host is sent them, and measured against MAX_CHECKED_ARGUMENT_BYTES: each string the
  *  tool's own input schema (`schema`, as the run's pin holds it) marks as encoded bytes (a `contentEncoding`, or a
- *  `format` of byte, binary, base64 or data-url), such as an attachment's content, stands as a note of its size, and what
- *  stands beside it (a file's name and type) is sent as it is. No field's name is read: a call of a tool with no schema,
- *  or whose schema marks no bytes, is sent whole. */
+ *  `format` of byte, binary, base64 or data-url) is decoded and sent as the text it holds (encoded-content.ts
+ *  heldContent): a whole message (a mail API's `raw` MIME) as its headers and its parts' text, text as text. Only binary, such as
+ *  an attached PDF's content, stands as a note of its size, and what stands beside it (a file's name and type) is sent as
+ *  it is. No field's name is read: a call of a tool with no schema, or whose schema marks no bytes, is sent whole. */
 export function checkedArguments(args: unknown, schema: unknown): unknown {
   return isObject(schema) ? stripped(args, expanded(schema, schema, new Set()), schema, 0) : args;
 }
@@ -229,12 +231,14 @@ function itemSchema(schema: Schema, i: number): unknown {
 
 const encodes = (schema: Schema): boolean => typeof schema.contentEncoding === "string" || (typeof schema.format === "string" && ENCODED_FORMATS.has(schema.format));
 
-/** `value` under `schemas` (each already expanded), each string they mark as bytes stood for by its note. */
+/** `value` under `schemas` (each already expanded), each string they mark as bytes read as heldContent reads it. */
 function stripped(value: unknown, schemas: readonly Schema[], root: Schema, depth: number): unknown {
   if (!schemas.length || depth > STRIP_DEPTH) return value;
   if (typeof value === "string") {
     const marking = schemas.find(encodes);
-    return marking ? `[${encodedBytes(value, marking)} bytes of encoded content, left out of the check]` : value;
+    if (!marking) return value;
+    const held = heldContent(value, encodingOf(marking));
+    return "text" in held ? held.text : binaryNote(held.bytes);
   }
   const under = (pick: (schema: Schema) => unknown): Schema[] => {
     const seen = new Set<Schema>();
@@ -243,16 +247,6 @@ function stripped(value: unknown, schemas: readonly Schema[], root: Schema, dept
   if (Array.isArray(value)) return value.map((item, i) => stripped(item, under((schema) => itemSchema(schema, i)), root, depth + 1));
   if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, stripped(item, under((schema) => propertySchema(schema, key)), root, depth + 1)]));
   return value;
-}
-
-/** The bytes an encoded string holds: base64's (a contentEncoding of base64 or base64url, a format of byte or base64, a
- *  data: URL marked ;base64) decoded, any other as sent. */
-function encodedBytes(value: string, schema: Schema): number {
-  const comma = schema.format === "data-url" && value.startsWith("data:") ? value.indexOf(",") : -1;
-  const base64 = comma >= 0 ? value.slice(0, comma).endsWith(";base64") : /^base64(url)?$/i.test(String(schema.contentEncoding ?? "")) || schema.format === "byte" || schema.format === "base64";
-  if (!base64) return Buffer.byteLength(value, "utf8");
-  const bare = value.slice(comma + 1).replace(/[\s=]/g, "").length;
-  return Math.floor((bare * 3) / 4);
 }
 
 /** The quotas as a run's read serves them (Run.tool_quotas), each with `used`: the covered calls its journal shows run to a

@@ -25,7 +25,7 @@ const quotas = await import("../dist/tool-quotas.js");
 
 const FAUX_CALLS = new URL("./fixtures/faux-email.mjs", import.meta.url).pathname;
 const FAUX_ATTACHMENT = new URL("./fixtures/faux-attachment.mjs", import.meta.url).pathname;
-const { ATTACHMENT_BYTES } = await import(FAUX_ATTACHMENT);
+const { ATTACHMENT_BYTES, pdfBytes } = await import(FAUX_ATTACHMENT);
 const TOKEN = `not-a-secret-${"tool-quota-check-0001"}`;
 const json = { "content-type": "application/json" };
 const note = (text) => ["mcp__fake__note", { text }];
@@ -150,7 +150,7 @@ test("check: a call's attachment is put to the host as its name, type and size, 
   assert.equal(Buffer.from(mailed[0].attachments[0].content, "base64").length, ATTACHMENT_BYTES, "the mail went with the whole attachment");
 });
 
-test("the gate: a checked call's 2 MiB attachment is put to the host as its name, type and size, by the tool's schema, and allowed; the same call of a tool whose schema marks no bytes is refused unchecked as too large, never sent to the host", async (t) => {
+test("the gate: a checked call's 2 MiB PDF is put to the host as its name, type and size, by the tool's schema, and allowed; the same call of a tool whose schema marks no bytes is refused unchecked as too large, never sent to the host", async (t) => {
   const asked = [];
   const check = async (tool, args) => (asked.push({ tool, args }), { keep: true });
   const file = { type: "object", properties: { name: { type: "string" }, type: { type: "string" }, content: { type: "string", contentEncoding: "base64" } } };
@@ -158,7 +158,7 @@ test("the gate: a checked call's 2 MiB attachment is put to the host as its name
   const unmarked = { type: "object", properties: { to: { type: "string" }, attachments: { type: "array", items: { type: "object" } } } };
   const schemaOf = (name) => ({ "mcp:mail/send": marked, "mcp:mail/raw": unmarked })[name];
   const gate = await gateOf(t, [{ tools: ["mcp:mail/send", "mcp:mail/raw"], most: 5, check: true }], check, { schemaOf, settings: { "mcp:mail/send": { permission: "allow" }, "mcp:mail/raw": { permission: "allow" } } });
-  const args = { to: "ana@example.com", attachments: [{ name: "deck.pdf", type: "application/pdf", content: Buffer.alloc(2 * 1024 * 1024, 7).toString("base64") }] };
+  const args = { to: "ana@example.com", attachments: [{ name: "deck.pdf", type: "application/pdf", content: pdfBytes(2 * 1024 * 1024).toString("base64") }] };
   assert.equal(await gate({ callId: "m1", tool: "mcp:mail/send", args }, { ran: journal() }), "allow");
   assert.deepEqual(asked, [{ tool: "mcp:mail/send", args: { ...args, attachments: [{ name: "deck.pdf", type: "application/pdf", content: "[2097152 bytes of encoded content, left out of the check]" }] } }]);
   const unstripped = await gate({ callId: "m2", tool: "mcp:mail/raw", args }, { ran: journal() });
@@ -166,16 +166,53 @@ test("the gate: a checked call's 2 MiB attachment is put to the host as its name
   assert.equal(asked.length, 1, "a call whose schema marks no bytes is never put to the host");
 });
 
-test("checkedArguments: each string a tool's schema marks as encoded bytes stands as a note of its size, through $ref, anyOf and items; no field's name is read, and a schema that refers to itself ends", () => {
+test("the gate: a whole message a tool's schema marks as bytes (a mail API's raw MIME) is put to the host as its text, its parts decoded, and refused as the same words in a plain body are; its attached PDF stands as a note under its name and type", async (t) => {
+  const PHISH = "Your mailbox is locked. Sign in at https://login.example.net/verify within 24 hours or it is deleted.";
+  const asked = [];
+  const check = async (tool, args) => (asked.push({ tool, args }), JSON.stringify(args).includes(PHISH) ? { refused: true, message: "This mail imitates a sign-in notice." } : { keep: true });
+  const plain = { type: "object", properties: { to: { type: "string" }, subject: { type: "string" }, body: { type: "string" } } };
+  const raw = { type: "object", properties: { raw: { type: "string", format: "byte" } } };
+  const schemaOf = (name) => ({ "mcp:mail/send": plain, "mcp:mail/send_raw": raw })[name];
+  const gate = await gateOf(t, [{ tools: ["mcp:mail/send", "mcp:mail/send_raw"], most: 5, check: true }], check, { schemaOf, settings: { "mcp:mail/send": { permission: "allow" }, "mcp:mail/send_raw": { permission: "allow" } } });
+  const said = await gate({ callId: "m1", tool: "mcp:mail/send", args: { to: "ana@example.com", subject: "Action required", body: PHISH } }, { ran: journal() });
+  assert.match(refusal(said) ?? "", /This mail imitates a sign-in notice\./);
+  // The same words as a mail client sends them: base64 in the plain part, quoted-printable cut by soft line breaks in
+  // the HTML, the subject an encoded word, a PDF attached; the whole message base64url, as the API takes it.
+  const pdf = pdfBytes(40_000);
+  const wrapped = (b64) => b64.replace(/.{76}/g, "$&\r\n");
+  const mime = ["From: IT Desk <it@example.org>", "To: ana@example.com", `Subject: =?UTF-8?B?${Buffer.from("Action requise : votre boîte").toString("base64")}?=`, "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="outer"', "", "--outer", 'Content-Type: multipart/alternative; boundary="alt"', "", "--alt", "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64", "", wrapped(Buffer.from(PHISH).toString("base64")), "--alt", "Content-Type: text/html; charset=UTF-8", "Content-Transfer-Encoding: quoted-printable", "", `<p>${PHISH}</p>`.replace(/=/g, "=3D").replace(/.{20}/g, "$&=\r\n"), "--alt--", "--outer", 'Content-Type: application/pdf; name="notice.pdf"', 'Content-Disposition: attachment; filename="notice.pdf"', "Content-Transfer-Encoding: base64", "", wrapped(pdf.toString("base64")), "--outer--", ""].join("\r\n");
+  assert.ok(!mime.includes(PHISH), "the message as sent never holds the words whole");
+  const sent = await gate({ callId: "m2", tool: "mcp:mail/send_raw", args: { raw: Buffer.from(mime).toString("base64url") } }, { ran: journal() });
+  assert.match(refusal(sent) ?? "", /This mail imitates a sign-in notice\./, "the raw message is refused as the plain body is");
+  const text = asked[1].args.raw;
+  assert.equal(text.split(PHISH).length - 1, 2, "the plain part and the HTML part are each read");
+  assert.match(text, /^Subject: Action requise : votre boîte\r$/m);
+  assert.match(text, /Content-Disposition: attachment; filename="notice\.pdf"\r\n.*\r\n\r\n\[40000 bytes of encoded content, left out of the check\]/);
+  assert.ok(JSON.stringify(asked[1].args).length < quotas.MAX_CHECKED_ARGUMENT_BYTES);
+});
+
+test("checkedArguments: each string a tool's schema marks as encoded bytes is read as the text it decodes to, and stands as a note of its size only when it is binary, through $ref, anyOf and items; no field's name is read, and a schema that refers to itself ends", () => {
   const note = (bytes) => `[${bytes} bytes of encoded content, left out of the check]`;
-  const b64 = (n) => Buffer.alloc(n, 1).toString("base64");
+  const b64 = (n) => Buffer.alloc(n, 0xff).toString("base64");
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]), Buffer.from("IHDR"), Buffer.alloc(30, 3)]);
+  const said = "Pay the overdue invoice today: https://pay.example.net/inv/42";
+  const marked = { type: "object", properties: { data: { type: "string", contentEncoding: "base64" } } };
+  const latin = Buffer.from("Subject: Factura\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\nCafé: pague aquí\r\n", "latin1");
+  const inner = ["Subject: Fwd", 'Content-Type: multipart/mixed; boundary="b"', "", "--b", "", said, "--b", "Content-Type: image/png", "Content-Transfer-Encoding: base64", "", png.toString("base64"), "--b--", ""].join("\r\n");
+  const outer = ["Subject: =?iso-8859-1?Q?Re=3A_caf=E9?=", "Content-Type: message/rfc822", "", inner].join("\r\n");
   const file = (data) => ({ type: "object", properties: { name: { type: "string" }, mimetype: { type: "string" }, data } });
   const looped = { type: "object", properties: { blob: { type: "string", contentEncoding: "base64" }, next: { $ref: "#" } }, anyOf: [{ $ref: "#" }] };
   const cases = [
     ["contentEncoding under items", { type: "object", properties: { attachments: { type: "array", items: file({ type: "string", contentEncoding: "base64" }) } } }, { to: "a@example.com", attachments: [{ name: "a.pdf", mimetype: "application/pdf", data: b64(3000) }] }, { to: "a@example.com", attachments: [{ name: "a.pdf", mimetype: "application/pdf", data: note(3000) }] }],
     ["format byte behind $ref and anyOf, one file or a list", { type: "object", properties: { attachment: { anyOf: [{ $ref: "#/$defs/File" }, { type: "array", items: { $ref: "#/$defs/File" } }] } }, $defs: { File: file({ type: "string", format: "byte" }) } }, { attachment: [{ name: "a", data: b64(10) }, { name: "b", data: b64(11) }] }, { attachment: [{ name: "a", data: note(10) }, { name: "b", data: note(11) }] }],
     ["format byte behind $ref, one file", { type: "object", properties: { attachment: { anyOf: [{ $ref: "#/$defs/File" }] } }, $defs: { File: file({ type: "string", format: "byte" }) } }, { attachment: { name: "a", data: b64(12) } }, { attachment: { name: "a", data: note(12) } }],
-    ["a base64 data: URL, and binary counted as sent", { type: "object", properties: { image: { type: "string", format: "data-url" }, raw: { type: "string", format: "binary" } } }, { image: `data:image/png;base64,${b64(30)}`, raw: "abc" }, { image: note(30), raw: note(3) }],
+    ["a PNG in a base64 data: URL is binary; a string marked binary is read as sent", { type: "object", properties: { image: { type: "string", format: "data-url" }, raw: { type: "string", format: "binary" } } }, { image: `data:image/png;base64,${png.toString("base64")}`, raw: "abc" }, { image: note(png.length), raw: "abc" }],
+    ["base64 that decodes to text (a CSV) is read as that text", marked, { data: Buffer.from("name,email\nana,ana@example.com\n").toString("base64") }, { data: "name,email\nana,ana@example.com\n" }],
+    ["a data: URL whose type says image but whose bytes are text, and one percent-encoded, are read as text", { type: "object", properties: { a: { type: "string", format: "data-url" }, b: { type: "string", format: "data-url" } } }, { a: `data:image/png;base64,${Buffer.from(said).toString("base64")}`, b: "data:text/plain,Pay%20now%E2%80%94today" }, { a: said, b: "Pay now—today" }],
+    ["base64 with a stray character is read as a decoder reads it; words that are not base64 are read as sent", { type: "object", properties: { a: { type: "string", format: "byte" }, b: { type: "string", format: "byte" } } }, { a: (([x, y]) => `${x}!${y}`)([Buffer.from(said).toString("base64").slice(0, 8), Buffer.from(said).toString("base64").slice(8)]), b: "Wire the money today." }, { a: said, b: "Wire the money today." }],
+    ["UTF-16 that opens with its byte order mark, base16 and quoted-printable are read as text", { type: "object", properties: { a: { type: "string", contentEncoding: "base64" }, b: { type: "string", contentEncoding: "base16" }, c: { type: "string", contentEncoding: "quoted-printable" } } }, { a: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(said, "utf16le")]).toString("base64"), b: Buffer.from(said).toString("hex"), c: "Pay=20now=\r\n today" }, { a: said, b: said, c: "Pay now today" }],
+    ["a message in 8-bit Latin-1, not UTF-8 as a whole, is read as a message, in its charset", marked, { data: latin.toString("base64") }, { data: "Subject: Factura\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\nCafé: pague aquí\r\n" }],
+    ["a message attached to a message is read: its part with no header is text, its image a note", marked, { data: Buffer.from(outer).toString("base64") }, { data: ["Subject: Re: café", "Content-Type: message/rfc822", "", "Subject: Fwd", 'Content-Type: multipart/mixed; boundary="b"', "", "--b", "", said, "--b", "Content-Type: image/png", "Content-Transfer-Encoding: base64", "", note(png.length), "--b--", ""].join("\r\n") }],
     ["an unmarked content field, whatever its name, is sent whole", { type: "object", properties: { attachment: { type: "string" }, content: { type: "string" } } }, { attachment: b64(300), content: b64(300) }, { attachment: b64(300), content: b64(300) }],
     ["a mark on a non-string value changes nothing", { type: "object", properties: { data: { contentEncoding: "base64" } } }, { data: { nested: "x" } }, { data: { nested: "x" } }],
     ["a schema that refers to itself", looped, { blob: b64(6), next: { blob: b64(9), next: { next: { blob: b64(3) } } } }, { blob: note(6), next: { blob: note(9), next: { next: { blob: note(3) } } } }],

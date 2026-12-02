@@ -4601,14 +4601,17 @@ same hook, on any server with one (`capabilities.features.tool_quota_check`; a s
 `tool` is the settings key the call is asked as (`email_send`, `mcp:<server>/<tool>`), and `labels` the run's as its
 start gave them: the host's own names for whose run it is. `arguments` are the call's as the model made it, except that
 a string the tool's own input schema marks as encoded bytes (a `contentEncoding`, or a `format` of `byte`, `binary`,
-`base64` or `data-url`), such as an attachment's content, is sent as
-`[N bytes of encoded content, left out of the check]`; what stands beside it (the file's name and type) is sent as it
-is. The call is asked about once it would run, after the quota's `most` and after its `ask` and the person's approval,
+`base64` or `data-url`) is decoded and sent as the text it holds. A whole email (a mail API's `raw` MIME message) is sent
+as its headers, their encoded words decoded, and each part's text, decoded from its transfer encoding and charset; text
+(UTF-8, or UTF-16 with its byte order mark) is sent as text. Only binary, such as an attached PDF or an image, is sent as
+`[N bytes of encoded content, left out of the check]`, with what stands beside it (the file's name and type, or a MIME
+part's headers) as it is. The decision is the bytes', not a declared type's, and no field's name is read. A string that
+is not clean base64 and does not decode to text is sent as it is. The call is asked about once it would run, after the quota's `most` and after its `ask` and the person's approval,
 so the host never hears of a call that does not run. The host answers 2xx with `{"verdict": "allow"}`, or
 `{"verdict": "refuse", "message": "..."}`, whose message (on one line, at most 500 characters) is what the model reads
 in the refusal. Any other answer, or none within 10 s, refuses the call as unchecked, in words that say it may be
-retried. A refused call is never sent and frees its slot under `most`. Arguments still over 256 KiB as JSON, encoded
-bytes left out, are refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
+retried. A refused call is never sent and frees its slot under `most`. Arguments still over 256 KiB as JSON, decoded text
+in and binary left out, are refused unchecked. Calls made at once are checked at once. A workflow run's node can't wait on the
 host, so its call of a checked tool is refused, as for any quota.
 
 ## Uploads
