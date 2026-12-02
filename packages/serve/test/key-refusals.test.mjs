@@ -190,11 +190,12 @@ test("a writer names each refusal by the version of the key its claim read as it
   assert.equal(refusalIn(rows, "anthropic"), undefined, "another run on the same key clears it");
   // A key the claim's environment holds is the environment's: no saved key's read is needed when it holds every one.
   const envKeys = { ANTHROPIC_API_KEY: fakeKey("env-a"), OPENAI_API_KEY: fakeKey("env-o"), PARTICLE_API_KEY: fakeKey("env-p"), OPENROUTER_API_KEY: fakeKey("env-r") };
+  const readBefore = reads.sealed;
   const onEnv = keyRefusalsWriter(store, envKeys, "run-env", never);
   onEnv("anthropic", { refused: "no_credit", status: 400, words: CREDIT });
   await settle();
   assert.equal(refusalIn(rows, "anthropic").key_version, "env");
-  assert.equal(reads.sealed, 3);
+  assert.equal(reads.sealed, readBefore);
   // A key with neither (removed since): what its run hears is not kept.
   delete saved.OPENAI_API_KEY;
   const none = keyRefusalsWriter(store, {}, "run-none", never);
@@ -203,7 +204,7 @@ test("a writer names each refusal by the version of the key its claim read as it
   assert.equal(refusalIn(rows, "openai"), undefined);
 });
 
-test("a refusal of a key saved again since never replaces one of the key saved after it: a run still on the old key leaves the new key's refusal for Settings, whichever was told first", async () => {
+test("a refusal of a key saved again since never replaces the one kept of the key in use: a run still on the old key leaves the new key's refusal for Settings, whichever was told first and whatever the saves' stamps", async () => {
   const never = (line) => assert.fail(line);
   const shown = (rows) => [refusalIn(rows, "anthropic")?.run_id, refusalIn(rows, "anthropic")?.key_version];
   for (const order of ["new first", "old first"]) {
@@ -224,7 +225,25 @@ test("a refusal of a key saved again since never replaces one of the key saved a
     await settle();
     assert.deepEqual(shown(rows), ["run-new", "saved:500"], order);
   }
-  // Between a key the runner's environment holds and a saved one neither was saved after the other: the latest is kept.
+  // Which key is in use is read from the saved keys as they are now, never from the order of their stamps: a key saved
+  // with a stamp before the one it replaced (a clock set back between the saves) is the key in use all the same.
+  {
+    const { store, rows, saved } = fakeStore();
+    const old = keyRefusalsWriter(store, {}, "run-old", never);
+    await settle();
+    old("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" });
+    await settle();
+    saved.ANTHROPIC_API_KEY = 50;
+    const fresh = keyRefusalsWriter(store, {}, "run-new", never);
+    await settle();
+    fresh("anthropic", { refused: "no_credit", status: 400, words: CREDIT });
+    await settle();
+    assert.deepEqual(shown(rows), ["run-new", "saved:50"], "the key in use's refusal is kept, whatever its stamp");
+    old("anthropic", { refused: "refused", status: 401, words: "invalid x-api-key" });
+    await settle();
+    assert.deepEqual(shown(rows), ["run-new", "saved:50"]);
+  }
+  // Between a key the runner's environment holds and a saved one, each is the key in use to its own runner: the latest is kept.
   const { store, rows } = fakeStore();
   const onSaved = keyRefusalsWriter(store, {}, "run-saved", never);
   const onEnv = keyRefusalsWriter(store, { ANTHROPIC_API_KEY: fakeKey("env-a") }, "run-env", never);

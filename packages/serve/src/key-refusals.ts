@@ -56,13 +56,6 @@ export function keyVersion(inEnv: boolean, savedAt: number | undefined): string 
   return inEnv ? "env" : savedAt === undefined ? undefined : `saved:${savedAt}`;
 }
 
-/** Whether key version `ours` is of a saved key that the saved key of version `kept` replaced: both saved keys', ours
- *  saved first. A key the environment holds was saved neither before nor after one. */
-function savedBefore(ours: string, kept: string): boolean {
-  const savedAt = (version: string) => (version.startsWith("saved:") ? Number(version.slice("saved:".length)) : Number.NaN);
-  return savedAt(ours) < savedAt(kept);
-}
-
 /** What a provider's error answer says of the key it was sent with: refused, out of credit, or nothing (undefined: a rate
  *  limit, an overload, a request it would not take, which say nothing of the key). Anthropic answers an organization out
  *  of credit with a 400 `invalid_request_error`, so there its words alone tell it from any other 400. */
@@ -135,11 +128,12 @@ async function keyVersionsNow(sealedKeys: Pick<SealedKeys, "all">, env: NodeJS.P
 /** A runner's writer of the row for the claim of run `runId`, made as the claim begins, before it opens its keys from
  *  `env` (the environment it reads first) and the store: the version of each key (keyVersion) is read then, so what
  *  its runs hear is of the key they send, even when another is saved while they run. A refusal it is told is kept as
- *  the key's latest, with that version, unless the one kept is of a key saved after it (savedBefore: this claim's key
- *  was replaced since, and Settings shows the key in use's refusal alone); a request taken clears the key's refusal
- *  when one of the same version, older than it, is kept (another run's as late or later, or one of another key,
- *  stays). Each write is a compare-and-set of the row, read again when another writer changed it first, in the order
- *  told; one that fails is said on `log` and dropped, never the request's. */
+ *  the key's latest, with that version, unless the one kept is of another version and that version is the key's in use
+ *  now (read again then, from `env` and the saved keys: this claim's key was replaced since, and Settings shows the
+ *  key in use's refusal alone; no order of the saves' stamps is read). A request taken clears the key's refusal when
+ *  one of the same version, older than it, is kept (another run's as late or later, or one of another key, stays).
+ *  Each write is a compare-and-set of the row, read again when another writer changed it first, in the order told; one
+ *  that fails is said on `log` and dropped, never the request's. */
 export function keyRefusalsWriter(store: { readonly settings: Pick<Settings, "get" | "putIfAbsent" | "replaceIf">; readonly sealedKeys: Pick<SealedKeys, "all"> }, env: NodeJS.ProcessEnv, runId: string, log: (line: string) => void): KeyHeard {
   const versions = keyVersionsNow(store.sealedKeys, env);
   // Held, so a failed read is said at the first write, never an unhandled rejection of a claim that heard nothing.
@@ -158,7 +152,7 @@ export function keyRefusalsWriter(store: { readonly settings: Pick<Settings, "ge
           if (!kept || kept.key_version !== version || kept.at >= at) return;
           refusals.delete(key);
         } else {
-          if (kept && savedBefore(version, kept.key_version)) return;
+          if (kept && kept.key_version !== version && (await keyVersionsNow(store.sealedKeys, env)).get(key) === kept.key_version) return;
           refusals.set(key, { kind: heard.refused, status: heard.status, words: heard.words, at, run_id: runId, key_version: version });
         }
         const value = { v: 1, keys: Object.fromEntries(refusals) };
