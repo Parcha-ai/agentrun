@@ -16,7 +16,7 @@ test('the nightly audit opens one issue for an advisory no exception accepts, re
   assert.deepEqual(issuePlan({ blocking: [], report }), { action: 'none' });
 });
 
-test('the nightly audit runs one at a time in a fixed group, so two runs never both open the issue, and none is cancelled', () => {
+test('the nightly audit runs one at a time in a fixed group, so two runs never both open the issue, and the running one is never cancelled', () => {
   const workflow = parse(readFileSync(new URL('../.github/workflows/release-audit-nightly.yml', import.meta.url), 'utf8'));
   assert.deepEqual(workflow.concurrency, { group: 'release-audit-nightly', 'cancel-in-progress': false });
 });
