@@ -4,8 +4,9 @@
 //
 // - At the claim (resolve-computer.ts start), the store is listed and held to the caps (storedFolder) before anything is
 //   rented, so a folder over one is refused in words naming its size and the cap. Once the computer is up, the folder
-//   is pushed in (holdSynced): its files read 4 ahead into one streaming tar, its modes and links from sync.json beside
-//   it, into /workspace; then the computer's own listing is the manifest (FolderSync.baseline: extraction sets no
+//   is pushed in (holdSynced): its files read 4 ahead into one streaming tar (a file past SYNC_WINDOW_BYTES read in
+//   ranges as the tar takes them, nothing read ahead past it), each under a grant of the process's syncBudget, its
+//   modes and links from sync.json beside it, into /workspace; then the computer's own listing is the manifest (FolderSync.baseline: extraction sets no
 //   mtimes, so it is read, never guessed). A new sandbox in place of a lost one is held the same way, and the claim's
 //   sync goes on from its manifest (HeldFolder). Each FolderSync reads its own machine's client (LaunchedComputer.own):
 //   a sync that finds its machine lost fails, and the next call starts the new one before its own sync.
@@ -23,7 +24,7 @@
 //   the disk (storedFolder, holdSynced).
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
-import { type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
+import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 
 /** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
@@ -33,8 +34,9 @@ export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"
 export interface FolderStore extends SyncSink {
   /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws). */
   entries(): AsyncIterable<StoredEntry>;
-  /** File `path`'s bytes, the `size` its listing gave. */
-  read(path: string, size: number): Promise<Uint8Array>;
+  /** File `path`'s bytes, the `size` its listing gave (fewer where it is shorter now), in ranges as they are read: a few
+   *  MiB each, so what is held is one range, never the file. */
+  read(path: string, size: number): AsyncIterable<Uint8Array>;
   /** The folder's modes and links as last written, or none where none were. */
   readMeta(): Promise<FolderMeta | undefined>;
 }
@@ -44,7 +46,7 @@ export interface FolderStore extends SyncSink {
  *  from the disk, which keeps a synced folder's links in sync.json alone. */
 export type StoredFolder = { readonly entries: readonly StoredEntry[]; readonly meta: FolderMeta; readonly linkObjects: readonly string[] };
 
-/** How many files a push reads ahead of the one the tar is writing. */
+/** How many files a push reads ahead of the one the tar is writing (each up to SYNC_WINDOW_BYTES). */
 const AHEAD = 4;
 const FILE_MODE = 0o644;
 const DIR_MODE = 0o755;
@@ -104,16 +106,24 @@ export function notingStore(store: FolderStore, note: (words: string) => void): 
       throw error;
     }
   }
+  async function* read(path: string, size: number): AsyncGenerator<Uint8Array> {
+    try {
+      yield* store.read(path, size);
+    } catch (error) {
+      note(message(error));
+      throw error;
+    }
+  }
+  const { putStream } = store;
   return {
     put: (path, body) => seen(store.put(path, body)),
+    // A failure of the pieces (the computer's read) is thrown, never noted: it is not the disk's.
+    ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => seen(putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => seen(store.mkdir(path)),
     remove: (path, type) => seen(store.remove(path, type)),
     meta: (meta) => seen(store.meta(meta)),
     entries: listed,
-    read: (path, size) => store.read(path, size).catch((error: unknown) => {
-      note(message(error));
-      throw error;
-    }),
+    read,
     readMeta: () => store.readMeta(),
   };
 }
@@ -124,29 +134,85 @@ const quiet = <T>(promise: Promise<T>): Promise<T> => {
   return promise;
 };
 
-/** The folder's entries as tar entries, by path (a directory before what is in it), then its links: each file read
- *  AHEAD ahead of the one written, so what is held is those few, never the folder (FolderSync.push gives each file its
- *  mtime). */
-async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder): AsyncGenerator<TarEntry> {
+/** `size` bytes of `chunks` in one buffer (fewer where they end short), the one chunk as it is where it is all of them. */
+async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<Uint8Array> {
+  let body: Buffer | undefined;
+  let first: Uint8Array | undefined;
+  let at = 0;
+  for await (const chunk of chunks) {
+    if (at === 0 && body === undefined && chunk.length >= size) {
+      first = chunk.subarray(0, size);
+      at = first.length;
+      continue;
+    }
+    if (body === undefined) {
+      body = Buffer.allocUnsafeSlow(size);
+      if (first !== undefined) body.set(first, 0);
+      first = undefined;
+    }
+    const n = Math.min(chunk.length, size - at);
+    body.set(chunk.subarray(0, n), at);
+    at += n;
+  }
+  return first ?? (body === undefined ? new Uint8Array(0) : body.subarray(0, at));
+}
+
+/** The folder's entries as tar entries, by path (a directory before what is in it), then its links (FolderSync.push gives
+ *  each file its mtime). A file up to SYNC_WINDOW_BYTES is read whole, AHEAD ahead of the one written, each under a grant
+ *  of its size from `budget`, let go once the tar took it; a larger one is read in ranges as the tar takes them, under a
+ *  grant of SYNC_WINDOW_BYTES, and nothing is read ahead past it. So what is held is those few, never the folder or a
+ *  large file, and every push and sync of the process together hold at most the budget. */
+async function* tarEntries(store: FolderStore, { entries, meta }: StoredFolder, budget: ByteBudget = syncBudget, signal?: AbortSignal): AsyncGenerator<TarEntry> {
   const modeOf = (path: string, fallback: number): number => (Object.hasOwn(meta.modes, path) ? meta.modes[path]! : fallback);
   const sorted = [...entries].sort(byPath);
   const files = sorted.filter((entry) => entry.type === "file");
-  const reads: Promise<Uint8Array>[] = [];
+  const whole = (entry: StoredEntry): boolean => entry.size <= SYNC_WINDOW_BYTES;
+  const readWhole = async (entry: StoredEntry): Promise<{ readonly body: Uint8Array; readonly release: Release }> => {
+    const release = await budget.acquire(entry.size, signal);
+    try {
+      return { body: await joined(store.read(entry.path, entry.size), entry.size), release };
+    } catch (error) {
+      release();
+      throw error;
+    }
+  };
+  const reads: Promise<{ readonly body: Uint8Array; readonly release: Release }>[] = [];
   let next = 0;
   const ahead = () => {
-    for (; next < files.length && reads.length < AHEAD; next++) reads.push(quiet(store.read(files[next]!.path, files[next]!.size)));
+    for (; next < files.length && reads.length < AHEAD && whole(files[next]!); next++) reads.push(quiet(readWhole(files[next]!)));
   };
   ahead();
-  for (const entry of sorted) {
-    if (entry.type === "dir") {
-      yield { name: entry.path, type: "dir", mode: modeOf(entry.path, DIR_MODE) };
-      continue;
+  try {
+    for (const entry of sorted) {
+      if (entry.type === "dir") {
+        yield { name: entry.path, type: "dir", mode: modeOf(entry.path, DIR_MODE) };
+        continue;
+      }
+      if (whole(entry)) {
+        const { body, release } = await reads.shift()!;
+        try {
+          ahead();
+          yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), body };
+        } finally {
+          release();
+        }
+        continue;
+      }
+      // Every file before it was read and let go: reads ahead stop at it.
+      next++;
+      const release = await budget.acquire(SYNC_WINDOW_BYTES, signal);
+      try {
+        yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), size: entry.size, chunks: store.read(entry.path, entry.size) };
+      } finally {
+        release();
+      }
+      ahead();
     }
-    const body = await reads.shift()!;
-    ahead();
-    yield { name: entry.path, type: "file", mode: modeOf(entry.path, FILE_MODE), body };
+    for (const [path, target] of Object.entries(meta.links)) yield { name: path, type: "symlink", mode: 0o777, link: target };
+  } finally {
+    // A read ahead the push never reached lets its grant go once it is done.
+    for (const read of reads) void read.then(({ release }) => release(), () => undefined);
   }
-  for (const [path, target] of Object.entries(meta.links)) yield { name: path, type: "symlink", mode: 0o777, link: target };
 }
 
 /** The claim's synced folder: the FolderSync of the computer that holds it now, which the claim's sync (syncOf) runs.
@@ -165,7 +231,7 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
   const folder = new FolderSync(client, store);
   const options = signal ? { signal } : {};
   // An empty folder is an empty tar, as conformance pushes it.
-  const held = await folder.push(tarEntries(store, stored), options);
+  const held = await folder.push(tarEntries(store, stored, syncBudget, signal), options);
   if (!held.ok) throw failedWith(`the run's folder ${held.error.message}`, held.error);
   for (const path of stored.linkObjects) {
     const removed = await store.remove(path, "file");
@@ -259,11 +325,13 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
     }
     return held ? write() : fail("refused", CLAIM_GONE);
   };
+  const { putStream } = store;
   return {
     entries: () => store.entries(),
     read: (path, size) => store.read(path, size),
     readMeta: () => store.readMeta(),
     put: (path, body) => fenced(() => store.put(path, body)),
+    ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => fenced(() => putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => fenced(() => store.mkdir(path)),
     remove: (path, type) => fenced(() => store.remove(path, type)),
     meta: (meta) => fenced(() => store.meta(meta)),
