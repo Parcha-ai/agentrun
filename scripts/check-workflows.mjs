@@ -3,12 +3,13 @@
 // Refuses too a workflow that can hold an OIDC token (`id-token: write`) and runs an action by a tag or a branch: whoever
 // moves that ref runs code with the identity the token proves (a registry's trusted publisher, a cloud role). Each action
 // such a workflow runs, and each one the local actions and reusable workflows it calls run, is pinned to a full commit SHA
-// (`owner/repo@<40 hex> # vX.Y.Z`), or a Docker image to its digest.
+// (`owner/repo@<40 hex> # vX.Y.Z`), or a Docker image to its digest, a local Docker action's image and the base images of
+// the Dockerfile it builds included.
 //   node scripts/check-workflows.mjs [directory]    (default: .github/workflows, in the repository two folders up from it)
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LineCounter, isMap, isSeq, parseDocument } from 'yaml';
+import { LineCounter, isAlias, isMap, isScalar, isSeq, parseDocument } from 'yaml';
 import { isMain } from './is-main.mjs';
 
 /** What is wrong with a workflow's text, as `<file>:<line>:<column>: <why>`; empty when nothing is. */
@@ -49,20 +50,43 @@ export function unpinned(uses) {
   return SHA.test(uses.slice(at + 1)) ? null : 'is an action by tag or branch: pin it to a full commit SHA, the version in a comment';
 }
 
-/** Each `uses:` in a parsed workflow or composite action, with its line and column: a job's (a reusable workflow) and each
- *  step's (`jobs.<id>.steps`, or `runs.steps` in an action.yml). */
+/** Each `uses:` in a parsed workflow or action, with its line and column: a job's (a reusable workflow), each step's
+ *  (`jobs.<id>.steps`, or `runs.steps` in an action.yml), and a Docker action's `runs.image`. An alias (`*name`) is read as
+ *  the value it names, at the alias's own place. */
 function usesOf(doc, lineCounter) {
   const found = [];
+  const resolved = (node) => (isAlias(node) ? node.resolve(doc) : node);
+  const valueOf = (map, key) => { const node = resolved(map.get(key, true)); return isScalar(node) ? node.value : node; };
   const at = (node) => lineCounter.linePos(node?.range?.[0] ?? 0);
-  const steps = (seq) => { if (isSeq(seq)) for (const step of seq.items) if (isMap(step) && step.has('uses')) found.push({ uses: step.get('uses'), ...at(step.get('uses', true)) }); };
-  const jobs = doc.get('jobs');
-  if (isMap(jobs)) for (const { value: job } of jobs.items) {
+  const take = (map, key, image = false) => { if (map.has(key)) found.push({ uses: valueOf(map, key), image, ...at(map.get(key, true)) }); };
+  const steps = (seq) => { seq = resolved(seq); if (isSeq(seq)) for (const step of seq.items.map(resolved)) if (isMap(step)) take(step, 'uses'); };
+  const jobs = resolved(doc.get('jobs', true));
+  if (isMap(jobs)) for (const { value } of jobs.items) {
+    const job = resolved(value);
     if (!isMap(job)) continue;
-    if (job.has('uses')) found.push({ uses: job.get('uses'), ...at(job.get('uses', true)) });
-    steps(job.get('steps'));
+    take(job, 'uses');
+    steps(job.get('steps', true));
   }
-  const runs = doc.get('runs');
-  if (isMap(runs)) steps(runs.get('steps'));
+  const runs = resolved(doc.get('runs', true));
+  if (isMap(runs)) {
+    steps(runs.get('steps', true));
+    if (valueOf(runs, 'using') === 'docker') take(runs, 'image', true);
+  }
+  return found;
+}
+
+/** The base images of a Dockerfile not pinned to a digest, with their lines: every `FROM` but `scratch` and a stage an earlier
+ *  `FROM ... AS <stage>` named. */
+function unpinnedBases(text) {
+  const stages = new Set();
+  const found = [];
+  text.split('\n').forEach((line, index) => {
+    const match = /^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i.exec(line);
+    if (!match) return;
+    const [, image, stage] = match;
+    if (image !== 'scratch' && !stages.has(image.toLowerCase()) && !DIGEST.test(image)) found.push({ image, line: index + 1 });
+    if (stage) stages.add(stage.toLowerCase());
+  });
   return found;
 }
 
@@ -75,8 +99,20 @@ export function unpinnedActionProblems(text, file, { root, name = file } = {}) {
   if (doc.errors.length || !holdsIdToken(doc.toJS())) return [];
   const problems = [];
   const seen = new Set();
-  const walk = (doc, lineCounter, where) => {
-    for (const { uses, line, col } of usesOf(doc, lineCounter)) {
+  const walk = (doc, lineCounter, where, source) => {
+    for (const { uses, image, line, col } of usesOf(doc, lineCounter)) {
+      if (image) {
+        // A Docker action's image: a registry image by its digest, or a Dockerfile beside the action whose bases are.
+        if (typeof uses === 'string' && !uses.startsWith('docker://')) {
+          const file = resolve(dirname(source), uses);
+          if (!existsSync(file)) { problems.push(`${where}:${line}:${col}: ${uses} is not in the repository, so its base images cannot be checked`); continue; }
+          for (const base of unpinnedBases(readFileSync(file, 'utf8'))) problems.push(`${relative(process.cwd(), file) || file}:${base.line}:1: FROM ${base.image} is a base image by tag: pin it to its digest (@sha256:...); ${name} holds id-token: write`);
+          continue;
+        }
+        const why = unpinned(uses);
+        if (why) problems.push(`${where}:${line}:${col}: ${uses} ${why}; ${name} holds id-token: write`);
+        continue;
+      }
       const why = unpinned(uses);
       if (why) problems.push(`${where}:${line}:${col}: ${uses} ${why}; ${name} holds id-token: write`);
       if (!root || typeof uses !== 'string' || !uses.startsWith('./')) continue;
@@ -87,10 +123,10 @@ export function unpinnedActionProblems(text, file, { root, name = file } = {}) {
       seen.add(target);
       const counter = new LineCounter();
       const called = parseDocument(readFileSync(target, 'utf8'), { lineCounter: counter });
-      walk(called, counter, relative(process.cwd(), target) || target);
+      walk(called, counter, relative(process.cwd(), target) || target, target);
     }
   };
-  walk(doc, lineCounter, file);
+  walk(doc, lineCounter, file, file);
   return problems;
 }
 

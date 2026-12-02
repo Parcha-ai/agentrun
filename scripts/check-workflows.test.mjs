@@ -131,6 +131,33 @@ test('a local composite action or reusable workflow the token workflow calls is 
   ]);
 });
 
+test('a pinned action reused by a YAML alias passes, and one by tag is refused at the alias', () => {
+  const sha = 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262';
+  const reused = PUBLISH.replace(`      - uses: ${sha} # v4\n`, `      - uses: &checkout ${sha} # v4\n      - uses: *checkout\n`).replace('actions/setup-node@v4', 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020');
+  assert.deepEqual(unpinnedActionProblems(reused, 'release.yml'), []);
+  const tagged = PUBLISH.replace(`      - uses: ${sha} # v4\n`, '      - uses: &checkout actions/checkout@v4\n      - uses: *checkout\n').replace('actions/setup-node@v4', 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020');
+  assert.deepEqual(unpinnedActionProblems(tagged, 'release.yml').map((problem) => problem.split(' is ')[0]), ['release.yml:12:25: actions/checkout@v4', 'release.yml:13:15: actions/checkout@v4'], 'the anchored value and the alias, each at its own place');
+});
+
+test('a local Docker action runs its image by digest, and a Dockerfile it builds names each base image by digest', () => {
+  const root = join(ROOT, 'docker');
+  const digest = `@sha256:${'b'.repeat(64)}`;
+  const action = (dir, image) => { mkdirSync(join(root, '.github', 'actions', dir), { recursive: true }); writeFileSync(join(root, '.github', 'actions', dir, 'action.yml'), `name: ${dir}\nruns:\n  using: docker\n  image: ${image}\n`); };
+  action('tagged', 'docker://ghcr.io/owner/image:latest');
+  action('digest', `docker://ghcr.io/owner/image${digest}`);
+  action('built', 'Dockerfile');
+  writeFileSync(join(root, '.github', 'actions', 'built', 'Dockerfile'), `FROM node:24 AS build\nRUN true\nFROM --platform=linux/amd64 alpine${digest}\nCOPY --from=build /a /a\nFROM build\nFROM scratch\n`);
+  action('missing', 'Dockerfile.gone');
+  const text = PUBLISH.replace('      - uses: actions/setup-node@v4\n', ['tagged', 'digest', 'built', 'missing'].map((dir) => `      - uses: ./.github/actions/${dir}\n`).join(''));
+  const problems = unpinnedActionProblems(text, 'release.yml', { root })
+    .map((problem) => problem.replace(/^[^:]*?\/(\.github\/)/, '$1'));
+  assert.deepEqual(problems, [
+    '.github/actions/tagged/action.yml:4:10: docker://ghcr.io/owner/image:latest is a Docker image by tag: pin it to its digest (@sha256:...); release.yml holds id-token: write',
+    '.github/actions/built/Dockerfile:1:1: FROM node:24 is a base image by tag: pin it to its digest (@sha256:...); release.yml holds id-token: write',
+    '.github/actions/missing/action.yml:4:10: Dockerfile.gone is not in the repository, so its base images cannot be checked',
+  ]);
+});
+
 test('the script exits 1 on a token workflow with an action by tag, and names it', () => {
   const dir = join(ROOT, 'oidc', '.github', 'workflows');
   mkdirSync(dir, { recursive: true });
