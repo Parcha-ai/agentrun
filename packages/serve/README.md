@@ -649,6 +649,14 @@ in two more memos of an eighth of the bound each. What is kept is counted at 2 b
 heap. Set it lower on a host with little memory; `0` keeps nothing (every read cuts again), and a value past 4096 reads
 as 4096. A value that is not a number reads as the default.
 
+A run that waits in its claim on its person (ask_person with its browser open, a browser hand-over) changes nothing the
+run-change feed sees, so the webhook's follower reads it again, for its `run.needs_input`, every
+`AGENTRUN_HELD_WAIT_REREAD_MS` (default 5000, read at start), in milliseconds: each read renders the run's view and its
+timeline. A value below 250 (the feed's poll) reads as 250, one past 60000 as 60000, and one that is not a number as the
+default. A larger value costs less and tells a new ask in the same claim later, by up to the interval. While no webhook
+and no Slack would hear a `run.needs_input` (none set, turned off, or Slack's event off), these runs are not read at all;
+one set while the server runs is heard from the follower's next pass.
+
 A run's runner renews its claim on the run every 10 s, for a claim of 30 s. A runner that stops, or cannot renew in
 time, writes nothing more to the run, and the store refuses any write under a claim the run has moved past. On SQLite
 the runner counts a claim's 30 s from when the store granted it, not from when it asked, so a claim or renew that
@@ -3339,7 +3347,9 @@ person, is told once, in order, whichever runner wrote it, so a receiver that re
 (`GET /v2/runs/{id}`) reads it as the message says. The end's time is the store's, so the row's `ended_at` and the
 message's `webhook-id` name one time. A wait's `webhook-id` comes from its ask (a question's, an approval's call, a
 pause at the cap, a hand-over), so one ask sends one `run.needs_input`, however often the run is read and after its
-answer too. Everything the webhook keeps is in the store: its messages, their tries, and which
+answer too. A run that waits in its claim (ask_person with its browser open, a hand-over) changes nothing on the feed:
+it is read again every `AGENTRUN_HELD_WAIT_REREAD_MS` (5 s by default; [Capacity and health](#capacity-and-health)), so its ask
+is told up to that late, and an ask answered within that time may not be told at all. Everything the webhook keeps is in the store: its messages, their tries, and which
 end and which wait of each run it queued, written with each message in one transaction. While the store refuses that
 write (a full disk, a busy store), nothing is sent and the log says so (`condition=outbox_unwritable`); the server tells
 the notice again on its next read. A server that starts queues any end of the last day that the store holds and the
