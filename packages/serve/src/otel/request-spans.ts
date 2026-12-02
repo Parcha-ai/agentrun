@@ -10,8 +10,8 @@ import type { Attributes } from "@opentelemetry/api";
 import { otelEnv } from "./sentry-env.js";
 import { processTracer } from "./tracer.js";
 
-/** An answered request: its operation (the route's operationId), its template when the OpenAPI document has one, its
- *  status, and its start and end in epoch milliseconds. */
+/** An answered request: its operation (the route's operationId), its route's template as served (`/v2/runs/{run_id}`,
+ *  `/r/v2/shares/{id}`) when it has one, its status, and its start and end in epoch milliseconds. */
 export interface Served {
   readonly method: string;
   readonly operation: string;
@@ -27,8 +27,8 @@ export interface RequestSpans {
   served(request: Served): void;
 }
 
-/** The operations no span is made for: the probes a platform sends every few seconds. */
-export const UNTRACED_OPERATIONS: ReadonlySet<string> = new Set(["getHealth", "getLive"]);
+/** The operations no span is made for: the probes a platform sends every few seconds, a share host's among them. */
+export const UNTRACED_OPERATIONS: ReadonlySet<string> = new Set(["getHealth", "getLive", "getShareHealth"]);
 
 /** The API's base path, before each OpenAPI template (openapi.ts `servers`). */
 const API_BASE = "/v2";
@@ -43,7 +43,7 @@ export async function requestSpans(env: NodeJS.ProcessEnv = otelEnv(process.env)
     served: (request) => {
       if (UNTRACED_OPERATIONS.has(request.operation)) return;
       try {
-        const route = request.route === undefined ? undefined : `${API_BASE}${request.route}`;
+        const { route } = request;
         const attributes: Attributes = {
           "http.request.method": request.method,
           "http.response.status_code": request.status,
@@ -62,15 +62,31 @@ export async function requestSpans(env: NodeJS.ProcessEnv = otelEnv(process.env)
   };
 }
 
-/** Each operation's template, by its operationId, from the server's OpenAPI document (its `paths`). */
-export function templatesOf(paths: Readonly<Record<string, unknown>>): ReadonlyMap<string, string> {
-  const out = new Map<string, string>();
+/** Each operation of the server's OpenAPI document (its `paths`), by method and the path as served under the API's
+ *  base (`/v2/runs/{run_id}`). */
+function operationsOf(paths: Readonly<Record<string, unknown>>): { method: string; route: string; id: string }[] {
+  const out: { method: string; route: string; id: string }[] = [];
   for (const [path, item] of Object.entries(paths)) {
     if (!item || typeof item !== "object") continue;
-    for (const operation of Object.values(item as Record<string, unknown>)) {
+    for (const [method, operation] of Object.entries(item as Record<string, unknown>)) {
       const id = (operation as { operationId?: unknown } | null)?.operationId;
-      if (typeof id === "string" && !out.has(id)) out.set(id, path);
+      if (typeof id === "string") out.push({ method: method.toUpperCase(), route: `${API_BASE}${path}`, id });
     }
   }
+  return out;
+}
+
+/** Each operation's template as served (`/v2/runs/{run_id}`), by its operationId: the first path that names it. */
+export function templatesOf(paths: Readonly<Record<string, unknown>>): ReadonlyMap<string, string> {
+  const out = new Map<string, string>();
+  for (const { route, id } of operationsOf(paths)) if (!out.has(id)) out.set(id, route);
+  return out;
+}
+
+/** The operation of each path with no parameter, by method and path as served (`POST /v2/mcp`): how the server names
+ *  a documented request it answers before its route table, which names the rest. */
+export function fixedOperationsOf(paths: Readonly<Record<string, unknown>>): ReadonlyMap<string, string> {
+  const out = new Map<string, string>();
+  for (const { method, route, id } of operationsOf(paths)) if (!route.includes("{")) out.set(`${method} ${route}`, id);
   return out;
 }

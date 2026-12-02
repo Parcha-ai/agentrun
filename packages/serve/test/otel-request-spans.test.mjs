@@ -2,12 +2,12 @@
 // runs, traces each API request it answers, named by its route's template, into the DSN's OTLP traces endpoint.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { until } from "./runner-support.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const { openStore } = await import("../dist/store/open.js");
-const { requestSpans, templatesOf, UNTRACED_OPERATIONS } = await import("../dist/otel/request-spans.js");
+const { fixedOperationsOf, requestSpans, templatesOf, UNTRACED_OPERATIONS } = await import("../dist/otel/request-spans.js");
 
 const KEY = ["dummy", "span", "key", "0000"].join("");
 const OTEL_NAMES = ["OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME", "OTEL_SDK_DISABLED", "OTEL_TRACES_EXPORTER", "OTEL_LOGS_EXPORTER", "OTEL_TRACES_SAMPLER", "OTEL_TRACES_SAMPLER_ARG", "SENTRY_DSN", "SENTRY_ENVIRONMENT", "SENTRY_RELEASE"];
@@ -16,7 +16,7 @@ const ERROR = 2; // OTLP's STATUS_CODE_ERROR
 const attrs = (list = []) => Object.fromEntries(list.map(({ key, value }) => [key, value.stringValue ?? (value.intValue === undefined ? undefined : Number(value.intValue))]));
 
 /** A stand-in for Sentry's OTLP ingest: each traces request, its header and its spans with their resource. */
-async function collector(t) {
+async function collector() {
   const requests = [];
   const server = createServer((req, res) => {
     const chunks = [];
@@ -28,20 +28,24 @@ async function collector(t) {
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => {
+  const close = () => {
     server.closeAllConnections();
     server.close();
-  });
+  };
   const traces = () => requests.filter(({ url }) => url === "/api/42/integration/otlp/v1/traces");
   const spans = () =>
     traces().flatMap(({ body }) =>
       JSON.parse(body).resourceSpans.flatMap((each) => each.scopeSpans.flatMap((scope) => scope.spans.map((span) => ({ ...span, attrs: attrs(span.attributes), resource: attrs(each.resource.attributes) })))),
     );
-  return { traces, spans, dsn: `http://${KEY}@127.0.0.1:${server.address().port}/42` };
+  return { traces, spans, close, dsn: `http://${KEY}@127.0.0.1:${server.address().port}/42` };
 }
 
+// A process makes its tracing once (tracer.ts), with the DSN it first reads: every test here sends to this one stand-in.
+let sentry;
+before(async () => (sentry = await collector()));
+after(() => sentry.close());
+
 test("a server alone traces each API request it answers: one server span per request, named by its route's template, a 5xx an error, a probe none", { timeout: 90_000 }, async (t) => {
-  const sentry = await collector(t);
   withEnv(t, { SENTRY_DSN: sentry.dsn, SENTRY_ENVIRONMENT: "development", OTEL_SERVICE_NAME: "agentrun-server" }, OTEL_NAMES);
   // The server's own store, whose run read throws for one id: a fault no ApiError answers, a 500.
   const broken = async (options) => {
@@ -107,7 +111,6 @@ test("a server alone traces each API request it answers: one server span per req
 });
 
 test("the owner's session read and a share host's API, answered before the route table, trace too; the share host's probe and pages make none", { timeout: 90_000 }, async (t) => {
-  const sentry = await collector(t);
   withEnv(t, { SENTRY_DSN: sentry.dsn, OTEL_SERVICE_NAME: "agentrun-server" }, OTEL_NAMES);
   const call = (port, path, { method = "GET", token, body } = {}) =>
     fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) }).then(async (res) => (await res.arrayBuffer(), res.status));
@@ -147,7 +150,8 @@ test("with tracing off (no endpoint, no DSN, or the SDK disabled) there are no r
   assert.equal(await requestSpans({ OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:1", OTEL_SDK_DISABLED: "true" }), undefined);
 });
 
-test("an operation's template is its OpenAPI path, the first that names it", () => {
-  const templates = templatesOf({ "/runs/{run_id}": { get: { operationId: "getRun" }, parameters: [] }, "/agents": { get: { operationId: "listAgents" }, post: { operationId: "createAgent" } }, "/odd": null });
-  assert.deepEqual([...templates], [["getRun", "/runs/{run_id}"], ["listAgents", "/agents"], ["createAgent", "/agents"]]);
+test("an operation's template is its OpenAPI path as served, the first that names it; a path with no parameter names its operations by method", () => {
+  const paths = { "/runs/{run_id}": { get: { operationId: "getRun" }, parameters: [] }, "/agents": { get: { operationId: "listAgents" }, post: { operationId: "createAgent" } }, "/odd": null };
+  assert.deepEqual([...templatesOf(paths)], [["getRun", "/v2/runs/{run_id}"], ["listAgents", "/v2/agents"], ["createAgent", "/v2/agents"]]);
+  assert.deepEqual([...fixedOperationsOf(paths)], [["GET /v2/agents", "listAgents"], ["POST /v2/agents", "createAgent"]]);
 });

@@ -391,13 +391,15 @@ from the request's start to its end, as the [HTTP server conventions][otel-http-
 | Attribute | Value |
 | --- | --- |
 | span name | The method and the route's template: `GET /v2/runs/{run_id}`. Never the path, so a span holds no id, no query and no share's capability. |
-| `http.request.method`, `http.route`, `http.response.status_code` | The request's method, the route's template under `/v2`, the answer's status. |
+| `http.request.method`, `http.route`, `http.response.status_code` | The request's method, the route's template as served (`/v2/...`, or a share host's `/r/v2/...`), the answer's status. |
 | `agentrun.operation` | The operation's id in the OpenAPI document (`getRun`). |
 | `agentrun.request_id` | The request's `x-request-id`, as its log line and any issue of it name it. |
 | `error.type` | The status of a 5xx, whose span is an error. A 4xx is no error of the server's. |
 
-A request no route matched (the console's page and assets, a 404 for no route) has no span, and neither does
-`GET /v2/health` or `GET /v2/live`, which a platform's probes send every few seconds. Each span is a root, so
+The requests the server answers before its route table are traced the same way: the MCP endpoint (`POST /v2/mcp`), the
+owner's session read (`GET /v2/auth/session`) and a share host's API (`/r/v2/shares`). A request no route matched (the
+console's page and assets, a shared run's page, a 404 for no route) has no span, and neither does `GET /v2/health`,
+`GET /v2/live` or a share host's `GET /r/v2/health`, which a platform's probes send every few seconds. Each span is a root, so
 `OTEL_TRACES_SAMPLER=traceidratio` with `OTEL_TRACES_SAMPLER_ARG` keeps that share of requests. A stop waits for the
 spans still batched within the traces' bound.
 
