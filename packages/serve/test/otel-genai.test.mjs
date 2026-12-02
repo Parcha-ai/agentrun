@@ -1448,6 +1448,56 @@ test("content is capped: each content attribute is at most CONTENT_MAX bytes, a 
   assert.ok(tool.attributes["gen_ai.tool.call.result"].endsWith(CUT_MARK));
 });
 
+test("a held value split across a value's JSON strings, or across its messages, is cut: each attribute is checked whole by the run's redactor, as well as string by string", async () => {
+  const held = `held-${"split"}-value-9042-abcdef`;
+  const [front, back] = [held.slice(0, 14), held.slice(14)];
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: heldRedactor(secretRedactor([held])) });
+  trace.known({ runId: "run-1", harness: "pi" });
+  trace.event({ type: "input", text: front });
+  trace.event({ type: "input", text: back });
+  trace.event({ type: "tool_start", callId: "call-1", name: "write", args: JSON.stringify([front, back]) });
+  trace.event({ type: "tool_end", callId: "call-1", isError: false, result: JSON.stringify({ a: front, b: back }) });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  const values = spans.flatMap((span) => Object.values(span.attributes).map(String));
+  const joined = values.join(" ").replaceAll(/[^A-Za-z0-9-]/g, "");
+  assert.ok(!joined.includes(held), `no attribute holds the value, its halves joined: ${values.filter((value) => value.includes(front) || value.includes(back))}`);
+  const tool = spans.find((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+  for (const key of ["gen_ai.tool.call.arguments", "gen_ai.tool.call.result"]) {
+    assert.ok(!String(tool.attributes[key]).includes(front) || !String(tool.attributes[key]).includes(back), `${key}: ${tool.attributes[key]}`);
+  }
+});
+
+test("each message given to the model is said once, once its session placed it: a steer placed again under its request id is one message, one the session refused none", async () => {
+  const { inputSaid } = await import("../dist/otel/content.js");
+  const placed = [];
+  let refuse = false;
+  const session = {
+    state: "idle",
+    async send(text, options) { placed.push(["send", text, options?.id]); },
+    async steer(text, id) {
+      if (refuse) throw new Error("not placed");
+      placed.push(["steer", text, id]);
+    },
+  };
+  const said = [];
+  const heard = inputSaid(session, (text) => said.push(text));
+  await heard.send("the input", { id: "input" });
+  await heard.steer("a steer", "steer-1");
+  await heard.steer("a steer", "steer-1", "steer");
+  refuse = true;
+  await assert.rejects(heard.steer("a refused steer", "steer-2"), /not placed/);
+  refuse = false;
+  await heard.steer("no id");
+  await heard.steer("no id");
+  assert.deepEqual(said, ["the input", "a steer", "no id", "no id"], "one per request id; a refused one never");
+  assert.equal(heard.state, "idle", "every other member is the session's own");
+  assert.equal(placed.length, 5, "every call still reaches the session");
+});
+
 test("a failed call's result is on no span (the conventions keep a result for a call that succeeded), nor a refused call's arguments", async () => {
   const exporter = new InMemorySpanExporter();
   const trace = (await genAiTracing({ ...ON, ...CAPTURE }, { exporter })).open({ startedAt: Date.now() });
