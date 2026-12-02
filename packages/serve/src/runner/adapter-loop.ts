@@ -3443,10 +3443,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!bare || !tools.some((tool) => tool.name === LEARNED_WORKFLOW_TOOL)) return undefined;
           const { nests: _nests, ...plain } = bare;
           const learned = hosted(plain);
+          // The gate's answer for the call, asked once a claim before anything is written, with the run's counts and its
+          // approvals as the agent's own call of the tool is asked (preIntentGate): a tool quota counts it (asked with no
+          // count, a `most` naming learned_workflow refused it), and the call runs on this answer, the gate never asked
+          // again (a quota's check puts it to the host once).
+          let given: GateAnswer | undefined;
           if (!ended) {
             // A deny before anything is written leaves the run its agent's, as if the workflow were not there.
-            const before = await spec.gate?.({ callId: call.callId, tool: call.tool as never, args });
-            if (before === "deny" || (typeof before === "object" && "deny" in before)) return undefined;
+            given = await spec.gate?.({ callId: call.callId, tool: call.tool as never, args }, { ran: ranOf, approved: approvedOf });
+            if (given === "deny" || (typeof given === "object" && "deny" in given)) return undefined;
             if (spec.inputOrigin) await rec.input(spec.input, spec.inputOrigin);
             else await rec.person(spec.input);
           }
@@ -3455,7 +3460,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           let refused = ended?.status === "refused";
           if (ended) answer = recorded(ended);
           else {
-            const verdict = await preIntentGate(spec, hooks, wrapUpRefusal, (asked) => rec.park(asked.callId, asked.tool, asked.args ?? {}, false))(call, context);
+            const verdict = await preIntentGate(spec, hooks, wrapUpRefusal, (asked) => rec.park(asked.callId, asked.tool, asked.args ?? {}, false), given)(call, context);
             if (verdict !== "allow" && "park" in verdict) return "park";
             if (verdict !== "allow") {
               // Refused at its gate once the job was on the record (its ask declined, the cap's wrap-up): handed back in
@@ -3832,8 +3837,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  `wrapUp`: once the run has taken its share of the cap, the words every call the model makes is refused in (wrapUpText),
    *  each refusal kept on the run (wrapUpRefusal).
    *  `beforeAsk`: what goes on the record of a call the gate asks about, before its ask is written or read (a CLI's call
-   *  through its tool bridge: its start, marked parked, so its row shows while it waits and reads before its approval). */
-  function preIntentGate(spec: AdapterRunSpec, hooks: KernelHooks, wrapUp: (callId: string) => Promise<string | undefined>, beforeAsk?: (call: PreIntentCall) => Promise<void>) {
+   *  through its tool bridge: its start, marked parked, so its row shows while it waits and reads before its approval).
+   *  `answered`: the gate's answer the call was given already, asked with the same counts and approvals (serveFirst's,
+   *  before anything was written): the call goes on it, and the gate is not asked about it again. */
+  function preIntentGate(spec: AdapterRunSpec, hooks: KernelHooks, wrapUp: (callId: string) => Promise<string | undefined>, beforeAsk?: (call: PreIntentCall) => Promise<void>, answered?: GateAnswer) {
     return async (call: PreIntentCall, _hookContext: Context): Promise<PreIntentAnswer> => {
       if (projectWork.closed) return { deny: "The project is finishing its checkpoint; no new call can start." };
       // An MCP tool is asked about by its catalog name (`mcp:<server>/<tool>`), as its settings and its card name it.
@@ -3848,7 +3855,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const replayed = call.replayed === true;
       // A nested call the approved card over it named runs on that approval (below): the gate counts it among those that
       // run now (cardedOf), so a tool quota keeps its slot before it runs.
-      const given = (await spec.gate?.(kernelCall, { ...(replayed ? { replayed } : {}), ran: ranOf, approved: call.nested === true ? cardedOf(spec, tool) : approvedOf })) ?? "allow";
+      const given = answered ?? (await spec.gate?.(kernelCall, { ...(replayed ? { replayed } : {}), ran: ranOf, approved: call.nested === true ? cardedOf(spec, tool) : approvedOf })) ?? "allow";
       // An ask with its card's own fields (a learned workflow's MCP actions set to ask, each with its arguments' shape), or
       // with the reason a call its setting allows asks anyway (`because`).
       const shown = typeof given === "object" && "ask" in given ? given.ask : undefined;
