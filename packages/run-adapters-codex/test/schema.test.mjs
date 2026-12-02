@@ -493,3 +493,21 @@ test('a lowered keyword that marks what it matches as evaluated is refused besid
   // unevaluatedProperties true takes any property: nothing is refused.
   assert.deepEqual(codexSchemaProblems('t', P({ ...props, unevaluatedProperties: true })), []);
 });
+
+test('a $ref into a subschema a lowered keyword takes with it is refused there; one into a place the copy keeps is not', () => {
+  const into = { type: 'object', properties: { p: { type: 'string', not: { const: 'x' } }, q: { $ref: '#/properties/p/not' } } };
+  assert.deepEqual(codexSchemaProblems('t', into), ['t: /properties/q/$ref: $ref to a subschema the adapter lowers is not supported by Codex 0.164.0 (it drops or retypes it)']);
+  const kept = { type: 'object', properties: { p: { type: 'string', not: { const: 'x' } }, q: { $ref: '#/properties/p' } } };
+  assert.deepEqual(codexSchemaProblems('t', kept), []);
+  // Within its own resource, with an escaped segment.
+  const escaped = { type: 'object', $defs: { R: { $id: 'https://example.com/r', type: 'object', properties: { 'a/b': { type: 'string' }, c: { $ref: '#/properties/a~1b' } } } }, properties: { r: { $ref: '#/$defs/R' } } };
+  assert.deepEqual(codexSchemaProblems('t', escaped), []);
+});
+
+test('a property named __proto__ stays a property of the copy', () => {
+  const schema = JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"},"a":{"type":"string"}},"required":["__proto__"],"additionalProperties":false}');
+  const { schema: copy } = lowerForCodex(schema);
+  assert.deepEqual(Object.keys(copy.properties), ['__proto__', 'a']);
+  assert.equal(Object.getPrototypeOf(copy.properties), Object.prototype);
+  assert.equal(JSON.stringify(copy), JSON.stringify(schema));
+});

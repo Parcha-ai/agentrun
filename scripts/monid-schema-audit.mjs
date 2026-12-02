@@ -34,17 +34,19 @@ async function checks() {
 /** What each harness says of one tool's input schema, as a save reads it (each harness's facts' schemaProblems), and
  *  `shared`, what every adapter refuses when a run opens it (the kernel's toolSchemaProblems: the root, JSON Schema
  *  2020-12, a remote $ref). Codex's `before` is whether its save refused the schema before the adapter lowered anything
- *  (a lowered copy differs from the schema only where the old check refused it); `refused` is what its save refuses
+ *  (a keyword lowered or an enum typed: the shapes the old check refused); `refused` is what its save refuses
  *  now, and `lowered` the words the lowered copy's description carries. */
 export async function auditSchema(tool, schema) {
   const { toolSchemaProblems, lowerForCodex, codexSchemaProblems, claudeProblems } = await checks();
-  const { schema: copy, lines } = lowerForCodex(schema);
+  const { schema: copy, lines, relaxed } = lowerForCodex(schema);
   const refused = codexSchemaProblems(tool, schema);
   const changed = JSON.stringify(copy) !== JSON.stringify(schema);
   return {
     tool,
     shared: toolSchemaProblems(tool, schema),
-    codex: { before: changed || refused.length > 0 ? 'refused' : 'ok', after: refused.length ? 'refused' : changed ? 'lowered' : 'ok', refused, lowered: changed ? lines : [] },
+    // Refused before: refused now, or a keyword lowered or an enum typed (each a shape the old check refused). A oneOf
+    // offered as anyOf alone (its branches only bounded) was taken before.
+    codex: { before: relaxed.length > 0 || refused.length > 0 ? 'refused' : 'ok', after: refused.length ? 'refused' : changed ? 'lowered' : 'ok', refused, lowered: changed ? lines : [] },
     claudeAgent: claudeProblems(tool, schema),
   };
 }

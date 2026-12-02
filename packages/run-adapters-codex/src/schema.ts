@@ -190,7 +190,8 @@ function copyOf(value: unknown): unknown {
           stack.push([sub, copied as Record<string, unknown>]);
         }
       }
-      (to as Record<string, unknown>)[key] = copied;
+      // Defined, not assigned: a schema's own key "__proto__" (a property's name) stays a key of the copy.
+      Object.defineProperty(to, key, { value: copied, enumerable: true, writable: true, configurable: true });
     }
   }
   return root;
@@ -200,11 +201,12 @@ function copyOf(value: unknown): unknown {
  *  shape whose drop only widens it (a subschema under one is gone with it), with a scalar enum or const typed; `schema`
  *  itself is never changed. `lines`: one per position of the copy that has a lowered or a stripped keyword, sorted by
  *  JSON pointer, `<path>: <type>, <words>`. The host checks each call against the original. */
-export function lowerForCodex(schema: unknown): { schema: unknown; lines: string[]; annotating: string[]; stuck: string[] } {
+export function lowerForCodex(schema: unknown): { schema: unknown; lines: string[]; annotating: string[]; stuck: string[]; dangling: string[]; relaxed: string[] } {
   const copy = copyOf(schema);
   const lowered = new Map<object, string[]>();
   const annotating: string[] = [];
   const stuck: string[] = [];
+  const relaxed: string[] = [];
   if (isObject(copy)) {
     // Each position lowered before its children are read, so a subschema under a lowered keyword is never walked.
     const stack: Position[] = [{ pointer: "", path: "", node: copy, inAllOf: false }];
@@ -213,15 +215,44 @@ export function lowerForCodex(schema: unknown): { schema: unknown; lines: string
       if (seen.has(here.node)) continue;
       seen.add(here.node);
       const had = ANNOTATING.filter((key) => here!.node[key] !== undefined);
+      const typed = here.node.type;
       const words = lowerNode(here.node);
       if (words.length) lowered.set(here.node, words);
+      if (words.length || here.node.type !== typed) relaxed.push(here.pointer);
       for (const key of had) if (here.node[key] === undefined) annotating.push(`${here.pointer}/${key}`);
       const below = childrenOf(here);
       for (let i = below.length - 1; i >= 0; i -= 1) stack.push(below[i]!);
     }
     stuck.push(...anyOfWhereWidened(copy, lowered));
   }
-  return { schema: copy, lines: linesOf(copy, lowered), annotating, stuck };
+  return { schema: copy, lines: linesOf(copy, lowered), annotating, stuck, dangling: isObject(copy) && isObject(schema) && !danglingRefs(schema).length ? danglingRefs(copy) : [], relaxed };
+}
+
+/** The pointer of each `#/...` `$ref` of `copy` that names no place in it: one into a subschema a lowered keyword took
+ *  with it. (Read only when every reference of the original names a place: one that does not is the shared check's to
+ *  refuse, as a schema that does not compile.) A reference is a pointer into its own resource (the nearest node at or above it with an `$id`, the root when
+ *  none is). */
+function danglingRefs(copy: Record<string, unknown>): string[] {
+  const all = positions(copy);
+  const within = (pointer: string, base: string) => pointer === base || pointer.startsWith(`${base}/`);
+  const resources = all.filter(({ pointer, node }) => pointer !== "" && typeof node.$id === "string").map(({ pointer }) => pointer);
+  const at = (pointer: string): boolean => {
+    let node: unknown = copy;
+    for (const raw of pointer.split("/").slice(1)) {
+      let segment: string;
+      try { segment = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~"); } catch { return false; }
+      if (typeof node !== "object" || node === null || !Object.hasOwn(node, segment)) return false;
+      node = (node as Record<string, unknown>)[segment];
+    }
+    return true;
+  };
+  const out: string[] = [];
+  for (const { pointer, node } of all) {
+    if (typeof node.$ref !== "string" || !node.$ref.startsWith("#/")) continue;
+    const base = resources.filter((r) => within(pointer, r)).reduce((a, b) => (b.length > a.length ? b : a), "");
+    if (!at(`${base}${node.$ref.slice(1)}`)) out.push(`${pointer}/$ref`);
+  }
+  return out;
 }
 
 /** The keywords whose subschemas mark the properties or items they match as evaluated: lowered, those are no longer
@@ -279,7 +310,9 @@ function anyOfWhereWidened(copy: Record<string, unknown>, lowered: Map<object, s
 export function codexSchemaProblems(tool: string, schema: unknown): string[] {
   const problems: string[] = [];
   const refuse = (pointer: string, keyword: string) => problems.push(`${tool}: ${pointer || "/"}: ${keyword} is not supported by Codex 0.164.0 (it drops or retypes it)`);
-  const { schema: lowered, annotating, stuck } = lowerForCodex(schema);
+  const { schema: lowered, annotating, stuck, dangling } = lowerForCodex(schema);
+  // A `$ref` into a subschema a lowered keyword took with it: the copy would name a place it no longer has.
+  for (const at of dangling) refuse(at, "$ref to a subschema the adapter lowers");
   // A oneOf beside an anyOf, with a lowered keyword in its branches: it cannot be offered as anyOf, and left a oneOf its
   // widened branches may overlap.
   for (const at of stuck) refuse(at, "oneOf beside anyOf, with a shape the adapter lowers in its branches");

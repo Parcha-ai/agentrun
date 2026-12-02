@@ -33,6 +33,12 @@ test('one schema: what every harness refuses, Codex before and after lowering, a
   assert.match(root.claudeAgent[0], /anyOf/);
   const plain = await auditSchema('p', { type: 'object', properties: { a: { type: 'string' } } });
   assert.deepEqual([plain.codex.before, plain.codex.after, plain.claudeAgent], ['ok', 'ok', []]);
+  // A oneOf whose branches are only bounded was taken before; now it is offered as anyOf: ok -> lowered, not refused before.
+  const bounded = await auditSchema('o', { type: 'object', properties: { p: { oneOf: [{ type: 'string', maxLength: 3 }, { type: 'number' }] } } });
+  assert.deepEqual([bounded.codex.before, bounded.codex.after], ['ok', 'lowered']);
+  // An untyped integer enum was refused before (Codex typed it string); the copy types it.
+  const typed = await auditSchema('e', { type: 'object', properties: { n: { enum: [1, 2] } } });
+  assert.deepEqual([typed.codex.before, typed.codex.after], ['refused', 'lowered']);
   // A tuple `items` is not 2020-12: every adapter refuses it when a run opens it, and Codex's save refuses it in its own words.
   const broken = await auditSchema('b', { type: 'object', properties: { p: { type: 'array', items: [{ type: 'string' }] } } });
   assert.ok(broken.shared.length > 0);
