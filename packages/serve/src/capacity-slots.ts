@@ -14,8 +14,8 @@
 // go of the rows no live run holds, then tries once more; the runner lets go of a run's rows as it releases its claim.
 //
 // Over the computer limit a claim makes nothing: the runner gives it back with a backoff (runner.ts), its state as it was,
-// and a later poll tries again. Over a browser limit the browser tool is answered browser_unavailable, retryable, in
-// capacity words. A row an existing key holds wins even at the limit: a claim taking back its kept computer, or a session
+// and a later poll tries again. Over a browser limit the browser tool is answered rate_limited, retryable, in capacity
+// words. A row an existing key holds wins even at the limit: a claim taking back its kept computer, or a session
 // opened again under its tag, is never refused for itself.
 import { randomUUID } from "node:crypto";
 import type { InputIssue } from "./errors.js";

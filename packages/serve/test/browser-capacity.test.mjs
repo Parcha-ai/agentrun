@@ -1,8 +1,8 @@
 // A run's browser sessions under capacity (capacity-slots.ts): a vendor's 429 on a session's create (POST /v1/sessions)
 // is asked once more about 5 s later, and a second 429 is answered in capacity words, retryable, with no session made;
 // past the run's account's browser limit (its launch's `capacity.browsers`) an open is refused in capacity words before
-// the vendor is asked, and a close, or the vendor's own end of a session the browser tool finds gone, frees its slot.
-// Checked through the seams the runner uses: Browserbase's own provider
+// the vendor is asked, and a close, or the vendor's own end of a session the browser tool finds gone, frees its slot. The
+// API document names the code that refusal carries. Checked through the seams the runner uses: Browserbase's own provider
 // over a stub of its API on this process's fetch (no network), the claim's browser (claimBrowser, planeBrowser), the
 // plane's browsers (planeBrowsersOn) and the browser tool's adapter (claimBrowserProvider). Every key is fake.
 import assert from "node:assert/strict";
@@ -14,6 +14,7 @@ const { claimBrowser, browserSlotsOf, BROWSER_LIMIT_RETRY_MS } = await import(".
 const { planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { BROWSER_CAPACITY_WORDS, BROWSER_SLOTS_WORDS, browserSlotPrefix, runBrowserPrefix, slottedBrowser } = await import("../dist/capacity-slots.js");
+const { openapiDocument } = await import("../dist/openapi.js");
 const { BrowserFailureError } = await import("@parcha/pi-browser");
 
 const fake = (label) => `not-a-secret-canary-${label}-0123456789`;
@@ -189,6 +190,16 @@ test("a session its vendor ended itself (its lifetime run out, no close sent) fr
   assert.notEqual(next.id, first.id);
   assert.equal(vendor.creates.length, 2);
   assert.deepEqual(await slots(), [`${browserSlotPrefix("acme")}run-1:ar-run-1-2`, `${runBrowserPrefix("run-1")}ar-run-1-2`].sort(), "the next session holds them now");
+});
+
+test("the API document names the code the browser tool answers past an account's browsers", async (t) => {
+  const { store } = await capped(t, { browsers: 1 });
+  const tool = (runId) => claimBrowserProvider(slottedBrowser(claimBrowser(stand([]).provider, SPEC_OF).browser, browserSlotsOf(store, runId)));
+  await tool("run-1").create(SPEC, new AbortController().signal);
+  const refused = await tool("run-2").create(SPEC, new AbortController().signal).then(() => assert.fail("opened"), (error) => error);
+  const { description } = openapiDocument(() => undefined).components.schemas.RunCreate.properties.capacity.properties.browsers;
+  assert.ok(description.includes(`\`${refused.failure.code}\``), `${refused.failure.code} named in: ${description}`);
+  assert.ok(!description.includes("browser_unavailable"), description);
 });
 
 test("a launch with no browser limit holds no session to one, and writes nothing", async (t) => {

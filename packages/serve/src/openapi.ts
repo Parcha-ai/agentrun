@@ -4450,7 +4450,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       type: "object", additionalProperties: false, minProperties: 1,
       properties: {
         computers: { type: "integer", minimum: 1, maximum: CAPACITY_MAX, description: "The computers (sandboxes, desktops and phones, never a person's paired one) the run's account's runs may hold at once: each claimed run's, and each one a park keeps. Over it, the run's claim waits queued and starts once one is free." },
-        browsers: { type: "integer", minimum: 1, maximum: CAPACITY_MAX, description: "The browser sessions the run's account's runs may have open at once. Over it, the browser tool answers `browser_unavailable`, retryable, and opens no session." },
+        browsers: { type: "integer", minimum: 1, maximum: CAPACITY_MAX, description: "The browser sessions the run's account's runs may have open at once. Over it, the browser tool answers `rate_limited`, retryable, and opens no session." },
         browsers_per_run: { type: "integer", minimum: 1, maximum: CAPACITY_MAX, description: "The browser sessions this run alone may have open at once, as `browsers` is answered." },
       },
       description: "How much the run's account may hold at once, the operator's alone: a request a server token (AGENTRUN_TOKENS) opens outside any workspace names it; any other caller naming it is 403 `forbidden` (details.reason `operator_only`). The account is the run's workspace, else the fetch group its start named (AgentRun-Fetch-Group); a run in neither is held to `browsers_per_run` alone. Absent: no limit.",
