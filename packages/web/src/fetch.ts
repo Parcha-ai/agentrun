@@ -49,12 +49,13 @@ export type WebLog = (event: string, fields: Record<string, string>) => void;
  *  fetch's receipt (search.ts Try). */
 export type FetchTry = Try & { provider: FetchProvider };
 
-/** A read's admission, asked with the host a new read of a page would reach (hostOf) before any provider is asked:
- *  undefined admits it; words refuse it, and the read sends nothing and answers a failed page whose `refused` says them
- *  (after "refused: "). Asked only for a read that would be sent: never for a part of a page the run's pages hold (a
- *  call answered from them sends nothing), nor for anything but an absolute http(s) URL (refused unsent anyway). An
- *  admission that throws refuses the read: the host's limit is never skipped because it could not be read. */
-export type Admit = (host: string) => string | undefined | Promise<string | undefined>;
+/** A read's admission, asked with the host a new read of a page would reach (hostOf), and the URL it would read as parsed
+ *  (its href: a page's own path, which a host's robots.txt is read for), before any provider is asked: undefined admits
+ *  it; words refuse it, and the read sends nothing and answers a failed page whose `refused` says them (after
+ *  "refused: "). Asked only for a read that would be sent: never for a part of a page the run's pages hold (a call
+ *  answered from them sends nothing), nor for anything but an absolute http(s) URL (refused unsent anyway). An admission
+ *  that throws refuses the read: the host's limit is never skipped because it could not be read. */
+export type Admit = (host: string, url: string) => string | undefined | Promise<string | undefined>;
 
 /** The host a read of `url` reaches, as an admission (Admit) counts it: the hostname its URL parses to (lowercase, an
  *  internationalised name in its ASCII form, an IPv6 address in brackets), without a trailing dot, which names the same
@@ -69,13 +70,13 @@ export function hostOf(url: unknown): string | undefined {
 const ADMIT_FAILED = "web_fetch could not check its limit on new pages from this host, so it did not fetch the page; try again";
 
 /** Why `admit` refuses a read of `url` ("refused: " and its words), or undefined where it admits it, has no host to
- *  count (hostOf), or is not given. */
+ *  count (hostOf), or is not given. It is asked with the host and the URL as parsed. */
 async function refusedBy(admit: Admit | undefined, url: unknown): Promise<string | undefined> {
   const host = admit ? hostOf(url) : undefined;
   if (!admit || host === undefined) return undefined;
   let said: string | undefined;
   try {
-    said = await admit(host);
+    said = await admit(host, new URL(url as string).href);
   } catch {
     said = ADMIT_FAILED;
   }
@@ -84,11 +85,11 @@ async function refusedBy(admit: Admit | undefined, url: unknown): Promise<string
 
 /** What a read of `url` that `admit` admitted asks before its direct fetch follows a redirect (GuardOptions
  *  beforeRedirect): a target on a host the read was not admitted for (the URL's own, or an earlier redirect's) is
- *  admitted first, as the URL's host was (refusedBy), so each host is counted once a read; a redirect within a host
- *  admitted already is not asked about again. Refused, it throws the guard's kind of refusal (isRefused) in the
- *  admission's words: the fetch stops there, the target unsent, and the page says them as a read of that host refused at
- *  its start does. `refusal()` is that refusal, typed for the receipt. `before`, a beforeRedirect the read was given, is
- *  asked first. */
+ *  admitted first, as the URL's host was (refusedBy, with the target's URL), so each host is counted once a read; a
+ *  redirect within a host admitted already is not asked about again. Refused, it throws the guard's kind of refusal
+ *  (isRefused) in the admission's words: the fetch stops there, the target unsent, and the page says them as a read of
+ *  that host refused at its start does. `refusal()` is that refusal, typed for the receipt. `before`, a beforeRedirect the
+ *  read was given, is asked first. */
 function redirectsAdmitted(admit: Admit, url: unknown, before: GuardOptions["beforeRedirect"]): { ask(target: string): Promise<void>; refusal(): Failure | undefined } {
   const admitted = new Set([hostOf(url)]);
   let refused: string | undefined;

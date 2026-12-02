@@ -149,7 +149,9 @@ test("a codemode script that loops on one host through the run's web_fetch sends
   assert.match(words, /^refused: this run reached web_fetch's limit of 600 new pages a minute from public\.example, so this page was not fetched\. public\.example can be fetched again in about \d+ seconds?\./, words);
   assert.equal(held, true, "a part of a page the run holds is still read");
   const lines = (await readFile(dialled, "utf8")).split("\n").filter(Boolean);
-  assert.equal(lines.length, 600, "the host was dialled 600 times: no refused read was sent");
+  // Past the run's first 10 pages of the host its robots.txt is read once (fetch-robots.ts): the fake network has none.
+  assert.deepEqual(lines.filter((url) => url.endsWith("/robots.txt")), ["http://public.example/robots.txt"]);
+  assert.equal(lines.filter((url) => !url.endsWith("/robots.txt")).length, 600, "the host was dialled 600 times: no refused read was sent");
 });
 
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;

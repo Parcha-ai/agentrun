@@ -73,9 +73,9 @@ export type WebConfig = {
   pageGuard?: boolean;
   /** The agent calling the web tools, as far as the run knows it: told to a provider that takes it (Parallel's search). */
   client?: WebClient;
-  /** Asked with its host before a fetch reads a page the run's pages do not hold (Admit): words refuse the read, unsent,
-   *  and the fetch answers a failed page saying them; the host's own limits (a budget of new pages from one host) are
-   *  the caller's. None: every read is admitted. */
+  /** Asked with its host and URL before a fetch reads a page the run's pages do not hold (Admit): words refuse the read,
+   *  unsent, and the fetch answers a failed page saying them; the host's own limits (a budget of new pages from one host,
+   *  what its robots.txt allows) are the caller's. None: every read is admitted. */
   admit?: Admit;
 };
 /** `n`: how many results, where the search asked names none. `breakers`: the search breakers this call reads and trips
