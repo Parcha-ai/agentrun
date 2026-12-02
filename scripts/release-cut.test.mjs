@@ -245,7 +245,10 @@ test('publishing creates the checked commit on GitHub, then the tag at it, then 
   const commit = calls.find(call => call.path === 'git/commits').sent;
   assert.deepEqual(commit.parents, [repo.sha]);
   assert.equal(commit.message, cutMessage('0.1.0-beta.14', repo.sha));
-  assert.deepEqual(commit.author, { name: 'github-actions[bot]', email: '41898282+github-actions[bot]@users.noreply.github.com', date: '2026-12-02T10:00:00+00:00' });
+  // git 2.45 and later write UTC as Z in %aI, earlier ones as +00:00: either is the same date at the same offset.
+  const { date, ...who } = commit.author;
+  assert.deepEqual(who, { name: 'github-actions[bot]', email: '41898282+github-actions[bot]@users.noreply.github.com' });
+  assert.match(date, /^2026-12-02T10:00:00(Z|\+00:00)$/);
   assert.deepEqual(calls.find(call => call.path === 'git/refs').sent, { ref: 'refs/tags/v0.1.0-beta.14', sha: cut.commit });
   assert.deepEqual(calls.at(-1).sent, { ref: 'v0.1.0-beta.14', inputs: { tag: 'v0.1.0-beta.14' } });
 });
