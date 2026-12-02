@@ -1,7 +1,7 @@
 // A Mode 2 run on Modal through the server's own composition: computerForClaim with the server's spec (computerSpecOf),
 // the run's labels and its Archil folder (archilWorkspace's mountSpec), on the computer package's ModalProvider, over the
-// slice of Modal's SDK as a recorder: it keeps the tags sandboxes.create is handed, and refuses the create, so no sandbox
-// is made. Modal holds a sandbox's tags to 512 bytes: qa36's live run was refused there ("a sandbox's cumulative tags
+// slice of Modal's SDK as a recorder: it keeps the tags sandboxes.create is handed (at the run's first tool call that
+// uses the sandbox), and refuses the create, so no sandbox is made. Modal holds a sandbox's tags to 512 bytes: qa36's live run was refused there ("a sandbox's cumulative tags
 // size (533 bytes) cannot exceed 512 bytes") for an agent id of 20 characters; this one has the longest an agent may
 // have (agents-store.ts ID_PATTERN, 128) and a run id of a run's shape (a UUID).
 import assert from "node:assert/strict";
@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { recordedMount } from "../../computer/dist/index.js";
 import { unpackLabels } from "../../computer/dist/hosted/values.js";
 import { ModalProvider } from "../../computer/dist/modal.js";
+import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilWorkspace, computerForClaim } from "../dist/workspace/index.js";
 import { computerSpecOf } from "../dist/workspace/computer-deps.js";
@@ -59,17 +60,19 @@ test("a Modal sandbox with the run's Archil folder, for the longest agent id, is
   const sdk = recorder();
   const disk = new FakeArchilDisk();
   const workspace = archilWorkspace(disk, `agents/${AGENT}/runs/${RUN}/work`, { region: "aws-us-east-1", mountToken: async () => TOKEN });
-  // The recorder refuses the create, as Modal refuses one, so the claim gets no computer: what was asked is the point.
-  // The run reads serve's words; the recorder's are on the runner log line.
+  // The recorder refuses the create, as Modal refuses one, so the run's first tool call gets no computer: what was asked
+  // is the point. The run reads serve's words; the recorder's are on the runner log line.
   const lines = [];
+  // Open: under none Modal takes no Archil mount, since nothing holds the sandbox to Archil alone (archilNetwork).
+  const answer = await computerForClaim({ runId: RUN, epoch: 1, network: "open", computer: { kind: "sandbox", provider: "modal" } }, store, {
+    mode: 2, kinds: KINDS, sealKey,
+    providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
+    spec: computerSpecOf({}),
+    workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
+  });
+  assert.equal(sdk.created.length, 0, "the claim asked for no sandbox: it starts at the run's first tool call that uses it");
   await assert.rejects(
-    // Open: under none Modal takes no Archil mount, since nothing holds the sandbox to Archil alone (archilNetwork).
-    computerForClaim({ runId: RUN, epoch: 1, network: "open", computer: { kind: "sandbox", provider: "modal" } }, store, {
-      mode: 2, kinds: KINDS, sealKey,
-      providers: { modal: async ({ app }) => new ModalProvider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
-      spec: computerSpecOf({}),
-      workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line),
-    }),
+    bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make()),
     (error) => error.message === "Modal could not start a sandbox computer: Modal answered with an error. The server log has the details.",
   );
   assert.equal(lines.filter((line) => /refused by the test's recorder/.test(line)).length, 1, "the recorder's words on one runner log line");

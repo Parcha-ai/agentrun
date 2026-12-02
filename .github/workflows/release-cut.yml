@@ -31,7 +31,7 @@ jobs:
   cut:
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
-    # 15 minutes for the cut, and up to 40 for a release still unfinished (scripts/release-cut.mjs --wait-for-release).
+    # 15 minutes for the cut, and up to 40 for a release that has not started its uploads (scripts/release-cut.mjs --wait-for-release).
     timeout-minutes: 60
     permissions:
       # The commit and the tag (Git Data API), and the release run.
@@ -62,11 +62,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.proven.outputs.sha }}
         run: node scripts/release-cut.mjs --sha "$SHA" >> "$GITHUB_OUTPUT"
-      # Every release run shares one concurrency group, where GitHub keeps one run pending: a release dispatched while another is
-      # pending cancels that one, and its tag would name a version npm never gets (beta.86, beta.88). So nothing is created on GitHub
-      # until no release run is unfinished; a newer push's cut run waits behind this one, and replaces it only while it has not
-      # started. It runs before the checkout moves to the tag, so a dispatch of an older main commit still runs main's script.
-      - name: Wait until no release is unfinished
+      # Each upload job of release.yml (publish, pypi, box) has its own concurrency group, where GitHub keeps one job pending: a newer
+      # one cancels it, and a tag would name a version npm never gets (beta.86, beta.88, when the whole run was the group). So nothing
+      # is created on GitHub until every release run has started its uploads; this release's gate and verify job then run beside the
+      # uploads before it. A newer push's cut run waits behind this one, and replaces it only while it has not started. It runs before
+      # the checkout moves to the tag, so a dispatch of an older main commit still runs main's script.
+      - name: Wait until every release has started its uploads
         if: steps.cut.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}

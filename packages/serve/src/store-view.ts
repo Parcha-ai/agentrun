@@ -69,7 +69,7 @@ import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
 import { wireName } from "./catalog.js";
 import { mcpToolName } from "./tool-names.js";
-import { nameMapOf, pinnedEffect, settingsKeyOf, shellToolOf } from "./tool-gate.js";
+import { heldAs, nameMapOf, pinnedEffect, settingsKeyOf, shellToolOf } from "./tool-gate.js";
 import { quotaCovers, quotaKeysOf, quotasView } from "./tool-quotas.js";
 import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
@@ -1027,9 +1027,12 @@ async function toolQuotasRead(store: Store, runId: string, launch: RunLaunch, re
   for (const name of Object.keys(revision?.monidPin ?? {})) catalog.set(wireName(name), name);
   const harness = launch.harness ?? harnessOfBody((revision?.body ?? {}) as { harness?: string });
   const names = nameMapOf(harness, builtinHarness(harness)?.facts);
-  const covered = (i: number) => (recorded: string): boolean => {
+  // A call's settings keys as its gate asks it (RunGate.askedAs): a script's computer op by the tool its arguments hold it
+  // to (heldAs: bash for its shell, write or read for its files), any other by its own name's key.
+  const covered = (i: number) => (recorded: string, args: unknown): boolean => {
     const name = catalog.get(recorded) ?? recorded;
-    return quotaCovers(quotas[i]!, quotaKeysOf([name, shellToolOf(name) ?? settingsKeyOf(harness, name, names) ?? name]), pin ? pinnedEffect(pin, name) : undefined);
+    const asked = heldAs(name, args)?.tool ?? name;
+    return quotaCovers(quotas[i]!, quotaKeysOf([name, shellToolOf(asked) ?? settingsKeyOf(harness, asked, names) ?? asked]), pin ? pinnedEffect(pin, name) : undefined);
   };
   return quotasView(quotas, quotas.map((_, i) => {
     const calls = toolCalls(entries, covered(i));

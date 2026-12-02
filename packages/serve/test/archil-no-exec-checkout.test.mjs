@@ -1,7 +1,7 @@
 // A run's checkout (runner/pr-checkout.ts: `checkout: pull_request` and `checkout: repository`) on a Mode 2 server whose
 // Archil region has no serverless exec (gcp-us-central1, where every exec answers "Exec is not enabled"). The checkout
 // is the server's own git fetch, one command over the run's folder. Where the region has exec, that command is Archil's
-// exec over the disk, before the run's computer exists, as before. Where it has none, the disk runs no command, so the
+// exec over the disk at the claim, before the run's computer exists (a sandbox starts at its first tool call). Where it has none, the disk runs no command, so the
 // checkout waits for the run's computer, and runs in it, through its own exec, once it has mounted the run's folder:
 // the same script, the token on its stdin (process.write), never on its argv or in the environment it starts with. A run
 // with no computer that mounts the folder there gets no checkout, and is told why up front, the timeline naming a sandbox
@@ -21,6 +21,7 @@ import { KEY, mode2Run } from "./fixtures/mode2-mounted-run.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
+const { bookedIn } = await import("../dist/paid-calls.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { checkoutWhereNoExec, prCheckout, CHECKOUT_DIR } = await import("../dist/runner/pr-checkout.js");
@@ -146,14 +147,20 @@ for (const [name, harness, build] of [["pi's spec", undefined, adapterRunSpecFro
     }
   });
 
-  test(`${name}, Mode 2 on ${AWS} (a region with exec), a sandbox that mounts the run's folder: unchanged, the checkout is one exec on the disk, before the computer's mount, and nothing of it runs in the computer`, { timeout: 120_000 }, async (t) => {
+  test(`${name}, Mode 2 on ${AWS} (a region with exec), a sandbox that mounts the run's folder: the checkout is one exec on the disk at the claim, before the computer's mount (at the run's first tool call that uses it), and nothing of it runs in the computer`, { timeout: 120_000 }, async (t) => {
     const gh = join(await scratch(t), "gh");
     const { at, launch, note } = KINDS.pull_request(pullRepo(gh, "acme/widgets"));
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness, disk, region: AWS, processes: true, body: { checkout: "pull_request" }, launch, deps: { githubWeb: `file://${gh}` } });
+    let answer;
+    const claimed = run.deps.computerForClaim;
+    run.deps.computerForClaim = async (...args) => (answer = await claimed(...args));
     const { spec } = await run.claimNext(build);
     const fetches = disk.calls.map((call, index) => ({ call, index })).filter(({ call }) => call.op === "exec" && CHECKOUT_SCRIPT.test(call.command));
     assert.equal(fetches.length, 1, JSON.stringify(execsOf(disk).map((call) => call.command.slice(0, 80))));
+    assert.deepEqual(run.mounts, [], "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    assert.equal(run.mounts.length, 1, "the first tool call's sandbox mounts the run's folder");
     assert.ok(fetches[0].index < run.mounts[0].at, "before the computer's mount took the disk's write delegation");
     assert.deepEqual(checkoutStarts(run.computer), [], "nothing of the checkout ran in the computer");
     assert.equal(disk.files.get(`${KEY}/${CHECKOUT_DIR}/README.md`)?.toString("utf8"), "the head's readme 1\n", "the checkout is in the run's folder on the disk");

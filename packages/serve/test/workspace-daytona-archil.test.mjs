@@ -5,7 +5,8 @@
 // then it takes the same Archil path, its provider built with archilEgress. Each provider built by the computer
 // package's providerFor(<id>, ...) from the server's keys by name (computerProviderMakers); the run's folder asked for as
 // an Archil mount with the per-run minted token; the box's spec carrying no vendor key and no database or Redis
-// credential; the kinded sandbox RunComputer, its groups from its hello; release removing the token. Every boundary is a
+// credential; the kinded sandbox RunComputer, its groups from its hello, made at the run's first tool call that uses it (the
+// claim makes none); release removing the token. Every boundary is a
 // fake: providerFor is a stand-in, the Archil control API a loopback fake, the disk a fake; no Daytona, Modal, E2B or
 // Archil call leaves this machine.
 import assert from "node:assert/strict";
@@ -15,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { PROVIDERS, providerFor, SETTING_KINDS, servingRefusals } from "@parcha/agentrun-computer";
+import { bookedIn } from "../dist/paid-calls.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { archilClaim, archilWorkspace, computerForClaim, computerProviderMakers } from "../dist/workspace/index.js";
 import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
@@ -106,12 +108,18 @@ async function archilSandbox(t, provider = "modal", { existing = [], saved = PRO
   });
   // The run's row as the claim's own (epoch 3, its runner), which fences the claim's writes of the run's folder.
   const claimStore = { agents: store.agents, sealedKeys: store.sealedKeys, computerLedger: store.computerLedger, settings: store.settings, runs: { get: async () => ({ epoch: 3, runner: "runner-3" }) } };
-  const run = () => computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider } }, claimStore, {
-    mode: 2, kinds: REAL_KINDS, sealKey, providers, ...(settings ? { settings } : {}),
-    // Open: under none Agent37, E2B and Modal take the run's folder synced, not mounted from Archil.
-    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "open" }),
-    workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
-  });
+  // The claim makes no sandbox: it starts at the run's first tool call that uses it, made here as that call makes it.
+  const run = async () => {
+    const answer = await computerForClaim({ runId: "run-1", epoch: 3, computer: { kind: "sandbox", provider } }, claimStore, {
+      mode: 2, kinds: REAL_KINDS, sealKey, providers, ...(settings ? { settings } : {}),
+      // Open: under none Agent37, E2B and Modal take the run's folder synced, not mounted from Archil.
+      spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "open" }),
+      workspace, check: { readBackOf, epoch: 3 }, revokeMount: () => claim.revoke(),
+    });
+    assert.deepEqual(record.created, [], "the claim made no sandbox");
+    await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    return answer;
+  };
   return { run, record, control, controller };
 }
 

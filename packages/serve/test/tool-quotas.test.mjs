@@ -4,19 +4,30 @@
 // person, whatever its setting or the agent's approvals say, the card saying the quota's reason. A failed call frees its
 // slot, a call run again is not counted twice, two calls at once for one last slot never both run, and a `writes` quota
 // passes over a tool the run's pin marks read-only. The run read serves each quota with `used`. A workflow's node can
-// neither count nor wait, so its call of a covered tool is refused. pi on the faux model against the fake MCP server;
-// the gate alone through adapterRunGate on a real store. No key, no network.
+// neither count nor wait, so its call of a covered tool is refused. A script's computer op is counted by the tool its
+// arguments hold it to, on the gate and in the run read alike. A call nested in a learned workflow that runs on the
+// approved card over it keeps its slot, and a workflow served first has its calls on the run's record, counted there.
+// pi on the faux model against the fake MCP server, in the server's process and in a run process of its own
+// (childRuns); the gate alone through adapterRunGate on a real store. No key, no network.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { putLearning } from "./learn-support.mjs";
+import { promoteChecked } from "./learned-workflow-seed-support.mjs";
 import { agent, call, clientOwnerSession, follow, serve, whenFree, withEnv } from "./support.mjs";
 import { stores } from "./runner-support.mjs";
+import { storeOn, T0 } from "./store-helpers.mjs";
 
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
+const { KINDS, toolCalls } = await import("../dist/runner/journal-kinds.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+const { LEARNED_WORKFLOW_TOOL } = await import("../dist/learned-workflow.js");
 const { noApproverText } = await import("../dist/tool-gate.js");
 const { deniedText } = await import("../dist/refusal-words.js");
 // Undefined before toolquotas/1: each test that reads one fails on what it finds missing.
@@ -33,16 +44,18 @@ const note = (text) => ["mcp__fake__note", { text }];
 const add = (a, b) => ["mcp__fake__add", { a, b }];
 
 /** A server on the faux calls model with the fake MCP server saved as `fake` and every one of its tools allowed: `add`
- *  read-only, `note` a write, `flaky` a write whose first call fails. `accounts`: whether a person can approve. */
-async function served(t, { accounts }) {
+ *  read-only, `note` a write, `flaky` a write whose first call fails, `slow_note` a write that answers after 1.5 s.
+ *  `accounts`: whether a person can approve. `childRuns`: each run in a process of its own (support.mjs serve). */
+async function served(t, { accounts, childRuns }) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
-  const server = await serve(t, { faux: FAUX_CALLS, accounts, openSetup: accounts });
+  const server = await serve(t, { faux: FAUX_CALLS, accounts, openSetup: accounts, ...(childRuns ? { childRuns } : {}) });
   const fake = await startFakeMcp({ token: TOKEN });
   t.after(() => fake.close());
   const text = { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false };
   fake.tools.note = { description: "Write a note.", input: text, annotations: { readOnlyHint: false, destructiveHint: false }, run: ({ text: said }) => ({ content: [{ type: "text", text: `noted ${said}` }] }) };
   let flakes = 0;
   fake.tools.flaky = { description: "Write a note; the first call fails.", input: text, annotations: { readOnlyHint: false }, run: ({ text: said }) => (++flakes === 1 ? { content: [{ type: "text", text: "flaky failed" }], isError: true } : { content: [{ type: "text", text: `flaky ${said}` }] }) };
+  fake.tools.slow_note = { description: "Write a note after a wait.", input: text, annotations: { readOnlyHint: false, destructiveHint: false }, run: async ({ text: said }) => (await new Promise((resolve) => setTimeout(resolve, 1_500)), { content: [{ type: "text", text: `noted ${said}` }] }) };
   const saved = await server.api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "bearer", token: TOKEN } });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
   assert.equal((await server.api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" } })).status, 200);
@@ -207,13 +220,13 @@ test("validation: tool_quotas is a list of at most 16 quotas, each naming 1 to 6
 
 /** The gate as a claim builds it (adapterRunGate), over a real store whose server settings are `settings`, keeping
  *  `toolQuotas`. */
-async function gateOf(t, settings, toolQuotas, { approvers = true } = {}) {
+async function gateOf(t, settings, toolQuotas, { approvers = true, shell } = {}) {
   const opened = await stores({ runners: 1 });
   await opened.server.settings.put("tool-settings", settings);
   if (!approvers) await opened.server.settings.put("approvers", { approvers: false });
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "tool-quotas-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  return adapterRunGate(opened.runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask" } }, root, undefined, { facts: undefined, quotas: toolQuotas });
+  return adapterRunGate(opened.runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask" } }, root, shell, { facts: undefined, quotas: toolQuotas });
 }
 /** A journal read (SpecGate's `ran`) that shows `ran` run to a good end and `ended` ended. */
 const journal = ({ ran = [], ended = [] } = {}) => async () => ({ ran: new Set(ran), unnamed: 0, ended: new Set([...ran, ...ended]), args: new Map() });
@@ -305,3 +318,115 @@ test("a workflow run's call node of a tool a quota covers is refused at the call
   assert.ok(text.includes(words), `the node fails in the quota's words: ${words}`);
   assert.equal(requests, 0, "nothing sent");
 });
+
+// A script's computer op (computer_op) is held to the tool its op runs as (tool-gate.ts heldAs): shell.run to bash, a
+// file's write to write. The gate counts it there when it lets it through, so the journal's record of it must be read
+// with its arguments: by its name alone it is no call of bash's, and one that ran would never be counted, nor one that
+// failed free its slot. Each record keeps a call's arguments its own way: a CLI's on its start, pi's on its model's call.
+const SHELL = { op: "shell.run", args: { command: "id" } };
+const WRITE = { op: "files.write", args: { path: "notes.txt", content: "x" } };
+const READ = { op: "files.read", args: { path: "notes.txt" } };
+const RECORDS = {
+  cli: (callId, args, failed = false) => [
+    { kind: KINDS.callStart, data: { callId, tool: "computer_op", input: args, at: T0 } },
+    { kind: KINDS.callEnd, data: { callId, status: failed ? "failed" : "done", output: failed ? "it failed" : "ok", at: T0 } },
+  ],
+  pi: (callId, args, failed = false) => [
+    { kind: "pi.assistant", model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: callId, name: "computer_op", arguments: args }], usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } }, timestamp: T0 }] },
+    { kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: callId, toolName: "computer_op", content: [{ type: "text", text: failed ? "it failed" : "ok" }], isError: failed, timestamp: T0 }] },
+  ],
+};
+/** A journal read over `entries`, as the loop reads its journal (adapter-loop.ts ranOf). */
+const readOf = (entries) => async (tool) => toolCalls(entries, tool);
+const op = (callId, args) => ({ callId, tool: "computer_op", args });
+
+for (const [record, ran] of Object.entries(RECORDS)) {
+  test(`the gate, on ${record}'s record: a script's shell op that ran takes bash's slot, and one that failed frees it`, async (t) => {
+    const quota = { tools: ["bash"], most: 1 };
+    const spent = await gateOf(t, {}, [quota], { shell: "none" });
+    assert.match(refusal(await spent(op("c2", SHELL), { ran: readOf(ran("c1", SHELL)) })) ?? "", /past this run's tool quota of at most 1 call of bash: 1 has run/);
+    const freed = await gateOf(t, {}, [quota], { shell: "none" });
+    assert.equal(await freed(op("c2", SHELL), { ran: readOf(ran("c1", SHELL, true)) }), "allow", "the failed op left the slot free");
+    // c2, let through and held, failed too: its result on the record frees its slot for c3.
+    assert.equal(await freed(op("c3", SHELL), { ran: readOf([...ran("c1", SHELL, true), ...ran("c2", SHELL, true)]) }), "allow", "c2's slot freed by its failed result");
+  });
+}
+
+test("the run read's used counts a script's computer ops by the tool each is held to, on a CLI's record and on pi's: a read is no write", async (t) => {
+  const { store } = await storeOn(t);
+  const toolQuotas = [{ tools: ["bash"], most: 5 }, { tools: ["write"], most: 5 }];
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "hi" }, title: "Ops", place: { mode: "runner" }, tool_quotas: toolQuotas } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const records = [...RECORDS.cli("c1", SHELL), ...RECORDS.cli("c2", WRITE), ...RECORDS.cli("c3", READ), ...RECORDS.pi("p1", SHELL), ...RECORDS.pi("p2", WRITE, true)];
+  const values = [];
+  for (const one of records) values.push({ id: await journal.mintId(), conversationId: 1, ...one });
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, ...values.map((value) => ({ type: "entry", value }))], BACKGROUND_CONTEXT);
+  const view = await viewOverStore(store, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
+  assert.deepEqual(view.tool_quotas.map(({ tools, used }) => [tools[0], used]), [["bash", 2], ["write", 1]], "two shell ops ran; one write ran and one failed; the read is neither");
+});
+
+/** A learned workflow of one map node: a call of `tool` for each of the input's `items`, both at once. */
+const bothAtOnce = (tool) => ({
+  v: 2, name: "both-at-once",
+  schemas: { In: { type: "object", properties: { items: { type: "array", items: { type: "string" } } }, required: ["items"] }, Any: {} },
+  input: { schemaId: "In" }, output: { schemaId: "Any", path: "notes" },
+  root: { node: "map", label: "each", itemsPath: "items", as: "notes", maxConcurrency: 2, body: { node: "call", label: "note", via: "tool", tool, args: { text: "{item}" }, out: "Any", as: "note", deadline_s: 60 } },
+});
+/** One call node on the fake server's `add`, its sum the output: fits an input with numbers `a` and `b`. */
+const ADD_FLOW = {
+  v: 2, name: "add-two",
+  schemas: { In: { type: "object", properties: { a: { type: "number" }, b: { type: "number" } }, required: ["a", "b"] }, Out: { type: "number" } },
+  input: { schemaId: "In" }, output: { schemaId: "Out", path: "result" },
+  root: { node: "call", label: "mcp", via: "tool", tool: "mcp:fake/add", args: { a: "{a}", b: "{b}" }, out: "Out", as: "result", deadline_s: 60 },
+};
+/** Agent `id`, learning, granted `tools`, with `flows` learned and promoted. */
+async function learner(server, id, tools, flows) {
+  const made = await whenFree(() => server.api("POST", "/agents", agent(id, { harness: "pi", learning: true, tools })));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  await putLearning(server.store, id, Object.fromEntries(flows.flatMap((flow) => [[`workflows/${flow.name}/workflow.json`, JSON.stringify(flow)], [`workflows/${flow.name}/README.md`, `---\nname: ${flow.name}\ndescription: Runs ${flow.name}\n---\n`]])));
+  await promoteChecked(server.store, id, flows.map((workflow) => ({ name: workflow.name, workflow })));
+}
+
+for (const [where, childRuns] of [["in the server's process", undefined], ["in a run process of its own", {}]]) {
+  test(`${where}: calls nested in a learned workflow that run on its approved card keep their slots: two at once for one last slot never both run`, { timeout: 180_000 }, async (t) => {
+    const { server, api, fake } = await served(t, { accounts: true, childRuns });
+    // The tool asks, so the learned_workflow call's card names it and the person's allow of that card runs each nested call.
+    assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" }, "mcp:fake/slow_note": { permission: "ask" }, [LEARNED_WORKFLOW_TOOL]: { permission: "allow" } })).status, 200);
+    await learner(server, "both", ["mcp:fake/slow_note"], [bothAtOnce("mcp:fake/slow_note")]);
+    const quota = { tools: ["mcp:fake/slow_note"], most: 1 };
+    const run = await whenFree(() => api("POST", "/agents/both/runs", { input: { content: listed([[LEARNED_WORKFLOW_TOOL, { name: "both-at-once", input: { items: ["left", "right"] } }]]) }, tool_quotas: [quota] }));
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const { view } = await settled(api, run.body.run_id);
+    assert.equal(view.status, "input_required", `the learned_workflow call asks once, on its card: ${JSON.stringify(view.error)}`);
+    assert.equal(view.pending?.tool, LEARNED_WORKFLOW_TOOL, JSON.stringify(view.pending));
+    const { cookie, origin } = await clientOwnerSession(server);
+    const answered = await call(server.port, { method: "POST", path: `/v2/runs/${run.body.run_id}/approvals/${encodeURIComponent(view.pending.id)}`, headers: { ...json, cookie, origin }, body: { decision: "allow" } });
+    assert.equal(answered.status, 204, JSON.stringify(answered.json));
+    await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 90_000 });
+    const done = (await api("GET", `/runs/${run.body.run_id}`)).body;
+    // One item's call took the last slot; the other was refused at the gate, which fails the workflow and may cut the
+    // first before it is sent. Never both sent.
+    assert.match(done.result?.final_answer ?? "", /past this run's tool quota of at most 1 call of mcp:fake\/slow_note: 1 has run/, JSON.stringify(done.result));
+    assert.ok(sent(fake, "slow_note") <= 1, `never both sent: ${sent(fake, "slow_note")}`);
+    assert.ok((done.tool_quotas?.[0]?.used ?? 0) <= 1, JSON.stringify(done.tool_quotas));
+  });
+
+  test(`${where}: a learned workflow served first has its MCP calls on the run's record: the run read counts them`, { timeout: 150_000 }, async (t) => {
+    const { server, api, fake } = await served(t, { accounts: false, childRuns });
+    await learner(server, "adder", ["mcp:fake/add"], [ADD_FLOW]);
+    const quota = { tools: ["mcp:fake/add"], most: 3 };
+    const run = await whenFree(() => api("POST", "/agents/adder/runs", { input: { content: "Add two and three", a: 2, b: 3 }, tool_quotas: [quota] }));
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 90_000 });
+    // A served run its id draws for an audit has a shadow, started at its end: followed to its end when there is one.
+    const { shadowRunId } = await import("../dist/learn/audit.js");
+    if ((await api("GET", `/runs/${shadowRunId(run.body.run_id)}`)).status === 200) await follow(api, shadowRunId(run.body.run_id), ["completed", "failed"], { deadlineMs: 90_000 });
+    const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
+    assert.equal(view.status, "completed", JSON.stringify(view.error));
+    assert.equal(String(view.result?.final_answer).trim(), "5", "the workflow answered alone");
+    assert.equal(sent(fake, "add"), 1);
+    assert.equal(view.tool_quotas?.[0]?.used, 1, `the served call is counted: ${JSON.stringify(view.tool_quotas)}`);
+  });
+}
