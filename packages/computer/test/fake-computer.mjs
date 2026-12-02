@@ -224,7 +224,10 @@ function fakeDaemon(hello, computer) {
  *   list report no mount), "token-in-read-back" (attach reports the token), "token-in-label" (the computer carries the
  *   token as a label), "check-ignores" (check() takes any mount kind, declared or not), "host-refuses" (check()
  *   refuses even a kind the provider declares, as a Docker host that remaps user ids refuses a bind), "no-region"
- *   (an Archil mount reads back without its region).
+ *   (an Archil mount reads back without its region), "archil-unheld" (check() takes an Archil mount under a network
+ *   archilNetwork leaves out).
+ * - `archilNetwork`: capabilities().archilNetwork, left out unless given: check() refuses an Archil mount under any
+ *   other network, in words.
  * - `listIgnoresLabels`: list() gives every computer, whatever labels it was asked for.
  * - `failRelease`: labels; a release of a computer that carries all of them fails ("refused", in words) and leaves it.
  * - `vendorAgentPorts`: capabilities().vendorAgentPorts, left out unless given. `probeInterfaces`: the interfaces
@@ -281,6 +284,7 @@ export function fakeComputers({
 	stopDeletes = false,
 	filesPage = 100,
 	mount,
+	archilNetwork,
 	disks = {},
 	brokenMount,
 	listIgnoresLabels = false,
@@ -345,6 +349,7 @@ export function fakeComputers({
 			release,
 			...(user ? { user } : {}),
 			...(mount ? { mount } : {}),
+			...(archilNetwork ? { archilNetwork } : {}),
 			...(vendorAgentPorts ? { vendorAgentPorts } : {}),
 			...(persistence ? { persistence } : {}),
 			...(gpu ? { gpu } : {}),
@@ -355,6 +360,8 @@ export function fakeComputers({
 				refusals.push({ field: "mount", message: `this provider takes no mount of kind ${spec.mount.kind}` });
 			} else if (spec.mount !== undefined && brokenMount === "host-refuses") {
 				refusals.push({ field: "mount", message: "this host cannot bind the run folder" });
+			} else if (spec.mount?.kind === "archil" && archilNetwork !== undefined && typeof spec.network === "string" && !archilNetwork.includes(spec.network) && brokenMount !== "archil-unheld") {
+				refusals.push({ field: "mount", message: `this provider takes an Archil mount under network ${archilNetwork.join(" or ")} alone` });
 			}
 			if (spec.owner !== undefined && !persistence) refusals.push({ field: "owner", message: "this fake keeps no computer for an agent" });
 			else if (spec.owner !== undefined && spec.lifetimeMs !== undefined) refusals.push({ field: "lifetimeMs", message: "an agent's computer has no run deadline" });

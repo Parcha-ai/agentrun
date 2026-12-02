@@ -192,12 +192,12 @@ test("create posts the workspace, the name, a plan, the lifetime as whole second
 test("create holds a sandbox whose tools have no network to the server's hosts (Render's allow-list); open, a list, a relay or plain http stay allow-all", async () => {
 	const render = fakeRender();
 	const { host } = provider(render);
-	await host.create({ ...REQUEST, dialOnly: { domains: ["agentrun.example.com"] } }, CTX);
+	await host.create({ ...REQUEST, egressOnly: { domains: ["agentrun.example.com"] } }, CTX);
 	const [post] = render.calls.filter(({ method, url }) => method === "POST" && url.pathname === "/v1/sandboxes");
 	assert.deepEqual(post.body.networkPolicy, { type: "allow-list", rules: [{ domain: "agentrun.example.com" }] });
-	assert.deepEqual(renderNetworkPolicy({ dialOnly: { domains: ["a.example.com", "b.example.com"] } }), { type: "allow-list", rules: [{ domain: "a.example.com" }, { domain: "b.example.com" }] });
-	for (const dialOnly of [undefined, { cidrs: ["192.0.2.40/32"] }, { unlisted: "AGENTRUN_DAEMON_URL is not https or wss on port 443" }]) {
-		assert.deepEqual(renderNetworkPolicy(dialOnly === undefined ? {} : { dialOnly }), { type: "allow-all" }, JSON.stringify(dialOnly));
+	assert.deepEqual(renderNetworkPolicy({ egressOnly: { domains: ["a.example.com", "b.example.com"] } }), { type: "allow-list", rules: [{ domain: "a.example.com" }, { domain: "b.example.com" }] });
+	for (const egressOnly of [undefined, { cidrs: ["192.0.2.40/32"] }, { unlisted: "AGENTRUN_DAEMON_URL is not https or wss on port 443" }]) {
+		assert.deepEqual(renderNetworkPolicy(egressOnly === undefined ? {} : { egressOnly }), { type: "allow-all" }, JSON.stringify(egressOnly));
 	}
 });
 

@@ -192,14 +192,15 @@ export interface MachineRequest {
 	 */
 	egress: boolean;
 	/**
-	 * A dial machine (boot) whose tools have no network and that holds no Archil root, so egress is true for its dial
-	 * alone: where it reaches out to fetch its daemon and dial the server (./hosted/network.ts dialReachOf). `domains`,
-	 * the host names of its https URLs; `cidrs`, the relay it dials through, as a /32. A vendor with a native allowlist
-	 * holds the machine to it, so the machine's own network is as closed as its tools' are, never open for the dial alone.
-	 * `unlisted` instead says why no vendor list holds them (plain http, an IP address, a port but 443): the machine
-	 * stays open for its dial. Absent: no such machine.
+	 * A machine whose tools have no network, so egress is true for its root alone: where that root reaches out. A dial
+	 * machine (boot) fetches its daemon and dials the server (./hosted/network.ts dialReachOf); an Archil computer's root
+	 * reaches Archil through the operator's Archil relay (HostedOptions.archilEgress). `domains`, the host names of its
+	 * https URLs; `cidrs`, the relays, each a /32. A vendor with a native list (facts.egressLists) holds the machine to
+	 * it, so the machine's own network is as closed as its tools' are, never open for its root alone. `unlisted` instead
+	 * says why no vendor list holds a dial's targets (plain http, an IP address, a port but 443): the machine stays open
+	 * for its dial. An Archil computer is never unlisted: check() refuses one no list holds. Absent: no such machine.
 	 */
-	dialOnly?: DialReach;
+	egressOnly?: EgressReach;
 	/** facts.daemon "pid1" alone: the machine's main process (the entrypoint that waits for the daemon, then becomes init). */
 	command?: readonly string[];
 	/** A GPU computer's GPUs; the adapter records them in a label too, so no vendor reads them back. */
@@ -217,9 +218,9 @@ export interface MachineRequest {
 	boot?: { env: Record<string, string> };
 }
 
-/** Where a dial machine whose tools have no network reaches out (MachineRequest.dialOnly): host names, a relay's /32, or
+/** Where a machine whose tools have no network reaches out (MachineRequest.egressOnly): host names, relays' /32s, or
  *  neither and why. */
-export type DialReach = { readonly domains: readonly string[] } | { readonly cidrs: readonly string[] } | { readonly unlisted: string };
+export type EgressReach = { readonly domains: readonly string[] } | { readonly cidrs: readonly string[] } | { readonly unlisted: string };
 
 /**
  * One machine as the vendor reads it back. The adapter holds the rest itself: what create asked is in the labels, what
@@ -322,4 +323,10 @@ export interface HostFacts {
 	 * exec.
 	 */
 	connect?: "dial";
+	/**
+	 * The lists the vendor's own network holds a machine to (MachineRequest.egressOnly): domains, host names; cidrs, IPv4
+	 * blocks. Absent: neither, and a machine with egress is open (Agent37's, E2B's), which an Archil computer whose tools
+	 * have no network may not be (HostedProvider.check refuses it).
+	 */
+	egressLists?: ReadonlyArray<"domains" | "cidrs">;
 }

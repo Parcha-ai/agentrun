@@ -306,6 +306,8 @@ class DaytonaHost implements MachineHost {
 			// kernel.apparmor_restrict_unprivileged_userns=1, measured 11-19).
 			windowManager: true,
 			...(options.connect === "dial" ? { connect: options.connect } : {}),
+			// domainAllowList and networkAllowList (daytonaNetwork).
+			egressLists: ["domains", "cidrs"],
 		};
 		if (options.connect === "exec") {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
@@ -766,12 +768,13 @@ interface Command {
 /**
  * A sandbox's network fields at create (https://www.daytona.io/docs/en/network-limits.md, which takes at most one of
  * them): block-all with no egress; with egress, none of them (open, which init's proxy holds its tools to), except for a
- * dial machine whose tools have no network (MachineRequest.dialOnly), which Daytona holds to the server alone: the hosts
- * of its https URLs as domainAllowList, or its relay as networkAllowList, each a comma list. One whose targets no list
- * holds stays open for its dial. Daytona's Tiers 1 and 2 keep their own list whatever a sandbox asks.
+ * machine whose tools have no network (MachineRequest.egressOnly), which Daytona holds to where its root reaches alone:
+ * the hosts of its https URLs as domainAllowList, or its relays (the dial's, the Archil egress's) as networkAllowList,
+ * each a comma list. A dial whose targets no list holds stays open for it. Daytona's Tiers 1 and 2 keep their own list
+ * whatever a sandbox asks.
  */
-export function daytonaNetwork(req: Pick<MachineRequest, "egress" | "dialOnly">): { networkBlockAll: boolean } | { domainAllowList: string } | { networkAllowList: string } {
-	const reach = req.dialOnly;
+export function daytonaNetwork(req: Pick<MachineRequest, "egress" | "egressOnly">): { networkBlockAll: boolean } | { domainAllowList: string } | { networkAllowList: string } {
+	const reach = req.egressOnly;
 	if (req.egress && reach !== undefined && "domains" in reach) return { domainAllowList: reach.domains.join(",") };
 	if (req.egress && reach !== undefined && "cidrs" in reach) return { networkAllowList: reach.cidrs.join(",") };
 	return { networkBlockAll: !req.egress };

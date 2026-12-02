@@ -260,7 +260,7 @@ test("with no Archil egress (hosted Daytona), an Archil mount is refused up fron
 	assert.equal(rec.requests.length, 0, "no request: no sandbox is made to time out");
 });
 
-test("with an Archil egress, check() takes an Archil mount and create() asks Daytona for a sandbox with egress for the mount's root steps; a GPU computer still takes none, in its own words", async () => {
+test("with an Archil egress, check() takes an Archil mount and create() asks Daytona for a sandbox whose network reaches the relay alone under none, for the mount's root steps; a GPU computer still takes none, in its own words", async () => {
 	const rec = refusedCreate();
 	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: rec.fetch, timeouts: TIMEOUTS, archilEgress: EGRESS });
 	assert.deepEqual(provider.check(ARCHIL_SPEC), [], "the mount is taken");
@@ -269,7 +269,9 @@ test("with an Archil egress, check() takes an Archil mount and create() asks Day
 	assert.ok(!gpu[0].includes(NO_ARCHIL), "a GPU computer is refused by its GPU's words, not hosted Daytona's");
 	const made = await provider.create(ARCHIL_SPEC, { requestId: "r-archil-egress" });
 	assert.equal(made.ok, false, "the fake refuses the create (400)");
-	assert.equal(posted(rec).networkBlockAll, false, "the sandbox may reach the relay: the mount's root steps need it");
+	// Before, networkBlockAll false: the whole internet, for root steps that reach the relay alone.
+	assert.equal(posted(rec).networkAllowList, "192.0.2.40/32", "the sandbox reaches the relay alone: the mount's root steps need it");
+	assert.equal("networkBlockAll" in posted(rec), false, "one network field, as Daytona takes");
 	for (const text of [made.error.message, JSON.stringify(rec.requests.map((r) => r.body ?? null))]) {
 		assert.ok(!text.includes(ARCHIL_SPEC.mount.token), "no token in the error or in what Daytona is sent");
 		assert.ok(!text.includes(KEY), "no key in the error or in a request's body");
@@ -968,8 +970,8 @@ test("connect dial under none: Daytona holds the sandbox to the server's hosts (
 	assert.equal("domainAllowList" in open, false);
 	assert.deepEqual(daytonaNetwork({ egress: false }), { networkBlockAll: true });
 	assert.deepEqual(daytonaNetwork({ egress: true }), { networkBlockAll: false });
-	assert.deepEqual(daytonaNetwork({ egress: true, dialOnly: { domains: ["a.example.com", "b.example.com"] } }), { domainAllowList: "a.example.com,b.example.com" });
-	assert.deepEqual(daytonaNetwork({ egress: true, dialOnly: { unlisted: "its boot env names no URL" } }), { networkBlockAll: false });
+	assert.deepEqual(daytonaNetwork({ egress: true, egressOnly: { domains: ["a.example.com", "b.example.com"] } }), { domainAllowList: "a.example.com,b.example.com" });
+	assert.deepEqual(daytonaNetwork({ egress: true, egressOnly: { unlisted: "its boot env names no URL" } }), { networkBlockAll: false });
 });
 
 test("connect dial with DAYTONA_ATTACH_EGRESS's attachEgress: the boot env carries the relay as AGENTRUN_ATTACH_EGRESS, the public addresses unchanged; a desktop's too; exec sends no env still", async () => {

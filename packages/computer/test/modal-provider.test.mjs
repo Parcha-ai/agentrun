@@ -135,6 +135,8 @@ test("capabilities: a linux VM whose lifetime Modal enforces up to 24 hours, ini
 		user: ["uid"],
 		release: ["delete"],
 		mount: ["archil", "sync"],
+		// No Archil relay: under none nothing holds the sandbox to Archil alone.
+		archilNetwork: ["open", "allow"],
 		vendorAgentPorts: [],
 		gpu: {
 			types: ["T4", "L4", "A10", "L40S", "A100", "A100-40GB", "A100-80GB", "RTX-PRO-6000", "H100", "H200", "B200", "B300"],
@@ -403,13 +405,24 @@ test("create opens an image Modal holds (im-...) by its id, never as a registry 
 const TOKEN = "tok-modal-archil-0123456789abcdef";
 const RUN = "01a1d0b9-3e8b-7352-9497-a407e2909f53";
 const MOUNT = { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", folder: `agents/a1/runs/${RUN}/work`, token: TOKEN };
-const ARCHIL_SPEC = { ...SPEC, labels: { "agentrun.run": RUN, "agentrun.epoch": "1" }, mount: MOUNT };
+// Open: Modal holds a sandbox to no list of Archil's, and this provider has no Archil relay, so an Archil computer under
+// none is refused (HostedProvider.check; the next test).
+const ARCHIL_SPEC = { ...SPEC, network: "open", labels: { "agentrun.run": RUN, "agentrun.epoch": "1" }, mount: MOUNT };
 const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
 
-test("check(): an Archil spec takes network none or open, the run and epoch labels, the helper's shapes and the tool user, with no SDK call; no refusal holds the token", () => {
+test("check(): an Archil spec takes network open or a list, the run and epoch labels, the helper's shapes and the tool user, with no SDK call; under none it is refused in words, since nothing holds the sandbox to Archil alone; no refusal holds the token", async () => {
 	const { provider, rec } = setup();
-	assert.deepEqual(provider.check(ARCHIL_SPEC), []);
-	assert.deepEqual(provider.check({ ...ARCHIL_SPEC, network: "open" }), [], "open: the tools' proxy beside root's mount");
+	assert.deepEqual(provider.check(ARCHIL_SPEC), [], "open: the tools' proxy beside root's mount");
+	assert.deepEqual(provider.check({ ...ARCHIL_SPEC, network: { allow: ["Example.com"] } }), [], "a list");
+	assert.deepEqual(provider.capabilities().archilNetwork, ["open", "allow"]);
+	// Before, taken: the sandbox was made with its network on for the mount's root steps, and nothing held it.
+	const none = provider.check({ ...ARCHIL_SPEC, network: "none" });
+	assert.deepEqual(none.map(({ field }) => field), ["mount"]);
+	assert.match(none[0].message, /^an Archil mount reaches Archil over the machine's own network, which Modal holds to listed addresses alone under network none, and Archil's servers are no fixed list: the provider needs an Archil egress relay \(archilEgress\) to hold it to, and has none; ask for network open, or for no Archil mount$/);
+	noToken(none, "the refusal under none");
+	const refused = await create(provider, { ...ARCHIL_SPEC, network: "none" });
+	assert.equal(refused.error?.code, "refused");
+	assert.ok(refused.error.message.includes(none[0].message), refused.error.message);
 	assert.deepEqual(provider.check({ ...ARCHIL_SPEC, user: "2510:2510" }), [], "the tool user, named");
 	const cases = [
 		[{ labels: { "agentrun.run": RUN } }, "labels", /agentrun\.epoch/],
@@ -430,8 +443,9 @@ test("check(): an Archil spec takes network none or open, the run and epoch labe
 test("create of an Archil computer: Modal's network stays on for root to reach Archil, and the mount's tag records the folder's agent alone, never the token", async () => {
 	const { provider, rec } = setup();
 	await create(provider, ARCHIL_SPEC);
-	const { tags, blockNetwork } = rec.params();
-	assert.equal(blockNetwork, undefined, "root reaches Archil; the tools' none is init's own, read from inside");
+	const { tags, blockNetwork, outboundDomainAllowlist, outboundCidrAllowlist } = rec.params();
+	assert.equal(blockNetwork, undefined, "root reaches Archil, and the tools' proxy the internet");
+	assert.equal(outboundDomainAllowlist ?? outboundCidrAllowlist, undefined, "no list: open");
 	assert.equal(labelsIn(tags)["agentrun.mount"], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1" }));
 	assert.equal(recordedMount(labelsIn(tags)).folder, MOUNT.folder, "read back as the adapter wrote it");
 	noToken(rec.calls, "what the SDK was handed");
@@ -453,7 +467,7 @@ test("create under open or a list leaves Modal's network on (no blockNetwork) fo
 });
 
 test("Modal's 512 bytes of tags: qa36's Archil computer and one of the longest agent id on the box image fit packed; past the bound check() refuses in words, before any SDK call", async () => {
-	const archilSpec = (agent, image) => ({ ...SPEC, image, labels: { "agentrun.run": RUN, "agentrun.epoch": "1" }, mount: { ...MOUNT, folder: `agents/${agent}/runs/${RUN}/work` } });
+	const archilSpec = (agent, image) => ({ ...ARCHIL_SPEC, image, mount: { ...MOUNT, folder: `agents/${agent}/runs/${RUN}/work` } });
 	for (const spec of [archilSpec("qa35e-modal-mwdsumo1", "registry.example/agentrun-archil:qa36"), archilSpec("a".repeat(128), BOX_IMAGE)]) {
 		const { provider, rec } = setup();
 		assert.deepEqual(provider.check(spec), []);
@@ -730,13 +744,15 @@ test("a conformance run's mount cases fit Modal's 10 tags and 512 bytes: each co
 	// The mount cases carry the most of a run's labels (a claim's two and the mount's beside the case's), so they bound it.
 	// The run's shared computer is made once too, for the hello the cases' exec and files needs are read from. It carries
 	// no case label: it is the create named by its request, <runner>/shared (the runner's own label holds <runner>).
+	// Modal takes no Archil mount under none (capabilities().archilNetwork): archil-isolated-durable, which needs one,
+	// skips, archil-unheld's create is refused before Modal is called, and the other Archil cases are made under open.
 	const made = rec.calls.filter(([name]) => name === "sandboxes.create").map(([, , , params]) => params.tags);
 	const given = (tags) => labelsIn(tags);
 	const roleOf = (tags) => (given(tags)[NAME] === computerNameFor(`${given(tags)["agentrun.conformance.runner"]}/shared`) ? "the run's shared computer" : given(tags)["agentrun.conformance.case"]);
 	const results = report.results.map(({ id, status, reason }) => `${id} ${status}: ${reason}`).join("\n");
 	assert.deepEqual(
 		made.map(roleOf).sort(),
-		["mount-archil", "mount-archil-durable", "mount-archil-isolated-durable", "mount-archil-loop-tool-edit", "mount-archil-takeover-1", "mount-archil-token", "mount-sync-cap", "mount-sync-delete", "mount-sync-durable", "mount-sync-push", "the run's shared computer"],
+		["mount-archil", "mount-archil-durable", "mount-archil-loop-tool-edit", "mount-archil-takeover-1", "mount-archil-token", "mount-sync-cap", "mount-sync-delete", "mount-sync-durable", "mount-sync-push", "the run's shared computer"],
 		`every mount case Modal takes, and the run's shared computer, reached sandboxes.create:\n${results}`,
 	);
 	for (const tags of made) {
@@ -1162,7 +1178,7 @@ test("connect dial under none: Modal holds the sandbox to the server's hosts (ou
 	assert.deepEqual([plain.blockNetwork, plain.outboundDomainAllowlist, plain.outboundCidrAllowlist], [undefined, undefined, undefined], "plain http names no host a list holds");
 	assert.deepEqual(modal.modalNetwork({ egress: false }), { blockNetwork: true });
 	assert.deepEqual(modal.modalNetwork({ egress: true }), {});
-	assert.deepEqual(modal.modalNetwork({ egress: true, dialOnly: { domains: ["a.example.com"] } }), { outboundDomainAllowlist: ["a.example.com"] });
+	assert.deepEqual(modal.modalNetwork({ egress: true, egressOnly: { domains: ["a.example.com"] } }), { outboundDomainAllowlist: ["a.example.com"] });
 });
 
 test("connect dial: init is agentrun-dial's child, no Archil mount (refused in words), GPUs still offered; no value but exec or dial", () => {

@@ -797,7 +797,8 @@ test("E2B's metadata on an Archil computer of the longest agent id, on the box t
 	const RUN = "01a1d0b9-3e8b-7352-9497-a407e2909f53";
 	const { calls, Sandbox } = createRecorder();
 	const provider = new E2BProvider({ apiKey: KEY, Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" });
-	const spec = { ...SPEC, image: BOX_TEMPLATE, labels: { "agentrun.run": RUN, "agentrun.epoch": "1" }, mount: { ...MOUNT, folder: `agents/${"a".repeat(128)}/runs/${RUN}/work` } };
+	// Open: E2B holds a sandbox to no list, so an Archil computer under none is refused (HostedProvider.check).
+	const spec = { ...SPEC, image: BOX_TEMPLATE, network: "open", labels: { "agentrun.run": RUN, "agentrun.epoch": "1" }, mount: { ...MOUNT, folder: `agents/${"a".repeat(128)}/runs/${RUN}/work` } };
 	assert.deepEqual(provider.check(spec), []);
 	await provider.create(spec, { requestId: "r-box-labels" });
 	assert.equal(calls.length, 1);
@@ -810,6 +811,23 @@ test("E2B's metadata on an Archil computer of the longest agent id, on the box t
 	assert.ok(pairs.length <= 257, `${pairs.length} pairs`);
 	assert.ok(bytes <= 65_570, `${bytes} bytes of keys and values: ${JSON.stringify(metadata)}`);
 	assert.equal(metadata["agentrun.computer.image"], BOX_TEMPLATE);
+});
+
+test("an Archil computer under network none is refused in words before any call to E2B, whose internet access is all or nothing, so nothing would hold the sandbox to Archil alone; under open it is taken", async () => {
+	// Before, taken, and the sandbox made with internet access for the mount's root steps: open under its tools' none.
+	const { calls, Sandbox } = createRecorder();
+	const provider = new E2BProvider({ apiKey: KEY, Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, kind: "linux" });
+	assert.deepEqual(provider.capabilities().archilNetwork, ["open", "allow"]);
+	const spec = { ...SPEC, image: BOX_TEMPLATE, labels: { "agentrun.run": "r1", "agentrun.epoch": "1" }, mount: MOUNT };
+	const [none, open] = [provider.check(spec), provider.check({ ...spec, network: "open" })];
+	assert.deepEqual(open, [], "under open the tools' proxy holds them");
+	assert.deepEqual(none.map(({ field }) => field), ["mount"]);
+	assert.match(none[0].message, /^an Archil mount reaches Archil over the machine's own network, and an E2B machine's network is open or closed with no address list to hold it to Archil alone/);
+	const refused = await provider.create(spec, { requestId: "r-archil-none" });
+	assert.equal(refused.error?.code, "refused");
+	assert.ok(refused.error.message.includes(none[0].message), refused.error.message);
+	noToken([none, refused], "the refusal");
+	assert.equal(calls.length, 0, "no call to E2B");
 });
 
 /** The public address a dial provider is given in tests: http on 127.0.0.1, which it takes in tests alone. */

@@ -51,7 +51,9 @@ export const MODAL = defineProvider({
 	mounts: ["archil"],
 	// None: its programs run in a network of their own, their loopback alone (isolation.ts), and the sandbox is made with
 	// its network blocked. Open and a list: the sandbox's network is not blocked, and its programs' one way out is init's
-	// egress proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
+	// egress proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts). An
+	// Archil mount takes open or a list: Archil's servers are no list Modal's allowlists hold, and this provider has no
+	// Archil relay to hold the sandbox to, so under none nothing would (HostedProvider.check refuses it).
 	network: ["none", "open", "allow"],
 	// A linux computer, with GPUs when asked; or, on connect dial alone, a desktop with none: the box image's X server and
 	// xfwm4, started through computerd over the socket the sandbox dialed, at the adapter's default size of 2 CPUs and

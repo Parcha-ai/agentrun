@@ -30,7 +30,7 @@ async function run(options = {}, { mountFor = folders.mountFor, ids = MOUNT_CASE
 	return runConformance(provider, { image: IMAGE, cases: conformanceCases.filter((c) => ids.includes(c.id)), ...(mountFor ? { mountFor } : {}) });
 }
 
-test("the mount group: one case per mount kind, the Archil contract's four, and one for the kinds a provider does not declare, every one Full", () => {
+test("the mount group: one case per mount kind, the Archil contract's, and one for the kinds a provider does not declare, every one Full", () => {
 	const mount = conformanceCases.filter((c) => c.group === "mount");
 	assert.deepEqual(
 		mount.map((c) => [c.id, c.level, c.needs]),
@@ -40,7 +40,8 @@ test("the mount group: one case per mount kind, the Archil contract's four, and 
 			["mount.archil-durable", "full", ["mount:archil", "exec", "files"]],
 			["mount.archil-takeover", "full", ["mount:archil", "exec", "files"]],
 			["mount.archil-token", "full", ["mount:archil", "exec"]],
-			["mount.archil-isolated-durable", "full", ["mount:archil", "exec", "files"]],
+			["mount.archil-isolated-durable", "full", ["mount:archil", "archil:none", "exec", "files"]],
+			["mount.archil-unheld", "full", ["mount:archil", "network:none", "network:open"]],
 			["mount.archil-loop-tool-edit", "full", ["mount:archil", "exec", "files"]],
 			["mount.sync-durable", "full", ["mount:sync", "exec", "files"]],
 			["mount.sync-push", "full", ["mount:sync", "exec", "files"]],
@@ -137,6 +138,19 @@ test("mount.archil-loop-tool-edit: a file the loop wrote through the file API be
 	assert.match(refused.results[0].reason, /Permission denied/);
 });
 
+test("mount.archil-unheld: a provider whose Archil mount takes fewer networks (archilNetwork) refuses one under none in words, at check() and at create, and takes it under open; the other Archil cases make their computers under open, and archil-isolated-durable, which needs none, skips; a provider that takes it under none anyway fails", async () => {
+	const ids = ["mount.archil-unheld", "mount.run-folder-archil", "mount.archil-isolated-durable"];
+	const unheld = { mount: ["archil"], network: ["none", "open"], archilNetwork: ["open"] };
+	const report = await run(unheld, { ids });
+	assert.deepEqual(statuses(report), { "mount.run-folder-archil": "pass", "mount.archil-isolated-durable": "skip", "mount.archil-unheld": "pass" }, JSON.stringify(reasons(report)));
+	assert.match(reasons(report)["mount.archil-isolated-durable"], /takes no Archil mount under network none \(capabilities\(\)\.archilNetwork\)/);
+	const broken = await run({ ...unheld, brokenMount: "archil-unheld" }, { ids: ["mount.archil-unheld"] });
+	assert.equal(statuses(broken)["mount.archil-unheld"], "fail", "check took the Archil mount under none that archilNetwork leaves out");
+	assert.match(reasons(broken)["mount.archil-unheld"], /refuses the Archil mount under none/);
+	const held = await run({ mount: ["archil"], network: ["none", "open"] }, { ids: ["mount.archil-unheld"] });
+	assert.equal(statuses(held)["mount.archil-unheld"], "skip", "a provider that takes an Archil mount under none");
+});
+
 test("mount.archil-token asks exec.run for no more output than a reply line holds, and passes a fake daemon that refuses more, as computerd does", async () => {
 	// Review (#1994, P2) and the Daytona live run: it asked for 4 MiB, over MAX_OUTPUT_BYTES, and failed before checking.
 	const report = await run({ mount: ["archil"] }, { ids: ["mount.archil-token"] });
@@ -230,7 +244,7 @@ test("the CLI passes a provider module's mountFor to the run: --only mount runs 
 	const report = JSON.parse(text);
 	assert.deepEqual(
 		statuses(report),
-		{ "mount.run-folder-bind": "pass", "mount.run-folder-archil": "skip", "mount.archil-durable": "skip", "mount.archil-takeover": "skip", "mount.archil-token": "skip", "mount.archil-isolated-durable": "skip", "mount.archil-loop-tool-edit": "skip", "mount.sync-durable": "skip", "mount.sync-push": "skip", "mount.sync-delete": "skip", "mount.sync-cap": "skip", "mount.undeclared-kind": "pass" },
+		{ "mount.run-folder-bind": "pass", "mount.run-folder-archil": "skip", "mount.archil-durable": "skip", "mount.archil-takeover": "skip", "mount.archil-token": "skip", "mount.archil-isolated-durable": "skip", "mount.archil-unheld": "skip", "mount.archil-loop-tool-edit": "skip", "mount.sync-durable": "skip", "mount.sync-push": "skip", "mount.sync-delete": "skip", "mount.sync-cap": "skip", "mount.undeclared-kind": "pass" },
 		JSON.stringify(reasons(report)),
 	);
 	assert.equal(code, 3, "a run of the mount group alone leaves Core out: partial");

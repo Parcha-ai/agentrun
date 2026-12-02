@@ -540,27 +540,27 @@ test("attachEgress: the machine is booted with AGENTRUN_ATTACH_EGRESS beside the
 	assert.throws(() => setup({}, { attachEgress: "relay.example:18443" }), /the attach egress is <IPv4 relay>:<port>, such as 192\.0\.2\.40:18443, a port from 1 to 65535; not "relay\.example:18443"/);
 });
 
-test("dialOnly: under none a dial machine names where its root reaches out (the server's host names, a relay's /32, or why no list holds them), so a vendor's own list holds it there; under open and with an Archil root it names nothing", async () => {
+test("egressOnly: under none a dial machine names where its root reaches out (the server's host names, a relay's /32, or why no list holds them), so a vendor's own list holds it there; under open and with an Archil root it names nothing", async () => {
 	const requestOf = (fake) => fake.calls.find(([what]) => what === "create")[1];
 	// The tests' server is http on 127.0.0.1, which no vendor's host list holds: the machine says so.
 	const plain = setup();
 	made(await create(plain.provider));
-	assert.deepEqual(requestOf(plain.fake).dialOnly, { unlisted: "AGENTRUN_DAEMON_URL is not https or wss on port 443" });
+	assert.deepEqual(requestOf(plain.fake).egressOnly, { unlisted: "AGENTRUN_DAEMON_URL is not https or wss on port 443" });
 	assert.equal(requestOf(plain.fake).egress, true, "its root still reaches the server");
 	// A public https server: its one host, which the daemon fetch (https) and the dial (wss) share.
 	const { fake, tokens, hub } = setup();
 	const named = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, dial: { url: "https://agentrun.example.com/base", tokens, hub } });
 	made(await create(named));
-	assert.deepEqual(requestOf(fake).dialOnly, { domains: ["agentrun.example.com"] });
+	assert.deepEqual(requestOf(fake).egressOnly, { domains: ["agentrun.example.com"] });
 	// Through a relay: its address alone.
 	const relayed = setup({}, { attachEgress: "192.0.2.40:18443" });
 	made(await create(relayed.provider));
-	assert.deepEqual(requestOf(relayed.fake).dialOnly, { cidrs: ["192.0.2.40/32"] });
+	assert.deepEqual(requestOf(relayed.fake).egressOnly, { cidrs: ["192.0.2.40/32"] });
 	// Open: init's proxy reaches the public internet, so the machine has the vendor's egress and names no list.
 	const open = setup({ descriptor: NETWORK_DESCRIPTOR });
 	made(await create(open.provider, { ...SPEC, network: "open" }));
 	assert.equal(requestOf(open.fake).egress, true);
-	assert.equal("dialOnly" in requestOf(open.fake), false);
+	assert.equal("egressOnly" in requestOf(open.fake), false);
 });
 
 test("dialReachOf reads a boot env: a relay as its /32, https and wss hosts on 443 as names, anything else unlisted in words", () => {

@@ -29,7 +29,9 @@ export const E2B = defineProvider({
 	mounts: ["archil"],
 	// None: its programs run in a network of their own, their loopback alone (isolation.ts), and the sandbox is made with
 	// no internet access. Open and a list: the sandbox gets internet access, and its programs' one way out is init's egress
-	// proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
+	// proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts). An Archil
+	// mount takes open or a list: the sandbox's internet access is all or nothing, so under none nothing would hold the
+	// mount's root steps to Archil alone (HostedProvider.check refuses it).
 	network: ["none", "open", "allow"],
 	capabilities: [SANDBOX, LINUX_DESKTOP],
 	// No default image: every computer, sandbox or desktop, starts from the template its prepareImage() answers, the box

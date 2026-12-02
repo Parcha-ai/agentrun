@@ -21,7 +21,8 @@ export type CaseGroup = "health" | "exec" | "files" | "process" | "provider" | "
  * capabilities().mount declares, a provider method that is optional (extend, stream), declared by being there, the
  * ports of a vendor's agent in the computer (vendor-agent: declared by capabilities().vendorAgentPorts, an empty list
  * included), a secret the provider takes (secrets: declared by the run's planted provider, which its conformance
- * module's ENV makes possible), or GPUs (gpu: declared by capabilities().gpu).
+ * module's ENV makes possible), or GPUs (gpu: declared by capabilities().gpu). archil:none, an Archil mount under network
+ * none: declared by mount archil and network none where capabilities().archilNetwork, if any, holds none.
  */
 export type Capability =
 	| Group
@@ -36,6 +37,7 @@ export type Capability =
 	| "mount:bind"
 	| "mount:archil"
 	| "mount:sync"
+	| "archil:none"
 	| "extend"
 	| "stream"
 	| "vendor-agent"
