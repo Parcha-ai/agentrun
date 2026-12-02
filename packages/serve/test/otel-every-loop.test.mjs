@@ -271,6 +271,33 @@ test("sdk: a backend run's claim is one invoke_agent span over an execute_tool s
   }
 });
 
+test("sdk: a backend job that failed or was cancelled ends its chat span in error (error_after, stopped), with no counts, as any request that did not answer", { timeout: 60_000 }, async (t) => {
+  const runtime = "claude-agent-sdk", server = await serve(t, { runner: false });
+  for (const [status, why] of [["failed", "error_after"], ["cancelled", "stopped"]]) {
+    const agentId = `sdk-${status}`;
+    assert.equal((await server.api("POST", "/agents", { definition: { id: agentId, name: "Backend", instructions: SDK_INSTRUCTIONS, sdk: { runtime }, learning: false, tools: [] } })).status, 201);
+    const started = await server.api("POST", `/agents/${agentId}/sdk-runs`, { runtime, input: SDK_INPUT, instructions: SDK_INSTRUCTIONS, model: "backend-model" }, { "Idempotency-Key": status });
+    assert.equal(started.status, 201, JSON.stringify(started.body));
+    const runId = started.body.run_id, sdk = client(server.baseUrl, started.body.token);
+    const completed = await sdk("POST", `/sdk-runs/${runId}/complete`, { status, answer: "", error: `the backend's job ${status}`, usage: { cost_usd: 0.25, input_tokens: 20, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0 } });
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    const claim = await server.store.claim(runId, `sdk-${status}`, { leaseMs: 60_000 });
+    assert.ok(claim);
+    const launch = (await server.store.runs.launch(runId)).body;
+    const { exporter, tracing } = memoryTracing();
+    const loop = createSdkLoop(launch, { store: server.store, data: server.data, env: {}, sealKey: Buffer.alloc(32, 7), tracing }, async () => assert.fail("no ask"))({
+      redact: heldRedactor(secretRedactor([HELD])), journal: () => server.store.journal(claim), flush: () => server.store.flush(), signal: new AbortController().signal,
+    });
+    await loop.start(claim);
+    const spans = await claimSpans(exporter, `the ${status} SDK run`);
+    const [job, ...more] = byOperation(spans, "chat");
+    assert.equal(more.length, 0, `${status}: one chat span, the job's`);
+    assert.equal(job.status.code, 2, `${status}: the job's chat span is in error`);
+    assert.equal(job.attributes["error.type"], why, status);
+    assert.deepEqual(Object.keys(job.attributes).filter((key) => key.startsWith("gen_ai.usage.")), [], `${status}: no counts on a job that did not answer`);
+  }
+});
+
 // ---- The native loop ----------------------------------------------------------------------------------------------------
 
 const SESSION = "22222222-2222-4222-8222-222222222222";
@@ -319,6 +346,34 @@ test("native: a native job's claim is one invoke_agent span over a chat span per
   assert.equal(turn.attributes["gen_ai.usage.input_tokens"], 7);
   assert.equal(turn.attributes["gen_ai.usage.output_tokens"], 4);
   assert.deepEqual(byOperation(spans, "execute_tool").map((span) => [span.name, span.attributes["gen_ai.tool.call.id"], span.status.code]), [["execute_tool fixture_[redacted]", "tool-9", 0]]);
+});
+
+test("native: a turn its CLI failed (an error result, its usage reported) ends its chat span in error, error_after, with no counts", { timeout: 60_000 }, async (t) => {
+  const f = await nativeFixture(t);
+  const failedTurn = [claudeTurn[0], { type: "result", subtype: "error_during_execution", is_error: true, session_id: SESSION, usage: { input_tokens: 7, output_tokens: 4 }, total_cost_usd: 0.25 }];
+  withEnv(t, { ...Object.fromEntries(["PATH", "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "NATIVE_TEST_LOG"].map((key) => [key, f.env[key]])), NATIVE_TEST_EVENTS: JSON.stringify(failedTurn) });
+  const { api, data } = await serve(t, { runner: false });
+  const connected = await api("POST", "/native/connect", { project: f.project, runtime: "claude-code" });
+  assert.equal(connected.status, 200, JSON.stringify(connected.body));
+  const agent = connected.body.agent.agent_id;
+  assert.equal((await api("PUT", `/agents/${agent}/definition`, { definition: { instructions: "", learning: false } })).status, 200);
+  const store = await openSqliteStore({ dataDir: data, role: "runner" });
+  const { exporter, tracing } = memoryTracing();
+  const dispatch = createDispatchLoop({ launchOf: (run) => store.runs.launch(run), resolve: (_name, launch) => createNativeLoop(launch, { store, data, sealKey: Buffer.alloc(32), serverFacts: SELF_HOST_FACTS, tracing }) });
+  const runner = startRunner({ store, name: "native-failed", ...TIMING, createLoop: dispatch });
+  t.after(async () => {
+    await runner.close();
+    await store.close();
+  });
+  const start = await api("POST", `/agents/${agent}/runs`, { input: { content: NATIVE_TASK } });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  await follow(api, start.body.run_id, ["failed"]);
+  const spans = await claimSpans(exporter, "the failed native run");
+  const [turn, ...more] = byOperation(spans, "chat");
+  assert.equal(more.length, 0, "one turn, one chat span");
+  assert.equal(turn.status.code, 2, "the failed turn's chat span is in error");
+  assert.equal(turn.attributes["error.type"], "error_after");
+  assert.deepEqual(Object.keys(turn.attributes).filter((key) => key.startsWith("gen_ai.usage.")), [], "no counts on a turn that did not answer");
 });
 
 test("a run's process that names the model that answered: its runner's span says it, cut as any name it posts is", async () => {
