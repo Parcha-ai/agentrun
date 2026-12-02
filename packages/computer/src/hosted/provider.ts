@@ -1766,6 +1766,11 @@ export class HostedProvider implements ComputerProvider {
 		if (refused) return this.#fail("refused", `${refused}; ${fixed}`);
 		const found = await this.#own(ref, signal);
 		if (!found.ok) return found;
+		// A list the vendor holds too is held at create (VENDOR_LABEL) or never: asked of a computer made without it, whose
+		// machine is open at its vendor, it is refused whatever the list reads back. One the vendor holds answers a list
+		// asked without vendor, which it holds to more than (#again's retry, the same).
+		if (vendorHeld(policy) && found.value.labels[VENDOR_LABEL] !== "1")
+			return this.#fail("refused", `${fixed}: ${ref.name}'s list is held at its egress proxy alone, its machine open at the vendor, not held by the vendor too (vendor: true)`);
 		const recorded = networkOfForm(found.value.labels[NETWORK_LABEL]);
 		let read: NetworkPolicy = recorded;
 		// Its tools' network is read from inside, as the tool user, whatever the vendor's network is (an Archil computer's

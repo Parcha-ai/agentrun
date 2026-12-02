@@ -277,6 +277,18 @@ test("network() reads back none, open, or what else the computer is on, never wi
 	assert.match(joined.value.other, /extra/);
 });
 
+test("network() asked for a list a vendor holds too is refused, never read as the list the computer has: no vendor holds a Docker computer to one (#4577 review)", async () => {
+	const listed = allowed({ name: A, allow: ["pypi.org"] });
+	const { provider, calls } = fakeDocker({ containers: listed.containers, volumes: listed.volumes });
+	const a = { id: idOf(A), name: A };
+	assert.deepEqual(await provider.network(a, { allow: ["pypi.org"] }), { ok: true, value: { allow: ["pypi.org"] } }, "the list it has");
+	const before = calls().length;
+	const held = await provider.network(a, { allow: ["pypi.org"], vendor: true });
+	assert.equal(held.error?.code, "refused");
+	assert.match(held.error.message, /no vendor holds to a list: ask for the list without vendor; .*fixed at create/);
+	assert.equal(calls().length, before, "refused before Docker is asked");
+});
+
 test("network() with the policy the computer has returns it; any change is refused in words", async () => {
 	const { provider, calls } = seeded();
 	const a = { id: idOf(A), name: A };

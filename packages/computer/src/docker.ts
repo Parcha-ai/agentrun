@@ -1345,6 +1345,8 @@ export class DockerProvider implements ComputerProvider {
 		if (typeof policy === "object" && policy !== null && "allow" in policy) {
 			const allow = allowOf(policy.allow);
 			if ("problem" in allow) return fail("refused", `${allow.problem}; ${FIXED}`);
+			// As check: no vendor's network holds a Docker computer to a list, so one asked to is refused, never read as the list.
+			if ((policy as { vendor?: unknown }).vendor !== undefined) return fail("refused", `a Docker computer's network is this machine's own, which no vendor holds to a list: ask for the list without vendor; ${FIXED}`);
 			asked = { allow: allow.list };
 		} else if (policy !== undefined && policy !== "none" && policy !== "open") return fail("refused", `${FIXED}; ${NETWORKS}`);
 		const found = await this.#inspect([ref.name], signal);
