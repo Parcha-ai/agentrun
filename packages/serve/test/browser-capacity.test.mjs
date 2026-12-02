@@ -1,7 +1,8 @@
 // A run's browser sessions under capacity (capacity-slots.ts): a vendor's 429 on a session's create (POST /v1/sessions)
 // is asked once more about 5 s later, and a second 429 is answered in capacity words, retryable, with no session made;
 // past the run's account's browser limit (its launch's `capacity.browsers`) an open is refused in capacity words before
-// the vendor is asked, and a close frees its slot. Checked through the seams the runner uses: Browserbase's own provider
+// the vendor is asked, and a close, or the vendor's own end of a session the browser tool finds gone, frees its slot.
+// Checked through the seams the runner uses: Browserbase's own provider
 // over a stub of its API on this process's fetch (no network), the claim's browser (claimBrowser, planeBrowser), the
 // plane's browsers (planeBrowsersOn) and the browser tool's adapter (claimBrowserProvider). Every key is fake.
 import assert from "node:assert/strict";
@@ -12,7 +13,7 @@ const { planeComputer, planeBrowser, claimBrowserProvider } = await import("../d
 const { claimBrowser, browserSlotsOf, BROWSER_LIMIT_RETRY_MS } = await import("../dist/workspace/computer-for-claim.js");
 const { planeBrowsersOn } = await import("../dist/runner/plane-browser.js");
 const { launchBody } = await import("../dist/run-launch.js");
-const { BROWSER_CAPACITY_WORDS, BROWSER_SLOTS_WORDS, slottedBrowser } = await import("../dist/capacity-slots.js");
+const { BROWSER_CAPACITY_WORDS, BROWSER_SLOTS_WORDS, browserSlotPrefix, runBrowserPrefix, slottedBrowser } = await import("../dist/capacity-slots.js");
 const { BrowserFailureError } = await import("@parcha/pi-browser");
 
 const fake = (label) => `not-a-secret-canary-${label}-0123456789`;
@@ -103,6 +104,10 @@ function stand(answers = []) {
       if (found) found.running = false;
       return { ok: true, value: undefined };
     },
+    // What claimBrowser's running asks: a session the vendor no longer runs is not_found.
+    async attach(ref) {
+      return browsers.get(ref.id)?.running ? { ok: true, value: { ref } } : { ok: false, error: { code: "not_found", message: "no such session" } };
+    },
   };
   return { provider, creates, browsers };
 }
@@ -162,6 +167,28 @@ test("past its account's browsers, an open is refused in capacity words before t
   await one.close(id);
   assert.ok((await two.create(SPEC, new AbortController().signal)).id, "the first closed, the second opens");
   assert.equal(second.creates.length, 1);
+});
+
+test("a session its vendor ended itself (its lifetime run out, no close sent) frees its slots once the browser tool finds it gone, so the run's next session opens", async (t) => {
+  const { store } = await capped(t, { browsers: 1, browsersPerRun: 1 });
+  const vendor = stand([]);
+  const tool = claimBrowserProvider(slottedBrowser(claimBrowser(vendor.provider, SPEC_OF).browser, browserSlotsOf(store, "run-1")));
+  const signal = new AbortController().signal;
+  const slots = async () => (await store.settings.all({ prefix: "capacity:" })).map((row) => row.key).sort();
+  const first = await tool.create(SPEC, signal);
+  const second = { ...SPEC, tag: "ar-run-1-2" };
+  assert.equal(await tool.status(first), "running");
+  await assert.rejects(tool.create(second, signal), (error) => error.failure?.code === "rate_limited", "while it runs, it holds the run's one browser");
+  // Its vendor ends it: the run's claim sends no close for it.
+  vendor.browsers.get(first.id).running = false;
+  // What the browser tool reads before it records the session released and opens its next under a new tag (pi-browser's
+  // markEnded).
+  assert.equal(await tool.status(first), "gone");
+  assert.deepEqual(await slots(), [], "its slots went with it");
+  const next = await tool.create(second, signal);
+  assert.notEqual(next.id, first.id);
+  assert.equal(vendor.creates.length, 2);
+  assert.deepEqual(await slots(), [`${browserSlotPrefix("acme")}run-1:ar-run-1-2`, `${runBrowserPrefix("run-1")}ar-run-1-2`].sort(), "the next session holds them now");
 });
 
 test("a launch with no browser limit holds no session to one, and writes nothing", async (t) => {

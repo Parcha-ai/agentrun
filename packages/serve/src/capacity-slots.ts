@@ -266,11 +266,18 @@ export function runBrowserSlots(store: SlotStore & { readonly settings: Pick<Set
 }
 
 /** `browser` with each session it opens held to `slots`: an open over them is refused in capacity words (code
- *  BROWSER_CAPACITY_CODE) before anything is asked of the vendor; a session's close, or an open the vendor refused (it
- *  made nothing), lets go of its slots. An open that failed any other way keeps them (it may have left a session running)
- *  until the run's claim is released (settleRunSlots). */
+ *  BROWSER_CAPACITY_CODE) before anything is asked of the vendor; a session's close, its vendor's word that it no longer
+ *  runs, or an open the vendor refused (it made nothing), lets go of its slots. An open that failed any other way keeps
+ *  them (it may have left a session running) until the run's claim is released (settleRunSlots). */
 export function slottedBrowser(browser: ClaimBrowser, slots: BrowserSlots): ClaimBrowser {
   const tags = new Map<string, string>();
+  /** Lets go of session `id`'s slots, once: by its tag, where this claim opened or found it. */
+  const letGo = async (id: string): Promise<void> => {
+    const tag = tags.get(id);
+    if (tag === undefined) return;
+    tags.delete(id);
+    await slots.free(tag).catch(() => undefined);
+  };
   return {
     ...browser,
     async open(tag, lifetimeS, spec, signal, endS) {
@@ -293,12 +300,17 @@ export function slottedBrowser(browser: ClaimBrowser, slots: BrowserSlots): Clai
       for (const id of ids) tags.set(id, tag);
       return ids;
     },
+    // A session its vendor ended itself (its lifetime run out, an idle end) is never closed here: the browser tool finds
+    // it gone by this answer and records it released (pi-browser's markEnded), then opens its next session under a new
+    // tag. Its slots go as a close's do. A read that failed says nothing, and keeps them.
+    async running(id, signal) {
+      const runs = await browser.running(id, signal);
+      if (!runs) await letGo(id);
+      return runs;
+    },
     async close(id) {
       await browser.close(id);
-      const tag = tags.get(id);
-      if (tag === undefined) return;
-      tags.delete(id);
-      await slots.free(tag).catch(() => undefined);
+      await letGo(id);
     },
   };
 }
