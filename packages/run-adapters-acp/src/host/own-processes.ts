@@ -79,20 +79,32 @@ export function argvOf(pid: number, proc = "/proc"): string[] {
   }
 }
 
-/** Of the processes below a launch (`root`, the process spawned, and `below`, ownProcesses(root)), those the agent
- *  started: every one below the agent's own process, and any beside the launch's way down to it. The agent's process is
- *  the first, root first and then breadth first, whose arguments are `agent` exactly (its command and arguments): a
- *  launcher that execs in place (setpriv) leaves root the agent, one that forks it (the parent-watch shim, a
- *  confinement that forks) leaves the agent its child. Undefined while no process is the agent yet (a launch still
- *  starting): nothing can be told apart. */
-export function strayProcesses(rootArgv: readonly string[], root: number, below: readonly OwnProcess[], agent: readonly string[]): OwnProcess[] | undefined {
-  const same = (argv: readonly string[]) => argv.length === agent.length && argv.every((arg, i) => arg === agent[i]);
-  if (same(rootArgv)) return [...below];
-  const found = below.find((p) => same(p.argv));
-  if (!found) return undefined;
-  // The launch's way down: the agent and each process above it, up to root.
-  const parents = new Map(below.map((p) => [p.pid, p.parent]));
-  const way = new Set<number>([root]);
-  for (let at: number | undefined = found.pid; at !== undefined && !way.has(at); at = parents.get(at)) way.add(at);
-  return below.filter((p) => !way.has(p.pid));
+/** The most arguments an interpreter puts before a script's path in its process's arguments: `node` for a script run
+ *  by its `#!` line, and `/usr/bin/env node` while env has not yet run it. */
+export const INTERPRETER_ARGS = 2;
+
+/** The launch's way down to the agent's own process: `root` (the process spawned), then each launch layer the adapter
+ *  itself started it through, by their exact arguments (`layers`: the confinement's command, the parent watch's), then
+ *  the agent, whose arguments are `agent` (its command and arguments), with at most INTERPRETER_ARGS before them. A
+ *  layer that execs in place (setpriv) leaves no process of its own; one that forks (the parent-watch shim, a
+ *  confinement that forks) is a process on the way. The walk goes only through a layer: a process it cannot name (a
+ *  launcher that runs another program) ends it with no agent found, so a process the agent started, whatever its
+ *  arguments, is never taken for the agent. Undefined until the agent is found (its launch still starting, or a command
+ *  that runs another program). */
+export function agentWay(root: number, rootArgv: readonly string[], below: readonly OwnProcess[], layers: readonly (readonly string[])[], agent: readonly string[]): ReadonlySet<number> | undefined {
+  const isLayer = (argv: readonly string[]) => layers.some((layer) => layer.length === argv.length && layer.every((arg, i) => arg === argv[i]));
+  const isAgent = (argv: readonly string[]) => {
+    const before = argv.length - agent.length;
+    return before >= 0 && before <= INTERPRETER_ARGS && agent.every((arg, i) => arg === argv[before + i]);
+  };
+  const children = new Map<number, OwnProcess[]>();
+  for (const p of below) children.set(p.parent, [...(children.get(p.parent) ?? []), p]);
+  const way = new Set<number>();
+  let at: { pid: number; argv: readonly string[] } | undefined = { pid: root, argv: rootArgv };
+  for (let depth = 0; at && depth <= layers.length; depth += 1) {
+    way.add(at.pid);
+    if (!isLayer(at.argv)) return isAgent(at.argv) ? way : undefined;
+    at = (children.get(at.pid) ?? []).find((child) => isLayer(child.argv) || isAgent(child.argv));
+  }
+  return undefined;
 }

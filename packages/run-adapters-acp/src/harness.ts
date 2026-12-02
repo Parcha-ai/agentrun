@@ -31,7 +31,7 @@ import { startAgent, type AgentProcess } from "./host/agent.js";
 import { cutKeys, keysToCut } from "./host/key-cut.js";
 import type { ConfineChild } from "./host/child.js";
 import { startMcpServer, type McpServer } from "./host/mcp.js";
-import { argvOf, childrenListed, ownProcesses, strayProcesses } from "./host/own-processes.js";
+import { agentWay, argvOf, childrenListed, ownProcesses } from "./host/own-processes.js";
 
 /** The agent's session id, one record each time a new agent session is opened. */
 export const SESSION_STREAM = "acp.session";
@@ -81,6 +81,8 @@ export const NOTE_RESULT_CHARS = 2_000;
 const STDIO_BRIDGE = fileURLToPath(new URL("./host/mcp-stdio.js", import.meta.url));
 /** How often, under ownTools "refused", the processes the agent started are read (own-processes.ts). */
 export const OWN_WATCH_MS = 100;
+/** How many looks (OWN_WATCH_MS apart) the agent's own process is looked for once it answered initialize. */
+const OWN_FIND_TRIES = 10;
 
 export interface AcpHarnessOptions {
   recipe: AcpRecipe;
@@ -172,6 +174,10 @@ interface Runtime {
   counted: Set<string>;
   /** The permission call ids this agent process's requests took: each request of the open turn takes one of its own. */
   claimed: Set<string>;
+  /** Under ownTools "refused": the launch's way down to the agent's own process, once found (agentWay), and one look at
+   *  the processes below the launch (the watch's tick). */
+  ownWay?: ReadonlySet<number>;
+  ownLook?: () => void;
   ownIds: Set<string>;
   /** The calls an update named under another server than ours, by the recipe's server field (otherServer): the server
    *  it named, which the host gate's question about the call says. */
@@ -860,14 +866,22 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const pid = agent.pid;
           const node = realpathSync(process.execPath);
           const bridge = (p: { exe: string | undefined; argv: readonly string[] }) => (p.exe === node || p.exe === process.execPath) && p.argv[1] === STDIO_BRIDGE;
-          // The agent's own process is the one with its command and arguments: the process spawned where its launcher
-          // execs in place (setpriv), else the one that launcher (the parent-watch shim, a confinement that forks) started.
+          // The agent's own process is found once, below the launch's own layers (agentWay), and the way down to it kept:
+          // any process off that way but our bridge is one the agent started. Found by the time it answers initialize,
+          // or the start is refused (below).
           const own = [recipe.command, ...(recipe.args ?? [])];
-          const watch = setInterval(() => {
-            const stray = strayProcesses(argvOf(pid), pid, ownProcesses(pid), own)?.find((p) => !bridge(p));
+          const layers = agent.layers;
+          const look = () => {
+            const below = ownProcesses(pid);
+            rt.ownWay ??= agentWay(pid, argvOf(pid), below, layers, own);
+            const way = rt.ownWay;
+            if (!way) return;
+            const stray = below.find((p) => !way.has(p.pid) && !bridge(p));
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
-          }, OWN_WATCH_MS);
+          };
+          rt.ownLook = look;
+          const watch = setInterval(look, OWN_WATCH_MS);
           watch.unref();
           const stop = () => clearInterval(watch);
           signal.addEventListener("abort", stop, { once: true });
@@ -892,6 +906,17 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       const init: InitializeResponse = await ask("initialize", () =>
         live.connection.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agentrun", version: "1" } }),
       );
+      // The agent answered, so its own process runs: under ownTools "refused" it is found now, or never. A command that
+      // runs another program (a launcher script) leaves no process the launch can name as the agent's, and what that
+      // starts could not be told from the agent: the start is refused before any session opens.
+      if (rt.ownLook) {
+        for (let tries = 0; !rt.ownWay && !tripped && tries < OWN_FIND_TRIES; tries += 1) {
+          rt.ownLook();
+          if (!rt.ownWay) await new Promise((resolve) => setTimeout(resolve, OWN_WATCH_MS));
+        }
+        if (!rt.ownWay && !tripped) trip(rt, `${recipe.label ?? recipe.id}'s own process is not one its launch can name (its command runs another program), so the processes it starts cannot be told from it`, { pid: live.pid });
+        if (tripped) throw new Error(tripped);
+      }
       if (init.protocolVersion !== PROTOCOL_VERSION) throw new Error(`${ACP_CODES.protocolMismatch}: the agent speaks ACP version ${String(init.protocolVersion)}, the adapter version ${PROTOCOL_VERSION}`);
       const caps = init.agentCapabilities ?? {};
       const missing: string[] = [];
