@@ -54,14 +54,17 @@ const LOG_LINE = /(?:^|\s)at=(\S+) event=(\S+)/;
 /** Each field after them: a key, and its value bare or quoted (print.ts value: a quoted one holds no quote). */
 const FIELD = /\s([^\s="]+)=("[^"]*"|[^\s"]*)/g;
 
-/** `line` as a log record at `level`, written at `writtenAt` (see the module's comment). */
-export function logRecordOf(line: string, level: LogLevel, writtenAt: number = Date.now()): LineRecord {
+/** `line` as a log record at `level`, written at `writtenAt` (see the module's comment). `ofRun`: the run its caller says
+ *  it is of, for a line in words (a runner's lost claim or error): its record is then in that run's trace, with
+ *  `agentrun.run`. A line's own `run` field is its run whatever its caller says. */
+export function logRecordOf(line: string, level: LogLevel, writtenAt: number = Date.now(), ofRun?: string): LineRecord {
   const [severityNumber, severityText] = SEVERITY[level];
   const found = LOG_LINE.exec(line);
-  if (!found) return { body: line, timestamp: writtenAt, severityNumber, severityText, attributes: {} };
+  if (!found) return { body: line, timestamp: writtenAt, severityNumber, severityText, attributes: ofRun ? { "agentrun.run": ofRun } : {}, ...(ofRun ? { run: ofRun } : {}) };
   const attributes: Record<string, string> = {};
   for (const [, key, value] of line.slice(found.index + found[0].length).matchAll(FIELD)) attributes[`agentrun.${key}`] = value!.startsWith('"') ? value!.slice(1, -1) : value!;
   const at = Date.parse(found[1]!);
+  if (ofRun && !attributes["agentrun.run"]) attributes["agentrun.run"] = ofRun;
   const run = attributes["agentrun.run"];
   return { body: line, eventName: found[2]!, timestamp: Number.isFinite(at) ? at : writtenAt, severityNumber, severityText, attributes, ...(run ? { run } : {}) };
 }
@@ -72,7 +75,7 @@ const spanIdOf = (run: string): string => createHash("sha256").update(`agentrun-
 /** This process's log records: each line a record, sent in the background. */
 export interface LogShipper {
   /** `line`, written at `writtenAt`, as a record at `level`. Never throws, never waits. */
-  ship(line: string, level: LogLevel, writtenAt: number): void;
+  ship(line: string, level: LogLevel, writtenAt: number, run?: string): void;
   /** Resolves true once every record shipped so far is sent (or its export failed), or false `boundMs` from now. */
   flush(boundMs: number): Promise<boolean>;
 }
@@ -116,9 +119,9 @@ export async function otlpLogs(env: NodeJS.ProcessEnv, test?: LogsTest): Promise
     log(`[otel] logs are on: records export to ${where}`);
     return {
       flush,
-      ship: (line, level, writtenAt) => {
+      ship: (line, level, writtenAt, run) => {
         try {
-          const record = logRecordOf(cut(line), level, writtenAt);
+          const record = logRecordOf(cut(line), level, writtenAt, run);
           logger.emit({
             body: record.body,
             timestamp: record.timestamp,

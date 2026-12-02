@@ -65,6 +65,7 @@ import { sweepEndedScratch } from "./scratch-sweep.js";
 import { runCensus } from "../run-census.js";
 import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
+import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
@@ -773,12 +774,14 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       onEvent: (event) => {
         // Off the event loop when stdout or stderr is a file (line-out.ts): a disk that stalls never holds its renews.
         // Each a log record too (line-out.ts): an error at `error`, a refusal and a lost claim at `warn`.
-        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "", event.type === "error" ? "error" : "warn");
+        // A line of a run (beside.ts eventRun) is in the run's trace, its run named, whether or not its words have a field.
+        const run = eventRun(event);
+        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "", event.type === "error" ? "error" : "warn", run);
         const line = said(runnerOf, event);
-        if (line) outLine(line, event.type === "claim-lost" ? "warn" : "info");
+        if (line) outLine(line, event.type === "claim-lost" ? "warn" : "info", run);
         // Its metric line beside it (runner-metrics.ts): claims, hand-backs by cause, the drain.
         const metric = metricLine(runnerOf, event);
-        if (metric) outLine(metric);
+        if (metric) outLine(metric, "info", run);
       },
     });
   } catch (error) {

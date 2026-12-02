@@ -191,20 +191,21 @@ const writerFor = (fd: number): LineWriter | null => {
 /** A log line's level, said by its caller: a runner writes its log to stderr, and it is `info` there too. */
 export type LineLevel = "info" | "warn" | "error";
 
-/** A line of serve's on stdout, and a log record at `level` (null: none, the line is no log record). */
-export function outLine(line: string, level: LineLevel | null = "info"): void {
+/** A line of serve's on stdout, and a log record at `level` (null: none, the line is no log record); `run`, the run a
+ *  line in words is of (otel/logs.ts logRecordOf), puts its record in the run's trace. */
+export function outLine(line: string, level: LineLevel | null = "info", run?: string): void {
   const writer = writerFor(1);
   if (writer) writer.line(line);
   else console.log(line);
-  if (level) ship(line, level);
+  if (level) ship(line, level, run);
 }
 
-/** A line of serve's on stderr, and a log record at `level` (null: none, the line is no log record). */
-export function errLine(line: string, level: LineLevel | null = "info"): void {
+/** A line of serve's on stderr, and a log record at `level` (null: none, the line is no log record), as outLine's. */
+export function errLine(line: string, level: LineLevel | null = "info", run?: string): void {
   const writer = writerFor(2);
   if (writer) writer.line(line);
   else console.error(line);
-  if (level) ship(line, level);
+  if (level) ship(line, level, run);
 }
 
 /** The most log lines that wait for the logs exporter to load at a process's first line: past it a line is left out of
@@ -212,15 +213,15 @@ export function errLine(line: string, level: LineLevel | null = "info"): void {
 const SHIP_WAITING = 1_000;
 
 /** This process's log records: undefined until its first log line, null when logs are off (or failed to start). */
-let shipping: { ready?: LogShipper; loading: Promise<LogShipper | undefined>; waiting: [string, LineLevel, number][]; left: number } | null | undefined;
+let shipping: { ready?: LogShipper; loading: Promise<LogShipper | undefined>; waiting: [string, LineLevel, number, string | undefined][]; left: number } | null | undefined;
 
 /** `line` as a log record at `level`, when logs are on: never throws, never waits. */
-function ship(line: string, level: LineLevel): void {
+function ship(line: string, level: LineLevel, run?: string): void {
   try {
     if (shipping === undefined) shipping = logsOn(process.env) ? startShipping() : null;
     if (!shipping) return;
-    if (shipping.ready) return shipping.ready.ship(line, level, Date.now());
-    if (shipping.waiting.length < SHIP_WAITING) shipping.waiting.push([line, level, Date.now()]);
+    if (shipping.ready) return shipping.ready.ship(line, level, Date.now(), run);
+    if (shipping.waiting.length < SHIP_WAITING) shipping.waiting.push([line, level, Date.now(), run]);
     else shipping.left++;
   } catch {
     // A record that fails is never its line's failure, nor the process's.
@@ -241,7 +242,7 @@ function startShipping(): NonNullable<typeof shipping> {
         shipping = null;
         return undefined;
       }
-      for (const [line, level, at] of state.waiting) shipper.ship(line, level, at);
+      for (const [line, level, at, run] of state.waiting) shipper.ship(line, level, at, run);
       if (state.left > 0) console.warn(`[otel] ${state.left} log line${state.left === 1 ? " was" : "s were"} left out of the export while it started`);
       state.waiting = [];
       state.ready = shipper;

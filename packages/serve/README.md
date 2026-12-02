@@ -260,7 +260,8 @@ lines go to the same backend from this release on, and `OTEL_LOGS_EXPORTER=none`
 `OTEL_EXPORTER_OTLP_LOGS_HEADERS` over them), resource (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`) and endpoint
 rule ([Traces](#traces-opentelemetry)). A record is the line itself, its time the line's `at`, its event name the line's
 `event`, and each of its fields an attribute under `agentrun.` (`agentrun.run`, `agentrun.status`); a line with a run
-carries the run's trace id, so a backend shows a run's lines in its trace. Its severity is INFO, WARN for a runner that
+carries the run's trace id, so a backend shows a run's lines in its trace. A runner's line in words about a run (a lost
+claim, an error while it held the run) carries `agentrun.run` and the run's trace id too. Its severity is INFO, WARN for a runner that
 lost a claim or refuses to claim, and ERROR for a runner's error, whichever stream the line is on. The runner's gauge
 line (`runner_gauge`, once a minute) is not sent, and `AGENTRUN_LOG=quiet` leaves the request lines out of the records
 as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line

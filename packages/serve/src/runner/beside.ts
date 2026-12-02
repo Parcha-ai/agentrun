@@ -1,7 +1,7 @@
 // A runner beside a server on the same data directory: the CLI start's server-and-runner, the `runner` subcommand and
 // the template eval's in-process server (template-eval.ts), which would otherwise leave every run it starts queued.
 import { maxRunsOf } from "../host.js";
-import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { errLine, flushLines, type LineLevel, LINES_FLUSH_MS, outLine } from "../line-out.js";
 import { durationMs } from "../print.js";
 import { RUNNER_LOOPS, RUNNER_RENEWAL_BOUND_MS, type RunnerEvent, runnerCloseBoundMs } from "./runner.js";
 
@@ -47,7 +47,7 @@ export function besideStopping(server: { runs: number; boundMs: number }, held: 
  *  a remote provider's create takes, so a machine that dials the server lands in this process's hub. Returns the runner
  *  and a close() that stops both and closes its store. `loopsTold`: `loops` was given (besideRunnerOptions), so on uid
  *  isolation a number past the helper's slots is refused rather than cut. */
-export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string) => void; onRunEnded?: (status: string) => void } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
+export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs, env, janitor, ownProcesses, hub, beside, dial, mcpLoopback, mcpOwn, serverFacts, ollamaHost, evalFakes, harnessInstall, onLine, onRunEnded }: { loops?: number; loopsTold?: boolean; drainMs?: number; env?: NodeJS.ProcessEnv; ollamaHost?: string; janitor?: boolean; ownProcesses?: boolean; hub?: import("@parcha/agentrun-computer").AttachHub; beside?: { readonly runner: string; readonly incarnation: string }; dial?: import("@parcha/agentrun-computer").HostedDial; mcpLoopback?: boolean; mcpOwn?: readonly string[]; serverFacts?: () => import("../serves-others.js").ServesOthersFacts; evalFakes?: (agentId: string) => import("./adapter-run-spec.js").EvalFakes | undefined; harnessInstall?: import("../harness-install.js").HarnessInstaller; onLine?: (line: string, level: LineLevel | null, run?: string) => void; onRunEnded?: (status: string) => void } = {}): Promise<{ runner: Awaited<ReturnType<typeof import("./runner.js")["startRunner"]>>; close: () => Promise<void> }> {
   // A paired box in the server's hub is held under a route naming this runner, which the server must know: never one
   // without the other.
   if (hub !== undefined && beside === undefined) throw new Error("a runner beside a server takes the server's hub with the name and incarnation the server gave it (Serve.beside)");
@@ -139,12 +139,12 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { sayLoginRunner } = await import("../claude-login-token.js");
   sayLoginRunner(dataDir, name, isolation?.kind === "uid" ? "uid" : "process");
   const said = (event: RunnerEvent) => {
-    // Each a log record too (line-out.ts): an error at `error`, a lost claim or a refusal at `warn`.
-    const trouble = troubleLine(name, event);
-    for (const { line, error } of besideLines(name, event, { metricLine, troubleLine, runLine })) {
-      if (onLine) onLine(line);
-      else if (error) errLine(line, "error");
-      else outLine(line, line === trouble ? "warn" : "info");
+    // Each a log record too (line-out.ts), at its level (besideLines), in its run's trace when it is of one; `onLine`
+    // (a launcher in this process: template-eval.ts hands errLine) takes the same level and run.
+    for (const { line, error, level, run } of besideLines(name, event, { metricLine, troubleLine, runLine })) {
+      if (onLine) onLine(line, level, run);
+      else if (error) errLine(line, level, run);
+      else outLine(line, level, run);
     }
     // The server's anonymous counts (telemetry.ts) hear a run's end: its state alone, never which run or agent.
     if (event.type === "ended") onRunEnded?.(event.status);
@@ -167,7 +167,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // The janitor's sweep is cut and waited for on a bound of its own, beside the runner's close, never before it.
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
-  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line) : outLine(line, null)) });
+  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)) });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains
   // the ones out, within the window the close hands, before the store closes: a refresh token OpenAI spent leaves its
@@ -192,19 +192,32 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   };
 }
 
-/** The lines runner `name` beside a server says for `event`, in order, each with whether it goes to stderr (`error`): its
- *  metric line (runner-metrics.ts metricLine: a claim, a hand-back by cause, a lost claim, the drain), then its trouble
- *  (main.ts troubleLine: a lost claim, an error) or else its run's start or end (print.ts runLine). A lost claim says
- *  both its metric and its trouble. The three are handed in, as runnerBeside imports them on its start. */
-export function besideLines(name: string, event: RunnerEvent, say: { metricLine: (name: string, event: RunnerEvent) => string | undefined; troubleLine: (name: string, event: RunnerEvent) => string | undefined; runLine: (event: RunnerEvent) => string | undefined }): { line: string; error: boolean }[] {
-  const lines: { line: string; error: boolean }[] = [];
+/** The lines runner `name` beside a server says for `event`, in order, each with whether it goes to stderr (`error`), its
+ *  log record's level and the event's run (main.ts eventRun): its metric line (runner-metrics.ts metricLine: a claim, a
+ *  hand-back by cause, a lost claim, the drain), then its trouble (main.ts troubleLine: a lost claim or a refusal at
+ *  `warn`, an error at `error`) or else its run's start or end (print.ts runLine). A lost claim says both its metric and
+ *  its trouble. The three are handed in, as runnerBeside imports them on its start. */
+/** The run an event of a runner is of, when it is of one: a claim's, a lost claim's, an error's while it held one. */
+export const eventRun = (event: RunnerEvent): string | undefined => (event.type === "claimed" ? event.claim.runId : "runId" in event ? event.runId : undefined);
+
+/** A line of a runner beside a server: its text, whether it goes to stderr, its log record's level, and its run. */
+export interface BesideLine {
+  readonly line: string;
+  readonly error: boolean;
+  readonly level: LineLevel;
+  readonly run?: string;
+}
+
+export function besideLines(name: string, event: RunnerEvent, say: { metricLine: (name: string, event: RunnerEvent) => string | undefined; troubleLine: (name: string, event: RunnerEvent) => string | undefined; runLine: (event: RunnerEvent) => string | undefined }): BesideLine[] {
+  const run = eventRun(event);
+  const lines: BesideLine[] = [];
   const metric = say.metricLine(name, event);
-  if (metric) lines.push({ line: metric, error: false });
+  if (metric) lines.push({ line: metric, error: false, level: "info", ...(run ? { run } : {}) });
   const trouble = say.troubleLine(name, event);
-  if (trouble) lines.push({ line: trouble, error: event.type === "error" });
+  if (trouble) lines.push({ line: trouble, error: event.type === "error", level: event.type === "error" ? "error" : "warn", ...(run ? { run } : {}) });
   else {
     const line = say.runLine(event);
-    if (line) lines.push({ line, error: false });
+    if (line) lines.push({ line, error: false, level: "info", ...(run ? { run } : {}) });
   }
   return lines;
 }
