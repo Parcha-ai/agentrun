@@ -257,13 +257,22 @@ function anyOfWhereWidened(copy: Record<string, unknown>, lowered: Map<object, s
     moved.push(pointer);
   }
   if (moved.length) {
-    const refs = positions(copy).filter(({ node }) => typeof node.$ref === "string" && node.$ref.startsWith("#/"));
-    for (const at of moved) {
-      const from = `#${at}/oneOf`;
-      for (const { node } of refs) {
-        const ref = node.$ref as string;
-        if (ref === from || ref.startsWith(`${from}/`)) node.$ref = `#${at}/anyOf${ref.slice(from.length)}`;
+    // A `#/...` reference is a pointer into its own resource: the nearest node at or above it with an `$id` (the root
+    // when none is). It is rewritten only for a oneOf moved inside that resource, and stays relative to it. (A reference
+    // that is not `#...` is refused by the shared check before this copy is offered.)
+    const all = positions(copy);
+    const resources = all.filter(({ pointer, node }) => pointer !== "" && typeof node.$id === "string").map(({ pointer }) => pointer);
+    const within = (pointer: string, base: string) => pointer === base || pointer.startsWith(`${base}/`);
+    const resourceOf = (pointer: string) => resources.filter((base) => within(pointer, base)).reduce((a, b) => (b.length > a.length ? b : a), "");
+    for (const { pointer, node } of all) {
+      if (typeof node.$ref !== "string" || !node.$ref.startsWith("#/")) continue;
+      const base = resourceOf(pointer);
+      let target = `${base}${node.$ref.slice(1)}`;
+      for (const at of moved) {
+        const from = `${at}/oneOf`;
+        if (within(from, base) && within(target, from)) target = `${at}/anyOf${target.slice(from.length)}`;
       }
+      node.$ref = `#${target.slice(base.length)}`;
     }
   }
   return stuck;

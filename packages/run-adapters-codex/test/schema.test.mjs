@@ -446,6 +446,22 @@ test('a oneOf with a branch the model\'s copy widens is offered as anyOf, so a v
   assert.deepEqual(copy.properties.p.anyOf[0], { type: 'string', maxLength: 3 });
   assert.equal(reffed.properties.q.$ref, '#/properties/p/oneOf/0', 'the original is never changed');
   assert.ok(takes(copy, { p: 'abc', q: 'abc' }) && !takes(copy, { p: 'abc', q: 7 }), 'the moved $ref still resolves');
+  // A `#/...` $ref is a pointer into its own resource (the nearest `$id` at or above it): a oneOf moved in another resource
+  // leaves it alone, and one moved in its own is followed, relative to that resource.
+  const resource = (branch) => ({ $id: 'https://example.com/r', type: 'object', oneOf: [branch, { required: ['n'] }], properties: { s: { type: 'string' }, n: { type: 'number' }, again: { $ref: '#/oneOf/0' } } });
+  const nested = (branch) => ({ type: 'object', oneOf: [{ required: ['a'], properties: { a: { maxLength: 3 } } }, { required: ['b'] }], properties: { a: { type: 'string' }, b: { type: 'string' }, r: { $ref: '#/$defs/R' }, first: { $ref: '#/$defs/R/oneOf/0' } }, $defs: { R: resource(branch) } });
+  const apart = lowerForCodex(nested({ required: ['s'] })).schema;
+  assert.ok(apart.anyOf && apart.$defs.R.oneOf, 'the root moved; the resource\'s oneOf, which nothing widens, did not');
+  assert.equal(apart.$defs.R.properties.again.$ref, '#/oneOf/0', 'the resource\'s own pointer is not the root\'s');
+  assert.equal(apart.properties.first.$ref, '#/$defs/R/oneOf/0');
+  const inside = lowerForCodex(nested({ required: ['s'], properties: { s: { maxLength: 3 } } })).schema;
+  assert.ok(inside.anyOf && inside.$defs.R.anyOf && !inside.$defs.R.oneOf);
+  assert.equal(inside.$defs.R.properties.again.$ref, '#/anyOf/0', 'followed, relative to its resource');
+  assert.equal(inside.properties.first.$ref, '#/$defs/R/anyOf/0', 'followed from the root, through the resource');
+  for (const [name, copied] of Object.entries({ apart, inside })) {
+    assert.ok(takes(copied, { a: 'x', r: { s: 'abc', again: { s: 'abc' } } }), `${name}: every $ref still resolves`);
+    assert.ok(!takes(copied, { a: 'x', r: { s: 'abc', again: { n: 1 } } }), `${name}: and still checks`);
+  }
   // A oneOf beside an anyOf of its own is never moved under an allOf (a shape the adapter refuses): one only a bound
   // Codex strips widens is left as it is, and offered; one a lowered keyword widens is refused there.
   const bounded = P({ anyOf: [{ type: 'string' }, { type: 'number' }], oneOf: [{ type: 'string', maxLength: 3 }, { type: 'number' }] });
