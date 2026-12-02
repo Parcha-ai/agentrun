@@ -9,6 +9,8 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 
 let metaschema: Ajv2020 | undefined;
+/** The one instance every tool's argument check is compiled in (toolArgumentsCheck). */
+let arguments2020: Ajv2020 | undefined;
 
 const isPlain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const pointer = (path: string) => path || "/";
@@ -80,4 +82,38 @@ export function toolSchemaProblems(tool: string, schema: unknown): string[] {
     for (let i = next.length - 1; i >= 0; i -= 1) pending.push(next[i]!);
   }
   return problems;
+}
+
+/** The most problems one call's arguments are refused with: the rest are counted, not listed. */
+const ARGUMENT_PROBLEMS_SAID = 20;
+
+/** A check of a tool's call arguments against its whole input `schema`, compiled once, for a host to run before it sends
+ *  a call: the problems of one call's arguments, one `<JSON pointer>: <why>` each (the property name too, where a name is
+ *  what is wrong), empty when they are valid. A harness may offer its model a copy of the schema with some shapes taken
+ *  out (Codex's lowered copy): this holds each call to the original. The schema is read as 2020-12 whatever `$schema`
+ *  it names, as toolSchemaProblems reads it; `format` is not checked (no format is known to every host). One Ajv cannot
+ *  compile is `{ uncompiled }`, saying why, and the caller sends its calls unchecked: a tool the harnesses already took
+ *  is not refused here for what the validator does not support. */
+export function toolArgumentsCheck(schema: unknown): ((args: unknown) => string[]) | { uncompiled: string } {
+  let validate: ReturnType<Ajv2020["compile"]>;
+  try {
+    if (!isPlain(schema)) return { uncompiled: "the schema is not an object" };
+    const { $schema: _dialect, ...body } = schema;
+    // `addUsedSchema: false`: a schema's own `$id` is never kept in the shared instance, so two tools may name one.
+    arguments2020 ??= new Ajv2020({ strict: false, allErrors: true, validateFormats: false, addUsedSchema: false, logger: false });
+    validate = arguments2020.compile(body);
+  } catch (error) {
+    return { uncompiled: String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 200) };
+  }
+  return (args) => {
+    if (validate(args)) return [];
+    const errors = validate.errors ?? [];
+    const lines = errors.slice(0, ARGUMENT_PROBLEMS_SAID).map((error) => {
+      const name = typeof error.propertyName === "string" ? ` (the property name ${JSON.stringify(error.propertyName)})` : "";
+      const extra = typeof error.params?.additionalProperty === "string" ? ` (${JSON.stringify(error.params.additionalProperty)})` : "";
+      return `${pointer(error.instancePath)}${name}: ${error.message ?? "invalid"}${extra}`;
+    });
+    if (errors.length > ARGUMENT_PROBLEMS_SAID) lines.push(`and ${errors.length - ARGUMENT_PROBLEMS_SAID} more`);
+    return lines;
+  };
 }

@@ -19,13 +19,13 @@
 // to monid alone: never in the tool's input, its answer, or the run's computer. A run in a process of its own is never
 // handed it (run-child-host.ts): its runner makes each call for it (monidCaller, over held.ts monidCall) on the runner's
 // own read of the pin, and the run's process files the answer (monidWhereHeld).
-import type { HostTool } from "@parcha/agentrun-kernel";
+import { type HostTool, toolArgumentsCheck } from "@parcha/agentrun-kernel";
 import { wireName } from "../catalog.js";
 import { fauxFetch } from "../decisions.js";
 import { chargeOf, CLIP, estimateOf, FAUX_MONID_ENV, MONID_KEY_ENV, type MonidAnswer, monidClient, monidText, uncharged } from "../monid.js";
 import { money } from "../cap.js";
 import { GIVEN_BACK, type PaidBooking, paidLedger, paidStep, stopRun, unbookedRefusal } from "../paid-calls.js";
-import { monidNameOf } from "../tool-names.js";
+import { argumentsRefused, monidNameOf } from "../tool-names.js";
 import type { MonidPinBody } from "../store/index.js";
 import type { Json } from "../validate.js";
 import type { Workspace } from "../workspace/index.js";
@@ -74,7 +74,9 @@ export function monidWhereHeld(pin: MonidPinBody | undefined, env: NodeJS.Proces
 }
 
 /** One host tool per endpoint of `pin`, each call made by `call` and its answer read as monidText reads it (an answer
- *  too long for the model filed in `work()`); undefined when the pin holds none. */
+ *  too long for the model filed in `work()`); undefined when the pin holds none. Each call's arguments are checked against
+ *  the endpoint's whole pinned input first (toolArgumentsCheck): a harness may have offered its model a lowered copy of it
+ *  (Codex's), and a call the original refuses is answered with why, never sent, held, estimated or charged. */
 function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: MonidCall): ClaimMonid | undefined {
   const names = Object.keys(pin ?? {});
   if (!pin || !names.length) return undefined;
@@ -85,6 +87,9 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
     const pinned = pin[name]!;
     const wire = wireName(name);
     catalog.set(wire, name);
+    // A pinned input Ajv cannot compile is not checked here (its calls go as they did before this check): the save took
+    // it, and the harnesses carry it; monid checks the input it is sent.
+    const check = toolArgumentsCheck(pinned.input);
     return [{
       name: wire,
       description: pinned.description,
@@ -92,6 +97,8 @@ function monidTools(pin: MonidPinBody | undefined, work: () => Workspace, call: 
       // Never sent twice: a call a crash cut off is answered interrupted, never run again.
       replay: "never" as const,
       call: async (args, context) => {
+        const wrong = typeof check === "function" ? check(args ?? {}) : [];
+        if (wrong.length) return { text: argumentsRefused(name, wrong, "nothing was sent to monid or charged"), isError: true };
         const answer = await call(name, args ?? {}, { signal: context.signal, callId: context.callId });
         // The run's files are read only for an answer too long for the model (monidText), never for a refusal.
         const whole = JSON.stringify(answer);
@@ -221,7 +228,7 @@ type Held = { usd: number; basis: string };
 
 /** The claim's MCP with the run's monid endpoints beside it: the one catalog seam the loop reads (AdapterRunSpec.mcp).
  *  Its credentials' hooks are MCP's alone, and so is the closure of a pinned tool's arguments (argumentsOf: the gate's
- *  settings pins are on MCP tools; a monid endpoint's input is held to its pinned schema by the harness), and so is each
+ *  settings pins are on MCP tools; a monid endpoint's input is held to its pinned schema by its tool's call, above), and so is each
  *  tool's effect (effectOf: Allow reads and the destructive confirm read an MCP tool's annotations; an endpoint has none). */
 export function withMonid(mcp: ClaimMcp | undefined, monid: ClaimMonid | undefined): ClaimMcp | undefined {
   if (!monid) return mcp;

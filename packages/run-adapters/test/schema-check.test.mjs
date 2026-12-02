@@ -35,3 +35,27 @@ test('a schema that is not JSON (a cycle in its objects, a BigInt) is refused at
   assert.deepEqual(rest, []);
   assert.match(toolSchemaProblems('big', { type: 'object', properties: { n: { type: 'integer', maximum: 10n } } })[0], /^big: \/: the schema is not JSON/);
 });
+
+test('toolArgumentsCheck holds a call to the whole schema, one line per problem by JSON pointer, and compiles once', async () => {
+  const { toolArgumentsCheck } = await import('@parcha/agentrun-kernel');
+  const schema = { $schema: 'http://json-schema.org/draft-07/schema#', $id: 'https://example.com/answer', type: 'object', additionalProperties: false, properties: { body: { type: 'object', properties: { outputSchema: { type: 'object', propertyNames: { pattern: '^[a-z]+$' } }, n: { type: 'integer', not: { const: 0 } }, when: { type: 'string', format: 'date' } }, dependentRequired: { n: ['outputSchema'] } } } };
+  const check = toolArgumentsCheck(schema);
+  assert.equal(typeof check, 'function', JSON.stringify(check));
+  assert.deepEqual(check({ body: { outputSchema: { abc: 1 }, n: 2, when: 'not a date' } }), [], 'valid; a format is not checked');
+  assert.deepEqual(check({ body: { outputSchema: { ABC: 1 } }, extra: true }), [
+    '/: must NOT have additional properties ("extra")',
+    '/body/outputSchema (the property name "ABC"): must match pattern "^[a-z]+$"',
+    '/body/outputSchema: property name must be valid',
+  ]);
+  assert.deepEqual(check({ body: { n: 0 } }), ['/body/n: must NOT be valid', '/body: must have property outputSchema when property n is present']);
+  // Two tools may carry one `$id`: neither is kept in the shared instance.
+  assert.equal(typeof toolArgumentsCheck(schema), 'function');
+  // A schema Ajv cannot compile is said, never thrown: the caller sends its calls unchecked.
+  assert.match(toolArgumentsCheck({ type: 'object', properties: { a: { $ref: '#/nope' } } }).uncompiled, /can't resolve reference/);
+  assert.equal(typeof toolArgumentsCheck(null).uncompiled, 'string');
+  // At most 20 lines, and the rest counted.
+  const many = toolArgumentsCheck({ type: 'object', properties: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`p${i}`, { type: 'string' }])) });
+  const lines = many(Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`p${i}`, i])));
+  assert.equal(lines.length, 21);
+  assert.equal(lines.at(-1), 'and 10 more');
+});

@@ -114,3 +114,8 @@ export const sameWireWords = (tool: string, other: string, wire: string): string
 /** Why `harness` drops or retypes the input of the catalog tool `tool` (its facts' schemaProblems, `dropped` the first,
  *  said under the tool's wire name): the words a save's blocker and a saved MCP server's read both say. */
 export const droppedWords = (tool: string, harness: string, dropped: string): string => `The tool ${tool} cannot be offered on ${harness}: ${dropped.replace(/^[A-Za-z0-9_-]+: /, "")}.`;
+
+/** What a catalog tool's call whose arguments its whole input schema refuses (toolArgumentsCheck's `lines`) answers the
+ *  model, by the tool's catalog `name`; `unsent` says what did not happen. */
+export const argumentsRefused = (name: string, lines: readonly string[], unsent: string): string =>
+  `The arguments of ${name} do not match its input schema, so ${unsent}. Fix them and call it again:\n${lines.map((line) => `- ${line}`).join("\n")}`;

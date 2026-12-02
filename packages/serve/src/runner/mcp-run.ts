@@ -14,7 +14,7 @@
 // unopened refusal, the URL check per call, the scrub of each call's credentials held only while that call is out, prices
 // on the run's one ledger and the not-metered booking on the run's root.
 import { type HeldRedact, mustHold } from "./redact.js";
-import type { HostTool } from "@parcha/agentrun-kernel";
+import { type HostTool, toolArgumentsCheck } from "@parcha/agentrun-kernel";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import { wireName } from "../catalog.js";
@@ -29,7 +29,7 @@ import { onPublicHttpsAlone } from "../mcp-api-only-origins.js";
 import { mcpRowKey } from "../mcp-workspace.js";
 import { privateOAuthHosts } from "../mcp-private-hosts.js";
 import type { Store } from "../store/index.js";
-import { mcpNameOf } from "../tool-names.js";
+import { argumentsRefused, mcpNameOf } from "../tool-names.js";
 import { UNUSABLE, unconnectedWords } from "../mcp-probe.js";
 import { type ApprovalPrice, mcpToolName, permissionKeys, pinnedEffect, type ToolEffect } from "../tool-gate.js";
 import type { Claim } from "./loop-contract.js";
@@ -280,6 +280,10 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       catalog.set(wire, name);
       const properties = (tool.inputSchema as { properties?: unknown } | undefined)?.properties;
       if (typeof properties === "object" && properties !== null && !Array.isArray(properties)) declared.set(name, new Set(Object.keys(properties)));
+      // Each call's arguments are checked against the tool's whole listed schema before it is sent: a harness may have
+      // offered its model a lowered copy (Codex's). A schema Ajv cannot compile is not checked here (its calls go as
+      // they did before this check): the server checks the arguments it is sent.
+      const check = toolArgumentsCheck(tool.inputSchema);
       tools.push({
         name: wire,
         description: tool.description || tool.title || `${tool.name}, a tool of the MCP server ${server}.`,
@@ -287,6 +291,8 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         // Never sent twice: a call a crash cut off is answered interrupted, never run again.
         replay: "never",
         call: async (args, context) => {
+          const wrong = typeof check === "function" ? check(args ?? {}) : [];
+          if (wrong.length) return { text: argumentsRefused(name, wrong, `nothing was sent to the MCP server ${server}`), isError: true };
           const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },

@@ -506,6 +506,18 @@ test("codex: an agent granted mcp:fake/add calls it as a host tool, mcp_fake__ad
   assert.deepEqual(leaked, [], "no file under the data directory, the store among them, holds the token");
 });
 
+// Pi checks a call's arguments itself before the host sees it; Codex does not, and is offered a lowered copy.
+test("codex: a call whose arguments do not match the tool's input schema is answered so, in words, and nothing reaches the server", { timeout: 90_000 }, async (t) => {
+  const { api } = await codexServe(t);
+  const fake = await addFake(t, api);
+  assert.equal((await retried(api)("POST", "/agents", agent("codex-misadder", { harness: "codex", tools: ["mcp:fake/add"], tool_settings: ALLOW_FAKE }))).status, 201);
+  const runId = await runOf(api, "codex-misadder", 'call mcp_fake__add {"a":"two","b":3}');
+  const { rows, last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed", JSON.stringify(rows.filter((row) => row.kind === "error" || row.kind.startsWith("tool"))));
+  assert.equal((await api("GET", `/runs/${runId}`)).body.result?.final_answer, "mcp_fake__add failed: The arguments of mcp:fake/add do not match its input schema, so nothing was sent to the MCP server fake. Fix them and call it again:\n- /a: must be number");
+  assert.deepEqual(calls(fake), [], "nothing reached the server");
+});
+
 // moved: covered by test/runner-mcp-cli.test.mjs#C6: a run that grants no MCP tool hands its CLI no MCP tool, and the server sees nothing (a CLI's config lives in its run's scratch folder, swept at the run's end on the runner)
 
 

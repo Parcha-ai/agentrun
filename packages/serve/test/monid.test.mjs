@@ -311,6 +311,41 @@ test("under a cap, a pinned endpoint is refused before it is sent unless the run
   assert.equal(said(await run(await toolLedger(undefined))).status, "COMPLETED", "with no cap, it runs");
 });
 
+test("a pinned endpoint's call is checked against its whole pinned input first: wrong arguments are an error, sent to no one and charged nothing; right ones run; a schema that cannot compile is not checked", async (t) => {
+  const work = await scratch(t);
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, [MONID_KEY_ENV]: KEY };
+  // propertyNames is one Codex is offered lowered: the host holds the call to it.
+  const input = { type: "object", properties: { body: { type: "object", properties: { name: { type: "string" } }, required: ["name"], propertyNames: { pattern: "^[a-z]+$" } } }, required: ["body"], additionalProperties: false };
+  const pin = { [ENRICH]: { description: "Enrich a person.", input, usd: 0.003 } };
+  const { tools: [tool] } = monidForClaim(pin, env, () => localWorkspace(work));
+  let ids = 0;
+  const run = (paid, args, called = tool) => {
+    const callId = `c${(ids += 1)}`;
+    return bookedIn({ call: callId, paid }, () => called.call(args, { callId, signal: new AbortController().signal, attempt: 0 }));
+  };
+  const from = calls.length;
+  const ledger = await toolLedger(5);
+  const missing = await run(ledger, { body: {} });
+  assert.equal(missing.isError, true);
+  assert.equal(missing.text, `The arguments of ${ENRICH} do not match its input schema, so nothing was sent to monid or charged. Fix them and call it again:\n- /body: must have required property 'name'`);
+  const named = await run(ledger, { body: { name: "Ada", Nick: "A" } });
+  assert.equal(named.isError, true);
+  assert.match(named.text, /\n- \/body \(the property name "Nick"\): must match pattern "\^\[a-z\]\+\$"/, named.text);
+  const extra = await run(ledger, { name: "Ada" });
+  assert.equal(extra.isError, true);
+  assert.match(extra.text, /\n- \/: must NOT have additional properties \("name"\)/, extra.text);
+  assert.deepEqual(calls.slice(from), [], "nothing was inspected or sent");
+  assert.deepEqual([ledger.spentUsd(), ledger.heldUsd()], [0, 0], "nothing held or booked");
+  const ran = await run(ledger, { body: { name: "Ada" } });
+  assert.equal(ran.isError ?? false, false, ran.text);
+  assert.deepEqual(sent(from), ["POST /v1/run"], "right arguments run");
+  // A tuple `items` does not compile under 2020-12: the call is not checked here, and monid holds its own input.
+  const tuple = { [ENRICH]: { description: "Enrich a person.", input: { type: "object", properties: { pair: { type: "array", items: [{ type: "string" }] } } }, usd: 0.003 } };
+  const { tools: [unchecked] } = monidForClaim(tuple, env, () => localWorkspace(work));
+  assert.equal((await run(await toolLedger(5), { pair: [1] }, unchecked)).isError ?? false, false, "not checked, so sent");
+  assert.deepEqual(sent(from), ["POST /v1/run", "POST /v1/run"]);
+});
+
 test("a template eval's monid unavailable: every endpoint, fixed-price or priced by usage, answers as monid unreachable does, sends nothing, and holds or books nothing", async (t) => {
   const work = await scratch(t);
   // The faux and its key are there: the fake must answer in their place, never reach them.
