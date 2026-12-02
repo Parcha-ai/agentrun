@@ -108,7 +108,7 @@ import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-che
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { type MonidFake, monidWhereHeld, withMonid } from "./monid-run.js";
+import { type MonidFake, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
@@ -1021,7 +1021,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // The run's computer off for the run (its first deny's, this claim's or an earlier one's) is on the run's journal.
   // The run's tool quotas are kept at its gate, which reads the journal's calls by their catalog names: the run's MCP and
   // monid tools' (`catalog`, made below, before any call reaches the gate).
-  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name), schemaOf: (name: string) => mcp.schemaOf?.(name) } : {}), facts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind), ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}), ...(launch.toolQuotas?.some((quota) => quota.check === true) ? { check: runToolCheck((deps.toolCheck ?? toolCheckOf(deps.store.settings, deps.data)), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }) } : {}), catalogOf: (wire: string) => catalog?.catalogOf(wire) ?? mcp?.catalogOf(wire) });
+  const gate = await adapterRunGate(deps.store, claim, revision, ws.workspace, tools.shell, { ...(mcp ? { effectOf: (name: string) => mcp.effectOf(name), argumentsOf: (name: string) => mcp.argumentsOf(name) } : {}), schemaOf: (name: string) => mcp?.schemaOf?.(name) ?? monidSchemaOf(revisionRow.monidPin ?? undefined, name), facts, names: tools.names, turnedOff: offAlready !== undefined, onComputerOff: (kind) => recordComputerOff(run.harness, kind), ...(launch.toolQuotas?.length ? { quotas: launch.toolQuotas } : {}), ...(launch.toolQuotas?.some((quota) => quota.check === true) ? { check: runToolCheck((deps.toolCheck ?? toolCheckOf(deps.store.settings, deps.data)), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }) } : {}), catalogOf: (wire: string) => catalog?.catalogOf(wire) ?? mcp?.catalogOf(wire) });
   // A park lets a computer the gate turned off go rather than keep it (SpecHolds Held.computerOff).
   holds.hold({ computerOff: gate.computerOff });
 

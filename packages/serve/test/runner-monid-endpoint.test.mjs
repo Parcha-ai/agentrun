@@ -24,6 +24,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { bookedIn } = await import("../dist/paid-calls.js");
 const { FAUX_MONID_ENV } = await import("../dist/monid.js");
 const { FAUX_ENV } = await import("../dist/model.js");
@@ -94,6 +95,26 @@ test("each pinned endpoint is one host tool of its own; a call books under its o
   assert.deepEqual(booked.map((row) => [row.kind, row.tool, row.charged_by, row.heldUsd ?? row.usd]), [["agentrun.tool_started", MATCH, "monid", 0.026], ["agentrun.tool_cost", MATCH, "monid", 0.026]], JSON.stringify(booked));
   assert.deepEqual(sent().map((call) => call.path), ["/v1/run"], "sent once");
 });
+
+// A tool quota's check puts an endpoint's call to the host as it puts an MCP tool's (tool-quotas.ts checkedArguments): by
+// the endpoint's pinned input schema, a string it marks as encoded bytes stands as a note of its size. So a call with a
+// file past what a check takes is checked and allowed, never refused as too large for the check. Both gates: pi's spec
+// and the CLI spec build their own.
+const PHOTO_INPUT = { type: "object", properties: { body: { type: "object", required: ["name"], properties: { name: { type: "string" }, photo: { type: "string", contentEncoding: "base64" } } } }, required: ["body"] };
+for (const [name, build, harness] of [["pi's spec", adapterRunSpecFromLaunch, undefined], ["the CLI spec (opencode)", cliRunSpecFromLaunch, "opencode"]]) {
+  test(`${name}: a checked call of a pinned endpoint is put to the host by its pinned schema: a 300 KiB photo marked base64 is a note of its size, and the call is allowed`, async (t) => {
+    const asked = [];
+    const { spec } = await specFor(t, {
+      body: { tools: [MATCH], ...(harness ? { harness } : {}) }, monidPin: { [MATCH]: { ...PIN[MATCH], input: PHOTO_INPUT } }, keys: { MONID_API_KEY: KEY }, env: harness ? { [FAUX_MONID_ENV]: FAUX_MONID, OPENAI_API_KEY: `not-a-secret-${"openai"}` } : env(),
+      settings: { [MATCH]: { permission: "allow" } }, launch: { toolQuotas: [{ tools: [MATCH], check: true }], ...(harness ? { harness, model: { provider: "openai", modelId: "gpt-6.1-sol" } } : {}) },
+      deps: { toolCheck: async (question) => (asked.push(question), { keep: true }) }, build,
+    });
+    const photo = Buffer.alloc(300 * 1024, 0xff).toString("base64");
+    const answer = await spec.gate({ callId: "c1", tool: MATCH, args: { body: { name: "Ada", photo } } }, {});
+    assert.equal(answer, "allow", JSON.stringify(answer).slice(0, 600));
+    assert.deepEqual(asked.map((question) => [question.tool, question.arguments]), [[MATCH, { body: { name: "Ada", photo: `[${300 * 1024} bytes of encoded content, left out of the check]` } }]]);
+  });
+}
 
 test("a pinned endpoint's call that does not fit the cap is refused unsent, in the cap's words naming it", async (t) => {
   const sent = callLog(t);

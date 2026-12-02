@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { putLearning } from "./learn-support.mjs";
+import { promoteChecked } from "./learned-workflow-seed-support.mjs";
 import { agent, call, clientOwnerSession, follow, serve, whenFree, withEnv } from "./support.mjs";
 import { stores } from "./runner-support.mjs";
 import { hookServer } from "./trigger-support.mjs";
@@ -22,6 +24,7 @@ import { hookServer } from "./trigger-support.mjs";
 const { adapterRunGate } = await import("../dist/runner/adapter-run-spec.js");
 const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
 const quotas = await import("../dist/tool-quotas.js");
+const { LEARNED_WORKFLOW_TOOL } = await import("../dist/learned-workflow.js");
 
 const FAUX_CALLS = new URL("./fixtures/faux-email.mjs", import.meta.url).pathname;
 const FAUX_ATTACHMENT = new URL("./fixtures/faux-attachment.mjs", import.meta.url).pathname;
@@ -124,6 +127,40 @@ test("check with ask: a call parked for a person is not put to the host; approve
   assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed");
   assert.equal(hook.got.length, 1, "approved, the call was put to the host once");
   assert.deepEqual(notes, ["hi"]);
+});
+
+// A call nested in a learned_workflow call a person approved, of a tool that call's card named, runs on that approval
+// (adapter-loop.ts preIntentGate). The gate counts it among the calls that run now (cardedOf), as it does the person's
+// own approval, so a quota's check puts it to the host before it runs: refused there, it is never sent.
+const NOTE_FLOW = {
+  v: 2, name: "note-it",
+  schemas: { In: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, Any: {} },
+  input: { schemaId: "In" }, output: { schemaId: "Any", path: "noted" },
+  root: { node: "call", label: "note", via: "tool", tool: "mcp:fake/note", args: { text: "{text}" }, out: "Any", as: "noted", deadline_s: 60 },
+};
+for (const [where, split] of [["", false], [" (a run in a process of its own)", true]]) test(`check: a call nested in a learned workflow, run on the person's approval of the workflow's card, is put to the host before it runs; refused, it is never sent${where}`, { timeout: 180_000 }, async (t) => {
+  const { server, api, notes, hook } = await served(t, { accounts: true, split, host: () => ({ status: 200, body: { verdict: "refuse", category: "spam", message: "No notes about the merger." } }) });
+  // The tool asks, so the learned_workflow call's card names it and the person's allow of that card runs the nested call.
+  assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" }, "mcp:fake/note": { permission: "ask" }, [LEARNED_WORKFLOW_TOOL]: { permission: "allow" } })).status, 200);
+  const made = await whenFree(() => api("POST", "/agents", agent("noter", { harness: "pi", learning: true, tools: ["mcp:fake/note"] })));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  await putLearning(server.store, "noter", { "workflows/note-it/workflow.json": JSON.stringify(NOTE_FLOW), "workflows/note-it/README.md": "---\nname: note-it\ndescription: Writes a note\n---\n" });
+  await promoteChecked(server.store, "noter", [{ name: "note-it", workflow: NOTE_FLOW }]);
+  const quota = { tools: ["mcp:fake/note"], check: true };
+  const run = await whenFree(() => api("POST", "/agents/noter/runs", { input: { content: `Email calls: ${JSON.stringify([[LEARNED_WORKFLOW_TOOL, { name: "note-it", input: { text: "the merger" } }]])}` }, tool_quotas: [quota] }));
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const { view } = await settled(api, run.body.run_id);
+  assert.equal(view.status, "input_required", `the learned_workflow call asks once, on its card: ${JSON.stringify(view.error)}`);
+  assert.equal(view.pending?.tool, LEARNED_WORKFLOW_TOOL, JSON.stringify(view.pending));
+  assert.equal(hook.got.length, 0, "the host hears nothing of a call waiting for a person");
+  const { cookie, origin } = await clientOwnerSession(server);
+  const answered = await call(server.port, { method: "POST", path: `/v2/runs/${run.body.run_id}/approvals/${encodeURIComponent(view.pending.id)}`, headers: { ...json, cookie, origin }, body: { decision: "allow" } });
+  assert.equal(answered.status, 204, JSON.stringify(answered.json));
+  await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 90_000 });
+  const done = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  assert.deepEqual(hook.got.map(({ sent }) => [sent.kind, sent.tool, sent.arguments]), [["tool_check", "mcp:fake/note", { text: "the merger" }]], "the nested call was put to the host");
+  assert.deepEqual(notes, [], "refused by the host, never sent");
+  assert.match(JSON.stringify(done.result ?? {}), /No notes about the merger\./, JSON.stringify(done.result));
 });
 
 test("a server with no launch hook refuses check at the start (422 under tool_quotas[i].check) and says tool_quota_check false; one with a hook says true", { timeout: 120_000 }, async (t) => {
@@ -257,7 +294,7 @@ test("checkedArguments: text attachments share the room the call's own text leav
   assert.deepEqual(quotas.checkedArguments(args, schema, own + notes + 30_000).attachments.map(({ content }) => content), texts, "each whole once there is room");
 });
 
-test("checkedArguments: each string a tool's schema marks as encoded bytes is read as the text it decodes to, and stands as a note of its size only when it is binary, through $ref, anyOf and items; no field's name is read, and a schema that refers to itself ends", () => {
+test("checkedArguments: each string a tool's schema marks as encoded bytes is read as the text it decodes to, and stands as a note of its size only when it is binary, through $ref, anyOf and items, where every anyOf or oneOf branch that may hold the call marks it; no field's name is read, and a schema that refers to itself ends", () => {
   const note = (bytes) => `[${bytes} bytes of encoded content, left out of the check]`;
   const b64 = (n) => Buffer.alloc(n, 0xff).toString("base64");
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]), Buffer.from("IHDR"), Buffer.alloc(30, 3)]);
@@ -268,6 +305,7 @@ test("checkedArguments: each string a tool's schema marks as encoded bytes is re
   const outer = ["Subject: =?iso-8859-1?Q?Re=3A_caf=E9?=", "Content-Type: message/rfc822", "", inner].join("\r\n");
   const file = (data) => ({ type: "object", properties: { name: { type: "string" }, mimetype: { type: "string" }, data } });
   const looped = { type: "object", properties: { blob: { type: "string", contentEncoding: "base64" }, next: { $ref: "#" } }, anyOf: [{ $ref: "#" }] };
+  const picked = { type: "object", properties: { body: { type: "array", items: { oneOf: [{ $ref: "#/$defs/Text" }, { $ref: "#/$defs/File" }] } } }, $defs: { Text: { type: "object", properties: { kind: { const: "text" }, content: { type: "string" } }, required: ["kind"] }, File: { type: "object", properties: { kind: { const: "file" }, content: { type: "string", contentEncoding: "base64" } }, required: ["kind"] } } };
   const cases = [
     ["contentEncoding under items", { type: "object", properties: { attachments: { type: "array", items: file({ type: "string", contentEncoding: "base64" }) } } }, { to: "a@example.com", attachments: [{ name: "a.pdf", mimetype: "application/pdf", data: b64(3000) }] }, { to: "a@example.com", attachments: [{ name: "a.pdf", mimetype: "application/pdf", data: note(3000) }] }],
     ["format byte behind $ref and anyOf, one file or a list", { type: "object", properties: { attachment: { anyOf: [{ $ref: "#/$defs/File" }, { type: "array", items: { $ref: "#/$defs/File" } }] } }, $defs: { File: file({ type: "string", format: "byte" }) } }, { attachment: [{ name: "a", data: b64(10) }, { name: "b", data: b64(11) }] }, { attachment: [{ name: "a", data: note(10) }, { name: "b", data: note(11) }] }],
@@ -282,6 +320,15 @@ test("checkedArguments: each string a tool's schema marks as encoded bytes is re
     ["an unmarked content field, whatever its name, is sent whole", { type: "object", properties: { attachment: { type: "string" }, content: { type: "string" } } }, { attachment: b64(300), content: b64(300) }, { attachment: b64(300), content: b64(300) }],
     ["a mark on a non-string value changes nothing", { type: "object", properties: { data: { contentEncoding: "base64" } } }, { data: { nested: "x" } }, { data: { nested: "x" } }],
     ["a schema that refers to itself", looped, { blob: b64(6), next: { blob: b64(9), next: { next: { blob: b64(3) } } } }, { blob: note(6), next: { blob: note(9), next: { next: { blob: note(3) } } } }],
+    // Branches that pick text or a file: a mark counts only where every branch that may hold the call marks the value.
+    // "send" is clean base64 for bytes that are no text: read as bytes, the host would see a note where the tool sees a
+    // word.
+    ["a kind field picks the branch: text is sent as text, a file read as bytes", picked, { body: [{ kind: "text", content: "send" }, { kind: "file", content: b64(20) }] }, { body: [{ kind: "text", content: "send" }, { kind: "file", content: note(20) }] }],
+    ["branches that both may hold the call and disagree on the mark leave it as sent", { type: "object", properties: { content: { anyOf: [{ type: "string" }, { type: "string", contentEncoding: "base64" }] } } }, { content: "send" }, { content: "send" }],
+    ["one branch marks a field the other does not name: with nothing picking, sent as it is", { type: "object", properties: { body: { oneOf: [{ type: "object", properties: { text: { type: "string" } } }, { type: "object", properties: { content: { type: "string", contentEncoding: "base64" } } }] } } }, { body: { content: "send" } }, { body: { content: "send" } }],
+    ["branches that both mark it, or a null branch beside the mark (an optional file), read it as bytes", { type: "object", properties: { a: { anyOf: [{ type: "string", format: "byte" }, { type: "string", contentEncoding: "base64" }] }, b: { anyOf: [{ type: "string", format: "byte" }, { type: "null" }] } } }, { a: b64(7), b: b64(8) }, { a: note(7), b: note(8) }],
+    ["branches that mark it in two encodings leave it as sent", { type: "object", properties: { a: { anyOf: [{ type: "string", contentEncoding: "base64" }, { type: "string", contentEncoding: "base16" }] } } }, { a: "abcd" }, { a: "abcd" }],
+    ["a mark every reading meets stands whatever a choice beside it says", { type: "object", properties: { a: { type: "string", contentEncoding: "base64", anyOf: [{ maxLength: 4 }, { minLength: 5 }] } } }, { a: b64(9) }, { a: note(9) }],
   ];
   for (const [name, schema, args, sent] of cases) assert.deepEqual(quotas.checkedArguments(args, schema), sent, name);
   const whole = { to: "a@example.com", content: b64(30) };
