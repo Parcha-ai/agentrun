@@ -4553,6 +4553,33 @@ person's data, and the signature proves who sent it, not that no one else read i
 machine) or holds a user or password, or a secret that is not a `whsec_` one of 24 bytes or more stops the start, in
 words.
 
+#### What an agent learns, on an API-only server
+
+On an [API-only](#api-only) server the same host judges what an agent [learns](#learning) before it is kept, over the
+same hook, URL and secret. Two kinds of POST go to it, `kind` in the signed body (a body with no `kind` is a firing):
+
+```json
+{ "kind": "learning_correction", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
+  "correction": { "line": "- Use metric units.\n", "file": "- Always cite sources.\n- Use metric units.\n" } }
+{ "kind": "learning_workflow", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
+  "workflow": { "name": "answer", "workflow": "{ \"v\": 2, ... }", "readme": "---\nname: answer\n..." } }
+```
+
+- `learning_correction`: `file` is `corrections.md` as it would be saved with the run's new line (`line`): every later
+  run reads all of it. Asked inside the save; a save another write beat asks again over the newer file.
+- `learning_workflow`: a draft its run's compile turn wrote, once it passed every other check, as it would be committed.
+
+`event_id` is the message's `webhook-id`. The host answers 2xx with `{"verdict": "keep"}` or
+`{"verdict": "refuse", "category": "..."}` (lower case, digits and `_`; any other category is left out). Any other
+answer, none within 10 s, or no hook at all keeps nothing of what was asked: a refused or unjudged correction is left
+out of its run's merge (a draft beside it still lands), and a refused or unjudged draft is never committed, and its
+compile turn asks the model nothing more (it is the compile's failed attempt). The run itself stands: it ended before
+its learning was asked about. The run's learning says why, with the rule `host_refused` or `host_unjudged`.
+
+The secret stays the server's: a runner beside the server asks it in its process, and a runner apart writes the ask to
+the store (`learning_ask:<event_id>`), which the server sends and answers within the same 10 s. A server that is not
+API-only asks nothing.
+
 ## Uploads
 
 A run's input files. Send one in one call, its bytes the body and its path in the query:

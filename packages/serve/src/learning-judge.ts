@@ -1,0 +1,286 @@
+// The host's judge of what an agent learns, on an API-only server (AGENTRUN_API_ONLY): before a run's learning end keeps
+// a correction line or a compiled workflow, the launch hook's host is asked whether it may (trigger-launch-hook.ts: the
+// same URL and secret, the same Standard Webhooks signature), with `kind` in the signed body saying which:
+//   - `learning_correction`: corrections.md as the merge would save it (`file`, served to every later run under
+//     `# Learned`) and the line this round adds to it (`line`);
+//   - `learning_workflow`: a compiled draft that passed every other check, its workflow.json and README.md.
+// The host answers 2xx with `{"verdict": "keep"}` or `{"verdict": "refuse", "category": "..."}`. Any other answer, none
+// within LEARNING_JUDGE_MS, or no hook on an API-only server is unjudged, and unjudged is refused for the learned text:
+// nothing of it is kept. Never for the run: a learning run reads completed before its learning end asks anything.
+//
+// The secret is the server's alone (runner/runner-check.ts SERVER_ONLY), so a runner never signs the ask itself:
+//   - a runner beside the server, in its process, asks the server's judge directly (besideLearningJudge);
+//   - a runner apart writes the ask as a settings row (LEARNING_ASK_PREFIX) and waits for its answer there, which the
+//     server's relay (startLearningRelay) writes once the host answered.
+// Approval asks are not that path: they are a run's parked calls, refused once the run is final (as it is at its learning
+// end), shown in its owner's queue and answered by a person, and their answer is an approval.
+//
+// Which servers judge is one settings row (LEARNING_JUDGE_KEY) the server writes at its start, as the approvers row is
+// (server-approvers.ts): a runner may run on another machine, with no server environment to read. A missing row (a
+// server from before it) judges nothing, as a self-hosted server judges nothing: what it learns is kept as it always was.
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fetch as undiciFetch } from "undici";
+import { signedRequest } from "./standard-webhooks.js";
+import { LAUNCH_HOOK_TIMEOUT_MS, type LaunchHook } from "./trigger-launch-hook.js";
+import type { Settings } from "./store/index.js";
+
+/** The store.settings key of whether this server judges what its agents learn: `{ v: 1, judged, relay }`. */
+export const LEARNING_JUDGE_KEY = "learning_judge";
+/** The store.settings prefix of a runner apart's asks, each `learning_ask:<event_id>`. */
+export const LEARNING_ASK_PREFIX = "learning_ask:";
+/** The whole ask's bound, from its write to its answer: past it, the learned text is unjudged. */
+export const LEARNING_JUDGE_MS = 10_000;
+/** The most asks waiting at once: one more is unjudged at once, never queued without bound. */
+export const LEARNING_ASKS_MAX = 64;
+/** How long an ask no one took back (its runner gone) stays past its bound before the relay removes it. */
+export const LEARNING_ASK_SWEEP_MS = 60_000;
+/** How often the relay reads the asks waiting, and how often a runner apart reads its own ask's answer. */
+export const LEARNING_RELAY_POLL_MS = 500;
+export const LEARNING_ANSWER_POLL_MS = 200;
+/** The most asks the relay has at the host at once. */
+const RELAY_IN_FLIGHT_MAX = 8;
+/** The most bytes of the host's answer read. */
+const ANSWER_MAX_BYTES = 16 * 1024;
+/** A category as the host may name it: lower case, digits and underscores; any other is left out. */
+const CATEGORY = /^[a-z0-9_]{1,64}$/;
+
+/** What the host is asked, less its id: a correction (corrections.md as it would be saved, and its new line) or a
+ *  compiled workflow, of run `run_id`'s end (`round`, its first 1) on agent `agent_id`. */
+export type LearningQuestion =
+  | { readonly kind: "learning_correction"; readonly agent_id: string; readonly run_id: string; readonly round: number; readonly correction: { readonly line: string; readonly file: string } }
+  | { readonly kind: "learning_workflow"; readonly agent_id: string; readonly run_id: string; readonly round: number; readonly workflow: { readonly name: string; readonly workflow: string; readonly readme: string } };
+/** One ask as it is sent: its question and `event_id`, which is its `webhook-id` too. */
+export type LearningAsk = LearningQuestion & { readonly event_id: string };
+
+/** The host's answer: keep it; refused (`category`, the host's name for why, when it gave one in CATEGORY's shape); or
+ *  unjudged, in words that say why (no hook, a status, no answer in time). */
+export type LearningVerdict = { readonly keep: true } | { readonly refused: true; readonly category?: string } | { readonly unjudged: string };
+
+/** Asks the host about one question: undefined when this server judges nothing (the learned text is kept as it always
+ *  was). Never throws: a failure is unjudged. */
+export type LearningJudge = (question: LearningQuestion) => Promise<LearningVerdict | undefined>;
+
+/** Whether this server judges (`judged`: API-only) and whether it has a hook to ask (`relay`). */
+export type LearningJudgeRow = { readonly judged: boolean; readonly relay: boolean };
+
+/** Writes whether this server judges what its agents learn: at its start, before any runner reads it. */
+export async function writeLearningJudge(settings: Pick<Settings, "put">, row: LearningJudgeRow): Promise<void> {
+  await settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: row.judged, relay: row.relay });
+}
+
+/** The row as the store says now: undefined when there is none (a server from before it: nothing judged); `unreadable`
+ *  when the read failed, which judges as an ask that could not be made. */
+export async function readLearningJudge(settings: Pick<Settings, "get">): Promise<LearningJudgeRow | undefined | "unreadable"> {
+  let value: unknown;
+  try {
+    value = await settings.get(LEARNING_JUDGE_KEY);
+  } catch {
+    return "unreadable";
+  }
+  if (value === undefined) return undefined;
+  const row = value as { judged?: unknown; relay?: unknown } | null;
+  if (typeof row !== "object" || row === null || typeof row.judged !== "boolean" || typeof row.relay !== "boolean") return "unreadable";
+  return { judged: row.judged, relay: row.relay };
+}
+
+/** A verdict as a row or an answer holds it, or undefined when it is none. */
+export function verdictOf(value: unknown): LearningVerdict | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const one = value as { keep?: unknown; refused?: unknown; category?: unknown; unjudged?: unknown };
+  if (one.keep === true) return { keep: true };
+  if (one.refused === true) return { refused: true, ...(typeof one.category === "string" && CATEGORY.test(one.category) ? { category: one.category } : {}) };
+  if (typeof one.unjudged === "string") return { unjudged: one.unjudged.slice(0, 300) };
+  return undefined;
+}
+
+/** The host's answer body read as a verdict: `{"verdict": "keep"}` or `{"verdict": "refuse", "category"?}`. */
+function answerVerdict(text: string): LearningVerdict {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return { unjudged: "the host's answer is not JSON" };
+  }
+  const verdict = (body as { verdict?: unknown } | null)?.verdict;
+  if (verdict === "keep") return { keep: true };
+  if (verdict === "refuse") {
+    const category = (body as { category?: unknown }).category;
+    return { refused: true, ...(typeof category === "string" && CATEGORY.test(category) ? { category } : {}) };
+  }
+  return { unjudged: "the host's answer names no verdict" };
+}
+
+/** `ask` POSTed to `hook`, signed with its id, cut at `until` (ms on `now`'s clock, never past LAUNCH_HOOK_TIMEOUT_MS) or
+ *  by `stop`. A redirect is not followed. Never throws. */
+export async function askHost(hook: LaunchHook, ask: LearningAsk, until: number, stop?: AbortSignal, now: () => number = Date.now): Promise<LearningVerdict> {
+  const left = Math.min(LAUNCH_HOOK_TIMEOUT_MS, until - now());
+  if (left <= 0) return { unjudged: `the host was not asked within ${LEARNING_JUDGE_MS / 1000} s` };
+  const body = JSON.stringify(ask);
+  const headers = signedRequest(hook.secret, ask.event_id, String(Math.floor(now() / 1000)), body, "agentrun-serve-learning-judge/1");
+  const signal = AbortSignal.any([AbortSignal.timeout(left), ...(hook.bound ? [hook.bound(left)] : []), ...(stop ? [stop] : [])]);
+  try {
+    const res = await undiciFetch(hook.url, { method: "POST", redirect: "manual", signal, headers, body });
+    if (res.status < 200 || res.status > 299) {
+      await res.body?.cancel().catch(() => undefined);
+      return { unjudged: `the host answered ${res.status}` };
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (const reader = res.body?.getReader(); reader; ) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if ((size += value.length) > ANSWER_MAX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        return { unjudged: `the host answered more than ${ANSWER_MAX_BYTES} bytes` };
+      }
+      chunks.push(value);
+    }
+    return answerVerdict(Buffer.concat(chunks).toString("utf8"));
+  } catch (error) {
+    if (stop?.aborted) return { unjudged: "the server stopped before the host answered" };
+    if ((error as Error).name === "TimeoutError" || signal.aborted) return { unjudged: `the host did not answer within ${LEARNING_JUDGE_MS / 1000} s` };
+    return { unjudged: "the host was not reached" };
+  }
+}
+
+/** An ask's settings row: `asked` by its runner, `taken` by a relay (one, by compare and set), `answered` with its
+ *  verdict. `until`: its bound, ms. */
+type AskRow = { readonly v: 1; readonly state: "asked" | "taken" | "answered"; readonly until: number; readonly ask: LearningAsk; readonly verdict?: LearningVerdict };
+const askRowOf = (value: unknown): AskRow | undefined => {
+  const row = value as Partial<AskRow> | null;
+  return typeof row === "object" && row !== null && row.v === 1 && typeof row.until === "number" && typeof row.ask === "object" && row.ask !== null && (row.state === "asked" || row.state === "taken" || row.state === "answered") ? (row as AskRow) : undefined;
+};
+
+/** A runner apart's ask: written as a row the server's relay answers, read until `until`, then taken back. Never throws. */
+export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, ask: LearningAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): Promise<LearningVerdict> {
+  const now = clock.now ?? Date.now;
+  const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  const key = `${LEARNING_ASK_PREFIX}${ask.event_id}`;
+  const asked: AskRow = { v: 1, state: "asked", until, ask };
+  try {
+    if ((await settings.putIfAbsent(key, asked, { prefix: LEARNING_ASK_PREFIX, limit: LEARNING_ASKS_MAX })) === undefined) return { unjudged: `${LEARNING_ASKS_MAX} asks are already waiting for the host` };
+  } catch {
+    return { unjudged: "the ask could not be written" };
+  }
+  let seen: unknown = asked;
+  const answered = async (value: unknown): Promise<LearningVerdict | undefined> => {
+    const row = askRowOf(value);
+    if (row?.state !== "answered") return undefined;
+    await settings.removeIf(key, value).catch(() => undefined);
+    return verdictOf(row.verdict) ?? { unjudged: "the relay's answer could not be read" };
+  };
+  while (now() < until) {
+    await sleep(Math.max(1, Math.min(clock.pollMs ?? LEARNING_ANSWER_POLL_MS, until - now())));
+    const value = await settings.get(key).catch(() => seen);
+    if (value === undefined) return { unjudged: "the ask was gone before the host answered" };
+    seen = value;
+    const verdict = await answered(value);
+    if (verdict) return verdict;
+  }
+  // Past the bound: taken back, so a relay still asking the host finds it gone and writes nothing.
+  const last = await settings.get(key).catch(() => seen);
+  const late = await answered(last);
+  if (late) return late;
+  if (last !== undefined) await settings.removeIf(key, last).catch(() => undefined);
+  return { unjudged: `the host did not answer within ${LEARNING_JUDGE_MS / 1000} s` };
+}
+
+/** The server's relay: every `pollMs` it reads the asks waiting, takes each one still in its bound (one relay, by compare
+ *  and set), asks `hook`, and writes the verdict on its row; an ask its runner never took back is removed
+ *  LEARNING_ASK_SWEEP_MS past its bound. A read or write that fails is tried at the next poll; close() stops it and cuts
+ *  the asks in flight. */
+export function startLearningRelay(deps: { readonly settings: Pick<Settings, "all" | "replaceIf" | "removeIf">; readonly hook: LaunchHook; readonly log?: (line: string) => void; readonly pollMs?: number; readonly now?: () => number }): { close(): Promise<void> } {
+  const now = deps.now ?? Date.now;
+  const stopped = new AbortController();
+  const inFlight = new Set<Promise<void>>();
+  let timer: NodeJS.Timeout | undefined;
+  let tick: Promise<void> = Promise.resolve();
+  let failing = false;
+  const answer = async (key: string, taken: AskRow): Promise<void> => {
+    const verdict = await askHost(deps.hook, taken.ask, taken.until, stopped.signal, now);
+    // Its runner took it back past its bound: the verdict lands nowhere.
+    await deps.settings.replaceIf(key, taken, { ...taken, state: "answered", verdict }).catch(() => false);
+  };
+  const pass = async (): Promise<void> => {
+    let rows: Awaited<ReturnType<Settings["all"]>>;
+    try {
+      rows = await deps.settings.all({ prefix: LEARNING_ASK_PREFIX });
+      if (failing) deps.log?.("learning judge: the relay reads its asks again");
+      failing = false;
+    } catch (error) {
+      if (!failing) deps.log?.(`learning judge: the relay could not read its asks: ${error instanceof Error ? error.message : String(error)}`);
+      failing = true;
+      return;
+    }
+    for (const { key, value } of rows) {
+      if (stopped.signal.aborted) return;
+      const row = askRowOf(value);
+      const at = now();
+      if (!row || at > row.until + LEARNING_ASK_SWEEP_MS) {
+        await deps.settings.removeIf(key, value).catch(() => false);
+        continue;
+      }
+      if (row.state !== "asked" || at >= row.until || inFlight.size >= RELAY_IN_FLIGHT_MAX) continue;
+      const taken: AskRow = { ...row, state: "taken" };
+      if (!(await deps.settings.replaceIf(key, value, taken).catch(() => false))) continue;
+      const one = answer(key, taken).finally(() => inFlight.delete(one));
+      inFlight.add(one);
+    }
+  };
+  const arm = () => {
+    timer = setTimeout(() => {
+      tick = pass().finally(() => {
+        if (!stopped.signal.aborted) arm();
+      });
+    }, deps.pollMs ?? LEARNING_RELAY_POLL_MS);
+    timer.unref?.();
+  };
+  arm();
+  return {
+    close: async () => {
+      stopped.abort();
+      clearTimeout(timer);
+      await tick;
+      await Promise.all([...inFlight]);
+    },
+  };
+}
+
+/** The judge a server answers runners beside it with, in its process, by the data directory they share. */
+const beside = new Map<string, (ask: LearningAsk, until: number) => Promise<LearningVerdict>>();
+const dataKey = (data: string): string => {
+  try {
+    return realpathSync(resolve(data));
+  } catch {
+    return resolve(data);
+  }
+};
+
+/** Sets the judge runners beside a server on `data` ask in its process (the server's hook); answers its removal. */
+export function besideLearningJudge(data: string, hook: LaunchHook): () => void {
+  const key = dataKey(data);
+  const judge = (ask: LearningAsk, until: number) => askHost(hook, ask, until);
+  beside.set(key, judge);
+  return () => {
+    if (beside.get(key) === judge) beside.delete(key);
+  };
+}
+
+/** The judge a run's learning end on `data` asks, by the server's row read at each ask: none where the server judges
+ *  nothing; where it judges, the server's judge in this process when the runner is beside it, else an ask through the
+ *  store; unjudged where it judges with no hook to ask, or the row can't be read. */
+export function learningJudgeOf(settings: Pick<Settings, "get" | "putIfAbsent" | "removeIf">, data: string, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): LearningJudge {
+  const now = clock.now ?? Date.now;
+  return async (question) => {
+    const row = await readLearningJudge(settings);
+    if (row === undefined || (row !== "unreadable" && !row.judged)) return undefined;
+    if (row === "unreadable") return { unjudged: "whether this server checks what an agent learns could not be read" };
+    if (!row.relay) return { unjudged: "this server checks what an agent learns with its launch hook's host, and it has no launch hook" };
+    const ask: LearningAsk = { ...question, event_id: `lrn_${randomUUID().replaceAll("-", "")}` };
+    const until = now() + LEARNING_JUDGE_MS;
+    const here = beside.get(dataKey(data));
+    return here ? here(ask, until) : askThroughStore(settings, ask, until, clock);
+  };
+}

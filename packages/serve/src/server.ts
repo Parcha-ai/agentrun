@@ -239,6 +239,7 @@ import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, DEFAULT_BROWSER_VENDOR, 
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
+import { besideLearningJudge, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadedFile, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
 import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "./run-files.js";
@@ -1847,6 +1848,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Whether anyone can answer an ask here (accounts on), for the runners, which read it from the store at each claim
   // (server-approvers.ts): the one way a runner learns it.
   await writeApprovers(store.settings, options.accounts === true);
+  // Whether the host judges what this server's agents learn (learning-judge.ts): an API-only server's, asked over its
+  // launch hook; with no hook, it keeps nothing it can't judge. Runners read the row at each learning end, and ask the
+  // server: one beside it in this process, one apart through the store, which the relay answers.
+  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined });
+  let learningJudgeStop: (() => Promise<void>) | undefined;
+  if (options.apiOnly && options.launchHook) {
+    const unbeside = besideLearningJudge(data, options.launchHook);
+    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, log: (line) => (log ? log(logLine("learning_judge", { line })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+    learningJudgeStop = async () => {
+      unbeside();
+      await relay.close();
+    };
+    stops.unshift(learningJudgeStop);
+  }
   mcpServers.toolSettings = () => settings.get();
   // The server's reading, in parts: `env`, its environment with its secrets, saved keys among them (storedKeys);
   // `offers`, what each harness offers, probed from env without the tool keys (offersEnvOf), the one slow part (each
@@ -8318,6 +8333,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     clearInterval(refusedTimer);
     await refusedSweep;
     await refusedBeside?.close();
+    // The learning judge's relay ends its pass and cuts the asks in flight (their runners read them unjudged) before the
+    // store closes.
+    await learningJudgeStop?.();
     // No more tries at the reopened runs' ledger mark: a pass in flight ends before the store closes, and the next start
     // tries again.
     await stopRerecord();
