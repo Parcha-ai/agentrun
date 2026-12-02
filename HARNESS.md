@@ -1,7 +1,7 @@
 # Adding a harness
 
 A harness is the loop that runs an AgentRun agent: it sends the model the conversation and runs the tool calls that
-come back. AgentRun ships pi, Claude Code, Codex, OpenCode, Goose and Cursor. There are two ways to add another one
+come back. AgentRun ships pi, Claude Code, Codex, OpenCode, Goose, Cursor and agy (Antigravity's CLI). There are two ways to add another one
 without changing AgentRun:
 
 - **A recipe** ([below](#a-recipe)): a JSON file that says how to run an [Agent Client Protocol](https://agentclientprotocol.com)
@@ -213,7 +213,7 @@ refused (`RECIPE_INVALID`, or the code of the rule it would break).
 
 | Field | Required | What it holds |
 | --- | --- | --- |
-| `id` | yes | The harness's id: lowercase letters, digits and `-`, starting with a letter, at most 40 characters. Not an id the server's harness table already has (`pi`, `claude-agent`, `codex`, `opencode`, `goose`, `cursor`) nor a name serve reserves: one its own runs carry (`learning`, `sdk`, `cli`, `codex-cli`, `claude-code-cli`, `workflow`, `claude-agent-sdk`, `codex-sdk`, `eve`, `external`) or every object has (`constructor`). |
+| `id` | yes | The harness's id: lowercase letters, digits and `-`, starting with a letter, at most 40 characters. Not an id the server's harness table already has (`pi`, `claude-agent`, `codex`, `opencode`, `goose`, `cursor`, `agy`) nor a name serve reserves: one its own runs carry (`learning`, `sdk`, `cli`, `codex-cli`, `claude-code-cli`, `workflow`, `claude-agent-sdk`, `codex-sdk`, `eve`, `external`) or every object has (`constructor`). |
 | `label` | yes | The harness's name in a sentence, 1 to 80 characters, none a control character. |
 | `release` | yes | Where the binary comes from: `{ "registry"?: ID, "version": VERSION, "archives": { PLATFORM: ARCHIVE } }`. `registry` is the agent's id in the ACP registry, when it comes from there; `version` its version there, or the vendor's own release's. |
 | `release.archives.PLATFORM` | at least one | `PLATFORM` as the registry names it: `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, `darwin-x86_64`. `ARCHIVE` is `{ "url", "format", "sha256" \| "sha512", "cmd", "binarySha256"?, "treeSha256"?, "args"? }`: `url` the registry's `archive` (https), `format` `"tar.bz2"`, `"tar.gz"` or `"zip"` (the formats the installer unpacks), and one digest of the archive: `sha256` the registry's `sha256` (64 lowercase hex digits; when the registry lists none, the sha256 of the archive you downloaded and checked yourself), or `sha512` (128) where the vendor's own manifest lists that, as Google's agy CLI manifests do. `cmd` the registry's `cmd` (the binary's path inside the archive, `./agent`). `binarySha256`, when you know it, is the sha256 of the unpacked binary, and `treeSha256` the digest of every file the archive unpacks to; leave either out and the first install records it (rule 2). `args`, when the registry lists them for this platform alone (Antigravity's linux `["--uid="]`), start the agent on this platform in place of the top-level `args`. |
@@ -618,6 +618,30 @@ Studio saved for the harness alone (`keys`, `keyMethod` `gemini-api-key`).
 The built-in Cursor recipe in `packages/run-adapters-acp/recipes/cursor.json` is the ACP adapter's own, not this file's
 format, and runs on Cursor's key alone.
 
+### agy, built in
+
+The built-in `agy` harness runs the same CLI as the Antigravity recipe, version 1.5.14 (`AGY_PIN`), on Gemini models of
+the server's model gateway rather than a key or a sign-in of its owner's. Its owner installs it with
+`agentrun harness install agy`, which puts the pinned binary in `<data>/harnesses/agy/antigravity`; it is listed once
+that binary is there and its digest matches. Its recipe is `packages/run-adapters-acp/recipes/agy.json`.
+
+- **Its models**: one of `agent-model/gemini-4-neon` (the default), `gemini-4-argon`, `gemini-4-carbon`,
+  `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.7-flash` and `gemini-3.6-flash`, each run at agy's `high` level,
+  on the gateway at `AGENT_MODEL_BASE_URL` with its key. No Google key of the host's is read. Any other model is
+  refused before anything starts.
+- **Its proxy**: agy gets the proxy's address in `GOOGLE_GEMINI_BASE_URL` and a key that only opens the proxy in
+  `GEMINI_API_KEY`. The proxy forwards the run's model's `streamGenerateContent` and `generateContent` alone. agy's side
+  call on `gemini-3.1-flash-lite-preview` (a title) is sent on the run's model. Every request is booked against the
+  run's cap. A hosted tool (`googleSearch`, `codeExecution`, ...), a part the provider would fetch (`fileData`) and a
+  cached context are refused.
+- **Its own tools are never offered**: agy declares its own tools (`run_command`, `write_file`, `edit_file`,
+  `invoke_subagent`, `swarm`, `run_workflow`, ...) beside AgentRun's. The proxy takes out every function declaration
+  but AgentRun's, by the name agy gives them at that start (`mcp_<server>_<tool>`). With none of AgentRun's left, it
+  turns function calling off. The recipe's `"ownTools": "refused"` refuses any own call that is asked anyway, and
+  `"work": "fresh"` starts agy in an emptied folder of its own.
+- **Off where the server serves others** until `AGENTRUN_SERVE_HARNESSES` names it, as Goose, OpenCode, Cursor and the
+  Antigravity recipe are.
+
 ### Limits today
 
 - A saved harness key carries no stamp of the seal key it was sealed under. A key that no longer opens, after the seal
@@ -626,7 +650,8 @@ format, and runs on Cursor's key alone.
   tree, plus `homeArg` and the folder, with nothing the agent prints kept.
 - The installer unpacks archives alone; some registry agents ship an npm or uv package with no archive at all. See
   [HARNESS-SCORECARD.md](HARNESS-SCORECARD.md).
-- Proxy billing takes Anthropic's Messages API as Goose speaks it (tool names, betas). An agent on another wire is
-  plan-billed, or needs a harness module.
+- A recipe's proxy billing takes Anthropic's Messages API as Goose speaks it (tool names, betas). An agent on another
+  wire is plan-billed, or needs a harness module. The built-in agy is the one harness on Gemini's API, and only on the
+  server's gateway.
 - The environment check reads `/proc` (Linux). Side requests beyond loopback are seen for an agent that honors
   `HTTPS_PROXY`.
