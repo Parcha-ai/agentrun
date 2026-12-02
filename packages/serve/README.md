@@ -411,7 +411,7 @@ URL`). Put a credential in `OTEL_EXPORTER_OTLP_HEADERS` instead.
   process the server starts is handed the header. An OTLP endpoint of the operator's wins, and `OTEL_SDK_DISABLED=true`
   keeps traces and logs off with errors on.
 - **Unset.** Nothing of Sentry loads and no handler is added.
-- **Check a DSN.** `agentrun-serve sentry-check [--message TEXT]` sends one test issue the way a fault goes
+- **Check a DSN.** `agentrun-serve sentry-check [--message TEXT]` (or `agentrun sentry-check`, whose `--data` it takes and does not read) sends one test issue the way a fault goes
   (`where=check`), from the environment it runs in, and names its event, project, environment and service. It exits 0
   once Sentry took it, 1 when Sentry refused it (it says the status) or gave no answer within 2 s, and 2 when
   `SENTRY_DSN` names no DSN. Run it where the server or a runner runs, to prove that place reports.

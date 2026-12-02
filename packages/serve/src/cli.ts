@@ -43,7 +43,7 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
        agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
        agentrun-serve install-harness --recipe FILE [--data DIR]
        agentrun-serve sign-in-harness --recipe FILE [--data DIR]
-       agentrun-serve sentry-check [--message TEXT]
+       agentrun-serve sentry-check [--data DIR] [--message TEXT]
        agentrun-serve check-harness --recipe FILE [--model PROVIDER/MODEL] [--data DIR] [--report FILE] [--cap USD]
        agentrun-serve eval-template DIR [--case NAME ...] [--runs N] [--server URL | --on-data DIR] [--grader-model PROVIDER/MODEL] [--report FILE] [--faux MODULE]
        agentrun-serve import [--data DIR] [--from claude-code,codex,pi,opencode,copilot,cursor] [--dry-run] [--include-deleted] [--all] [--verbose] [--port N]
@@ -361,7 +361,9 @@ if (process.argv[2] === "sentry-check") {
   const usage = (message: string): never => (console.error(`agentrun-serve sentry-check: ${message}\n\n${USAGE}`), process.exit(2));
   const read = () => {
     try {
-      return parseArgs({ args: process.argv.slice(3), options: { message: { type: "string" } } });
+      // --data, which the agentrun bin passes every server command (its lib/start.mjs), is taken and read by nothing:
+      // the check reads the environment alone.
+      return parseArgs({ args: process.argv.slice(3), options: { message: { type: "string" }, data: { type: "string" } } });
     } catch (error) {
       return usage((error as Error).message);
     }
