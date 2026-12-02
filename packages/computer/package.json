@@ -16,7 +16,8 @@
     "instabox",
     "northflank",
     "maritime",
-    "freestyle"
+    "freestyle",
+    "heaven"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -102,6 +103,10 @@
     "./freestyle": {
       "types": "./dist/freestyle.d.ts",
       "default": "./dist/freestyle.js"
+    },
+    "./heaven": {
+      "types": "./dist/heaven.d.ts",
+      "default": "./dist/heaven.js"
     },
     "./maritime": {
       "types": "./dist/maritime.d.ts",
