@@ -76,6 +76,8 @@ fallback that makes one up: serve passes the run's claim (`<run>#<epoch>`), and 
   (Docker: every field its drift check reads, the network and the mount among them; a phone: its labels and image;
   Orgo: its labels, image and sizes from its labels file; Browserbase and Kernel: its labels; the local browser: its
   labels and network); one that differs is refused `exists`. A retry never gets a wider network, another folder or another user than it asked.
+  A hosted computer the vendor holds to its list (`vendor: true`) carries the label `agentrun.computer.vendor`: a retry
+  that asks for `vendor` is refused `exists` on a computer without it, and one that asks for the list alone takes it.
   A size (`cpus`, `memoryMb`) is compared only where the vendor reads one back; on a vendor that reads none back
   (Modal), a retry asking another size after a restart answers the request's computer as it was made.
   The GPUs are compared likewise: the hosted adapter records them at create in the label `agentrun.computer.gpu`
