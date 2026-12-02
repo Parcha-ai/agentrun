@@ -60,7 +60,7 @@ const clientFields = (client: WebClient): Record<string, string> => ({
  *  not read in `errors`, with no content), told the read's client (clientFields). */
 export function parallelExtract(apiKey: string, send: typeof fetch = fetch, pay: Pay = unmetered, settings: ParallelSettings = {}): Extract {
   // One keyed client for both tools (keyed.ts keyedClient): each request paid through `pay` at its endpoint's price
-  // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here at $0), one the cap refuses not sent
+  // (fees.ts; serve's paid-calls.ts holds it to the run's cap; one with no price here at $0 when the host pays Parallel itself), one the cap refuses not sent
   // (PaidRefused), a stopped call sending nothing and one that never left not billed (paidSend). An extract is charged
   // the URLs Parallel's usage says it billed (parallelChargeOf): none for a URL it lists in errors.
   const client = keyedClient({ who: "Parallel", base: PARALLEL_API_URL, headers: { "x-api-key": apiKey }, feeOf: (path, body) => parallelFeeOf(`${PARALLEL_API_URL}${path}`, body), chargeOf: parallelChargeOf, timeoutMs: PARALLEL_TIMEOUT_MS, refuseOn: [401, 403] }, send, pay);
