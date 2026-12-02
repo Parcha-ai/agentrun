@@ -315,6 +315,17 @@ export function launchOnItsDisk(launch: RunLaunch): RunLaunch {
   return { ...launch, learning: { seed: null, section: "", seedFailed: "other_disk", ...(noWorkflows ? { noWorkflows } : {}), ...(model ? { model } : {}), ...(use ? { use } : {}), ...(settings ? { settings } : {}) } };
 }
 
+/** The launch a runner runs under its server's closed floor (box-settings.ts closedFloorIn of the runner's environment,
+ *  as its computer's spec reads it, workspace/computer-deps.ts): a launch that names no network runs under none, and one
+ *  that names no browser stealth gives its browser none, as the server stamps a launch it writes now
+ *  (runs-over-store.ts launchNetworkOf). A launch written before the server stamped them (queued, parked or resumed
+ *  across the upgrade) gets the floor here too, on its shell's Archil exec and its browser, not on its computer alone.
+ *  What a launch names is kept; with no floor, the launch as it is. */
+export function launchUnderFloor(launch: RunLaunch, floor: boolean): RunLaunch {
+  if (!floor || (launch.network !== undefined && launch.browserStealth !== undefined)) return launch;
+  return { ...launch, ...(launch.network === undefined ? { network: "none" as const } : {}), ...(launch.browserStealth === undefined ? { browserStealth: false } : {}) };
+}
+
 /** Whether a person started the run: no trigger fired it (a schedule's, a webhook's, a trigger's turn into a run), and it
  *  is no learned workflow's audit shadow (runner/audit.ts) or replay (runner/promotion.ts), which the server starts
  *  itself. Only such a run goes on its owner's own sign-in (runner/harness-loops.ts, cli-run-spec.ts). */

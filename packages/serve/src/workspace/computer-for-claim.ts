@@ -47,7 +47,7 @@
 // id and the agent's), found again by its owner at each later claim and attached under the new claim, and detached, not
 // deleted, at the run's end. A run that finds it held by another run still going is refused, naming that run.
 import { randomUUID } from "node:crypto";
-import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
+import type { BrowserComputerProvider, BrowserSpec, ComputerClient, ComputerConnection, ComputerError, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, MountKind, MountReadBack, NetworkPolicy, NetworkSpec, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { epochOf, isBrowserProvider, ownerFilter, releaseOlder, releaseUnheld, RUN_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
@@ -879,13 +879,29 @@ function lostAware(first: ProviderComputer, renewal: Renewal): ProviderComputer 
   };
 }
 
+/** Whether a computer made with network `made` (as attach reads it back) reaches no more than `wanted`, the network this
+ *  claim's spec makes one with: open holds any; none, only none; a list, none or a list within it, each entry compared
+ *  as the egress proxy reads it (lower case, a name's trailing dot dropped). One whose network could not be read as a
+ *  form (`other`) is within open alone. */
+export function networkWithin(made: NetworkPolicy, wanted: NetworkSpec): boolean {
+  if (wanted === "open" || made === "none") return true;
+  if (wanted === "none" || typeof made === "string" || "other" in made) return false;
+  const entry = (host: string) => host.toLowerCase().replace(/\.$/, "");
+  const allowed = new Set(wanted.allow.map(entry));
+  return made.allow.every((host) => allowed.has(entry(host)));
+}
+
 /** The computer an earlier claim of the run kept at its park (`kept`), attached again through `provider` and connected;
- *  `refused`, the provider's words, when it refuses to attach it; or undefined when its provider no longer has it or it
- *  does not connect (one that does not is deleted). */
-async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: () => Promise<void>): Promise<ProviderComputer | { readonly refused: string } | undefined> {
+ *  `refused`, the provider's words, when it refuses to attach it; `wider`, in words, when it was made reaching more than
+ *  `wanted` (the network this claim's spec makes one with, absent when the spec is refused now): one kept before its
+ *  run's launch or its server's floor closed it (run-launch.ts network), which this claim never takes or connects, and
+ *  its caller deletes; or undefined when its provider no longer has it or it does not connect (one that does not is
+ *  deleted). */
+async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "name">, signal: AbortSignal | undefined, ended: () => Promise<void>, wanted: NetworkSpec | undefined): Promise<ProviderComputer | { readonly refused: string } | { readonly wider: string } | undefined> {
   const ref = { id: kept.id, name: kept.name };
   const found = await provider.attach({ id: ref.id }, signal ? { signal } : {});
   if (!found.ok) return found.error.code === "refused" ? { refused: found.error.message } : undefined;
+  if (wanted !== undefined && !networkWithin(found.value.spec.network, wanted)) return { wider: `${ref.name} was made with network ${JSON.stringify(found.value.spec.network)}, more than this claim's ${JSON.stringify(wanted)}` };
   const connected = await provider.connect(ref);
   if (!connected.ok) {
     const released = await provider.release(ref, "delete").catch(() => undefined);
@@ -1178,6 +1194,15 @@ export async function computerForClaim(
     ...(typeof maxLifetimeMs === "number" ? { maxLifetimeMs } : {}),
   });
   const runOf = (provider: ComputerProvider): ComputerRun => runWith(provider.capabilities());
+  /** The network a computer of `kind` from `provider` is made with under this launch (specOf's, the run's network or its
+   *  server's floor on it: computer-deps.ts), read without its image; undefined when this server refuses the spec now. */
+  const specNetwork = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities): NetworkSpec | undefined => {
+    try {
+      return deps.spec(entry, kind, runOf(provider), configuration.image).network;
+    } catch {
+      return undefined;
+    }
+  };
   /** Where a computer of `kind` from `provider` made under this launch reaches (ClaimComputer.reach): the spec's network,
    *  read without its image. A spec this server refuses now says nothing. */
   const reachSpec = (entry: ProviderEntry, provider: ComputerProvider, kind: MadeKind, configuration: KindCapabilities): Reach | undefined => {
@@ -1271,15 +1296,16 @@ export async function computerForClaim(
   /** The computer this runner's lost claim left (`back`, taken from computer-left.ts), attached and connected again as a
    *  park's kept one is (keptLaunch): metered again from its interval, its mount credential this claim's from here
    *  (inheritMount), started again when lost if a sandbox (lostAware), and kept at a later park. Never said to be new or
-   *  kept: to the run it is the computer it had. Not reached (its provider no longer has it, refuses it, or it does not
-   *  connect): dropped (deleted where it is still there, its interval ended, its credential removed), and the claim goes
-   *  on to make a new one, said replaced as any is. */
+   *  kept: to the run it is the computer it had. Not reached (its provider no longer has it, refuses it, it does not
+   *  connect, or it reaches more than this claim's spec lets one: keptLaunch): dropped (deleted where it is still there,
+   *  its interval ended, its credential removed), and the claim goes on to make a new one, said replaced as any is. */
   const leftBack = async (entry: ProviderEntry, back: Left, { kind, keys, configuration, folder, gpu, signal }: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly folder?: MountKind; readonly gpu?: ComputerSpec["gpu"]; readonly signal?: AbortSignal }): Promise<(ProviderComputer & { readonly epoch: number }) | undefined> => {
     try {
       const provider = await vendorProvider(entry, keys, configuration);
-      const taken = await keptLaunch(provider, back, signal, () => writes.ended(entry.id, back.id));
-      if (!taken || "refused" in taken) {
-        if (taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${back.name}, left by this runner's lost claim, could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
+      const taken = await keptLaunch(provider, back, signal, () => writes.ended(entry.id, back.id), specNetwork(entry, provider, back.kind, configuration));
+      if (!taken || "refused" in taken || "wider" in taken) {
+        if (taken && "refused" in taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${back.name}, left by this runner's lost claim, could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
+        if (taken && "wider" in taken) (deps.log ?? stderrLog)(`run ${launch.runId}'s ${back.kind} ${taken.wider}: deleted, and the claim goes on on a new one`);
         await back.drop();
         return undefined;
       }
@@ -1391,12 +1417,21 @@ export async function computerForClaim(
           return undefined;
         }
         const provider = await vendorProvider(entry, keys, configuration);
-        const taken = await keptLaunch(provider, record, signal, () => writes.ended(entry.id, record.id));
-        if (!taken || "refused" in taken) {
+        const taken = await keptLaunch(provider, record, signal, () => writes.ended(entry.id, record.id), specNetwork(entry, provider, record.kind, configuration));
+        if (!taken || "refused" in taken || "wider" in taken) {
           // The provider's words name host paths and its settings: the runner's log alone hears them.
-          if (taken) {
+          if (taken && "refused" in taken) {
             refused = true;
             (deps.log ?? stderrLog)(`run ${launch.runId}'s kept ${record.kind} ${record.name} could not be taken back, so the claim goes on on a new one: ${taken.refused}`);
+          }
+          // Made reaching more than this claim's network: deleted now, not left running to its time (its row, given back
+          // ending, ends as any does: its mount credential removed then).
+          if (taken && "wider" in taken) {
+            const deleted = await deleteKept(provider, record).then(
+              async (ok) => (ok ? (await writes.ended(entry.id, record.id), "deleted") : "already gone"),
+              (error: unknown) => `its delete failed, so it ends with its row (${error instanceof Error ? error.message : String(error)})`,
+            );
+            (deps.log ?? stderrLog)(`run ${launch.runId}'s kept ${record.kind} ${taken.wider}: ${deleted}, and the claim goes on on a new one`);
           }
           const there = await giveBack();
           heldThere = there === true;

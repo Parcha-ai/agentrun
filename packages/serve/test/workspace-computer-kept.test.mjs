@@ -16,6 +16,7 @@ import { FakeUiDriver, serveUiSocket } from "@parcha/agentrun-computer/fake-ui-d
 import { getSealedKey, putSealedKey } from "../dist/server-keys.js";
 import { Fenced } from "../dist/store/index.js";
 import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { networkWithin } from "../dist/workspace/computer-for-claim.js";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { pairedOf } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
@@ -118,7 +119,7 @@ function vendor(root, groups, machine = "linux") {
     async create(spec) {
       const id = `c${++made}`;
       calls.push(["create", id]);
-      computers.set(id, { id, labels: { ...spec.labels }, mount: spec.mount });
+      computers.set(id, { id, labels: { ...spec.labels }, mount: spec.mount, network: spec.network });
       return { ok: true, value: { id, name: id } };
     },
     async connect({ id }) {
@@ -132,7 +133,8 @@ function vendor(root, groups, machine = "linux") {
       const one = computers.get(id);
       if (!one) return { ok: false, error: { code: "not_found", message: `no computer ${id}` } };
       const mount = one.mount ? readBackOf(one.mount, Number(one.labels["agentrun.epoch"])) : undefined;
-      return { ok: true, value: { id, name: id, spec: { image: "i", user: "1000:1000", network: "none", ...(mount ? { mount } : {}) } } };
+      // The network it was made with, as a vendor's label records it (hosted/network.ts NETWORK_LABEL).
+      return { ok: true, value: { id, name: id, spec: { image: "i", user: "1000:1000", network: one.network ?? "none", ...(mount ? { mount } : {}) } } };
     },
     async watch() {
       return { ok: true, value: { input: async () => ({ ok: true, value: { done: 0 } }), close: async () => {} } };
@@ -242,6 +244,38 @@ test("a desktop parked and resumed within 10 minutes is the same computer: attac
   await resumed.release();
   assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets it go");
   assert.equal(one.mounts.revoked, 1);
+});
+
+test("a desktop parked open and resumed under none (its launch, or its server's floor, closed since) is not taken back: deleted at once, said on the log, and a new one made under none", async () => {
+  const one = await server();
+  const logged = [];
+  const first = await one.claim(3);
+  assert.equal(await first.park(), true, "kept");
+  await first.release();
+  assert.equal(one.account.computers.get("c1").network, "open", "made open");
+
+  one.clock.now = T0 + KEEP_MS - 1;
+  const before = one.account.calls.length;
+  const resumed = await one.claim(5, { spec: () => ({ ...SPEC(), network: "none" }), hadComputer: async () => true, log: (line) => void logged.push(line) });
+  const calls = one.account.calls.slice(before);
+  assert.deepEqual(deletes(one.account), ["c1"], "the kept open one is deleted at the resume");
+  assert.ok(!calls.some(([verb, id]) => verb === "connect" && id === "c1"), `never connected again: ${JSON.stringify(calls)}`);
+  assert.deepEqual(creates(one.account), ["c1", "c2"], "a new one made");
+  assert.equal(one.account.computers.get("c2").network, "none", "under none");
+  assert.equal(resumed.made, "desktop");
+  assert.ok(resumed.replaced, "said replaced, as any new one is");
+  assert.ok(logged.some((line) => line === "run run-1's kept desktop c1 was made with network \"open\", more than this claim's \"none\": deleted, and the claim goes on on a new one"), logged.join("\n"));
+  await resumed.release();
+  assert.deepEqual(deletes(one.account), ["c1", "c2"], "the run's end lets the new one go");
+});
+
+test("a kept computer's network is within a claim's when it reaches no more: open holds any, none only none, a list none or a list within it, an unread network open alone", () => {
+  const list = { allow: ["registry.npmjs.org", "github.com"] };
+  for (const [made, wanted, within] of [
+    ["open", "open", true], ["none", "open", true], [list, "open", true], [{ other: "unread" }, "open", true],
+    ["none", "none", true], ["open", "none", false], [list, "none", false], [{ other: "unread" }, "none", false],
+    ["none", list, true], [{ allow: ["GitHub.com."] }, list, true], [list, list, true], ["open", list, false], [{ allow: ["github.com", "example.com"] }, list, false], [{ other: "unread" }, list, false],
+  ]) assert.equal(networkWithin(made, wanted), within, `${JSON.stringify(made)} within ${JSON.stringify(wanted)}`);
 });
 
 test("Mode 2, a resume of a run whose desktop an earlier claim's deny turned off: the desktop its park kept is deleted and its mount revoked at once, so the run's folder is its own again, and the claim goes on with none", async () => {
@@ -2290,6 +2324,23 @@ test("a sandbox whose claim this runner lost is the same sandbox at the same run
   assert.equal((await intervalOf(one, "c1"))?.endedAt, null, "its interval goes on");
   await again.release();
   assert.deepEqual(deletes(one.account), ["c1"], "the run's end lets it go");
+});
+
+test("a sandbox whose claim this runner lost, made open, at the same runner's next claim under none (its launch, or its server's floor, closed since): not taken back, deleted with its interval ended, said on the log, and a new one made under none", async () => {
+  const one = await server(SANDBOX);
+  await lostClaim(one, 1, RUNNER_A);
+  assert.equal(one.account.computers.get("c1").network, "open", "made open");
+  const logged = [];
+  const before = one.account.calls.length;
+  const again = await one.claim(2, { spec: () => ({ ...SPEC(), network: "none" }), hadComputer: async () => true, log: (line) => void logged.push(line) }, { holder: RUNNER_A });
+  const calls = one.account.calls.slice(before);
+  assert.ok(!calls.some(([verb, id]) => verb === "connect" && id === "c1"), `never connected again: ${JSON.stringify(calls)}`);
+  assert.deepEqual(creates(one.account), ["c1", "c2"], "a new sandbox");
+  assert.deepEqual(deletes(one.account), ["c1"], "the open one deleted");
+  assert.equal(one.account.computers.get("c2").network, "none", "under none");
+  assert.notEqual((await intervalOf(one, "c1"))?.endedAt, null, "the open one's interval ended");
+  assert.ok(logged.some((line) => line === "run run-1's sandbox c1 was made with network \"open\", more than this claim's \"none\": deleted, and the claim goes on on a new one"), logged.join("\n"));
+  await again.release();
 });
 
 test("a sandbox whose claim this runner lost, claimed next by another runner or by this runner's name in a new process: a new sandbox, the lost one deleted", async () => {
