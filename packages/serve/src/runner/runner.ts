@@ -35,7 +35,7 @@ import { cutDeep, heldRedactor, mustSeed, processSecretRedactor, type Redact } f
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
-import { type StepFields, stepNow } from "../step-marks.js";
+import { type StepFields, stepNow, stepSpan } from "../step-marks.js";
 
 /** Tries of the re-read after a claim or release commit was answered Unanswered (the commit may have landed). */
 const UNKNOWN_READS = 5;
@@ -281,7 +281,7 @@ export type RunnerEvent =
   /** One of a run's step marks (step-marks.ts) the runner itself says: `runner.wake`, it heard the run queued in this
    *  process; `runner.claim`, its claim of the run answered (`ms` from its poll's start); `runner.claim.reads`, the
    *  reads between the claim and the run's loop start. Said as its line (runner-metrics.ts metricLine). */
-  | { type: "step"; runId: string; step: string; ms: number; fields?: StepFields }
+  | { type: "step"; runId: string; step: string; ms: number; at: number; fields?: StepFields }
   | { type: "error"; runId?: string; step: string; message: string };
 
 /** Why a runner handed a run back, still running, for another claim: `drain`, its close stopped the run's loop after the
@@ -445,7 +445,7 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
   /** Run `runId`'s step `step`, begun at `startedAt` (stepNow()) and ended now (step-marks.ts). */
-  const stepped = (runId: string, step: string, startedAt: number, fields?: StepFields) => emit({ type: "step", runId, step, ms: stepNow() - startedAt, ...(fields ? { fields } : {}) });
+  const stepped = (runId: string, step: string, startedAt: number, fields?: StepFields) => emit({ type: "step", runId, step, ...stepSpan(startedAt), ...(fields ? { fields } : {}) });
   /** Each run's start line in flight, so its end line (announceEnd) never comes before it. */
   const startLines = new Map<string, Promise<void>>();
   /** A run's start, said once: only its first claim (from queued) says it, so a claim taken over after a lost one, or a

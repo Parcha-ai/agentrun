@@ -47,7 +47,7 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
       return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause });
     case "step":
       // A run's step mark the runner says itself (step-marks.ts): the one step line every site says, no runner field.
-      return stepLine(event.runId, event.step, event.ms, event.fields);
+      return stepLine(event.runId, event.step, event.ms, event.fields, event.at);
     default:
       return undefined;
   }

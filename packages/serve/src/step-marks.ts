@@ -29,12 +29,23 @@ export function stepLine(run: string, step: string, ms: number, fields: StepFiel
  *  now. No log, no line. */
 export type StepMarks = (step: string, startedAt: number, fields?: StepFields) => void;
 
-/** Run `run`'s marks on `log` (a site's own log; none says nothing). A log that throws is never the run's failure. */
+/** Run `run`'s marks on `log` (a site's own log; none says nothing). A log that throws is never the run's failure.
+ *  Its end and its start are each read to the ms on the one clock (performance.timeOrigin + stepNow()), and `ms` is
+ *  their difference, so `at` less `ms` is the start to the ms: steps that began at one moment (a model request, its
+ *  first token and its answer) read as one start, never a ms apart by rounding. */
 export function stepMarks(run: string, log: ((line: string) => void) | undefined): StepMarks {
   return (step, startedAt, fields) => {
     if (!log) return;
     try {
-      log(stepLine(run, step, stepNow() - startedAt, fields));
+      const { ms, at } = stepSpan(startedAt);
+      log(stepLine(run, step, ms, fields, at));
     } catch {}
   };
+}
+
+/** A step begun at `startedAt` (stepNow()) and ended now: its end (`at`, epoch ms) and its length, each end read to the
+ *  ms on the one clock, so `at` less `ms` is its start to the ms (stepMarks). */
+export function stepSpan(startedAt: number): { readonly ms: number; readonly at: number } {
+  const at = Math.round(performance.timeOrigin + stepNow());
+  return { ms: at - Math.round(performance.timeOrigin + startedAt), at };
 }

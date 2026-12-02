@@ -108,7 +108,8 @@ channel.expose("loop", async (method, args) => {
       const journal = remoteJournal(init.claim);
       const deps = childDeps(init, store, journal, held, channel);
       // The process's start to its first line (step-marks.ts), ended when its imports were: posted to its runner's log.
-      deps.log?.(stepLine(init.claim.runId, "child.import", importedMs, {}, performance.timeOrigin + importedMs));
+      const importedAt = Math.round(performance.timeOrigin + importedMs);
+      deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));
       let read: (() => HeldState | undefined) | undefined;
       const loopDeps: LoopDeps = {
         journal: () => journal,
