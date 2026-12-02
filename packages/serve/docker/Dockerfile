@@ -55,9 +55,9 @@ RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35
 
 # The narrow inputs later stages take in place of whole files or folders (docker/build-inputs.mjs): the pnpm version
 # package.json pins, the files `pnpm install` reads (the lockfiles, the workspace's settings, each package's package.json
-# and, of each bin it links, the `#!` line alone), and the computer package's version alone, which the daemon's and
-# phoned's builds stamp. This stage runs again for any change to the context, but its output changes only when one of
-# those does, so the stages that copy from it are reused for every other edit.
+# and, of each bin it links, the mode and `#!` line alone), and the computer package's version alone, which the daemon's
+# and phoned's builds stamp. This stage runs again for any change to the context, but its output changes only when one
+# of those does, so the stages that copy from it are reused for every other edit.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS inputs
 COPY --from=node /opt/node/ /usr/local/
 RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.mjs /ctx /out
@@ -112,9 +112,9 @@ RUN JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk node scripts/build-phone
 # node_modules is laid out as npm's was), from its install inputs alone. Its store sits beside the tree while it installs
 # and leaves in the same RUN, so no layer holds it. Never a cache mount: pnpm links each file from a store on the tree's
 # own filesystem, so files of one content (two builds of one binary, a package installed at two paths) are one inode in
-# the image, about 240 MB less of it, and a mount is another filesystem, where every file would be a copy. The console's
+# the image, about 250 MB less of it, and a mount is another filesystem, where every file would be a copy. The console's
 # stage, the build stage and the runtime's dependencies all start from this stage, so a source edit installs nothing
-# again; an edit to a manifest, a lockfile, the workspace's settings or a bin's `#!` line does, and every stage after it.
+# again; an edit to a manifest, a lockfile, the workspace's settings or a bin's `#!` line does, and rebuilds those three.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS deps
 COPY --from=node /opt/node/ /usr/local/
 RUN [ "$(node --version)" = v24.22.3 ]

@@ -1,14 +1,17 @@
 // The narrow inputs of the image's build (packages/serve/docker/Dockerfile's inputs stage), cut from the build context so
 // a stage that copies one is rebuilt only when it changes, and an edit to any other file reuses that stage.
 //   node packages/serve/docker/build-inputs.mjs <checkout> <out>
-// <out>/pnpm-version: the pnpm that package.json's packageManager pins, the version alone (a `+sha512.<hex>` after it,
-//   as corepack writes, is left off: npm checks the tarball it installs against the registry's own integrity).
+// <out>/pnpm-version: the pnpm that package.json's packageManager pins, the version alone, a prerelease's too (a
+//   `+sha512.<hex>` after it, as corepack writes, is left off: npm checks the tarball it installs against the
+//   registry's own integrity).
 // <out>/workspace: what `pnpm install` reads. The root's package.json, pnpm-lock.yaml and pnpm-workspace.yaml; the
 //   package.json of each package that pnpm-workspace.yaml's `packages` names (each entry a folder or `<folder>/*`); and,
 //   for each of those packages' bin files that the checkout holds, a file of its name and mode holding its `#!` line
-//   alone. pnpm writes a shim for a bin whose file is there (a plain link for one that is not, as for a bin under dist/,
-//   built later), and reads from the file nothing but the interpreter that line names, so an edit to a launcher below
-//   its first line installs nothing again. The build stage copies packages/ over these, and the image takes none of them.
+//   alone. Of a bin's file pnpm's install takes that it is there, its mode and, when it writes a shim for it, the
+//   interpreter that line names (pnpm 12.22.0 links a bin of mode 0755, as a CI checkout holds it, and writes a shim
+//   for one of mode 0700; it links one that is not there, as a bin under dist/, built later). Nothing below the first
+//   line reaches what it lays, so an edit to a launcher there installs nothing again. A bin that does not open with
+//   `#!` is copied whole. The build stage copies packages/ over these, and the image takes none of them.
 // <out>/console: apps/console's package.json, pnpm-lock.yaml and pnpm-workspace.yaml (the console has its own lockfile).
 // <out>/computer/package.json: the computer package's name and version alone. The daemon's and phoned's builds stamp the
 //   version and read nothing else of the manifest, so a change to its scripts or dependencies rebuilds neither.
@@ -33,16 +36,18 @@ function copy(group, rel) {
   cpSync(from, join(out, group, rel));
 }
 
-/** Writes what pnpm's install reads of a bin file to the same path under <out>/workspace: its first line when that is
- *  a `#!` line, else nothing, at the file's own mode. */
+/** Writes what pnpm's install takes of a bin file to the same path under <out>/workspace: its first line, as it is
+ *  written, at the file's own mode. A file that does not open with `#!` is copied whole: what pnpm makes of one is not
+ *  this script's to guess. */
 function copyBinHead(rel) {
   const from = join(checkout, rel);
+  if (!statSync(from).isFile()) fail(`${rel} is a bin and not a file`);
   const bytes = readFileSync(from);
+  if (bytes[0] !== 0x23 || bytes[1] !== 0x21) return copy("workspace", rel);
   const end = bytes.indexOf(0x0a);
-  const first = bytes.subarray(0, end < 0 ? bytes.length : end).toString("utf8");
   const to = join(out, "workspace", rel);
   mkdirSync(dirname(to), { recursive: true });
-  writeFileSync(to, first.startsWith("#!") ? `${first}\n` : "");
+  writeFileSync(to, bytes.subarray(0, end < 0 ? bytes.length : end + 1));
   chmodSync(to, statSync(from).mode & 0o777);
 }
 
@@ -84,6 +89,7 @@ for (const dir of workspacePatterns(readFileSync(join(checkout, "pnpm-workspace.
   const { bin, directories } = JSON.parse(readFileSync(join(checkout, dir, "package.json"), "utf8"));
   if (directories?.bin !== undefined) fail(`${dir}/package.json names its bins by directories.bin, which this script does not read, so teach it that form`);
   for (const target of typeof bin === "string" ? [bin] : Object.values(bin ?? {})) {
+    if (typeof target !== "string") fail(`${dir}/package.json names a bin that is not a path (${JSON.stringify(target)})`);
     const rel = normalize(target);
     if (isAbsolute(rel) || rel.startsWith("..")) fail(`${dir}/package.json names bin ${target}, outside its package`);
     if (existsSync(join(checkout, dir, rel))) copyBinHead(`${dir}/${rel}`);
@@ -92,7 +98,7 @@ for (const dir of workspacePatterns(readFileSync(join(checkout, "pnpm-workspace.
 for (const rel of ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]) copy("console", `apps/console/${rel}`);
 
 const { packageManager } = JSON.parse(readFileSync(join(checkout, "package.json"), "utf8"));
-const pinned = /^pnpm@(\d+\.\d+\.\d+)(?:\+sha\d+\.[0-9a-f]+)?$/.exec(packageManager ?? "");
+const pinned = /^pnpm@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\+sha\d+\.[0-9a-f]+)?$/.exec(packageManager ?? "");
 if (pinned === null) fail(`package.json's packageManager is ${JSON.stringify(packageManager)}, not pnpm@<version>, and the image installs the pnpm it pins`);
 writeFileSync(join(out, "pnpm-version"), `${pinned[1]}\n`);
 

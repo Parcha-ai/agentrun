@@ -243,7 +243,7 @@ test("the deps stage installs the pinned pnpm and then the workspace, each from 
   const places = steps.map((step) => deps.indexOf(step));
   for (const [index, place] of places.entries()) assert.ok(place >= 0 && (index === 0 || place > places[index - 1]), `in order, step ${index + 1}: ${steps[index].trim().split("\n")[0]}`);
   // pnpm links each file from a store on the tree's own filesystem, so files of one content are one inode in the image. A
-  // cache mount is another filesystem, where every file is a copy: about 240 MB more in the image. So each install's store
+  // cache mount is another filesystem, where every file is a copy: about 250 MB more in the image. So each install's store
   // sits beside its tree and leaves in the same RUN, and no layer holds it.
   const installs = dockerfile.split(/^FROM /m).flatMap(runs).filter((run) => /\bpnpm install\b/.test(run));
   assert.equal(installs.length, 2, "the workspace's install and the console's");
