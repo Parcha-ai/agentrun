@@ -997,6 +997,11 @@ export type RunCreateInline = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  capacity?: {
+    computers?: number;
+    browsers?: number;
+    browsers_per_run?: number;
+  };
 };
 
 export type ExternalRef = {
@@ -1091,6 +1096,11 @@ export type RunCreate = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  capacity?: {
+    computers?: number;
+    browsers?: number;
+    browsers_per_run?: number;
+  };
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1436,6 +1446,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   replay_only?: boolean;
+  per_run_capacity?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {

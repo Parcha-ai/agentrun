@@ -53,6 +53,8 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal } from "../computer-capacity.js";
+import { BROWSER_CAPACITY_WORDS, type BrowserSlots, browserCapacityError, runBrowserSlots, slottedBrowser } from "../capacity-slots.js";
+import { setTimeout as sleepFor } from "node:timers/promises";
 import { LOST_RECREATES, lostEnd, lostInCallWords, lostRecreatedWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { inToolCall, stopRun } from "../paid-calls.js";
@@ -388,7 +390,7 @@ async function releaseOlderClaims(provider: ComputerProvider, claim: { readonly 
 
 /** The agent's computer setting: the launch's, else its revision's (computer, else place), else the launch's place. The
  *  run's end reads it the same way (run-end-computers.ts). */
-export async function settingOf(launch: ClaimLaunch, store: Pick<Store, "agents">): Promise<ComputerSetting | undefined> {
+export async function settingOf(launch: ClaimLaunch, store: { readonly agents: Pick<Store["agents"], "revision"> }): Promise<ComputerSetting | undefined> {
   if (launch.computer) return launch.computer;
   const body = launch.revisionId ? ((await store.agents.revision(launch.revisionId))?.body as { computer?: RevisionComputer; place?: PlaceView } | undefined) : undefined;
   if (body?.computer) return body.computer;
@@ -468,6 +470,10 @@ async function cdpUrlOf(provider: ComputerProvider, ref: { readonly id: string; 
 
 /** The label a browser session's computer carries its browser tool's tag in. */
 const SESSION_TAG = "agentrun.session";
+/** The wait before a browser session's create the vendor refused for capacity (its 429) is asked once more. */
+export const BROWSER_LIMIT_RETRY_MS = 5_000;
+/** `ms`, or until `signal` aborts (then its reason is thrown). */
+const waitFor = (ms: number, signal?: AbortSignal): Promise<void> => sleepFor(ms, undefined, signal ? { signal } : {});
 /** A label value of letters, digits and `_.:-` alone, as every provider takes one. */
 const labelValue = (value: string) => value.replace(/[^A-Za-z0-9_.:-]+/g, "_").slice(0, 63);
 /** A provider failure as an error with the provider's words and code, marked as the provider's (providerError). */
@@ -479,7 +485,7 @@ const failed = providerError;
  *  lets go of every one the tool left open. A session of a provider whose sessions end on idle time alone is deleted at
  *  its hard end (open's `endS`, the browser's session timeout), never at the idle time the vendor is asked. The claim's
  *  browser (the agent's computer) and the tool plane's vendor's (browser-computer.ts planeBrowser) are each one of these. */
-export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { readonly browser: ClaimBrowser; release(): Promise<void> } {
+export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, { sleep = waitFor }: { readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void> } = {}): { readonly browser: ClaimBrowser; release(): Promise<void> } {
   // A run's browser: the claim's spec always carries its lifetime (computerSpecOf); an agent's computer (owner) has none.
   const lifetime = spec.lifetimeMs;
   if (lifetime === undefined) throw new TypeError("a run's browser needs lifetimeMs: the claim's spec carries none");
@@ -570,14 +576,22 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
         const endMs = endS === undefined || !Number.isFinite(endS) ? lifetimeMs : Math.min(lifetime, Math.max(1, Math.round(endS)) * 1000);
         const label = labelValue(tag);
         creating.set(label, (creating.get(label) ?? 0) + 1);
-        // Each open is its own request: a session closed and opened again under one tag is a new one.
-        const created = await provider
-          .create({ ...spec, lifetimeMs, labels: { ...spec.labels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) })
-          .finally(() => {
-            const left = (creating.get(label) ?? 1) - 1;
-            if (left > 0) creating.set(label, left);
-            else creating.delete(label);
-          });
+        // Each open is its own request: a session closed and opened again under one tag is a new one. A create the vendor
+        // refused for capacity (code limit: its 429) made nothing, and is asked once more after BROWSER_LIMIT_RETRY_MS; a
+        // second refusal is answered in capacity words (capacity-slots.ts), retryable, its vendor's words logged nowhere.
+        const create = () => provider.create({ ...spec, lifetimeMs, labels: { ...spec.labels, [SESSION_TAG]: label }, ...(browser ? { browser } : {}) }, { requestId: randomUUID(), ...(signal ? { signal } : {}) });
+        const created = await (async () => {
+          const first = await create();
+          if (first.ok || first.error.code !== "limit") return first;
+          await sleep(BROWSER_LIMIT_RETRY_MS, signal);
+          const again = await create();
+          if (!again.ok && again.error.code === "limit") throw browserCapacityError(BROWSER_CAPACITY_WORDS);
+          return again;
+        })().finally(() => {
+          const left = (creating.get(label) ?? 1) - 1;
+          if (left > 0) creating.set(label, left);
+          else creating.delete(label);
+        });
         if (!created.ok) throw failed(created.error);
         const id = created.value.id;
         open.add(id);
@@ -1056,6 +1070,14 @@ async function ownedStart(
   };
 }
 
+/** Run `runId`'s browser slots (capacity-slots.ts runBrowserSlots) over `store`, where it reads launches, accounts and
+ *  settings; undefined where it can't (a test's store), which holds none. */
+export function browserSlotsOf(store: { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get"> & Partial<Pick<Store["runs"], "launch" | "fetchScope">> }, runId: string): BrowserSlots | undefined {
+  const { settings, runs } = store;
+  if (!settings || !runs?.launch || !runs.fetchScope) return undefined;
+  return runBrowserSlots({ settings, runs: runs as Pick<Store["runs"], "get" | "launch" | "fetchScope"> }, runId);
+}
+
 /** The run's computer for this claim, started and registered; `{ computer: undefined }` for none. Throws with code
  *  computer_unavailable and the server's words when the agent's computer cannot be had here. */
 export async function computerForClaim(
@@ -1065,7 +1087,7 @@ export async function computerForClaim(
   // `computerIntervals`: where each computer the claim makes is written, from its create to its proven delete
   // (computer-intervals.ts); absent, none is. `runners`: who is there now, read when this claim took a kept row pinned to
   // another runner and could not reach its machine (reattach): the row goes back to a runner still there.
-  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get">; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
+  store: Pick<Store, "agents" | "sealedKeys" | "computerLedger"> & { readonly settings?: Store["settings"]; readonly runs?: Pick<Store["runs"], "get"> & Partial<Pick<Store["runs"], "launch" | "fetchScope">>; readonly computerIntervals?: Store["computerIntervals"]; readonly runners?: Pick<Store["runners"], "live"> },
   deps: ComputerForClaimDeps,
 ): Promise<ClaimComputer> {
   // The run's disk as this claim writes the folder on it: each write refused once a later claim has taken the run (Q1).
@@ -1455,7 +1477,11 @@ export async function computerForClaim(
         const sweptAt = new Date().toISOString();
         const opened = claimBrowser(provider, spec);
         madeBy = entry;
-        const browser = swept.length > 0 ? { ...opened.browser, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : opened.browser;
+        // Each session it opens held to the run's account's browser sessions and its own (capacity-slots.ts), where its
+        // launch names a limit.
+        const slots = browserSlotsOf(store, launch.runId);
+        const slotted = slots ? slottedBrowser(opened.browser, slots) : opened.browser;
+        const browser = swept.length > 0 ? { ...slotted, sweptOlder: new Map(swept.map((ref) => [ref.id, sweptAt])) } : slotted;
         return { id: entry.id, groups: ["cdp"], browser, release: opened.release };
       }
       let launched: Awaited<ReturnType<typeof ownedLaunch>> | ProviderComputer;

@@ -277,6 +277,11 @@ export type RunLabels = Readonly<Record<string, string>>;
  *  workspace, or the fetch group its start named (fetch-group.ts), which counts its account's runs together. */
 export type RunFetchScope = { readonly name: string; readonly by: "workspace" | "group" };
 
+/** What a runner reads of a claimed run's launch to hold it to its account's computers (Runs.launchCapacities): the
+ *  launch's `capacity` and `place` members as the body holds them (run-launch.ts owns their shape; capacity-slots.ts
+ *  readCapacity reads the first), and the account its slots are counted under (Runs.fetchScope's). */
+export type RunLaunchCapacity = { readonly capacity: unknown; readonly place: unknown; readonly scope: RunFetchScope | null };
+
 export interface RunRow {
   readonly id: string;
   readonly agentId: string;
@@ -1217,6 +1222,10 @@ export interface Runs {
    *  that member alone: what a runner reads for a whole batch of claims before any loop starts on them. A run that is no
    *  learning child, or has no launch row, is absent. */
   learningDeadlines(runIds: readonly string[]): Promise<Map<string, number>>;
+  /** The capacity those of `runIds` whose launch names one hold their account to (RunLaunchCapacity): one read for every
+   *  id, projecting those members alone, never a launch's input; what a runner reads for a whole batch of claims before
+   *  any loop starts on them. A run whose launch names no capacity, or that has no launch row, is absent. */
+  launchCapacities(runIds: readonly string[]): Promise<Map<string, RunLaunchCapacity>>;
   /** Only the immutable CLI accounting identity/turn and (when requested) SDK completion usage. Projects these JSON
    *  members in the database: no launch input, policy, sealed bytes, completion answer or replay events are returned.
    *  Undefined for an absent run; absent members stay undefined. Historical identity may be read without completion.

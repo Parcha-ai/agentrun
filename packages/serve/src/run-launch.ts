@@ -18,6 +18,7 @@ import type { Plane } from "./tool-plane.js";
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { ID, isObject, type Json } from "./validate.js";
+import { capacityBody, type RunCapacity, readCapacity } from "./capacity-slots.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
 
@@ -62,6 +63,10 @@ export interface RunLaunch {
   /** The operator set AGENTRUN_BOX_ALLOW (box-settings.ts boxAllowSetIn): `boxAllow` is theirs, not the default. A
    *  browser is held to an operator's list and runs open under the default. Absent: the default. */
   readonly boxAllowSet?: true;
+  /** How many computers and browser sessions the run's account's runs may hold at once, and the run's own browser
+   *  sessions, as its operator launched it (RunCreate `capacity`, a server token's alone): capacity-slots.ts. Absent: no
+   *  limit. */
+  readonly capacity?: RunCapacity;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
    *  runner copies them into the run's work/inputs/ at its claim, as the old start copied them before the process ran. */
   readonly files?: readonly string[];
@@ -196,7 +201,7 @@ function readTrigger(value: unknown): RunTrigger | null {
 }
 
 /** Where a run runs, as read back from a launch body, or undefined when it names none. */
-function readPlace(value: unknown): Place | undefined {
+export function readPlace(value: unknown): Place | undefined {
   if (!isObject(value)) return undefined;
   if (value.mode === "runner") return { mode: "runner" };
   if (value.mode === "sandbox" && typeof value.box === "string") return { mode: "sandbox", box: value.box };
@@ -210,6 +215,12 @@ const readModel = (value: unknown): { provider: string; modelId: string } | unde
 /** What a box may reach as read back: a list of strings or "none", else undefined. */
 const readBoxAllow = (value: unknown): readonly string[] | "none" | undefined =>
   value === "none" ? "none" : Array.isArray(value) && value.every((host) => typeof host === "string") ? (value as readonly string[]) : undefined;
+
+/** A launch row's capacity as read back (capacity-slots.ts readCapacity), as the launch's member. */
+const readCapacityOf = (stored: unknown): { capacity?: RunCapacity } => {
+  const capacity = readCapacity(stored);
+  return capacity === undefined ? {} : { capacity };
+};
 
 /** The input's origin kept through the fail-safe (#1856): the stored one only if it names `trigger` with
  *  owner === (its source is a schedule), else that trigger's own with owner false (its source a best-effort label: the
@@ -243,6 +254,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { box_allow: launch.boxAllow } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
+    ...(launch.capacity !== undefined ? { capacity: capacityBody(launch.capacity) } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -322,6 +334,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),
     ...(boxAllow !== undefined ? { boxAllow } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
+    ...readCapacityOf(stored.capacity),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),

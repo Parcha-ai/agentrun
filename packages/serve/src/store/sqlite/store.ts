@@ -16,7 +16,7 @@ import { COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMP
 import {
   ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ExternalBodyConflict, Fenced, FiringMoved, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents,
   type Claim, type Command, type FiringHooked, type FiringRow, type FiringStatus, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
-  type CommandWrite, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
+  type CommandWrite, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type RunLaunchCapacity, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   FINAL_STATES, MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
   type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels, type ChannelAttemptRow, type ChannelPostRow,
@@ -84,6 +84,19 @@ async function checkSettingsGuards(tx: SqliteExecutor, guards: readonly Settings
 
 /** A claim's length when the caller names none. */
 export const DEFAULT_LEASE_MS = 30_000;
+
+/** A JSON member a dialect's jsonText projected, as a value: text that is JSON (an object's or an array's, and on Postgres
+ *  a number's) parsed; anything else as it came (a number SQLite answers as one, a string member both answer unquoted);
+ *  undefined for none. */
+const jsonMember = (raw: unknown): unknown => {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw !== "string") return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+};
 
 /** The store's file in its data directory: only the store names it. */
 export const STORE_FILE = "store.sqlite";
@@ -185,7 +198,9 @@ const COST_UNKNOWN = `cost_usd IS NULL AND cost_upper_bound = 0 AND state IN (${
  *  inserts at once could commit out of order, and a reader of the rows past the last id it handed on (the runner) would
  *  never see the lower one. */
 const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lockKey(tx, `commands:${runId}`);
-/** The runs a runner may claim, at the deadlines' clock `n` (fence.ts storeNow), read five times: queued; running with no runner (released) or
+/** The runs a runner may claim, at the deadlines' clock `n` (fence.ts storeNow), read six times: queued, once its backoff
+ *  (a claim given back for its account's computers: runner.ts, capacity-slots.ts) has passed or at once for an untaken
+ *  stop or cancel, a queued run no claim gave back having none; running with no runner (released) or
  *  its claim run out, once its backoff (an interrupted run's) has passed; parked, once no claim holds it (a run parks
  *  under its claim and is released a few seconds later), with its wake_at passed, an untaken stop or cancel, or an untaken command
  *  that can answer it once its backoff (a failed resume's) has passed. A row marked `answers: false` (a trigger's
@@ -199,7 +214,8 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
 const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; params: SqliteValue[] } => {
   const pin = claimer === undefined ? undefined : keptElsewhere(d, n, claimer);
   return {
-    sql: `(state = 'queued'
+    sql: `((state = 'queued' AND (backoff_until IS NULL OR backoff_until <= ${n.sql}
+    OR EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))))
   OR (state = 'running' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (backoff_until IS NULL OR backoff_until <= ${n.sql}))
   OR (state = 'parked' AND (runner IS NULL OR claimed_until < ${n.sql}) AND (
     EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))
@@ -207,7 +223,7 @@ const claimableIn = (d: Dialect, n: StoreNow, claimer?: string): { sql: string; 
       OR ((backoff_until IS NULL OR backoff_until <= ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL
         AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])})))${pin ? `
       AND NOT ${pin.sql}` : ""}))))`,
-    params: [...n.params, ...n.params, ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
+    params: [...n.params, ...n.params, ...n.params, ...n.params, ...n.params, ...n.params, ...(pin?.params ?? [])],
   };
 };
 /** The run's computer is kept at its park (its KEPT_PREFIX row) pinned to a runner other than `claimer` that is still
@@ -1682,6 +1698,22 @@ class SqliteStore implements Store {
         for (const row of rows) {
           const at = Date.parse(row.replay ?? row.audit ?? "");
           if (Number.isFinite(at)) out.set(row.run_id, at);
+        }
+        return out;
+      },
+      launchCapacities: async (runIds) => {
+        const out = new Map<string, RunLaunchCapacity>();
+        if (runIds.length === 0) return out;
+        const body = readableJson(d, "run_launch.body");
+        const capacity = d.jsonText(body, ["capacity"]);
+        const rows = await db.all<{ run_id: string; capacity: unknown; place: unknown; workspace: string | null; fetch_group: string | null }>(
+          `SELECT run_launch.run_id AS run_id, ${capacity} AS capacity, ${d.jsonText(body, ["place"])} AS place, COALESCE(runs.workspace, agents.workspace) AS workspace, runs.fetch_group AS fetch_group FROM run_launch JOIN runs ON runs.id = run_launch.run_id JOIN agents ON agents.id = runs.agent_id WHERE run_launch.run_id IN (${runIds.map(() => "?").join(", ")}) AND ${capacity} IS NOT NULL`,
+          ...runIds,
+        );
+        for (const row of rows) {
+          // A workspace wins over a group, as fetchScope reads it.
+          const scope = row.workspace !== null ? { name: row.workspace, by: "workspace" as const } : row.fetch_group !== null ? { name: row.fetch_group, by: "group" as const } : null;
+          out.set(row.run_id, { capacity: jsonMember(row.capacity), place: jsonMember(row.place), scope });
         }
         return out;
       },

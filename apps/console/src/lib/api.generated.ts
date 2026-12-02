@@ -646,6 +646,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     replay_only?: boolean;
+    per_run_capacity?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -1208,6 +1209,11 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    capacity?: {
+      computers?: number;
+      browsers?: number;
+      browsers_per_run?: number;
+    };
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1246,6 +1252,11 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    capacity?: {
+      computers?: number;
+      browsers?: number;
+      browsers_per_run?: number;
+    };
   };
   RunError: {
     code: components["RunErrorCode"];

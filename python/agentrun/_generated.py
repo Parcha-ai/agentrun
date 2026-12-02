@@ -1076,8 +1076,10 @@ __all__ = [
     "RunComputerHeld",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateCapacity",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineCapacity",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
@@ -8011,6 +8013,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    capacity: RunCreateInlineCapacity
 
 
 class ExternalRef(TypedDict):
@@ -8048,6 +8051,12 @@ class ComposioRunBinding(_ComposioRunBindingRequired, total=False):
 
 class RunCreateInlineArchilDisk(TypedDict):
     disk_id: str
+
+
+class RunCreateInlineCapacity(TypedDict, total=False):
+    computers: int
+    browsers: int
+    browsers_per_run: int
 
 
 CreateInlineRunResponse: TypeAlias = "Run"
@@ -8506,6 +8515,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    capacity: RunCreateCapacity
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -8548,6 +8558,12 @@ class RunCreateLearningSettings(TypedDict, total=False):
 
 class RunCreateArchilDisk(TypedDict):
     disk_id: str
+
+
+class RunCreateCapacity(TypedDict, total=False):
+    computers: int
+    browsers: int
+    browsers_per_run: int
 
 
 class RunCreateTriggerFiring(TypedDict):
@@ -9133,6 +9149,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     replay_only: bool
+    per_run_capacity: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive

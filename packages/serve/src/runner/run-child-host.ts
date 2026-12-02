@@ -105,7 +105,7 @@ import { sourceSyncOf } from "../source-sync/types.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { beginSourceIO, type SourceIOReceipt } from "../source-sync/io.js";
 import type { ProjectCheckpoint, ProjectUncertain } from "../source-sync/checkpoints.js";
-import type { ClaimComputer } from "../workspace/computer-for-claim.js";
+import { browserSlotsOf, type ClaimComputer } from "../workspace/computer-for-claim.js";
 import { agentsShut, attachedIn, type RunComputer, runTools, type RunTools } from "../workspace/run-tools.js";
 import { localWorkspace } from "../workspace/local.js";
 import { ProjectHostGate } from "./project-host.js";
@@ -731,7 +731,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   // none; its sessions still open at the claim's release end there.
   const handedSignIns = new Map<string, { readonly ref: string; readonly save: boolean }>();
   let planes: Promise<PlaneBrowsers> | undefined;
-  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim, { redact: cut, signIn: (vendor) => handedSignIns.get(vendor) })));
+  // Each session it opens held to the run's account's browser sessions and its own, where its launch names a limit.
+  const planeSlots = browserSlotsOf(store, claim.runId);
+  const claimPlanes = (): Promise<PlaneBrowsers> => (planes ??= planeBrowserKeys({ store, sealKey, env: deps.env, redact: cut }, revision as unknown as Revision, claim.runId).then((read) => planeBrowsersOn(read, claimed, claim, { redact: cut, signIn: (vendor) => handedSignIns.get(vendor), ...(planeSlots ? { slots: planeSlots } : {}) })));
   const releases: (() => Promise<void> | void)[] = [() => bigs.close(), async () => (await planes?.catch(() => undefined))?.release?.()];
   const source = sourceSyncOf(revision.body), placed = launch.sourceProject;
   const moved = !!source && !!placed && source.id === placed.sourceId && source.project === placed.digest && placed.baselineRevision === run.revisionId;

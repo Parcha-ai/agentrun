@@ -16,6 +16,7 @@ import { BROWSER_KEYS } from "../tool-plane.js";
 import { FAUX_VENDOR_API_ENV } from "../tools.js";
 import { providerError } from "../workspace/provider-error-words.js";
 import type { ClaimBrowser } from "../workspace/resolve-computer.js";
+import { type BrowserSlots, slottedBrowser } from "../capacity-slots.js";
 import { openRunKeys } from "./claim-secrets.js";
 import { held } from "./held.js";
 import { type HeldRedact, type Redact, secretRedactor } from "./redact.js";
@@ -52,6 +53,8 @@ export type PlaneKeysDeps = {
   /** The claim's redactor: each key read is held in it (redact.ts HeldRedact.hold), so a vendor's echo of one is cut from
    *  whatever the run writes, as it was when the run was handed them. */
   readonly redact?: HeldRedact;
+  /** Run `runId`'s browser slots (computer-for-claim.ts browserSlotsOf), held by each plane session it opens. */
+  readonly slots?: (runId: string) => BrowserSlots | undefined;
 };
 
 /** The browser vendors' keys a claim of `revision` opens its browser with, read on the runner: none where the revision
@@ -220,6 +223,9 @@ export type PlaneOptions = {
   readonly signIn?: (vendor: string) => { readonly ref: string; readonly save: boolean } | undefined;
   /** The vendor's provider over its environment: planeComputer's, unless a test stands in for it. */
   readonly provider?: (vendor: string, env: NodeJS.ProcessEnv) => Promise<ComputerProvider>;
+  /** The run's browser slots (capacity-slots.ts runBrowserSlots): each session a vendor's browser opens is held to its
+   *  account's and its own, where its launch names a limit. Absent: none held. */
+  readonly slots?: BrowserSlots;
 };
 
 /** The plane's browsers for `claim` on the runner, over `keys` (planeBrowserKeys) and `env`, the claim's environment (a
@@ -244,7 +250,8 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
       const { openPlaneBrowser, planeComputer } = await import("../browser-computer.js");
       try {
         const provider = await (options.provider ?? planeComputer)(vendor, vendorEnv());
-        return cutBrowser(claimScoped(await openPlaneBrowser(provider, claim), vendor, provider, claim, sessions, options.signIn), cut);
+        const plane = await openPlaneBrowser(provider, claim);
+        return cutBrowser(claimScoped(options.slots ? slottedBrowser(plane, options.slots) : plane, vendor, provider, claim, sessions, options.signIn), cut);
       } catch (error) {
         throw cutError(error, cut);
       }
@@ -266,5 +273,6 @@ export function planeBrowsersOn(keys: Readonly<Record<string, string>>, env: Nod
 export async function claimPlaneBrowsers(deps: PlaneKeysDeps, revision: Revision, claim: Pick<Claim, "runId" | "epoch">, claimed: NodeJS.ProcessEnv): Promise<PlaneBrowsers> {
   const seam = deps.sealKey ? undefined : held();
   if (seam) return seam.planeBrowsers();
-  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, claim, deps.redact ? { redact: deps.redact } : {});
+  const slots = deps.slots?.(claim.runId);
+  return planeBrowsersOn(await planeBrowserKeys(deps, revision, claim.runId), claimed, claim, { ...(deps.redact ? { redact: deps.redact } : {}), ...(slots ? { slots } : {}) });
 }

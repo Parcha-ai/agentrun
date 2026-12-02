@@ -26,7 +26,11 @@ import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { FrameTooLarge } from "./run-channel.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { FINAL_STATES, type Fenced, RunFinal, type RunPatch, type RunState } from "../store/store.js";
+import { FINAL_STATES, type Fenced, RunFinal, type RunLaunchCapacity, type RunPatch, type RunState } from "../store/store.js";
+import { capacityBackoffMs, readCapacity, settleRunSlots, slotScope, takeComputerSlot } from "../capacity-slots.js";
+import { readPlace } from "../run-launch.js";
+import { settingOf } from "../workspace/computer-for-claim.js";
+import { namesPaired } from "../workspace/attached-computers.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
@@ -35,6 +39,10 @@ import { cutDeep, heldRedactor, mustSeed, processSecretRedactor, type Redact } f
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
+
+/** The computer kinds a run's account's computer limit counts (capacity-slots.ts): what a vendor makes and holds for the
+ *  run. A browser's sessions are counted as they open; none is no computer. */
+const SLOTTED_KINDS: ReadonlySet<string> = new Set(["sandbox", "desktop", "phone"]);
 
 /** Tries of the re-read after a claim or release commit was answered Unanswered (the commit may have landed). */
 const UNKNOWN_READS = 5;
@@ -170,6 +178,9 @@ export interface RunnerOptions {
   /** The wait before a run whose loop ended interrupted on its own (no stop asked of it: its Session closed itself) is
    *  claimable again; each such end of the run in a row waits twice the one before, up to 64 times this. */
   interruptBackoffMs?: number;
+  /** The wait before a claim given back for its account's computers (capacity-slots.ts) is claimable again, by how many
+   *  such give-backs of the run in a row: capacityBackoffMs (5 s doubling to 30 s, jittered) unless told. */
+  capacityBackoff?: (inARow: number) => number;
   /** After a claim or release commit answered Unanswered (it may have landed), the wait before the first re-read of what
    *  this runner holds; each retry of that re-read waits twice the one before, up to UNKNOWN_READS tries, then the lease
    *  settles it. */
@@ -285,7 +296,7 @@ export type RunnerEvent =
  *  (EndNotWithdrawn), tried again after a backoff; `give_back`, a claim nothing here holds, given back at once (an
  *  Unanswered claim that had landed, or one made as the runner closed). A lost claim is no hand-back: it is said as
  *  `claim-lost`, and the store moves the run without the runner. */
-export type HandBackCause = "drain" | "interrupted" | "end_retry" | "give_back";
+export type HandBackCause = "drain" | "interrupted" | "end_retry" | "give_back" | "capacity";
 
 export interface Runner {
   readonly name: string;
@@ -386,6 +397,7 @@ export function startRunner(options: RunnerOptions): Runner {
     resumeTries = 3,
     resumeBackoffMs = RESUME_BACKOFF_MS,
     interruptBackoffMs = INTERRUPT_BACKOFF_MS,
+    capacityBackoff = capacityBackoffMs,
     unknownBackoffMs = 200,
     endWaitMs = 5_000,
     drainMs = 0,
@@ -481,6 +493,12 @@ export function startRunner(options: RunnerOptions): Runner {
   const endOnly = new Set<EndOnly>();
   /** Each run's ends in a row, on this runner, as interrupted on its own: its next release's backoff doubles with them. */
   const interruptedInARow = new Map<string, number>();
+  /** Each run's claims in a row given back for its account's computers (capacityGate): its next give-back's backoff doubles
+   *  with them, and only the first is said. */
+  const capacityInARow = new Map<string, number>();
+  /** The runs this runner claimed whose launch names a capacity, by run, with the account their slots are under (null:
+   *  none): their slots no live hold keeps are let go as their claim is released (settleRunSlots). */
+  const slotted = new Map<string, string | null>();
   let closed = false;
   /** close() is letting its held runs go on to their own ends (drainMs): nothing is claimed, commands still reach them. */
   let draining = false;
@@ -1310,7 +1328,80 @@ export function startRunner(options: RunnerOptions): Runner {
   const endingClaims = new Set<string>();
   /** store.release, but a release answered Unanswered (it may or may not have landed) is read back: a claim still held at
    *  its epoch is released again (fenced on that epoch, as every write is), one gone is done. */
+  /** The capacities a batch of claims' launches name (store.runs.launchCapacities), one read for the whole batch before
+   *  any loop starts on one, never a launch read a claim: a Map (a claim absent from it names none), or `unread` when the
+   *  read failed, so every claim of the batch waits and is read again (nothing is made on a guess). A store with no
+   *  settings or capacity read (a test's) holds no slots: an empty Map. */
+  const capacitiesOf = async (claims: readonly Claim[]): Promise<Map<string, RunLaunchCapacity> | { unread: string }> => {
+    if (claims.length === 0 || !store.settings || !store.agents || !store.runs.get || !store.runs.launchCapacities) return new Map();
+    try {
+      return await store.runs.launchCapacities(claims.map((claim) => claim.runId));
+    } catch (error) {
+      return { unread: message(error) };
+    }
+  };
+
+  /** Whether claim `claim` must wait for its account's computers before any loop starts on it (capacity-slots.ts), from
+   *  its batch's capacities (capacitiesOf): undefined when it goes on (its launch names no capacity, or no computer limit,
+   *  it is in no account, or its agent's computer is none, a browser or a person's paired one) or its slot is taken;
+   *  "full" when its account holds as many as its launch allows; "unread" when what decides it could not be read, so
+   *  nothing is made on a guess. */
+  const capacityGate = async (claim: Claim, capacities: Map<string, RunLaunchCapacity> | { unread: string }): Promise<{ readonly wait: "full" | "unread"; readonly wakeAt?: number | null } | undefined> => {
+    if (!(capacities instanceof Map)) return { wait: "unread" };
+    const named = capacities.get(claim.runId);
+    // Read from the row as it is, whatever else of it reads: a capacity kept is held to even where the rest is another
+    // version's.
+    const capacity = named && readCapacity(named.capacity);
+    if (!named || !capacity) return undefined;
+    const scope = slotScope(named.scope);
+    slotted.set(claim.runId, scope);
+    const runs = store.runs;
+    if (!capacity.computers || scope === null || !store.settings || !store.agents || !runs.get) return undefined;
+    let wakeAt: number | null | undefined;
+    try {
+      const row = await runs.get(claim.runId);
+      if (!row) return undefined;
+      wakeAt = row.wakeAt;
+      const place = readPlace(named.place);
+      const setting = await settingOf({ runId: claim.runId, epoch: claim.epoch, revisionId: row.revisionId, ...(place ? { place } : {}) }, { agents: store.agents });
+      if (!setting || !SLOTTED_KINDS.has(setting.kind) || namesPaired(setting)) return undefined;
+      return (await takeComputerSlot({ settings: store.settings, runs: { get: (id) => runs.get!(id) }, now }, { scope, runId: claim.runId, capacity })) === "full" ? { wait: "full", wakeAt } : undefined;
+    } catch {
+      return { wait: "unread", ...(wakeAt !== undefined ? { wakeAt } : {}) };
+    }
+  };
+
+  /** The release of `claim` that waits for its account's computers until `until`: in the state it was claimed from. A
+   *  queued or running one is claimable again once its backoff passes. A parked one keeps its wake (`wakeAt`, read at the
+   *  gate) unless that has passed (it woke for it: then the backoff's end is its wake), and an answering row waits for the
+   *  backoff too; one whose wake was never read wakes at the backoff's end. */
+  const waitedRelease = (claim: Claim, wakeAt: number | null | undefined, until: number): Parameters<RunnerStore["release"]>[1] => {
+    if (claim.from === "queued") return { state: "queued", backoffUntil: until };
+    if (claim.from !== "parked") return { backoffUntil: until };
+    return { state: "parked", backoffUntil: until, wakeAt: wakeAt === null ? null : wakeAt === undefined || wakeAt <= now() ? until : wakeAt };
+  };
+
+  /** Lets go of run `runId`'s slots no live hold keeps (capacity-slots.ts settleRunSlots), for a run this runner claimed
+   *  under a capacity; never throws. */
+  const settleSlots = async (runId: string): Promise<void> => {
+    if (!slotted.has(runId)) return;
+    const scope = slotted.get(runId) ?? null;
+    slotted.delete(runId);
+    const runs = store.runs;
+    if (!store.settings || !runs.get) return;
+    await settleRunSlots({ settings: store.settings, runs: { get: (id) => runs.get!(id) }, now }, runId, scope).catch((error: unknown) => emit({ type: "error", runId, step: "capacity settle", message: message(error) }));
+  };
+
+  // Every release, whatever it answers, lets go of the run's slots no live hold keeps (a park's kept computer, a person's
+  // hold of its browser, or another runner's claim since): its account's computers and browser sessions go with the claim.
   const release = async (claim: Claim, options?: Parameters<RunnerStore["release"]>[1]): Promise<void> => {
+    try {
+      await releaseClaim(claim, options);
+    } finally {
+      await settleSlots(claim.runId);
+    }
+  };
+  const releaseClaim = async (claim: Claim, options?: Parameters<RunnerStore["release"]>[1]): Promise<void> => {
     try {
       await store.release(claim, options);
     } catch (error) {
@@ -1406,6 +1497,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // its deadline on the learning clock only ends, cancelled as a person's cancel ends an unstarted run, so nothing of it
       // spends past the bound its run's caller was promised (learning_work.deadline_at).
       const deadlines = await learningDeadlinesOf(claims);
+      // The capacities their launches name, one read for all of it too (capacitiesOf): never a launch read a claim.
+      const capacities = await capacitiesOf(claims);
       for (const claim of claims) {
         if (!(deadlines instanceof Map)) {
           emit({ type: "error", runId: claim.runId, step: "learning deadline", message: deadlines.unread });
@@ -1452,6 +1545,20 @@ export function startRunner(options: RunnerOptions): Runner {
           await release(claim, {}).then(() => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }), () => {});
           continue;
         }
+        // Over its account's live computers (its launch's capacity: capacity-slots.ts), the claim makes nothing: given back
+        // queued as it was (or running, as an interrupted run is), claimable again after a backoff, and said once.
+        const waits = await capacityGate(claim, capacities);
+        if (waits) {
+          const inARow = (capacityInARow.get(claim.runId) ?? 0) + 1;
+          capacityInARow.set(claim.runId, inARow);
+          if (waits.wait === "unread") emit({ type: "error", runId: claim.runId, step: "capacity", message: "its account's computers could not be counted: tried again after a backoff" });
+          await release(claim, waitedRelease(claim, waits.wakeAt, now() + capacityBackoff(inARow))).then(
+            () => { if (inARow === 1) emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "capacity" }); },
+            (error: unknown) => emit({ type: "error", runId: claim.runId, step: "capacity give-back", message: message(error) }),
+          );
+          continue;
+        }
+        capacityInARow.delete(claim.runId);
         try {
           // An earlier hold of the run still settling (a lost claim's loop, or an end that landed before a reopen) keeps its
           // place until it settles, and this claim's loop starts only then: its process's cleanup of the run's folders

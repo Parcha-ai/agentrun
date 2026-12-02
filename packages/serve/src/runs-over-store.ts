@@ -1,3 +1,4 @@
+import { capacityOfBody } from "./capacity-slots.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
 import type { SourceIOReceipt } from "./source-sync/io.js";
@@ -1077,6 +1078,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
     ...(deps.boxAllow !== undefined ? { boxAllow: deps.boxAllow } : {}),
     ...(deps.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    // Its account's computers and browser sessions, as its operator launched it (the route took it from the operator alone).
+    ...capacityOf(body.capacity),
     ...(fileIds.length ? { files: fileIds } : {}),
     ...(learning ? { learning } : {}),
     ...(body.workflow_first === false ? { workflowFirst: false as const } : {}),
@@ -1088,6 +1091,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   };
   return { launch, revision };
 }
+
+/** A create body's `capacity` (runBodyIssues took it) as the launch's member; none for a body that names none. */
+const capacityOf = (value: unknown): Pick<RunLaunch, "capacity"> => {
+  const capacity = capacityOfBody(value);
+  return capacity === undefined ? {} : { capacity };
+};
 
 /** For tests and the switch: the issue list an input refusal carries. */
 export type { InputIssue };

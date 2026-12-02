@@ -113,3 +113,23 @@ test("queued runs and running runs whose claim ran out are claimable, oldest fir
   assert.deepEqual(await store.runs.claimable(), ["run-a", "run-c", "run-e"], "run-c's claim ran out");
   assert.deepEqual(await store.runs.claimable({ limit: 2 }), ["run-a", "run-c"], "within the limit");
 });
+
+test("a queued run given back with a backoff (its account's computers all held) stays queued and is not claimable until the backoff passes; a stop claims it at once", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await queued(store);
+  await queued(store, "run-2");
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.release(claim, { state: "queued", backoffUntil: clock.now + 5_000 });
+  assert.equal((await store.runs.get("run-1")).state, "queued", "still queued");
+  assert.deepEqual(await store.runs.claimable(), ["run-2"], "backing off: only the other queued run");
+  clock.now += 4_999;
+  assert.deepEqual(await store.runs.claimable(), ["run-2"], "a ms before it");
+  clock.now += 1;
+  assert.deepEqual((await store.runs.claimable()).sort(), ["run-1", "run-2"], "at it");
+
+  const again = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.release(again, { state: "queued", backoffUntil: clock.now + 30_000 });
+  assert.ok(!(await store.runs.claimable()).includes("run-1"));
+  await store.command("run-1", { kind: "stop", body: {} });
+  assert.ok((await store.runs.claimable()).includes("run-1"), "a person's stop never waits on the backoff");
+});
