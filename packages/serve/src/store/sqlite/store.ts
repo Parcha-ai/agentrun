@@ -1688,7 +1688,7 @@ class SqliteStore implements Store {
         if (disk === null) where.push("disk IS NULL");
         else if (disk !== undefined) (where.push("disk = ?"), params.push(disk));
         // The caller its launch was written with, once, in the run's own transaction (run-caller.ts): bound, never spliced.
-        if (caller !== undefined) (where.push(`EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText("run_launch.body", ["caller"])} = ?)`), params.push(caller));
+        if (caller !== undefined) (where.push(`EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["caller"])} = ?)`), params.push(caller));
         // Factory visibility is selected before the page limit: an old parked run must not disappear behind newer
         // history. A person's stopped agentic turn remains continuable; an imported session never executes here.
         if (scope !== undefined) {
