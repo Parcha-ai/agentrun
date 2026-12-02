@@ -150,6 +150,9 @@ export interface WorkflowSpecDeps {
   /** The claim's plane as the runner hands it (harness-loops.ts: the launch's, under the server's settings now), over the
    *  launch's own. */
   readonly plane?: RunLaunch["plane"];
+  /** The names of the run's own keys its runner's claim laid, in a run's own process (claim-secrets.ts
+   *  ClaimSecretsDeps.carriedKeys). */
+  readonly carriedKeys?: readonly string[];
   /** Resolves the provider and cap model for each tier the workflow names (byTier's model, its provider, its price).
    *  Absent: the runner's model route (routeProviderOf), so a workflow and a pi run resolve models one way; a test gives a
    *  scripted one. */
@@ -266,7 +269,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     // models, its decisions, its call nodes' effects and its model nodes' tools all run on these, never on another run's
     // keys or on this process's whole environment.
     // Held by the runner's one redactor before anything can echo one (holding: run.redact), as the decision keys were.
-    const claimedEnv = await holding(claimSecrets({ store: deps.store, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}), redact, handBack: run?.handBack, signal: run?.signal }, claimed.revision, { plane: claimed.plane, hold: claimed.hold }, claim.runId));
+    const claimedEnv = await holding(claimSecrets({ store: deps.store, sealKey: deps.sealKey, ...(deps.env ? { env: deps.env } : {}), ...(deps.carriedKeys ? { carriedKeys: deps.carriedKeys } : {}), redact, handBack: run?.handBack, signal: run?.signal }, claimed.revision, { plane: claimed.plane, hold: claimed.hold }, claim.runId));
     // The run's models resolve the one way the runner resolves any (routeProviderOf over routeOf), unless a test gives its
     // own: each tier's key from the runner's environment, else the one the claim opened (a key saved in
     // Settings → Model keys runs the next run with no restart).

@@ -173,7 +173,7 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) is s
 const { planeFor } = await import("../dist/tool-plane.js");
 const OPENROUTER_DUMMY = `not-a-secret-${"openrouter-saved"}`;
 
-test("a run that sends no model key (held, on a --faux runner, faux-pinned) granted web_search, on a server holding only OpenRouter's key or only an OpenRouter gateway's, resolves it to keyless Firecrawl (auto) or to no native search (native) and is laid neither of those keys nor Parallel's; with Parallel's key added, auto resolves to Parallel and is laid Parallel's alone", async (t) => {
+test("a run that sends no model key (held, on a --faux runner, faux-pinned) granted web_search, on a server holding only OpenRouter's key or only an OpenRouter gateway's, resolves it to auto's Firecrawl-led order (auto) or to no native search (native) and is laid neither of those keys nor Parallel's; with Parallel's key added, auto (Parallel behind keyless Firecrawl) is laid Parallel's alone", async (t) => {
   // The server's keys, as the runner's store and env hold them, and as the plane resolves on them at launch (runs-over-store.ts planeFor, run: true).
   const servers = {
     openrouter: { saved: { OPENROUTER_API_KEY: OPENROUTER_DUMMY }, env: {} },
@@ -188,8 +188,8 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) gran
     return { web_search: plane.web_search, laid: heldIn(claimed) };
   };
   // Off faux, unpinned and not held, the same run is laid the server's model key: the laid set sees these keys when a run sends one.
-  assert.deepEqual(await claim(servers.openrouter, false, "auto", {}, {}), { web_search: "firecrawl-keyless", laid: ["OPENROUTER_API_KEY"] }, "off faux: OpenRouter's key, its model's");
-  assert.deepEqual(await claim(servers.gateway, false, "auto", {}, {}), { web_search: "firecrawl-keyless", laid: ["AGENT_MODEL_API_KEY"] }, "off faux: the gateway's key, its model's");
+  assert.deepEqual(await claim(servers.openrouter, false, "auto", {}, {}), { web_search: "firecrawl", laid: ["OPENROUTER_API_KEY"] }, "off faux: OpenRouter's key, its model's");
+  assert.deepEqual(await claim(servers.gateway, false, "auto", {}, {}), { web_search: "firecrawl", laid: ["AGENT_MODEL_API_KEY"] }, "off faux: the gateway's key, its model's");
   const got = {};
   const want = {};
   for (const [where, env, own] of SENDS_NO_MODEL_KEY) {
@@ -200,12 +200,12 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) gran
           got[row] = await claim(server, parallel, pick, env, own);
           // native: pi has no own search; a faux model has no hosted one, nor does a run behind a gateway, nor OpenRouter's default model.
           const noNative = name === "gateway" ? "unavailable: no native search for pi behind a gateway" : own.model ? "unavailable: no native search for faux/faux-1" : "unavailable: no native search for openrouter/openai/gpt-6.1-terra";
-          want[row] = pick === "native" ? { web_search: noNative, laid: [] } : parallel ? { web_search: "parallel", laid: ["PARALLEL_API_KEY"] } : { web_search: "firecrawl-keyless", laid: [] };
+          want[row] = pick === "native" ? { web_search: noNative, laid: [] } : parallel ? { web_search: "firecrawl", laid: ["PARALLEL_API_KEY"] } : { web_search: "firecrawl", laid: [] };
         }
       }
     }
   }
-  assert.deepEqual(got, want, "no web route of a run that sends no model key spends OpenRouter's key or the gateway's: auto is keyless Firecrawl, or Parallel on Parallel's key alone; native is unavailable");
+  assert.deepEqual(got, want, "no web route of a run that sends no model key spends OpenRouter's key or the gateway's: auto is Firecrawl-led, laid Parallel's key alone where the server holds it (Parallel is in its order); native is unavailable");
 });
 
 const { claimModelKey, serverKeyless } = await import("../dist/runner/claim-secrets.js");

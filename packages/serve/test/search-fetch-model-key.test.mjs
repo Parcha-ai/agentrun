@@ -24,10 +24,11 @@ beforeEach(() => forgetHolds());
 
 const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
 const FAUX = { harnessTable: fauxTable(fixture("faux-harness.mjs")), fauxWeb: fixture("faux-web.mjs"), fauxParallel: fixture("faux-parallel.mjs"), fauxExa: fixture("faux-exa.mjs") };
-// OpenCode has no native search: picked, it is unavailable there; on auto it takes the server's Parallel key.
+// OpenCode has no native search: picked, it is unavailable there; on auto it takes auto's order, the server's Parallel key in it.
 const NATIVE = { pi: "native", "claude-agent": "native", codex: "native", opencode: "unavailable: no native search for opencode, whose model requests carry no provider-hosted tool" };
-/** On auto: the server's Parallel key on every harness; a native search is an explicit pick. */
-const AUTO_KEYED = { pi: "parallel", "claude-agent": "parallel", codex: "parallel", opencode: "parallel" };
+/** On auto: auto's Firecrawl-led order on every harness, the server's Parallel key in it (behind keyless Firecrawl, which
+ *  --faux leaves out with no fake named); a native search is an explicit pick. */
+const AUTO_KEYED = { pi: "firecrawl", "claude-agent": "firecrawl", codex: "firecrawl", opencode: "firecrawl" };
 const each = (value) => ({ pi: value, "claude-agent": value, codex: value, opencode: value });
 
 /** The environment of test `t` (model keys only, unless `extra` says more), and the lines each fake files. */
@@ -69,9 +70,9 @@ const PAGE = "http://public.example/";
 test("with only model keys: native search on claude-agent and codex, and auto's fetch through Parallel on the server's key, each run's report citing the page; then Parallel picked, the next runs go through Parallel", { timeout: 180_000 }, async (t) => {
   const { seen } = await setting(t, { PARALLEL_API_KEY: PARALLEL_CANARY });
   const { api } = await serve(t, FAUX);
-  assert.deepEqual(await resolves(api), { web_search: AUTO_KEYED, web_fetch: each("parallel") }, "Parallel on every harness for both (a native search an explicit pick)");
+  assert.deepEqual(await resolves(api), { web_search: AUTO_KEYED, web_fetch: each("firecrawl") }, "auto's order on every harness for both, Parallel in it (a native search an explicit pick)");
   assert.deepEqual((await api("PUT", "/settings/tools", { web_search: { provider: "native" } })).status, 200);
-  assert.deepEqual(await resolves(api), { web_search: NATIVE, web_fetch: each("parallel") }, "native picked: each harness's own, Claude's among them; Parallel's key held for the fetch alone");
+  assert.deepEqual(await resolves(api), { web_search: NATIVE, web_fetch: each("firecrawl") }, "native picked: each harness's own, Claude's among them; Parallel's key held for the fetch alone");
   assert.equal((await api("GET", "/capabilities")).body.features.tool_permissions, true);
 
   // claude-agent and codex: each its own search, on the adapter it was opened with, and no web_search host tool.
@@ -127,14 +128,15 @@ test("a pi run on keyless Exa past its free limit: Exa is asked once more and it
   assert.deepEqual((await seen()).parallel, [], "no Parallel key here, so nothing else is searched");
 });
 
-test("with a Parallel key saved on Tool keys, auto is Parallel where there is no native search: a pi run behind a gateway searches through Parallel and is billed its fee, keyless Exa never asked; an agent that picked exa-keyless still searches keyless", { timeout: 90_000 }, async (t) => {
+test("with a Parallel key saved on Tool keys, auto's order reaches Parallel behind keyless Firecrawl (left out under --faux with no fake): a pi run behind a gateway searches through Parallel and is billed its fee, keyless Exa never asked; an agent that picked exa-keyless still searches keyless", { timeout: 90_000 }, async (t) => {
   const { seen } = await setting(t, { AGENT_MODEL_BASE_URL: "https://gateway.example/v1", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   const { api } = await serve(t, FAUX);
-  assert.deepEqual((await resolves(api)).web_search, each("firecrawl-keyless"), "no key yet: keyless Firecrawl, keyless Exa behind it");
+  assert.deepEqual((await resolves(api)).web_search, each("firecrawl"), "no key yet: auto's order, keyless Firecrawl first");
   assert.equal((await api("PUT", "/settings/tool-keys/parallel", { values: { PARALLEL_API_KEY: PARALLEL_CANARY } })).status, 204);
   const checked = (await seen()).parallel.length; // the save checks the key against Parallel first (#1508): the run's requests are the ones after
-  assert.deepEqual((await resolves(api)).web_search, each("parallel"), "the saved key, with no restart: Parallel before keyless Exa, on claude-agent too");
-  assert.deepEqual((await resolves(api)).web_fetch, each("parallel"), "web_fetch on auto: Parallel too, on the saved key");
+  assert.deepEqual((await resolves(api)).web_search, each("firecrawl"), "the saved key, with no restart: auto's order holds Parallel before keyless Exa, on claude-agent too");
+  assert.match((await api("GET", "/capabilities")).body.tools.find((tool) => tool.name === "web_search").why.pi, /then Parallel on your Parallel key \(saved\)/, "its why names the saved key");
+  assert.deepEqual((await resolves(api)).web_fetch, each("firecrawl"), "web_fetch on auto: the same order, Parallel in it, on the saved key");
   const run = await research(api, "auto-parallel", {});
   assert.match(run.results.web_search, /^\{"provider":"parallel","objective":"widgets","queries":\["widgets"\],"results":\[\{"url":"https:\/\/registry\.example\/widgets"/);
   assert.deepEqual(run.rows.filter((row) => row.kind === "phase" && row.tool_name === "web_search").map((row) => row.summary), ["Tool cost: parallel charged $0.0010 for web_search"], "its fee booked");
@@ -146,13 +148,15 @@ test("with a Parallel key saved on Tool keys, auto is Parallel where there is no
   assert.deepEqual([calls.parallel.slice(checked + 2).map((call) => call.path), calls.exa.filter((call) => call.method === "tools/call").length], [["/v1/extract"], 1], "its search on keyless Exa; its fetch on auto, Parallel's extract");
 });
 
-test("a capped pi run whose auto search is Parallel, under a cap just short of one search's price, is refused in the cap's words before anything is sent: no request reaches Parallel, and none goes to keyless Exa in its place", { timeout: 90_000 }, async (t) => {
+test("a capped pi run whose search is Parallel (picked: Parallel alone), under a cap just short of one search's price, is refused in the cap's words before anything is sent: no request reaches Parallel, and none goes to keyless Exa in its place", { timeout: 90_000 }, async (t) => {
   const { seen } = await setting(t, { AGENT_MODEL_BASE_URL: "https://gateway.example/v1", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
   const { api } = await serve(t, FAUX);
   assert.equal((await api("PUT", "/settings/tool-keys/parallel", { values: { PARALLEL_API_KEY: PARALLEL_CANARY } })).status, 204);
   const checked = (await seen()).parallel.length; // the save checks the key against Parallel first (#1508): the run's requests are the ones after
   // Refused for room, the run pauses at its cap (paid-pause.test.mjs), the search's figures its pending ones.
-  const run = await research(api, "auto-capped", {}, { max_cost_usd: 0.0009 }, ["input_required", "completed"]);
+  // Picked, Parallel is the search's whole order. Under auto it is behind keyless Firecrawl with keyless Exa after it, so a
+  // cap that refuses Parallel there leaves the search to the free provider after it.
+  const run = await research(api, "auto-capped", { tool_settings: { web_search: { provider: "parallel" } } }, { max_cost_usd: 0.0009 }, ["input_required", "completed"]);
   const paused = (await api("GET", `/runs/${run.runId}`)).body;
   assert.deepEqual([paused.status, paused.state, paused.pending?.kind, paused.pending?.needs_usd], ["input_required", "waiting", "budget", 0.001], JSON.stringify(paused));
   assert.equal(run.results.web_search, JSON.stringify({ error: "spend_cap_reached: Not sent: this run has spent $0 of its $0.0009 cap, and the next step, Parallel's search, could cost up to $0.001 (Parallel's list price for a fast search). Raise the cap to at least $0.01 to continue." }));
@@ -160,7 +164,7 @@ test("a capped pi run whose auto search is Parallel, under a cap just short of o
   assert.deepEqual([calls.parallel.slice(checked), calls.exa], [[], []], "nothing sent to Parallel, nor to Exa instead");
 });
 
-test("a capped claude-agent run on auto never sends Claude's own search: it resolves to Parallel where the server holds the key, else to keyless Exa, and its adapter is opened with no WebSearch, web_search a host tool", { timeout: 120_000 }, async (t) => {
+test("a capped claude-agent run on auto never sends Claude's own search: it resolves to auto's order, searching through Parallel where the server holds the key, else keyless Exa, and its adapter is opened with no WebSearch, web_search a host tool", { timeout: 120_000 }, async (t) => {
   // A server whose environment holds Parallel's key, then one whose holds none (a server reads its environment as it starts).
   for (const [id, keyed] of [["capped-claude-keyed", true], ["capped-claude-keyless", false]]) {
     const { seen } = await setting(t, keyed ? { PARALLEL_API_KEY: PARALLEL_CANARY } : {});
@@ -170,7 +174,7 @@ test("a capped claude-agent run on auto never sends Claude's own search: it reso
     assert.deepEqual(calls.opened.filter((line) => line.harness), [{ harness: "claude-agent", options: {} }], `${id}: no WebSearch on the adapter`);
     assert.deepEqual(calls.opened.filter((line) => line.tools).map((line) => line.tools), [["web_search", "web_fetch", "write", "codemode"]], `${id}: web_search a host tool`);
     // The run's resolved plane, as its start wrote it on the run's launch in the store (the runner reads it at the claim).
-    assert.equal((await store.runs.launch(run.runId))?.body?.plane?.web_search, keyed ? "parallel" : "firecrawl-keyless");
+    assert.equal((await store.runs.launch(run.runId))?.body?.plane?.web_search, "firecrawl");
     // Keyless Firecrawl's fake is not named here, so under --faux it is never asked: keyless Exa behind it answers.
     assert.match(run.results.web_search, keyed ? /^\{"provider":"parallel"/ : /^\{"provider":"exa-keyless"/);
     assert.deepEqual([calls.parallel.map((call) => call.path), calls.exa.filter((call) => call.method === "tools/call").length], keyed ? [["/v1/search", "/v1/extract"], 0] : [[], 1], `${id}: one search, on its provider, and keyed, the fetch's extract on Parallel`);
@@ -180,7 +184,7 @@ test("a capped claude-agent run on auto never sends Claude's own search: it reso
 test("a pi run whose model goes through a gateway searches keyless Exa, as claude-agent on auto does; a pick of Parallel without its key is unavailable, and refused", { timeout: 60_000 }, async (t) => {
   const { seen } = await setting(t, { AGENT_MODEL_BASE_URL: "https://gateway.example/v1" });
   const { api } = await serve(t, FAUX);
-  assert.deepEqual((await resolves(api)).web_search, each("firecrawl-keyless"));
+  assert.deepEqual((await resolves(api)).web_search, each("firecrawl"));
   // Keyless Firecrawl's fake is not named here, so under --faux it is never asked: keyless Exa behind it answers.
   const run = await research(api, "gateway-pi", {});
   assert.match(run.results.web_search, /^\{"provider":"exa-keyless","objective":"widgets","queries":\["widgets"\],"results":\[\{"url":"http:\/\/public\.example\/","title":"Public page","snippet":"The answer is forty-two\. See the registry for more\.","published":"2026-10-01T00:00:00.000Z"\},\{"url":"https:\/\/result\.example\/2","title":"Result 2 for widgets","snippet":"Excerpt 2\."\}\]\}\nCite the URL of each result you rely on\.$/);
@@ -200,7 +204,7 @@ test("a pi run with no key behind a gateway searches and reads through keyless F
   const { seen } = await setting(t, { AGENT_MODEL_BASE_URL: "https://gateway.example/v1" });
   const firecrawl = await firecrawlServer(t);
   const { api } = await serve(t, { ...FAUX, fauxFirecrawl: firecrawl.url });
-  assert.deepEqual(await resolves(api), { web_search: each("firecrawl-keyless"), web_fetch: each("firecrawl-keyless") });
+  assert.deepEqual(await resolves(api), { web_search: each("firecrawl"), web_fetch: each("firecrawl") });
   const run = await research(api, "firecrawl-pi", {});
   assert.match(run.results.web_search, /^\{"provider":"firecrawl-keyless","objective":"widgets","queries":\["widgets"\],"results":\[\{"url":"https:\/\/first\.example\/widgets"/);
   assert.match(run.results.web_fetch, /"via":"firecrawl-keyless"/);

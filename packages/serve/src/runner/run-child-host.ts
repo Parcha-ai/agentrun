@@ -109,6 +109,7 @@ import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import { carriedKeysOf } from "../carried-keys.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -1584,6 +1585,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // The plane its keys were chosen by (`capped`): the process runs its tools on it, never on a later read of the
             // server's settings, which may have moved since.
             ...(capped.plane ? { plane: capped.plane } : {}),
+            // Which of the keys it is piped the run itself carried, by name (claim-secrets.ts): its owner-paid Firecrawl key.
+            ...(carriedKeysOf(claimed).length ? { carriedKeys: carriedKeysOf(claimed) } : {}),
             ...(reach.loopback ? { mcpLoopback: true, mcpOwn: reach.own ?? [] } : {}),
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).

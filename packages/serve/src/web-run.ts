@@ -9,6 +9,8 @@ import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { createWeb, destinationsWords, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
 import { webJevOff } from "./env-switch.js";
+import { firecrawlEndpointOf } from "./firecrawl-endpoint.js";
+import { carriedKeysOf } from "./carried-keys.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
 import { paidRequest } from "./paid-calls.js";
@@ -103,12 +105,16 @@ export function withHeld<T extends { name: string; resolves?: Readonly<Record<st
   });
 }
 
-/** The providers each web tool asks where the run's plane resolves it. Under --faux, a keyless provider the server names
- *  no fake for is left out, so a test never reaches the network. */
+/** The providers each web tool asks where the run's plane resolves it. A keyed provider the run holds no key for is left
+ *  out (auto's keyed Firecrawl on a run with no Firecrawl key, its Parallel where the server holds none). Under --faux,
+ *  a keyless provider the server names no fake for is left out, and so is keyed Firecrawl unless its endpoint is named
+ *  (AGENTRUN_FIRECRAWL_API_URL), so a test never reaches the network. */
 export function ordersOf(env: NodeJS.ProcessEnv): { search: SearchProvider[]; fetch: FetchProvider[] } {
   const { web_search: search, web_fetch: fetch } = planeOf(env);
-  const faked = (id: string) => !env[FAUX_ENV] || FAUX_FAKES[id] === undefined || Boolean(env[FAUX_FAKES[id]!]);
-  return { search: searchChainOf(search).filter(faked), fetch: fetchChainOf(fetch).filter(faked) };
+  const faked = (id: string) => !env[FAUX_ENV] || (id === "firecrawl" ? firecrawlEndpointOf(env) !== undefined : FAUX_FAKES[id] === undefined || Boolean(env[FAUX_FAKES[id]!]));
+  const keyed = (id: string) => { const named = providerOf(id).key?.env; return named === undefined || handedKeyOf(env, named) !== undefined; };
+  const asked = (id: string) => faked(id) && keyed(id);
+  return { search: searchChainOf(search).filter(asked), fetch: fetchChainOf(fetch).filter(asked) };
 }
 
 /** Jev for the run's web tools (web's jevWebDecider: jev-1.14.0, rerank+label): on the TypeSafe key the claim handed
@@ -160,16 +166,22 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     if (key !== undefined) keys[id as KeyedProvider] = key;
   }
   const fakeFirecrawl = env[FAUX_ENV] ? env[FAUX_FIRECRAWL_ENV] : undefined;
+  // Keyed Firecrawl's base (firecrawl-endpoint.ts): AGENTRUN_FIRECRAWL_API_URL, else Firecrawl's own API.
+  const firecrawlBase = keys.firecrawl === undefined ? undefined : firecrawlEndpointOf(env);
+  const endpoints = { ...(fakeFirecrawl ? { "firecrawl-keyless": fakeFirecrawl } : {}), ...(firecrawlBase ? { firecrawl: firecrawlBase } : {}) };
+  // A Firecrawl key the run carried in its own `keys` is its owner's: Firecrawl bills that account, never the workspace.
+  const ownerPaid = keys.firecrawl !== undefined && carriedKeysOf(env).includes("FIRECRAWL_API_KEY");
   const jev = jevWebOf(env);
   const web = createWeb({
     order,
     ...(jev ? { decider: jev.decider, policy: jev.policy } : {}),
     ...(Object.keys(keys).length ? { keys } : {}),
+    ...(ownerPaid ? { ownerPaid: ["firecrawl" as const] } : {}),
     client: clientOf(env),
     native: async (query, n, signal) => hostedSearched(query, n, planeOf(env).model, signal, await searchingOn.getStore()?.()),
     guard: GUARD,
     pay: paidRequest,
-    ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
+    ...(Object.keys(endpoints).length ? { endpoints } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),
       ...(env[FAUX_ENV] && env[FAUX_EXA_ENV] ? { "exa-keyless": async (...args: Parameters<typeof fetch>) => (await fauxFetch(env, FAUX_EXA_ENV))!(...args) } : {}),
@@ -183,6 +195,6 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     },
   });
   webs.set(env, web);
-  serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), classifier: jev ? `jev ${jev.model} ${jev.policy}` : "off" }));
+  serverLog(logLine("web_destinations", { ...destinationsWords(web.destinations()), ...(keys.firecrawl === undefined ? {} : { firecrawl_paid: ownerPaid ? "owner" : "server" }), classifier: jev ? `jev ${jev.model} ${jev.policy}` : "off" }));
   return web;
 }

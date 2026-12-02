@@ -122,14 +122,14 @@ test("GET /capabilities says each hold on the web tools it holds, live; none, no
   const { api } = await serve(t, { runner: false });
   const toolOf = async (name) => (await api("GET", "/capabilities")).body.tools.find((tool) => tool.name === name);
   const fetchTool = await toolOf("web_fetch");
-  assert.ok(Object.values(fetchTool.resolves).includes("firecrawl-keyless"), JSON.stringify(fetchTool.resolves));
+  assert.ok(Object.values(fetchTool.resolves).includes("firecrawl"), JSON.stringify(fetchTool.resolves));
   assert.equal(fetchTool.held, undefined);
   const until = Date.now() + 5 * 60_000;
   noteHold({ provider: "firecrawl-keyless", tool: "key", kind: "quota", until }, Date.now());
   const held = { provider: "firecrawl-keyless", tool: "key", kind: "quota", until: new Date(until).toISOString(), words: holdingWords({ kind: "quota", until }) };
   assert.deepEqual((await toolOf("web_fetch")).held, [held]);
   const searchTool = await toolOf("web_search");
-  if (Object.values(searchTool.resolves).includes("firecrawl-keyless")) assert.deepEqual(searchTool.held, [held]);
+  if (Object.values(searchTool.resolves).includes("firecrawl")) assert.deepEqual(searchTool.held, [held]);
   noteHold({ provider: "firecrawl-keyless", tool: "search", kind: "rate", until: until + 60_000 }, Date.now());
   assert.deepEqual((await toolOf("web_fetch")).held, [held], "a search hold is not the fetch's");
   forgetHolds();

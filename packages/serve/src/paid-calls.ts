@@ -149,6 +149,29 @@ export const withinCarried = (carried: unknown, run: () => unknown): unknown => 
   return ledgers.run({ call: given.call, ...(paid ? { paid } : {}), ...(pause ? { pause } : {}) }, run);
 };
 
+/** `work`, whose paid steps a free provider may stand behind (auto's web chain, tool-plane.ts DEFAULT_WEB_ORDER): a step
+ *  the cap refuses for room pauses the run only once `work` ends `failed` (or throws), so an answer from a provider
+ *  behind it leaves the run running. A refusal for good (stopRun) still reaches the run's pause at once. */
+export async function pauseUnlessAnswered<T>(work: () => Promise<T>, failed: (result: T) => boolean): Promise<T> {
+  const outer = ledgers.getStore();
+  const pause = outer?.pause;
+  if (!outer || !pause) return work();
+  let room: LedgerRefusal | undefined;
+  const held: NonNullable<Ledger["pause"]> = async (refusal) => {
+    if (refusal.forGood !== false) return pause(refusal);
+    room ??= refusal;
+  };
+  let result: T;
+  try {
+    result = await ledgers.run({ ...outer, pause: held }, work);
+  } catch (error) {
+    if (room) await pause(room);
+    throw error;
+  }
+  if (room && failed(result)) await pause(room);
+  return result;
+}
+
 /** The run's one ledger the current call books on (Ledger.paid), when it has one: the runner's. */
 export const paidLedger = (): PaidBooking | undefined => ledgers.getStore()?.paid;
 

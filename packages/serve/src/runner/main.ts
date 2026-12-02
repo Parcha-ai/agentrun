@@ -23,6 +23,7 @@ import { type RunnerRelay, startRunnerRelay } from "../dial-relay.js";
 import type { PairedRelay } from "../workspace/attached-computers.js";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { ArchilSettingsEnvInvalid, archilSettingsFromEnv } from "../archil-settings.js";
+import { firecrawlBaseOf } from "../firecrawl-endpoint.js";
 import { dockerPathsForRuns } from "../box-paths.js";
 import { COMPOSIO_KEY_ENV } from "../composio-made.js";
 import { hostCommandRefusals } from "../computers.js";
@@ -139,6 +140,16 @@ export interface RunnerProcess {
 /** A store this runner cannot use, or arguments it cannot take, in words a person starting it can act on. */
 export class RunnerRefused extends Error {
   override name = "RunnerRefused";
+}
+
+/** AGENTRUN_FIRECRAWL_API_URL checked as the server's start checks it (firecrawl-endpoint.ts firecrawlBaseOf): a URL the
+ *  run's key may not go to refuses the start. */
+function firecrawlStart(env: NodeJS.ProcessEnv): void {
+  try {
+    firecrawlBaseOf(env);
+  } catch (error) {
+    throw new RunnerRefused((error as Error).message);
+  }
 }
 
 /** The store, opened as a runner, its kind and its schema version: refused when its schema is one this build does not
@@ -710,6 +721,9 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     // one set without the region, or a value the server would refuse, stops this start as it stops
     // the server's.
     archilSettingsFromEnv(env);
+    // Where keyed Firecrawl's requests go (firecrawl-endpoint.ts): a URL the run's key may not go to stops this start, as
+    // it stops the server's.
+    firecrawlStart(env);
   } catch (error) {
     if (!(error instanceof RunnerRefused) && !(error instanceof ArchilSettingsEnvInvalid)) throw error;
     console.error(`agentrun-serve runner: ${error.message}`);
@@ -839,8 +853,9 @@ async function runnerCheck(args: ReturnType<typeof runnerArgs>, env: NodeJS.Proc
       const loops = "loops" in args ? args.loops : undefined;
       const holds = runnerHolds({ ...(loops !== undefined ? { loops } : {}), ...("drainMs" in args && args.drainMs !== undefined ? { drainMs: args.drainMs } : {}) }, env);
       archilSettingsFromEnv(env);
+      firecrawlStart(env);
       await runIsolationOf(env, loops !== undefined || Boolean(env.AGENTRUN_MAX_RUNS) ? holds.loops : undefined, () => {});
-      rows.push({ state: "ok", name: "start", why: "the runner's start takes its settings: run slots, drain, free-model requests, Archil, run isolation" });
+      rows.push({ state: "ok", name: "start", why: "the runner's start takes its settings: run slots, drain, free-model requests, Archil, Firecrawl's endpoint, run isolation" });
     } catch (error) {
       if (!(error instanceof RunnerRefused) && !(error instanceof ArchilSettingsEnvInvalid) && !(error instanceof RunIsolationRefused)) throw error;
       rows.push({ state: "bad", name: "start", why: `the runner's start refuses its environment: ${error.message}` });

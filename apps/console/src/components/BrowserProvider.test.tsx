@@ -40,10 +40,13 @@ describe("the browser's provider names and help", () => {
     expect(["auto", "native", "firecrawl-keyless", "exa-keyless", "parallel"].map((p) => providerLabel(p, "web_search"))).toEqual(["auto", "native", "Firecrawl keyless", "Exa keyless", "Parallel"]);
     expect(["auto", "firecrawl-keyless", "kernel", "parallel"].map((p) => providerLabel(p, "web_fetch"))).toEqual(["auto", "Firecrawl keyless", "kernel fetch", "Parallel"]);
     expect(providerHelp("kernel", "web_fetch")).toBe("This server's own fetch, guarded against private addresses.");
-    // auto's order as the server resolves it (tool-plane.ts): Parallel on the server's key, then keyless Firecrawl with
-    // keyless Exa behind it, on every harness; the harness's or provider's own search only as native. Parallel is named,
-    // so a person with its key knows auto uses it.
-    expect(providerHelp("auto", "web_search")).toBe("Parallel where this server holds its key; else keyless Firecrawl, with keyless Exa behind it. The harness's own search, or the model provider's hosted one, only as native.");
+    // auto's order as the server resolves it (tool-plane.ts DEFAULT_WEB_ORDER): Firecrawl on the run's own key, else
+    // keyless Firecrawl, then Parallel on the server's key, then keyless Exa (web_search) or this server's own fetch
+    // (web_fetch), on every harness; the harness's or provider's own search only as native. Parallel is named, so a
+    // person with its key knows auto uses it. The resolution `firecrawl` is that order, shown as Firecrawl.
+    expect(providerHelp("auto", "web_search")).toBe("Firecrawl on the run's own Firecrawl key (its owner's account pays), else keyless Firecrawl; then Parallel where this server holds its key; keyless Exa last. The harness's own search, or the model provider's hosted one, only as native.");
+    expect(providerHelp("auto", "web_fetch")).toBe("Firecrawl on the run's own Firecrawl key, else keyless Firecrawl, each sent each URL read; then Parallel where this server holds its key; this server's own fetch last.");
+    expect(providerLabel("firecrawl", "web_search")).toBe("Firecrawl");
     // A caller that names no tool reads the shared names, as before.
     expect(providerLabel("kernel")).toBe("kernel fetch");
   });

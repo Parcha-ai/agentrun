@@ -9,6 +9,7 @@
 // key: the provider's first sentence is quoted only when it holds no KEY_PIECE characters of the key in a row.
 import { httpsBase } from "@parcha/agentrun-computer";
 import { typesafeBase } from "./decisions.js";
+import { firecrawlBaseOf } from "./firecrawl-endpoint.js";
 import { MONID_API } from "./monid.js";
 import { ANTHROPIC_ORIGIN, gatewayBase } from "./provider.js";
 import { isObject } from "./validate.js";
@@ -40,6 +41,10 @@ export const KEY_CHECKS: Record<string, (key: string, env: NodeJS.ProcessEnv) =>
   // A list of the key's monitors: Parallel prices searches, extracts, decisions, task runs and a monitor's executions,
   // never a list (https://docs.parallel.ai/api-reference/monitor/list-monitors, https://docs.parallel.ai/getting-started/pricing).
   parallel: (key) => ({ url: "https://api.parallel.ai/v1/monitors?limit=1", headers: { "x-api-key": key } }),
+  // The team's credit usage: Firecrawl bills a search's results and a scrape's pages, never this read
+  // (https://docs.firecrawl.dev/api-reference/endpoint/credit-usage, https://docs.firecrawl.dev/billing). At the base
+  // the runs' keyed Firecrawl goes to (firecrawl-endpoint.ts).
+  firecrawl: (key, env) => ({ url: `${firecrawlBaseOf(env)}/v2/team/credit-usage`, headers: { authorization: `Bearer ${key}` } }),
   // A list of the key's projects: Browserbase bills a session's browser time and proxy bandwidth, and this opens no
   // session (https://docs.browserbase.com/reference/api/list-projects, https://docs.browserbase.com/account/billing/plans).
   browserbase: (key, env) => ({ url: `${base(env.BROWSERBASE_BASE_URL, "https://api.browserbase.com", "BROWSERBASE_BASE_URL")}/v1/projects`, headers: { "x-bb-api-key": key } }),

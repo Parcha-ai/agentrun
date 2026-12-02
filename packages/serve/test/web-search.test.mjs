@@ -29,7 +29,7 @@ import { forgetHolds } from "../dist/web-holds.js";
 // Each case starts as on a server just started: no keyless hold a case before it met (web-holds.ts).
 beforeEach(() => forgetHolds());
 
-const searches = { ...web, ...(await import("../dist/web-search.js")) };
+const searches = { ...web, ...(await import("../dist/web-search.js")), ...(await import("../dist/web-fetch.js")) };
 /** Parallel's search as the model reads it: parallelSearched's answer, its limit left to the breaker. */
 const webSearch = async (args, parallel, signal) => (await parallelSearched(args, parallel, signal)).answer;
 /** Web's keyless Exa search in serve's words for its free limit (keyless.RATE_LIMITED), as serve's search asks it. */
@@ -251,6 +251,30 @@ test("a capped pi run's search through Parallel that its cap cannot hold is refu
   assert.deepEqual([result.tool_status, result.tool_result_preview], ["failed", JSON.stringify({ error: capRefusal("Parallel's search", "$0.001", "Parallel's list price for a fast search", "$0", "$0.0009", "$0.01") })]);
   assert.deepEqual(await seen(), [], "no request reached Parallel");
   assert.deepEqual(paidRecords(data, started.body.run_id), [], "nothing marked or charged");
+});
+
+test("on auto, Parallel's search and extract that the cap refuses pause the run only where nothing behind them answers: keyless Exa's results and the direct fetch's page leave it running; Parallel picked, the same refusal pauses it", async (t) => {
+  withEnv(t, {}, [MODE, EXTRACT_MODE]);
+  // A claim's tool environment under --faux: the server's Parallel key, keyless Exa a fake, keyless Firecrawl named by
+  // no fake and so left out (web-run.ts ordersOf), and no Jev.
+  const envOf = (plane) => ({
+    AGENTRUN_SERVE_FAUX: "1", AGENTRUN_SERVE_FAUX_PARALLEL: FAUX_PARALLEL, AGENTRUN_SERVE_FAUX_EXA: new URL("./fixtures/faux-exa.mjs", import.meta.url).pathname,
+    AGENTRUN_WEB_JEV_OFF: "1", PARALLEL_API_KEY: CANARY, [TOOL_PLANE_ENV]: JSON.stringify(plane),
+  });
+  /** `work` on a ledger under a $0.0009 cap (Parallel's search and extract are $0.001 each), and the pauses it asked for. */
+  const capped = async (work) => {
+    const pauses = [];
+    const answer = await bookedIn({ call: "c1", paid: await toolLedger(0.0009), pause: async (refusal) => void pauses.push(refusal) }, work);
+    return { answer, pauses };
+  };
+  const auto = envOf({ web_search: "firecrawl", web_fetch: "firecrawl" });
+  const searched = await capped(() => searches.searchFor(auto, { query: "widgets" }));
+  assert.deepEqual([searched.answer.provider, searched.pauses], ["exa-keyless", []], JSON.stringify(searched.answer).slice(0, 300));
+  const read = await capped(() => searches.fetchFor(auto, "http://public.example/", network()));
+  assert.deepEqual([read.answer.ok, read.answer.via, read.pauses], [true, "direct", []], JSON.stringify(read.answer).slice(0, 300));
+  const picked = await capped(() => searches.searchFor(envOf({ web_search: "parallel", web_fetch: "parallel" }), { query: "widgets" }));
+  assert.match(picked.answer.error ?? "", /^spend_cap_reached/);
+  assert.deepEqual(picked.pauses.map((one) => [one.code, one.forGood, one.figures !== undefined]), [["spend_cap_reached", false, true]], "Parallel picked: its refusal pauses the run");
 });
 
 /** The server's environment for test `t`, Parallel's key when `key`, and the fake Parallel's calls as each answer gives them back. */
