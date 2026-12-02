@@ -1,0 +1,147 @@
+// A Mode 2 claim opens its run's Archil Workspace once (run-child-host.ts heldFor): the inputs the runner places before the
+// run's process starts, the archil answer the process holds by handle, the computer answer and the MCP's filing all use
+// the one Workspace, opened at the first of them. So a claim makes one ensureRoot (the run's folder, a list and perhaps a
+// put) and one start sweep of the exec spill folder before the run's first message, and one end sweep at its release.
+// The start sweep is what clears the spill of a lost earlier claim: each claim opens its own Workspace and sweeps at its
+// own start. A Mode 1 claim makes no Archil call at all.
+//
+// Counted on ArchilWorkspace's own ensureRoot and sweep, over the in-memory disk and the control fake: no call leaves
+// this machine.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { storeOn } from "./store-helpers.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+
+const host = await import("../dist/runner/run-child-host.js");
+const { heldRedactor } = await import("../dist/runner/redact.js");
+const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { ARCHIL_API_KEY_ROW, archilWorkspace } = await import("../dist/workspace/index.js");
+const { runKey } = await import("../dist/workspace/paths.js");
+const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+
+const KEY = randomBytes(32);
+const AGENT = "agent-once";
+const RUN = "run-once";
+const DISK = { diskId: "dsk-0000000000000002", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+const SPILL = `${runKey(AGENT, RUN).slice(0, -"/work".length)}/exec-out`;
+
+/** Every ensureRoot and sweep an ArchilWorkspace makes while the test runs, with the Workspace that made it. */
+function countOpens(t) {
+  const proto = Object.getPrototypeOf(archilWorkspace(new FakeArchilDisk(), "count/work"));
+  const seen = [];
+  for (const op of ["ensureRoot", "sweep"]) {
+    const own = proto[op];
+    proto[op] = function (...args) {
+      seen.push({ op, ws: this });
+      return own.apply(this, args);
+    };
+    t.after(() => { proto[op] = own; });
+  }
+  const count = (op) => seen.filter((one) => one.op === op).length;
+  return { seen, count, handles: () => new Set(seen.map((one) => one.ws)).size };
+}
+
+/** A runner's store and deps; Mode 2 (`archil`) with the agent's disk on the in-memory fake, else Mode 1. */
+async function runnerOn(t, { archil = true } = {}) {
+  const { store } = await storeOn(t);
+  const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "archil-once-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const disk = new FakeArchilDisk();
+  disk.id = DISK.diskId;
+  const control = archilControlFetch();
+  let disks = 0;
+  if (archil) {
+    await saveArchilSettings(store, DISK);
+    await storeAgentDisk(store, AGENT, { diskId: DISK.diskId });
+    await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0002"));
+  }
+  const given = [];
+  const deps = {
+    store, sealKey: KEY, env: {}, data,
+    makeArchilDisk: () => (disks += 1, disk),
+    mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
+    computerForClaim: async (_claim, _store, computerDeps) => (given.push(computerDeps.workspace), { release: async () => {} }),
+  };
+  const claimOf = (epoch) => {
+    const reads = { claim: { runId: RUN, epoch }, run: { agentId: AGENT, revisionId: "rev-once", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
+    return host.heldFor(deps, reads, heldRedactor((text) => text), () => {});
+  };
+  return { disk, control, data, claimOf, given, disks: () => disks };
+}
+
+/** What a claim does before its run's first message: the inputs, then its process's archil and computer asks. */
+async function toFirstMessage(side) {
+  await side.inputs();
+  const archil = await side.held.archil();
+  await side.held.computer({ hadComputer: async () => false });
+  return archil;
+}
+
+test("a Mode 2 claim opens its run's Archil Workspace once: one ensureRoot and one sweep before the first message, one end sweep at its release", async (t) => {
+  const counted = countOpens(t);
+  const runner = await runnerOn(t);
+  const side = runner.claimOf(1);
+  await toFirstMessage(side);
+  // The run's folder ensured once per claim, its exec spill folder swept once at the claim's start, by one Workspace for
+  // the inputs, the archil answer and the computer answer.
+  assert.deepEqual({ ensureRoot: counted.count("ensureRoot"), sweep: counted.count("sweep"), handles: counted.handles() }, { ensureRoot: 1, sweep: 1, handles: 1 });
+  await side.release();
+  // The release ensures nothing and sweeps once, at the run's end.
+  assert.deepEqual({ ensureRoot: counted.count("ensureRoot"), sweep: counted.count("sweep") }, { ensureRoot: 1, sweep: 2 });
+  await side.release();
+  assert.equal(counted.count("sweep"), 2, "a second release sweeps nothing");
+});
+
+test("one Workspace, two holders: the run's process's handle refuses the mount credential, the computer's mints the run's", async (t) => {
+  const runner = await runnerOn(t);
+  const side = runner.claimOf(1);
+  t.after(() => side.release());
+  const archil = await toFirstMessage(side);
+  const own = await archil.workspace.mountSpec().then((spec) => ({ spec }), (error) => ({ error }));
+  assert.equal(own.error?.code, "REFUSED", `the run's process got a mount spec${own.spec?.token ? " with a token" : ""}`);
+  assert.equal(runner.given.length, 1, "the computer answer was asked once");
+  const mount = await runner.given[0].mountSpec();
+  assert.equal(mount.kind, "archil");
+  assert.equal(mount.folder, runKey(AGENT, RUN));
+  assert.ok(runner.control.accepts(DISK.diskId, mount.token), "the computer's mount holds the run's minted credential");
+  await archil.workspace.write("notes/a.txt", "from the run's process");
+  assert.equal(Buffer.from(await runner.given[0].read("notes/a.txt")).toString(), "from the run's process", "the two holders see the one folder");
+});
+
+test("a Mode 1 claim makes no Archil call", async (t) => {
+  const counted = countOpens(t);
+  const runner = await runnerOn(t, { archil: false });
+  const side = runner.claimOf(1);
+  const archil = await toFirstMessage(side);
+  await side.release();
+  assert.equal(archil, undefined, "no archil answer");
+  assert.equal(counted.seen.length, 0, "no ensureRoot, no sweep");
+  assert.equal(runner.disks(), 0, "no disk made");
+  assert.deepEqual(runner.disk.calls, [], "no call on the disk");
+  assert.deepEqual(runner.control.requests, [], "no call on Archil's control API");
+});
+
+test("a lost claim's spill is swept at the next claim's start, and each claim opens its own Workspace", async (t) => {
+  const counted = countOpens(t);
+  const runner = await runnerOn(t);
+  const lost = runner.claimOf(1);
+  t.after(() => lost.release());
+  const first = await toFirstMessage(lost);
+  // An exec of the lost claim's that never cleaned up; the claim is lost, so it never releases.
+  runner.disk.files.set(`${SPILL}/killed.out`, Buffer.from("left by the lost claim"));
+  runner.disk.dirs.add(SPILL);
+  const next = runner.claimOf(2);
+  t.after(() => next.release());
+  const second = await toFirstMessage(next);
+  // Each claim ensures the run's folder once and sweeps once at its start, each on its own Workspace.
+  assert.deepEqual({ ensureRoot: counted.count("ensureRoot"), sweep: counted.count("sweep"), handles: counted.handles() }, { ensureRoot: 2, sweep: 2, handles: 2 });
+  assert.notEqual(counted.seen.find((one) => one.op === "sweep").ws, counted.seen.findLast((one) => one.op === "sweep").ws, "the next claim's sweep is its own Workspace's");
+  assert.deepEqual([...runner.disk.files.keys()].filter((key) => key.startsWith(`${SPILL}/`)), [], "the lost claim's spill is gone");
+  assert.notEqual(first.workspace, second.workspace, "the run's process of each claim holds its own claim's handle");
+  assert.notEqual(runner.given[0], runner.given[1], "and so does each claim's computer");
+});
