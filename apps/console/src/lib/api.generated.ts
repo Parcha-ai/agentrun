@@ -171,6 +171,9 @@ export interface components {
       pending: true;
       approve: boolean;
       approve_needs?: "password";
+      kept?: boolean;
+      judged_by?: "host" | null;
+      not_kept?: "no_launch_hook";
     };
     places: {
       modes: ("runner" | "sandbox")[];
@@ -5950,6 +5953,13 @@ export interface operations {
           state: "not_checked";
           reason: string;
           at?: string;
+        } | null;
+        run_refusal: {
+          kind: "refused" | "no_credit";
+          status: number;
+          words: string;
+          at: string;
+          run_id: string;
         } | null;
       }[];
       reenter: {

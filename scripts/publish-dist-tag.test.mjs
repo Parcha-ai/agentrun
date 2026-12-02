@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DIST_TAGS_ATTEMPTS, DIST_TAGS_RETRY_MS, SUPERSEDED, distTagVerdict, main, readDistTags } from './publish-dist-tag.mjs';
+import { DIST_TAGS_ATTEMPTS, DIST_TAGS_RETRY_MS, READ_BACK_EVERY_MS, READ_BACK_MS, SUPERSEDED, distTagVerdict, main, readDistTags } from './publish-dist-tag.mjs';
 
 const exec = promisify(execFile);
 const root = new URL('..', import.meta.url);
@@ -163,11 +163,13 @@ const command = args => exec(process.execPath, ['scripts/publish-dist-tag.mjs', 
 
 test('the command refuses bad arguments at its usage line, on stderr, with nothing on stdout', async () => {
   for (const args of [[], ['--package'], ['--package', 'agentrun'], ['--package', 'agentrun', '--tag'], ['--package', 'agentrun', '--tag', 'beta'], ['--package', 'agentrun', '--tag', 'superseded'],
-    ['--package', 'agentrun', '--tag', 'latest', 'extra'], ['--package', 'agentrun', '--tag', 'latest', '--tag', 'next'], ['--pkg', 'agentrun', '--tag', 'latest'], ['--package', '--tag', 'latest']]) {
+    ['--package', 'agentrun', '--tag', 'latest', 'extra'], ['--package', 'agentrun', '--tag', 'latest', '--tag', 'next'], ['--pkg', 'agentrun', '--tag', 'latest'], ['--package', '--tag', 'latest'],
+    ['--package', 'agentrun', '--tag', 'latest', '--read-back', '--read-back'], ['--read-back'], ['--package', 'agentrun', '--tag', 'latest', '--resumed'],
+    ['--package', 'agentrun', '--tag', 'latest', '--read-back', '--resumed', '--resumed']]) {
     const refused = await command(args);
     assert.equal(refused.status, 2, args.join(' '));
     assert.equal(refused.stdout, '');
-    assert.equal(refused.stderr.trim(), 'Usage: node scripts/publish-dist-tag.mjs --package <directory> --tag <latest|next>');
+    assert.equal(refused.stderr.trim(), 'Usage: node scripts/publish-dist-tag.mjs --package <directory> --tag <latest|next> [--read-back [--resumed]]');
   }
 });
 
@@ -201,3 +203,58 @@ test('a registry that stalls is cut off at each request\'s deadline, retried, an
     await new Promise(done => server.close(done));
   }
 });
+
+// After the launcher's upload: npm's latest must name it or a newer version. The workflow can't move a dist-tag, so an older one there
+// fails the step with the command an npm owner runs. It polls, on a clock of its own: npm moves the tag when it lists the version.
+const readBackOf = (dir, fetchImpl, extra = []) => {
+  let clock = 0;
+  const waits = [];
+  const asked = [];
+  const result = main(['node', 'publish-dist-tag.mjs', '--package', 'launcher', '--tag', 'latest', '--read-back', ...extra], {
+    root: dir, fetchImpl: async (url, init) => { asked.push(String(url)); return fetchImpl(clock); }, wait: async ms => { waits.push(ms); clock += ms; }, now: () => clock });
+  return result.then(out => ({ ...out, waits, asked }));
+};
+
+test('the read-back passes once npm\'s latest names the version published, or a newer one', () => scratch(async dir => {
+  const at = await readBackOf(dir, () => tags(VERSION)());
+  assert.deepEqual({ code: at.code, line: at.line, tag: at.tag }, { code: 0, line: `npm's latest ${NAME} is ${VERSION}, the version this release published.`, tag: undefined });
+  assert.deepEqual(at.asked, ['https://registry.npmjs.org/-/package/@scope%2flauncher/dist-tags']);
+  assert.deepEqual(at.waits, []);
+  const newer = await readBackOf(dir, () => tags('0.4.39')());
+  assert.deepEqual([newer.code, newer.line], [0, `npm's latest ${NAME} is 0.4.39, newer than ${VERSION}.`]);
+  const later = await readBackOf(dir, clock => (clock < 20_000 ? tags('0.4.37')() : tags(VERSION)()));
+  assert.equal(later.code, 0);
+  assert.deepEqual(later.waits, Array(4).fill(READ_BACK_EVERY_MS), 'every 5 seconds until npm moves it');
+  assert.equal(READ_BACK_EVERY_MS, 5_000);
+}));
+
+test('an older latest after the budget fails the read-back with the exact dist-tag command, and moves nothing', () => scratch(async dir => {
+  const older = await readBackOf(dir, () => tags('0.4.37')());
+  assert.equal(older.code, 1);
+  assert.equal(older.line, `npm's latest ${NAME} is 0.4.37 5 minutes after ${VERSION} went out as latest, so an older version may hold latest. This workflow can't move it (a trusted publisher can only publish); an npm owner runs: npm dist-tag add ${NAME}@${VERSION} latest`);
+  assert.equal(READ_BACK_MS, 5 * 60_000);
+  assert.equal(older.waits.reduce((sum, ms) => sum + ms, 0), READ_BACK_MS, 'it polls until the budget, no longer');
+  assert.equal(older.asked.length, READ_BACK_MS / READ_BACK_EVERY_MS + 1);
+  const unset = await readBackOf(dir, () => tags(undefined)());
+  assert.match(unset.line, /^npm's latest @scope\/launcher is unset 5 minutes after/);
+  const unreadable = await readBackOf(dir, () => answer(503, 'down')());
+  assert.equal(unreadable.code, 1);
+  assert.match(unreadable.line, /^npm's latest @scope\/launcher could not be read \(.*503.*\) 5 minutes after 0\.4\.38 went out as latest.*npm dist-tag add @scope\/launcher@0\.4\.38 latest$/);
+}));
+
+// A re-run that finds the launcher on npm already can't know the tag its earlier try used: next or superseded naming exactly this
+// version says that try put it there; otherwise it went out as latest, and latest is read back as after an upload.
+test('a resumed read-back passes when next or superseded names exactly this version, and otherwise reads latest back as an upload does', () => scratch(async dir => {
+  for (const other of ['next', 'superseded']) {
+    const under = await readBackOf(dir, () => answer(200, { latest: '0.4.37', [other]: VERSION })(), ['--resumed']);
+    assert.deepEqual([under.code, under.line, under.waits], [0, `npm's ${other} ${NAME} is ${VERSION}: an earlier try of this release published it under ${other}, not latest.`, []], other);
+    const notResumed = await readBackOf(dir, () => answer(200, { latest: '0.4.37', [other]: VERSION })());
+    assert.equal(notResumed.code, 1, `${other}: only a resumed read-back takes the other tags`);
+  }
+  const newerNext = await readBackOf(dir, () => answer(200, { latest: '0.4.37', next: '0.4.39' })(), ['--resumed']);
+  assert.equal(newerNext.code, 1, 'another tag at another version says nothing about this one');
+  assert.match(newerNext.line, /^npm's latest @scope\/launcher is 0\.4\.37 5 minutes after 0\.4\.38 went out as latest.*npm dist-tag add @scope\/launcher@0\.4\.38 latest$/);
+  const held = await readBackOf(dir, () => tags('0.4.37')(), ['--resumed']);
+  assert.equal(held.code, 1, 'a failed read-back fails again on the re-run');
+  assert.deepEqual([(await readBackOf(dir, () => tags(VERSION)(), ['--resumed'])).code, (await readBackOf(dir, () => tags('0.4.39')(), ['--resumed'])).code], [0, 0]);
+}));

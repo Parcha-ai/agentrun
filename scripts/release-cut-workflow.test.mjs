@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { parse } from 'yaml';
-import { UPLOAD_JOBS } from './release-cut.mjs';
+import { PUBLISH_STEPS, UPLOAD_JOBS } from './release-cut.mjs';
 
 const workflow = parse(readFileSync(new URL('../.github/workflows/release-cut.yml', import.meta.url), 'utf8'));
 const release = parse(readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
@@ -62,17 +62,28 @@ test('the wait for releases that have not started their uploads runs on main\'s 
   assert.ok(workflow.jobs.cut['timeout-minutes'] >= 15 + 40, 'the cut and the 40-minute wait fit in the job');
 });
 
-// The run holds no group: each upload job holds its own, the groups the cut's wait protects, and the verify job waits for older uploads.
-test('release.yml locks its upload jobs, one group each, and nothing else; the verify job waits for older uploads last', () => {
+// The run holds no group: pypi and box each hold their own, the groups the cut's wait protects, and the verify job waits for older
+// uploads. publish holds none: a newer release's publish overlaps an older one's launcher wait, and keeps its order by the runs' steps.
+test('release.yml locks pypi and box, one group each, and nothing else; publish orders its launcher by the older runs\' steps', () => {
   assert.equal(release.concurrency, undefined, 'no run-wide group: the jobs after the uploads hold nothing');
   const groups = Object.fromEntries(Object.entries(release.jobs).filter(([, job]) => job.concurrency).map(([name, job]) => [name, job.concurrency]));
   assert.deepEqual(groups, {
-    publish: { group: 'npm-beta-release', 'cancel-in-progress': false },
-    pypi: { group: 'pypi-beta-release', 'cancel-in-progress': false },
-    box: { group: 'box-beta-release', 'cancel-in-progress': false },
+    pypi: { group: 'pypi-beta-release', 'cancel-in-progress': false, queue: 'max' },
+    box: { group: 'box-beta-release', 'cancel-in-progress': false, queue: 'max' },
   });
-  assert.deepEqual(Object.keys(groups), UPLOAD_JOBS, 'the jobs the cut and the verify job read are the locked ones');
+  assert.deepEqual(['publish', ...Object.keys(groups)], UPLOAD_JOBS, 'the jobs the cut and the verify job read');
   for (const name of UPLOAD_JOBS) assert.equal(release.jobs[name].environment, 'npm-release', `${name} is under the approval`);
+  const publish = release.jobs.publish;
+  const names = publish.steps.map(step => step.name);
+  const [packagesAt, launcherAt] = [names.indexOf(PUBLISH_STEPS.packages), names.indexOf(PUBLISH_STEPS.launcher)];
+  assert.ok(packagesAt > 0 && launcherAt === packagesAt + 1, 'the steps the verify job and the launcher wait read, by those names, in that order');
+  const launcher = publish.steps[launcherAt];
+  const order = ['verify-published.mjs --package "$1" --pins', 'release-cut.mjs --wait-for-older-launchers --tag "$(cat "$dir/tag")"', 'npm publish'].map(part => launcher.run.indexOf(part));
+  assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], 'the launcher waits for its pins, then for the older launchers, then uploads');
+  assert.equal(launcher.env.GH_TOKEN, '${{ github.token }}', 'it reads the release runs');
+  assert.equal(publish.permissions.actions, 'read', 'and their jobs');
+  assert.match(publish.steps[launcherAt + 1].run, /publish-dist-tag\.mjs --package "\$package" --tag latest --read-back/, 'then reads latest back');
+  assert.ok(publish['timeout-minutes'] >= 20 + 40 + 20 + 5, 'the pins, the older launchers, the verification and the read-back fit in the job');
   const { steps, permissions } = release.jobs.verify;
   const last = steps.at(-1);
   assert.equal(last.run, 'node scripts/release-cut.mjs --wait-for-uploads', 'the last step, after the archives are kept');

@@ -748,6 +748,19 @@ const TOOL_KEYS_VIEW = closed({
         ],
         description: "Whether the key (its first field) was checked against its provider, with one call that costs nothing: a key stored here when it was saved (`accepted`, or `not_checked` and why; a key the provider refuses is never saved, PUT's 422), a tool's key the server is started with once as it starts (`accepted`, `not_checked`, or `refused`). Null when the key is not set, or is the server's and its check has not answered yet.",
       },
+      run_refusal: {
+        anyOf: [
+          closed({
+            kind: { enum: ["refused", "no_credit"], description: "`refused`: the provider refused the key itself (401: revoked, or wrong); `no_credit`: it took the key and refused the request for its account's credit (Anthropic's 400 \"credit balance is too low\", OpenAI's 429 `insufficient_quota`, a 402)." },
+            status: { type: "integer", description: "The provider's status." },
+            words: { type: "string", maxLength: 300, description: "The provider's own words, as the run's harness was sent them: the key cut out, and the runner's redactor's. Empty when its answer said none (a 401 with no body, say): `status` then says it." },
+            at: { type: "string", format: "date-time", description: "When the run's request heard it." },
+            run_id: { type: "string", description: "The run whose request it was." },
+          }),
+          { type: "null" },
+        ],
+        description: "What a run's model request last heard the provider say of the key in use, when the provider refused it or its account's credit: a check costs nothing, so it cannot see credit, and it is made only when the key is saved or the server starts. Kept from a run on the pi harness or a workflow's model node whose model's route sends the server's own key (an Anthropic model on its own key, never a run's model key or the model gateway's), since that key was saved, or since the server started with it; the key's next request its provider takes clears it. Null for a tool's key, and when no run has heard one.",
+      },
     }),
   },
   reenter: {
@@ -4891,7 +4904,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         approve: { type: "boolean", description: "Whether this caller can approve a workflow draft that waits for its owner's OK: true only for the owner's password session in the console. A token (the server's own included), a run, and every caller on a server with accounts off (AGENTRUN_ACCOUNTS=0) read false." },
         approve_needs: { type: "string", enum: ["password"], description: "Present when `approve` is false: what approving needs, the owner's password sign-in (set one in Settings, or sign in with it)." },
       },
-      description: "Who approves what a run's learning holds for its owner's OK.",
+      description: "Who approves what a run's learning holds for its owner's OK, and whether what agents learn here is kept and who judges it first.",
       "x-agentrun-serve": "learning/1",
     },
     places: {
@@ -4993,6 +5006,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "The switches only the server's operator sets, as environment variables at its start, by name: AGENTRUN_MCP_ALLOW_LOOPBACK (an MCP server on this machine's loopback), AGENTRUN_WEBHOOK_PRIVATE_TARGETS (the outbound webhook to a private network or this machine), AGENTRUN_PRIVATE_HOSTS (the private-network hosts an owner may allow an MCP server or a calendar on: unset the owner's list, none, or address ranges), AGENTRUN_BOX_ALLOW (the hosts a run's computer may reach), AGENTRUN_BOX_CPUS, AGENTRUN_BOX_MEMORY and AGENTRUN_BOX_PIDS (a Docker computer's size), AGENTRUN_BOX_MAX_TUNNELS (the connections a Docker computer's egress proxy holds open at once), AGENTRUN_API_ONLY_MCP_ORIGINS (the origins an API-only server's token may save a per_run MCP server at, and a workspace's token one with headers or a bearer token; never listed here) and AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS (a workspace's token saving a per_run MCP server at any public https origin). No route and no console page sets them, so no caller of the API can widen what the server reaches; each takes a restart. A refusal one of them causes names it, the value that allows it and the restart (`restart the server with AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1 to allow it, only on a machine you alone use`), its error code unchanged.",
       "x-agentrun-serve": "switches/1",
     },
+  },
+  // learninghost/1: whether what agents learn here is kept, and who judges it first (learning-judge.ts learningKeptOf).
+  "Capabilities/learning": {
+    kept: { type: "boolean", description: "Whether this server keeps what its agents learn. False on an API-only server (AGENTRUN_API_ONLY=1) with no launch hook: no host judges what they learn, so none of it is kept (`not_kept`). Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
+    judged_by: { enum: ["host", null], description: "Who judges each correction and workflow draft before it is kept: `host`, the launch hook's host, on an API-only server (it answers keep or refuse; anything else keeps nothing); null on any other server, which keeps what passes its own checks. Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
+    not_kept: { type: "string", enum: ["no_launch_hook"], description: "Present when `kept` is false: why. `no_launch_hook`: set AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET.", "x-agentrun-serve": "learninghost/1" },
   },
   // decisions/2: the providers took on parallel (and, here, openrouter). A client that validates against decisions/1 refuses it, so the
   // widening is a mark of its own. decisions/3: a provider takes `route` (parallel's, on Parallel's API or OpenRouter), which a
