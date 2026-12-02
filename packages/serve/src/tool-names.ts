@@ -89,7 +89,6 @@ export const MONID_WEB_ENDPOINTS: Readonly<Record<string, string>> = Object.free
   "exa/search": "searches the web",
   "exa/answer": "answers a question from a web search",
   "exa/contents": "reads web pages",
-  "exa/find_similar": "searches the web for pages like a given one",
   "keenable/v1/search": "searches the web",
 });
 /** The built-in web tools a MONID_WEB_ENDPOINTS endpoint duplicates. */

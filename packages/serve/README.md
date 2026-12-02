@@ -2808,8 +2808,8 @@ is priced by usage: monid can't cap what it charges, so a call can cost more tha
 cap allows." What one such call costs is known only after it has run, and monid's `maxCost` checks only its estimate,
 which such a call can pass. Which endpoints an agent may call is the control: grant them by name or by provider, and
 set each to deny or ask in tool settings. Web search and fetch are built in (`web_search`, `web_fetch`): a monid endpoint
-that searches the web or reads its pages (`exa/search`, `exa/answer`, `exa/contents`, `exa/find_similar`,
-`keenable/v1/search`), granted beside either, saves with a warning (`reason` `built_in_web`): "monid:exa/answer answers
+that searches the web or reads its pages (`exa/search`, `exa/answer`, `exa/contents`, `keenable/v1/search`),
+granted beside either, saves with a warning (`reason` `built_in_web`): "monid:exa/answer answers
 a question from a web search; web_search and web_fetch are built in, so the agent doesn't need it." An edit pins again. A workflow's nodes do not bind monid endpoints yet. Each pinned endpoint is a tool of its own on every
 harness, named on the wire with `__` for `:` and `/` (`monid__apollo__people__match`), asked about by default, and set by
 its own name or its provider's wildcard in tool settings.
