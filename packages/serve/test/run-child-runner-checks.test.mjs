@@ -382,3 +382,24 @@ test("the runner's check: a spend or a give-back for one call never fails becaus
   assert.equal(await (await mcp({ catalog: "mcp:acme/send", args: one.args, callId: "c1" })).spend(), undefined, "given back over the other write");
   assert.match(await (await mcp({ catalog: "mcp:acme/send", args: two.args, callId: "c2" })).spend(), /approved for one call, which has run/, "c2 stays spent");
 });
+
+test("a fixed-price monid call whose price can't be read before it is sent never spends its approval: sending runs only right before its run", async () => {
+  const { monidCaller } = await import("../dist/runner/monid-run.js");
+  const { bookedIn } = await import("../dist/paid-calls.js");
+  const { FAUX_ENV } = await import("../dist/model.js");
+  const { FAUX_MONID_ENV } = await import("../dist/monid.js");
+  const { calls, KEY } = await import("./fixtures/faux-monid.mjs");
+  // An endpoint the fake does not list: its inspect answers 404, so its price is not read and it is never run.
+  const GONE = "monid:faux/not-listed";
+  const env = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname, MONID_API_KEY: KEY };
+  const call = monidCaller({ [GONE]: { description: "faux gone.", input: { type: "object" }, usd: 0.01 } }, env, "run-own", () => true);
+  const paid = { admit: async () => ({}), settle: async () => null };
+  const told = [];
+  // Its runs alone (each carries a maxCost), not the inspect that read its price.
+  const runs = () => calls.filter((one) => one.body?.endpoint === "/not-listed" && one.body?.maxCost !== undefined).length;
+  const before = runs();
+  const answer = await bookedIn({ call: "g1", paid }, () => call(GONE, { body: {} }, { callId: "g1", signal: new AbortController().signal, sending: async () => (told.push("sending"), undefined), unsent: async () => void told.push("unsent") }));
+  assert.match(String(answer.error), /price for it could not be read/, JSON.stringify(answer));
+  assert.deepEqual(told, [], "its approval was never spent");
+  assert.equal(runs() - before, 0, "it was never run");
+});
