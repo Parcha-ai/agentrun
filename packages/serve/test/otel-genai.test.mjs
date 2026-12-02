@@ -4,10 +4,12 @@
 // is the golden file fixtures/otel-genai-golden.json: the tree, every name and every attribute. No OTLP endpoint is ever
 // reached: the endpoint below only turns tracing on, and the exporter is in memory.
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, test } from "node:test";
+import { deserialize, serialize } from "node:v8";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
 import { normalizeUsage } from "@parcha/agentrun-import";
@@ -18,7 +20,7 @@ import { agent, follow, serve, whenFree, withEnv } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { genAiTracing, OPEN_MAX, otelOn, traceIdOf, tracePosts } = await import("../dist/otel/tracer.js");
+const { genAiTracing, OPEN_MAX, otelOn, postedTracing, traceIdOf, tracePosts } = await import("../dist/otel/tracer.js");
 const { chatAttributes, routeTrace, toolAttributes, tracedModel, USAGE_ATTRIBUTES, WRITTEN_MAX } = await import("../dist/otel/genai.js");
 const { keepText, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
 const { hostSecrets, otlpHeaderCut } = await import("../dist/secrets.js");
@@ -42,10 +44,10 @@ const ANTHROPIC = normalizeUsage("anthropic", { input_tokens: 100, output_tokens
 const OPENAI = normalizeUsage("openai", { input_tokens: 1500, cached_input_tokens: 1200, output_tokens: 400, reasoning_output_tokens: 250 });
 const portUsage = ({ input, output, cacheRead, cacheWrite }, usd, extra = {}) => ({ input, output, cacheRead, cacheWrite, usd, ...extra });
 
-/** A CLI stand-in whose one turn: asks the model (`requests[0]`), calls `write`, asks again (`requests[1]`), says
- *  `extra` (more events of the turn), ends. Each request is `{ model, usage, ended }`, through the session's model port
- *  as its proxy would. */
-function standIn(requests, extra = []) {
+/** A CLI stand-in whose one turn: says `said.words`, asks the model (`requests[0]`), calls `write` with `said.arg`, asks
+ *  again (`requests[1]`), says `extra` (more events of the turn), ends. Each request is `{ model, usage, ended }`,
+ *  through the session's model port as its proxy would. */
+function standIn(requests, extra = [], said = {}) {
   return {
     id: "stand-in-cli",
     check: () => [],
@@ -61,10 +63,10 @@ function standIn(requests, extra = []) {
         async send() {
           state = "idle";
           turn = (async () => {
-            io.onEvent({ type: "text", delta: SECRET_WORDS });
+            io.onEvent({ type: "text", delta: said.words ?? SECRET_WORDS });
             if (requests[0]) await ask(requests[0]);
             const host = spec.tools.find((each) => each.name === "write");
-            const call = { callId: "call-1", tool: "write", args: { line: SECRET_ARG } };
+            const call = { callId: "call-1", tool: "write", args: { line: said.arg ?? SECRET_ARG } };
             const answer = io.gate ? await io.gate(call) : "allow";
             if (answer !== "allow") throw new Error("not allowed");
             io.onEvent({ type: "tool_start", callId: call.callId, name: "write", args: call.args });
@@ -97,12 +99,14 @@ const TRACE = { provider: "openrouter", serverAddress: "openrouter.ai", model: "
 
 /** One run of the stand-in, traced into memory: its spans, the run's row, and the trace's log lines after the one its
  *  start says (`[otel] tracing is on`, asserted in otel-agent-name.test.mjs). `redact`: the runner's redactor; `extra`:
- *  more events of its turn (standIn). */
-async function tracedRun(t, { requests = TWO_REQUESTS, extra, redact, facts, exporter = new InMemorySpanExporter(), env = ON, trace = TRACE, runCap = { capUsd: () => undefined, modelOf: () => undefined } } = {}) {
+ *  more events of its turn, `said` its words (standIn); `system` and `input`: its session's system prompt and the run's
+ *  input. */
+async function tracedRun(t, { requests = TWO_REQUESTS, extra, said, system = [], input = SECRET_WORDS, redact, facts, exporter = new InMemorySpanExporter(), env = ON, trace = TRACE, runCap = { capUsd: () => undefined, modelOf: () => undefined } } = {}) {
   const lines = [];
   // The claim's trace, told when it ends: its end() is the last thing the claim does (adapter-loop.ts traced).
   let traceEnded = false;
   const tracing = genAiTracing(env, { exporter, log: (line) => lines.push(line) }).then((tracer) => tracer && {
+    content: tracer.content,
     flush: () => tracer.flush(),
     open: (options) => {
       const run = tracer.open(options);
@@ -114,10 +118,10 @@ async function tracedRun(t, { requests = TWO_REQUESTS, extra, redact, facts, exp
   const write = { name: "write", description: "Write a line.", inputSchema: { type: "object" }, replay: "never", call: async (args) => ({ text: `wrote ${args.line}` }) };
   const createLoop = createAdapterLoop(
     () => ({
-      adapter: standIn(requests, extra),
+      adapter: standIn(requests, extra, said),
       facts,
-      session: { key: "root", label: "root", system: [], tools: [write], context: "fresh" },
-      input: SECRET_WORDS,
+      session: { key: "root", label: "root", system, tools: [write], context: "fresh" },
+      input,
       runCap,
       record: "loop",
       hooks: quiet,
@@ -1323,7 +1327,7 @@ test("a short OTLP header value is cut from the tracer's own error text, at any 
   assert.match(lines[0], failedLine("401 for x-honeycomb-team: \\[redacted\\] \\(x-team=\\[redacted\\]\\), Content-Type: application/json"));
 });
 
-test("no span carries content, even with OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true: no message, prompt, argument or result", async (t) => {
+test("no span carries content with OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=true, which is no value of the conventions' variable (SPAN_ONLY is): no message, prompt, argument or result", async (t) => {
   const before = process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT;
   process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT = "true";
   t.after(() => (before === undefined ? delete process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT : (process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT = before)));
@@ -1336,6 +1340,189 @@ test("no span carries content, even with OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONT
     }
     assert.deepEqual(span.events, [], `${span.name} has no events (content's other home)`);
   }
+});
+
+// Content capture: opt-in (otel/content.ts). The pinned conventions' content attributes, GENAI_SPANS
+// https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-spans.md#L531-L569
+// (gen_ai.system_instructions, gen_ai.input.messages, gen_ai.output.messages on the agent's span; gen_ai.tool.call.arguments
+// and gen_ai.tool.call.result on a tool's), off unless the runner's environment opts in.
+const CONTENT_KEYS = ["gen_ai.system_instructions", "gen_ai.input.messages", "gen_ai.output.messages", "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"];
+const CAPTURE = { OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "true" };
+/** A value the runner's redactor holds, in every piece of content a run says. */
+const HELD_CONTENT = `held-${"content"}-value-7731`;
+const withoutContent = (tree) => tree.map(({ attributes, children, ...rest }) => ({ ...rest, attributes: Object.fromEntries(Object.entries(attributes).filter(([key]) => !CONTENT_KEYS.includes(key))), children: withoutContent(children) }));
+
+test("content off is byte-for-byte today's trace: with no capture variable, one set false, NO_CONTENT, EVENT_ONLY, an invalid value, or NO_CONTENT over the message one, a run with a system prompt has the golden tree, no event, no link, no dropped attribute", async (t) => {
+  const offs = [{}, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "false" }, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "NO_CONTENT" }, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "EVENT_ONLY" }, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "true" }, { OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "no_content", ...CAPTURE }];
+  const golden = JSON.parse(readFileSync(GOLDEN, "utf8"));
+  for (const off of offs) {
+    const { spans, row } = await tracedRun(t, { env: { ...ON, ...off }, system: ["You are the launch agent."] });
+    assert.equal(row.state, "ended", JSON.stringify(off));
+    assert.deepEqual(treeOf(spans), golden, `${JSON.stringify(off)}: the golden trace`);
+    for (const span of spans) {
+      assert.deepEqual([span.events, span.links, span.droppedAttributesCount, span.droppedEventsCount, span.droppedLinksCount, span.status.message], [[], [], 0, 0, 0, undefined], `${JSON.stringify(off)}: ${span.name} has nothing more`);
+    }
+  }
+});
+
+test("content on (OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true): the run's span carries its system prompt, its input and the model's text, its tool's span the call's arguments and result, each as the conventions' JSON and through the runner's redactor; every other attribute is the golden one", async (t) => {
+  const { spans, row } = await tracedRun(t, {
+    env: { ...ON, ...CAPTURE },
+    system: [`Rules: keep ${HELD_CONTENT} out.`, "Answer briefly."],
+    input: `Launch with ${HELD_CONTENT} now`,
+    said: { words: `Launching ${HELD_CONTENT}`, arg: `line ${HELD_CONTENT}` },
+    redact: secretRedactor([HELD_CONTENT]),
+  });
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.deepEqual(withoutContent(treeOf(spans)), JSON.parse(readFileSync(GOLDEN, "utf8")), "past its content, the golden trace");
+  const holding = spans.filter((span) => [span.name, ...Object.values(span.attributes)].some((value) => String(value).includes(HELD_CONTENT)));
+  assert.deepEqual(holding.map((span) => span.name), [], "no span holds the held value");
+  const root = spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+  assert.deepEqual(JSON.parse(root.attributes["gen_ai.system_instructions"]), [{ type: "text", content: "Rules: keep [redacted] out." }, { type: "text", content: "Answer briefly." }]);
+  assert.deepEqual(JSON.parse(root.attributes["gen_ai.input.messages"]), [{ role: "user", parts: [{ type: "text", content: "Launch with [redacted] now" }] }]);
+  assert.deepEqual(JSON.parse(root.attributes["gen_ai.output.messages"]), [{ role: "assistant", parts: [{ type: "text", content: "Launching [redacted]" }] }]);
+  const tool = spans.find((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+  assert.deepEqual(JSON.parse(tool.attributes["gen_ai.tool.call.arguments"]), { line: "line [redacted]" });
+  assert.equal(tool.attributes["gen_ai.tool.call.result"], "wrote line [redacted]");
+  for (const chat of chatSpans(spans)) assert.deepEqual(CONTENT_KEYS.filter((key) => chat.attributes[key] !== undefined), [], `${chat.name}: a request's body is its harness's, read by no span`);
+});
+
+test("the capture switch: OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT (the pinned conventions' variable) decides when set, SPAN_ONLY or SPAN_AND_EVENT in any case turning it on; else OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true; nothing else", async () => {
+  const { contentOn } = await import("../dist/otel/content.js");
+  const cases = [
+    [{}, false],
+    [CAPTURE, true],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: " TRUE " }, true],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "1" }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: "false" }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "SPAN_ONLY" }, true],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "span_and_event" }, true],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "EVENT_ONLY" }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "NO_CONTENT", ...CAPTURE }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "true", ...CAPTURE }, false],
+    [{ OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "  ", ...CAPTURE }, true],
+  ];
+  for (const [env, on] of cases) assert.equal(contentOn(env), on, JSON.stringify(env));
+  assert.equal((await genAiTracing({ ...ON, ...CAPTURE }, { exporter: new InMemorySpanExporter() })).content, true, "a tracing made with it on says so");
+  assert.equal((await genAiTracing(ON, { exporter: new InMemorySpanExporter() })).content, false, "and off");
+});
+
+test("content is capped: each content attribute is at most CONTENT_MAX bytes, a message list still the conventions' JSON with its newest messages whole, the most messages kept MESSAGES_MAX, and a cut marked", async () => {
+  const { CONTENT_MAX, CUT_MARK, MESSAGES_MAX } = await import("../dist/otel/content.js");
+  const big = "é".repeat(CONTENT_MAX);
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: (text) => text });
+  trace.known({ runId: "run-1", harness: "pi" });
+  trace.event({ type: "instructions", parts: [big, "Answer briefly."] });
+  for (let n = 0; n < MESSAGES_MAX + 10; n++) trace.event({ type: "input", text: `ask ${n}` });
+  trace.event({ type: "input", text: big });
+  trace.event({ type: "input", text: "the last ask" });
+  trace.event({ type: "text", delta: big });
+  trace.event({ type: "text", delta: big });
+  trace.event({ type: "text_end" });
+  trace.event({ type: "text", delta: "the final " });
+  trace.event({ type: "text", delta: "answer" });
+  trace.event({ type: "tool_start", callId: "c1", name: "write", args: JSON.stringify({ line: big }) });
+  trace.event({ type: "tool_end", callId: "c1", isError: false, result: big });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  for (const span of spans) for (const key of CONTENT_KEYS) {
+    if (span.attributes[key] !== undefined) assert.ok(Buffer.byteLength(span.attributes[key], "utf8") <= CONTENT_MAX, `${span.name}.${key}: ${Buffer.byteLength(span.attributes[key], "utf8")} bytes`);
+  }
+  const root = spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+  const inputs = JSON.parse(root.attributes["gen_ai.input.messages"]);
+  assert.ok(inputs.length <= MESSAGES_MAX, `at most MESSAGES_MAX: ${inputs.length}`);
+  assert.ok(inputs.every((message) => message.role === "user" && message.parts.length === 1 && message.parts[0].type === "text"));
+  assert.equal(inputs.at(-1).parts[0].content, "the last ask", "the newest whole");
+  assert.ok(inputs.some((message) => message.parts[0].content.endsWith(CUT_MARK)), "the long one cut, and marked");
+  const outputs = JSON.parse(root.attributes["gen_ai.output.messages"]);
+  assert.equal(outputs.length, 2, "two messages: the one text_end closed, and the one its turn's end did");
+  assert.ok(outputs[0].parts[0].content.endsWith(CUT_MARK));
+  assert.equal(outputs[1].parts[0].content, "the final answer");
+  const system = JSON.parse(root.attributes["gen_ai.system_instructions"]);
+  assert.deepEqual(system.at(-1), { type: "text", content: "Answer briefly." });
+  const tool = spans.find((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+  assert.ok(tool.attributes["gen_ai.tool.call.arguments"].endsWith(CUT_MARK));
+  assert.ok(tool.attributes["gen_ai.tool.call.result"].endsWith(CUT_MARK));
+});
+
+test("a failed call's result is on no span (the conventions keep a result for a call that succeeded), nor a refused call's arguments", async () => {
+  const exporter = new InMemorySpanExporter();
+  const trace = (await genAiTracing({ ...ON, ...CAPTURE }, { exporter })).open({ startedAt: Date.now() });
+  trace.known({ runId: "run-1", harness: "pi" });
+  trace.event({ type: "tool_start", callId: "f1", name: "write", args: "{}" });
+  trace.event({ type: "tool_end", callId: "f1", isError: true, result: "disk full" });
+  trace.event({ type: "tool_start", callId: "r1", refused: true, args: '{"rm":"-rf"}' });
+  trace.event({ type: "tool_end", callId: "r1", isError: true, result: "no such tool" });
+  await trace.end();
+  const byCall = Object.fromEntries(exporter.getFinishedSpans().filter((span) => span.attributes["gen_ai.tool.call.id"]).map((span) => [span.attributes["gen_ai.tool.call.id"], span]));
+  assert.equal(byCall.f1.attributes["gen_ai.tool.call.arguments"], "{}");
+  assert.equal(byCall.f1.attributes["gen_ai.tool.call.result"], undefined);
+  assert.equal(byCall.r1.attributes["gen_ai.tool.call.arguments"], undefined);
+  assert.equal(byCall.r1.attributes["gen_ai.tool.call.result"], undefined);
+});
+
+test("a plan harness's turn opens on its model's first event, never on its input or its system prompt: content events start no chat span", async () => {
+  const exporter = new InMemorySpanExporter();
+  const trace = (await genAiTracing({ ...ON, ...CAPTURE }, { exporter })).open({ startedAt: Date.now() });
+  trace.known({ runId: "run-1", harness: "plan-cli", plan: true, model: "auto" });
+  trace.event({ type: "instructions", parts: ["Be brief."] });
+  trace.event({ type: "input", text: "Hello." });
+  await trace.end();
+  assert.deepEqual(chatSpans(exporter.getFinishedSpans()).map((span) => span.name), [], "no turn ran");
+});
+
+test("a run's process posts content only when its runner captures it, its text as one post per message, cut first; the runner redacts and caps what it posts, and a runner that does not capture drops it", async () => {
+  const steps = (trace) => {
+    trace.known({ runId: "run-other", harness: "pi" });
+    trace.event({ type: "instructions", parts: [`System ${HELD_CONTENT}`] });
+    trace.event({ type: "input", text: `Ask ${HELD_CONTENT}` });
+    for (const word of ["Answer ", HELD_CONTENT, " done"]) trace.event({ type: "text", delta: word });
+    trace.event({ type: "tool_start", callId: "c1", name: "write", args: JSON.stringify({ line: HELD_CONTENT }) });
+    trace.event({ type: "tool_end", callId: "c1", isError: false, result: `wrote ${HELD_CONTENT}` });
+    trace.event({ type: "turn_end", status: "completed" });
+  };
+  const postsOf = (content) => {
+    const posts = [];
+    // Each post as its channel carries it: V8-serialized, read back on the runner's side.
+    const posted = postedTracing((method, args) => posts.push([method, deserialize(serialize(args))]), content);
+    const trace = posted.open({ startedAt: Date.now() });
+    steps(trace);
+    void trace.end();
+    return posts;
+  };
+  const quiet = postsOf(false);
+  const contentFree = (event) => !["instructions", "input", "text", "text_end"].includes(event.type) && event.args === undefined && event.result === undefined;
+  assert.ok(quiet.every(([method, args]) => method !== "event" || contentFree(args[0])), `a process told nothing posts no content: ${JSON.stringify(quiet)}`);
+  const loud = postsOf(true);
+  assert.equal(loud.filter(([method, args]) => method === "event" && args[0].type === "text").length, 1, "its three deltas, one post");
+  for (const [captures, posts] of [[true, loud], [false, loud], [false, quiet]]) {
+    const exporter = new InMemorySpanExporter();
+    const runner = tracePosts(await genAiTracing({ ...ON, ...(captures ? CAPTURE : {}) }, { exporter }), "run-own", secretRedactor([HELD_CONTENT]));
+    for (const [method, args] of posts) runner.post(method, args);
+    await until(() => exporter.getFinishedSpans().some((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent"), "the trace ended");
+    const spans = exporter.getFinishedSpans();
+    assert.ok(spans.every((span) => Object.values(span.attributes).every((value) => !String(value).includes(HELD_CONTENT))), "no span holds the held value");
+    const root = spans.find((span) => span.attributes["gen_ai.operation.name"] === "invoke_agent");
+    const tool = spans.find((span) => span.attributes["gen_ai.operation.name"] === "execute_tool");
+    if (captures) {
+      assert.deepEqual(JSON.parse(root.attributes["gen_ai.output.messages"]), [{ role: "assistant", parts: [{ type: "text", content: "Answer [redacted] done" }] }]);
+      assert.deepEqual(JSON.parse(root.attributes["gen_ai.input.messages"]), [{ role: "user", parts: [{ type: "text", content: "Ask [redacted]" }] }]);
+      assert.deepEqual(JSON.parse(root.attributes["gen_ai.system_instructions"]), [{ type: "text", content: "System [redacted]" }]);
+      assert.deepEqual(JSON.parse(tool.attributes["gen_ai.tool.call.arguments"]), { line: "[redacted]" });
+      assert.equal(tool.attributes["gen_ai.tool.call.result"], "wrote [redacted]");
+    } else {
+      for (const span of spans) assert.deepEqual(CONTENT_KEYS.filter((key) => span.attributes[key] !== undefined), [], `${span.name}: a runner that does not capture keeps none`);
+    }
+  }
+});
+
+test("no run is handed the capture variables: the runner reads them, the run environment and a CLI's have neither", () => {
+  const runs = runEnv({ PATH: "/usr/bin:/bin", ...ON, ...CAPTURE, OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT: "SPAN_ONLY" });
+  assert.deepEqual(Object.getOwnPropertyNames(runs).filter((name) => name.includes("CAPTURE")), []);
+  assert.deepEqual(Object.getOwnPropertyNames(cliRunEnv(runs, "/data")).filter((name) => name.includes("CAPTURE")), []);
 });
 
 test("sampled per run: OTEL_TRACES_SAMPLER=always_off exports no span of the run, and its run is as it was", async (t) => {
