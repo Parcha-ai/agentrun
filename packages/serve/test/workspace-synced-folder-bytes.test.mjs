@@ -157,7 +157,7 @@ test("a part the disk refuses fails the put in words and aborts the upload; a co
   assert.equal(disk.uploads.size, 0, "aborted");
 });
 
-test("archil-disk: a streamed ranged read is one request whose body is handed on as it comes, a gateway that ignores Range too; it gives up on an endpoint that pauses, never on a caller that does", async () => {
+test("archil-disk: a streamed ranged read is one request whose body is handed on as it comes, a gateway that ignores Range too; it gives up on an endpoint that pauses, never on a caller that does, and a try that timed out leaves the next one whole", async () => {
   const BIG = 6 * MiB;
   const seen = [];
   const server = createServer((request, response) => {
@@ -179,6 +179,12 @@ test("archil-disk: a streamed ranged read is one request whose body is handed on
     if (request.url.endsWith("/past.bin")) {
       response.writeHead(416);
       return response.end();
+    }
+    if (request.url.endsWith("/slow-first.bin")) {
+      // The first try sends no headers before the timeout; the next answers.
+      if (seen.filter(([url]) => url.endsWith("/slow-first.bin")).length === 1) return;
+      response.writeHead(206, { "content-range": "bytes 0-4/5" });
+      return response.end("again");
     }
     if (request.url.endsWith("/pauses.bin")) {
       response.writeHead(206, { "content-range": "bytes 0-9/10" });
@@ -208,6 +214,9 @@ test("archil-disk: a streamed ranged read is one request whose body is handed on
     assert.equal(Buffer.concat(await read("agents/a/ranged.bin", "bytes=2-5")).toString(), "2345");
     assert.deepEqual(await read("agents/a/past.bin", "bytes=10-19"), []);
     await assert.rejects(read("agents/a/pauses.bin", "bytes=0-9"), /sent nothing of agents\/a\/pauses\.bin for 300 ms/);
+    // A try that timed out before its headers leaves the next try a signal of its own.
+    assert.equal(Buffer.concat(await read("agents/a/slow-first.bin", "bytes=0-4")).toString(), "again");
+    assert.equal(seen.filter(([url]) => url.endsWith("/slow-first.bin")).length, 2);
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

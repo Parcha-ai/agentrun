@@ -346,15 +346,26 @@ class SdkArchilDisk implements ArchilDisk {
 
   async *getRangeStream(key: string, range: string): AsyncGenerator<Uint8Array> {
     // The timeout is a pause's, not the read's: it runs while this waits on the endpoint, never while the caller holds a
-    // chunk, so a large read the caller takes slowly is not cut off.
-    const idle = new AbortController();
+    // chunk, so a large read the caller takes slowly is not cut off. Each try has its own signal, so a try that timed out
+    // leaves the next one whole; the one that answered goes on to govern its body.
     const ms = this.#options.readTimeoutMs ?? READ_TIMEOUT_MS;
+    let idle = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      clearTimeout(timer);
+      const current = idle;
+      timer = setTimeout(() => current.abort(new DOMException(`the Archil S3 endpoint sent nothing of ${key} for ${ms} ms`, "TimeoutError")), ms);
+    };
     const waiting = <T>(promise: Promise<T>): Promise<T> => {
-      timer = setTimeout(() => idle.abort(new DOMException(`the Archil S3 endpoint sent nothing of ${key} for ${ms} ms`, "TimeoutError")), ms);
+      arm();
       return promise.finally(() => clearTimeout(timer));
     };
-    const got = await waiting(this.#ranged(key, range, () => idle.signal));
+    const tried = () => {
+      idle = new AbortController();
+      arm();
+      return idle.signal;
+    };
+    const got = await this.#ranged(key, range, tried).finally(() => clearTimeout(timer));
     if (got.response === undefined) return;
     const reader = got.response.body?.getReader();
     if (reader === undefined) return;
