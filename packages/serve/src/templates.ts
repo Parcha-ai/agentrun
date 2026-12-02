@@ -1313,6 +1313,13 @@ export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run Ag
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;
 
+/** The words an apply says of a package that takes a sandbox none of its tools runs in: each run would start it unused.
+ *  Archil's serverless exec starts nothing until a command asks, so a package on it is told nothing. */
+function idleShell(name: string, tools: readonly string[], words: string): string {
+  const named = new Intl.ListFormat("en", { type: "conjunction" }).format(tools);
+  return `The ${name} template takes a shell, but none of its tools (${named}) runs in one, so each run starts ${words} and leaves it unused. Add bash to tools to use it, or set computer to [none].`;
+}
+
 /** The first entry of a package's computer list (`[shell, none]`) this server meets now, given the shell it has
  *  (`here`): shell, where it has one; none, always (kind none, and no shell tool: a run on the runner in Mode 2 has bash,
  *  so a shell tool is dropped rather than left to it). Undefined for a package with no list (it runs where a new agent
@@ -1342,7 +1349,9 @@ export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "n
   const without = new Intl.ListFormat("en", { type: "conjunction" }).format(dropped);
   const note = entry === "none" && p.computer[0] === "shell" && !shell
     ? `${lack.charAt(0).toUpperCase()}${lack.slice(1)}, so the agent was made with the template's next choice, no computer${dropped.length ? `, and without ${without}` : ""}. ${fix}`
-    : dropped.length && shell ? `The shell here is ${shell.words}, which runs ${runs.join(", ")} alone, so the agent was made without ${without}.` : null;
+    : dropped.length && shell ? `The shell here is ${shell.words}, which runs ${runs.join(", ")} alone, so the agent was made without ${without}.`
+    : entry === "shell" && shell?.computer.kind === "sandbox" && p.tools && !p.tools.some((tool) => runs.includes(tool)) ? idleShell(p.name, p.tools, shell.words)
+    : null;
   return entry === "shell" && shell
     ? { entry, computer: { ...shell.computer, ...(p.needs ? { needs: [...p.needs] } : {}) }, shell: shell.words, dropped, defaults: [...shell.tools], note }
     : { entry, computer: { kind: "none" }, shell: null, dropped, defaults: [], note };
