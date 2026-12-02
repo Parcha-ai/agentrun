@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+## 0.1.0-beta.96 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.95 (2026-12-02)
+
+- A built-in `agy` harness runs Antigravity's CLI (1.5.14, pinned) on Gemini models of the server's model gateway, Gemini 4 Neon by default. Its owner installs it with `agentrun harness install agy`. Each agy process gets a Gemini model proxy of its own, which books every request against the run's cap. The proxy offers the model AgentRun's tools alone, never agy's own (with none left, function calling is off), and refuses hosted tools, provider-fetched parts and cached contexts. The recipe refuses agy's own tools, starts it in a fresh folder, turns its update check off and sends its other traffic to a dead proxy. agy is off on a server that serves others until `AGENTRUN_SERVE_HARNESSES` names it. <!-- changes/agy-gemini-gateway.md -->
+  - The kernel's model proxy matches a route whose path holds a colon (Gemini's `models/<model>:generateContent`), and a route may forward to another upstream path (`ProxyRoute.upstreamPath`).
+
+## 0.1.0-beta.94 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.93 (2026-12-02)
+
+- A release cut's wait for an unfinished release also reads the newest release runs, each with its own status. GitHub's status filter listed beta.90's run, in progress between its jobs, under no unfinished status, so beta.91 was tagged and dispatched while beta.90 still ran. <!-- changes/release-cut-wait-reads-newest.md -->
+
+## 0.1.0-beta.92 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.91 (2026-12-02)
+
+- A release cut creates its tag and dispatches the release only once no release run is unfinished, waiting up to 40 minutes. Every release run shares one concurrency group, where GitHub keeps one run pending, so a release dispatched while another waited cancelled that one: beta.86 was tagged, and its run was cancelled when beta.87's was dispatched, so npm never got beta.86. beta.87 carries its changes. <!-- changes/release-cut-waits-for-release.md -->
+
+## 0.1.0-beta.90 (2026-12-02)
+
+- The release's npm publish job no longer runs code resolved fresh from the registry while it holds the npm OIDC token. A new `verify` job builds the archives and runs every check, including the clean consumer install, with no token and no environment secret, and hands the archives to `publish`. `publish` installs only npm at an exact version, runs actions pinned by commit, and publishes those archives. A new `fresh-install` job, again without the token, installs the published packages from the registry. The jobs the `npm-release` environment holds still ask for one approval together, now once `verify` has passed, so `pypi` and `box` start after it. `scripts/check-workflows.mjs` now also refuses a workflow that can hold an OIDC token (`id-token: write`) and runs an action by a tag or a branch, not by a full commit SHA. <!-- changes/release-publish-job-holds-no-floating-code.md -->
+
+## 0.1.0-beta.89 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.88 (2026-12-02)
+
+- The release's publish step publishes the launcher, `@parcha/agentrun`, only once npm lists the serve it pins exactly and every release package that serve's install needs. Every other package still goes out at once. Published with them, the launcher reached `latest` before serve was listed, and `npx @parcha/agentrun` failed with ETARGET for everyone until it was: 6 minutes 8 seconds in beta.84. `scripts/verify-published.mjs --pins` is back, and only the launcher's publish runs it. <!-- changes/release-launcher-after-pins.md -->
+
+## 0.1.0-beta.87 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.86 (2026-12-02)
+
+- Package changes only; see the package changelogs.
+
+## 0.1.0-beta.85 (2026-12-02)
+
+- The merge queue builds and verifies the archives of the release its commit will be cut into, and a release whose tree matches publishes those instead of building them again after the merge. <!-- changes/release-prebuilt-archives.md -->
+
+## 0.1.0-beta.84 (2026-12-02)
+
+- A push to `main` that carries a change fragment cuts the next beta itself, with no release pull request. The release commit holds only the version bump and the changelog fold, on the `main` commit the merge queue tested. It reads its versions from the newest release tag. The release gate holds that commit to its parent. <!-- changes/release-cut-off-main.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - `AGENT_MODEL_PI` names pi's own default model, the way `AGENT_MODEL_CODEX` names codex's: a pi agent that names no model runs on it, priced by `AGENT_MODEL_PI_PRICE`, and capabilities list it as pi's `default_model`. claude-agent keeps `AGENT_MODEL` and codex keeps `AGENT_MODEL_CODEX`. Behind a gateway claude-agent runs any id, so setting `AGENT_MODEL` to a pi model would move claude-agent with it; set `AGENT_MODEL_PI` instead. Unset, pi runs on `AGENT_MODEL` as before. `agentrun service install --env` takes both names, and a separate runner is handed them with the server's other model settings. <!-- changes/serve-pi-own-default-model.md -->
