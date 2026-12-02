@@ -6,7 +6,8 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type Breaker, breakers, fitSearch, type Search, type SearchBounds, type SearchProvider, searchArgs, searchText, serves, WEB_SEARCH_DESCRIPTION, WEB_SEARCH_PARAMETERS } from "@parcha/agentrun-web";
 import { forModel, valueDetails } from "./result.js";
-import { planeOf, searchChainOf, whyUnavailable } from "./tool-plane.js";
+import { pauseUnlessAnswered } from "./paid-calls.js";
+import { AUTO_WEB, planeOf, searchChainOf, whyUnavailable } from "./tool-plane.js";
 import { WEB_FETCH_TOOL } from "./web-fetch.js";
 import { logReceipt, ordersOf, type SearchOn, searchingOn, webOf } from "./web-run.js";
 
@@ -30,7 +31,9 @@ async function searched(env: NodeJS.ProcessEnv, args: Record<string, unknown>, b
   // Under --faux, an order with every keyless provider left out (web-run.ts ordersOf) asks none.
   if (objective && !ordersOf(env).search.length) return { error: "web_search: under --faux, the keyless search endpoints are fakes', and this server names none" };
   // Its receipt goes on the server's log (web-run.ts logReceipt); the model reads the answer alone.
-  const { answer, receipt } = await searchingOn.run(models, () => webOf(env).search({ objective, queries, n }, { n, breakers: breakerOf, keyLimits, ...(signal ? { signal } : {}), ...(bounds ? { bounds } : {}) }));
+  const search = () => searchingOn.run(models, () => webOf(env).search({ objective, queries, n }, { n, breakers: breakerOf, keyLimits, ...(signal ? { signal } : {}), ...(bounds ? { bounds } : {}) }));
+  // On auto, keyless Exa stands behind Parallel: a cap's refusal of Parallel pauses the run only when no search answered.
+  const { answer, receipt } = resolved === AUTO_WEB ? await pauseUnlessAnswered(search, (got) => "error" in got.answer) : await search();
   logReceipt(receipt);
   return answer;
 }

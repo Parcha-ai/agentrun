@@ -345,6 +345,9 @@ function explained(capability: Pickable, input: ResolveInput): { resolves: Resol
  *  server's), keyless Firecrawl, Parallel (where the server holds its key), then keyless Exa for web_search and the
  *  guarded direct fetch for web_fetch. A keyed provider the run holds no key for is left out where its Web is made
  *  (web-run.ts ordersOf). Capabilities' `why` and every run's plane read it (autoWeb). */
+/** What `auto` resolves either web tool to (autoWeb): the chain DEFAULT_WEB_ORDER names. */
+export const AUTO_WEB = "firecrawl";
+
 export const DEFAULT_WEB_ORDER = Object.freeze({
   web_search: Object.freeze(["firecrawl", "firecrawl-keyless", "parallel", "exa-keyless"] as const satisfies readonly SearchProvider[]),
   web_fetch: Object.freeze(["firecrawl", "firecrawl-keyless", "parallel", "direct"] as const satisfies readonly FetchProvider[]),

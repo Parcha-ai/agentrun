@@ -8,7 +8,8 @@ import { askedUrl, type FetchOptions, type FoundPage, type Page, type Part, part
 import { fetchOptions, logReceipt, webOf } from "./web-run.js";
 import { FAUX_ENV } from "./model.js";
 import { forModel, valueDetails } from "./result.js";
-import { isUnavailable, planeOf, whyUnavailable } from "./tool-plane.js";
+import { pauseUnlessAnswered } from "./paid-calls.js";
+import { AUTO_WEB, isUnavailable, planeOf, whyUnavailable } from "./tool-plane.js";
 
 export const WEB_FETCH_TOOL = "web_fetch";
 
@@ -18,7 +19,9 @@ export const WEB_FETCH_TOOL = "web_fetch";
 export async function fetchFor(env: NodeJS.ProcessEnv, url: unknown, options: FetchOptions = {}): Promise<WebPage | Page | FoundPage> {
   const resolved = planeOf(env).web_fetch;
   if (isUnavailable(resolved) && !partProblem(options)) return { ok: false, url: askedUrl(url), status: 0, title: "", text: "", links: [], error: `web_fetch does not run here: ${whyUnavailable(resolved)}` };
-  const { answer, receipt } = await webOf(env).fetch(url, options);
+  // On auto, a free fetch stands behind Parallel's extract: a cap's refusal of it pauses the run only when no page came.
+  const read = () => webOf(env).fetch(url, options);
+  const { answer, receipt } = resolved === AUTO_WEB ? await pauseUnlessAnswered(read, (got) => (got.answer as { ok?: unknown }).ok === false) : await read();
   logReceipt(receipt);
   return answer;
 }
