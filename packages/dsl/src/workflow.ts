@@ -533,15 +533,20 @@ const codeOfRetryClass = (retryClass: CallRetryClass | null): EffectFailureCode 
   retryClass === null ? null : retryClass === "timeout" ? "effect_timeout" : retryClass === "exit" ? "effect_exit" : "effect_transport";
 
 /** A failed effect: its retry class (null when the failure is not transient by nature), its closed code,
- *  and what the host observed (`detail`, written onto the attempt's `effect.failed` event). */
+ *  what the host observed (`detail`, written onto the attempt's `effect.failed` event), and how long the
+ *  provider asked the caller to wait before trying again (`retryAfterMs`, a Retry-After the host parsed).
+ *  A retry waits at least `retryAfterMs`; a value that is not a finite number >= 0 is dropped. The engine
+ *  sets no ceiling on it beyond the poll budget, so a host that reads it from a third party bounds it first. */
 export class EffectFailure extends Error {
   readonly code: EffectFailureCode | null;
   readonly detail?: Record<string, unknown>;
-  constructor(message: string, public readonly retryClass: CallRetryClass | null = null, options: { code?: EffectFailureCode | null; detail?: Record<string, unknown>; cause?: unknown } = {}) {
+  readonly retryAfterMs?: number;
+  constructor(message: string, public readonly retryClass: CallRetryClass | null = null, options: { code?: EffectFailureCode | null; detail?: Record<string, unknown>; cause?: unknown; retryAfterMs?: number } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "EffectFailure";
     this.code = options.code === undefined ? codeOfRetryClass(retryClass) : options.code;
     if (options.detail) this.detail = options.detail;
+    if (typeof options.retryAfterMs === "number" && Number.isFinite(options.retryAfterMs) && options.retryAfterMs >= 0) this.retryAfterMs = options.retryAfterMs;
   }
 }
 
@@ -2028,10 +2033,12 @@ async function runCallNode(node: CallNode, state: Record<string, unknown>, workf
         const errorCode = code === null && typeof (lastError as { code?: unknown })?.code === "string" ? (lastError as { code: string }).code : null;
         // Durable admission is uncertain after failure; only the host can reconcile it.
         const retryable = !deps.signal?.aborted && !deps.recovery && ((retryClass !== null && retryOn.has(retryClass)) || (code !== null && retryOn.has(code))) && attempt < attempts;
-        deps.onEvent?.({ type: "effect.failed", label: node.label, detail: { ...(lastError instanceof EffectFailure ? lastError.detail : undefined), via: node.via, attempt, code, ...(errorCode !== null ? { error_code: errorCode } : {}), retry_class: retryClass, retrying: retryable, ...(lastError instanceof EffectOutcomeUnknownError ? { outcome: "unknown", interruption: lastError.interruption, idempotency_key: idempotencyKey } : {}), message: String((lastError as Error)?.message || lastError).slice(0, 300) } });
+        const retryAfterMs = lastError instanceof EffectFailure ? lastError.retryAfterMs : undefined;
+        deps.onEvent?.({ type: "effect.failed", label: node.label, detail: { ...(lastError instanceof EffectFailure ? lastError.detail : undefined), via: node.via, attempt, code, ...(errorCode !== null ? { error_code: errorCode } : {}), retry_class: retryClass, retrying: retryable, ...(retryAfterMs !== undefined ? { retry_after_ms: retryAfterMs } : {}), ...(lastError instanceof EffectOutcomeUnknownError ? { outcome: "unknown", interruption: lastError.interruption, idempotency_key: idempotencyKey } : {}), message: String((lastError as Error)?.message || lastError).slice(0, 300) } });
         const until = budgetUntil?.();
         if (!retryable || (until !== undefined && Date.now() >= until)) break;
-        const delay = Math.min((node.retry?.backoff_s ?? 1) * 1000 * attempt, until === undefined ? Infinity : Math.max(0, until - Date.now()));
+        // The linear backoff, or the provider's Retry-After when it asks for longer; the poll budget caps either.
+        const delay = Math.min(Math.max((node.retry?.backoff_s ?? 1) * 1000 * attempt, retryAfterMs ?? 0), until === undefined ? Infinity : Math.max(0, until - Date.now()));
         await sleep(delay, deps.signal);
       } finally {
         timer?.clear();

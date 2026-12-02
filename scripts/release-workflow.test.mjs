@@ -96,7 +96,7 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
 // A launcher held off `latest` for hosted is still published, by the publish step, at the `next` dist-tag
 // (release-publish-step.test.mjs runs the step). No later job publishes it and no second approval is asked: the workflow can't
 // move `latest` afterwards anyway, since a trusted publisher can't run `npm dist-tag`.
-test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', () => {
+test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
   assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
@@ -106,12 +106,28 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const fresh = jobs['fresh-install'].steps.find(step => step.name === 'Verify a fresh installation from the registry');
   assert.equal(fresh.run, 'node scripts/verify-published.mjs --package all', 'every package, the launcher at its exact version among them');
   assert.equal(fresh.env, undefined);
-  const { run } = step('Publish exact verified archives, every package at once');
+  const { run } = step('Publish the release packages');
   assert.match(run, /\n\s*tag=next\n/, 'a held launcher goes out at next');
   assert.match(run, /\n\s*tag=latest\n/, 'any other package as latest');
-  assert.equal(run.split('\n').filter(line => /^\s*(if !\s*)?npm publish\b/.test(line)).length, 1, 'one publish command, for every package');
-  assert.match(run, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//, 'the same flags either way');
-  assert.doesNotMatch(run, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
+  const launcher = step('Publish the launcher once npm lists its pins').run;
+  // One publish command in each publish step: the release packages at once, then the launcher; the same flags either way.
+  for (const each of [run, launcher]) {
+    assert.equal((each.match(/\bnpm publish\b/g) ?? []).length, 1, 'one publish command in each step');
+    assert.match(each, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
+  }
+  for (const { run: each = '' } of publish.steps) assert.doesNotMatch(each, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
+  // serve goes up alone first: npm listed it last in each release measured, and the launcher waits for it.
+  const { firstUploads, releasePackages, ownVersionPackages } = await import('./release-preflight.mjs');
+  assert.deepEqual(firstUploads, ['serve']);
+  assert.ok(firstUploads.every(each => releasePackages.includes(each) && !ownVersionPackages.includes(each)), 'a package the release packages step publishes');
+  assert.match(run, /import \{ firstUploads \} from '\.\/scripts\/release-preflight\.mjs'/);
+  // A re-run's verify step reads the tag each launcher went out under from the earlier attempts' publish logs: the step that
+  // uploads it logs the record, and the verify step reads it with the job's token, which may read the run's jobs.
+  const verify = publish.steps.find(step => step.name === 'Verify every package published against the registry');
+  assert.equal(verify.env?.GH_TOKEN, '${{ github.token }}');
+  assert.equal(publish.permissions.actions, 'read');
+  assert.match(verify.run, /node scripts\/release-cut\.mjs --earlier-launcher-tag --package "\$package"/);
+  assert.match(launcher, /^ *echo "The launcher \$1 went out under \$tag\."$/m);
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
   assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install box image image-release chart chart-public');
@@ -387,6 +403,29 @@ test('the merge queue cuts its own commit and keeps that cut\'s archives, named 
   assert.equal(kept.path, '.release');
   assert.equal(kept['include-hidden-files'], true, 'upload-artifact skips a path that starts with a dot otherwise');
   assert.equal(kept['if-no-files-found'], 'error');
+});
+
+// release-cut.yml folds the commits before a push into its release, or has released them alone, depending on when they were pushed.
+test('the merge queue also builds the cut that releases each commit before its own alone first, from a clean tree, under that tree\'s name', () => {
+  const { steps } = ci.jobs['release-archives'];
+  const at = pattern => steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
+  const first = at(/^node scripts\/release-cut\.mjs --local --sha /);
+  const alone = at(/node scripts\/release-cut\.mjs --local --alone --sha "\$GITHUB_SHA" >> "\$GITHUB_OUTPUT"\n$/);
+  const builds = steps.flatMap((step, index) => (step.uses === './.github/actions/release-archives' ? [index] : []));
+  const uploads = steps.flatMap((step, index) => (/^actions\/upload-artifact@[0-9a-f]{40}$/.test(step.uses ?? '') ? [index] : []));
+  assert.equal(builds.length, 2);
+  assert.equal(uploads.length, 2);
+  assert.ok(first < builds[0] && builds[0] < uploads[0] && uploads[0] < alone, 'the cut with every commit is built and kept first');
+  assert.equal(steps[alone].id, 'alone');
+  assert.equal(steps[alone].if, "steps.cut.outputs.skip != 'true'", 'nothing to release, nothing to cut again');
+  assert.equal(steps[alone].env.RELEASE_TAG, '${{ steps.cut.outputs.tag }}');
+  assert.match(steps[alone].run, /^git tag -d "\$RELEASE_TAG" > \/dev\/null\n/, 'the first cut\'s tag goes first: the second cut may make the same version');
+  const checkout = at(/^git checkout -q --force --detach "\$RELEASE_TAG"\ngit clean -ffdxq\n$/);
+  assert.ok(alone < checkout && checkout < builds[1] && builds[1] < uploads[1], 'cut, a clean checkout of it, build, keep');
+  assert.equal(steps[checkout].env.RELEASE_TAG, '${{ steps.alone.outputs.tag }}');
+  for (const index of [checkout, builds[1], uploads[1]]) assert.equal(steps[index].if, "steps.alone.outputs.tag != ''", 'only when the second cut cut something');
+  assert.equal(steps[builds[1]].with.version, '${{ steps.alone.outputs.tag }}');
+  assert.deepEqual(steps[uploads[1]].with, { ...steps[uploads[0]].with, name: 'release-archives-${{ steps.alone.outputs.tree }}' });
 });
 
 test('the GitHub release is published once every publish job passed, from the folded changelog, by the only job that may write the repository', () => {

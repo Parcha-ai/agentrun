@@ -19,7 +19,8 @@
 // part the provider would fetch (`fileData`, a URI) or one only its hosted code runner writes is refused, never trimmed.
 // Inline data is an image or nothing: each image is held, before the request leaves, at what Gemini bills it as by its
 // size (the kernel's image rule), never its bytes; audio, video, a PDF, whose bill no header bounds, are refused.
-// `generationConfig.maxOutputTokens` is clamped. Usage is read from the answer's last `usageMetadata`, by its place in the
+// `generationConfig.maxOutputTokens` is clamped, and thinking goes at a level the gateway meters (a budget or MINIMAL as
+// LOW: THINKING_LEVELS). Usage is read from the answer's last `usageMetadata`, by its place in the
 // answer (a long stream's last chunk walked back from its end), never from a function call's arguments: the prompt, less what the provider read from its cache, as input; the answer and its
 // thoughts as output.
 //
@@ -45,6 +46,11 @@ const PART_KEYS: ReadonlySet<string> = new Set(["text", "thought", "thoughtSigna
 const RESPONSE_PART_KEYS: ReadonlySet<string> = new Set(["inlineData"]);
 /** The answer's finish reasons that are the provider's content filter. */
 const FILTERED: ReadonlySet<string> = new Set(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"]);
+/** The thinking levels a request leaves with: the ones a gateway answers on Gemini 4 natively, with the usage it billed.
+ *  On a thinking budget, or at MINIMAL, it answers by a translation that reports every token count as 0 (measured on
+ *  `gemini-4-neon`), so a request asking either goes at LOW: agy asks a budget on its title call and MINIMAL on the call
+ *  that rates a command. */
+const THINKING_LEVELS: ReadonlySet<string> = new Set(["LOW", "MEDIUM", "HIGH"]);
 /** The tokens a request keeps for its answer when its output is limited. */
 const ANSWER_TOKENS_LEAST = 1024;
 
@@ -159,14 +165,33 @@ export function limitGeminiOutput(body: Record<string, unknown>, max: number): R
   return { ...body, generationConfig: out };
 }
 
-/** The body the provider gets: checked, its output clamped. The model is the route's (the path's), never the body's. */
+/** `body` with its thinking asked as a level the gateway meters (THINKING_LEVELS): a budget dropped, the level kept
+ *  beside it, else LOW; MINIMAL sent as LOW. A level it does not know is refused. */
+function meteredThinking(body: Record<string, unknown>): Record<string, unknown> {
+  const config = body.generationConfig;
+  if (config === undefined) return body;
+  if (!isPlain(config)) return refuse(400, "generationConfig must be an object");
+  const thinking = config.thinkingConfig;
+  if (thinking === undefined) return body;
+  if (!isPlain(thinking)) return refuse(400, "generationConfig.thinkingConfig must be an object");
+  const { thinkingBudget, thinkingLevel, ...rest } = thinking;
+  if (thinkingLevel !== undefined && typeof thinkingLevel !== "string") return refuse(400, "thinkingLevel must be a string");
+  const asked = thinkingLevel?.toUpperCase();
+  if (asked !== undefined && asked !== "MINIMAL" && !THINKING_LEVELS.has(asked)) return refuse(400, `thinkingLevel ${JSON.stringify(thinkingLevel).slice(0, 40)} is not one this session sends`);
+  if (asked === undefined && thinkingBudget === undefined) return body;
+  const level = asked === undefined || asked === "MINIMAL" ? "LOW" : asked;
+  return { ...body, generationConfig: { ...config, thinkingConfig: { ...rest, thinkingLevel: level } } };
+}
+
+/** The body the provider gets: checked, its thinking at a metered level, its output clamped. The model is the route's
+ *  (the path's), never the body's. */
 export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record<string, unknown> {
   if (!isPlain(body)) return refuse(400, "the body is not an object");
   for (const key of Object.keys(body)) if (!BODY_KEYS.has(key)) refuse(403, "generateContent: a key outside the API's own client-side ones is not allowed");
   if (!Array.isArray(body.contents)) refuse(400, "contents must be a list");
   for (const content of body.contents as unknown[]) parts(content, "a content");
   parts(body.systemInstruction, "systemInstruction");
-  let out: Record<string, unknown> = body;
+  let out: Record<string, unknown> = meteredThinking(body);
   if (body.tools !== undefined) {
     if (!Array.isArray(body.tools)) refuse(400, "tools must be a list");
     const ours = new Set(options.tools.map((name) => agyToolName(name, options.server)));
@@ -180,7 +205,7 @@ export function applyGemini(body: unknown, options: GeminiPolicyOptions): Record
       // agy's own tools are never offered: only ours, by the name agy gives them at this start.
       kept.push(...(declared as unknown[]).filter((d) => isPlain(d) && typeof d.name === "string" && ours.has(d.name)));
     }
-    const { tools: _offered, ...rest } = body;
+    const { tools: _offered, ...rest } = out;
     // None of ours left: the request offers no tool, and function calling is off, so the model calls none.
     out = kept.length ? { ...rest, tools: [{ functionDeclarations: kept }] } : { ...rest, toolConfig: { functionCallingConfig: { mode: "NONE" } } };
   }
@@ -323,14 +348,17 @@ function answerFields(text: string): AnswerFields {
 }
 
 /** The usage an answer reports: its last `usageMetadata`, once a candidate said why it finished (or the prompt was
- *  blocked). Input is the prompt less the tokens read from the provider's cache; output is the answer and its thoughts. */
+ *  blocked), and only when it counts the prompt. Input is the prompt less the tokens read from the provider's cache;
+ *  output is the answer and its thoughts. */
 export function geminiUsage(text: string): ProxyUsage | undefined {
   const fields = answerFields(text);
   if (fields.finish === undefined && !fields.blocked) return undefined;
   const usage = fields.usage;
   if (!usage) return undefined;
+  // A request always has a prompt: a usage counting none (a gateway's translation writes every count as 0) counted
+  // nothing, and the request's cost is unknown, never $0.
   const prompt = tokenCount(usage.promptTokenCount);
-  if (prompt === undefined) return undefined;
+  if (prompt === undefined || prompt === 0) return undefined;
   const cached = Math.min(tokenCount(usage.cachedContentTokenCount) ?? 0, prompt);
   const thoughts = tokenCount(usage.thoughtsTokenCount) ?? 0;
   const answer = tokenCount(usage.candidatesTokenCount) ?? 0;

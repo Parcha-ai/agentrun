@@ -22,6 +22,7 @@ import { held, held as runnerSeam } from "./held.js";
 import { savedGatewayIn } from "../model-gateway.js";
 import type { HeldRedact } from "./redact.js";
 import { type HeldModelKey, noServerKeyWords, runKeyEndedFor, runModelOrigin, withRunModelKey, withRunModelKeyLater } from "../run-model-key.js";
+import { withGatewayRunKey } from "../gateway-run-key.js";
 import { openRunLaunch, type RunModelKey, type RunToolKeys } from "../store/seal.js";
 import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
@@ -425,6 +426,18 @@ export function holdRunKey(redact: HeldRedact, runKey: ClaimModelKey): void {
 export function layJevRunKey(env: NodeJS.ProcessEnv, runKey: HeldModelKey | undefined): NodeJS.ProcessEnv {
   const base = jevGatewayBase(env);
   if (runKey && base !== undefined && jevRoute(env) === "gateway" && new URL(base).origin === runKey.origin) withJevRunKey(env, () => runKey.key());
+  return env;
+}
+
+/** `env`, a claim's tool environment, with the run's own model key for a host tool that sends to the model gateway itself
+ *  (fal-gateway.ts): a reader of `runKey` (gateway-run-key.ts withGatewayRunKey), asked at each request, so a message's
+ *  new key is the next request's and no other claim's is ever read. Only where the key was handed for the gateway at
+ *  AGENT_MODEL_BASE_URL (runModelOrigin): a key handed for another origin, no gateway named, or no key holder (a run
+ *  that sends no model key) lays none, and the tool then refuses in words. Never a key the server holds, and never a
+ *  variable: a spawn, a sandbox or a harness's own environment never carries it. */
+export function layGatewayRunKey(env: NodeJS.ProcessEnv, runKey: HeldModelKey | undefined): NodeJS.ProcessEnv {
+  const origin = runModelOrigin(env);
+  if (runKey && origin !== undefined && origin === runKey.origin) withGatewayRunKey(env, () => runKey.key());
   return env;
 }
 

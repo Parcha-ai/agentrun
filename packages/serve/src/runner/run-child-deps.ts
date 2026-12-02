@@ -34,6 +34,9 @@ export interface ChildInit {
   readonly composioMcpOrigin?: string;
   /** The runner traces its runs: this run's trace is posted to it (tracer.ts postedTracing). */
   readonly traced?: true;
+  /** The runner keeps its runs' content on their traces (otel/content.ts): this run's loop gives it, and its posts carry
+   *  it. Only the runner reads the variable that opts in; no run is handed it. */
+  readonly content?: true;
   /** The runner's bound on the claim's tool hosts' release (LoopDeps.releaseBoundMs), when it sets one. */
   readonly releaseBoundMs?: number;
   /** The runner's margin on that release and its cut's booking (LoopDeps.releaseMarginMs), when it sets one. */
@@ -163,6 +166,8 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     sealKey: undefined,
     routeOf,
     log: (line) => channel.post("runner", "log", [line]),
+    // What its provider said of the server's own model key: told to its runner, which keeps it (run-child-host.ts keyHeard).
+    keyHeardFor: () => (key, heard) => channel.post("runner", "keyHeard", [key, heard]),
     computerForClaim,
     computerDeps: {} as AdapterSpecDeps["computerDeps"],
     installForClaim: heldInstall as AdapterSpecDeps["installForClaim"],
@@ -180,6 +185,6 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     serverFacts: () => (init.servesOwner === true ? {} : KNOWS_NOTHING),
     // The run's trace, posted to the runner, which exports it: never one of this process's own (no OTLP setting reaches
     // it, and nothing here flushes).
-    tracing: Promise.resolve(init.traced ? postedTracing((method, args) => channel.post("trace", method, args)) : undefined),
+    tracing: Promise.resolve(init.traced ? postedTracing((method, args) => channel.post("trace", method, args), init.content === true) : undefined),
   };
 }
