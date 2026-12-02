@@ -3,7 +3,7 @@
 // within that time attaches the same one (no create, nothing of the run's let go, not called a new one), and a resume
 // after it makes a new one, said so with why. The janitor's pass over the rows (sweepKept) ends one past its time, or
 // whose run ended, whatever process parked it: a server's restart keeps it found, and ended, on time. A sandbox is kept
-// the same way; a paired computer and --faux's desktop are never kept. Every provider is a loopback fake that keeps its computers across
+// the same way, once the run's first tool call that uses it has made it; a paired computer and --faux's desktop are never kept. Every provider is a loopback fake that keeps its computers across
 // claims, as a vendor's account does; the clock is the test's.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { AttachHub, readBackOf } from "@parcha/agentrun-computer";
 import { FakeUiDriver, serveUiSocket } from "@parcha/agentrun-computer/fake-ui-driver";
+import { bookedIn } from "../dist/paid-calls.js";
 import { getSealedKey, putSealedKey } from "../dist/server-keys.js";
 import { Fenced } from "../dist/store/index.js";
 import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
@@ -182,10 +183,15 @@ async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS
   const mounts = { revoked: 0, inherited: 0, steps: [] };
   const deps = { mode, kinds: KINDS, sealKey, providers, spec: SPEC, workspace: workspace ?? localWorkspace(root), revokeMount: async () => void (mounts.revoked += 1, mounts.steps.push("revoke")), inheritMount: () => void (mounts.inherited += 1, mounts.steps.push("inherit")), ...(archil ? { mountDisk: () => DISK } : {}), now: () => clock.now };
   // `launch`: more of the claim's launch (its `holder`: the runner that claims and its incarnation). `runners`: who is
-  // there, as the claim reads it (its give-back of a kept row, its park's keep); absent, none is read.
-  const claim = (epoch, extra = {}, launch = {}, runners = undefined) => {
+  // there, as the claim reads it (its give-back of a kept row, its park's keep); absent, none is read. A sandbox starts at
+  // the run's first tool call that uses it: the claim's answer has it made so, inside a tool call, as the run's first call
+  // would. `made`: the kind the claim told the run's journal it made or took back (onMade), once it did.
+  const claim = async (epoch, extra = {}, launch = {}, runners = undefined) => {
     store.runs.take("run-1", epoch);
-    return computerForClaim({ runId: "run-1", epoch, computer: setting, ...launch }, runners ? { ...store, runners } : store, { ...deps, check: { readBackOf, epoch }, ...extra });
+    const told = [];
+    const answer = await computerForClaim({ runId: "run-1", epoch, computer: setting, ...launch }, runners ? { ...store, runners } : store, { ...deps, check: { readBackOf, epoch }, onMade: (kind) => void told.push(kind), ...extra });
+    if (answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    return Object.defineProperty(answer, "made", { get: () => told.at(-1), enumerable: true });
   };
   // `self` and `runners`: the janitor of a runner (its name and incarnation), reading which runners are there. `now`: its
   // process's own clock, where it is not the store's. `log`: where it says what it did. One start over the left removes

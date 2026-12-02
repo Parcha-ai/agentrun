@@ -174,12 +174,24 @@ for (const [who, seen] of [["a live run's process", reached.run], ["a program a 
 
 // 3. The data directory walked as a slot's uid (the last, which no runner here holds), the beacon run live: every entry
 // the server's user lists, none of it listed or read by a run's uid, but the harnesses its runs execute.
+// The reacher run has just completed: the runner sweeps its scratch (set aside, then removed) only after its process has
+// ended, so the walk can meet that sweep. An entry gone between its folder's listing and its own lstat or listing is
+// skipped: a slot's uid could neither list nor read it, nor could the server's user, so it proves nothing either way.
+// Any other failure, and /data itself missing, still stops the check.
+const unlessGone = (path, read) => {
+  try {
+    return read();
+  } catch (error) {
+    if (error?.code !== "ENOENT" || path === "/data") throw error;
+    return undefined;
+  }
+};
 const entries = [{ path: "/data", dir: true }];
 const walk = (dir) => {
-  for (const name of readdirSync(dir)) {
+  for (const name of unlessGone(dir, () => readdirSync(dir)) ?? []) {
     const path = join(dir, name);
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink()) continue;
+    const stat = unlessGone(path, () => lstatSync(path));
+    if (stat === undefined || stat.isSymbolicLink()) continue;
     entries.push({ path, dir: stat.isDirectory() });
     if (stat.isDirectory() && !path.startsWith("/data/harnesses")) walk(path);
   }

@@ -398,6 +398,22 @@ and how the pull ended). Every call is a request and its reply: a slow reader ho
 is always ended, whether it finished, failed, was left or was aborted. `pushTar` owns its source: unless the source is
 read to its end, the push calls its `return()` however it ends, so a pull piped into a push that fails is ended too.
 
+`src/tar.ts` moves a file's body piece by piece both ways: a `TarEntry` with `size` and `chunks` (an async iterable)
+in place of `body` is written as its chunks come, and fails in words where they end short of `size` or run past it;
+`untarPieces(chunks, {take})` gives each file entry with `size` and `chunks` in place of `body` (read them before
+asking for the next entry; what is left is passed over). `untarStream` still gives each entry whole.
+
+`FolderSync` (the synced folder's delta, `src/sync-folder.ts`) holds a bounded number of bytes, never a whole folder
+or large file. Each file's bytes are held under a grant of a `ByteBudget`, a semaphore on bytes that every sync in the
+process shares (`syncBudget`, `SYNC_BUDGET_BYTES` = 256 MiB; `new FolderSync(client, sink, {budget})` takes another).
+A file up to `SYNC_WINDOW_BYTES` (16 MiB) is held whole under a grant of its size. A larger one goes to a sink that
+has `putStream(path, size, chunks)` in pieces, under a grant of `SYNC_WINDOW_BYTES`, and that sink holds at most that
+much of it at once and writes nothing at `path` until every piece has landed. A sink with no `putStream` is handed
+each file whole, under a grant of its size cut to the budget, so that file moves alone. Grants are given first asked,
+first given, and no holder asks for a second grant, so a large file is never passed over and no sync waits on another
+forever. A large file read again whose size and hash match the last put (the racy rule's re-read, a `touch`) is
+hashed as it is read and put nothing, as a whole one is.
+
 ### Security
 
 - A push confines every write to its directory at the moment of the write, even while other pushes, or programs in

@@ -13,6 +13,7 @@ import { type ExecPieces, type FramedEvent, framedExec } from "./hosted/framed-e
 import { HostedProvider, type HostedOptions, type HostedTimeouts, timeoutsOf } from "./hosted/provider.js";
 import { boundOf, orThrow, seconds, pause as sleep, words } from "./hosted/process.js";
 import { allPages, httpsBase, jsonOf, type Rest, rest } from "./hosted/rest.js";
+import { MAX_DOWNLOAD_BYTES } from "./hosted/download.js";
 import { dialLaunch, shellLine } from "./hosted/scripts.js";
 import { dateOf, isWhole, sizeRefusals } from "./hosted/values.js";
 import { MAX_LINE_BYTES } from "./protocol.js";
@@ -309,7 +310,7 @@ class DaytonaHost implements MachineHost {
 		if (options.connect === "exec") {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
 			this.upload = (id, path, bytes, ctx) => this.#upload(id, path, bytes, ctx);
-			this.download = (id, path, ctx) => this.#download(id, path, ctx);
+			this.download = (id, path, ctx, maxBytes) => this.#download(id, path, ctx, maxBytes);
 		} else {
 			this.dialLog = (id, ctx) => this.#dialLog(id, ctx);
 			this.dialExit = (id, ctx) => this.#dialExit(id, ctx);
@@ -562,11 +563,13 @@ class DaytonaHost implements MachineHost {
 	/**
 	 * The bytes of the file at `path` in the sandbox, whole: the toolbox's GET files/download (the open daemon's routes,
 	 * daytonaio/daytona@b5a5d9e7 apps/daemon/pkg/toolbox/server.go), as root. Far faster than exec's stdout, which is a
-	 * session command's log read over a WebSocket (about 0.3 MB/s, the sandbox bench, 11-25). Connect exec alone.
+	 * session command's log read over a WebSocket (about 0.3 MB/s, the sandbox bench, 11-25). Connect exec alone. The body
+	 * is held to maxBytes as it comes (MAX_DOWNLOAD_BYTES where none is given): one past it is cut off there and throws
+	 * limit, so a file that grew never fills the process that reads it.
 	 */
-	async #download(id: string, path: string, ctx: HostCall): Promise<Uint8Array> {
+	async #download(id: string, path: string, ctx: HostCall, maxBytes: number = MAX_DOWNLOAD_BYTES): Promise<Uint8Array> {
 		const toolbox = await this.#toolbox(id, ctx.signal);
-		const got = orThrow(await this.#rest.call("GET", `${toolbox}/files/download?${new URLSearchParams({ path })}`, { retry: true, timeoutMs: ctx.timeoutMs }, ctx.signal));
+		const got = orThrow(await this.#rest.call("GET", `${toolbox}/files/download?${new URLSearchParams({ path })}`, { retry: true, timeoutMs: ctx.timeoutMs, maxBytes }, ctx.signal));
 		return got.bytes;
 	}
 

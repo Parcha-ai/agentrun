@@ -794,6 +794,26 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "capabilities",
+      "get-live"
+    ],
+    "operationId": "getLive",
+    "method": "GET",
+    "path": "/live",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Whether this server's process is up and its event loop turns"
+  },
+  {
+    "command": [
       "cli-learning",
       "complete"
     ],

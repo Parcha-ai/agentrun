@@ -140,7 +140,7 @@ test("a burst of saves on one key that monid limits by rate pins every grant: th
   const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
   assert.ok(calls.some((call) => call.limited), "monid refused some of the burst for its rate");
   const answered = calls.filter((call) => !call.limited);
-  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 8, "the listing's eight pages, read once for all eight saves");
+  assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, 9, "the listing's nine pages, read once for all eight saves");
   assert.deepEqual(answered.filter((call) => call.path === "/v1/inspect").map((call) => call.endpoint).sort(), ["/news_articles/search", "/organizations/enrich", "/people/match", "/person/enrich"], "each endpoint inspected once for all eight saves");
 });
 

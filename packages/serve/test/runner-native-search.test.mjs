@@ -8,6 +8,8 @@
 // 2. The tool's setting now, not the frozen plane, decides each search: web_search set to deny or ask after the run was
 //    made (its plane still says native) refuses Claude Code's next WebSearch, or parks the run on the person with nothing
 //    searched, and Codex's requests stop offering the provider its search.
+// 3. A run's tool quota on web_search (tool-quotas.ts) turns Codex's live search off: no search inside a model request
+//    reaches the gate, so none can be counted against `most` or put to a person for `ask`.
 //
 // Claude Code runs on the scripted Agent SDK (no CLI, no key, no network); Codex on its pinned binary against a scripted
 // fetch (no network). Without the binary the Codex cases skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) they fail.
@@ -82,7 +84,7 @@ const offersSearch = (body) => (body.tools ?? []).some((tool) => tool.type === "
  * request that offers it its search. The run's row once it rests, the options each adapter was built with, Claude Code's
  * PreToolUse answers for WebSearch, and Codex's provider requests.
  */
-async function nativeRun(t, harness, setting) {
+async function nativeRun(t, harness, setting, { toolQuotas } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-native-search-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -116,7 +118,7 @@ async function nativeRun(t, harness, setting) {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Searches" }, { id: "rev-1", kind: "agentic", body: { instructions: "Search the web for agentrun.", harness, tools: ["web_search"] } });
-  const launch = { input: { content: "Search for agentrun." }, title: "t", place: { mode: "runner" }, harness, model: HARNESSES[harness].model, plane: { web_search: "native" } };
+  const launch = { input: { content: "Search for agentrun." }, title: "t", place: { mode: "runner" }, harness, model: HARNESSES[harness].model, plane: { web_search: "native" }, ...(toolQuotas ? { tool_quotas: toolQuotas } : {}) };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   if (setting) await saveToolSettings(server, { web_search: { permission: setting } });
   await server.flush?.();
@@ -237,5 +239,15 @@ for (const setting of ["deny", "ask"]) {
     assert.equal(row.state, "ended", describe(row));
     assert.ok(requests.length >= 1, "the run reached the provider");
     assert.deepEqual(requests.filter(offersSearch).map((b) => b.tools.map((tool) => tool.type)), [], `no request offered web_search under ${setting}`);
+  });
+}
+
+for (const quota of [{ tools: ["web_search"], most: 3 }, { tools: ["web_search"], ask: true, reason: "a person reads every search" }]) {
+  test(`a codex run with live search whose tool quota covers web_search (${quota.ask ? "ask" : `most ${quota.most}`}): no request offers the provider its search, since none of its searches could be counted or asked about`, { skip: skipCodex, timeout: 120_000 }, async (t) => {
+    const { row, opened, requests } = await nativeRun(t, "codex", undefined, { toolQuotas: [quota] });
+    assert.deepEqual(opened, [{ harness: "codex", options: NATIVE.codex }], "live search, from the frozen plane");
+    assert.equal(row.state, "ended", describe(row));
+    assert.ok(requests.length >= 1, "the run reached the provider");
+    assert.deepEqual(requests.filter(offersSearch).map((b) => b.tools.map((tool) => tool.type)), [], "no request offered web_search");
   });
 }

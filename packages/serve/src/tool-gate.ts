@@ -603,8 +603,10 @@ export class RunGate {
    *  only after every refusal. Where no one can approve (accounts off: the store's approvers row a runner reads at each
    *  claim, server-approvers.ts), the ask is refused at once in words, never parked, as `enter` refuses it. `replayed`:
    *  the call is run again after an earlier attempt that may have been sent (a replay-safe call rerun after a crash), so a
-   *  refusal says whether it took effect is not known, never that nothing was sent. */
-  async decide(name: string, args: unknown, options: { readonly replayed?: boolean } = {}): Promise<"allow" | "ask" | { deny: string }> {
+   *  refusal says whether it took effect is not known, never that nothing was sent. `keepAsk`: the caller refuses an ask
+   *  no one can approve in words of its own (a tool quota that asks, with its reason), so the ask is answered "ask" here
+   *  even where no one can approve; every refusal before it stands. */
+  async decide(name: string, args: unknown, options: { readonly replayed?: boolean; readonly keepAsk?: boolean } = {}): Promise<"allow" | "ask" | { deny: string }> {
     // tools_search, tools_call and the host's codemode (runner/meta-tools.ts) run: each call they make is asked about here
     // as its own tool, by its own name (a computer's tool by its kind's setting, KIND_TOOLS).
     // Each has a settings key of its own (allow unless an owner sets deny: a denied one is not offered, and a call to it is
@@ -671,7 +673,7 @@ export class RunGate {
       if (write === "ask") return "ask";
     }
     if (verdict === "allow") return "allow";
-    return this.approvers ? "ask" : { deny: noApproverText(tool, ran) };
+    return this.approvers || options.keepAsk ? "ask" : { deny: noApproverText(tool, ran) };
   }
 
   /** The refusal of a call of the run's computer's own tools (computerOwns) once that computer is off for the rest of the

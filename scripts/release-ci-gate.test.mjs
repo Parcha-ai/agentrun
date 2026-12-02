@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ciVerdict, readCiVerdict, requiredChecks } from './release-ci-gate.mjs';
+import { ciVerdict, gateSubject, onMain, readCiVerdict, requiredChecks } from './release-ci-gate.mjs';
 
 const sha = 'a'.repeat(40);
 const required = ['verify', 'lean'];
 const job = (name, conclusion = 'success') => ({ name, status: 'completed', conclusion });
 const run = (change = {}) => ({ id: 7, head_sha: sha, event: 'push', head_branch: 'main', status: 'completed', jobs: [job('verify'), job('lean'), job('real-chrome', 'failure'), job('phoned', 'failure')], ...change });
+// The merge queue's run of the same commit: the queue tests the commit it then puts on main, so its head_sha is the tag's.
+const queued = (change = {}) => run({ id: 5, event: 'merge_group', head_branch: 'gh-readonly-queue/main/pr-1-' + 'c'.repeat(40), ...change });
 // The answer of GET /repos/{repo}/rules/branches/main, as the repository's ruleset gives it.
 const rules = (contexts = required) => [
   { type: 'deletion', parameters: null },
@@ -15,7 +17,52 @@ const rules = (contexts = required) => [
 ];
 
 test('a push run on main of this exact commit whose every required check passed lets the release go, though jobs that are not required failed', () => {
-  assert.deepEqual(ciVerdict(sha, [run()], required), { pass: true, run: 7, checks: ['verify', 'lean'] });
+  assert.deepEqual(ciVerdict(sha, [run()], required), { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] });
+});
+
+test('the merge queue\'s run of this exact commit lets the release go once main holds the commit, without waiting for the push run', () => {
+  const pass = (runs, run, event) => assert.deepEqual(ciVerdict(sha, runs, required, { onMain: true }), { pass: true, run, event, checks: ['verify', 'lean'] });
+  pass([queued()], 5, 'merge_group');
+  pass([queued(), run({ status: 'in_progress', jobs: undefined })], 5, 'merge_group');
+  pass([queued(), run({ jobs: [job('verify', 'failure'), job('lean')] })], 5, 'merge_group');
+  // beta.82's shape: the queue merged on verify and lean while jobs main does not require still ran, and the push run had
+  // only started. The required jobs are the verdict, not the run's status.
+  const running = (name) => ({ name, status: 'in_progress', conclusion: null });
+  pass([queued({ status: 'in_progress', jobs: [job('verify'), job('lean'), running('real-chrome')] }), run({ status: 'in_progress', jobs: undefined })], 5, 'merge_group');
+  pass([run({ status: 'in_progress', jobs: [job('verify'), job('lean'), running('real-chrome')] })], 7, 'push');
+  // The push run stays the fallback: a red, unfinished or unreadable queue run leaves the verdict to it.
+  pass([queued({ jobs: [job('verify', 'failure'), job('lean')] }), run()], 7, 'push');
+  pass([queued({ status: 'in_progress', jobs: undefined }), run()], 7, 'push');
+  pass([queued({ jobs: undefined }), run()], 7, 'push');
+  const stops = (runs, reason, options = { onMain: true }) => { const verdict = ciVerdict(sha, runs, required, options); assert.equal(verdict.pass, false); assert.match(verdict.reason, reason); };
+  // Both runs are named when neither passes.
+  stops([queued({ jobs: [job('verify'), job('lean', 'failure')] })], /merge-queue run 5: lean is failure; ci\.yml has no push run on main/);
+  stops([queued({ jobs: [job('verify'), job('lean', 'failure')] }), run({ status: 'queued', jobs: undefined })], /merge-queue run 5: lean is failure; ci\.yml run 7 on a{40} is queued/);
+  stops([queued({ jobs: [job('lean')] })], /merge-queue run 5 has no verify job/);
+  // A required job still running, or not yet created in a run still running, is a wait, never a pass.
+  stops([queued({ status: 'in_progress', jobs: [job('verify'), { name: 'lean', status: 'in_progress', conclusion: null }] })], /merge-queue run 5: lean is in_progress; ci\.yml has no push run/);
+  stops([queued({ status: 'in_progress', jobs: [job('lean')] })], /merge-queue run 5 on a{40} is in_progress; wait/);
+  // Main must hold the commit: a queue run whose group the queue dropped vouches for nothing.
+  stops([queued()], /ci\.yml run 5, a merge-queue run of a{40}, is not on main; ci\.yml has no push run on main/, { onMain: false });
+  stops([queued()], /no push run on main/, {});
+  // Only main's queue: a queue run for another branch, another commit, or a run named like one is not the verdict.
+  stops([queued({ head_branch: 'gh-readonly-queue/release/pr-1-' + 'c'.repeat(40) })], /^ci\.yml has no push run on main/);
+  stops([queued({ head_branch: 'main' })], /^ci\.yml has no push run on main/);
+  stops([queued({ head_branch: undefined })], /^ci\.yml has no push run on main/);
+  stops([queued({ head_sha: 'b'.repeat(40) })], /^ci\.yml has no push run on main/);
+  stops([queued({ event: 'pull_request' })], /^ci\.yml has no push run on main/);
+  // The newest queue run is its verdict: an older green re-run does not outvote a newer red one.
+  stops([queued({ id: 6, jobs: [job('verify', 'failure'), job('lean')] }), queued()], /merge-queue run 6: verify is failure/);
+});
+
+test('main holds a commit when the compare of it with main says main is at it or ahead of it, and only then', async () => {
+  const holds = (answer) => onMain({ repository: 'o/r', sha, token: 't', fetchImpl: async () => ({ ok: true, json: async () => answer }), wait: async () => {} });
+  assert.equal(await holds({ status: 'identical', ahead_by: 0, behind_by: 0 }), true);
+  assert.equal(await holds({ status: 'ahead', ahead_by: 3, behind_by: 0 }), true);
+  assert.equal(await holds({ status: 'diverged', ahead_by: 3, behind_by: 1 }), false, 'a dropped queue group');
+  assert.equal(await holds({ status: 'behind', ahead_by: 0, behind_by: 1 }), false, 'a commit ahead of main');
+  assert.equal(await holds({}), false);
+  assert.equal(await holds(null), false);
 });
 
 test('every check the main ruleset requires is one, lean as well as verify', () => {
@@ -27,11 +74,12 @@ test('every check the main ruleset requires is one, lean as well as verify', () 
 });
 
 test('anything that is not a pass of every required check on this commit, pushed to main, stops the release', () => {
-  const stops = (runs, reason, at = sha, checks = required) => { const verdict = ciVerdict(at, runs, checks); assert.equal(verdict.pass, false); assert.match(verdict.reason, reason); };
+  const stops = (runs, reason, at = sha, checks = required, options = {}) => { const verdict = ciVerdict(at, runs, checks, options); assert.equal(verdict.pass, false); assert.match(verdict.reason, reason); };
   stops([], /no push run on main/);
   stops([run({ head_sha: 'b'.repeat(40) })], /no push run on main/, sha, required);
-  // A merge-queue run carries the queue's own commit; even one at this commit is not the push run on main.
-  stops([run({ event: 'merge_group', head_branch: 'gh-readonly-queue/main/pr-1-' + 'c'.repeat(40) })], /no push run on main/);
+  // A merge-queue run of this commit vouches only for a commit main holds: one the queue dropped never reached main.
+  stops([queued()], /no push run on main/);
+  stops([queued()], /not on main/, sha, required, { onMain: false });
   stops([run({ event: 'pull_request' })], /no push run on main/);
   stops([run({ head_branch: 'v0.1.0-beta.30' })], /no push run on main/);
   stops([run({ status: 'in_progress', jobs: undefined })], /is in_progress; wait/);
@@ -63,15 +111,68 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   const calls = [];
   const answers = (sequence) => async (url) => { calls.push(url); const next = sequence.shift(); return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next }; };
   const listed = { workflow_runs: [run({ jobs: undefined })] };
-  const verdict = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), listed, { jobs: run().jobs }]), wait: async () => {} });
-  assert.deepEqual(verdict, { pass: true, run: 7, checks: ['verify', 'lean'] });
+  const none = { workflow_runs: [] };
+  const verdict = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, listed, { jobs: run().jobs }]), wait: async () => {} });
+  assert.deepEqual(verdict, { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] });
   assert.match(calls[0], /repos\/o\/r\/rules\/branches\/main$/);
-  assert.match(calls[1], /actions\/workflows\/ci\.yml\/runs\?head_sha=a{40}&event=push&branch=main/);
-  assert.match(calls[2], /actions\/runs\/7\/jobs\?filter=latest/);
+  assert.match(calls[1], /actions\/workflows\/ci\.yml\/runs\?head_sha=a{40}&event=merge_group/);
+  assert.match(calls[2], /actions\/workflows\/ci\.yml\/runs\?head_sha=a{40}&event=push&branch=main/);
+  assert.match(calls[3], /actions\/runs\/7\/jobs\?filter=latest/);
   calls.length = 0;
-  const red = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), listed, { jobs: [job('verify'), job('lean', 'failure')] }]), wait: async () => {} });
+  const red = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), none, listed, { jobs: [job('verify'), job('lean', 'failure')] }]), wait: async () => {} });
   assert.deepEqual(red, { pass: false, reason: 'ci.yml run 7: lean is failure' });
   calls.length = 0;
+  // The queue's run of the commit, on main: no push run is read at all.
+  const viaQueue = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, { status: 'ahead', behind_by: 0 }]), wait: async () => {} });
+  assert.deepEqual(viaQueue, { pass: true, run: 5, event: 'merge_group', checks: ['verify', 'lean'] });
+  assert.match(calls[1], /actions\/workflows\/ci\.yml\/runs\?head_sha=a{40}&event=merge_group/);
+  assert.match(calls[2], /actions\/runs\/5\/jobs\?filter=latest/);
+  assert.match(calls[3], /repos\/o\/r\/compare\/a{40}\.\.\.main$/);
+  assert.equal(calls.length, 4);
+  calls.length = 0;
+  // A queue run still running is read too: its required jobs may already have passed.
+  const early = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ status: 'in_progress', jobs: undefined })] }, { jobs: [job('verify'), job('lean'), { name: 'real-chrome', status: 'in_progress', conclusion: null }] }, { status: 'identical' }]), wait: async () => {} });
+  assert.deepEqual(early, { pass: true, run: 5, event: 'merge_group', checks: ['verify', 'lean'] });
+  calls.length = 0;
+  // A queue commit main does not hold (diverged) falls back to the push run.
+  const dropped = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, { status: 'diverged', behind_by: 2 }, listed, { jobs: run().jobs }]), wait: async () => {} });
+  assert.deepEqual(dropped, { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] });
+  assert.match(calls[4], /event=push&branch=main/);
+  calls.length = 0;
+  // A queue read that fails after its retries (the listing, the run's jobs, or the compare) leaves the verdict to the push run.
+  for (const [failing, at] of [['listing', [502, 502, 502]], ['jobs', [{ workflow_runs: [queued({ jobs: undefined })] }, 502, 502, 502]], ['compare', [{ workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, 404, 404, 404]]]) {
+    const fallback = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), ...at, listed, { jobs: run().jobs }]), wait: async () => {} });
+    assert.deepEqual(fallback, { pass: true, run: 7, event: 'push', checks: ['verify', 'lean'] }, `the queue's ${failing} failed`);
+    calls.length = 0;
+  }
+  // When the push run does not pass either, the refusal names the unread queue run and the push run.
+  const both = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), 502, 502, 502, listed, { jobs: [job('verify', 'failure'), job('lean')] }]), wait: async () => {} });
+  assert.equal(both.pass, false);
+  assert.match(both.reason, /^the merge-queue run of a{40} could not be read \(GitHub answered 502 for .*event=merge_group.*\); ci\.yml run 7: verify is failure$/);
+  calls.length = 0;
+  // A compare that could not be read does not say main lacks the commit: the refusal says only that it could not be read.
+  const unread = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, 404, 404, 404, listed, { jobs: [job('verify', 'failure'), job('lean')] }]), wait: async () => {} });
+  assert.match(unread.reason, /^the merge-queue run of a{40} could not be read \(GitHub answered 404 for repos\/o\/r\/compare\/a{40}\.\.\.main\); ci\.yml run 7: verify is failure$/);
+  calls.length = 0;
+  // Main's required checks are not the queue's: a failed read of them still stops the release.
   await assert.rejects(readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([502, 502, 502]), wait: async () => {} }), /GitHub answered 502/);
   assert.equal(calls.length, 3);
+});
+
+test('a tag main has is its own subject; a release cut off main is vouched for by its one parent, when main has that; anything else stops', async () => {
+  const parent = 'b'.repeat(40);
+  const calls = [];
+  const answers = (sequence) => async (url) => { calls.push(url); const next = sequence.shift(); return typeof next === 'number' ? { ok: false, status: next } : { ok: true, json: async () => next }; };
+  const subject = sequence => gateSubject({ repository: 'o/r', sha, token: 't', fetchImpl: answers(sequence), wait: async () => {} });
+  for (const status of ['identical', 'ahead']) assert.deepEqual(await subject([{ status }]), { sha, cut: false }, status);
+  calls.length = 0;
+  assert.deepEqual(await subject([{ status: 'diverged' }, { parents: [{ sha: parent }] }, { status: 'ahead' }]), { sha: parent, cut: true });
+  assert.match(calls[0], /compare\/a{40}\.\.\.main$/);
+  assert.match(calls[1], /repos\/o\/r\/commits\/a{40}$/);
+  assert.match(calls[2], /compare\/b{40}\.\.\.main$/);
+  await assert.rejects(subject([{ status: 'diverged' }, { parents: [{ sha: parent }] }, { status: 'diverged' }]), /a{40} is not on main, and it is not a release cut of a main commit/, 'a parent main never had');
+  await assert.rejects(subject([{ status: 'diverged' }, { parents: [{ sha: parent }, { sha: 'c'.repeat(40) }] }, { status: 'ahead' }]), /not a release cut/, 'a merge is not a cut, though main has its first parent');
+  await assert.rejects(subject([{ status: 'behind' }, { parents: [] }]), /not a release cut/, 'nor a root commit');
+  await assert.rejects(subject([{ status: 'diverged' }, {}]), /not a release cut/, 'an answer with no parents');
+  await assert.rejects(subject([404, 404, 404]), /GitHub answered 404/, 'a comparison that cannot be read stops the release');
 });

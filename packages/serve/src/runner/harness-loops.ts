@@ -174,10 +174,14 @@ async function loopOn(deps: AdapterSpecDeps, harness: string, launch: RunLaunch,
     // the runner resolves any (routeProviderOf over the route, the default when no providerOf is given).
     // The runner's seal key and data directory go with it: a claim's sealed secrets are read with them (claim-secrets.ts,
     // store-secrets.ts), and every one the server keeps is held by the run's one redactor.
-    return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}) }));
+    // The run's trace as the adapter loop's: in a run's own process, posted to its runner (deps.tracing).
+    return createWorkflowLoop(workflowSpecOf({ store: deps.store, sealKey: deps.sealKey, data: deps.data, ...(deps.env ? { env: deps.env } : {}), ...(launch.plane ? { plane: launch.plane } : {}), ...(deps.keyHeardFor ? { keyHeardFor: deps.keyHeardFor } : {}) }), deps.tracing ? { tracing: deps.tracing } : {});
   }
   // A backend SDK run's compile turn is asked on the runner's one model route, on the agent's own model (its learning
   // start's), its key from the runner's environment, else the one saved in Settings → Model keys, read at each ask.
+  // An SDK's or a native job's calls are made past the run's gate, which alone keeps its tool quotas (tool-quotas.ts): a
+  // launch holding both (written by hand; a start refuses them) never runs.
+  if (launch.toolQuotas?.length && (launch.sdk || launch.cli_learning || launch.native)) throw new Error("This run's tool quotas are kept by its gate, which its calls would not pass: it was not run.");
   if (launch.sdk || launch.cli_learning) return createSdkLoop(launch, deps, async (claim) => {
     if (launch.cli_learning) throw new Error("Connected CLI capture has no workflow execution bridge.");
     const { env, off } = await sdkCompileEnv(deps, claim);

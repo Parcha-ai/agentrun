@@ -318,7 +318,9 @@ const IGNORED_BYTES = /[\x00-\x08\x0e-\x1f\x7f-\x9f\xa8\xad\xaf\xb4\xb8]+/g;
  *  through a client already connected. */
 export type McpGateway = {
   servers: readonly { name: string; tools: readonly McpTool[] }[];
-  call(server: string, tool: string, args: Record<string, unknown>, context: { signal: AbortSignal; callId?: string }): Promise<McpCallResult>;
+  /** `sending`: runs right before the call leaves, after it is priced and held (forward's `sending`); a text it answers
+   *  keeps the call from leaving, refused in those words. A call refused before that point never runs it. */
+  call(server: string, tool: string, args: Record<string, unknown>, context: { signal: AbortSignal; callId?: string; sending?: () => Promise<string | undefined> }): Promise<McpCallResult>;
   /** The credential values the calls in flight hold for their scrub, every call's together (none when idle). */
   heldValues(): string[];
   /** Settles each step still open (a job its submit left running that no answer since said had ended) at its jobs'
@@ -706,7 +708,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   };
 
   /** A call the gate let go: a priced one under the run's cap and booked, an unpriced one marked not metered. */
-  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal): Promise<McpCallResult> => {
+  const sent = async (server: string, tool: string, args: Record<string, unknown>, callId: string, signal: AbortSignal, sending?: () => Promise<string | undefined>): Promise<McpCallResult> => {
     // The credential's custody checked first: one the claim drops now is refused below, unsent. A check that could not
     // be made (a store read failed, the call was stopped) refuses this call unsent too, in words: never sent unchecked.
     if (options.beforeCall) {
@@ -729,7 +731,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     let raw: Record<string, unknown> | undefined;
     // The server's keys scoped to the run as the call leaves (fal's submission keys): its price is read from the call as
     // the agent made it.
-    const call = async (mark: () => Promise<string | undefined> = async () => undefined) => {
+    const call = async (mark: () => Promise<string | undefined> = sending ?? (async () => undefined)) => {
       const outcome: { unsent?: true; raw?: Record<string, unknown> } = {};
       const result = await forward(server, url, credentials.get(server)?.headers ?? {}, listed, keys ? keys.out(tool, args) : args, signal, async () => {
         const refused = await mark();
@@ -801,11 +803,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         if (!(await settleStep(step))) await settleStep(step);
       }
     },
-    async call(server, tool, args, { signal, callId }) {
+    async call(server, tool, args, { signal, callId, sending }) {
       // Only what no sign-in can change is refused here: the rest (a credential that did not open, a server since removed)
       // is read by sent() after beforeCall, which opens the row again, so a call after the owner signs in again goes.
       if (!pins.get(server)?.tools.some((t) => t.name === tool)) return said(`${tool} is not a tool of the MCP server ${server} in this run.`, true);
-      return sent(server, tool, args, callId ?? `mcp_${randomUUID()}`, signal);
+      return sent(server, tool, args, callId ?? `mcp_${randomUUID()}`, signal, sending);
     },
   };
   return gateway;

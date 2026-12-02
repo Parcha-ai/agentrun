@@ -40,22 +40,34 @@ export const FLUSH_MS = 3_000;
  *  never ends them can't grow its runner's memory without bound. */
 export const OPEN_MAX = 512;
 
-/** The OTLP exporter's settings from `env`, as the spec reads them: the traces endpoint as given, else the endpoint's
- *  /v1/traces; the headers (the traces' over the general ones); the timeout. The headers go to the endpoint, so it takes
+/** An OTLP exporter's settings. */
+export interface OtlpConfig {
+  url: string;
+  headers: Record<string, string>;
+  timeoutMillis?: number;
+}
+
+/** The OTLP exporter's settings for `signal` from `env`, as the spec reads them: the signal's endpoint as given
+ *  (OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT), else the general endpoint's /v1/traces or
+ *  /v1/logs; the headers (the signal's over the general ones); the timeout. The headers go to the endpoint, so it takes
  *  the rule of a URL a key goes to (keyBase) over http or https, since OTLP allows both and a collector is often a plain
  *  http one beside the server: one with a user, a password, a query or a fragment throws in those words, which name the
- *  variable and the origin alone, and tracing is off for it (made). */
-export function exporterConfig(env: NodeJS.ProcessEnv): { url: string; headers: Record<string, string>; timeoutMillis?: number } {
-  const traces = env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT?.trim();
+ *  variable and the origin alone, and the signal is off for it (made, otel/logs.ts). */
+export function otlpConfig(env: NodeJS.ProcessEnv, signal: "traces" | "logs"): OtlpConfig {
+  const SIGNAL = signal.toUpperCase();
+  const own = env[`OTEL_EXPORTER_OTLP_${SIGNAL}_ENDPOINT`]?.trim();
   const endpoint = (env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "").trim();
-  // A traces endpoint, once checked, is used as given, as the spec says: a collector may tell /ingest/ from /ingest. The
-  // general endpoint's /v1/traces is added to the rule's normalized return, never the raw string: a bare ? or # passes
-  // the rule, and would put the path in a query.
-  const checked = keyBase(traces || endpoint, traces ? "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" : "OTEL_EXPORTER_OTLP_ENDPOINT", ["http:", "https:"]);
-  const url = traces || `${checked}/v1/traces`;
-  const timeout = Number(env.OTEL_EXPORTER_OTLP_TRACES_TIMEOUT ?? env.OTEL_EXPORTER_OTLP_TIMEOUT);
-  return { url, headers: { ...keyValues(env.OTEL_EXPORTER_OTLP_HEADERS), ...keyValues(env.OTEL_EXPORTER_OTLP_TRACES_HEADERS) }, ...(Number.isFinite(timeout) && timeout > 0 ? { timeoutMillis: timeout } : {}) };
+  // A signal's endpoint, once checked, is used as given, as the spec says: a collector may tell /ingest/ from /ingest.
+  // The general endpoint's /v1/<signal> is added to the rule's normalized return, never the raw string: a bare ? or #
+  // passes the rule, and would put the path in a query.
+  const checked = keyBase(own || endpoint, own ? `OTEL_EXPORTER_OTLP_${SIGNAL}_ENDPOINT` : "OTEL_EXPORTER_OTLP_ENDPOINT", ["http:", "https:"]);
+  const url = own || `${checked}/v1/${signal}`;
+  const timeout = Number(env[`OTEL_EXPORTER_OTLP_${SIGNAL}_TIMEOUT`] ?? env.OTEL_EXPORTER_OTLP_TIMEOUT);
+  return { url, headers: { ...keyValues(env.OTEL_EXPORTER_OTLP_HEADERS), ...keyValues(env[`OTEL_EXPORTER_OTLP_${SIGNAL}_HEADERS`]) }, ...(Number.isFinite(timeout) && timeout > 0 ? { timeoutMillis: timeout } : {}) };
 }
+
+/** The traces exporter's settings (otlpConfig). */
+export const exporterConfig = (env: NodeJS.ProcessEnv): OtlpConfig => otlpConfig(env, "traces");
 
 /** The endpoint `url` as a log line shows it: its origin alone (scheme://host[:port]). That says where spans go, and
  *  holds none of the parts a credential can be written in: the user and password, the path, the query, the fragment.
@@ -84,8 +96,9 @@ export interface RunTrace {
    *  restart's spec), nothing changes. */
   known(run: TracedRun): void;
   /** A model request admitted (`route`: the session's route it came by, where it names one): its chat span starts now,
-   *  and the function it returns ends it with how it ended. One the claim's end finds still open ends interrupted. */
-  request(model: string | undefined, route?: string): (usage: ModelUsage, ended?: Ended) => void;
+   *  and the function it returns ends it with how it ended and, where its harness reports it, the model that answered
+   *  (`answered`, cut as any name is). One the claim's end finds still open ends interrupted. */
+  request(model: string | undefined, route?: string): (usage: ModelUsage, ended?: Ended, answered?: string) => void;
   /** An event of the session (genai.ts tracedEvent): a tool call's start and end; on a plan-billed harness, its turns. */
   event(event: TraceEvent): void;
   /** The claim ended (`failed`: why, when it failed): every span still open ends, and is handed to the exporter, which
@@ -116,7 +129,7 @@ export function postedTracing(post: (method: string, args: unknown[]) => void): 
         request: (model, route) => {
           const id = requests++;
           post("request", [id, model, route]);
-          return (usage, ended) => post("ended", [id, usage, ended]);
+          return (usage, ended, answered) => post("ended", answered === undefined ? [id, usage, ended] : [id, usage, ended, answered]);
         },
         event: (event) => {
           if (event.type === "other" && heard) return;
@@ -191,7 +204,7 @@ function usageOf(value: unknown): ModelUsage {
 export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text: string) => string, agent?: AgentOfRun): { post(method: string, args: readonly unknown[]): void; end(failed: string): Promise<void> } {
   let trace: RunTrace | undefined;
   const ofRun = agent ? { agent: tracedAgent(agent, redact) } : {};
-  const requests = new Map<number, (usage: ModelUsage, ended?: Ended) => void>();
+  const requests = new Map<number, (usage: ModelUsage, ended?: Ended, answered?: string) => void>();
   const name = (value: unknown): string | undefined => (typeof value === "string" ? written(value, redact) : undefined);
   const shaped = (value: unknown, shape: RegExp): string | undefined => {
     const cut = name(value);
@@ -215,7 +228,7 @@ export function tracePosts(tracing: GenAiTracing, runId: string, redact?: (text:
         if (!requests.has(args[0]) && requests.size < OPEN_MAX) requests.set(args[0], trace.request(name(args[1]), route === undefined ? undefined : keptId(route)));
       }
       else if (method === "ended" && typeof args[0] === "number") {
-        requests.get(args[0])?.(usageOf(args[1]), endedOf(args[2]));
+        requests.get(args[0])?.(usageOf(args[1]), endedOf(args[2]), name(args[3]));
         requests.delete(args[0]);
       } else if (method === "event") {
         const event = fields(args[0]);
@@ -266,17 +279,34 @@ export async function flushTraces(): Promise<void> {
 /** A trace id for `runId`: the same for every claim of the run. */
 export const traceIdOf = (runId: string): string => createHash("sha256").update(`agentrun-run:${runId}`).digest("hex").slice(0, 32);
 
-const serveVersion = (): string => (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+export const serveVersion = (): string => (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
 /** The tracing's log (`given`, else the runner's console): each `[otel]` line cut first by the runner's redactor over
  *  `env` (runner/redact.ts runnerSecrets: its OTLP header values among them), since an exporter's error may quote a
  *  header it sent, then of every OTLP header value at any length (secrets.ts otlpHeaderCut): the redactor cuts none
  *  shorter than MIN_SECRET, and a tracing key may be. Every line of this module goes through here. */
-function saidOf(env: NodeJS.ProcessEnv, given?: (line: string) => void): (line: string) => void {
+export function saidOf(env: NodeJS.ProcessEnv, given?: (line: string) => void): (line: string) => void {
+  const cut = cutOf(env);
+  const log = given ?? ((line: string) => console.warn(line));
+  return (line) => log(cut(line));
+}
+
+/** Text cut by the runner's redactor over `env` (runner/redact.ts runnerSecrets), then of every OTLP header value at any
+ *  length (secrets.ts otlpHeaderCut): what saidOf's lines take, and what a log record's line takes (otel/logs.ts). */
+export function cutOf(env: NodeJS.ProcessEnv): (text: string) => string {
   const cut = secretRedactor(runnerSecrets(env));
   const headers = otlpHeaderCut(env);
-  const log = given ?? ((line: string) => console.warn(line));
-  return (line) => log(headers(cut(line)));
+  return (text) => headers(cut(text));
+}
+
+/** The resource of this process's traces and logs: ours (service.name=agentrun, service.version) under the operator's,
+ *  read from `env` (a test's, or the process's): OTEL_RESOURCE_ATTRIBUTES, then OTEL_SERVICE_NAME. */
+export function otelResource(env: NodeJS.ProcessEnv, resources: typeof import("@opentelemetry/resources")): import("@opentelemetry/resources").Resource {
+  const named = env.OTEL_SERVICE_NAME?.trim();
+  return resources.defaultResource()
+    // The resource's names as the spec writes them: no module is loaded for two strings.
+    .merge(resources.resourceFromAttributes({ "service.name": "agentrun", "service.version": serveVersion() }))
+    .merge(resources.resourceFromAttributes({ ...keyValues(env.OTEL_RESOURCE_ATTRIBUTES), ...(named ? { "service.name": named } : {}) }));
 }
 
 async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTracing | undefined> {
@@ -292,7 +322,7 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
   }
   const [api, sdk, resources] = await Promise.all([import("@opentelemetry/api"), import("@opentelemetry/sdk-trace"), import("@opentelemetry/resources")]);
   const where = shownEndpoint(config.url);
-  const exporter = safeExporter(test?.exporter ?? new (await import("@opentelemetry/exporter-trace-otlp-http")).OTLPTraceExporter(config), log, where, test?.now ?? Date.now);
+  const exporter = safeExporter(test?.exporter ?? new (await import("@opentelemetry/exporter-trace-otlp-http")).OTLPTraceExporter(config), log, where, test?.now ?? Date.now, TRACE_WORDS);
   // The next root span's trace id (the run's), taken by the one startSpan that asks for it: startSpan is synchronous.
   const ids = { next: undefined as string | undefined };
   const idGenerator = {
@@ -303,14 +333,8 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
     },
     generateSpanId: () => randomBytes(8).toString("hex"),
   };
-  // The operator's resource attributes over ours, read from `env` (a test's, or the runner's).
-  const named = env.OTEL_SERVICE_NAME?.trim();
-  const resource = resources.defaultResource()
-    // The resource's names as the spec writes them: no module is loaded for two strings.
-    .merge(resources.resourceFromAttributes({ "service.name": "agentrun", "service.version": serveVersion() }))
-    .merge(resources.resourceFromAttributes({ ...keyValues(env.OTEL_RESOURCE_ATTRIBUTES), ...(named ? { "service.name": named } : {}) }));
   const provider: TracerProvider = new sdk.TracerProvider({
-    resource,
+    resource: otelResource(env, resources),
     idGenerator,
     sampler: new sdk.ParentBasedSampler({ root: rootSampler(env, sdk) }),
     spanProcessors: [test ? new sdk.SimpleSpanProcessor({ exporter }) : new sdk.BatchSpanProcessor({ exporter })],
@@ -380,10 +404,12 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
           const asked = { ...(model ? { model } : {}), ...(route === undefined ? {} : { route }) };
           const span = child(spanName.chat(model ?? on.model), api.SpanKind.CLIENT, chatAttributes(on, asked));
           chats.add(span);
-          return guarded((usage: ModelUsage, ended?: Ended) => {
+          return guarded((usage: ModelUsage, ended?: Ended, answered?: string) => {
             if (!chats.delete(span)) return;
-            const attributes = chatAttributes(on, asked, usage, ended);
+            const attributes = chatAttributes(on, asked, usage, ended, answered);
             span.setAttributes(attributes);
+            // A request a plan billed: the run's own span says the run is billed to a plan, as the request's does.
+            if (attributes["agentrun.billing"] === "plan") root?.setAttribute("agentrun.billing", "plan");
             if (attributes["error.type"] !== undefined) span.setStatus({ code: api.SpanStatusCode.ERROR });
             span.end();
           }, undefined);
@@ -472,31 +498,46 @@ function rootSampler(env: NodeJS.ProcessEnv, sdk: typeof import("@opentelemetry/
   return new sdk.AlwaysOnSampler();
 }
 
-/** `exporter` made safe for a run: a throw or a failed export drops its spans and is said in the log, with the endpoint
- *  (`where`, its origin: shownEndpoint) and the time (`now`): the first at once; after it, at most one line each FAILURE_LINE_MS,
- *  said by the next failure once that long has passed since the last line, counting every failure since that line, the
- *  current one among them. So a collector that is down is a line a minute at most, never one a batch or a span; a
- *  failure that no later one follows is counted in no line. */
-function safeExporter(exporter: SpanExporter, log: (line: string) => void, where: string, now: () => number): SpanExporter {
+/** The words of an exporter's failure lines (safeExporter): what failed, and what of it was dropped. */
+export interface ExportWords {
+  readonly what: string;
+  readonly items: string;
+}
+const TRACE_WORDS: ExportWords = { what: "trace", items: "spans" };
+
+/** The least of an exporter safeExporter wraps: a span exporter's, and a log record exporter's. */
+interface Exporter<T> {
+  export(items: T, done: (result: { code: number; error?: Error }) => void): void;
+  shutdown(): Promise<void>;
+  forceFlush?(): Promise<void>;
+}
+
+/** `exporter` (a span exporter, or otel/logs.ts's log record exporter) made safe for a run: a throw or a failed export
+ *  drops its items (`words`: spans, records) and is said in the log, with the endpoint (`where`, its origin:
+ *  shownEndpoint) and the time (`now`): the first at once; after it, at most one line each FAILURE_LINE_MS, said by the
+ *  next failure once that long has passed since the last line, counting every failure since that line, the current one
+ *  among them. So a collector that is down is a line a minute at most, never one a batch or a span; a failure that no
+ *  later one follows is counted in no line. */
+export function safeExporter<T, E extends Exporter<T>>(exporter: E, log: (line: string) => void, where: string, now: () => number, words: ExportWords): E {
   let saidAt: number | undefined;
   let unsaid = 0;
   const iso = (at: number) => new Date(at).toISOString();
   const failedAt = (why: unknown) => {
     const at = now();
-    const words = (why as Error)?.message ?? why;
+    const said = (why as Error)?.message ?? why;
     if (saidAt === undefined) {
-      log(`[otel] a trace export to ${where} failed at ${iso(at)}; its spans were dropped: ${words}`);
+      log(`[otel] a ${words.what} export to ${where} failed at ${iso(at)}; its ${words.items} were dropped: ${said}`);
       saidAt = at;
       return;
     }
     unsaid += 1;
     if (at - saidAt < FAILURE_LINE_MS) return;
-    log(`[otel] ${unsaid} more trace export${unsaid === 1 ? "" : "s"} to ${where} failed since ${iso(saidAt)}, the last at ${iso(at)}; ${unsaid === 1 ? "its" : "their"} spans were dropped: ${words}`);
+    log(`[otel] ${unsaid} more ${words.what} export${unsaid === 1 ? "" : "s"} to ${where} failed since ${iso(saidAt)}, the last at ${iso(at)}; ${unsaid === 1 ? "its" : "their"} ${words.items} were dropped: ${said}`);
     saidAt = at;
     unsaid = 0;
   };
   return {
-    export: (spans, done) => {
+    export: (items: T, done: (result: { code: number; error?: Error }) => void) => {
       const failedWith = (why: unknown) => {
         try {
           failedAt(why);
@@ -506,7 +547,7 @@ function safeExporter(exporter: SpanExporter, log: (line: string) => void, where
         done({ code: 1 });
       };
       try {
-        exporter.export(spans, (result) => {
+        exporter.export(items, (result) => {
           if (result.code === 0) done(result);
           else failedWith(result.error ?? "the exporter said it failed");
         });
@@ -516,5 +557,5 @@ function safeExporter(exporter: SpanExporter, log: (line: string) => void, where
     },
     shutdown: () => exporter.shutdown().catch(() => undefined),
     forceFlush: () => (exporter.forceFlush ? exporter.forceFlush().catch(() => undefined) : Promise.resolve()),
-  };
+  } as unknown as E;
 }

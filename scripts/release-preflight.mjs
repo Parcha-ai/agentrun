@@ -14,7 +14,7 @@ import { isMain } from './is-main.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 
 const exec = promisify(execFile);
-// The packages a release may publish, by directory, in publication order: dependencies first (dsl, then jev, which uses it), the
+// The packages a release may publish, by directory, in dependency order (the order the release logs them in; it publishes them at once): dependencies first (dsl, then jev, which uses it), the
 // packages after them that depend on none of them (pi-browser; import, the session readers behind serve's import; web, serve's web_search and web_fetch machinery; the computer protocol, computer, and the TypeScript client, client, depend on no package at all), serve (@parcha/agentrun-serve), which uses the packages before it,
 // and agentrun (`npx @parcha/agentrun`, on its own version line), which depends on serve at its exact version, last. This list is the gate for a new package: a workspace package that is not private and not
 // named here fails the preflight, so a package is never published (or half-released, on a missing trusted publisher) by accident.
@@ -33,26 +33,6 @@ const isHeld = directory => JSON.parse(readFileSync(join(here, '..', 'packages',
 export const heldPackages = listedPackages.filter(isHeld);
 /** What a release publishes, in order: the listed packages that are not held. */
 export const releasePackages = listedPackages.filter(directory => !heldPackages.includes(directory));
-/**
- * `directories` (a publish set) in dependency layers, each in the set's order: a package sits one layer after the deepest package of the
- * set it names in its dependencies, peers or optional dependencies. The release publishes a layer, then waits for the registry on all
- * of it at once, so no package is published before the packages it depends on are verified.
- */
-export function releaseLayers(directories, root = join(here, '..')) {
-  const manifests = Object.fromEntries(directories.map(directory => [directory, JSON.parse(readFileSync(join(root, 'packages', directory, 'package.json'), 'utf8'))]));
-  const byName = Object.fromEntries(directories.map(directory => [manifests[directory].name, directory]));
-  const depth = {};
-  const visit = (directory, path) => {
-    if (directory in depth) return depth[directory];
-    assert.ok(!path.includes(directory), `release packages depend on each other in a cycle: ${[...path, directory].join(' -> ')}`);
-    const { dependencies, peerDependencies, optionalDependencies } = manifests[directory];
-    const inner = Object.keys({ ...dependencies, ...peerDependencies, ...optionalDependencies }).map(name => byName[name]).filter(Boolean);
-    return (depth[directory] = inner.length ? 1 + Math.max(...inner.map(next => visit(next, [...path, directory]))) : 0);
-  };
-  const layers = [];
-  for (const directory of directories) (layers[visit(directory, [])] ??= []).push(directory);
-  return layers;
-}
 /**
  * The packages whose NOTICE may carry third-party notices after the repository's, each with what it ships that they cover. A notice
  * belongs to the package that ships what it covers; every other package's NOTICE is the root NOTICE exactly. A new appendix is a
@@ -161,21 +141,28 @@ export function checkManifest(manifest, directory, version, license, workspaceVe
 
 // A high or critical advisory blocks publication unless a scoped, expiring exception in
 // audit-exceptions.mjs accepts it, re-checked here against the raw report at publication time, with the versions the
-// verification's consumer installed at the copies it names (the receipt's audit.installed).
-export async function checkReleaseAudit(root, counts, now = Date.now(), installed = {}) {
+// verification's consumer installed at the copies it names (the receipt's audit.installed). With `report` (the release
+// workflow's AGENTRUN_AUDIT=report) the advisories are printed and block nothing; the report must still be there and be the
+// receipt's. Answers the packages accepted and the ones that would block.
+export async function checkReleaseAudit(root, counts, now = Date.now(), installed = {}, { report = false } = {}) {
   if (!counts?.high && !counts?.critical) {
     assert.equal(counts?.high, 0, 'High dependency advisories block publication');
     assert.equal(counts?.critical, 0, 'Critical dependency advisories block publication');
-    return;
+    return { accepted: [], blocking: [] };
   }
   let audit;
   try { audit = await json(join(root, '.release/npm-audit.json')); }
   catch (error) { if (error.code === 'ENOENT') assert.fail('High dependency advisories block publication; .release/npm-audit.json is missing'); throw error; }
   assert.deepEqual(audit.metadata?.vulnerabilities, counts, 'The audit report differs from the verification receipt');
   const { accepted, blocking } = auditBlockers(audit, now, undefined, installed);
+  if (report) {
+    if (blocking.length) console.log(`::warning::High or critical dependency advisories no exception accepts, reported and not blocking (AGENTRUN_AUDIT=report): ${blocking.map(entry => `${entry.package} (${entry.severity})`).join(', ')}; the release notes list them`);
+    return { accepted, blocking };
+  }
   assert.equal(accepted.length + blocking.length, counts.high + counts.critical, 'npm audit counts high or critical advisories it does not list');
   assert.ok(!blocking.some(entry => entry.severity === 'critical'), 'Critical dependency advisories block publication');
   assert.deepEqual(blocking, [], 'High dependency advisories block publication');
+  return { accepted, blocking };
 }
 
 /**
@@ -240,7 +227,7 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
   const receipt = await json(join(root, '.release/verification.json'));
   assert.equal(receipt.status, 'passed', 'Clean package verification must pass first');
   assert.deepEqual(receipt.runtimeSmoke, runtimeSmokeChecks, 'All installed package smoke checks are required');
-  await checkReleaseAudit(root, receipt.audit?.vulnerabilities, Date.now(), receipt.audit?.installed);
+  await checkReleaseAudit(root, receipt.audit?.vulnerabilities, Date.now(), receipt.audit?.installed, { report: process.env.AGENTRUN_AUDIT === 'report' });
   assert.equal(receipt.packages?.length, listedPackages.length, `Expected exactly ${listedPackages.length} verified packages`);
   // The gate for a new package: every workspace package that is not private is named in releasePackageNames.
   for (const directory of await readdir(join(root, 'packages'))) {

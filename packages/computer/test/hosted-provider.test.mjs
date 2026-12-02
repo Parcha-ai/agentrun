@@ -1114,7 +1114,8 @@ test("a read past one chunk on a host with download: the first chunk through the
 	const [staged] = fake.stages;
 	assert.deepEqual([staged.uid, staged.gid, staged.path], ["2510", "2510", "/work/big.bin"], "copied as the daemon's user, read from its /proc/self/status");
 	assert.match(staged.copy, /^\/run\/agentrun-read\/[0-9a-f]{32}$/);
-	assert.deepEqual(fake.downloads.map(({ path }) => path), [staged.copy], "the copy came through download");
+	assert.equal(staged.max, BIG.length + 1, "the copy is held to the size the daemon read and one byte, so a file that grew shows");
+	assert.deepEqual(fake.downloads.map(({ path, maxBytes }) => [path, maxBytes]), [[staged.copy, BIG.length]], "the copy came through download, held to the size the daemon read");
 	assert.deepEqual(await copiesLeft(m), [], "the copy is removed");
 	const small = made(await readFile(connection.client, "/work/small.txt"));
 	assert.equal(Buffer.from(small).toString(), "small\n");
@@ -1132,6 +1133,8 @@ test("a read past one chunk stays the daemon's, chunk by chunk, where the host h
 		["no download", {}, 0, 0],
 		["the copy fails", { download: true, stage: "fail" }, 1, 0],
 		["the copy is short", { download: true, stage: "short" }, 1, 1],
+		// The file grew after the daemon read its size: the copy stops one byte past it, and its download is refused.
+		["the file grew", { download: true, stage: "long" }, 1, 0],
 	]) {
 		const { provider, fake } = setup({}, fakeOptions);
 		const ref = made(await create(provider));
@@ -1267,7 +1270,7 @@ test("a tar.pull on a host with download: begun by the daemon, its tar made as t
 	const [staged] = fake.treeStages;
 	assert.deepEqual([staged.uid, staged.gid, staged.path, staged.blocks], ["2510", "2510", "/work/tree", TREE_COPY_BYTES / 512], "made as the daemon's user, within the copy's bound");
 	assert.match(staged.copy, /^\/run\/agentrun-read\/[0-9a-f]{32}$/);
-	assert.deepEqual(fake.downloads.map(({ path }) => path), [staged.copy], "the copy came through download");
+	assert.deepEqual(fake.downloads.map(({ path, maxBytes }) => [path, maxBytes]), [[staged.copy, TREE_COPY_BYTES]], "the copy came through download, held to the tar's bound");
 	assert.deepEqual(await copiesLeft(m), [], "the copy is removed");
 	const begun = fake.requests.slice(before).find((r) => r.method === "tar.pull.begin");
 	assert.ok(fake.requests.slice(before).some((r) => r.method === "tar.pull.end" && r.params.id === "pull-1"), "the daemon's pull is ended");

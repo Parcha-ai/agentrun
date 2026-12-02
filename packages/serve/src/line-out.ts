@@ -10,7 +10,14 @@
 //
 // A terminal or a pipe keeps Node's own stream, looked up at each line (console.log, console.error): a pipe's writes
 // are already asynchronous, and a test in this process that reads console or the stream sees every line as before.
+//
+// With OTLP logs on (otel/logs-on.ts: an OTLP endpoint is set), each line is also a log record at the level its caller
+// says (LineLevel; a line its caller says is no log record, the runner's gauge, is not one), handed to otel/logs.ts,
+// which this module loads at the process's first log line: off, it is never loaded. The lines written while it loads
+// wait for it, at most SHIP_WAITING of them. A record never holds up its line, and its failure is never the line's.
 import fs from "node:fs";
+import type { LogShipper } from "./otel/logs.js";
+import { logsOn } from "./otel/logs-on.js";
 import { logLine } from "./print.js";
 
 /** The most bytes a fd's queue holds, the write in flight included. */
@@ -181,22 +188,89 @@ const writerFor = (fd: number): LineWriter | null => {
   return writer;
 };
 
-/** A line of serve's on stdout. */
-export function outLine(line: string): void {
+/** A log line's level, said by its caller: a runner writes its log to stderr, and it is `info` there too. */
+export type LineLevel = "info" | "warn" | "error";
+
+/** A line of serve's on stdout, and a log record at `level` (null: none, the line is no log record); `run`, the run a
+ *  line in words is of (otel/logs.ts logRecordOf), puts its record in the run's trace. */
+export function outLine(line: string, level: LineLevel | null = "info", run?: string): void {
   const writer = writerFor(1);
   if (writer) writer.line(line);
   else console.log(line);
+  if (level) ship(line, level, run);
 }
 
-/** A line of serve's on stderr. */
-export function errLine(line: string): void {
+/** A line of serve's on stderr, and a log record at `level` (null: none, the line is no log record), as outLine's. */
+export function errLine(line: string, level: LineLevel | null = "info", run?: string): void {
   const writer = writerFor(2);
   if (writer) writer.line(line);
   else console.error(line);
+  if (level) ship(line, level, run);
 }
 
-/** Resolves once every line queued for stdout and stderr is written, or `boundMs` from now (false) if some still wait. */
+/** The most log lines that wait for the logs exporter to load at a process's first line: past it a line is left out of
+ *  the export (never off its stream), and how many were is said once it has loaded. */
+const SHIP_WAITING = 1_000;
+
+/** This process's log records: undefined until its first log line, null when logs are off (or failed to start). */
+let shipping: { ready?: LogShipper; loading: Promise<LogShipper | undefined>; waiting: [string, LineLevel, number, string | undefined][]; left: number } | null | undefined;
+
+/** `line` as a log record at `level`, when logs are on: never throws, never waits. */
+function ship(line: string, level: LineLevel, run?: string): void {
+  try {
+    if (shipping === undefined) shipping = logsOn(process.env) ? startShipping() : null;
+    if (!shipping) return;
+    if (shipping.ready) return shipping.ready.ship(line, level, Date.now(), run);
+    if (shipping.waiting.length < SHIP_WAITING) shipping.waiting.push([line, level, Date.now(), run]);
+    else shipping.left++;
+  } catch {
+    // A record that fails is never its line's failure, nor the process's.
+  }
+}
+
+function startShipping(): NonNullable<typeof shipping> {
+  const state: NonNullable<typeof shipping> = { waiting: [], left: 0, loading: Promise.resolve(undefined) };
+  state.loading = import("./otel/logs.js")
+    .then(({ otlpLogs }) => otlpLogs(process.env))
+    .catch(() => {
+      // Its words go to the console, never back through a line here; the module's own error may hold a path, no key.
+      console.warn("[otel] logs are off: their module did not load");
+      return undefined;
+    })
+    .then((shipper) => {
+      if (!shipper) {
+        shipping = null;
+        return undefined;
+      }
+      for (const [line, level, at, run] of state.waiting) shipper.ship(line, level, at, run);
+      if (state.left > 0) console.warn(`[otel] ${state.left} log line${state.left === 1 ? " was" : "s were"} left out of the export while it started`);
+      state.waiting = [];
+      state.ready = shipper;
+      return shipper;
+    });
+  return state;
+}
+
+/** Resolves true once every log record shipped so far is sent (or its export failed), or false `boundMs` from now if
+ *  some still wait; true at once when logs are off. */
+export async function flushLogRecords(boundMs: number): Promise<boolean> {
+  const state = shipping;
+  if (!state) return true;
+  const late = Symbol("late");
+  const deadline = Date.now() + boundMs;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const shipper = state.ready ?? (await Promise.race([state.loading, new Promise<typeof late>((resolve) => (timer = setTimeout(() => resolve(late), boundMs)))]));
+    if (shipper === late) return false;
+    return shipper ? await shipper.flush(Math.max(0, deadline - Date.now())) : true;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Resolves once every line queued for stdout and stderr is written and every log record shipped is sent
+ *  (flushLogRecords), or `boundMs` from now (false) if some still wait. */
 export async function flushLines(boundMs: number): Promise<boolean> {
-  const flushed = await Promise.all([...writers.values()].map((writer) => writer?.flush(boundMs) ?? true));
+  const flushed = await Promise.all([...[...writers.values()].map((writer) => writer?.flush(boundMs) ?? true), flushLogRecords(boundMs)]);
   return flushed.every(Boolean);
 }
