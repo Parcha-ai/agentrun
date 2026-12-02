@@ -1,5 +1,5 @@
 ---
-packages: @parcha/agentrun-serve
+packages: @parcha/agentrun, @parcha/agentrun-serve
 kind: feature
 ---
 `SENTRY_DSN` sends errors, traces and logs to one Sentry project. A fault the server did not answer on purpose becomes an issue, tagged `service` (`OTEL_SERVICE_NAME`, else `agentrun`), `where` and its route (a share's id masked): a request's or an MCP call's error that the log prints with its stack and answers with a 5xx. So does a crash of the runner or server process. A crash's exit waits at most 2 s for its issue.
