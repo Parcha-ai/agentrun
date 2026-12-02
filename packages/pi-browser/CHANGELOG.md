@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0-beta.106 (2026-12-02)
+
+- web_fetch's direct fetch, web_save and a media tool's read of its input now send `User-Agent: AgentRun/<serve's version> (+https://github.com/Parcha-ai/agentrun)` on every hop, a redirect's included, where they sent `pi-browser`. A site's operator sees who fetched and where to read about it, and a robots.txt can name the `AgentRun` token. `publicFetch` and `publicDownload` take a `userAgent` option; without one they still send `pi-browser`. <!-- changes/fetch-user-agent.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - `readPage` now bounds the links it resolves, and a read whose worker runs out of memory is refused instead of being read again on the caller's thread. A page's links stop at `READ_LINKS_MAX` (20,000) or once `READ_LINKS_MAX_CHARS` (4,000,000) characters of hrefs and their base have been resolved, duplicates included; the read then carries `links_truncated: true` and its first links, and its title and text are unchanged. Before, a page under the 1,000,000-character read cap with a long `<base href>` and many short relative anchors resolved to billions of characters: the worker ran out of its heap, and the plain-text fallback then resolved them again on the event loop, holding it for minutes and filling the process's heap. A worker that runs out of memory now rejects the read with `PageReadOutOfMemory` (`code` `PAGE_READ_OUT_OF_MEMORY`), which `web_fetch` answers as a failed fetch; a worker that times out or fails any other way still falls back to the plain-text read, which the same link caps now bound. `web_fetch`'s first part of a page whose links were cut says `links_truncated: true`, so a model knows its `links` and `links_omitted` cover only the page's first links. `ReadPageOptions.heapMb` sets the worker's heap (default `READ_WORKER_HEAP_MB`, 1024, at least 16). Pages within the caps read exactly as before. <!-- changes/read-page-link-caps.md -->
