@@ -18,6 +18,7 @@ import { childDeps, type ChildInit } from "./run-child-deps.js";
 import { registerRunErrors } from "./run-errors.js";
 import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
+import { askBudgetsVia } from "../fetch-budget.js";
 import type { JournalReads, Store } from "../store/store.js";
 
 /** How often the run's process reads its loop's held state (LoopDeps.live) and posts it to its runner when it moved: the
@@ -39,6 +40,9 @@ const channel = new Channel(socket, {
 // A keyless hold the run meets is the server's (web-holds.ts): handed to the runner, whose server keeps it. An end JSON
 // cannot carry (none named) goes as null.
 reportHoldsTo((hold) => channel.post("runner", "webHold", [{ ...hold, until: Number.isFinite(hold.until) ? hold.until : null }]));
+// web_fetch's budget of new pages from one host is the runner's to keep (fetch-budget.ts): it counts this run and its
+// workspace, which it reads itself, and answers whether the read may go.
+askBudgetsVia((host) => channel.call("runner", "fetchBudget", [host]));
 
 /** A journal's reads for run `runId`, each `call(read, args)` to the runner with the arguments the caller gave but its
  *  context (the runner reads with its own: run-child-host.ts readOf). */

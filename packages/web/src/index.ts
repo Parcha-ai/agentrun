@@ -111,6 +111,7 @@ export {
   snippetOf,
 } from "./search.js";
 export {
+  type Admit,
   type FetchTry,
   type Pages,
   type Readers,
@@ -121,6 +122,7 @@ export {
   type WebRead,
   type WebUnread,
   FETCH_ORDER,
+  hostOf,
   PAGES_HELD,
   webFetch,
   webFetchText,
