@@ -2,6 +2,67 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.101 (2026-12-02)
+
+- The server reads a run that waits in its claim on its person (ask_person with its browser open, a browser hand-over) again every 5 s for its webhook notice, not every second, and not at all while no webhook or Slack would hear it. Each read rendered the run's view and its timeline, so each such run cost two full renders a second whether or not anyone listened. `AGENTRUN_HELD_WAIT_REREAD_MS` (default 5000, read at start) sets the interval in milliseconds, clamped to 250 through 60000; a value that is not a number reads as the default. <!-- changes/serve-held-wait-reread.md -->
+  - A webhook or Slack set while the server runs (a PUT, a PUT after a `410` turned it off, Slack's `run.needs_input` event turned on) is heard from the follower's next pass, with no restart: each run then waiting in its claim is told within one interval. A wait is told only to the webhook and Slack that hear it then, so one unset or off notes no wait as seen: a wait in a claim that stood before the set (with Slack on or not) is now told to it; it was told only after a restart before. A parked run's wait from before the set is still told at the next start, as before.
+  - Each ask is still told once. A new ask in the same claim is told up to one interval after it comes; an ask answered within that interval is told late or, when it is already gone at the next read, not at all. A run that is let go waiting (parked) and a run's end are told from the run-change feed as before, within its 250 ms poll.
+
+## 0.1.0-beta.99 (2026-12-02)
+
+- Gemini 4 Neon, Carbon and Hydrogen (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`) now have Google's price in serve's catalog, on Google's providers and through a model gateway. Before, pi-ai's catalog listed only Gemini 4 Argon, so a run on any of the three had no price: a run with a spend cap was refused with "has no price here, so a run's spend cap cannot be kept on it", and the cost of a run without one read as unknown. Gemini 4 Argon is now priced at Google's current price too: pi-ai lists it at the promotional $2 input, $10 output that ended on 2026-11-30, half of what Google bills since. <!-- changes/gemini-4-list-price.md -->
+
+  Prices are USD per million tokens (input, output, cache reads), Standard tier. On `google` (and OpenRouter's `google/gemini-4-argon`), Google's list price: Neon $3, $15, $0.15; Argon and Carbon $4, $20, $0.20; Hydrogen $1.50, $7.50, $0.075. On `google-vertex`, Vertex AI's non-global price, 10% higher: Neon $3.30, $16.50, $0.165; Argon and Carbon $4.40, $22, $0.22; Hydrogen $1.65, $8.25, $0.0825. A call to Vertex's `global` endpoint is billed the list price, so a hold on one errs 10% high. A model gateway's id names no provider, so it takes the higher, Vertex price. Each model has a 1M-token context and 64K tokens of output.
+
+## 0.1.0-beta.98 (2026-12-02)
+
+- A run's start takes `tool_quotas` (POST /agents/{agent_id}/runs and POST /runs, `capabilities.features.tool_quotas`, toolquotas/1): an operator's limits on some of the run's tools, kept by the run's gate at every call. Each quota names its `tools` by their settings keys (`email_send`, `mcp:<server>/<tool>`, `mcp:<server>/*`, `monid:<provider>/*`) and gives `most`, `ask: true`, or both, with an optional `reason`. <!-- changes/run-tool-quotas.md -->
+  - `most`: at most that many covered calls run in the run, its subagents and served workflows included. The next call is refused before it runs, never parked, in words naming the quota and its reason. A failed or refused call frees its slot, and a call run again after a crash is not counted twice.
+  - `ask: true`: every covered call is put to a person with the quota's reason on its card, whatever the tool's setting or the agent's `approvals: "never"` says. A server with no one to approve refuses the call at once, in words that give the quota's reason, the tool's own ask setting included.
+  - `writes: true`: an MCP tool the run's pin marks read-only is not covered.
+  - A deny still refuses first. A workflow run's node cannot count or wait, so its call of a covered tool is refused. A native job takes no quotas (422).
+  - The run read serves `tool_quotas` with `used` for each quota. A malformed quota is 422 under `tool_quotas[i].<field>`.
+- An API-only server (`AGENTRUN_API_ONLY=1`) with no launch hook no longer starts a trigger's run on its own keys. Such a server already refused to make or turn on a trigger that starts runs. A trigger made earlier stayed on, though: one made while the hook was set, or before the profile. After a restart without `AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`, its firings started runs here, past the backend in front. Each such `start_run` firing now fails at once, never retried, with `unsupported_here` and words naming the two settings. The failure counts toward the trigger's streak, so the trigger turns itself off after five in a row. Set the hook again, then turn the trigger back on. A full server, and an API-only server with the hook, are unchanged. A `message_run` firing is sent as before. <!-- changes/api-only-hookless-firings-fail.md -->
+
+## 0.1.0-beta.97 (2026-12-02)
+
+- A run on an Archil disk reaches its first model request sooner. Its runner used to open the run's folder on the disk three times before the first message (for the run's inputs, for the run's process and for its computer), each time checking the folder over S3 and sweeping its exec spill folder, and swept once more after placing the inputs: about ten S3 round trips one after another. It now opens the folder once per claim, with one check and one sweep, and every part of the claim uses that one handle. The spill a lost earlier claim left is still swept at the next claim's start, and the run's end still sweeps it once. <!-- changes/archil-workspace-open-once.md -->
+
+## 0.1.0-beta.96 (2026-12-02)
+
+- A run on a namespaced gateway model such as `agent-model/fireworks/kimi-k3` now has its model requests priced as they are booked. Before, once the harness resolved the run's pinned model, as claude-agent does, the run's requests were booked at no known price, so its cost read as unknown (`unpriced`) until its charge settled. Its pin is now priced the same way as the ref that chose it, and an id the catalog does not list still has no price. <!-- changes/gateway-pinned-namespaced-price.md -->
+
+## 0.1.0-beta.95 (2026-12-02)
+
+- A built-in `agy` harness runs Antigravity's CLI (1.5.14, pinned) on Gemini models of the server's model gateway, Gemini 4 Neon by default. Its owner installs it with `agentrun harness install agy`. Each agy process gets a Gemini model proxy of its own, which books every request against the run's cap. The proxy offers the model AgentRun's tools alone, never agy's own (with none left, function calling is off), and refuses hosted tools, provider-fetched parts and cached contexts. The recipe refuses agy's own tools, starts it in a fresh folder, turns its update check off and sends its other traffic to a dead proxy. agy is off on a server that serves others until `AGENTRUN_SERVE_HARNESSES` names it. <!-- changes/agy-gemini-gateway.md -->
+  - The kernel's model proxy matches a route whose path holds a colon (Gemini's `models/<model>:generateContent`), and a route may forward to another upstream path (`ProxyRoute.upstreamPath`).
+
+## 0.1.0-beta.92 (2026-12-02)
+
+- Behind serve's model gateway, a model id with a namespace after the gateway's prefix, such as `agent-model/fireworks/kimi-k3`, is now priced from pi-ai's catalog as that vendor's model, the same way the bare `agent-model/kimi-k3` already was. Before, it had no price. A capped run on it was refused with "has no price here, so a run's spend cap cannot be kept on it", and without a cap its cost read as unknown. An id the catalog does not list still has no price. <!-- changes/gateway-namespaced-id-price.md -->
+
+## 0.1.0-beta.89 (2026-12-02)
+
+- An ACP recipe can say `"ownTools": "refused"` and `"work": "fresh"`, and the shipped Antigravity recipe says both. Under `ownTools` every permission request that is not for an AgentRun tool is answered `reject_once` at once. The server's gate is not asked, whatever the run's approvals say, so agy's shell, file edits and subagents never run on the host. A call of the agent's own with effects that it reports completed, or on Linux any process it starts other than the stdio MCP bridge, fails the run with `ACP_OWN_TOOL_RAN` and ends its process group. Under `work` the agent starts in the session's own work folder, emptied at each start, so a `.agents/mcp_config.json` a lent directory holds never starts a server. The session folder must be the server user's own and writable by no one else (`ACP_WORK_NOT_PRIVATE`). A recipe on MCP over http can say `"quirks": { "mcpHttp": "unadvertised" }` for an agent that takes AgentRun's MCP server over http without advertising it; the Antigravity recipe now does, so agy starts no bridge process and every process it starts is its own. <!-- changes/acp-own-tools-refused.md -->
+
+## 0.1.0-beta.87 (2026-12-02)
+
+- A run's learning reads only the runs started by the same caller as that run. Each run now records who it was started for (the server token or console key that started it, the person a backend names in the new `AgentRun-Caller` header, or its trigger), and the compile turn's traces, the runs `compile_after` counts, a promotion check's replay inputs and the disagreements a revise is told are all limited to that caller's runs. Before, every earlier run of the agent fed these prompts, so one person's inputs, tool results and answers could reach a prompt made for another person's run of the same agent. <!-- changes/learn-own-runs.md -->
+  What the agent learned (its corrections and promoted workflows) is still shared by everyone who runs it.
+  Runs started before this release record no caller: they are no run's history, and a run without a caller compiles nothing and starts no check. Each person's learning therefore starts counting toward `compile_after` from their first run on this release.
+
+## 0.1.0-beta.86 (2026-12-02)
+
+- The package no longer ships the 411 declaration files that none of its `exports` reach. Its tarball drops from 1716 to 1305 files, so an install has less to unpack. Every type a consumer can import is still there. The build now fails if a reachable declaration imports a file that has none. <!-- changes/serve-prune-unreachable-types.md -->
+
+## 0.1.0-beta.85 (2026-12-02)
+
+- Behind serve's model gateway (`AGENT_MODEL_BASE_URL`), `claude-agent` runs any model the run names as the gateway's, `agent-model/<id>`, not only a Claude one: a GPT or Gemini model, or a namespaced one such as `agent-model/fireworks/kimi-k3`, is sent to the gateway's `/v1/messages` as the gateway's own string, and the gateway translates it. Its tool calls go through unchanged. Its default is still the gateway's Claude model, and outside a gateway it still runs Anthropic's models only, with the same refusal. <!-- changes/claude-agent-gateway-any-model.md -->
+
+## 0.1.0-beta.84 (2026-12-02)
+
+- An apply of a package whose computer is a sandbox shell, but none of whose tools runs in one, now warns under `computer`. Before, a package listing `computer: [shell]` with `tools: [web_search, web_fetch]` applied with no warning, and every run then started a sandbox the agent could not use. The warning names the package's tools and says how to fix it: add `bash` to `tools`, or set `computer` to `[none]`. A package naming no tools gets the shell's own and is not warned, nor is one on Archil's serverless exec, which starts nothing until a command asks. <!-- changes/warn-idle-shell.md -->
+
 ## 0.1.0-beta.83 (2026-12-02)
 
 - `AGENT_MODEL_PI` names pi's own default model, the way `AGENT_MODEL_CODEX` names codex's: a pi agent that names no model runs on it, priced by `AGENT_MODEL_PI_PRICE`, and capabilities list it as pi's `default_model`. claude-agent keeps `AGENT_MODEL` and codex keeps `AGENT_MODEL_CODEX`. Behind a gateway claude-agent runs any id, so setting `AGENT_MODEL` to a pi model would move claude-agent with it; set `AGENT_MODEL_PI` instead. Unset, pi runs on `AGENT_MODEL` as before. `agentrun service install --env` takes both names, and a separate runner is handed them with the server's other model settings. <!-- changes/serve-pi-own-default-model.md -->
