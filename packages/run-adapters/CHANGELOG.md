@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.83 (2026-12-02)
+
+- The model proxy's peer check no longer refuses the session's own process when a scan lands while a child it just started still holds a copy of its connection, between fork and exec. While every holder that is no pin is a pin's own child that has not exec'd yet (it runs the pin's own program, the same executable and command line), the check looks again, a little later each time, for about a second; a child that still holds the socket then (a fork that keeps it) is refused as before, and any other holder, a child that has exec'd included, is refused at once. A refusal's `model_proxy.peer` line says how many times it looked again (`rescans`). <!-- changes/peer-check-fork-window.md -->
+
 ## 0.1.0-beta.81 (2026-12-01)
 
 - A run's model requests now name whose money they drew. Behind a model gateway, the deployment the gateway's response says served a request (LiteLLM's `x-litellm-model-api-base`) decides it: `*.openai.azure.com` and `*.services.ai.azure.com` are `azure`, `api.openai.com` is `openai`, `api.anthropic.com` is `anthropic`. The `tokens` lines of `GET /runs/{id}/usage` carry it as `charged_by`, a line per charger, so the same model served by Azure and by OpenAI is two lines. A response that names no deployment is charged to the model's primary provider (an `agent-model/<vendor>/<id>` id's vendor, else the vendor its id is named by) and its line says so with `charged_by_fallback: true`. A model on a provider's own key is that provider's; a ChatGPT plan's, a Claude login's, a local or faux model names none. A run's allowance may now name `azure`. <!-- changes/model-charged-by.md -->

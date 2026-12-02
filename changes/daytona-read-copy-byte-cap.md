@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-computer
-kind: fix
----
-A file read past one chunk from a Daytona computer (connect `exec`) is now held to the size the daemon reported at the first chunk, both in the machine and in the reading process. The copy made as the daemon's user takes at most that size and one byte (`head -c`, where it took the whole file with `cat`), and the toolbox download is cut off as it streams once it passes that size, where it was read whole and checked after. A file that grows while it is read therefore costs at most one byte more than its first size, and the read falls back to the daemon, chunk by chunk, as it already did for a copy of another size. A pull's tar download is held to the room its copy was given the same way. `MachineHost.download` is now passed the cap as a fourth argument, `maxBytes`: a host of your own that has `download` should stop reading past it and throw a `limit` HostError (one that ignores it still works, unbounded as before). Daytona's download is held to 256 MiB when called with none. Reads within the size, and every other computer kind, are unchanged.
