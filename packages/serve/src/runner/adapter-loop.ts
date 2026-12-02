@@ -95,6 +95,7 @@ import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type Wra
 import { LEARNED_CARD_FIELDS, LEARNED_CLIP, LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort } from "../print.js";
+import { type StepMarks, stepMarks, stepNow } from "../step-marks.js";
 import { type FeedbackData, feedbackOf, jobEndOpen, pendingFeedbackOf } from "./feedback-round.js";
 import { handbackText, servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import { unsentWhile } from "./unsent-models.js";
@@ -542,6 +543,8 @@ export interface AdapterLoopOptions {
    *  set. A run in its own process is given its channel's (tracer.ts postedTracing), its runner exporting; a test gives
    *  its own, over an in-memory exporter. */
   readonly tracing?: Promise<GenAiTracing | undefined>;
+  /** The run's log, for its loop's step marks (step-marks.ts); none says none. In a run's own process, its runner's. */
+  readonly log?: (line: string) => void;
 }
 
 /** The most of a harness's own turn error a failed run's summary keeps. */
@@ -1158,6 +1161,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const unsettledCalls = new Set<() => Promise<boolean>>();
   /** This claim's spec, once known: a raise is checked by its cap's rule, and the end's patch is read from it. */
   let specNow: AdapterRunSpec | undefined;
+  /** This claim's step marks (step-marks.ts) on the run's log, once its claim is known: its spec, its first input, and
+   *  its session's first model request, first token and first answer, each said once (`marked`). */
+  let loopMarks: StepMarks = () => {};
+  const marked = new Set<string>();
+  const markOnce = (step: string, startedAt: number): void => {
+    if (marked.has(step)) return;
+    marked.add(step);
+    loopMarks(step, startedAt);
+  };
+  /** When the session's first model request left (stepNow()), its token's and answer's marks measured from it. */
+  let firstRequestAt: number | undefined;
   /** Whether this claim's tool host was let go (its beforeRelease run), once. */
   let hostReleased = false;
   /** While the tool hosts' release runs: sets its cut again by its bound and LoopDeps.releaseBy as they read now (a
@@ -2162,8 +2176,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
         let spec: AdapterRunSpec;
+        loopMarks = stepMarks(claim.runId, options.log);
+        const specAt = stepNow();
         try {
           spec = await specOf(claim, runOf);
+          // The whole spec (its child.* marks inside it).
+          markOnce("loop.spec", specAt);
         } catch (error) {
           // A paid step that waited on the spec (paidOf) fails with it: nothing was booked.
           specFailed(error);
@@ -2631,6 +2649,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A request that billed more input than the bound its hold was priced on (the booking's holdShort): one warn
             // line, ids and figures only (print.ts warnHoldShort). Its booking, the hold and the cap are as they were.
             warnHoldShort(claim.runId, spec.adapter.id, event);
+            // The session's own first request (a point, as its booking lets it leave) and its first answer, measured from it.
+            if (event.host === undefined && !notOwn.has(event.turn)) {
+              if (event.type === "request_start" && firstRequestAt === undefined) {
+                firstRequestAt = stepNow();
+                markOnce("loop.model.request", firstRequestAt);
+              }
+              if (event.type === "request_end" && firstRequestAt !== undefined && event.ended?.end === "answered") markOnce("loop.model.response", firstRequestAt);
+            }
             if (event.type === "request_start") {
               // A new request means the model's last message is over: what it said so far is on the record before the request,
               // so an answer shows while the turn goes on (a CLI that answers, then makes another request).
@@ -2964,6 +2990,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
           },
           ...(port.responded ? { responded: port.responded.bind(port) } : {}),
+          // The session's first streamed output (a step mark, measured from its first request), never a side call's.
+          began: (ticket) => {
+            if (firstRequestAt === undefined || (ticket && notOwn.has(ticket.turn))) return;
+            markOnce("loop.model.first_token", firstRequestAt);
+          },
           ...(port.note ? { note: port.note.bind(port) } : {}),
           ...(port.noteReturned ? { noteReturned: port.noteReturned.bind(port) } : {}),
           ...(port.cutRequest ? { cutRequest: port.cutRequest.bind(port) } : {}),
@@ -3517,8 +3548,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // or there is none.
         } else if (session!.state === "new") {
           // A trigger's first input is its origin's (the launch's), never written as the person's.
+          const inputAt = stepNow();
           if (spec.inputOrigin) await record?.input(spec.input, spec.inputOrigin);
           else await record?.person(spec.input);
+          // The run's first message written, before its session is handed it (its first request leaves inside the send).
+          markOnce("loop.user_message", inputAt);
           await session!.send(spec.input, spec.inputOrigin ? { origin: spec.inputOrigin } : undefined);
         }
         else if (session!.state === "open_turn") await session!.recover();

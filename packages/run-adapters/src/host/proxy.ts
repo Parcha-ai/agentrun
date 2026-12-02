@@ -635,6 +635,10 @@ export interface ModelProxyHooks {
   /** When a paid request's response headers arrive, before its body: the ids they give it (`providerIdsOf`), so a
    *  request a crash cuts off after this point is known to have reached the provider, under those ids. */
   responded?(ids: Record<string, string>, ticket?: unknown): Promise<void>;
+  /** Once per paid request of the harness's own (never the host's side request), as its successful stream first shows
+   *  the model's output (outputBeganIn), before the client has that piece: a timing mark, never awaited; a throw is
+   *  dropped. */
+  began?(ticket?: unknown): void;
   /** A note the host has for the session's next main-model request (the spend cap's wrap-up), taken by this call: the
    *  proxy asks only for a paid request on the session's model whose policy can place one (`addNote`), with that request
    *  as its client sent it (NoteRequest: its input bound and output asks, measured before the note is placed). */
@@ -1925,6 +1929,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let answered: { ok: boolean } | undefined;
     /** That the provider's answer began, with its status: what a client that left before the end had of it. */
     let began: { ok: boolean; status: number } | undefined;
+    /** Whether the host's `began` is still to be told of this request's first output (a paid stream of the harness's). */
+    let outputUntold = hooks.began !== undefined;
     /** The code of the provider's fetch failing before any response (rejectionCode): a connect-phase one never left. */
     let failedCode: string | undefined;
     let watchEnd: (() => void) | undefined;
@@ -2158,6 +2164,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           holdStall();
           // What the watcher reads of a piece, it reads before the client has the piece.
           const text = decoder.decode(chunk, { stream: true });
+          // The model's first output, told once (a timing mark): read of a paid stream of the harness's only.
+          if (outputUntold && eventStream && !route.free && host === undefined && outputBeganIn(text)) {
+            outputUntold = false;
+            try {
+              hooks.began?.(ticket);
+            } catch {}
+          }
           if (watcher) {
             try {
               watcher.chunk(text);

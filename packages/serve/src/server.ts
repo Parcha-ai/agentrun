@@ -105,6 +105,7 @@ import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
+import { stepMarks, stepNow } from "./step-marks.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { keepPresence, type Presence, refusedEnd, runnersRefused } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
@@ -5214,7 +5215,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // over StartDeps): the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this
     // host resolves, whether the revision can run here — then an INSERT of a queued run and its launch in one transaction,
     // which a runner reads at its claim. No process, no door, no setup file.
-    return startRun(store, startDepsFor(body), entry, body, options);
+    const at = stepNow();
+    const row = await startRun(store, startDepsFor(body), entry, body, options);
+    // Its first step marks (step-marks.ts): the start's checks and INSERT, and the moment it is queued for a runner.
+    if (row.state === "queued") {
+      const mark = stepMarks(row.id, log);
+      mark("run.create", at);
+      mark("run.queued", stepNow());
+    }
+    return row;
   }
 
   /** The start's deps for a create body: one that names its run's id (RunCreate `run_id`, checked by runBodyIssues) makes
