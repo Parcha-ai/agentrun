@@ -13,7 +13,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
-import { AgentDoc, AssistantEntry, type Conversation, type Cursor, defineExtension, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
+import { AgentDoc, AssistantEntry, type Conversation, type Cursor, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude";
 import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
 import { conversationLabel, LOCAL_MODEL_STALL_MS, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, startModelProxy } from "@parcha/agentrun-kernel/host";
@@ -71,6 +71,10 @@ export type PiSessionIO = SessionIO & {
   /** A nested call's end (a script's or tools_call's, its id `<callId>/<key>`), once pi has its outcome, run now or read
    *  from its record: the host keeps it beside the call's start, which its gate wrote, so the call's rows show its result. */
   nestedEnded?: (callId: string, status: CallStatus, output: string) => Promise<void>;
+  /** The runner's trace captures content (otel/content.ts): the session reports what pi keeps in its own record and
+   *  never says as an event otherwise, the turn's answer (a `text` per message of it, then its `text_end`, read from pi's
+   *  record before the turn's end) and a pi-native tool's result text (on its `tool_end`). Unset, neither is read. */
+  content?: true;
 };
 
 /** `extension` with each of its tools run inside recordingCalls, its calls kept by `keep` under the call's id. A call pi
@@ -89,23 +93,43 @@ function recordingExtension(extension: Extension, keep: NonNullable<PiSessionIO[
 }
 
 /** A pi-native tool (options.tools, an extension's: ask_person, subagent, the browser's) whose calls the session reports
- *  as piTool reports a host tool's: its start before it runs, its end (an error when it says so or throws) after, with no
- *  result text. A host tool is never one of these (piTool reports its own), so no call is reported twice. */
+ *  as piTool reports a host tool's: its start before it runs, its end (an error when it says so or throws) after, with
+ *  its result's text only where the runner captures content (io.content). A host tool is never one of these (piTool
+ *  reports its own), so no call is reported twice. */
 function announcing<T extends ToolRegistration>(tool: T, io: PiSessionIO): T {
   return {
     ...tool,
     execute: async (args: never, api: { readonly callId: string }, context: never) => {
       io.onEvent({ type: "tool_start", callId: api.callId, name: tool.name, args });
       let failed = true;
+      let result: string | undefined;
       try {
-        const result = await tool.execute(args, api as never, context);
-        failed = Boolean((result as { isError?: boolean } | undefined)?.isError);
-        return result;
+        const answer = await tool.execute(args, api as never, context);
+        failed = Boolean((answer as { isError?: boolean } | undefined)?.isError);
+        if (io.content) result = textOf((answer as { output?: unknown } | undefined)?.output);
+        return answer;
       } finally {
-        io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: failed });
+        io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: failed, ...(result === undefined ? {} : { result }) });
       }
     },
   } as T;
+}
+
+/** The text parts of `content` (a tool result's output, a model message's content), joined; a string as it is. */
+function textOf(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((part) => ((part as { type?: unknown } | null)?.type === "text" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : "")).join("");
+}
+
+/** The model's text in `entry` (a turn's answer, as pi keeps it): each assistant message's text, those with none left
+ *  out. */
+function answerMessages(entry: { readonly model?: readonly unknown[] } | undefined): string[] {
+  return (entry?.model ?? []).flatMap((message) => {
+    const { role, content } = (message ?? {}) as { role?: unknown; content?: unknown };
+    const text = role === "assistant" ? textOf(content) : "";
+    return text ? [text] : [];
+  });
 }
 
 /** `extension` with each of its tools announcing (announcing). */
@@ -567,15 +591,32 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   if (later) input = await run.harness.submission(later.id, context);
   let state: AdapterSession["state"] = existing === undefined ? "new" : later ? "open_turn" : existing.status === "done" ? "idle" : "open_turn";
   let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
+  /** The turn's answer (its entry, `answer`), as pi kept it: a `text` and `text_end` per message of the model's in it. */
+  const answerSaid = async (answer: EntryId): Promise<void> => {
+    try {
+      const entry = await run.harness.commit((tx) => tx.entry(answer), context);
+      for (const text of answerMessages(entry)) {
+        io.onEvent({ type: "text", delta: text });
+        io.onEvent({ type: "text_end" });
+      }
+    } catch {
+      // A trace's read is never the turn's failure.
+    }
+  };
   const watch = (submission: Submission) => {
     // Its wait never holds the claim's signal (durableWait): an abort while it registers (a close, a lost claim, as a
     // resumed loop opens) ends the turn interrupted here, never as a rejection nothing handles, which ends the process.
     running = durableWait((at) => submission.wait(at), context).then(
       (record) => {
-        state = "idle";
-        const status: TurnStatus = record.status === "done" ? "completed" : "failed";
-        io.onEvent({ type: "turn_end", status });
-        return { status };
+        const ended = () => {
+          state = "idle";
+          const status: TurnStatus = record.status === "done" ? "completed" : "failed";
+          io.onEvent({ type: "turn_end", status });
+          return { status };
+        };
+        // Where the runner captures content, the answer pi kept is said first, inside the turn; a read that fails says
+        // nothing and never fails the turn. Unset, the turn ends as it always did.
+        return io.content && record.status === "done" && record.answer !== undefined ? answerSaid(record.answer).then(ended) : ended();
       },
       (error: Error) => {
         io.onEvent({ type: "turn_end", status: "interrupted" });
