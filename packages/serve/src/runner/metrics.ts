@@ -278,12 +278,14 @@ export function cliModelWorked(entries: readonly EntryLike[]): boolean {
   // A run its learned workflow served first and answered (runner/workflow-first.ts, the loop's WORKFLOW_FIRST entry) keeps
   // the step's call and the workflow's answer, as the model's message written with that entry (pi's too: adapter-loop.ts
   // serveFirst): neither took a model request of the run's agent. Only that one message is passed over: a model message
-  // after it (a follow-up's answer, its look-back's) is the model at work, so with nothing booked its cost is unknown.
+  // after it (a follow-up's answer, its look-back's) is the model at work, so with nothing booked its cost is unknown. The
+  // calls the served workflow made (`<step's call>/<key>`, adapter-loop.ts servedNested) are its own, as the step is.
   const roleOf = (e: EntryLike) => (e.data as { role?: unknown } | undefined)?.role;
+  const served = (callId: unknown) => callId === WORKFLOW_FIRST_CALL || (typeof callId === "string" && callId.startsWith(`${WORKFLOW_FIRST_CALL}/`));
   const servedAt = entries.findLastIndex((e) => e.kind === WORKFLOW_FIRST && (e.data as { outcome?: unknown } | undefined)?.outcome === "answered");
   const servedAnswer = servedAt < 0 ? -1 : entries.slice(0, servedAt).findLastIndex((e) => e.kind === KINDS.message && roleOf(e) === "model");
   return entries.some((e, i) => {
-    if (e.kind === KINDS.callStart) return (e.data as { callId?: unknown } | undefined)?.callId !== WORKFLOW_FIRST_CALL;
+    if (e.kind === KINDS.callStart) return !served((e.data as { callId?: unknown } | undefined)?.callId);
     if (e.kind === KINDS.message) return roleOf(e) === "model" && i !== servedAnswer;
     return e.kind === KINDS.endOfRunTurn && roleOf(e) === "model";
   });

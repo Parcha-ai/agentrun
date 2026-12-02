@@ -220,6 +220,14 @@ const HEALTH = {
     runner_refused: { type: "string", description: "With `checks.runner`: why no runner here can take a run, in the runners' own words and their fix.", "x-agentrun-serve": "runners/1" },
   },
 };
+/** GET /live's answer (liveness.ts Live; listen-first.ts while the server is warming). */
+const LIVE = {
+  type: "object", additionalProperties: false, required: ["status", "checks"],
+  properties: {
+    status: { enum: ["ok", "failing"], description: "`failing` (503): the event loop was held past its bound within the last 5 s." },
+    checks: { type: "object", additionalProperties: false, required: ["event_loop"], properties: { event_loop: { enum: ["ok", "stalled"] } } },
+  },
+};
 
 const COUNT = { type: "integer", minimum: 0 };
 /** A sandbox's needs, as computer-needs.ts holds them (needsIssues): one schema for the agent's computer and a template's manifest. */
@@ -2286,7 +2294,7 @@ const LEARNING_EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [AGENT_ID],
       responses: { "200": json(closed({
         agent: { type: "string" },
-        completed_runs: { ...COUNT, description: "The agent's completed runs of its own (never one a learned workflow answered alone, a replay, an imported or an archived run) toward its first compile, at most its definition's `learning.compile_after`." },
+        completed_runs: { ...COUNT, description: "The agent's completed runs of its own (never one a learned workflow answered alone, a replay, an imported or an archived run) toward its first compile, at most its definition's `learning.compile_after`: those started by the caller reading it (its server token, console key or `AgentRun-Caller` person), as a run compiles on its own caller's runs alone." },
         compiles: { type: "array", items: closed({
           run_id: { type: "string", description: "The run whose end compiled it." },
           round: { type: "integer", minimum: 1, description: "The run's round that compiled it: 1 its first end, more for an end after a follow-up opened it again." },
@@ -2606,6 +2614,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       operationId: "getOpenapi", tags: ["capabilities"], summary: "This document", security: [{}],
       description: "Readable without a credential, as capabilities are.",
       responses: { "200": json({ type: "object" }, "The OpenAPI document: the contract, with this server's marks."), ...errors(429, 500) },
+    },
+  },
+  "/live": {
+    get: {
+      operationId: "getLive", tags: ["capabilities"], summary: "Whether this server's process is up and its event loop turns", security: [{}],
+      description: "Readable without a credential: the liveness check. Answered from memory alone, reading no store, file or network, so a server whose store connections are all in use, or whose store does not answer, still answers 200. 503 with `checks.event_loop` `stalled` while the event loop was held for `AGENTRUN_LIVE_STALL_MS` (2000 by default) or more within the last 5 s. 200 while the server is still starting. Point a platform's liveness check here and its readiness check at GET /health.",
+      responses: {
+        "200": json(LIVE, "Up: the event loop turns."),
+        "503": json(LIVE, "The event loop was held past its bound within the last 5 s."),
+        ...errors(429, 500),
+      },
+      "x-agentrun-serve": "live/1",
     },
   },
   "/health": {

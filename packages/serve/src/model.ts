@@ -931,8 +931,14 @@ export function catalogThinking(catalog: ReadonlyMap<string, readonly Listed[]>,
 /** A gateway model's price in `catalog` (catalogPrices'), by its id as the host or the revision names it: a ref that names
  *  its provider (`named`), priced as that provider's entry, whether the id went whole or bare; a host model set whole
  *  (`vendor/model`) the catalog does not list as it is, priced as its model, the vendor named; else the id as it is. Each
- *  read by catalogEntries, so a version's separators written the other way find the catalog's real id. */
+ *  read by catalogEntries, so a version's separators written the other way find the catalog's real id. A ref on the
+ *  gateway's route prefix (`agent-model/<id>`, MODEL_PROVIDER) names no vendor: its id is priced as one that names none,
+ *  so a gateway id with a namespace (`agent-model/fireworks/kimi-k3`) is priced as that vendor's model, as a bare one is.
+ *  So is such an id with no `named`, as a run's pin carries it (pinnedChoice, where no ref chooses it back): the prefix is
+ *  the gateway's route, never a vendor the catalog lists. */
 export function catalogPrice(catalog: ReadonlyMap<string, readonly Listed[]>, id: string, named: string | undefined): ModelCost | undefined {
+  const routed = id.startsWith(`${MODEL_PROVIDER}/`);
+  if (named === MODEL_PROVIDER || (named === undefined && routed)) return catalogPrice(catalog, routed ? id.slice(MODEL_PROVIDER.length + 1) : id, undefined);
   if (named !== undefined) return catalogEntries(catalog, id.startsWith(`${named}/`) ? id.slice(named.length + 1) : id, named);
   const slash = id.indexOf("/");
   if (catalog.has(id) || slash < 1) return catalogEntries(catalog, id, undefined);
