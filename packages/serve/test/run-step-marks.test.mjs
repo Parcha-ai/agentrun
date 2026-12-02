@@ -164,18 +164,12 @@ const ORDER = [
   "child.skills",
   "child.learning",
   "child.mcp",
-  "computer.image",
+  // The sandbox starts at the run's first call of it (lazy start): its claim releases older claims' and launches
+  // nothing...
   "computer.release_older",
-  "computer.meter",
-  "computer.vendor.create",
-  "computer.create",
-  "computer.interval",
-  "computer.connect",
   "computer.launch",
   "computer.claim",
   "child.computer",
-  "computer.attach",
-  "computer.scratch",
   "child.tools",
   "child.secrets",
   "child.route",
@@ -185,6 +179,16 @@ const ORDER = [
   "loop.model.request",
   "loop.model.first_token",
   "loop.model.response",
+  // ...and the model's bash call makes it: its image, the vendor's create, the connect, the folder attached and its
+  // scratch folder made.
+  "computer.image",
+  "computer.meter",
+  "computer.vendor.create",
+  "computer.create",
+  "computer.interval",
+  "computer.connect",
+  "computer.attach",
+  "computer.scratch",
 ];
 
 test("the server's create says the run's create and its queue, each line its run's", { timeout: 60_000 }, async (t) => {
@@ -218,6 +222,7 @@ test("a run on a sandbox in a process of its own: one bash call, and every step 
   t.diagnostic(tableOf(timeline));
   for (const step of ["claim.secrets", "child.secrets"]) assert.match(steps.find((line) => line.includes(`step=${step} `)), / count=\d+/, `${step} says its count`);
   for (const step of ["computer.create", "computer.vendor.create"]) assert.match(steps.find((line) => line.includes(`step=${step} `)), / vendor=docker(\s|$)/, `${step} names its vendor`);
+  assert.match(steps.find((line) => line.includes("step=computer.launch ")), / vendor=docker lazy=1$/, "the claim's launch makes nothing: it says so");
   for (const step of ["loop.model.request", "runner.claim.reads"]) assert.ok(marks.find((mark) => mark.step === step), step);
   assert.equal(marks.find((mark) => mark.step === "loop.model.request").ms, 0, "a request's leaving is a point");
   // Only run ids, step names, vendor labels, counts and ms: never the key, the prompt or the command.
@@ -226,7 +231,7 @@ test("a run on a sandbox in a process of its own: one bash call, and every step 
     assert.ok(!line.includes("fake-test-key"), `a line carries a key: ${line}`);
   }
   for (const line of steps) for (const word of [PROMPT, COMMAND, "Work.", gw.url]) assert.ok(!line.includes(word), `a step line carries ${word}: ${line}`);
-  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1)$/, `a step's fields are labels and counts: ${name}=${value}`);
+  for (const mark of marks) for (const [name, value] of Object.entries(mark.fields)) assert.match(`${name}=${value}`, /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1)$/, `a step's fields are labels and counts: ${name}=${value}`);
 });
 
 const FIXTURE = [
