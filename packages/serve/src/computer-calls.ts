@@ -13,8 +13,39 @@
 // claim) records each call made inside one. The scope is the process's that runs the loop: a run in a process of its own
 // records its calls there (run-child-deps.ts computerHere), since the runner's client sees each arrive over the channel.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ComputerClient } from "@parcha/agentrun-computer";
+import type { ComputerClient, ComputerError, Result } from "@parcha/agentrun-computer";
 import { stepOf, type ComputerCallRow, type ComputerStepRow } from "./timeline/computer.js";
+
+/** `client` held by network none's tripwire (CreatedComputer.tripwire: the provider proved network none from inside
+ *  before create answered, and tries the outside addresses beside the run's first calls). Each call goes out at once and
+ *  its answer is held until the tripwire settles: once it passed, each answers as the computer gave it; once it failed,
+ *  each answers refused in its words, never gone or deleted, so the claim never makes the sandbox again in its place
+ *  (lostAware), and `stop` is told those words once, whether or not a call was made: the run's end. A tripwire that
+ *  throws is a failure, never a pass. `settled`: undefined once it passed, else its failure, which a release awaits, so
+ *  the computer is let go after its tripwire ends, never under it. */
+export function tripwireHeld(client: ComputerClient, tripwire: Promise<Result<void>>, stop: (words: string) => Promise<void>): { readonly client: ComputerClient; readonly settled: Promise<ComputerError | undefined> } {
+  const settled = tripwire
+    .then(
+      (read): ComputerError | undefined => (read.ok ? undefined : { code: "refused", message: read.error.message }),
+      (error: unknown): ComputerError => ({ code: "refused", message: `network none's tripwire did not settle in a result: ${error instanceof Error ? error.message : String(error)}` }),
+    )
+    .then(async (failed) => {
+      if (failed) await stop(failed.message).catch(() => undefined);
+      return failed;
+    });
+  // Bound: a provider's DaemonClient reads its own fields through `this`.
+  const send = client.call.bind(client) as (method: string, params: unknown, options?: { signal?: AbortSignal }) => Promise<unknown>;
+  return {
+    client: {
+      call: (async (method: string, params: unknown, options?: { signal?: AbortSignal }) => {
+        const [answer, failed] = await Promise.all([send(method, params, options), settled]);
+        return failed ? { ok: false, error: failed } : answer;
+      }) as ComputerClient["call"],
+      close: () => client.close(),
+    },
+    settled,
+  };
+}
 
 /** The element a step acted on, as the run's ui.observe answers named it: its role, and its name when it has one. */
 export type ComputerTarget = NonNullable<ComputerStepRow["on"]>;

@@ -69,7 +69,7 @@ import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
 import { type AgentComputerHold, agentComputerOf, forgetAgentComputer, holdAgentComputer, keepAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
-import { claimCutClient } from "../computer-calls.js";
+import { claimCutClient, tripwireHeld } from "../computer-calls.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
@@ -648,10 +648,18 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
  *  own, its connection's `close` (a park keeps the machine), and its release, which deletes it. */
 type ProviderComputer = LaunchedComputer & { readonly client: ComputerClient; readBack(options?: { readonly signal?: AbortSignal }): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; close(): Promise<void> };
 
+/** Network none's tripwire on a computer its provider just made (CreatedComputer.tripwire), and the run's stop it ends the
+ *  run by when it fails (ComputerForClaimDeps.stopRun, else the tool call's: stopRun). */
+type Tripwire = { readonly tripwire?: Promise<Result<void>>; readonly stop: (words: string) => Promise<void> };
+
 /** The run's computer `ref` of `provider`, connected (`connection`), as the claim holds it (ProviderComputer). `ended`:
- *  told once its delete answered ok (its interval's end, computer-intervals.ts). */
-function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>): ProviderComputer {
-  const { client, hello } = connection;
+ *  told once its delete answered ok (its interval's end, computer-intervals.ts). `wire`: its create's tripwire, which
+ *  holds each answer until it settles and ends the run when it fails (computer-calls.ts tripwireHeld); its release waits
+ *  for it. */
+function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>, wire?: Tripwire): ProviderComputer {
+  const { hello } = connection;
+  const held = wire?.tripwire === undefined ? undefined : tripwireHeld(connection.client, wire.tripwire, wire.stop);
+  const client = held?.client ?? connection.client;
   const watch = watchOf(provider, ref);
   const close = async () => {
     await connection.close().catch(() => undefined);
@@ -673,6 +681,8 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
     ...(watch ? { watch } : {}),
     close,
     async release() {
+      // Let go once its tripwire ended: a delete under its probe would fail it, and end the run in its words.
+      await held?.settled;
       await close();
       const released = await provider.release(ref, "delete");
       if (!released.ok) throw failed(released.error);
@@ -694,6 +704,7 @@ async function providerLaunch(
   signal: AbortSignal | undefined,
   interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true },
   log: (line: string) => void,
+  stop: (words: string) => Promise<void>,
 ): Promise<ProviderComputer & { releasedOlder: boolean }> {
   const { writes, entry, keptGone } = interval;
   const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, ...(keptGone ? { keptGone } : {}) })).length > 0;
@@ -717,7 +728,7 @@ async function providerLaunch(
     if (released?.ok) await ended();
     throw failed(connected.error);
   }
-  return { ...providerComputer(provider, ref, connected.value, ended), releasedOlder };
+  return { ...providerComputer(provider, ref, connected.value, ended, { ...(created.value.tripwire ? { tripwire: created.value.tripwire } : {}), stop }), releasedOlder };
 }
 
 /** The words a hosted provider's connection answers every call in once its vendor deleted the machine (the computer
@@ -1356,7 +1367,7 @@ export async function computerForClaim(
         if (released?.ok) await ended();
         throw failed(connected.error);
       }
-      const again = providerComputer(provider, ref, connected.value, ended);
+      const again = providerComputer(provider, ref, connected.value, ended, { ...(created.value.tripwire ? { tripwire: created.value.tripwire } : {}), stop: (words) => (deps.stopRun ?? stopRun)(words) });
       if (mount) {
         try {
           if (store && stored) folderHeld.folder = await holdSynced(store, own(again), stored, deps.signal);
@@ -1426,7 +1437,7 @@ export async function computerForClaim(
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, gpu)), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            fresh = await providerLaunch(provider, launch, spec, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog);
+            fresh = await providerLaunch(provider, launch, spec, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words));
           } catch (error) {
             throw await lazy.failure(error);
           }
@@ -1694,7 +1705,7 @@ export async function computerForClaim(
         // janitor's pass is left to wait for, and the run's end removes the row (forgetEnded).
         const ended = givenBack;
         const keptGone = !pairedRow && ended && store.settings ? { id: ended.id, gone: async () => void (await finishedKept(store.settings!, launch.runId, ended)) } : undefined;
-        const fresh = await saying(providerLaunch(provider, launch, spec, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog));
+        const fresh = await saying(providerLaunch(provider, launch, spec, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(meter ? { meter } : {}), ...(keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words)));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above).
         const { releasedOlder } = fresh;

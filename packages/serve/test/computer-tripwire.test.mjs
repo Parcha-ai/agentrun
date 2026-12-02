@@ -1,0 +1,70 @@
+// Network none's tripwire as the claim holds a computer (computer-calls.ts tripwireHeld): a provider that proved network
+// none from inside before create answered tries the outside addresses beside the run's first calls
+// (CreatedComputer.tripwire). Every call goes out at once and its answer is held until the tripwire settles; once it
+// failed, every call answers refused in its words and the run is stopped in them, once, whether or not a call was made.
+import assert from "node:assert/strict";
+import test from "node:test";
+
+const { tripwireHeld } = await import("../dist/computer-calls.js");
+
+/** A deferred: a promise and the hand that settles it. */
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((yes) => (resolve = yes));
+  return { promise, resolve };
+};
+/** A computer's client that answers each call with its method, and records what reached it. */
+const echoing = () => {
+  const sent = [];
+  return { sent, client: { call: async (method, params) => (sent.push([method, params]), { ok: true, value: { method } }), close() {} } };
+};
+const pending = async (promise) => {
+  let done = false;
+  void promise.then(() => (done = true));
+  await new Promise((resolve) => setImmediate(resolve));
+  return !done;
+};
+const WORDS = "fakehost: the computer c1 was deleted: network: declared none, read back an answer from 1.1.1.1:443";
+
+test("a call goes out at once and its answer is held until the tripwire passes, then answered as the computer gave it", async () => {
+  const wire = deferred();
+  const stops = [];
+  const { sent, client } = echoing();
+  const held = tripwireHeld(client, wire.promise, async (words) => void stops.push(words));
+  const answer = held.client.call("files.read", { path: "/work/a" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(sent, [["files.read", { path: "/work/a" }]], "the call reached the computer before the tripwire settled");
+  assert.equal(await pending(answer), true, "its answer waits for the tripwire");
+  wire.resolve({ ok: true, value: undefined });
+  assert.deepEqual(await answer, { ok: true, value: { method: "files.read" } });
+  assert.equal(await held.settled, undefined);
+  assert.deepEqual(await held.client.call("exec.run", { argv: ["true"] }), { ok: true, value: { method: "exec.run" } }, "after it passed, calls answer at once");
+  assert.deepEqual(stops, []);
+});
+
+test("a tripwire that fails: every call, the one held and each after, answers refused in its words, and the run is stopped in them once", async () => {
+  const wire = deferred();
+  const stops = [];
+  const { client } = echoing();
+  const held = tripwireHeld(client, wire.promise, async (words) => void stops.push(words));
+  const answer = held.client.call("files.read", { path: "/work/a" });
+  wire.resolve({ ok: false, error: { code: "refused", message: WORDS } });
+  assert.deepEqual(await answer, { ok: false, error: { code: "refused", message: WORDS } });
+  assert.deepEqual(await held.client.call("exec.run", { argv: ["true"] }), { ok: false, error: { code: "refused", message: WORDS } });
+  assert.deepEqual(await held.settled, { code: "refused", message: WORDS });
+  assert.deepEqual(stops, [WORDS], "stopped once");
+});
+
+test("the run is stopped on a failed tripwire with no call made; a tripwire that throws is a failure in words, never a pass; a stop that throws holds nothing", async () => {
+  const stops = [];
+  const quiet = tripwireHeld(echoing().client, Promise.resolve({ ok: false, error: { code: "refused", message: WORDS } }), async (words) => void stops.push(words));
+  assert.deepEqual(await quiet.settled, { code: "refused", message: WORDS });
+  assert.deepEqual(stops, [WORDS], "no call needed");
+  const thrown = tripwireHeld(echoing().client, Promise.reject(new Error("the provider's tripwire threw")), async () => {
+    throw new Error("the run's ledger is gone");
+  });
+  const answer = await thrown.client.call("files.read", { path: "/work/a" });
+  assert.equal(answer.ok, false);
+  assert.equal(answer.error.code, "refused");
+  assert.match(answer.error.message, /network none's tripwire did not settle in a result: .*the provider's tripwire threw/);
+});
