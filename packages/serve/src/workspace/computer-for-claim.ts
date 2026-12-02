@@ -685,7 +685,7 @@ async function providerLaunch(
   const created = await provider.create(spec, { requestId: claimRequestId(claim), ...(signal ? { signal } : {}) });
   if (!created.ok) {
     void ahead?.drop();
-    throw createRefusal(created.error, claim.runId, entry, log);
+    throw createRefusal(created.error, claim.runId, entry, log, [], created.error.code === "refused" ? provider.check(spec) : []);
   }
   const ref = { id: created.value.id, name: created.value.name };
   // What it was made with: its provider's figures where it said them, else what was asked. Metered from here.
@@ -988,7 +988,7 @@ async function ownedStart(
     note(`Attached this agent's computer ${ref.name}, kept from its last run.`);
   } else {
     const created = await provider.create(spec, { ...call, requestId: claimRequestId(claim) });
-    if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.tell.log, context.tell.secrets);
+    if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.tell.log, context.tell.secrets, created.error.code === "refused" ? provider.check(spec) : []);
     ref = { id: created.value.id, name: created.value.name };
     made = true;
     note(record
@@ -1224,10 +1224,11 @@ export async function computerForClaim(
       }
       const call = deps.signal ? { signal: deps.signal } : {};
       const ahead = await meter?.before(entry.id, figuresOf(spec));
-      const created = await provider.create({ ...spec, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call });
+      const asked = { ...spec, ...(mount ? { mount } : {}) };
+      const created = await provider.create(asked, { requestId: lostRequestId(launch, times), ...call });
       if (!created.ok) {
         void ahead?.drop();
-        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
+        throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys), created.error.code === "refused" ? provider.check(asked) : []);
       }
       const ref = { id: created.value.id, name: created.value.name };
       const figures = figuresOf(spec, created.value.resources);

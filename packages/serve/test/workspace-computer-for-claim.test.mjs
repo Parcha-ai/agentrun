@@ -107,13 +107,13 @@ function views(refusal) {
   return { open, opened, closed, holds, gones };
 }
 
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, createRefused } = {}) {
   const root = scratch();
   const store = memoryStore();
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
   const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
-  const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}) })]));
+  const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}), ...(createRefused ? { check: () => createRefused.checked, create: async (asked) => (record.created.push(asked), { ok: false, error: createRefused.error }) } : {}) })]));
   record.revoked = 0;
   const revokeMount = async () => void (record.revoked += 1);
   const workspace = localWorkspace(root);
@@ -553,6 +553,25 @@ async function refusal(setting, options) {
   assert.deepEqual(record.created, [], "nothing made");
   return error.message;
 }
+
+test("a create its provider refused for what its check() refuses of the same spec is said in serve's own words, as a choice to change, never as a machine to try again; a refusal check() does not make keeps the provider's class", async () => {
+  // A computer this run's spec can't be (an Archil mount under network none where nothing holds the machine to Archil
+  // alone): starting again gives the same answer, so "try again, and a new one starts" would send the person in a loop.
+  const checked = [{ field: "mount", message: "an Archil mount reaches Archil over the machine's own network, so under network none the machine would still reach the internet" }];
+  const refusedFor = async (checks) => {
+    const { record, run } = await claim({ kind: "sandbox", provider: "docker" }, { createRefused: { checked: checks, error: { code: "refused", message: checks.map(({ field, message }) => `${field}: ${message}`).join("; ") || "the vendor refused it" } } });
+    const error = await run().then(() => undefined, (thrown) => thrown);
+    assert.ok(error, "refused");
+    assert.equal(record.created.length, 1, "the create was asked once");
+    return error;
+  };
+  const spec = await refusedFor(checked);
+  assert.equal(spec.code, "computer_unavailable");
+  assert.equal(spec.message, `Docker could not start a sandbox computer: its provider won't make a computer of this run's spec (mount: ${checked[0].message}). Starting the run again gives the same answer: change this agent's computer in Settings → Computers`);
+  assert.doesNotMatch(spec.message, /no longer has it|Try again/);
+  const machine = await refusedFor([]);
+  assert.equal(machine.message, "Docker could not start a sandbox computer: Docker refused the sandbox, or no longer has it. Try again, and a new one starts.");
+});
 
 test("a provider whose descriptor says it prepares its image and that has no prepareImage() breaks the contract: refused in words, nothing made", async () => {
   assert.match(await refusal({ kind: "sandbox", provider: "docker" }, { unprepared: true }), /Docker's descriptor says it prepares its image, but its provider has no prepareImage\(\)/);
