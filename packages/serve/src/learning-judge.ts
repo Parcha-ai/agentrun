@@ -160,14 +160,15 @@ export async function askHost(hook: LaunchHook, ask: LearningAsk, until: number,
 }
 
 /** An ask's settings row: `asked` by its runner, `taken` by a relay (one, by compare and set), `answered` with its
- *  verdict. `until`: its bound, ms. */
-type AskRow = { readonly v: 1; readonly state: "asked" | "taken" | "answered"; readonly until: number; readonly ask: LearningAsk; readonly verdict?: LearningVerdict };
+ *  verdict and when the relay wrote it (`answeredAt`, ms). `until`: its bound, ms. */
+type AskRow = { readonly v: 1; readonly state: "asked" | "taken" | "answered"; readonly until: number; readonly ask: LearningAsk; readonly verdict?: LearningVerdict; readonly answeredAt?: number };
 const askRowOf = (value: unknown): AskRow | undefined => {
   const row = value as Partial<AskRow> | null;
   return typeof row === "object" && row !== null && row.v === 1 && typeof row.until === "number" && typeof row.ask === "object" && row.ask !== null && (row.state === "asked" || row.state === "taken" || row.state === "answered") ? (row as AskRow) : undefined;
 };
 
-/** A runner apart's ask: written as a row the server's relay answers, read until `until`, then taken back. Never throws. */
+/** A runner apart's ask: written as a row the server's relay answers, read until `until`, then taken back. A verdict the
+ *  relay wrote past `until`, or with no time written, is unjudged however it is read. Never throws. */
 export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "get" | "removeIf">, ask: LearningAsk, until: number, clock: { now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number } = {}): Promise<LearningVerdict> {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
@@ -183,6 +184,7 @@ export async function askThroughStore(settings: Pick<Settings, "putIfAbsent" | "
     const row = askRowOf(value);
     if (row?.state !== "answered") return undefined;
     await settings.removeIf(key, value).catch(() => undefined);
+    if (typeof row.answeredAt !== "number" || row.answeredAt > until) return { unjudged: `the host did not answer within ${LEARNING_JUDGE_MS / 1000} s` };
     return verdictOf(row.verdict) ?? { unjudged: "the relay's answer could not be read" };
   };
   while (now() < until) {
@@ -214,8 +216,8 @@ export function startLearningRelay(deps: { readonly settings: Pick<Settings, "al
   let failing = false;
   const answer = async (key: string, taken: AskRow): Promise<void> => {
     const verdict = await askHost(deps.hook, taken.ask, taken.until, stopped.signal, now);
-    // Its runner took it back past its bound: the verdict lands nowhere.
-    await deps.settings.replaceIf(key, taken, { ...taken, state: "answered", verdict }).catch(() => false);
+    // Its runner took it back past its bound: the verdict lands nowhere. One written past it is read as unjudged.
+    await deps.settings.replaceIf(key, taken, { ...taken, state: "answered", verdict, answeredAt: now() }).catch(() => false);
   };
   const pass = async (): Promise<void> => {
     let rows: Awaited<ReturnType<Settings["all"]>>;

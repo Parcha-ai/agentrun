@@ -111,6 +111,39 @@ test("an ask no relay answers is unjudged at its bound and taken back", async (t
   assert.equal(await asksIn(server), 0, "its row is gone, so a late relay writes nothing");
 });
 
+// A relay's write can land on the ask's row after its bound: its host call ran to the bound, the write itself was slow, or
+// the runner's last poll ran late. The verdict counts only if the relay wrote it in the bound, by the time it wrote on the
+// row, whichever read finds it: the poll that crosses the bound, or the one read after it.
+for (const [read, gets] of [["the poll that crosses the bound", 1], ["the read after the bound", 2]]) {
+  test(`a keep the relay wrote past the ask's bound, or with no time written, is unjudged; one written in it keeps (found by ${read})`, async (t) => {
+    const { server } = await stores(t);
+    // How long before the bound the relay wrote: 1 ms before it, at it, 1 ms past it, or no time written.
+    for (const [before, expect] of [[1, "keep"], [0, "keep"], [-1, "unjudged"], [undefined, "unjudged"]]) {
+      let now = 1_000_000;
+      const until = now + LEARNING_JUDGE_MS;
+      const id = `lrn_${String(before)}_${gets}`;
+      let past = 0;
+      // The server's settings, its relay's answer written on the `gets`-th read at or past the bound.
+      const settings = {
+        putIfAbsent: (...args) => server.settings.putIfAbsent(...args),
+        removeIf: (...args) => server.settings.removeIf(...args),
+        get: async (key) => {
+          if (now >= until && ++past === gets) {
+            const row = await server.settings.get(key);
+            await server.settings.put(key, { ...row, state: "answered", verdict: { keep: true }, ...(before === undefined ? {} : { answeredAt: until - before }) });
+          }
+          return server.settings.get(key);
+        },
+      };
+      const verdict = await askThroughStore(settings, ask(id), until, { now: () => now, sleep: async (ms) => void (now += ms) });
+      assert.equal(past, gets, `answered on read ${gets} past the bound`);
+      if (expect === "keep") assert.deepEqual(verdict, { keep: true }, `${before}: ${JSON.stringify(verdict)}`);
+      else assert.match(verdict.unjudged ?? "", /did not answer within 10 s/, `${before}: ${JSON.stringify(verdict)}`);
+      assert.equal(await server.settings.get(`${LEARNING_ASK_PREFIX}${id}`), undefined, "its row is gone");
+    }
+  });
+}
+
 test("the relay answers only the asks in their bound, and removes one its runner never took back", async (t) => {
   const { server } = await stores(t);
   const hook = await hookServer(t, answerWith(200, { verdict: "keep" }));
