@@ -62,6 +62,7 @@ import { SUBMIT_TOOL } from "../workflow/host-tools.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { warnHoldShort } from "../print.js";
+import { type KeyHeard, keyWatchOf } from "../key-refusals.js";
 import { agentOfRun, routeTrace, type RouteTrace, type SpecTrace, written } from "../otel/genai.js";
 import type { RunTrace } from "../otel/tracer.js";
 import { chatTraced, tracedCall } from "./loop-trace.js";
@@ -109,6 +110,9 @@ export interface WorkflowProvider {
   readonly trace?: RouteTrace;
   /** Told the credential an upstream 401 refused, so the next one is renewed (a ChatGPT plan's route). */
   readonly refused?: (credential: string) => Promise<void>;
+  /** The server's own key the route sends (model-route.ts ModelRoute.provider.key): what its provider says of it, the
+   *  claim's proxy tells the runner (WorkflowSpecDeps.keyHeardFor). */
+  readonly key?: string;
 }
 
 /** A tier's provider from the runner's model route (model-route.ts routeOf), the one way the runner resolves a model
@@ -132,6 +136,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
     origin: route.provider.origin,
     credential: route.provider.credential,
     ...(route.provider.headers ? { headers: route.provider.headers } : {}),
+    ...(route.provider.key ? { key: route.provider.key } : {}),
     policy: await policyFor(route.provider, route.model, []),
     price: (route.price ?? (() => null)) as (model: string, usage: ProxyUsage) => number | null,
     // As a pi turn's (capModelOf): a ChatGPT plan's route is billed to the plan (CapModel.plan), and a model serve has no
@@ -147,6 +152,9 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
 
 /** What the claim-time builder reads and wires. */
 export interface WorkflowSpecDeps {
+  /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
+   *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
+  readonly keyHeardFor?: (runId: string) => KeyHeard;
   readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets">;
   readonly env?: NodeJS.ProcessEnv;
   /** The runner's seal key, for reading a claim's sealed secrets from the store (claim-secrets.ts). Given in production, so
@@ -253,6 +261,14 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     }
   };
   async function claimSpec(claim: { runId: string; runner?: string }, run: WorkflowSpecRun, proxies: ModelProxy[]): Promise<WorkflowRunSpec> {
+    // A tier's proxy on the server's own key tells what its provider says of that key (key-refusals.ts): a refusal, a
+    // request taken.
+    const heard = deps.keyHeardFor?.(claim.runId);
+    const watchOf = (provider: WorkflowProvider) => {
+      if (!heard || !provider.key) return {};
+      const watch = keyWatchOf(heard, provider.key);
+      return { providerError: watch.providerError, onResponse: watch.onResponse };
+    };
     const redact = mustHold(run?.redact, "A workflow run's spec");
     /** The keys a claim opens, held by the runner's one redactor (run.redact) before a decision can echo one. */
     const holding = async (opening: Promise<NodeJS.ProcessEnv>): Promise<NodeJS.ProcessEnv> => {
@@ -335,6 +351,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         ...(provider.headers ? { headers: provider.headers } : {}),
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...(provider.refused ? { credentialRefused: provider.refused } : {}),
+        ...watchOf(provider),
         ...(provider.local ? { stallMs: LOCAL_MODEL_STALL_MS } : {}),
       }, randomBytes(32).toString("base64url"));
       proxies.push(proxy);

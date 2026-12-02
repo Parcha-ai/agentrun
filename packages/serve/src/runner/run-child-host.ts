@@ -109,6 +109,7 @@ import { agentsShut, attachedIn, type RunComputer, runTools, type RunTools } fro
 import { ProjectHostGate } from "./project-host.js";
 import { runProjectCheckpoint } from "./project-checkpoint.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
+import { heardOf, keyRefusalsWriter } from "../key-refusals.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
 
@@ -1507,6 +1508,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           throw new ClaimRefused("project_mode_fidelity: This runner rewrites local project file permissions for per-user isolation. A moved project needs a destination that preserves its original permissions.");
         }
         const savedGateway = savedGatewayIn(claimEnv);
+        // What the run's provider says of the server's own model key, told by its process (`keyHeard` below), kept by this
+        // runner (key-refusals.ts): its writer made before the claim opens its keys, so it names the key the run sends.
+        const keyHeard = keyRefusalsWriter(deps.store, claimEnv, claim.runId, log);
         // The run's own keys: those its claim opens (claim-secrets.ts), the one list its loop in this process read. Its model
         // keys are its pinned model's (claimSecrets scopes them by the launch's model), the one its route sends: never the
         // host's default's now, where its revision names no model and a key saved since moved that default. On a --faux
@@ -1642,6 +1646,13 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void log(String(args[0]));
               case "webHold":
                 return void noteHold(args[0]);
+              case "keyHeard": {
+                // What the run's provider said of the server's own model key (key-refusals.ts): kept by this runner for
+                // the claim's own run, a known key's and in those fields alone (heardOf), never a row the process names.
+                const said = heardOf(args[0], args[1]);
+                if (!said) throw new ClaimRefused("a run's process told its runner a key's refusal it may not say");
+                return void keyHeard(said.key, said.heard);
+              }
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }
