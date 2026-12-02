@@ -641,6 +641,14 @@ that binary is there and its digest matches. Its recipe is `packages/run-adapter
   `"work": "fresh"` starts agy in an emptied folder of its own.
 - **Off where the server serves others** until `AGENTRUN_SERVE_HARNESSES` names it, as Goose, OpenCode, Cursor and the
   Antigravity recipe are.
+- **Baked into an image**: `node packages/serve/scripts/bake-harnesses.mjs <root> agy` lays the pinned archive for the
+  build's platform at `<root>/agy@1.5.14-<platform>`, checked as `agentrun harness install agy` checks it (the
+  archive's sha256, then the binary's). The binary is left root's and exec-only (mode 0711), and the seal beside the
+  install names its sha256, mode and size and the archive it came from. A server whose image's root
+  (`/etc/agentrun/baked-harnesses`) holds that install uses it and never its data's install. It checks the install
+  without reading the binary, and refuses it, naming no path, when someone other than root or the server's user can
+  write it, its seal is missing or names another archive, or its files differ from the seal. A baked agy is still off
+  until `AGENTRUN_SERVE_HARNESSES` names it.
 
 ### Limits today
 
