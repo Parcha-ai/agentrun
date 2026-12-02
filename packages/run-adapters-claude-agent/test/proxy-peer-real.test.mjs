@@ -45,7 +45,8 @@ test('a turn with a host tool call, then a follow-up turn: every request admitte
   for (const text of ['Look x up.', 'And again.']) {
     await one.s.send(text);
     const end = await one.s.turnEnd();
-    assert.equal(end.status, 'completed', JSON.stringify(end).slice(0, 300));
+    // A refused request's verdict is in the proxy's peer line: its step, the socket's holders, the looks again.
+    assert.equal(end.status, 'completed', `${JSON.stringify(end).slice(0, 300)} ${one.peerLines().join(' ')}`);
   }
   assert.ok(one.ran.length >= 1, 'the tool ran');
   assert.ok(one.provider.messages().filter((request) => request.model === MODEL).length >= 3, 'each answer reached the provider');
@@ -56,6 +57,6 @@ test('two sessions at once on one host, each admitted from its own CLI', { skip,
   const [a, b] = await Promise.all([session(t, 'step:peer-a'), session(t, 'step:peer-b')]);
   await Promise.all([a.s.send('Look it up.'), b.s.send('Look it up.')]);
   const ends = await Promise.all([a.s.turnEnd(), b.s.turnEnd()]);
-  assert.deepEqual(ends.map((end) => end.status), ['completed', 'completed']);
+  assert.deepEqual(ends.map((end) => end.status), ['completed', 'completed'], [...a.peerLines(), ...b.peerLines()].join(' '));
   assert.deepEqual([...a.peerLines(), ...b.peerLines()], []);
 });

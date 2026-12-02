@@ -460,6 +460,10 @@ export interface components {
       web_save?: {
         permission?: "allow" | "ask" | "deny";
       };
+      fal?: {
+        permission?: "allow" | "ask" | "deny";
+        models?: Record<string, number>;
+      };
       email_search?: {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -534,6 +538,9 @@ export interface components {
         provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
+      } | {
+        permission?: "allow" | "ask" | "deny";
+        models?: Record<string, number>;
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -649,6 +656,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     replay_only?: boolean;
+    tool_quotas?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -719,6 +727,7 @@ export interface components {
       };
       public_url?: boolean;
     };
+    launch_hook?: boolean;
     sdk_runs?: {
       started_at: boolean;
       title: boolean;
@@ -1032,6 +1041,14 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+      used: number;
+    }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -1207,6 +1224,13 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+    }[];
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1245,6 +1269,13 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+    }[];
   };
   RunError: {
     code: components["RunErrorCode"];
@@ -3280,6 +3311,15 @@ export interface operations {
       }[];
     };
   };
+  getLive: {
+    body: never;
+    answer: {
+      status: "ok" | "failing";
+      checks: {
+        event_loop: "ok" | "stalled";
+      };
+    };
+  };
   getLocalModel: {
     body: never;
     answer: {
@@ -3849,6 +3889,7 @@ export interface operations {
         attempt: number | null;
         billable: boolean;
         absorbed?: "create_race";
+        on_model_key?: true;
         usd: number | null;
         so_far_usd?: number;
         unpriced?: number;
@@ -6378,6 +6419,9 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       web_save?: {
+        permission?: "allow" | "ask" | "deny";
+      };
+      fal?: {
         permission?: "allow" | "ask" | "deny";
       };
       email_search?: {

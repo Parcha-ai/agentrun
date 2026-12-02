@@ -256,6 +256,7 @@ __all__ = [
     "DefinitionInputToolSettingsEmailRead",
     "DefinitionInputToolSettingsEmailSearch",
     "DefinitionInputToolSettingsEmailSend",
+    "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
     "DefinitionInputToolSettingsOpenrouter",
@@ -291,6 +292,7 @@ __all__ = [
     "DefinitionToolSettingsEmailRead",
     "DefinitionToolSettingsEmailSearch",
     "DefinitionToolSettingsEmailSend",
+    "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
     "DefinitionToolSettingsOpenrouter",
@@ -462,6 +464,8 @@ __all__ = [
     "GetLearningLoopResponse",
     "GetLearningLoopResponseCompilesItem",
     "GetLearningLoopResponseCompilesItemAttemptsItem",
+    "GetLiveResponse",
+    "GetLiveResponseChecks",
     "GetLocalModelResponse",
     "GetLocalModelResponseMachine",
     "GetLocalModelResponseMachineGpu1",
@@ -967,6 +971,7 @@ __all__ = [
     "PutToolSettingsBodyEmailRead",
     "PutToolSettingsBodyEmailSearch",
     "PutToolSettingsBodyEmailSend",
+    "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
     "PutToolSettingsBodyOpenrouter",
@@ -1080,11 +1085,13 @@ __all__ = [
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
     "RunCreateInlineMcpAuthValue",
+    "RunCreateInlineToolQuotasItem",
     "RunCreateLearning",
     "RunCreateLearningSettings",
     "RunCreateLimits",
     "RunCreateLimitsAllowancesItem",
     "RunCreateMcpAuthValue",
+    "RunCreateToolQuotasItem",
     "RunCreateTriggerFiring",
     "RunError",
     "RunErrorCode",
@@ -1156,6 +1163,7 @@ __all__ = [
     "RunSummaryTrigger",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
+    "RunToolQuotasItem",
     "RunTrigger",
     "RunWorkflow",
     "RunWorkflowCallsItem",
@@ -1705,6 +1713,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     web_fetch: DefinitionToolSettingsWebFetch
     web_search: DefinitionToolSettingsWebSearch
     web_save: DefinitionToolSettingsWebSave
+    fal: DefinitionToolSettingsFal
     email_search: DefinitionToolSettingsEmailSearch
     email_read: DefinitionToolSettingsEmailRead
     email_draft: DefinitionToolSettingsEmailDraft
@@ -1757,6 +1766,11 @@ class DefinitionToolSettingsWebSearch(TypedDict, total=False):
 
 class DefinitionToolSettingsWebSave(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
+
+
+class DefinitionToolSettingsFal(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+    models: dict[str, float]
 
 
 class DefinitionToolSettingsEmailSearch(TypedDict, total=False):
@@ -2220,6 +2234,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     web_fetch: DefinitionInputToolSettingsWebFetch
     web_search: DefinitionInputToolSettingsWebSearch
     web_save: DefinitionInputToolSettingsWebSave
+    fal: DefinitionInputToolSettingsFal
     email_search: DefinitionInputToolSettingsEmailSearch
     email_read: DefinitionInputToolSettingsEmailRead
     email_draft: DefinitionInputToolSettingsEmailDraft
@@ -2272,6 +2287,11 @@ class DefinitionInputToolSettingsWebSearch(TypedDict, total=False):
 
 class DefinitionInputToolSettingsWebSave(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
+
+
+class DefinitionInputToolSettingsFal(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+    models: dict[str, float]
 
 
 class DefinitionInputToolSettingsEmailSearch(TypedDict, total=False):
@@ -4129,6 +4149,15 @@ class GetCapacityResponseRunnersItem(TypedDict):
 class GetCapacityResponseHandBacks(TypedDict):
     window_minutes: int
     count: int
+
+
+class GetLiveResponse(TypedDict):
+    status: Literal["ok", "failing"]
+    checks: GetLiveResponseChecks
+
+
+class GetLiveResponseChecks(TypedDict):
+    event_loop: Literal["ok", "stalled"]
 
 
 class _CompleteCliLearningRunBodyRequired(TypedDict):
@@ -6035,6 +6064,7 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
+    tool_quotas: list[RunToolQuotasItem]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -6197,6 +6227,18 @@ class RunFactoryChildrenItem(TypedDict):
     parent_call_id: str
     status: Literal["active", "completed"]
     label: str | None
+
+
+class _RunToolQuotasItemRequired(TypedDict):
+    tools: list[str]
+    used: int
+
+
+class RunToolQuotasItem(_RunToolQuotasItemRequired, total=False):
+    writes: bool
+    most: int
+    ask: bool
+    reason: str
 
 
 class RunRecordingsItem(TypedDict):
@@ -8010,6 +8052,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    tool_quotas: list[RunCreateInlineToolQuotasItem]
 
 
 class ExternalRef(TypedDict):
@@ -8047,6 +8090,17 @@ class ComposioRunBinding(_ComposioRunBindingRequired, total=False):
 
 class RunCreateInlineArchilDisk(TypedDict):
     disk_id: str
+
+
+class _RunCreateInlineToolQuotasItemRequired(TypedDict):
+    tools: list[str]
+
+
+class RunCreateInlineToolQuotasItem(_RunCreateInlineToolQuotasItemRequired, total=False):
+    writes: bool
+    most: int
+    ask: bool
+    reason: str
 
 
 CreateInlineRunResponse: TypeAlias = "Run"
@@ -8505,6 +8559,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    tool_quotas: list[RunCreateToolQuotasItem]
     trigger_firing: RunCreateTriggerFiring
 
 
@@ -8547,6 +8602,17 @@ class RunCreateLearningSettings(TypedDict, total=False):
 
 class RunCreateArchilDisk(TypedDict):
     disk_id: str
+
+
+class _RunCreateToolQuotasItemRequired(TypedDict):
+    tools: list[str]
+
+
+class RunCreateToolQuotasItem(_RunCreateToolQuotasItemRequired, total=False):
+    writes: bool
+    most: int
+    ask: bool
+    reason: str
 
 
 class RunCreateTriggerFiring(TypedDict):
@@ -8826,6 +8892,7 @@ class _GetRunUsageResponseLinesItemRequired(TypedDict):
 class GetRunUsageResponseLinesItem(_GetRunUsageResponseLinesItemRequired, total=False):
     charged_by_fallback: Literal[True]
     absorbed: Literal["create_race"]
+    on_model_key: Literal[True]
     so_far_usd: float
     unpriced: int
     upper_bound: Literal[True]
@@ -9132,6 +9199,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     replay_only: bool
+    tool_quotas: bool
     caller_run_id: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
@@ -9146,6 +9214,7 @@ class Features(_FeaturesRequired, total=False):
     api_keys: FeaturesApiKeys
     slack: FeaturesSlack
     triggers: FeaturesTriggers
+    launch_hook: bool
     sdk_runs: FeaturesSdkRuns
 
 
@@ -10490,6 +10559,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     web_fetch: PutToolSettingsBodyWebFetch
     web_search: PutToolSettingsBodyWebSearch
     web_save: PutToolSettingsBodyWebSave
+    fal: PutToolSettingsBodyFal
     email_search: PutToolSettingsBodyEmailSearch
     email_read: PutToolSettingsBodyEmailRead
     email_draft: PutToolSettingsBodyEmailDraft
@@ -10538,6 +10608,10 @@ class PutToolSettingsBodyWebSearch(TypedDict, total=False):
 
 
 class PutToolSettingsBodyWebSave(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyFal(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -12712,6 +12786,7 @@ OPERATIONS: dict[str, Operation] = {
     "verifyNative": Operation(method="POST", path="/agents/{agent_id}/native/verify", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listApiKeys": Operation(method="GET", path="/settings/api-keys", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getCapacity": Operation(method="GET", path="/capacity", path_params=(), multi_segment=(), query=("window",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getLive": Operation(method="GET", path="/live", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "completeCliLearningRun": Operation(method="POST", path="/cli-learning/runs/{run_id}/complete", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "enrollCliLearning": Operation(method="POST", path="/cli-learning/connections", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "cliLearningEvents": Operation(method="POST", path="/cli-learning/runs/{run_id}/events", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -13023,6 +13098,10 @@ class CapabilitiesResource(Group):
     def get_capacity(self, *, window: int | None = None, timeout: float | None = None) -> GetCapacityResponse:
         """The runs waiting and held, the live runners and the recent hand-backs (GET /capacity)."""
         return self._call("getCapacity", (), None, {"window": window}, timeout=timeout)
+
+    def get_live(self, *, timeout: float | None = None) -> GetLiveResponse:
+        """Whether this server's process is up and its event loop turns (GET /live)."""
+        return self._call("getLive", (), None, None, timeout=timeout)
 
 
 class CliLearningResource(Group):

@@ -14,7 +14,7 @@ import { defaultData, removeOwnRecord, SERVER_FILE, writeDurableSync } from "./s
 import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
-import { errLine, outLine } from "./line-out.js";
+import { errLine, flushLogRecords, LINES_FLUSH_MS, outLine } from "./line-out.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
@@ -39,7 +39,7 @@ installEnvProxy();
 const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--allow-code-nodes] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
        agentrun-serve validate-template DIR
-       agentrun-serve install-harness goose|cursor|antigravity [--data DIR]
+       agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
        agentrun-serve install-harness --recipe FILE [--data DIR]
        agentrun-serve sign-in-harness --recipe FILE [--data DIR]
        agentrun-serve check-harness --recipe FILE [--model PROVIDER/MODEL] [--data DIR] [--report FILE] [--cap USD]
@@ -298,7 +298,7 @@ if (process.argv[2] === "install-harness") {
     }
   }
   // The owner-installed harnesses (harness-owned.ts), each one's id, label, install and what its install checks.
-  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR)]);
+  const installers = await Promise.all([import("./harness-goose.js").then((m) => m.GOOSE), import("./harness-cursor.js").then((m) => m.CURSOR), import("./harness-agy.js").then((m) => m.AGY)]);
   const names = [...installers.map((each) => each.id), ...(shipping()?.BUNDLED_RECIPES ?? [])].join(" or ");
   if (positionals.length !== 1) usage(`it takes one harness: ${names}.`);
   const chosen = installers.find((each) => each.id === positionals[0]);
@@ -788,7 +788,9 @@ if (process.argv[2] === "eval-template") {
       const busy = runnerProc?.runner.held().length ?? 0;
       if (busy > 0 && drainMs > 0) console.error(`agentrun-serve: stopping: waiting up to ${Math.ceil(drainMs / 1000)} s for ${busy} ${busy === 1 ? "run" : "runs"} to finish ${busy === 1 ? "its turn" : "their turns"}`);
       // The counts' last write (telemetry.ts) is waited for once the runner has said its last run's end.
-      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()]).then(() => undefined);
+      // Then the log records still batched (line-out.ts), within the lines' own bound: a server alone (no runner beside
+      // it) flushes nothing else at its stop.
+      return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()]).then(() => flushLogRecords(LINES_FLUSH_MS)).then(() => undefined);
     },
     // The stop's deadline waits out the runner's whole close: its drain, then the stop of the loops left, so a run's end
     // and release are never cut short (besideStopping).

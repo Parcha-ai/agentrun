@@ -21,6 +21,7 @@ const { heldRedactor } = await import("../dist/runner/redact.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { OPENCODE_STANDIN_ENV } = await import("../dist/adapters.js");
 const { LEARNED_WORKFLOW_TOOL } = await import("../dist/learned-workflow.js");
+const { quotaNodeText } = await import("../dist/tool-quotas.js");
 
 const AGENT = "agent-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -39,8 +40,8 @@ async function callFetch(spec) {
 }
 
 /** pi's spec for a run whose agent learned fetch-one, its revision's tool settings `toolSettings`, the server's `settings`. */
-async function piSpec(t, { toolSettings, settings, flows = FLOWS, granted = GRANTED } = {}) {
-  const launch = {};
+async function piSpec(t, { toolSettings, settings, flows = FLOWS, granted = GRANTED, toolQuotas } = {}) {
+  const launch = toolQuotas ? { toolQuotas } : {};
   return specFor(t, {
     body: { learning: true, tools: granted, ...(toolSettings ? { toolSettings } : {}) },
     ...(settings ? { settings } : {}),
@@ -54,7 +55,7 @@ async function piSpec(t, { toolSettings, settings, flows = FLOWS, granted = GRAN
 }
 
 /** codex's spec for the same run, built for its claim as the dispatch builds it (no session opened). */
-async function codexSpec(t, { toolSettings }) {
+async function codexSpec(t, { toolSettings, toolQuotas }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-learned-workflow-gate-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -70,7 +71,7 @@ async function codexSpec(t, { toolSettings }) {
   const sha = await landWorkflows(dir, AGENT, FLOWS);
   await promoteChecked(server, AGENT, FLOWS);
   await server.agents.create({ id: AGENT, name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: GRANTED, learning: true, toolSettings } });
-  const launch = { input: { content: "Fetch it." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" }, learning: startAt(sha) };
+  const launch = { input: { content: "Fetch it." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" }, learning: startAt(sha), ...(toolQuotas ? { toolQuotas } : {}) };
   await server.runs.create({ id: "run-1", agentId: AGENT, revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   await linkHarnesses(dir);
@@ -105,6 +106,19 @@ test("codex: a learned workflow whose call node's tool is set to deny or ask for
     const out = await callFetch(await codexSpec(t, { toolSettings: { web_fetch: { permission } } }));
     assert.equal(out.isError, true, `${permission}: ${out.text}`);
     assert.match(out.text, words);
+  }
+});
+
+// A run's tool quota (tool-quotas.ts) on a call node's tool: the node runs its tool's effect with no gate to count it
+// against `most` or put it to a person for `ask`, so it is refused at the call in the quota's words, as a workflow run's
+// node is (workflow-spec.ts), and nothing is fetched.
+test("pi and codex: a learned workflow's call node of a tool a run's quota covers is refused at the call in the quota's words", async (t) => {
+  for (const quota of [{ tools: ["web_fetch"], most: 5, reason: "five fetches a run" }, { tools: ["web_fetch"], ask: true }]) {
+    for (const [harness, built] of [["pi", async () => (await piSpec(t, { toolSettings: { web_fetch: { permission: "allow" } }, toolQuotas: [quota] })).spec], ["codex", () => codexSpec(t, { toolSettings: { web_fetch: { permission: "allow" } }, toolQuotas: [quota] })]]) {
+      const out = await callFetch(await built());
+      assert.equal(out.isError, true, `${harness}: ${out.text}`);
+      assert.ok(out.text.includes(quotaNodeText("web_fetch", quota)), `${harness}, in the quota's words: ${out.text}`);
+    }
   }
 });
 

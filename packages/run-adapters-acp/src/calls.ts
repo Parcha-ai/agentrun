@@ -144,6 +144,12 @@ export function toolNotGranted(label: string, tool: string): string {
   return `tool ${JSON.stringify(tool.slice(0, 80))} isn't granted to this agent: ${label} asked to run it and was refused at once, with no person asked, and the run goes on`;
 }
 
+/** The run's notice for a permission request `label` (the agent) made for a tool of its own, under ownTools "refused":
+ *  refused at once, no person asked. */
+export function ownToolRefused(label: string, kind: string, title: string): string {
+  return `${label} asked to run its own ${kind} tool (${JSON.stringify(title.slice(0, 120))}) and was refused at once, with no person asked: its own tools never run here, so it works through the tools it is given, and the run goes on`;
+}
+
 /** The recipe's `announces` as one start reads them, our MCP server given to the agent as `server` (mcpServerName): its
  *  prefix names that server (`mcp_agentrun_` reads `mcp_<server>_`; no prefix, the default `agentrun__`, reads
  *  `<server>__`), and its `server` field must say that name (`named`). ANNOUNCES_PREFIX ends a prefix at our server's

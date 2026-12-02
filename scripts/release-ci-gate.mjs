@@ -132,9 +132,25 @@ export async function readCiVerdict({ repository, sha, token, fetchImpl = fetch,
   return verdict.pass || !unread ? verdict : { pass: false, reason: `${unread}${verdict.reason}` };
 }
 
+/**
+ * The commit whose CI vouches for the tagged commit `sha`: `{ sha, cut: false }` when main is `sha` or ahead of it; `{ sha: <parent>,
+ * cut: true }` when `sha` is not on main, has exactly one parent, and main holds that parent: a release cut off main
+ * (release-cut.yml), the version bump and the changelog fold as one commit on the main commit CI passed. The cut adds nothing
+ * else: release-gated-cut.mjs holds it to the release's own files against that parent. Anything else throws.
+ */
+export async function gateSubject({ repository, sha, token, fetchImpl = fetch, wait = sleep }) {
+  if (await onMain({ repository, sha, token, fetchImpl, wait })) return { sha, cut: false };
+  const commit = await api(`repos/${repository}/commits/${sha}`, token, fetchImpl, wait);
+  const parents = Array.isArray(commit?.parents) ? commit.parents.map(parent => parent?.sha) : [];
+  if (parents.length === 1 && /^[0-9a-f]{40}$/.test(String(parents[0])) && await onMain({ repository, sha: parents[0], token, fetchImpl, wait })) return { sha: parents[0], cut: true };
+  throw new Error(`${sha} is not on main, and it is not a release cut of a main commit (one parent, which main holds)`);
+}
+
 if (isMain(import.meta)) {
-  const { GITHUB_REPOSITORY: repository, GITHUB_SHA: sha, GH_TOKEN: token } = process.env;
+  const { GITHUB_REPOSITORY: repository, GITHUB_SHA: tagged, GH_TOKEN: token } = process.env;
   try {
+    const { sha, cut } = await gateSubject({ repository, sha: tagged, token });
+    if (cut) console.log(`${tagged} is a release cut off main; its parent ${sha} is the commit CI must have passed`);
     const verdict = await readCiVerdict({ repository, sha, token });
     const which = verdict.event === 'merge_group' ? `the merge-queue run that put ${sha} on main` : `the push run on main of ${sha}`;
     if (verdict.pass) console.log(`ci.yml run ${verdict.run}, ${which}, passed every required check (${verdict.checks.join(', ')})`);

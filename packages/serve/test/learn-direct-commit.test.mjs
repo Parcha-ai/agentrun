@@ -31,6 +31,9 @@ const { startLearningRelay, writeLearningJudge } = await import("../dist/learnin
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { hookServer } = await import("./trigger-support.mjs");
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 const TIMING = { leaseMs: 60_000, renewEveryMs: 20_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 const WAIT_MS = 30_000;
@@ -62,7 +65,7 @@ async function world(t, body) {
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body });
-  const launchOf = async () => ({ input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, learning: { seed: (await seedOf(dir, server, "agent-1")).sha, section: "" } });
+  const launchOf = async () => ({ input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, caller: CALLER, learning: { seed: (await seedOf(dir, server, "agent-1")).sha, section: "" } });
   let launch;
   const create = async () => {
     launch = await launchOf();
