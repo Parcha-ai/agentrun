@@ -24,7 +24,7 @@ import { MONID_KEY_ENV } from "../monid.js";
 import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
-import { putLiveViewer, dropLiveViewer } from "../browser-live.js";
+import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
@@ -66,7 +66,7 @@ import { atRunEnd, keyedBesideOf } from "../learning-work.js";
 import { type GithubAppAccessAt, githubAppAccess } from "./github-app.js";
 import { githubPullOf, githubTargetOf } from "../github.js";
 import { isObject } from "../validate.js";
-import { liveForRun, runnerLiveOf } from "../live-reach.js";
+import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
@@ -677,6 +677,9 @@ interface ClaimReads {
    *  its claim never moves it onto a login its claim did not check; one, and the runner reads the setting again at the
    *  run's start (claudeLogin), handing it only when both reads name the same folder. */
   readonly login: ClaudeAgentLogin | undefined;
+  /** The listener this runner made for the run's browser viewer and handed its process (openRunViewer): where every
+   *  hand-over of the claim says its viewer answers, whatever the process names. None: no viewer is handed over. */
+  readonly viewer?: ViewerListener;
 }
 
 /** The email tools a revision may grant. */
@@ -686,6 +689,25 @@ const grantsEmail = (granted: readonly string[]): boolean => granted.some((tool)
  *  into what it cuts from the run's journal, which a token the runner hands the run needs (claudeLogin), and the hold of
  *  each credential the claim opens, refreshes or mints for the run, which its MCP will not start without (mustHold). */
 export type RunnerCut = HeldRedact;
+
+/** The descriptor a run's process is handed its viewer's listening socket on (VIEWER_FD_ENV names it there). */
+const VIEWER_FD = 5;
+
+/** The listening socket for run `runId`'s browser viewer: made by this runner on its live address (live-reach.ts
+ *  runnerLiveOf: its bind, its host in the row) or on loopback, so the address every hand-over of the run names is one
+ *  this runner chose and its process serves on. None, said on the log, where it can't be made: the run then hands over
+ *  no viewer. */
+async function openRunViewer(deps: Pick<AdapterSpecDeps, "env"> & { readonly sealKey: Buffer }, runId: string, log: (line: string) => void): Promise<{ readonly fd: number; readonly at: ViewerListener; close(): void } | undefined> {
+  try {
+    const live = runnerLiveOf(deps.env ?? {}, deps.sealKey);
+    const made = await openViewerListener(live?.bind ?? LIVE_LOOPBACK);
+    if (!made) throw new Error("this platform gives no descriptor for a listening socket");
+    return { fd: made.fd, at: { port: made.port, ...(live ? { host: live.host } : {}) }, close: made.close };
+  } catch (error) {
+    log(`run ${runId}: no browser viewer can be handed over: its listening socket could not be made: ${(error as Error)?.message ?? error}`);
+    return undefined;
+  }
+}
 
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
  *  runner's own reads of the claim; every argument from the run's process is checked or ignored. `bigs`: the run's pieced
@@ -1030,7 +1052,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const recipe = harness === undefined || modelRefused ? undefined : planRecipeOf(deps.env, harness);
       return recipe?.keys.length && typeof digest === "string" ? openHarnessKeys(store, sealKey, { ...recipe, digest }) : {};
     },
-    liveViewerPut: (handover) => putLiveViewer(store, sealKey, claim, handover),
+    // The process says only that a session's viewer is ready (its tag, path id and token); where it answers is the
+    // listener this runner made and handed it (reads.viewer), never an address the process names.
+    liveViewerPut: async (said) => {
+      const handover = reads.viewer && handoverAt(said, reads.viewer);
+      return handover ? putLiveViewer(store, sealKey, claim, handover) : false;
+    },
     liveViewerDrop: (tag) => dropLiveViewer(store, claim, tag),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
@@ -1529,7 +1556,10 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const tops = runTops(deps.data, runRow.agentId, claim.runId);
         // The run's pieced writes (big-writes.ts): let go when its channel ends, or at the claim's release.
         const bigs = runBigWrites();
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}) }, cut, log, bigs);
+        // The run's browser viewer's listening socket, made here and handed to its process (fd 5): the one address any
+        // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
+        const viewer = await openRunViewer(deps, claim.runId, log);
+        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}) }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -1555,13 +1585,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
             const tmp = join(scratch, "tmp");
             extra = { TMPDIR: tmp, HOME: scratch };
-            argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", "--", ...argv];
+            argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", ...(viewer ? ["--keep-fd", String(VIEWER_FD)] : []), "--", ...argv];
           }
           // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
           // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
-          const env = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}) });
+          const env = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}) });
           const [program, ...rest] = argv;
-          child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe"], env, detached: true });
+          child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
+          // The process holds the viewer's socket now: the runner's own copy goes, so only the run's viewer takes its
+          // connections.
+          viewer?.close();
           exited = new Promise((resolve) => {
             child!.once("exit", (code, signal) => resolve({ code, signal }));
             // A process that never started has no exit to wait for.
@@ -1648,6 +1681,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           }
         } finally {
           ready();
+          viewer?.close();
           // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op).
           await traced?.end("run-error");
           await heldSide.projectEnd?.();
