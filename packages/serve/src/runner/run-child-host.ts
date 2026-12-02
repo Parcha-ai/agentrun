@@ -97,6 +97,7 @@ import { exposeSaveSlots } from "./save-slots.js";
 import { type RunBigWrites, runBigWrites } from "./big-writes.js";
 import { type SaveSlots, SERVER_SLOTS } from "../web-save.js";
 import { holdsEnv, noteHold } from "../web-holds.js";
+import { runnerAdmit } from "../fetch-budget.js";
 import { launchOnItsDisk, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { routedSubagentTiers, SUBAGENT_TOOL } from "./subagent.js";
 import type { AlsoRow, JournalReads, Store } from "../store/store.js";
@@ -1649,6 +1650,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             if (typeof fn !== "function") throw new ClaimRefused(`the runner holds no ${method} for a run`);
             return fn(...args);
           });
+          // web_fetch's budget for this claim's run and its workspace, as the store says it, never as the process does.
+          const admitFetch = runnerAdmit(claim.runId, () => deps.store.runs.workspace(claim.runId));
           channel.expose("runner", async (method, args) => {
             switch (method) {
               case "flush":
@@ -1669,6 +1672,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void log(String(args[0]));
               case "webHold":
                 return void noteHold(args[0]);
+              case "fetchBudget":
+                return (await admitFetch(args[0])) ?? null;
               case "keyHeard": {
                 // What the run's provider said of the server's own model key (key-refusals.ts): kept by this runner for
                 // the claim's own run, a known key's and in those fields alone (heardOf), never a row the process names.

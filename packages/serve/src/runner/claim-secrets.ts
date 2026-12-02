@@ -27,6 +27,7 @@ import { openRunLaunch, type RunModelKey, type RunToolKeys } from "../store/seal
 import { declaredFrom } from "../run-keys.js";
 import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
+import { withFetchRun } from "../fetch-budget.js";
 
 /** Every server secret a run might be handed (runs.ts RUN_SECRETS is the tool and model keys; the decision keys go beside
  *  them). Read from the store into a working environment, then scoped to the run below. */
@@ -104,6 +105,8 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   // in its place, and the run would hold a key its model never sends and lack the one it does.
   const scoped = launch.model && !needs.tiers ? { ...needs, model: `${launch.model.provider}/${launch.model.modelId}` } : needs;
   const env: NodeJS.ProcessEnv = { ...base };
+  // The claim's run, named for web_fetch's budget where its tools run in this process (fetch-budget.ts withFetchRun).
+  if (runId !== undefined) withFetchRun(env, runId);
   // The key of a gateway saved in the console (model-gateway.ts) stays on the run environment its model routes read, never
   // on the tools': it is read there by name alone (claimModelEnv), as a run's own model key is.
   const savedGateway = savedGatewayIn(deps.env ?? {});
