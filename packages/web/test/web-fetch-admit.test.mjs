@@ -85,3 +85,65 @@ test("the host an admission counts is the URL's hostname: lowercase, ASCII, no t
   ]) assert.equal(web.hostOf(url), host, url);
   for (const url of ["mailto:a@public.example", "data:text/plain,hi", "/relative", "", undefined, 7]) assert.equal(web.hostOf(url), undefined, String(url));
 });
+
+/** A network of public hosts, as a table: `hop.example` and `public.example` redirect between each other and to
+ *  `spent.example`, the host whose budget a test has spent. `dialled` lists every URL a request was made for. */
+function hops() {
+  const moved = (location, status = 302) => () => new Response(null, { status, headers: { location } });
+  const text = (body) => () => new Response(body, { status: 200, headers: { "content-type": "text/plain" } });
+  const answers = {
+    "http://hop.example/spent": moved("http://spent.example/page"),
+    "http://hop.example/notes": moved("http://public.example/moved"),
+    "http://public.example/moved": moved("https://public.example/notes.txt", 301),
+    "https://public.example/notes.txt": text("Plain notes."),
+    "http://public.example/round": moved("http://hop.example/round"),
+    "http://hop.example/round": moved("https://public.example/notes.txt"),
+  };
+  const dialled = [];
+  const lookup = async () => ["93.184.216.34"];
+  const fetchImpl = async (url) => (dialled.push(url.href), (answers[url.href] ?? text("Not a redirect."))());
+  return { dialled, guard: { fetch: (url, options) => publicFetch(url, { lookup, fetchImpl, ...options }), check: (url, options) => publicCheck(url, { lookup, ...options }) } };
+}
+
+test("a redirect the direct fetch would follow to a host its read was not admitted for is admitted first: refused, its target is never dialled and the page says the words a read of that host gets; admitted, each host is asked about once a read, whatever hops it takes", async () => {
+  const SPENT = "this run reached its limit of new pages from spent.example";
+  const net = hops();
+  const asked = [];
+  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: net.guard, admit: (host) => (asked.push(host), host === "spent.example" ? SPENT : undefined) });
+
+  const itself = await w.fetch("http://spent.example/page");
+  assert.equal(itself.answer.refused, `refused: ${SPENT}`);
+  assert.deepEqual(net.dialled, []);
+
+  asked.length = 0;
+  const redirected = await w.fetch("http://hop.example/spent");
+  assert.equal(redirected.answer.ok, false);
+  assert.equal(redirected.answer.refused, itself.answer.refused, "the words a read of the host itself gets");
+  assert.equal(redirected.answer.url, "http://hop.example/spent");
+  assert.equal(redirected.answer.via, "direct", "the direct fetch read the first hop");
+  assert.deepEqual(net.dialled, ["http://hop.example/spent"], "the spent host is never dialled");
+  assert.deepEqual(asked, ["hop.example", "spent.example"]);
+  assert.deepEqual(redirected.receipt.tries.map(({ provider, outcome, error, failure }) => ({ provider, outcome, error, failure })), [{ provider: "direct", outcome: "error", error: `refused: ${SPENT}`, failure: { class: "refused", code: "ADMIT", message: `refused: ${SPENT}` } }]);
+
+  // Admitted: another host's page through two hops on it, then a redirect within the host the read began on, then back
+  // to that host from another.
+  for (const [url, hosts] of [
+    ["http://hop.example/notes", ["hop.example", "public.example"]],
+    ["http://public.example/moved", ["public.example"]],
+    ["http://public.example/round", ["public.example", "hop.example"]],
+  ]) {
+    asked.length = 0;
+    const { answer } = await w.fetch(url);
+    assert.equal(answer.ok, true, `${url}: ${JSON.stringify(answer)}`);
+    assert.equal(answer.url, "https://public.example/notes.txt", url);
+    assert.deepEqual(asked, hosts, url);
+  }
+});
+
+test("with no admission, a redirect is followed as before and nothing is asked", async () => {
+  const net = hops();
+  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: net.guard });
+  const { answer } = await w.fetch("http://hop.example/spent");
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(net.dialled, ["http://hop.example/spent", "http://spent.example/page"]);
+});

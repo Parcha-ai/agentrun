@@ -193,6 +193,26 @@ for (const [where, options] of [["in the runner beside it", {}], ["in a run's ow
     assert.equal(logged.length, 1, logged.join("\n"));
     assert.match(logged[0], new RegExp(`event=web_fetch_budget run=${started.body.run_id} scope=run window=minute limit=2 until=`), logged[0]);
   });
+
+  test(`${where}, a redirect to a host whose budget is spent is refused before it is followed, in the budget's words and log line, as a read of that host is`, { timeout: 120_000 }, async (t) => {
+    const logged = [];
+    forgetFetchBudgets({ run: { minute: 2, hour: 100 }, log: (line) => logged.push(line) });
+    t.after(() => forgetFetchBudgets());
+    const dialled = await dialledFile(t);
+    const { api, data } = await serve(t, { fauxWeb: FAUX_WEB, ...options });
+    assert.equal((await api("POST", "/agents", { definition: { id: "reader", name: "reader", instructions: "Read.", tools: ["web_fetch"] } })).status, 201);
+    // The third page's host is new to the run, so it is read; its redirect lands on public.example, whose budget is spent.
+    const urls = ["http://public.example/", "http://public.example/?run=2", "http://redirect.example/notes"];
+    const started = await api("POST", "/agents/reader/runs", { input: { content: `Fetch these pages: ${JSON.stringify(urls)}` } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    await follow(api, started.body.run_id, ["completed"], { deadlineMs: 60_000 });
+    const pages = pagesOf(data, started.body.run_id);
+    assert.deepEqual(pages.map((page) => page.ok), [true, true, false], JSON.stringify(pages));
+    assert.match(pages[2].refused ?? "", /^refused: this run reached web_fetch's limit of 2 new pages a minute from public\.example, so this page was not fetched\./, JSON.stringify(pages[2]));
+    assert.deepEqual(await dialled(), urls, "the redirect's target was never dialled");
+    assert.equal(logged.length, 1, logged.join("\n"));
+    assert.match(logged[0], new RegExp(`event=web_fetch_budget run=${started.body.run_id} scope=run window=minute limit=2 until=`), logged[0]);
+  });
 }
 
 test("a workspace's runs share its budget through the runner, which reads each run's workspace itself: a second run of it is refused once the workspace's is spent; another workspace's run is not", { timeout: 180_000 }, async (t) => {

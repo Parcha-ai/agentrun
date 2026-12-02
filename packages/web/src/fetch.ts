@@ -82,6 +82,29 @@ async function refusedBy(admit: Admit | undefined, url: unknown): Promise<string
   return said === undefined ? undefined : `refused: ${said}`;
 }
 
+/** What a read of `url` that `admit` admitted asks before its direct fetch follows a redirect (GuardOptions
+ *  beforeRedirect): a target on a host the read was not admitted for (the URL's own, or an earlier redirect's) is
+ *  admitted first, as the URL's host was (refusedBy), so each host is counted once a read; a redirect within a host
+ *  admitted already is not asked about again. Refused, it throws the guard's kind of refusal (isRefused) in the
+ *  admission's words: the fetch stops there, the target unsent, and the page says them as a read of that host refused at
+ *  its start does. `refusal()` is that refusal, typed for the receipt. `before`, a beforeRedirect the read was given, is
+ *  asked first. */
+function redirectsAdmitted(admit: Admit, url: unknown, before: GuardOptions["beforeRedirect"]): { ask(target: string): Promise<void>; refusal(): Failure | undefined } {
+  const admitted = new Set([hostOf(url)]);
+  let refused: string | undefined;
+  return {
+    async ask(target) {
+      await before?.(target);
+      const host = hostOf(target);
+      if (admitted.has(host)) return;
+      refused = await refusedBy(admit, target);
+      if (refused !== undefined) throw Object.assign(new Error(refused), { failure: { code: "refused", message: refused } });
+      admitted.add(host);
+    },
+    refusal: () => (refused === undefined ? undefined : failure("refused", "ADMIT", refused)),
+  };
+}
+
 /** The URL a provider is sent for `url`, as parsed (its `href`), so the provider reads the host the guard checked; or
  *  `why` it may not go: readDirect's own refusals, in its words (not a URL, the href's length, the port, a user name or
  *  password), no guard, or the guard's check failing within `ms` and the caller's signal (a check out of time too). */
@@ -102,7 +125,8 @@ type ReadWith = { readers: Readers; order: readonly FetchProvider[]; guard?: Gua
 
 /** The page at `url` read once, by the providers of `order` in turn, each turn recorded in `tries` as it is taken, once
  *  `admit` admits it (refused, no provider is asked, and the failed page says why). A provider that ends the order (the
- *  guarded direct fetch) answers whatever it reads. Any other is asked where its reader
+ *  guarded direct fetch) answers whatever it reads, each redirect it would follow to another host admitted first
+ *  (redirectsAdmitted). Any other is asked where its reader
  *  is given and not held and the guard passes the URL within `checkMs`, and is sent the URL as the guard checked it; why
  *  a read gave no page, or why a turn was not asked, is said on the page, and logged or recorded as its FetchShape says. */
 async function readOnce(url: unknown, { readers, order, guard, checkMs, options, log, tries, admit }: ReadWith): Promise<WebRead | WebUnread> {
@@ -115,8 +139,11 @@ async function readOnce(url: unknown, { readers, order, guard, checkMs, options,
     const reader = readers[id];
     if (!shape || !reader) continue;
     if (shape.ends) {
-      // Its failure, typed, is the receipt's, never the page's.
-      const { failure, ...read } = (await reader.read(url, options)) as (Read | Unread) & { failure?: Failure };
+      // A redirect to a host this read was not admitted for is admitted before it is followed (redirectsAdmitted).
+      const redirects = admit ? redirectsAdmitted(admit, url, options.beforeRedirect) : undefined;
+      // Its failure, typed, is the receipt's, never the page's: a redirect the admission refused, typed as that refusal.
+      const { failure: given, ...read } = (await reader.read(url, redirects ? { ...options, beforeRedirect: redirects.ask } : options)) as (Read | Unread) & { failure?: Failure };
+      const failure = (read.ok ? undefined : redirects?.refusal()) ?? given;
       // Why a provider ahead gave no page is logged as well as said, never with the URL.
       for (const miss of logged) log?.(miss.event, { said: miss.said, direct: read.ok ? "read" : "failed" });
       tries.push({ provider: id, outcome: read.ok ? "ok" : "error", ...(read.ok ? {} : { error: read.refused ?? read.error ?? "" }), ...(failure ? { failure } : {}) });
