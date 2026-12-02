@@ -249,6 +249,30 @@ whose stored cost was unknown that it read, those whose priced booking it wrote 
 heals on its next read). The rest stay unknown: a charge of no known cost, or a booking with no request to read. It
 names no run, and a store with no such run says nothing; quiet keeps it too.
 
+### Logs over OTLP
+
+With an OTLP endpoint set (`OTEL_EXPORTER_OTLP_ENDPOINT`, or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`), every one of these
+lines, and every line of a runner's log, is also sent (a notice the server writes straight to stderr outside this
+format, such as a start's notice or a fault's stack, is not) as an OpenTelemetry log record over OTLP/HTTP, to the logs endpoint
+as given or to the endpoint's `/v1/logs`. This is a change for a server that sets the endpoint for its traces: its log
+lines go to the same backend from this release on, and `OTEL_LOGS_EXPORTER=none` keeps them off while traces stay on.
+`OTEL_SDK_DISABLED=true` turns both off. The records take the traces' headers (`OTEL_EXPORTER_OTLP_HEADERS`, with
+`OTEL_EXPORTER_OTLP_LOGS_HEADERS` over them), resource (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`) and endpoint
+rule ([Traces](#traces-opentelemetry)). A record is the line itself, its time the line's `at`, its event name the line's
+`event`, and each of its fields an attribute under `agentrun.` (`agentrun.run`, `agentrun.status`); a line with a run
+carries the run's trace id, so a backend shows a run's lines in its trace. A runner's line in words about a run (a lost
+claim, an error while it held the run) carries `agentrun.run` and the run's trace id too. Its severity is INFO, WARN for a runner that
+lost a claim or refuses to claim, and ERROR for a runner's error, whichever stream the line is on. The runner's gauge
+line (`runner_gauge`, once a minute) is not sent, and `AGENTRUN_LOG=quiet` leaves the request lines out of the records
+as out of stdout. Before it is sent, a line is cut of every OTLP header value and of the runner's held secrets; a line
+on stdout stays as written. Records are sent in the background, so no line waits on the collector; a server or runner
+that stops waits at most 2 s to send what is left, and a process that exits at once (a fatal error) loses what it held.
+The first log line says that logs are on and where they go (`[otel] logs are on: records export to
+https://collector.example:4318`, the origin alone). A collector that is down costs the dropped records and the same
+lines as a trace export's (`[otel] a log export to ... failed at ...; its records were dropped: ...`, then at most one a
+minute), and an endpoint the rule refuses leaves logs off with one line (`[otel] logs are off: ...`). Unset, nothing of
+OpenTelemetry loads for them.
+
 ## Traces (OpenTelemetry)
 
 Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) and every run on a pi or CLI harness
