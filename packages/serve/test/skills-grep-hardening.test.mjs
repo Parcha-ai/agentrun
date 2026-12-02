@@ -118,6 +118,11 @@ test("a root grep whose folder side fails leaves no skill-grep worker running wh
   const reads = readingSkills(failing, skill(`${"a".repeat(40)}!`));
   const before = workers();
   const refused = await refusal(reads.grep("(a+)+$", { timeMs: 1500 }));
+  // A worker's thread outlives its "exit" event by a few ms (up to 6.5 ms measured on Node 24 under load; a third of the
+  // time it is still listed at the event). A worker left running would run on to grep's 1.5 s deadline, so 500 ms tells
+  // the two apart.
+  const settled = Date.now() + 500;
+  while (workers() > before && Date.now() < settled) await new Promise((resolve) => setTimeout(resolve, 10));
   const left = workers();
   assert.match(refused ?? "answered", /the disk's grep failed/);
   assert.equal(left, before, "the skills' grep worker ended before the grep threw");
