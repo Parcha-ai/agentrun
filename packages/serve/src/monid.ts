@@ -286,7 +286,7 @@ const NAMED_SCHEMAS = new Set(["properties", "patternProperties", "$defs", "defi
 
 /** An endpoint's input schema as one tool's (inspect's `input`: `pathParams`, `queryParams`, `body`, each a JSON
  *  Schema): an object of those parts, each required that requires a field, its local references rebased. */
-function inputSchema(input: unknown): Json {
+export function monidInputSchema(input: unknown): Json {
   const parts = isObject(input) ? input : {};
   const properties: Record<string, Json> = {};
   const required: string[] = [];
@@ -430,7 +430,7 @@ async function readPins(named: readonly { tool: string; parsed: ToolName }[], pi
       const res = await sharedRead(options.shared, `${keyId} inspect ${JSON.stringify([at.provider, at.endpoint])}`, () => client.inspect(at, options.signal), (answer) => answer.error === undefined, readsEnd, (): MonidAnswer => ({ error: OUT_OF_TIME }));
       if (res.status === 404) refused.push({ tool, message: `monid lists no endpoint ${at.endpoint} of a provider ${at.provider}.` });
       else if (res.error !== undefined) refused.push({ tool, message: `${tool} could not be pinned: monid's listing of it could not be read (${said(res.error)}).` });
-      else pin[tool] = { description: [res.description, res.summary].find((said): said is string => typeof said === "string" && said.trim() !== "")?.trim() ?? `${at.provider} ${at.endpoint}, an endpoint of monid's.`, input: inputSchema(res.input), usd: fixedUsd(res.price) ?? null };
+      else pin[tool] = { description: [res.description, res.summary].find((said): said is string => typeof said === "string" && said.trim() !== "")?.trim() ?? `${at.provider} ${at.endpoint}, an endpoint of monid's.`, input: monidInputSchema(res.input), usd: fixedUsd(res.price) ?? null };
     }
   };
   await Promise.all(Array.from({ length: Math.min(INSPECTS_AT_ONCE, queue.length) }, inspectOne));
