@@ -22,9 +22,9 @@ const named = (options) => JSON.stringify({ ...options, launchHook: Boolean(opti
 const offLines = (lines) => lines.filter((line) => line.includes(`event=${LAUNCH_HOOK_OFF} `));
 
 test("the line is said only for an API-only server with no hook: at error level, naming each decision, the switch and both settings", () => {
-  assert.deepEqual(HOOK_DECISIONS.map((one) => one.id), ["trigger_firings", "workspace_scans"]);
+  assert.deepEqual(HOOK_DECISIONS.map((one) => one.id), ["trigger_firings", "workspace_scans", "learning"]);
   const line = launchHookOffLine(true, false);
-  assert.match(line, /^at=\S+ event=launch_hook_off level=error off=trigger_firings,workspace_scans line="/);
+  assert.match(line, /^at=\S+ event=launch_hook_off level=error off=trigger_firings,workspace_scans,learning line="/);
   for (const words of ["AGENTRUN_API_ONLY=1", "AGENTRUN_LAUNCH_HOOK_URL", "AGENTRUN_LAUNCH_HOOK_SECRET", ...HOOK_DECISIONS.map((one) => `${one.id}: ${one.without}`)]) assert.ok(line.includes(words), `${words}: ${line}`);
   assert.deepEqual([launchHookOffLine(true, true), launchHookOffLine(false, false), launchHookOffLine(false, true)], [undefined, undefined, undefined]);
 });
@@ -35,7 +35,7 @@ test("a server's start says the no-hook state once when it is API-only with no h
     const { api, stop } = await serve(t, { runner: false, log: (line) => lines.push(line), ...options });
     const said = offLines(lines);
     assert.equal(said.length, i === 0 ? 1 : 0, `${named(options)}: ${lines.join("\n")}`);
-    if (i === 0) assert.match(said[0], / level=error off=trigger_firings,workspace_scans /);
+    if (i === 0) assert.match(said[0], / level=error off=trigger_firings,workspace_scans,learning /);
     const answer = await api("GET", "/capabilities");
     assert.equal(answer.status, 200, named(options));
     assert.equal(answer.body.features.launch_hook, options.launchHook !== undefined, named(options));
@@ -64,7 +64,7 @@ async function cliStart(t, extra) {
 test("the CLI: an API-only start with no hook prints the line once; the same start with the hook (as hosted) and a local start print none", { timeout: 120_000 }, async (t) => {
   const apiOnlyNoHook = await cliStart(t, { AGENTRUN_API_ONLY: "1" });
   assert.equal(offLines(apiOnlyNoHook.split("\n")).length, 1, apiOnlyNoHook);
-  assert.match(apiOnlyNoHook, /event=launch_hook_off level=error off=trigger_firings,workspace_scans /);
+  assert.match(apiOnlyNoHook, /event=launch_hook_off level=error off=trigger_firings,workspace_scans,learning /);
   const hosted = await cliStart(t, { AGENTRUN_API_ONLY: "1", AGENTRUN_LAUNCH_HOOK_URL: HOOK.url, AGENTRUN_LAUNCH_HOOK_SECRET: HOOK.secret });
   assert.equal(offLines(hosted.split("\n")).length, 0, hosted);
   const local = await cliStart(t, {});
