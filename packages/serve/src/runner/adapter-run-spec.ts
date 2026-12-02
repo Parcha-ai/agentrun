@@ -259,6 +259,9 @@ export interface AdapterSpecDeps {
    *  its own is handed its runner's (run-child-deps.ts): the rows the check reads and writes are the server's, which a
    *  run's process may not read. Absent, this process asks through its own store. */
   readonly toolCheck?: ToolCheck;
+  /** The launch hook's host's check of what a run is about to be given of what its agent learned (learning-judge.ts
+   *  servedCheckOf), handed and absent as `toolCheck` is. */
+  readonly servedCheck?: ServedCheck;
   /** A template eval's fakes, by the agent a run is of (template-eval.ts, from its case: EvalFakes). Only the eval's own
    *  runner, in the eval's process, is given it (runner/beside.ts); no environment variable, flag, setting or API field
    *  maps onto it. Absent, or undefined for a run: none. */
@@ -1080,7 +1083,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, deps: AdapterSpec
   // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts): its
   // # Learned section and the workflows its tool would run, once learnedFirst chose them; an item the host does not keep
   // is withheld, the run runs on without it. A server with no hook, or a run that learns nothing, asks nothing.
-  const served = start && !seedFailed(start) ? await servedLearning(servedCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }, { section: start.section, workflows: laidFirst.workflows, choice: laidFirst.choice }, launch) : undefined;
+  const served = start && !seedFailed(start) ? await servedLearning(deps.servedCheck ?? servedCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }, { section: start.section, workflows: laidFirst.workflows, choice: laidFirst.choice }, launch) : undefined;
   const learned: LearnedFirst = served ? { ...laidFirst, choice: served.choice, workflows: [...served.workflows] } : laidFirst;
   const firstChoice = learned.choice;
   // A replay run's call nodes: reads live through a cache seeded from the graded run's recorded calls, writes only ever

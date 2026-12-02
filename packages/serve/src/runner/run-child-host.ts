@@ -89,7 +89,7 @@ import { logLine } from "../print.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused } from "./loop-contract.js";
-import { toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
+import { servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion } from "../learning-judge.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -455,6 +455,15 @@ export function checkedCallOf(asked: unknown, run: { readonly agentId: string; r
   const call = asked as { tool?: unknown; arguments?: unknown } | null;
   if (!call || typeof call !== "object" || typeof call.tool !== "string") throw new ClaimRefused("a run's tool check names its tool");
   return { kind: "tool_check", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, tool: call.tool, arguments: call.arguments };
+}
+
+/** A run's process's ask of the host about what its run is about to be given of what its agent learned (learning-judge.ts
+ *  servedCheckOf), as its runner puts it: the items as the process sends them, and the run's agent, id and labels as
+ *  the runner's row says, as checkedCallOf puts a call. */
+export function servedAskOf(asked: unknown, run: { readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, runId: string): ServedQuestion {
+  const items = (asked as { items?: unknown } | null)?.items;
+  if (!Array.isArray(items)) throw new ClaimRefused("a run's served check names its items");
+  return { kind: "learning_served", agent_id: run.agentId, run_id: runId, labels: { ...run.labels }, items: items as ServedItem[] };
 }
 
 /** The settings a run's process may read, the server's own configuration its loop and tools read: its tool settings,
@@ -1652,6 +1661,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return void noteHold(args[0]);
               case "toolCheck":
                 return toolCheckOf(deps.store.settings, deps.data)(checkedCallOf(args[0], runRow, claim.runId));
+              case "servedCheck":
+                return servedCheckOf(deps.store.settings, deps.data)(servedAskOf(args[0], runRow, claim.runId));
               default:
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }

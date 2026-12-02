@@ -108,9 +108,12 @@ const CORRECTION = "- Answer in tables from now on.\n";
 const CLI_MODEL = "claude-haiku-5-5";
 const flowNamed = (name) => ({ ...answerFlow(), name });
 
-async function keeper(t, { hook, learning = true } = {}) {
+/** A server whose agent `keeper` has learned corrections and two promoted workflows (none with `learning` false), its
+ *  learning_judge row API-only with a hook when `hook` is given; `split`: each run in a process of its own, as the runner
+ *  subcommand runs them (run-child-host.ts), whose runner asks the host. */
+async function keeper(t, { hook, learning = true, split = false } = {}) {
   withEnv(t, {}, ["AGENT_MODEL_STRONG"]);
-  const server = await serve(t, { learning: "on", faux: LEARN, ...(hook ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}) });
+  const server = await serve(t, { learning: "on", faux: LEARN, ...(hook ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}), ...(split ? { childRuns: {} } : {}) });
   await made(server.api, agent("keeper", { learning, instructions: "Say your prompt.\nSay your tools." }));
   if (learning) {
     const etag = (await server.api("GET", "/agents/keeper/learning/corrections")).headers.get("etag");
@@ -130,13 +133,13 @@ async function given(api) {
 }
 const served = (hook) => hook.got.filter(({ sent }) => sent.kind === "learning_served");
 
-test("a run is given only what its hook's host kept: refused corrections never reach its prompt, an unjudged workflow is off its tool; the run completes, and its learning says what was withheld, and why", { timeout: 180_000 }, async (t) => {
+for (const [where, split] of [["", false], [" (a run in a process of its own: its runner asks)", true]]) test(`a run is given only what its hook's host kept: refused corrections never reach its prompt, an unjudged workflow is off its tool; the run completes, and its learning says what was withheld, and why${where}`, { timeout: 180_000 }, async (t) => {
   const verdicts = { corrections: "refuse", "workflow:brief": "keep" };
   const hook = await hookServer(t, (res, sent) => {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify(sent.kind === "learning_served" ? { verdicts: sent.items.filter(({ id }) => verdicts[id]).map(({ id }) => ({ id, verdict: verdicts[id] })) } : { verdict: "keep" }));
   });
-  const { api } = await keeper(t, { hook });
+  const { api } = await keeper(t, { hook, split });
   const { runId, text } = await given(api);
   const [ask, ...more] = served(hook);
   assert.equal(more.length, 0, "one ask a claim");

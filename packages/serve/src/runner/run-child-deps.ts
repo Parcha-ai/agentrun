@@ -171,6 +171,10 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     // writes are the server's, which this process may not read. A channel that fails leaves the call unchecked, unrun.
     toolCheck: (question) =>
       (channel.call("runner", "toolCheck", [{ tool: question.tool, arguments: question.arguments }]) as Promise<HostVerdict>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
+    // And what the run is about to be given of what its agent learned (run-child-host.ts servedAskOf): a channel that fails
+    // withholds it all.
+    servedCheck: (question) =>
+      (channel.call("runner", "servedCheck", [{ items: question.items }]) as Promise<HostVerdict | undefined>).catch(() => ({ unjudged: "the run's runner did not answer its check" })),
     ...(init.plane ? { claimedPlane: init.plane } : {}),
     ...(init.githubApi ? { githubApi: init.githubApi } : {}),
     ...(init.githubWeb ? { githubWeb: init.githubWeb } : {}),
