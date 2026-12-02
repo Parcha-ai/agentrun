@@ -57,8 +57,10 @@ setTimeout(() => {
 }, 1000);
 }
 `;
+// FIRST_UPLOADS names the packages uploaded alone before the others (release-preflight.mjs's firstUploads; none unless a run names one).
 const preflight = `export const releasePackages = ['a', 'b', 'c'];
 export const ownVersionPackages = ['c'];
+export const firstUploads = (process.env.FIRST_UPLOADS ?? '').split(' ').filter(Boolean);
 `;
 // The real check, run from the scratch directory as its root; the retries' waits are skipped, and each request is bounded by
 // HOSTED_TIMEOUT_MS (milliseconds) when the run sets it, so a hosted that never answers is seen in a second, not in 40.
@@ -79,12 +81,16 @@ if (tag) console.log(tag);
 console.error(line);
 process.exitCode = code;
 `;
-// Stub of the launcher's wait for older releases' launchers (scripts/release-cut.mjs --wait-for-older-launchers): logs it, and
-// fails for a run that sets OLDER_LAUNCHERS_FAIL, as a wait that can't read the runs would.
+// Stub of the launcher's wait for older releases' launchers (scripts/release-cut.mjs --wait-for-older-launchers --tag <tag>): logs it
+// with its tag, fails for a run that sets OLDER_LAUNCHERS_FAIL, as a wait that can't read the runs would, and prints the tag to
+// upload under: the one given, or for latest, superseded and the line saying why when NEWER_LAUNCHER names a newer release's launcher.
 const cut = `import { appendFileSync } from 'node:fs';
-if (process.argv[2] !== '--wait-for-older-launchers') { console.error('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
-appendFileSync('events.log', 'older-launchers\\n');
+const [flag, tagFlag, tag, ...rest] = process.argv.slice(2);
+if (flag !== '--wait-for-older-launchers' || tagFlag !== '--tag' || !tag || rest.length) { console.error('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
+appendFileSync('events.log', 'older-launchers ' + tag + '\\n');
+console.error('No release before this one has a launcher to upload.');
 if (process.env.OLDER_LAUNCHERS_FAIL) { console.error('the release runs could not be read'); process.exit(1); }
+console.log(tag === 'latest' && process.env.NEWER_LAUNCHER ? 'superseded\\nA newer release uploaded its launcher before this one: ' + process.env.NEWER_LAUNCHER + '. This launcher goes out under the superseded tag, so latest never moves back to it.' : tag);
 `;
 const FLOOR = '0.1.0-beta.68';
 const manifests = { a: { name: '@scope/a', version: '0.1.0-beta.99' }, b: { name: '@scope/b', version: '0.1.0-beta.99' }, c: { name: '@scope/launcher', version: '0.4.38', agentrun: { hostedServeFloor: FLOOR } } };
@@ -227,8 +233,7 @@ test('only the launcher waits for the registry to list the packages it pins, bes
   assert.ok(['a', 'b'].every(pkg => events.indexOf(`publish ${pkg}`) < events.indexOf('pins-listed c')), 'the others are published while the launcher waits');
   assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
   assert.deepEqual(events.filter(event => /^verified /.test(event)).sort(), ['verified a', 'verified b', 'verified c']);
-  assert.match(step, /verify-published\.mjs --package "\$package" --pins && node scripts\/release-cut\.mjs --wait-for-older-launchers && npm publish/);
-  assert.ok(events.indexOf('pins-listed c') < events.indexOf('older-launchers') && events.indexOf('older-launchers') < events.indexOf('publish-start c'), `then it waits for the older releases' launchers, then goes out: ${events.join(', ')}`);
+  assert.ok(events.indexOf('pins-listed c') < events.indexOf('older-launchers latest') && events.indexOf('older-launchers latest') < events.indexOf('publish-start c'), `then it waits for the older releases' launchers, then goes out: ${events.join(', ')}`);
 });
 
 test('pins npm never lists hold the launcher back as a refused publish: the others are published and verified, and the step fails naming it', async () => {
@@ -534,7 +539,8 @@ test('a re-run after a publish npm refused resumes: what went out is skipped, th
   assert.equal(again.status, 0, again.stderr);
   assert.deepEqual(again.npm, [published('b', 'latest')]);
   assert.ok(again.stdout.includes('Verified existing a') && again.stdout.includes('Verified existing c'));
-  assert.deepEqual(again.registryAsked, [distTagsPath('@scope/b')], 'a and c, already published, are not asked about');
+  assert.deepEqual(again.registryAsked, [distTagsPath('@scope/b'), distTagsPath('@scope/launcher')], 'a is not asked about; c, already published, only has latest read back');
+  assert.ok(again.stdout.includes("npm's latest @scope/launcher is 0.4.38, the version this release published."), again.stdout);
 });
 
 // Releases overlap in publish: each launcher waits for the older releases' launcher steps before its upload, then reads npm's latest
@@ -548,6 +554,68 @@ test('an older launcher that lands after this one fails the step after every ver
   assert.ok(stdout.split('\n').includes(`::error::${line}`), stdout);
   assert.ok(summary.split('\n').includes(`- ${line}`), 'and in the step summary');
   assert.match(stderr, /npm's latest names an older version than c published as latest\n$/);
+});
+
+// A re-run of an older release's publish job, after a newer release's launcher went out: the wait orders unfinished runs only, so it
+// also names newer launchers that went out, and this launcher goes out under superseded, never as latest.
+test('a launcher whose wait finds a newer release\'s launcher out goes under superseded: warned, no read-back, the step passes', async () => {
+  const { status, stdout, stderr, events, npm, registryAsked, summary } = await publish({ NEWER_LAUNCHER: 'v0.1.0-beta.100 (run 100)' });
+  assert.equal(status, 0, stderr);
+  assert.ok(events.includes('older-launchers latest'), 'asked with the tag the check chose');
+  assert.ok(npm.includes(published('c', 'superseded')), npm.join('\n'));
+  assert.ok(npm.includes(published('a', 'latest')) && npm.includes(published('b', 'latest')));
+  const line = 'A newer release uploaded its launcher before this one: v0.1.0-beta.100 (run 100). This launcher goes out under the superseded tag, so latest never moves back to it.';
+  assert.deepEqual(warnings(stdout), [line]);
+  assert.ok(summary.split('\n').includes(`- ${line}`));
+  assert.equal(registryAsked.filter(path => path === distTagsPath('@scope/launcher')).length, 1, 'the check read it once; nothing reads latest back');
+});
+
+test('a launcher held at next is waited for with next, and goes out at next whatever newer launchers there are', async () => {
+  const { status, stderr, events, npm } = await publish({ hosted: 404, NEWER_LAUNCHER: 'v0.1.0-beta.100 (run 100)' });
+  assert.equal(status, 0, stderr);
+  assert.ok(events.includes('older-launchers next'));
+  assert.ok(npm.includes(published('c', 'next')));
+});
+
+// A re-run after the read-back failed finds the launcher on npm and skips it; it reads latest back again from npm's dist-tags
+// alone, so the re-run fails too until an npm owner moves latest, and passes once latest names the launcher or newer.
+test('a re-run after a failed read-back fails again with the same command, and passes once latest is moved', async () => {
+  const landed = { '@scope/launcher': { latest: '0.4.37' } };
+  const [first, again, moved] = await publishRuns([{ landed }, { landed }, { landed: { '@scope/launcher': { latest: '0.4.38' } } }]);
+  assert.equal(first.status, 1);
+  assert.equal(again.status, 1);
+  assert.deepEqual(again.npm, [], 'nothing is published twice');
+  assert.ok(again.stdout.includes('Verified existing c'));
+  const line = `npm's latest @scope/launcher is 0.4.37 5 minutes after 0.4.38 went out as latest, so an older version may hold latest. This workflow can't move it (a trusted publisher can only publish); an npm owner runs: ${DIST_TAG}`;
+  assert.ok(again.stdout.split('\n').includes(`::error::${line}`), again.stdout);
+  assert.match(again.stderr, /npm's latest names an older version than c published as latest\n$/);
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.ok(moved.stdout.includes("npm's latest @scope/launcher is 0.4.38, the version this release published."));
+});
+
+test('a re-run after the launcher went out under superseded reads it back from the superseded tag, and passes', async () => {
+  const [first, again] = await publishRuns([{ NEWER_LAUNCHER: 'v0.1.0-beta.100 (run 100)', BAD: 'a' }, {}]);
+  assert.equal(first.status, 1);
+  assert.equal(again.status, 0, again.stderr);
+  assert.ok(again.stdout.includes("npm's superseded @scope/launcher is 0.4.38: an earlier try of this release published it under superseded, not latest."), again.stdout);
+});
+
+// serve goes up alone before the other release packages (firstUploads): npm listed it last in each release measured.
+test('the packages in firstUploads go up alone before the others, which then go up at once', async () => {
+  const { status, stderr, events, npm } = await publish({ FIRST_UPLOADS: 'b' });
+  assert.equal(status, 0, stderr);
+  assert.ok(events.indexOf('publish b') < events.indexOf('publish-start a'), `b's upload ends before a's starts: ${events.join(', ')}`);
+  assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
+  assert.ok(npm.includes(published('b', 'latest')));
+});
+
+test('a first upload npm refuses holds nothing back: the others go up and are verified, and the step fails naming it', async () => {
+  const { status, stderr, events, receipts } = await publish({ FIRST_UPLOADS: 'b', PUBLISH_FAILS: 'b' });
+  assert.equal(status, 1);
+  assert.ok(events.indexOf('publish-failed b') < events.indexOf('publish-start a'));
+  assert.deepEqual(publishes(events), ['publish a', 'publish c', 'publish-failed b']);
+  assert.deepEqual(receipts, { a: 'passed', b: undefined, c: 'passed' });
+  assert.match(stderr, /npm refused publishing b; every package published was verified/);
 });
 
 test('a launcher whose wait for the older launchers fails is held back as a refused publish; the others are published and verified', async () => {

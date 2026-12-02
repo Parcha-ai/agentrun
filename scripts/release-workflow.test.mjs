@@ -96,7 +96,7 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
 // A launcher held off `latest` for hosted is still published, by the publish step, at the `next` dist-tag
 // (release-publish-step.test.mjs runs the step). No later job publishes it and no second approval is asked: the workflow can't
 // move `latest` afterwards anyway, since a trusted publisher can't run `npm dist-tag`.
-test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', () => {
+test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
   assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
@@ -116,6 +116,11 @@ test('the publish job publishes everything, the launcher at next while hosted is
     assert.match(each, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
   }
   for (const { run: each = '' } of publish.steps) assert.doesNotMatch(each, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
+  // serve goes up alone first: npm listed it last in each release measured, and the launcher waits for it.
+  const { firstUploads, releasePackages, ownVersionPackages } = await import('./release-preflight.mjs');
+  assert.deepEqual(firstUploads, ['serve']);
+  assert.ok(firstUploads.every(each => releasePackages.includes(each) && !ownVersionPackages.includes(each)), 'a package the release packages step publishes');
+  assert.match(run, /import \{ firstUploads \} from '\.\/scripts\/release-preflight\.mjs'/);
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
   assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install box image image-release chart chart-public');

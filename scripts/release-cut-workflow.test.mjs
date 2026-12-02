@@ -68,8 +68,8 @@ test('release.yml locks pypi and box, one group each, and nothing else; publish 
   assert.equal(release.concurrency, undefined, 'no run-wide group: the jobs after the uploads hold nothing');
   const groups = Object.fromEntries(Object.entries(release.jobs).filter(([, job]) => job.concurrency).map(([name, job]) => [name, job.concurrency]));
   assert.deepEqual(groups, {
-    pypi: { group: 'pypi-beta-release', 'cancel-in-progress': false },
-    box: { group: 'box-beta-release', 'cancel-in-progress': false },
+    pypi: { group: 'pypi-beta-release', 'cancel-in-progress': false, queue: 'max' },
+    box: { group: 'box-beta-release', 'cancel-in-progress': false, queue: 'max' },
   });
   assert.deepEqual(['publish', ...Object.keys(groups)], UPLOAD_JOBS, 'the jobs the cut and the verify job read');
   for (const name of UPLOAD_JOBS) assert.equal(release.jobs[name].environment, 'npm-release', `${name} is under the approval`);
@@ -78,7 +78,7 @@ test('release.yml locks pypi and box, one group each, and nothing else; publish 
   const [packagesAt, launcherAt] = [names.indexOf(PUBLISH_STEPS.packages), names.indexOf(PUBLISH_STEPS.launcher)];
   assert.ok(packagesAt > 0 && launcherAt === packagesAt + 1, 'the steps the verify job and the launcher wait read, by those names, in that order');
   const launcher = publish.steps[launcherAt];
-  const order = ['verify-published.mjs --package "$package" --pins', 'release-cut.mjs --wait-for-older-launchers', 'npm publish'].map(part => launcher.run.indexOf(part));
+  const order = ['verify-published.mjs --package "$1" --pins', 'release-cut.mjs --wait-for-older-launchers --tag "$(cat "$dir/tag")"', 'npm publish'].map(part => launcher.run.indexOf(part));
   assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], 'the launcher waits for its pins, then for the older launchers, then uploads');
   assert.equal(launcher.env.GH_TOKEN, '${{ github.token }}', 'it reads the release runs');
   assert.equal(publish.permissions.actions, 'read', 'and their jobs');

@@ -352,25 +352,43 @@ jobs:
           # later with dist-tag carries no README. A held launcher goes out at next, and a package whose tag npm already holds at a
           # newer version under superseded (above). Each publish's output is kept in .release/ and printed once it ends. The
           # launcher waits for the next step.
+          upload() {
+            local archive tag
+            archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$1")"
+            tag="$(cat ".release/check/$1/tag")"
+            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$1.log" 2>&1
+          }
+          # What one upload did (the package, the upload's exit status), and its output.
+          record() {
+            if [ "$2" -eq 0 ]; then
+              echo "$1" >> .release/publish/published
+              [ "$(cat ".release/check/$1/tag")" = latest ] || { cat ".release/check/$1/note"; echo; } >> .release/publish/held
+            else
+              echo "$1" >> .release/publish/refused
+            fi
+            cat ".release/publish-$1.log"
+          }
+          # `firstUploads` (serve) go up alone, before the others: npm listed serve last in every release measured, and the launcher waits
+          # for it. A refused one is recorded as any refused publish and holds nothing back.
+          first=" $(node --input-type=module -e "import { firstUploads } from './scripts/release-preflight.mjs'; console.log(firstUploads.join(' '))") "
+          for package in "${queued[@]}"; do
+            [[ "$first" == *" $package "* && "$after_pins" != *" $package "* ]] || continue
+            status=0
+            upload "$package" || status=$?
+            record "$package" "$status"
+          done
           pids=()
           started=()
           for package in "${queued[@]}"; do
-            [[ "$after_pins" != *" $package "* ]] || continue
-            archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")"
-            tag="$(cat ".release/check/$package/tag")"
-            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$package.log" 2>&1 &
+            [[ "$after_pins" != *" $package "* && "$first" != *" $package "* ]] || continue
+            upload "$package" &
             pids+=("$!")
             started+=("$package")
           done
           for index in "${!pids[@]}"; do
-            package="${started[$index]}"
-            if wait "${pids[$index]}"; then
-              echo "$package" >> .release/publish/published
-              [ "$(cat ".release/check/$package/tag")" = latest ] || { cat ".release/check/$package/note"; echo; } >> .release/publish/held
-            else
-              echo "$package" >> .release/publish/refused
-            fi
-            cat ".release/publish-$package.log"
+            status=0
+            wait "${pids[$index]}" || status=$?
+            record "${started[$index]}" "$status"
           done
       # The launcher (`ownVersionPackages`) pins serve exactly, `npx @parcha/agentrun` runs whatever its latest names, and npm lists
       # serve last (about 7 minutes after the upload): published at once, the launcher's latest named a serve npm did not list yet,
@@ -387,13 +405,27 @@ jobs:
         run: |
           set -euo pipefail
           launchers="$(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))")"
+          # The wait prints the tag to upload under: the check's, or superseded in place of latest when a newer release's launcher went out
+          # already (a re-run of an older release's publish job, which the wait does not order), then the line saying why, which becomes
+          # the launcher's note. Each command that fails stops the launcher's upload, as a refused publish.
+          launch() {
+            local dir=".release/check/$1" archive out tag
+            archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$1")"
+            node scripts/verify-published.mjs --package "$1" --pins || return
+            out="$(node scripts/release-cut.mjs --wait-for-older-launchers --tag "$(cat "$dir/tag")")" || return
+            tag="${out%%$'\n'*}"
+            if [ "$tag" != "$(cat "$dir/tag")" ]; then
+              echo "$tag" > "$dir/tag"
+              printf '%s' "${out#*$'\n'}" > "$dir/note"
+              echo "${out#*$'\n'}"
+            fi
+            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/
+          }
           for package in $launchers; do
             [ "$(cat ".release/check/$package/action" 2> /dev/null || true)" = publish ] || continue
-            archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$package")"
-            tag="$(cat ".release/check/$package/tag")"
-            if { node scripts/verify-published.mjs --package "$package" --pins && node scripts/release-cut.mjs --wait-for-older-launchers && npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/; } > ".release/publish-$package.log" 2>&1; then
+            if launch "$package" > ".release/publish-$package.log" 2>&1; then
               echo "$package" >> .release/publish/published
-              [ "$tag" = latest ] || { cat ".release/check/$package/note"; echo; } >> .release/publish/held
+              [ "$(cat ".release/check/$package/tag")" = latest ] || { cat ".release/check/$package/note"; echo; } >> .release/publish/held
             else
               echo "$package" >> .release/publish/refused
             fi
@@ -424,9 +456,17 @@ jobs:
           done
           behind=()
           launchers="$(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))")"
+          # A launcher a re-run found on npm already (skipped above) is read back too, from npm's dist-tags alone: its earlier try's tag is
+          # gone with that try, so a re-run after a failed read-back fails again until an npm owner moves latest (publish-dist-tag.mjs).
           for package in $launchers; do
-            grep -qx "$package" .release/publish/published && [ "$(cat ".release/check/$package/tag")" = latest ] || continue
-            if line="$(node scripts/publish-dist-tag.mjs --package "$package" --tag latest --read-back 2>&1)"; then
+            if [ "$(cat ".release/check/$package/action" 2> /dev/null || true)" = skip ]; then
+              resumed=--resumed
+            elif grep -qx "$package" .release/publish/published && [ "$(cat ".release/check/$package/tag")" = latest ]; then
+              resumed=''
+            else
+              continue
+            fi
+            if line="$(node scripts/publish-dist-tag.mjs --package "$package" --tag latest --read-back $resumed 2>&1)"; then
               echo "$line"
             else
               echo "::error::$line"
@@ -499,6 +539,8 @@ jobs:
     concurrency:
       group: pypi-beta-release
       cancel-in-progress: false
+      # Every pending job waits its turn: by default GitHub keeps one pending job in a group and a newer one cancels it.
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: npm-release
@@ -805,6 +847,8 @@ jobs:
     concurrency:
       group: box-beta-release
       cancel-in-progress: false
+      # Every pending job waits its turn: by default GitHub keeps one pending job in a group and a newer one cancels it.
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: npm-release

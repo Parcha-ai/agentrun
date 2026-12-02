@@ -33,6 +33,11 @@ const isHeld = directory => JSON.parse(readFileSync(join(here, '..', 'packages',
 export const heldPackages = listedPackages.filter(isHeld);
 /** What a release publishes, in order: the listed packages that are not held. */
 export const releasePackages = listedPackages.filter(directory => !heldPackages.includes(directory));
+// Uploaded alone, before the other release packages (release.yml's publish job). npm listed serve last in each release measured
+// (beta.101, beta.102 and beta.104: 323 to 734 s after the upload, the last package uploaded), and the launcher waits for it. Uploaded
+// first, its time in npm's packument (time[version], when npm committed it) says whether npm works through a batch in order, or
+// whether serve's own processing takes that time.
+export const firstUploads = ['serve'];
 /**
  * The packages whose NOTICE may carry third-party notices after the repository's, each with what it ships that they cover. A notice
  * belongs to the package that ships what it covers; every other package's NOTICE is the root NOTICE exactly. A new appendix is a

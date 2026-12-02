@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, commitsSinceRelease, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, PUBLISH_STEPS, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForOlderLaunchers, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
+import { bumpText, commitsSinceRelease, launcherTag, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, newerLaunchers, NEWER_READ_RETRY_MS, NEWER_READ_TRIES, prepareCut, publishCut, PUBLISH_STEPS, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForOlderLaunchers, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -345,8 +345,8 @@ for (const { release, proven, tree, date } of golden) {
 
 // The release workflow's runs as GitHub lists them: newest first, `per_page` at a time, only runs filed under `status` when it is given
 // (a run's `filedAs`, the status GitHub's filter matches, is its status unless the test says otherwise), and each run's jobs: its
-// `jobs`, { name: status } (none listed when it has none; a job's status may be { status, steps: { name: status } }, the job and its
-// steps), or a number, an HTTP error for that read. Each poll (until the wait waits)
+// `jobs`, { name: status } (none listed when it has none; a job's status may be { status, conclusion, steps: { name: status } }, the
+// job and its steps, a step's status may be { status, conclusion }), or a number, an HTTP error for that read. Each poll (until the wait waits)
 // answers from the next state of all runs, the last one again once they run out; a number or a function answers every read of it.
 const releaseRuns = states => {
   const asked = [];
@@ -361,7 +361,7 @@ const releaseRuns = states => {
       const jobs = state.find(each => each.id === Number(jobsOf[1]))?.jobs ?? {};
       if (typeof jobs === 'number') return new Response(null, { status: jobs });
       return Response.json({ total_count: Object.keys(jobs).length, jobs: Object.entries(jobs).map(([name, status]) => (typeof status === 'object'
-        ? { name, status: status.status, steps: Object.entries(status.steps).map(([step, stepStatus]) => ({ name: step, status: stepStatus })) } : { name, status })) });
+        ? { name, status: status.status, ...(status.conclusion ? { conclusion: status.conclusion } : {}), steps: Object.entries(status.steps ?? {}).map(([step, stepStatus]) => ({ name: step, ...(typeof stepStatus === 'object' ? stepStatus : { status: stepStatus }) })) } : { name, status })) });
     }
     const query = new URL(url).searchParams;
     const runs = state.filter(run => !query.get('status') || (run.filedAs === undefined ? run.status : run.filedAs) === query.get('status')).slice(0, Number(query.get('per_page') ?? 30));
@@ -394,8 +394,8 @@ test('the cut waits while a release run has not started an upload job, and goes 
   const cases = [
     ['no jobs yet', run(4, 'v0.1.0-beta.86', 'pending'), /publish not listed, pypi not listed, box not listed/],
     ['in its verify job', run(4, 'v0.1.0-beta.86', 'in_progress', { gate: 'completed', verify: 'in_progress' }), /publish not listed/],
-    ...['queued', 'pending', 'waiting', 'requested'].flatMap(status => UPLOAD_JOBS.map(name =>
-      [`${name} ${status}`, run(4, 'v0.1.0-beta.86', status === 'waiting' ? 'waiting' : 'in_progress', uploads('in_progress', { [name]: status })), new RegExp(`${name} ${status}`)])),
+    ...['queued', 'pending', 'requested'].flatMap(status => UPLOAD_JOBS.map(name =>
+      [`${name} ${status}`, run(4, 'v0.1.0-beta.86', 'in_progress', uploads('in_progress', { [name]: status })), new RegExp(`${name} ${status}`)])),
   ];
   for (const [label, busy, named] of cases) {
     const runs = releaseRuns([[busy, ...done(2)], [busy, ...done(2)], [run(4, 'v0.1.0-beta.86', 'in_progress', uploads('in_progress', { box: 'completed' })), ...done(2)]]);
@@ -456,12 +456,27 @@ test('runs or jobs that cannot be read hold the wait: an HTTP error, no answer, 
   assert.match(said[0], /jobs of run 4: no list of jobs/);
 });
 
-test('a release that has not started its uploads when the budget runs out fails the cut, having created nothing, and says what to do', async () => {
-  const runs = releaseRuns([[run(5, 'v0.1.0-beta.86', 'waiting', uploads('waiting'))]]);
-  await assert.rejects(waitForRelease({ repository: 'o/r', ...runs, log: () => {} }),
-    /a release has not started its uploads after 40 minutes: v0\.1\.0-beta\.86 \(run 5, publish waiting, pypi waiting, box waiting\)\. Nothing was created; the next push's cut carries this commit's fragments/);
+// beta.104's box, re-run after a ghcr.io outage, waited 50 minutes at the npm-release approval, and the cut behind it failed after 40.
+test('upload jobs held at the npm-release approval do not hold the cut: they wait for a person, and the new release queues behind them', async () => {
+  for (const held of [uploads('waiting'), uploads('completed', { box: 'waiting' }), uploads('in_progress', { pypi: 'waiting', box: 'waiting' })]) {
+    const runs = releaseRuns([[run(5, 'v0.1.0-beta.104', 'waiting', held), ...done(2)]]);
+    const lines = [];
+    assert.equal(await waitForRelease({ repository: 'o/r', ...runs, log: line => lines.push(line) }), 0, JSON.stringify(held));
+    assert.deepEqual([runs.waits, lines], [[], []]);
+  }
+  const queued = releaseRuns([[run(5, 'v0.1.0-beta.104', 'in_progress', uploads('waiting', { box: 'queued' }))], [run(5, 'v0.1.0-beta.104', 'in_progress', uploads('waiting'))]]);
+  const lines = [];
+  assert.equal(await waitForRelease({ repository: 'o/r', ...queued, log: line => lines.push(line) }), 30_000, 'a job not yet at the approval still holds it');
+  assert.match(lines[0], /box queued/);
+});
+
+test('a release that has not started its uploads when the budget runs out does not fail the cut: it goes on with a warning naming it', async () => {
+  const runs = releaseRuns([[run(5, 'v0.1.0-beta.86', 'in_progress', uploads('in_progress', { box: 'pending' }))]]);
+  const lines = [];
+  assert.equal(await waitForRelease({ repository: 'o/r', ...runs, log: line => lines.push(line) }), RELEASE_WAIT_MS);
   assert.equal(RELEASE_WAIT_MS, 40 * 60_000);
   assert.equal(runs.waits.length, RELEASE_WAIT_MS / 30_000, 'every 30 seconds until the budget');
+  assert.equal(lines.at(-1), "::warning::A release has not started its uploads after 40 minutes: v0.1.0-beta.86 (run 5, publish in_progress, pypi in_progress, box pending; publish's packages not listed, launcher not listed). Cutting anyway: pypi's and box's concurrency groups queue every pending job, so the new release's jobs queue behind it.");
 });
 
 // The verify job's last step: the release's upload jobs start once every older release's pypi and box have ended and its publish job
@@ -541,6 +556,45 @@ test('the launcher step uploads with a warning once the budget runs out, and ref
   assert.equal(runs.waits.length, RELEASE_WAIT_MS / 30_000);
   assert.match(lines.at(-1), /^::warning::an older release's launcher has not been uploaded after 40 minutes: v0\.1\.0-beta\.100 \(run 100, .*launcher in_progress\)\. Uploading this launcher now; the read-back after it says where latest stands\.$/);
   for (const runId of [undefined, '', '0', 'abc', '12x']) await assert.rejects(waitForOlderLaunchers({ repository: 'o/r', runId, ...releaseRuns([[]]), log: () => {} }), /not a run id/, String(runId));
+});
+
+// A launcher about to go out as latest, after the wait for older launchers: newer runs whose launcher went out already. A re-run of an
+// older release's publish job can start after a newer launcher went out, which the wait never sees: it orders unfinished runs only.
+const launched = (launcher, job = {}) => ({ status: 'completed', conclusion: 'success', ...job, steps: { 'Set up job': 'completed', [PUBLISH_STEPS.packages]: { status: 'completed', conclusion: 'success' }, [PUBLISH_STEPS.launcher]: launcher } });
+test('newer runs whose launcher step succeeded are named, finished or not; older runs and launcher steps that did not succeed are not', async () => {
+  const runs = releaseRuns([[
+    run(104, 'v0.1.0-beta.104', 'in_progress', uploads('completed', { publish: { status: 'in_progress', steps: { [PUBLISH_STEPS.launcher]: 'in_progress' } } })),
+    run(103, 'v0.1.0-beta.103', 'completed', uploads('completed', { publish: launched({ status: 'completed', conclusion: 'failure' }) })),
+    run(102, 'v0.1.0-beta.102', 'in_progress', uploads('completed', { publish: launched({ status: 'completed', conclusion: 'success' }, { status: 'in_progress', conclusion: undefined }) })),
+    run(101, 'v0.1.0-beta.101', 'in_progress', uploads('completed', { publish: launched({ status: 'completed', conclusion: 'skipped' }) })),
+    run(100, 'v0.1.0-beta.100', 'in_progress', uploads('completed', { publish: launched({ status: 'completed', conclusion: 'success' }) })),
+    run(99, 'v0.1.0-beta.99', 'completed', uploads('completed', { publish: launched({ status: 'completed', conclusion: 'success' }) })),
+  ]]);
+  assert.deepEqual(await newerLaunchers({ repository: 'o/r', token: 't', runId: '100', ...runs }), ['v0.1.0-beta.102 (run 102)']);
+  assert.deepEqual(runs.asked.map(each => each.url), ['https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?per_page=20', ...[104, 103, 102, 101].map(id => `https://api.github.com/repos/o/r/actions/runs/${id}/jobs?per_page=100`)]);
+  assert.ok(runs.asked.every(each => each.auth === 'Bearer t'));
+  assert.deepEqual(await newerLaunchers({ repository: 'o/r', runId: 104, ...runs }), [], 'no newer run');
+});
+
+test('a newer run whose publish job has no launcher step (an older workflow) counts once that job succeeded', async () => {
+  const runs = releaseRuns([[
+    run(102, 'v0.1.0-beta.102', 'completed', uploads('completed', { publish: { status: 'completed', conclusion: 'success', steps: { 'Publish exact verified archives, every package at once': { status: 'completed', conclusion: 'success' } } } })),
+    run(101, 'v0.1.0-beta.101', 'completed', uploads('completed', { publish: { status: 'completed', conclusion: 'failure', steps: {} } })),
+    run(100, 'v0.1.0-beta.100', 'in_progress', uploads('completed')),
+  ]]);
+  assert.deepEqual(await newerLaunchers({ repository: 'o/r', runId: 100, ...runs }), ['v0.1.0-beta.102 (run 102)']);
+});
+
+test('reads that fail are tried again, and after the last try it throws, so the launcher is not published', async () => {
+  const later = releaseRuns([503, 503, [run(102, 'v0.1.0-beta.102', 'completed', uploads('completed', { publish: launched({ status: 'completed', conclusion: 'success' }) }))]]);
+  assert.deepEqual(await newerLaunchers({ repository: 'o/r', runId: 100, ...later }), ['v0.1.0-beta.102 (run 102)']);
+  assert.deepEqual(later.waits, [NEWER_READ_RETRY_MS, NEWER_READ_RETRY_MS]);
+  assert.deepEqual([NEWER_READ_TRIES, NEWER_READ_RETRY_MS], [3, 10_000]);
+  const jobsDown = releaseRuns([[run(102, 'v0.1.0-beta.102', 'completed', 502)]]);
+  await assert.rejects(newerLaunchers({ repository: 'o/r', runId: 100, ...jobsDown }), /^Error: the newer release runs could not be read \(runs\/102\/jobs\?per_page=100: 502, after 3 tries\), so this launcher was not published/);
+  assert.equal(jobsDown.waits.length, 2);
+  await assert.rejects(newerLaunchers({ repository: 'o/r', runId: 100, ...releaseRuns([() => Response.json({ nope: 1 })]) }), /no list of runs, after 3 tries/);
+  for (const runId of [undefined, '', '0', 'abc']) await assert.rejects(newerLaunchers({ repository: 'o/r', runId, ...releaseRuns([[]]) }), /not a run id/, String(runId));
 });
 
 test('the verify job finds an older release re-run however many runs are newer, and holds for its uploads', async () => {
@@ -623,4 +677,20 @@ test('the second cut is skipped when no commit before it since the last release 
   assert.equal(repo.git('rev-parse', 'v0.1.0-beta.15^1'), own);
   assert.equal(repo.git('rev-parse', 'v0.1.0-beta.16^1'), third);
   assert.ok(bare);
+});
+
+// The launcher step's answer (release-cut.mjs --wait-for-older-launchers --tag <tag>): its first line is the tag the step uploads under.
+test('the launcher\'s tag is the one given, or superseded with the reason when it was latest and a newer release\'s launcher went out', async () => {
+  const newer = () => releaseRuns([[run(102, 'v0.1.0-beta.102', 'completed', uploads('completed', { publish: launched({ status: 'completed', conclusion: 'success' }) })), run(99, 'v0.1.0-beta.99', 'completed')]]);
+  const lines = [];
+  assert.equal(await launcherTag({ tag: 'latest', repository: 'o/r', runId: '100', ...newer(), log: line => lines.push(line) }),
+    'superseded\nA newer release uploaded its launcher before this one: v0.1.0-beta.102 (run 102). This launcher goes out under the superseded tag, so latest never moves back to it.');
+  assert.deepEqual(lines, ['No release before this one has a launcher to upload.']);
+  for (const tag of ['next', 'superseded']) {
+    const runs = newer();
+    assert.equal(await launcherTag({ tag, repository: 'o/r', runId: '100', ...runs, log: () => {} }), tag);
+    assert.ok(!runs.asked.some(each => each.url.includes('/runs/102/jobs')), `${tag}: no newer run is asked about`);
+  }
+  assert.equal(await launcherTag({ tag: 'latest', repository: 'o/r', runId: '102', ...newer(), log: () => {} }), 'latest', 'no newer launcher');
+  for (const tag of [undefined, 'beta', '']) await assert.rejects(launcherTag({ tag, repository: 'o/r', runId: '100', ...newer() }), /usage: node scripts\/release-cut\.mjs --wait-for-older-launchers --tag <latest\|next\|superseded>/);
 });
