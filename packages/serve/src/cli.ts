@@ -15,6 +15,7 @@ import { REPEAT_MS, stopOnce, stopOnSignals } from "./stop-signals.js";
 import { resetPassword } from "./owner.js";
 import { banner } from "./print.js";
 import { errLine, flushLogRecords, LINES_FLUSH_MS, outLine } from "./line-out.js";
+import { flushTraces } from "./otel/tracer.js";
 import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "./sentry.js";
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
@@ -817,11 +818,11 @@ if (process.argv[2] === "eval-template") {
       const busy = runnerProc?.runner.held().length ?? 0;
       if (busy > 0 && drainMs > 0) console.error(`agentrun-serve: stopping: waiting up to ${Math.ceil(drainMs / 1000)} s for ${busy} ${busy === 1 ? "run" : "runs"} to finish ${busy === 1 ? "its turn" : "their turns"}`);
       // The counts' last write (telemetry.ts) is waited for once the runner has said its last run's end.
-      // Then the log records still batched (line-out.ts), within the lines' own bound: a server alone (no runner beside
-      // it) flushes nothing else at its stop.
-      // With SENTRY_DSN, the issues of faults met just before the stop, within the same bound (sentry.ts flushFaults).
+      // Then the log records still batched (line-out.ts), within the lines' own bound; with SENTRY_DSN, the issues of
+      // faults met just before the stop, within the same bound (sentry.ts flushFaults); and the request spans still
+      // batched (otel/request-spans.ts), within the traces' own bound (tracer.ts), which a server alone flushes here.
       return Promise.all([(runnerProc?.close() ?? Promise.resolve()).then(() => telemetry.close()), serve.close()])
-        .then(() => Promise.all([flushLogRecords(LINES_FLUSH_MS), flushFaults(SENTRY_FLUSH_MS)]))
+        .then(() => Promise.all([flushLogRecords(LINES_FLUSH_MS), flushFaults(SENTRY_FLUSH_MS), flushTraces()]))
         .then(() => undefined);
     },
     // The stop's deadline waits out the runner's whole close: its drain, then the stop of the loops left, so a run's end

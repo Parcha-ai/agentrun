@@ -131,7 +131,8 @@ import { modelKeyMisfit, modelKeyOf, modelKeyRequired, noServerKeyFor, runModelO
 import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
-import { shareHost } from "./share-host.js";
+import { SHARE_HOST_ROUTES, shareHost } from "./share-host.js";
+import { fixedOperationsOf, requestSpans, type RequestSpans, templatesOf } from "./otel/request-spans.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelFilter, labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
@@ -2312,6 +2313,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }).catch(() => undefined);
   const adapters = options.triggerAdapters ?? TRIGGER_ADAPTERS;
   const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters);
+  // Each operation's template (`/runs/{run_id}`), a request span's route: never the path, which holds ids.
+  const routeTemplates = templatesOf(openapi.paths as Record<string, unknown>);
+  const fixedOperations = fixedOperationsOf(openapi.paths as Record<string, unknown>);
   const sealKey = seal.key;
   // SDK runs' credentials are signed with a key from the seal key, never an API token: a rotation leaves them working.
   const sdkSecret = sdkRunSecret(sealKey);
@@ -2969,6 +2973,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const bearerOf = bearerCheck(tokens);
   const workspaceTokens = new Set(options.workspaceTokens ?? []);
   const tokenUsed = new WeakMap<IncomingMessage, string>();
+  // The operation each request was routed to and its route's template, for its span (otel/request-spans.ts): by routeOf
+  // for the route table, by serveRequest for the documented requests it answers before it (the MCP endpoint, the owner's
+  // session read, a share host's API). A request no route matched (the console's page and assets, a 404) has none.
+  const routed = new WeakMap<IncomingMessage, { operation: string; route?: string }>();
+  // The request spans, once this process's tracing has loaded: none before, none with tracing off (nothing loads then).
+  let spans: RequestSpans | undefined;
+  void requestSpans().then((made) => (spans = made), () => undefined);
   /** Whether `header` carries a token this server was started with: the one credential that stands in for the setup
    *  code (ownerRoute). A key made in the console never does. */
   const startToken = (header: string | undefined, req?: IncomingMessage): boolean => {
@@ -5863,6 +5874,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
     if (!matching.length) throw new ApiError("not_found", path.startsWith("/v2/") ? `no route /v2${path}: /v2 is in it twice. A path an answer gives (upload.url, a Location) starts at the server's root: send it to the server's address, not after the /v2 base.` : `no route ${path}`);
     const found = matching.find((r) => r.method === req.method || (req.method === "HEAD" && r.method === "GET"));
+    if (found) routed.set(req, { operation: found.name, route: routeTemplates.get(found.name) });
     if (!found) throw new ApiError("method_not_allowed", `${req.method} is not a method of ${path}`, {}, { allow: [...new Set(matching.map((r) => r.method))].join(", ") });
     // Liveness, from memory alone (liveness.ts): first, before anything that may read the store.
     if (found.name === "getLive") {
@@ -7873,6 +7885,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const serveRequest = (req: IncomingMessage, res: ServerResponse) => {
     const requestId = requestIdOf(req);
     res.setHeader("x-request-id", requestId);
+    // Its span, with tracing on, once its answer is sent: by the operation it was routed to, from its start.
+    const tracing = spans;
+    if (tracing) {
+      const startedAt = Date.now();
+      res.once("finish", () => {
+        const at = routed.get(req);
+        if (at) tracing.served({ method: req.method ?? "GET", operation: at.operation, route: at.route, status: res.statusCode, startedAt, endedAt: Date.now(), requestId });
+      });
+    }
     if (log && !quiet) {
       const started = performance.now();
       const method = req.method ?? "GET";
@@ -7955,15 +7976,24 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (workspaceTokens.size && workspaceTokens.has(bearerOf(req.headers.authorization) ?? "")) return fail(new ApiError("forbidden", `This token's every request carries the ${WORKSPACE_NAME} header (${WORKSPACE_TOKENS_ENV}): send it.`));
     // The share host (share-host.ts): /r/ alone, before the page, the owner's routes, the MCP endpoint, the token-less
     // hooks or the token check read anything of the request; every other address is its 404.
-    if (shareRoute) return void shareRoute(req, res, raw).catch(fail);
+    if (shareRoute) {
+      const api = SHARE_HOST_ROUTES.find((each) => each.method === req.method && each.pattern.test(raw));
+      if (api) routed.set(req, { operation: api.name, route: api.path });
+      return void shareRoute(req, res, raw).catch(fail);
+    }
     // API-only (api-only.ts): any address but the run routes is refused here, before the page, the owner's routes, the
     // MCP endpoint, the token-less hooks or the token check read anything of the request.
     if (options.apiOnly && !servedApiOnly(ROUTES, req.method, raw, apiOnlyMcpOrigins.length > 0, options.launchHook !== undefined)) return fail(new ApiError("not_found", apiOnlyRefusal(raw)));
     // The addresses answered before the route table, by pre-routes.ts's one list (each documented, or unpublished with why).
     // Before the page: its cookie must not stand in for the token on the owner's own routes, nor on the MCP endpoint.
     const pre = preRouteOf(raw);
-    if (owner && pre === "owner") return void ownerRoute(req, res, raw.slice(3), owner).catch(fail);
-    if (pre === "mcp") return void mcp(req, res).catch(fail);
+    // A documented operation answered here, before the route table, is named for its span as routeOf names the table's.
+    const answeredHere = (): void => {
+      const operation = fixedOperations.get(`${req.method ?? "GET"} ${raw}`);
+      if (operation) routed.set(req, { operation, route: raw });
+    };
+    if (owner && pre === "owner") return void (answeredHere(), ownerRoute(req, res, raw.slice(3), owner).catch(fail));
+    if (pre === "mcp") return void (answeredHere(), mcp(req, res).catch(fail));
     if (pre === "llms") return void answerLlms(req, res).catch(fail);
     if (pre === "skill") return void answerSkill(req, res).catch(fail);
     if (answerPage(req, res, raw, { token, authFailed, console: options.console, takesBytes, ...(owner ? { owner } : {}), ...(consoleSessions ? { sessions: consoleSessions } : {}), ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}) })) return;
