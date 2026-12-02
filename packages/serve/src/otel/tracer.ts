@@ -408,6 +408,8 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
             if (!chats.delete(span)) return;
             const attributes = chatAttributes(on, asked, usage, ended, answered);
             span.setAttributes(attributes);
+            // A request a plan billed: the run's own span says the run is billed to a plan, as the request's does.
+            if (attributes["agentrun.billing"] === "plan") root?.setAttribute("agentrun.billing", "plan");
             if (attributes["error.type"] !== undefined) span.setStatus({ code: api.SpanStatusCode.ERROR });
             span.end();
           }, undefined);

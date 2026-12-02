@@ -46,7 +46,8 @@ Then open **Explore → Agents** in Sentry ([Sentry: Agents][sentry-agents]):
   cache included), `gen_ai.usage.cache_read.input_tokens`, the cache write, and `gen_ai.usage.output_tokens`.
 - **Cost**: Sentry prices each `chat` span from its tokens and model when its price list knows the model
   ([Sentry: model costs][sentry-costs]); an unknown model costs 0 there. A request billed to a plan, and every turn of a
-  plan harness, has `agentrun.billing=plan` and no token counts, so Sentry gives it no cost.
+  plan harness, has `agentrun.billing=plan` and no token counts, so Sentry gives it no cost. The run's `invoke_agent`
+  span carries `agentrun.billing=plan` too, so the Agents view can tell a plan run from one with an unknown price.
 - **Conversations**: spans grouped by `gen_ai.conversation.id`, which is the run id. Content is off: no span holds a
   prompt, a message, or a tool's arguments or result, so a conversation shows its calls and no transcript.
 
