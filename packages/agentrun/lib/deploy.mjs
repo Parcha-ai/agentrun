@@ -6,9 +6,10 @@
 // a terminal, or with --yes), and a lock written: DIR/.agentrun/deploy.json for a folder, a file of the CLI's config
 // (deploy.<hash>.json, by this install's address and the agent's id) for an install's agent. The lock names the target,
 // the agent and its revision, and the package's sha256: the next deploy of the same package is up to date and sends
-// nothing that writes; a changed one writes the agent's next revision; one whose target was edited since the lock is
-// refused unless --force. `deploy rollback` makes the agent's previous revision current; `deploy delete` deletes the
-// agent there and the lock here. Exit codes: 0 done or up to date, 2 refused (bad input, a link in the folder, edited on
+// nothing that writes (unless --force, which applies it again); a changed one writes the agent's next revision; one
+// whose target was edited since the lock is refused unless --force. `deploy rollback` makes the agent's previous
+// revision current; `deploy delete` deletes the agent there and the lock here.
+// Exit codes: 0 done or up to date, 2 refused (bad input, a link in the folder, edited on
 // the target, not confirmed), 3 not runnable yet (keys or MCP servers the target lacks: nothing is made, the setup page
 // printed when the target gives one), 1 the target refused otherwise or could not be reached, or deployed but
 // --pause-source left a schedule on, 4 no token for it, 5 an operation the target does not offer.
@@ -599,8 +600,9 @@ async function deploy(ctx) {
 
   // The lock's agent as the target has it now: not there (refused), edited since (refused unless --force), or the same
   // revision with the same package (up to date: nothing sent that writes, unless --params asks for parameters the lock
-  // can't vouch for; the apply then keeps the revision when they are the same). With no lock, the agent --agent names,
-  // onto its current revision.
+  // can't vouch for, or --force asks for the package to be applied again, to take what the target decides now, such as
+  // a model its gateway has listed since; the apply then keeps the revision when nothing differs). With no lock, the
+  // agent --agent names, onto its current revision.
   let onto;
   if (!lock && picked !== undefined && picked !== "new") {
     const { status, value: agent } = await to.call("GET", `/agents/${enc(picked)}`, undefined, [404, 410]);
@@ -613,7 +615,7 @@ async function deploy(ctx) {
     if (status !== 200) throw fail(2, `The agent ${lock.agent_id} that ${from.lock.file} names is not on ${to.base} for this sign-in: it was deleted there, or it is another workspace's. Nothing was written: sign in to the workspace that has it, --agent ID deploys onto an agent here, or --agent new makes another (the lock then names it).`);
     else {
       if (agent.revision !== lock.revision_id && !values.force) throw fail(2, `The agent ${lock.agent_id} was edited on ${to.base} since this lock was written; --force to replace it with this package (its current revision is not the one ${from.lock.file} names).`);
-      if (agent.revision === lock.revision_id && lock.package_sha256 === sha && parameters === undefined) {
+      if (agent.revision === lock.revision_id && lock.package_sha256 === sha && parameters === undefined && !values.force) {
         say(io, `This package is up to date on ${to.base}: the agent ${lock.agent_id}, revision ${lock.revision_id}. Nothing was sent.`);
         const code = from.kind === "agent" ? await sourceSchedules(io, from, values) : 0;
         ctx.io.stdout.write(`${JSON.stringify({ status: "up_to_date", target: to.base, agent_id: lock.agent_id, revision_id: lock.revision_id, package_sha256: sha })}\n`);
@@ -808,7 +810,7 @@ export const DEPLOY = {
     SOURCE,
     TO,
     ["--yes", "apply without asking (needed off a terminal)"],
-    ["--force", "replace an agent edited on the target since the last deploy"],
+    ["--force", "replace an agent edited on the target since the last deploy; apply an up-to-date package again"],
     ["--params FILE", "the package's parameters, a JSON object"],
     ["--pause-source", "an install agent: turn its schedules off on this install once deployed (else they fire in both places); exits 1, once deployed, when it could not turn every one off"],
     ["--agent ID|new", "with no lock for the target: deploy onto its agent ID, or make another agent (new), where it has one this package made with these parameters; with a lock, only the lock's agent while this sign-in can read it there (one it can't, any)"],

@@ -9401,6 +9401,9 @@ class _CapabilitiesLearningRequired(TypedDict):
 
 class CapabilitiesLearning(_CapabilitiesLearningRequired, total=False):
     approve_needs: Literal["password"]
+    kept: bool
+    judged_by: Literal["host"] | None
+    not_kept: Literal["no_launch_hook"]
 
 
 class _CapabilitiesPlacesRequired(TypedDict):

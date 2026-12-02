@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { fold } from './changes.mjs';
-import { breakingEntries, changelogSection, installLines, MAX_BODY, packageBreaking, releaseNotes, releaseVersions } from './release-notes.mjs';
+import { breakingEntries, cappedAdvisories, changelogSection, installLines, MAX_ADVISORIES, MAX_BODY, packageBreaking, releaseNotes, releaseVersions } from './release-notes.mjs';
 
 const exec = promisify(execFile);
 
@@ -363,4 +363,20 @@ test("the notes list the release audit's advisories before the install lines, an
   assert.equal(releaseNotes({ section, install, advisories: '  \n', tag: 'v0.1.0-beta.43', repository: 'o/r' }), `${section}\n\n${install}\n`);
   const cut = releaseNotes({ section: `${'- a long entry.\n'.repeat(MAX_BODY / 8)}`, install, advisories, tag: 'v0.1.0-beta.43', repository: 'o/r' });
   assert.ok(cut.length <= MAX_BODY && cut.endsWith(`## Dependency advisories\n\n${advisories.trim()}\n\n${install}\n`));
+});
+
+test('a long advisory report is cut after a whole line to MAX_ADVISORIES, says how many lines it left out and links the full report; the notes stay under MAX_BODY', () => {
+  const line = i => `- tar (high): [GHSA-${String(i).padStart(4, '0')}-bbbb-cccc](https://github.com/advisories/x) ${'a title '.repeat(10)}, <8.0.0: not accepted`;
+  const report = ['npm audit names 5000 advisories.', '', ...Array.from({ length: 5000 }, (_, i) => line(i))].join('\n');
+  const url = 'https://github.com/o/r/actions/runs/1';
+  const capped = cappedAdvisories(report, url);
+  assert.ok(capped.length <= MAX_ADVISORIES, `${capped.length}`);
+  const lines = capped.split('\n');
+  assert.ok(report.startsWith(lines.slice(0, -1).join('\n') + '\n'), 'whole lines, from the start');
+  const left = report.split('\n').length - (lines.length - 1);
+  assert.equal(lines.at(-1), `- ...and ${left} more lines: the full report is [the release run's release-audit artifact](${url}).`);
+  assert.equal(cappedAdvisories('short', url), 'short');
+  const notes = releaseNotes({ section: `${'- a long entry.\n'.repeat(MAX_BODY / 8)}`, install: '## Install\n\n- x', advisories: report, advisoriesUrl: url, tag: 'v0.1.0-beta.43', repository: 'o/r' });
+  assert.ok(notes.length <= MAX_BODY, `${notes.length}`);
+  assert.ok(notes.endsWith(`## Dependency advisories\n\n${capped}\n\n## Install\n\n- x\n`));
 });

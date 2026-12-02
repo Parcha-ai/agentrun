@@ -33,6 +33,10 @@ export interface BeforeRequestOptions {
   /** The run's allowances now (a raise's, else its launch's), read before every request: what only one provider's charges
    *  draw, each first, then the pool (the cap less all of them). None or empty: the cap alone, as ever (roomOf). */
   allowances?(): readonly Allowance[] | undefined;
+  /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
+   *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
+   *  allowance. It is booked as ever, under its provider. Undefined: none. */
+  absorbs?(provider: string): boolean;
 }
 
 /** One provider's allowance on a run: the dollars only the charges that provider names draw. */
@@ -97,11 +101,16 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // any paid step, so every refusable step after it sees it. Only a figure is money: one that is not goes to the rule.
     if (request.paid?.owed && isFigure(request.feeUsd ?? 0)) return { holdUsd: request.feeUsd ?? 0 };
     const asked = capRequestOf(`turn-${request.turn}`, request, options);
+    const absorbed = (by: string | undefined): boolean => by !== undefined && options.absorbs?.(by) === true;
+    // A step the host absorbs is never asked of the rule: held at its fee when it has one, else at nothing.
+    const provider = request.paid ? request.paid.charged_by : asked.model.chargedBy;
+    if (absorbed(provider)) return isFigure(request.feeUsd ?? 0) ? { holdUsd: request.feeUsd ?? 0 } : undefined;
     // Each request in flight at what the host held for it, else its worst case at the limit it was admitted with; one with
     // neither (no hold, no price or no measure) cannot be kept within the cap: refused for good, as an unmeasured input.
     let inFlight = 0;
     const flights: { chargedBy?: string; figure: number }[] = [];
     for (const flight of request.inFlight) {
+      if (absorbed(flight.chargedBy)) continue;
       const figure = isFigure(flight.holdUsd) ? flight.holdUsd : worstOf(options.modelOf(flight.model, flight.route), flight.inputTokensMax, flight.outputTokensMax);
       if (figure === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
       inFlight += figure;
@@ -112,14 +121,16 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // makes the run's spend or holds unknown, refused by the rule, never free and never room. Each part is checked before
     // it is summed: a positive part would hide a negative one in the sum ($1 and -$0.50 read as a valid $0.50).
     const toolSpent = options.spentUsd ? options.spentUsd() : 0;
-    const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd + toolSpent : null;
+    // What the providers the host absorbs spent is not the run's to cap.
+    const absorbedUsd = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0);
+    const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !absorbed(by)));
+    const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
     const toolHeld = options.heldUsd ? options.heldUsd() : 0;
     const heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
     // On a run with allowances, what the step may draw: its provider's allowance (the one its charge names: a paid call's
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
     const allowances = options.allowances?.();
-    const provider = request.paid ? request.paid.charged_by : asked.model.chargedBy;
-    const room: AllowanceRoom | undefined = allowances?.length && spentUsd !== null && heldUsd !== null ? allowanceRoomOf(allowances, capUsd, provider, spentUsd, heldUsd, request.spentByUsd, flights) : undefined;
+    const room: AllowanceRoom | undefined = allowances?.length && spentUsd !== null && heldUsd !== null ? allowanceRoomOf(allowances, capUsd, provider, spentUsd, heldUsd, ownSpentBy, flights) : undefined;
     const within = room ? { room } : {};
     // A paid tool call (a web search's request, a monid call): held at its price, by the rule's tool judgement (main's
     // paidCall), its words naming it, beside the run's spend and holds.

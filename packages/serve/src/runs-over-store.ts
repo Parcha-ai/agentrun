@@ -427,7 +427,10 @@ export async function approve(store: RunsStore, moment: RunMoment, id: string, d
   if (decision === "allow" && !confirmed && moment.destructiveIds?.has(id)) throw invalid([{ field: "confirm_destructive", reason: "missing", message: `The tool call ${id} is one its MCP server marks destructive. To allow it, confirm a second time and send the allow again with confirm_destructive: true.`, example: true }]);
   const ending = await endBefore(store, moment.id);
   if (ending) throw alreadyAnswered(id, ending.decision);
-  const body: Record<string, unknown> = { approval: id, ...(note !== undefined ? { note } : {}) };
+  // The card the person answered, as this view shows it (approval-card.ts): a runner lets the call go only with the tool
+  // and arguments that card names, whatever the run writes in its journal after.
+  const card = moment.approvalCards?.get(id);
+  const body: Record<string, unknown> = { approval: id, ...(note !== undefined ? { note } : {}), ...(card !== undefined ? { card } : {}) };
   let sent: { id: number };
   try {
     sent = await sendCommand(store, moment.id, { kind: decision === "allow" ? "approve" : "deny", body });

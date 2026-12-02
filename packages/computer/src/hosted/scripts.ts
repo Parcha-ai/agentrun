@@ -118,22 +118,27 @@ const START_SCRIPT = ["# agentrun-computer: start", "l=$1; shift", ROOT, `exec $
 export const READ_COPIES = `${SOCKET_DIR}-read`;
 
 /**
- * read-stage: [uid, gid, path, copy]. Copies path to copy, the file opened as uid:gid with no supplementary groups, as
- * the daemon opens it (setpriv, util-linux), so the copy holds only what the daemon's user can read; root writes the copy
- * under umask 077 in its directory, READ_COPIES. A copy that fails is removed, and the script fails: where setpriv is
- * missing or takes no --reuid, every copy fails, and the daemon reads the file.
+ * read-stage: [uid, gid, path, copy, max]. Copies at most max bytes of path to copy (head -c, in coreutils and busybox),
+ * the file opened as uid:gid with no supplementary groups, as the daemon opens it (setpriv, util-linux), so the copy
+ * holds only what the daemon's user can read; root writes the copy under umask 077 in its directory, READ_COPIES. The
+ * cap holds the copy, and the time and room it takes, to the size the caller expects, however large the file has grown
+ * since. A copy that fails is removed, and the script fails: where setpriv is missing or takes no --reuid, every copy
+ * fails, and the daemon reads the file.
  */
 const READ_STAGE_SCRIPT = [
 	"# agentrun-computer: read-stage",
 	ROOT,
-	`exec $p sh -c 'umask 077; mkdir -p "\${3%/*}" && chmod 0700 "\${3%/*}" && setpriv --reuid="$0" --regid="$1" --clear-groups -- cat -- "$2" >"$3" || { rm -f -- "$3"; exit 1; }' "$@"`,
+	`exec $p sh -c 'umask 077; mkdir -p "\${3%/*}" && chmod 0700 "\${3%/*}" && setpriv --reuid="$0" --regid="$1" --clear-groups -- head -c "$4" -- "$2" >"$3" || { rm -f -- "$3"; exit 1; }' "$@"`,
 ].join("\n");
 
 /** read-unstage: [copy]. Removes a copy read-stage made. */
 const READ_UNSTAGE_SCRIPT = ["# agentrun-computer: read-unstage", ROOT, 'exec $p rm -f -- "$1"'].join("\n");
 
-/** The read-stage argv: path copied to copy, read as uid:gid. */
-export const readStage = (uid: string, gid: string, path: string, copy: string): string[] => argvOf(READ_STAGE_SCRIPT, [uid, gid, path, copy]);
+/** The read-stage argv: at most max bytes of path copied to copy, read as uid:gid. max is a whole number above 0. */
+export const readStage = (uid: string, gid: string, path: string, copy: string, max: number): string[] => {
+	if (!Number.isSafeInteger(max) || max < 1) throw new RangeError(`read-stage's cap is a whole number of bytes above 0: ${max}`);
+	return argvOf(READ_STAGE_SCRIPT, [uid, gid, path, copy, String(max)]);
+};
 
 /** The read-unstage argv: copy removed. */
 export const readUnstage = (copy: string): string[] => argvOf(READ_UNSTAGE_SCRIPT, [copy]);

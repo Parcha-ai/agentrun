@@ -1,0 +1,187 @@
+// The host's judge of what an agent learns (learning-judge.ts): on an API-only server, a correction (corrections.md as it
+// would be saved) and a compiled workflow are POSTed to the launch hook's host, signed with its secret, `kind` in the
+// signed body, before either is kept. The host answers keep or refuse; anything else, or nothing within the bound, is
+// unjudged, which keeps nothing. The secret is the server's alone: a runner beside the server asks its judge in its
+// process, and a runner apart writes the ask to the store, where the server's relay answers it. Which servers judge is
+// the row the server writes at its start; a missing row (an older server) or a self-hosted one judges nothing. The hook's
+// receiver here is a server on 127.0.0.1 that checks the signature as any receiver would (trigger-support.mjs hookServer).
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { openSqliteStore } from "../dist/store/index.js";
+import { serve } from "./support.mjs";
+import { hookServer } from "./trigger-support.mjs";
+
+const { mintSecret, verify } = await import("../dist/standard-webhooks.js");
+const { askHost, askThroughStore, besideLearningJudge, LEARNING_ASK_PREFIX, LEARNING_ASKS_MAX, LEARNING_JUDGE_KEY, LEARNING_JUDGE_MS, learningJudgeOf, startLearningRelay, writeLearningJudge } = await import("../dist/learning-judge.js");
+
+const QUESTION = { kind: "learning_correction", agent_id: "agent-1", run_id: "run-1", round: 1, correction: { line: "- Use metric units.", file: "- Always cite sources.\n- Use metric units.\n" } };
+const ask = (id = "lrn_1") => ({ ...QUESTION, event_id: id });
+const answerWith = (status, body) => (res) => {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(typeof body === "string" ? body : JSON.stringify(body));
+};
+
+/** A SQLite store in a directory of its own (server role), and a runner's handle on the same data when asked. */
+async function stores(t) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-learning-judge-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const opened = [server];
+  t.after(async () => {
+    for (const store of opened) await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const runner = async () => {
+    const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+    opened.push(store);
+    return store;
+  };
+  return { dir, server, runner };
+}
+const asksIn = async (store) => (await store.settings.all({ prefix: LEARNING_ASK_PREFIX })).length;
+
+test("the host's answer: keep, refuse with its category, and any other answer unjudged; signed with the hook's secret, its event id the webhook-id", async (t) => {
+  const cases = [
+    { name: "keep", status: 200, body: { verdict: "keep" }, want: { keep: true } },
+    { name: "refuse with a category", status: 200, body: { verdict: "refuse", category: "violent_extremism" }, want: { refused: true, category: "violent_extremism" } },
+    { name: "refuse with a category in no category's shape", status: 200, body: { verdict: "refuse", category: "Bad <b>" }, want: { refused: true } },
+    { name: "2xx with no verdict", status: 200, body: {}, want: /names no verdict/ },
+    { name: "2xx not JSON", status: 200, body: "ok", want: /not JSON/ },
+    { name: "an outage", status: 503, body: { error: "moderation_unavailable" }, want: /answered 503/ },
+    { name: "an unknown kind", status: 422, body: { error: "invalid_learning_event" }, want: /answered 422/ },
+    { name: "a redirect, not followed", status: 302, body: {}, want: /answered 302/ },
+  ];
+  for (const one of cases) {
+    const secret = mintSecret();
+    const hook = await hookServer(t, answerWith(one.status, one.body));
+    const verdict = await askHost({ url: hook.url, secret }, ask(`lrn_${one.status}`), Date.now() + LEARNING_JUDGE_MS);
+    if (one.want instanceof RegExp) assert.match(verdict.unjudged ?? "", one.want, `${one.name}: ${JSON.stringify(verdict)}`);
+    else assert.deepEqual(verdict, one.want, one.name);
+    const [{ headers, body, sent }] = hook.got;
+    assert.equal(verify(secret, headers, body, Date.now()), undefined, `${one.name}: signed with the hook's secret`);
+    assert.equal(headers["webhook-id"], `lrn_${one.status}`, "the ask's event id is the message's id");
+    assert.deepEqual(sent, ask(`lrn_${one.status}`), "the question whole, its kind in the signed body");
+  }
+});
+
+test("a host that does not answer within the bound is unjudged", async (t) => {
+  const hook = await hookServer(t, () => new Promise(() => {}));
+  const verdict = await askHost({ url: hook.url, secret: mintSecret(), bound: () => AbortSignal.timeout(50) }, ask(), Date.now() + LEARNING_JUDGE_MS);
+  assert.match(verdict.unjudged ?? "", /did not answer within 10 s/, JSON.stringify(verdict));
+});
+
+test("which servers judge, by the row the server wrote: none with no row or a self-hosted row (nothing asked); an API-only server with no hook keeps nothing", async (t) => {
+  const { dir, server } = await stores(t);
+  const judge = learningJudgeOf(server.settings, dir);
+  assert.equal(await judge(QUESTION), undefined, "no row (a server from before it): judged by none, kept as always");
+  await writeLearningJudge(server.settings, { judged: false, relay: true });
+  assert.equal(await judge(QUESTION), undefined, "a self-hosted server judges nothing, its hook or not");
+  await writeLearningJudge(server.settings, { judged: true, relay: false });
+  assert.match((await judge(QUESTION)).unjudged, /no launch hook/, "API-only with no hook: unjudged, so nothing is kept");
+  assert.equal(await asksIn(server), 0, "and nothing is asked");
+  await server.settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: "yes" });
+  assert.match((await judge(QUESTION)).unjudged, /could not be read/, "a row it can't read keeps nothing");
+});
+
+test("a runner apart asks through the store: the server's relay asks the host and writes the verdict, and the runner takes its row back", async (t) => {
+  const { dir, server, runner } = await stores(t);
+  const secret = mintSecret();
+  const hook = await hookServer(t, answerWith(200, { verdict: "refuse", category: "cyber_harm" }));
+  await writeLearningJudge(server.settings, { judged: true, relay: true });
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret }, pollMs: 20 });
+  t.after(() => relay.close());
+  const apart = await runner();
+  const verdict = await learningJudgeOf(apart.settings, dir, { pollMs: 20 })(QUESTION);
+  assert.deepEqual(verdict, { refused: true, category: "cyber_harm" });
+  assert.equal(hook.got.length, 1, "one POST, from the server");
+  const [{ headers, body, sent }] = hook.got;
+  assert.equal(verify(secret, headers, body, Date.now()), undefined, "signed by the server, with its secret");
+  assert.equal(sent.kind, "learning_correction");
+  assert.equal(headers["webhook-id"], sent.event_id);
+  assert.equal(await asksIn(server), 0, "the ask's row is gone");
+});
+
+test("an ask no relay answers is unjudged at its bound and taken back", async (t) => {
+  const { server } = await stores(t);
+  let now = 1_000_000;
+  const verdict = await askThroughStore(server.settings, ask(), now + LEARNING_JUDGE_MS, { now: () => now, sleep: async (ms) => void (now += ms) });
+  assert.match(verdict.unjudged ?? "", /did not answer within 10 s/, JSON.stringify(verdict));
+  assert.equal(await asksIn(server), 0, "its row is gone, so a late relay writes nothing");
+});
+
+test("the relay answers only the asks in their bound, and removes one its runner never took back", async (t) => {
+  const { server } = await stores(t);
+  const hook = await hookServer(t, answerWith(200, { verdict: "keep" }));
+  let now = 5_000_000;
+  const late = { v: 1, state: "asked", until: now - 1, ask: ask("lrn_late") };
+  const orphan = { v: 1, state: "taken", until: now - 120_000, ask: ask("lrn_orphan") };
+  await server.settings.put(`${LEARNING_ASK_PREFIX}lrn_late`, late);
+  await server.settings.put(`${LEARNING_ASK_PREFIX}lrn_orphan`, orphan);
+  const relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() }, pollMs: 10, now: () => now });
+  for (let i = 0; i < 200 && (await server.settings.get(`${LEARNING_ASK_PREFIX}lrn_orphan`)) !== undefined; i++) await new Promise((done) => setTimeout(done, 10));
+  await relay.close();
+  assert.equal(await server.settings.get(`${LEARNING_ASK_PREFIX}lrn_orphan`), undefined, "an ask a minute past its bound is removed");
+  assert.deepEqual(await server.settings.get(`${LEARNING_ASK_PREFIX}lrn_late`), late, "one past its bound is never asked; its runner takes it back");
+  assert.equal(hook.got.length, 0, "the host was asked nothing");
+});
+
+test("asks past the most that may wait are unjudged at once, never queued", async (t) => {
+  const { server } = await stores(t);
+  for (let i = 0; i < LEARNING_ASKS_MAX; i++) await server.settings.put(`${LEARNING_ASK_PREFIX}lrn_${i}`, { v: 1, state: "asked", until: Date.now() + LEARNING_JUDGE_MS, ask: ask(`lrn_${i}`) });
+  const verdict = await askThroughStore(server.settings, ask("lrn_more"), Date.now() + LEARNING_JUDGE_MS, { sleep: async () => assert.fail("never waits") });
+  assert.match(verdict.unjudged ?? "", /already waiting/, JSON.stringify(verdict));
+  assert.equal(await server.settings.get(`${LEARNING_ASK_PREFIX}lrn_more`), undefined);
+});
+
+test("a runner beside the server asks the server's judge in its process: no ask is written to the store", async (t) => {
+  const { dir, server } = await stores(t);
+  const hook = await hookServer(t, answerWith(200, { verdict: "keep" }));
+  await writeLearningJudge(server.settings, { judged: true, relay: true });
+  const unset = besideLearningJudge(dir, { url: hook.url, secret: mintSecret() });
+  t.after(unset);
+  let wrote = 0;
+  const settings = { ...server.settings, get: (key) => server.settings.get(key), putIfAbsent: async () => void wrote++, removeIf: async () => true };
+  assert.deepEqual(await learningJudgeOf(settings, dir)(QUESTION), { keep: true });
+  assert.equal(hook.got.length, 1);
+  assert.equal(wrote, 0, "nothing written: the beside runner asked in-process");
+});
+
+const HOOK = { url: "http://127.0.0.1:9/agentrun/firings", secret: mintSecret() };
+// Each start: an API-only server with its hook, one with none, and one not API-only with a hook.
+const STARTS = [{ apiOnly: true, launchHook: HOOK }, { apiOnly: true }, { launchHook: HOOK }];
+const named = (options) => JSON.stringify({ ...options, launchHook: Boolean(options.launchHook) });
+
+test("the server writes the row at its start: an API-only server with its hook judges and relays, one with no hook judges with none, a server not API-only judges nothing", { timeout: 120_000 }, async (t) => {
+  const rows = [{ v: 1, judged: true, relay: true }, { v: 1, judged: true, relay: false }, { v: 1, judged: false, relay: true }];
+  for (const [i, options] of STARTS.entries()) {
+    const { store, stop } = await serve(t, { runner: false, ...options });
+    assert.deepEqual(await store.settings.get(LEARNING_JUDGE_KEY), rows[i], named(options));
+    await stop();
+  }
+});
+
+test("an API-only server with no launch hook says once at its start that it keeps nothing its agents learn, with the reason and what to set; one with its hook, and one not API-only, say nothing", { timeout: 120_000 }, async (t) => {
+  for (const [i, options] of STARTS.entries()) {
+    const lines = [];
+    const { stop } = await serve(t, { runner: false, log: (line) => lines.push(line), ...options });
+    const said = lines.filter((line) => line.includes("event=learning_judge_unavailable"));
+    assert.equal(said.length, i === 1 ? 1 : 0, `${named(options)}: ${lines.join("\n")}`);
+    if (i === 1) {
+      assert.match(said[0], / reason=no_launch_hook /);
+      for (const name of ["AGENTRUN_API_ONLY=1", "AGENTRUN_LAUNCH_HOOK_URL", "AGENTRUN_LAUNCH_HOOK_SECRET"]) assert.ok(said[0].includes(name), said[0]);
+    }
+    await stop();
+  }
+});
+
+test("capabilities' learning says whether what agents learn is kept and who judges it: not kept on an API-only server with no hook (no_launch_hook), kept and judged by the host with one, kept with no host judge on a server not API-only", { timeout: 120_000 }, async (t) => {
+  const kept = [{ kept: true, judged_by: "host" }, { kept: false, judged_by: "host", not_kept: "no_launch_hook" }, { kept: true, judged_by: null }];
+  for (const [i, options] of STARTS.entries()) {
+    const { api, stop } = await serve(t, { runner: false, ...options });
+    const { pending, approve, approve_needs, ...rest } = (await api("GET", "/capabilities")).body.learning;
+    assert.deepEqual([{ pending, approve, approve_needs }, rest], [{ pending: true, approve: false, approve_needs: "password" }, kept[i]], named(options));
+    await stop();
+  }
+});

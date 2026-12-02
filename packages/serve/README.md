@@ -1627,7 +1627,9 @@ model with no price set that the catalog does not list in any form; null while `
   models `vendor/model`, and `AGENT_MODEL`, `AGENT_MODEL_FAST` and `AGENT_MODEL_STRONG` are sent as they are. Codex runs
   only the models its own catalog lists (OpenAI's): where `AGENT_MODEL` is a Claude model, `AGENT_MODEL_CODEX` names
   codex's own default, which a codex agent that names no model runs on (other harnesses keep `AGENT_MODEL`), sent as it
-  is and priced by `AGENT_MODEL_CODEX_PRICE`, else as `AGENT_MODEL` is. Unset, codex runs on `AGENT_MODEL`. For a
+  is and priced by `AGENT_MODEL_CODEX_PRICE`, else as `AGENT_MODEL` is. Unset, codex runs on `AGENT_MODEL`. `AGENT_MODEL_PI` names
+  pi's own default the same way, priced by `AGENT_MODEL_PI_PRICE`: behind a gateway claude-agent runs any id, so a pi default
+  other than claude-agent's goes there, never in `AGENT_MODEL`. Unset, pi runs on `AGENT_MODEL`. For a
   gateway that wants the id alone, `AGENT_MODEL_GATEWAY_IDS=bare` sends a revision's model without its provider. `AGENT_MODEL_API_KEY` is its key when it needs one. `AGENT_MODEL_PRICE` is `input,output,cacheRead[,cacheWrite]`
   in USD per million tokens, so a run's cost estimate has a price; `AGENT_MODEL_FAST_PRICE` and `AGENT_MODEL_STRONG_PRICE`
   price their tier's model, and default to it. With no price set, a model id pi-ai's catalog knows (`gpt-6-luna`, say)
@@ -2219,7 +2221,7 @@ agent_not_runnable`, with `details.unbound` and `details.missing`).
 | `bash_signal` | Send a background process's group `TERM`, `INT` or `KILL`: `{id, signal}` | an agentic definition whose place is a sandbox | no, no |
 | `bash_list` | List the run's background processes: id, state or exit code, output size, start time and command | an agentic definition whose place is a sandbox | no, no |
 | `ask_person` | Ask the person who started the run; the turn ends until a message answers | nothing | no, no |
-| `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
+| `web_fetch` | Read one web page from a public host through Parallel's extract where the server holds a Parallel key (the default, `auto`), else keyless Firecrawl, with the guarded direct fetch behind either, or the guarded direct fetch alone where `kernel` is picked ([search and fetch](#search-and-fetch)), a part at a time: `{url, offset?, max_chars?, objective?}` in (`objective`, what the page is read for, is passed to the run's Web; with no classifier in the run it changes nothing), a Page out, `{ok, url, status, title, text, chars, truncated?, original_chars?, beyond_read?, offset?, next_offset?, html_chars?, cut_bytes?, converted?, links, links_omitted?, links_truncated?, via, parallel?, refused?, error?}` | nothing (`PARALLEL_API_KEY` for Parallel, one billed extract a page a run) | yes, yes |
 | `web_search` | Search the web, natively where the harness or the model's provider can, else through Parallel where the server holds its key, else keyless through Exa, or through the provider picked ([search and fetch](#search-and-fetch)): `{objective, queries?, n?}` in (`query` is deprecated: a model's call must give `objective`, which the schema requires; a workflow call node's `{query}` alone is still searched as the objective and its one query), `{provider, objective, queries, results: [{url, title, snippet, published?}], text?}` or `{error}` out | nothing (`PARALLEL_API_KEY` for Parallel) | yes, yes |
 | `web_save` | Download one file from a public URL into the run's `work/` and keep it there, for a link that expires (a generated image, audio or video): `{url, path}` in, `path` relative to `work/` and a bare name under `media/`; `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, refused \| error}` out, `duration_s` its length in seconds when it is audio or video whose bytes give it (below). Never overwrites | nothing | no, no |
 | `browser` | A hosted browser, Browserbase's or Kernel's, on pi-browser's durable adapter: `snapshot`, `run`, `screenshot`, `browser_read`, `browser_release`, `browser_relaunch`, `browser_downloads` and `browser_upload` (into and from the run's `work/`); Kernel keeps no downloads, so a run on Kernel has no `browser_downloads` | `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`, or `KERNEL_API_KEY` | yes, no |
@@ -2259,7 +2261,8 @@ absolute http(s) only, each once without its fragment, are the page's link targe
 text (a JSON body's: those of its string values, so an API's `url` or `shortlink` field is one; an XML body's, an Atom
 or RSS feed's, read with its entities undone, so an entry's `<link href>` is one); an HTML page fetched
 directly gives its link targets alone. They come with the part at offset 0: at most 200, in 20,000 characters, with
-`links_omitted` counting those left out. A page is fetched once a run, at the first call for its URL, through either provider, and the
+`links_omitted` counting those left out. An HTML page fetched directly with more links than its reader resolves (20,000,
+or 4,000,000 characters of links) adds `links_truncated: true`: the links and the count are then of its first links. A page is fetched once a run, at the first call for its URL, through either provider, and the
 run keeps what it read of its last 8 pages by the URL asked for: every later part of that URL comes from it, with no
 request, so a page's parts are always one read's. Through Parallel that is one billed extract a page a run, asked for
 its first 1,000,001 characters (the extract has no offset: its text always starts at the page's start). A refusal or a
@@ -2652,10 +2655,13 @@ every browser call is refused. Under a cap the browser's time is held before it 
 
 The owner watches a run's browser live from the console, and takes it over: the same view for every vendor (pi-browser's
 own viewer, a screencast of the page the agent is on), never the vendors' own live-view links, which stay in the run's
-process. As a session opens, the run's process runs its viewer on a loopback port of its own and hands it to the server in
-one file in the run's directory, outside `work/` (`browser-live/<session>.json`, one file per session, 0600), which goes
-when that session ends: a session's end never touches another's, so a relaunch's old session never hides its new one's
-view. A session a restarted process keeps (it was still running at the vendor) gets its viewer handed over again by the
+process. As a session opens, the run's process runs its viewer and its runner hands it to the server through the store,
+under the run's claim (one row per session, its token sealed), which goes when that session ends: a session's end never
+touches another's, so a relaunch's old session never hides its new one's view. Where the viewer listens is the
+runner's choice, never the run's: for a run in a process of its own, the runner makes the listening socket (on loopback,
+or on its `AGENTRUN_RUNNER_LIVE_HOST` address) and hands it to the process, and every hand-over names that socket's port
+and the runner's host, whatever the process says. The server connects only to loopback or to a host its
+`AGENTRUN_RUNNER_HOSTS` lists; a row naming any other host is refused, said once on its log (`live_host_refused`). A session a restarted process keeps (it was still running at the vendor) gets its viewer handed over again by the
 new process, with a new token, and nobody holding the browser. `GET /v2/runs/{id}/browser` answers `{state: "live", viewer}` while a session is open (`viewer`, a link on this server
 with its token in the fragment), `{state: "none"}` when the run has a browser but no session is open, and
 `{state: "off", reason}` when it has none: its agent has no `browser` tool, or its browser resolves unavailable here (the
@@ -4546,6 +4552,39 @@ person's data, and the signature proves who sent it, not that no one else read i
 127.0.0.0/8, `::1` or `localhost`. One of the two set without the other, a URL that is not https (or http to this
 machine) or holds a user or password, or a secret that is not a `whsec_` one of 24 bytes or more stops the start, in
 words.
+
+#### What an agent learns, on an API-only server
+
+On an [API-only](#api-only) server the same host judges what an agent [learns](#learning) before it is kept, over the
+same hook, URL and secret. Two kinds of POST go to it, `kind` in the signed body (a body with no `kind` is a firing):
+
+```json
+{ "kind": "learning_correction", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
+  "correction": { "line": "- Use metric units.\n", "file": "- Always cite sources.\n- Use metric units.\n" } }
+{ "kind": "learning_workflow", "event_id": "lrn_...", "agent_id": "digest", "run_id": "run_...", "round": 1,
+  "workflow": { "name": "answer", "workflow": "{ \"v\": 2, ... }", "readme": "---\nname: answer\n..." } }
+```
+
+- `learning_correction`: `file` is `corrections.md` as it would be saved with the run's new line (`line`): every later
+  run reads all of it. Asked inside the save; a save another write beat asks again over the newer file.
+- `learning_workflow`: a draft its run's compile turn wrote, once it passed every other check, as it would be committed.
+
+`event_id` is the message's `webhook-id`. The host answers 2xx with `{"verdict": "keep"}` or
+`{"verdict": "refuse", "category": "..."}` (lower case, digits and `_`; any other category is left out). Any other
+answer, none within 10 s, or no hook at all keeps nothing of what was asked: a refused or unjudged correction is left
+out of its run's merge (a draft beside it still lands), and a refused or unjudged draft is never committed, and its
+compile turn asks the model nothing more (it is the compile's failed attempt). The run itself stands: it ended before
+its learning was asked about. The run's learning says why, with the rule `host_refused` or `host_unjudged`.
+
+The secret stays the server's: a runner beside the server asks it in its process, and a runner apart writes the ask to
+the store (`learning_ask:<event_id>`), which the server sends and answers within the same 10 s. A server that is not
+API-only asks nothing.
+
+An API-only server with no hook says so twice: one `learning_judge_unavailable` line at its start, with
+`reason=no_launch_hook` and the two variables to set, and `GET /capabilities`' `learning` with `kept: false`,
+`judged_by: "host"` and `not_kept: "no_launch_hook"`, so a console can say nothing is learned instead of showing an
+empty learning tab. With the hook set it answers `kept: true, judged_by: "host"`; a server that is not API-only answers
+`kept: true, judged_by: null`. An older server sends none of the three.
 
 ## Uploads
 

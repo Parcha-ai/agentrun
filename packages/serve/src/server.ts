@@ -101,7 +101,7 @@ import { computerViewerLink, familyReaches, type LiveFamily, type LiveHandover, 
 import { browserHandBack, handBackTarget } from "./browser-commands.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, sessionIn } from "./computer-view.js";
 import { readKept } from "./workspace/computer-kept.js";
-import { dialHost, liveReachOf, reachForRun, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
+import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
@@ -240,6 +240,7 @@ import { agentTools, BROWSER_VENDOR_IDS, browserKeyRow, DEFAULT_BROWSER_VENDOR, 
 import { wakeAnsweredBySetting } from "./settings-wake.js";
 import { toolSettingsOverStore } from "./tool-settings-store.js";
 import { readApprovers, writeApprovers } from "./server-approvers.js";
+import { besideLearningJudge, LEARNING_JUDGE_UNAVAILABLE, learningKeptOf, NO_HOOK_WORDS, startLearningRelay, writeLearningJudge } from "./learning-judge.js";
 import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadedFile, type UploadStore } from "./uploads.js";
 import { archilUploads, runKeepsUploads, UPLOAD_RETENTION_ENV, UPLOAD_SWEEP_EVERY_MS, uploadRetentionMs } from "./uploads-archil.js";
 import { entryAt, listFiles, sendFile as sendWorkspaceFile, viewOf } from "./run-files.js";
@@ -1677,7 +1678,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // (AGENTRUN_RELAY_SIGNING_KEY, a secret, so read as the launcher hands it over; a bad one stops the start); any other
   // host is never dialled. A hosted machine a runner in a process of its own made is relayed to that runner's attach
   // listener the same way (dial-relay.ts).
-  const reach = liveReachOf({ AGENTRUN_RUNNER_HOSTS: process.env.AGENTRUN_RUNNER_HOSTS, [RELAY_SIGNING_KEY_ENV]: secret(RELAY_SIGNING_KEY_ENV) }, seal.key);
+  // A host a row names that is none of these is refused in words on the log, once per host.
+  const refusedHosts = new Set<string>();
+  const reach = { ...liveReachOf({ AGENTRUN_RUNNER_HOSTS: process.env.AGENTRUN_RUNNER_HOSTS, [RELAY_SIGNING_KEY_ENV]: secret(RELAY_SIGNING_KEY_ENV) }, seal.key), refused: (host: string) => {
+    if (refusedHosts.has(host) || refusedHosts.size >= 256) return;
+    refusedHosts.add(host);
+    const line = refusedHostWords(host);
+    log ? log(logLine("live_host_refused", { host, line })) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+  } };
   // A runner in a process of its own that relays its dials (dial-relay.ts): one whose attach listener said it is there
   // within RUNNER_STALE_MS on the store's clock (liveRelays), at a host this server dials.
   const relayedNow = async (): Promise<boolean> => (await liveRelays(store.runners)).some((row) => dialHost(row.host, reach) !== undefined);
@@ -1845,6 +1853,26 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Whether anyone can answer an ask here (accounts on), for the runners, which read it from the store at each claim
   // (server-approvers.ts): the one way a runner learns it.
   await writeApprovers(store.settings, options.accounts === true);
+  // Whether the host judges what this server's agents learn (learning-judge.ts): an API-only server's, asked over its
+  // launch hook; with no hook, it keeps nothing it can't judge. Runners read the row at each learning end, and ask the
+  // server: one beside it in this process, one apart through the store, which the relay answers.
+  await writeLearningJudge(store.settings, { judged: options.apiOnly === true, relay: options.launchHook !== undefined });
+  // Said once at the start of an API-only server with no hook, which keeps nothing its agents learn; capabilities.learning
+  // says it too (kept: false), for the console.
+  if (options.apiOnly && !options.launchHook) {
+    const fields = { reason: "no_launch_hook", line: NO_HOOK_WORDS };
+    log ? log(logLine(LEARNING_JUDGE_UNAVAILABLE, fields)) : void process.stderr.write(`agentrun-serve: ${logLine(LEARNING_JUDGE_UNAVAILABLE, fields)}\n`);
+  }
+  let learningJudgeStop: (() => Promise<void>) | undefined;
+  if (options.apiOnly && options.launchHook) {
+    const unbeside = besideLearningJudge(data, options.launchHook);
+    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, log: (line) => (log ? log(logLine("learning_judge", { line })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+    learningJudgeStop = async () => {
+      unbeside();
+      await relay.close();
+    };
+    stops.unshift(learningJudgeStop);
+  }
   mcpServers.toolSettings = () => settings.get();
   // The server's reading, in parts: `env`, its environment with its secrets, saved keys among them (storedKeys);
   // `offers`, what each harness offers, probed from env without the tool keys (offersEnvOf), the one slow part (each
@@ -4042,7 +4070,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // model is the blocker whichever field names it (runnable.ts Blocker.model: an agent that names none is refused on its
     // harness), and the model it would run on the runner is its own, else the runner's default for its harness
     // (hostModel: AGENT_MODEL first), so one whose default there is an OpenRouter model is offered no move.
-    const runnerOnly = shape.kind === "agentic" && blockers.some((b) => b.model && b.reason === NOT_SET_UP && !b.unpriced) ? loginOnRunnerOnly(env, shape.harness, shape.model || hostModel(envAtPlace(env, { mode: "runner" }), "default", shape.harness), shape.place) : undefined;
+    const runnerOnly = shape.kind === "agentic" && blockers.some((b) => b.model && b.reason === NOT_SET_UP && !b.unpriced) ? loginOnRunnerOnly(env, shape.harness, shape.model || hostModel(envAtPlace(env, { mode: "runner" }), "default", harnessOfBody(shape)), shape.place) : undefined;
     const message = [...blockers.map((b) => b.message), ...(runnerOnly ? [runnerOnly] : [])].join(" ");
     // Each blocker as a 422 names its issue: its field, reason and message, and the fix when it has one.
     const fields = blockers.map(issueOf);
@@ -5821,7 +5849,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // tools[].held: the server's keyless holds on each web tool now (web-run.ts withHeld), never cached.
       // features.api_keys.routes: false on an API-only server, which serves none of the keys' routes and reads no key.
       // features.computers for a request in a workspace counts no paired computer's kind: none is its to use.
-      return send(res, 200, { ...answer, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
+      // learning.kept and judged_by: whether what agents learn here is kept, and whether the launch hook's host judges it
+      // first (learning-judge.ts learningKeptOf).
+      return send(res, 200, { ...answer, learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, computers: await computerCapabilities(computersOf(), { scoped: workspaceNow() !== undefined }), triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true } } });
     }
     if (found.name === "getOpenapi") return send(res, 200, servedOpenapi(openapi, ownerCookieName(req)));
     // With accounts off there is no owner, and the console still asks whether it may save a secret: secret-writes.ts'
@@ -8317,6 +8347,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     clearInterval(refusedTimer);
     await refusedSweep;
     await refusedBeside?.close();
+    // The learning judge's relay ends its pass and cuts the asks in flight (their runners read them unjudged) before the
+    // store closes.
+    await learningJudgeStop?.();
     // No more tries at the reopened runs' ledger mark: a pass in flight ends before the store closes, and the next start
     // tries again.
     await stopRerecord();

@@ -83,6 +83,8 @@ export function browserPrices(env: NodeJS.ProcessEnv): BrowserPrice[] {
 /** GET /settings/prices' answer. */
 export const pricesInForce = (env: NodeJS.ProcessEnv): { compute: ComputePrice[]; browser: BrowserPrice[] } => ({ compute: computePrices(env), browser: browserPrices(env) });
 
+export { absorbedProviders } from "./absorbed.js";
+
 /** The providers a run's allowance may name (run-limits.ts KnownProviders): each computer and browser provider GET
  *  /settings/prices lists, each model provider whose key this server takes (model.ts MODEL_KEYS), and each provider a
  *  gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS: azure), as their charges name them. A plan's

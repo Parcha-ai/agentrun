@@ -10,7 +10,8 @@
 //   record, the run's one ledger for a priced call.
 // - a command row handed to the running loop makes the credentials fresh again (`fresh`, on the same pin) before its
 //   next model request; the loop calls `release` when its pass ends, the claim is lost or its signal aborts.
-// The gateway holds no gate here (the loop's is the run's one gate) and keeps the rest as it is: the meta refusal, the
+// The gateway holds no gate here (the loop's is the run's one gate; a run in a process of its own is held to the same
+// settings again by its runner before each call, heldMcpOf's `check`) and keeps the rest as it is: the meta refusal, the
 // unopened refusal, the URL check per call, the scrub of each call's credentials held only while that call is out, prices
 // on the run's one ledger and the not-metered booking on the run's root.
 import { type HeldRedact, mustHold } from "./redact.js";
@@ -38,6 +39,7 @@ import { registryListing } from "../mcp-pin-first.js";
 import type { GithubAppAccess, GithubTimer } from "./mcp-github.js";
 import type { GithubAppStore } from "./github-app.js";
 import { type HeldMcp, type HeldMcpTool, heldOrThrow } from "./held.js";
+import type { HeldCallCheck } from "./held-mcp-gate.js";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { filedBy } from "../filed-tool.js";
 
@@ -287,7 +289,9 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
         // Never sent twice: a call a crash cut off is answered interrupted, never run again.
         replay: "never",
         call: async (args, context) => {
-          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId });
+          // What runs right before the call leaves (heldMcpOf: a person's approval of it, spent only then).
+          const sending = (context as { sending?: () => Promise<string | undefined> }).sending;
+          const result = await gateway.call(server, tool.name, (args ?? {}) as Record<string, unknown>, { signal: context.signal, callId: context.callId, ...(sending ? { sending } : {}) });
           return { text: result.content.map((block) => block.text).join("\n\n"), ...(result.isError ? { isError: true } : {}) };
         },
       });
@@ -317,8 +321,11 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
 }
 
 /** A claim's MCP as the runner hands it to the run's own process (held.ts HeldMcp): what the gate reads of each tool,
- *  read now, and each call made here, its answer and its error cut by `cut` (the runner's redactor) before they cross. */
-export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string): HeldMcp {
+ *  read now, and each call made here, its answer and its error cut by `cut` (the runner's redactor) before they cross.
+ *  `check`: the run's tool settings as the runner holds them (held-mcp-gate.ts), asked before each call; a call it
+ *  refuses is answered in its words, unsent, and one it lets go on a person's approval spends that approval as it
+ *  leaves. */
+export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string, check?: HeldCallCheck): HeldMcp {
   return {
     tools: mcp.tools.map((tool): HeldMcpTool => {
       const catalog = mcp.catalogOf(tool.name) ?? tool.name;
@@ -335,7 +342,12 @@ export function heldMcpOf(mcp: ClaimMcp, cut: (text: string) => string): HeldMcp
         ...(effect !== undefined ? { effect } : {}),
         call: async (args, context) => {
           try {
-            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}) } as never);
+            const checked = check ? await check({ catalog, args: args ?? {}, ...(context.callId ? { callId: context.callId } : {}) }) : undefined;
+            if (checked && "refused" in checked) return { text: cut(checked.refused), isError: true as const };
+            // A person's approval is spent only as the call leaves (`sending`): a call the gateway refuses before that
+            // (its price past the cap, its credential, its address) keeps it.
+            const sending = checked && "spend" in checked ? checked.spend : undefined;
+            const answer = await tool.call(args, { ...(context.signal ? { signal: context.signal } : {}), ...(context.callId ? { callId: context.callId } : {}), ...(sending ? { sending } : {}) } as never);
             return { text: cut(answer.text), ...(answer.isError ? { isError: true as const } : {}) };
           } catch (error) {
             throw Object.assign(new Error(cut(error instanceof Error ? error.message : String(error))), { name: error instanceof Error ? error.name : "Error" });

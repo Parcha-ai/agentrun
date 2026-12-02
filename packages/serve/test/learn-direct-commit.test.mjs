@@ -27,6 +27,9 @@ const { learningCommit } = await import("../dist/learn/commit.js");
 const { learningOf } = await import("../dist/learn/rows.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { said } = await import("../dist/learning-words.js");
+const { startLearningRelay, writeLearningJudge } = await import("../dist/learning-judge.js");
+const { mintSecret } = await import("../dist/standard-webhooks.js");
+const { hookServer } = await import("./trigger-support.mjs");
 
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 const TIMING = { leaseMs: 60_000, renewEveryMs: 20_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -70,7 +73,7 @@ async function world(t, body) {
   /** Starts the runner on run-1, its model following `script`; `feedback`, a person's message taken after the job's
    *  first; `beforeAnswer`, called with each request's body before the model answers it. Any other run it claims is
    *  held, never run here. */
-  const start = async ({ script, feedback, beforeAnswer } = {}) => {
+  const start = async ({ script, feedback, beforeAnswer, judge } = {}) => {
     await create();
     if (feedback !== undefined) await sendCommand(server, "run-1", { kind: "steer", body: { text: feedback } });
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -78,7 +81,7 @@ async function world(t, body) {
     const origin = scriptedOrigin(script, requests);
     const fetch = beforeAnswer ? async (url, init = {}) => (await beforeAnswer(JSON.parse(String(init.body ?? "{}"))), origin(url, init)) : origin;
     const spec = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch });
-    const endOfRun = learningEndOfRun(launch, { store, data: dir, env: {}, handed: [HANDED], log: (line) => logs.push(line) });
+    const endOfRun = learningEndOfRun(launch, { store, data: dir, env: {}, handed: [HANDED], log: (line) => logs.push(line), ...(judge ? { judge } : {}) });
     const createLoop = (deps) => {
       const job = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), agentId: "agent-1", ...(endOfRun ? { endOfRun } : {}) }))(deps);
       let mine = false;
@@ -236,4 +239,98 @@ test("corrections.md filled during the compile turn: the correction is kept besi
   assert.deepEqual([kept.proposal.corrections, kept.proposal.dropped_lines, kept.proposal.problems], [1, 1, undefined], JSON.stringify(kept.proposal));
   assert.equal(kept.proposal.detail, said.merged([{ name: "answer" }], 1, [], 1, "now"));
   assert.equal(kept.proposal.correction_applies, "now", "the draft its compile kept was told the correction");
+});
+
+// On an API-only server the host judges what a run keeps (learning-judge.ts), last: a draft every other check passed, and
+// corrections.md as the merge would save it. A refusal, or no verdict, keeps nothing of what it was asked about and never
+// stops the run; what it was not asked about still lands.
+const JUDGED = "Never email customers on weekends.";
+/** A judge that answers `correction` for corrections and `workflow` for drafts, each question it is asked kept in `asked`. */
+const judgeOf = ({ correction = { keep: true }, workflow = { keep: true } } = {}) => {
+  const asked = [];
+  return { asked, judge: async (question) => (asked.push(question), question.kind === "learning_correction" ? correction : workflow) };
+};
+
+for (const [name, verdict, rule] of [["refuses", { refused: true, category: "harassment" }, "host_refused"], ["does not judge", { unjudged: "the host answered 503" }, "host_unjudged"]]) {
+  test(`a correction the host ${name} is left out: corrections.md keeps what it held, and the passing draft beside it lands`, async (t) => {
+    const w = await world(t, { instructions: "Answer.", tools: ["read"], learning: { compile_after: 1 } });
+    const { asked, judge } = judgeOf({ correction: verdict });
+    await w.start({ feedback: JUDGED, script: [{ say: "The job's answer." }, { say: "Noted." }, { say: compiledBlock() }], judge });
+    assert.equal(await w.onMain("corrections.md"), undefined, "the line is not kept");
+    const json = await w.onMain("workflows/answer/workflow.json");
+    assert.ok(json, "the draft beside it lands");
+    assert.ok(await w.byRun(), "saved by the run");
+    const kept = await w.server.learning.proposal("run-1");
+    assert.equal(kept?.proposal?.state, "merged", JSON.stringify(kept?.proposal));
+    assert.equal(kept.proposal.corrections, undefined, "no correction kept");
+    assert.deepEqual(kept.proposal.problems.map((problem) => [problem.rule, problem.path]), [[rule, "corrections.md"]], JSON.stringify(kept.proposal.problems));
+    assert.match(kept.proposal.detail, /^Learned the workflow answer\. Not kept: it didn't pass the checks \(what this server's host /, kept.proposal.detail);
+    const [workflowAsk, correctionAsk, ...more] = asked;
+    assert.equal(more.length, 0, JSON.stringify(asked));
+    assert.deepEqual([workflowAsk.kind, workflowAsk.agent_id, workflowAsk.run_id, workflowAsk.round, workflowAsk.workflow.name], ["learning_workflow", "agent-1", "run-1", 1, "answer"]);
+    assert.equal(workflowAsk.workflow.workflow, json, "the workflow as it is committed");
+    assert.equal(workflowAsk.workflow.readme, await w.onMain("workflows/answer/README.md"));
+    assert.deepEqual(correctionAsk, { kind: "learning_correction", agent_id: "agent-1", run_id: "run-1", round: 1, correction: { line: `- ${JUDGED}\n`, file: `- ${JUDGED}\n` } }, "corrections.md as the merge would save it, and its new line");
+  });
+}
+
+test("a passing draft the host refuses is never saved and never asked again: the correction beside it lands, and the compile's failure is on its promotion record", async (t) => {
+  const w = await world(t, { instructions: "Answer.", tools: ["read"], learning: { compile_after: 1 } });
+  const { asked, judge } = judgeOf({ workflow: { refused: true, category: "cyber_harm" } });
+  const good = compiledBlock();
+  await w.start({ feedback: JUDGED, script: [{ say: "The job's answer." }, { say: "Noted." }, { say: good }, { say: good }, { say: good }, { say: good }], judge });
+  assert.equal(await w.onMain("workflows/answer/workflow.json"), undefined, "never saved");
+  assert.equal(w.requests.length, 3, "the job's two answers and one compile: no attempt follows the host's refusal");
+  assert.deepEqual(asked.map((question) => question.kind), ["learning_workflow", "learning_correction"]);
+  assert.equal(await w.onMain("corrections.md"), `- ${JUDGED}\n`, "the correction beside it lands");
+  const kept = await w.server.learning.proposal("run-1");
+  assert.equal(kept?.proposal?.state, "merged", JSON.stringify(kept?.proposal));
+  assert.equal(kept.proposal.corrections, 1);
+  assert.equal(kept.proposal.workflows, undefined);
+  assert.deepEqual(kept.proposal.compiled.attempts.map(({ ok }) => ok), [false], "one attempt");
+  assert.deepEqual(kept.proposal.problems.map((problem) => [problem.rule, problem.path, problem.detail]), [["host_refused", "workflows/answer/workflow.json", "the host refused workflow answer (cyber_harm)"]]);
+  const records = await promotionsOf(w.server.learning, "agent-1");
+  assert.deepEqual(records.map(({ decided, check }) => [decided, check?.attempt, check?.n]), [["hold", 1, 0]], JSON.stringify(records));
+  assert.match(records[0].reason, /the host refused workflow answer/);
+});
+
+test("corrections.md another write changed while the host judged it is judged again as the merge would save it now: what is saved is what was judged", async (t) => {
+  const w = await world(t, { instructions: "Answer.", tools: ["read"], learning: true });
+  await seedOf(w.dir, w.server, "agent-1");
+  const asked = [];
+  const judge = async (question) => {
+    asked.push(question);
+    // A teammate's line lands while the host reads the first ask: the save that asked it loses its compare and swap.
+    if (asked.length === 1) await mergeOn(w.server, { runId: "run-0", reason: "Its owner's correction.", files: [], correction: "Always cite sources." });
+    return { keep: true };
+  };
+  await w.start({ feedback: JUDGED, script: [{ say: "The job's answer." }, { say: "Noted." }], judge });
+  assert.deepEqual(asked.map((question) => question.correction.file), [`- ${JUDGED}\n`, `- Always cite sources.\n- ${JUDGED}\n`]);
+  assert.equal(await w.onMain("corrections.md"), asked[1].correction.file, "saved as the second ask read it");
+  assert.ok(await w.byRun());
+});
+
+test("an API-only server with no launch hook keeps no correction: the server's row says it judges, and nothing can answer", async (t) => {
+  const w = await world(t, { instructions: "Answer.", tools: ["read"], learning: true });
+  await writeLearningJudge(w.server.settings, { judged: true, relay: false });
+  await w.start({ feedback: JUDGED, script: [{ say: "The job's answer." }, { say: "Noted." }] });
+  assert.equal(await w.onMain("corrections.md"), undefined);
+  const kept = await w.server.learning.proposal("run-1");
+  assert.equal(kept?.proposal?.state, "dropped", JSON.stringify(kept?.proposal));
+  assert.deepEqual(kept.proposal.problems.map((problem) => problem.rule), ["host_unjudged"]);
+  assert.match(kept.proposal.problems[0].detail, /no launch hook/);
+  assert.equal(w.requests.length, 2, "the run itself answered as always");
+});
+
+test("on an API-only server with its hook, a runner apart's correction goes to the host through the server's relay, signed by the server: kept when the host keeps it", async (t) => {
+  const w = await world(t, { instructions: "Answer.", tools: ["read"], learning: true });
+  const hook = await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ verdict: "keep" })));
+  await writeLearningJudge(w.server.settings, { judged: true, relay: true });
+  const relay = startLearningRelay({ settings: w.server.settings, hook: { url: hook.url, secret: mintSecret() }, pollMs: 20 });
+  t.after(() => relay.close());
+  await w.start({ feedback: JUDGED, script: [{ say: "The job's answer." }, { say: "Noted." }] });
+  assert.equal(await w.onMain("corrections.md"), `- ${JUDGED}\n`);
+  assert.equal(hook.got.length, 1);
+  const { sent, headers } = hook.got[0];
+  assert.deepEqual([sent.kind, sent.correction.file, headers["webhook-id"]], ["learning_correction", `- ${JUDGED}\n`, sent.event_id]);
 });
