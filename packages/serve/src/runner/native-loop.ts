@@ -150,7 +150,10 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
     let result:NativeResult;
     try{result=await session!.send(prompt,{signal,reflection:label==='reflection',timeoutMs});}
     catch(error){
-     if(pendingUsage)chat?.(tracedUsage(pendingUsage,launch.native?.runtime));
+     // A turn that did not answer: stopped, its claim's abort; else failed after it began (the kernel's error_after).
+     // (Set by the CLI's events, which TypeScript does not see: read as what it may be.)
+     const reported=pendingUsage as NativeUsage|undefined;
+     chat?.(reported?tracedUsage(reported,launch.native?.runtime):NO_USAGE,signal.aborted?{end:'stopped',streamedTokens:reported?.output_tokens??0}:{end:'lost',label:'error_after',began:true});
      trace?.event({type:'turn_end',status:signal.aborted?'interrupted':'failed'});
      if(pendingUsage)await recordResult({sessionId:nativeSessionId??'',answer:'',usage:pendingUsage},label);throw error;
     }
@@ -280,6 +283,9 @@ export function createNativeLoop(launch:RunLaunch,host:AdapterSpecDeps):LoopFact
 // Codex's input counter includes both cache components; Claude already reports uncached input.
 /** A turn's usage as its chat span reads it (ModelUsage): its input as the run's books count it (nativeInput), a count its
  *  CLI did not report none (NaN: the span then has no counts), its cost as reported. */
+/** A turn that ended before its CLI reported any usage: no counts. */
+const NO_USAGE:ModelUsage={input:Number.NaN,output:Number.NaN,usd:null};
+
 function tracedUsage(usage:NativeUsage,runtime?:string):ModelUsage{
  return {input:nativeInput(usage,runtime)??Number.NaN,output:usage.output_tokens??Number.NaN,...(usage.cache_read_tokens===null?{}:{cacheRead:usage.cache_read_tokens}),...(usage.cache_write_tokens===null?{}:{cacheWrite:usage.cache_write_tokens}),usd:usage.cost_usd};
 }

@@ -274,11 +274,15 @@ What a span stands for depends on what the server sees of the run:
   `chat` spans: their providers price a decision per request, with no token counts.
 - A backend SDK run (and a coding CLI's captured prompt): its backend sends its own model requests, which the server
   never sees, so the job is one `chat` span, named by the model its start named and carrying the usage its completion
-  reports (and, as `gen_ai.response.model`, the model it says answered). Each call the backend reports is an `execute_tool` span, timed as the runner reads it, not as it ran. Each
+  reports (and, as `gen_ai.response.model`, the model it says answered). A job its backend reports failed ends in
+  error with `error.type=error_after`, one cancelled with `stopped`, and neither has token counts (a request that did
+  not answer never has). Each call the backend reports is an `execute_tool` span, timed as the runner reads it, not as it ran. Each
   end-of-run ask the runner sends (its learning's compile) is a `chat` span of its own.
 - A native job: its CLI sends its own requests, so each turn is one `chat` span, named by the model its connection
   asks for (none when the connection leaves the model to the CLI) and carrying the usage its CLI reports for the turn
-  and, as `gen_ai.response.model`, the model it says answered. Each call its CLI reports is an `execute_tool` span.
+  and, as `gen_ai.response.model`, the model it says answered. A turn its CLI failed ends in error with
+  `error.type=error_after`, one its claim stopped with `stopped`, with no token counts. Each call its CLI reports is an
+  `execute_tool` span.
 
 An inline run (`POST /runs` with its definition) names its agent too, since it writes the agent's row first. The
 agent's name and id are cut as any other name is (below), and a name written like a key (a GitHub token's shape, an

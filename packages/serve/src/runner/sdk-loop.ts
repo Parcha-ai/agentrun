@@ -4,6 +4,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
+import type { Ended } from "@parcha/agentrun-kernel";
 import { freeRequestLimitOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { secretsShown } from "../learning.js";
 import { said, STOPPED } from "../learning-words.js";
@@ -294,7 +295,7 @@ export function createSdkLoop(
                 ...(usage?.cache_read_tokens != null ? { cacheRead: usage.cache_read_tokens } : {}),
                 ...(usage?.cache_write_tokens != null ? { cacheWrite: usage.cache_write_tokens } : {}),
                 usd: usage?.cost_usd ?? null,
-              }, result.status === "completed" ? { end: "answered", usd: usage?.cost_usd ?? null } : undefined, result.model ? written(result.model, deps.redact) : undefined);
+              }, jobEnded(result.status, usage?.cost_usd ?? null, usage?.output_tokens ?? 0), result.model ? written(result.model, deps.redact) : undefined);
               job = undefined;
               await append([
                 { kind: `${MARK}.completion`, data: result },
@@ -546,4 +547,12 @@ export function createSdkLoop(
       },
     };
   };
+}
+
+/** How a backend's job ended, as its chat span takes it (the kernel's ends, as a request's): completed, it answered;
+ *  cancelled, stopped; failed, failed after it began (error_after). One that did not answer has no counts. */
+function jobEnded(status: "completed" | "failed" | "cancelled", usd: number | null, streamedTokens: number): Ended {
+  if (status === "completed") return { end: "answered", usd };
+  if (status === "cancelled") return { end: "stopped", streamedTokens };
+  return { end: "lost", label: "error_after", began: true };
 }

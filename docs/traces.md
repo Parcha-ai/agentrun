@@ -38,7 +38,9 @@ Then open **Explore → Agents** in Sentry ([Sentry: Agents][sentry-agents]):
   and `execute_tool {tool}` for each tool call, in order, each with its duration and any error. A run that a runner
   took up again (a resume) has one `invoke_agent` span per claim, all in the same trace. A backend SDK run's and a native
   job's model requests are their own, never seen by the server: a backend SDK run's job is one `chat` span with the
-  usage its completion reports, and a native job's turn one `chat` span with the usage its CLI reports for the turn.
+  usage its completion reports, and a native job's turn one `chat` span with the usage its CLI reports for the turn. A
+  job or turn that failed is in error with `error.type=error_after`, one cancelled or stopped with `stopped`, with no
+  token counts.
   Their calls are the ones they report.
 - **LLM Calls**: each `chat` span with its provider, model and tokens: `gen_ai.usage.input_tokens` (the whole input,
   cache included), `gen_ai.usage.cache_read.input_tokens`, the cache write, and `gen_ai.usage.output_tokens`.
