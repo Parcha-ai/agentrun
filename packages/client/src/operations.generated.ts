@@ -819,6 +819,14 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+    used: number;
+  }>;
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -997,6 +1005,13 @@ export type RunCreateInline = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+  }>;
   network?: "none" | "open";
   browser_stealth?: boolean;
 };
@@ -1093,6 +1108,13 @@ export type RunCreate = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+  }>;
   network?: "none" | "open";
   browser_stealth?: boolean;
   trigger_firing?: {
@@ -1440,6 +1462,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   replay_only?: boolean;
+  tool_quotas?: boolean;
   caller_run_id?: boolean;
   per_run_network?: boolean;
   none_synced_folder?: boolean;

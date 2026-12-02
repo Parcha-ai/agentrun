@@ -646,6 +646,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     replay_only?: boolean;
+    tool_quotas?: boolean;
     caller_run_id?: boolean;
     per_run_network?: boolean;
     none_synced_folder?: boolean;
@@ -1031,6 +1032,14 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+      used: number;
+    }[];
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -1206,6 +1215,13 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+    }[];
     network?: "none" | "open";
     browser_stealth?: boolean;
     trigger_firing?: {
@@ -1246,6 +1262,13 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+    }[];
     network?: "none" | "open";
     browser_stealth?: boolean;
   };
