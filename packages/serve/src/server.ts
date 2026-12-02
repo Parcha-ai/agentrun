@@ -3179,6 +3179,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A Composio trigger's instance, and the project's subscription, are made and kept on Composio with its server's key.
     upstream: (kind) => (kind === "composio" ? composioTriggers : undefined),
     ...(options.launchHook ? { launchHook: options.launchHook } : {}),
+    // API-only, a firing with no hook to go to fails, never started on this server's keys (triggers.ts HOOKLESS).
+    ...(options.apiOnly === true ? { hostOnly: true } : {}),
   });
   const composioTriggers = new ComposioTriggers({
     control: options.composioControl ?? {},
@@ -4615,7 +4617,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A trigger is made only when its firings have somewhere to go: on an API-only server, a schedule or a feed with the
     // launch hook set (api-only.ts); under the run-keys setting, for an agent whose runs owe keys, only with the launch
     // hook, the one way a firing's run carries them (run-keys.ts). Each other is said, and stays listed, so a trigger the
-    // agent has by its name is left as it is, never removed. One left on still fires, so its skip says so and how to stop it.
+    // agent has by its name is left as it is, never removed. One left on still fires (on an API-only server with no hook, a
+    // firing that would start a run fails instead), so its skip says so and how to stop it.
     const hooked = options.launchHook !== undefined;
     const hostless = new Map(made.triggers.flatMap((trigger, i) => {
       const apiOnlySkip = options.apiOnly ? apiOnlyTriggerSkipped(pkg.name, trigger, hooked) : undefined;
@@ -4625,8 +4628,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // Under the run-keys setting the kept one's firings bring no keys. One that starts a run of this revision is refused
       // for the keys it owes, but the kept trigger's target is not checked here: a message_run trigger whose run is pinned
       // to an earlier revision that owes no keys still messages it, and that run may spend. So the warning promises no refusal.
+      // API-only with no hook, a kept one that starts runs stays on, but its firings fail here (triggers.ts HOOKLESS).
+      const startsRuns = isObject(keptOn?.target) && keptOn.target.kind === "start_run";
       const kept = apiOnlySkip
-        ? `is kept as it was, and still fires: PATCH /v2/triggers/${keptOn?.id} with {"enabled": false} turns it off`
+        ? !hooked && startsRuns
+          ? `is kept as it was and stays on, but each of its firings fails here, starting no run, until the launch hook is set: PATCH /v2/triggers/${keptOn?.id} with {"enabled": false} turns it off`
+          : `is kept as it was, and still fires: PATCH /v2/triggers/${keptOn?.id} with {"enabled": false} turns it off`
         : `is kept as it was and still fires until you turn it off (PATCH /v2/triggers/${keptOn?.id} with {"enabled": false}): a firing that would start a run of this revision is refused 409 for the keys it owes, but one aimed at a run of an earlier revision that owes none still reaches that run, which may spend`;
       return [[i, keptOn ? { ...skip, message: `${skip.message} The agent's trigger ${keptOn.id} of that name ${kept}.` } : skip] as const];
     }));

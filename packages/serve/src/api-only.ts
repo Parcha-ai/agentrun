@@ -40,8 +40,8 @@ import { WORKSPACE_NAME } from "./workspace-scope.js";
  *    whole server's token does, and with the launch hook its apply makes schedule and feed triggers (never a webhook,
  *    whose secret its answer would not show). A trigger the apply can't make here is skipped, and said (apiOnlyTriggerSkipped). One
  *    the agent had before the profile stays as it was:
- *    without the hook, an enabled one still fires here on this server's keys until it is turned off (below) or the agent
- *    is archived;
+ *    without the hook, an enabled one that starts runs stays on, but each of its firings fails, starting no run here
+ *    (triggers.ts HOOKLESS), until the hook is set or it is turned off (below);
  *  - a backend reads the triggers (their list, one, its firings) and turns one on or off (updateTrigger, `enabled` alone:
  *    apiOnlyTriggerEdit), since a trigger whose firings failed FAILURES_TO_PAUSE times in a row turns itself off and
  *    there is no console here to turn it on in. It turns one on under one rule: a schedule, a feed or a webhook (made in
