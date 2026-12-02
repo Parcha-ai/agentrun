@@ -941,13 +941,18 @@ test("the setup skill confirms Cloud funding for the selected workspace before d
   const loginAt = setup.indexOf('`~/.agentrun/bin/agentrun login --to "$BASE"`');
   assert.ok(loginAt > 0, "Cloud setup includes device authorization");
   const beforeLogin = setup.slice(0, loginAt);
-  assert.match(beforeLogin, /sign in and select the workspace.*funded or has no available credit.*Partner credits/);
+  assert.match(beforeLogin, /Draft a new agent as soon as you know its task.*before uploading or creating an agent/);
+  assert.match(beforeLogin, /sign in.*Reuse the Console's selected workspace.*funded or has no available credit.*Partner credits/);
   assert.match(beforeLogin, /until the Console confirms the funding or credit claim and shows available credit/);
   assert.match(beforeLogin, /use the question tool to confirm completion and wait for the answer/);
   assert.match(beforeLogin, /Do not generate a device code while the person is signing in, claiming credits or adding funds/);
   assert.match(beforeLogin, /Do not require every offer or a new payment when the workspace already has funding and available credit/);
-  assert.match(beforeLogin, /Require that workspace to match the one whose funding was confirmed; resolve a mismatch before preparing or uploading the agent/);
-  assert.match(setup.slice(loginAt), /approve it for the same funded workspace/);
+  assert.match(beforeLogin, /Check the saved login with `~\/\.agentrun\/bin\/agentrun api GET \/caller --base-url "\$BASE"`/);
+  assert.match(beforeLogin, /authenticated response's `workspace\.id` and `workspace\.name`/);
+  assert.doesNotMatch(setup, /source_deployment/, "deployment capabilities do not authenticate the caller");
+  assert.match(setup.slice(loginAt), /approve it for the funded workspace\. Then repeat the authenticated caller check/);
+  assert.match(setup.slice(loginAt), /Use the returned workspace as the destination\. Skip a separate confirmation when it matches their choice\. Resolve a mismatch before uploading or creating anything/);
+  assert.match(setup.slice(loginAt), /If the server does not serve `\/caller` or the workspace cannot be verified, open that server's Console/);
 });
 test("the setup skill's new Cloud agent commands discover choices, create once and read back the reviewed definition", (t) => {
   const cloud = skillSection(setupSkill(), "3. Start it where they chose").split(/^### /m).find((part) => part.startsWith("AgentRun Cloud\n"));
