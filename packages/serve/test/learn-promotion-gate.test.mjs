@@ -15,6 +15,9 @@ const flowOf = () => JSON.stringify({ v: 2, name: "answer", schemas: { In: { typ
 
 const { launchBody, readLaunchBody } = await import("../dist/run-launch.js");
 const { StoreConstraint } = await import("../dist/store/store.js");
+
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
 /** A launch's learning start as a run that learns is launched with (its seed commit "s"). */
 const LEARNING = { given: [], seed: "s", section: "" };
 
@@ -58,7 +61,7 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
   for (let i = 0; i < graded; i++) {
     const id = `graded-${i}`;
     rows.set(id, { id, state: "ended", metrics: { path }, archivedAt: null });
-    launches.set(id, { input: { question: `Question ${i}` }, title: `Question ${i}`, place: { mode: "runner" }, learning: LEARNING });
+    launches.set(id, { input: { question: `Question ${i}` }, title: `Question ${i}`, place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
     await putGrade(learning, "a", { run: id, correct: true, expected: { question: `Question ${i}` }, source: "eval", at: `t${i}`, path });
   }
   for (const record of records) await recordPromotion(learning, "a", record, () => true);
@@ -93,7 +96,7 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     command: async (runId, command) => (commands.push([runId, command.kind]), { id: `c-${commands.length}`, runId, ...command }),
   };
   const logs = [];
-  const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
+  const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
   return { learning, created, commands, logs, gateOf, rows, launches };
 }
 
@@ -184,7 +187,7 @@ test("drafts that come while a check runs wait: no second check starts while its
   const at = new Date().toISOString();
   const champion = { workflow: "answer", digest: "champion", at, decided: "promote", reason: "promoted", commit: "commit-champion", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 6, agreed: 6, alone: 6 } };
   const running = { workflow: "answer", digest: A, at, decided: "replaying", reason: "checking", runs: ["r-0", "r-1"], inputs: ["graded-0", "graded-1"], replay_id: "check-a", commit: "commit-a", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1 } };
-  const rows = ["r-0", "r-1"].map((id, i) => ({ id, state: "running", metrics: null, archivedAt: null, launch: { input: { question: `Question ${i}` }, title: `Question ${i}`, place: { mode: "runner" }, replay: { of: `graded-${i}`, workflow: "answer", digest: A } } }));
+  const rows = ["r-0", "r-1"].map((id, i) => ({ id, state: "running", metrics: null, archivedAt: null, launch: { input: { question: `Question ${i}` }, title: `Question ${i}`, place: { mode: "runner" }, caller: CALLER, replay: { of: `graded-${i}`, workflow: "answer", digest: A } } }));
   let main = A;
   const store = await replayStoreOf({ rows, records: [champion, running], newest: async () => main, champion: async (name, commit) => (name === "answer" && commit === "commit-a" ? { name: "answer", workflow: a } : undefined) });
   const gate = store.gateOf();
@@ -252,7 +255,7 @@ test("runs a workflow answered alone are no check input; the agent's own complet
 test("an audit hold naming another agent's run never makes it a check input: only the agent's own shadow run is one", async () => {
   const text = flowOf();
   const digest = workflowDigest({ workflow: text });
-  const shadow = (id, agentId) => ({ id, agentId, state: "ended", metrics: { path: "agent" }, archivedAt: null, launch: { input: { question: id }, title: id, place: { mode: "runner" }, learning: LEARNING } });
+  const shadow = (id, agentId) => ({ id, agentId, state: "ended", metrics: { path: "agent" }, archivedAt: null, launch: { input: { question: id }, title: id, place: { mode: "runner" }, caller: CALLER, learning: LEARNING } });
   const disagreed = (run) => ({ run, served: `served-${run}`, input: run, agent: "the agent's", draft: "the workflow's" });
   const hold = { workflow: "answer", digest: "d-held", at: new Date(0).toISOString(), decided: "hold", reason: "its audits disagreed with the agent on 2 of 2",
     audit: { window: 2, disagree: 2, rows: 2, disagreements: [disagreed("audit.own"), disagreed("audit.other")] } };
@@ -272,7 +275,7 @@ test("a check picks the inputs of the agent's last compile_after completed runs,
   const { learning, logs, gateOf, rows, launches } = await replayStoreOf({ graded: 25, learning: { compile_after: 10 } });
   const newest = (id, launch, row = {}) => {
     rows.set(id, { id, state: "ended", metrics: { path: "agent" }, archivedAt: null, ...row });
-    launches.set(id, { input: { question: id }, title: id, place: { mode: "runner" }, learning: LEARNING, ...launch });
+    launches.set(id, { input: { question: id }, title: id, place: { mode: "runner" }, caller: CALLER, learning: LEARNING, ...launch });
   };
   newest("archived", {}, { archivedAt: 1 });
   newest("with-file", { files: ["file-1"] });
@@ -295,7 +298,7 @@ test("after 250 runs its workflow served, a check still finds the agent's last c
   const { learning, logs, gateOf, rows, launches } = await replayStoreOf({ graded: 8, learning: { compile_after: 5 } });
   for (let i = 0; i < 250; i++) {
     rows.set(`served-${i}`, { id: `served-${i}`, state: "ended", metrics: { path: "workflow", workflow: "answer", workflow_digest: "older" }, archivedAt: null });
-    launches.set(`served-${i}`, { input: { question: `Served ${i}` }, title: `Served ${i}`, place: { mode: "runner" }, learning: LEARNING });
+    launches.set(`served-${i}`, { input: { question: `Served ${i}` }, title: `Served ${i}`, place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
   }
   assert.equal(await gateOf()({ name: "answer", workflow: text }, digest), undefined, "it does not serve while it is checked");
   const record = (await promotionsOf(learning, "a")).at(-1);
@@ -310,7 +313,7 @@ test("a replay decided past its deadline cancels its runs still at work", async 
   const digest = workflowDigest({ workflow: text });
   const { REPLAY_DEADLINE_MS } = await import("../dist/runner/promotion.js");
   const replayRun = (i, state) => ({ id: `replay-${i}`, state, metrics: state === "ended" ? { path: "replay", replay: { of: `graded-${i}`, outcome: "answered" } } : null, archivedAt: null, costUsd: state === "ended" ? 0.01 : null,
-    launch: { input: { question: `Question ${i}` }, title: "", place: { mode: "runner" }, learning: LEARNING, replay: { of: `graded-${i}`, workflow: "answer", digest } } });
+    launch: { input: { question: `Question ${i}` }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING, replay: { of: `graded-${i}`, workflow: "answer", digest } } });
   const given = [...Array.from({ length: 5 }, (_, i) => replayRun(i, "ended")), replayRun(5, "working")];
   const at = new Date(0).toISOString();
   const { learning, commands, logs, gateOf } = await replayStoreOf({ rows: given, records: [{ workflow: "answer", digest, at, decided: "replaying", reason: "replaying", runs: given.map((row) => row.id), commit: "s" }] });
@@ -348,9 +351,9 @@ async function reservedOf({ made = 0, raced = [] } = {}) {
   const digest = workflowDigest({ workflow: text });
   const ids = Array.from({ length: 6 }, (_, i) => `replay-${i}`);
   const given = ids.slice(0, made).map((id, i) => ({ id, state: "ended", metrics: { path: "replay", replay: { of: `graded-${i}`, outcome: "answered" } }, archivedAt: null, costUsd: 0.01,
-    launch: { input: { question: `Question ${i}` }, title: "", place: { mode: "runner" }, learning: LEARNING, replay: { of: `graded-${i}`, workflow: "answer", digest } } }));
+    launch: { input: { question: `Question ${i}` }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING, replay: { of: `graded-${i}`, workflow: "answer", digest } } }));
   // Its launch, chosen when it was reserved (PromotionRecord.launch): what a later claim creates its missing runs from.
-  const launch = { revision: "rev", body: { input: null, title: "", place: { mode: "runner" }, learning: LEARNING } };
+  const launch = { revision: "rev", body: { input: null, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING } };
   const record = { workflow: "answer", digest, at: new Date(0).toISOString(), decided: "replaying", reason: "replaying", runs: ids, inputs: ids.map((_, i) => `graded-${i}`), launch, commit: "s" };
   return { text, digest, ids, ...(await replayStoreOf({ rows: given, records: [record], raced })) };
 }
@@ -391,7 +394,7 @@ async function twoChampionsOf({ held = false, kept } = {}) {
   if (held) await recordPromotion(learning, "a", { workflow: "answer", digest: db, at: at(3), decided: "hold", reason: "held on its graded runs" }, () => true);
   const texts = new Map([["commit-a", a], ["commit-b", b]]);
   const logs = [];
-  const gate = promotionGate({ store: { learning, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, agentId: "a", runId: "queued", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, learning: LEARNING }, context: ctx, log: (line) => logs.push(line),
+  const gate = promotionGate({ store: { learning, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, agentId: "a", runId: "queued", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line),
     champion: async (name, commit) => (texts.get(commit)?.name === name ? texts.get(commit) : undefined), ...(kept ? { kept: async () => kept } : {}) });
   return { gate, a, b, da, db, logs };
 }
@@ -473,7 +476,7 @@ test("a correction hold another claim writes between this claim's champion read 
     return records(agentId, kind);
   };
   const logs = [];
-  const gate = promotionGate({ store: { learning, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, shown: async () => secretsShown([]), agentId: "a", runId: "claim-b", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, learning: LEARNING }, context: ctx, log: (line) => logs.push(line) });
+  const gate = promotionGate({ store: { learning, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, shown: async () => secretsShown([]), agentId: "a", runId: "claim-b", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line) });
   const got = await gate(flow, digest);
   assert.ok(reads >= 3, `the gate read the promotions ${reads} times: ${logs.join("\n")}`);
   assert.equal(got, undefined, `claim B is not served once A's hold landed after B read the promotion: ${logs.join("\n")}`);

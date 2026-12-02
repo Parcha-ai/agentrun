@@ -1241,8 +1241,10 @@ export interface Runs {
    *  `scope` selects, before the limit, the runs the Agent Factory shows, never an imported one: `active`, every
    *  execution still going (a resumable agentic stop and a built-in learning run included); `review`, unarchived ended
    *  escalations and failures. `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
-   *  only the runs in it (Runs.workspace: the run's own, else its agent's). */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review"; before?: { startedAt: number; id: string }; workspace?: string }): Promise<RunRow[]>;
+   *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
+   *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
+   *  caller's and none's. */
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review"; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:

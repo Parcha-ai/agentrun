@@ -100,6 +100,11 @@ export interface RunLaunch {
   readonly audit?: Replay;
   /** The trigger and firing that started the run, or none for a person's run. */
   readonly trigger?: RunTrigger;
+  /** Who the run was started for (run-caller.ts): the credential that opened its start's request, a backend's person on
+   *  it, or its trigger. Written once at its start; learning reads only runs of the same caller as the run it learns
+   *  from. Absent: no caller's (a run started before callers were kept, or by the server itself), whose learning reads
+   *  no history. */
+  readonly caller?: string;
   /** Who the first message is from, when not the person: kept only through the fail-safe below. */
   readonly inputOrigin?: MessageOrigin;
   /** A run that re-asks its agent after it ends (a trigger's follow-up). */
@@ -251,6 +256,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.replay ? { replay: replayBody(launch.replay) } : {}),
     ...(launch.audit ? { audit: replayBody({ of: launch.audit.of, workflow: launch.audit.workflow, digest: launch.audit.digest, ...(launch.audit.deadlineAt !== undefined ? { deadlineAt: launch.audit.deadlineAt } : {}), ...(launch.audit.settings ? { settings: launch.audit.settings } : {}) }) } : {}),
     ...(launch.trigger ? { trigger: launch.trigger } : {}),
+    ...(launch.caller !== undefined ? { caller: launch.caller } : {}),
     ...(launch.inputOrigin ? { input_origin: launch.inputOrigin } : {}),
     ...(launch.followUp ? { follow_up: true } : {}),
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
@@ -330,6 +336,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(readReplay(stored.replay) ? { replay: readReplay(stored.replay)! } : {}),
     ...(readReplay(stored.audit) ? { audit: readReplay(stored.audit)! } : {}),
     ...(trigger ? { trigger } : {}),
+    ...(typeof stored.caller === "string" && stored.caller !== "" ? { caller: stored.caller } : {}),
     ...(inputOrigin ? { inputOrigin } : {}),
     ...(stored.follow_up === true ? { followUp: true } : {}),
     ...(archilDisk ? { archilDisk } : {}),
