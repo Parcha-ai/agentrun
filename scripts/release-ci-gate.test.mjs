@@ -25,6 +25,11 @@ test('the merge queue\'s run of this exact commit lets the release go once main 
   pass([queued()], 5, 'merge_group');
   pass([queued(), run({ status: 'in_progress', jobs: undefined })], 5, 'merge_group');
   pass([queued(), run({ jobs: [job('verify', 'failure'), job('lean')] })], 5, 'merge_group');
+  // beta.82's shape: the queue merged on verify and lean while jobs main does not require still ran, and the push run had
+  // only started. The required jobs are the verdict, not the run's status.
+  const running = (name) => ({ name, status: 'in_progress', conclusion: null });
+  pass([queued({ status: 'in_progress', jobs: [job('verify'), job('lean'), running('real-chrome')] }), run({ status: 'in_progress', jobs: undefined })], 5, 'merge_group');
+  pass([run({ status: 'in_progress', jobs: [job('verify'), job('lean'), running('real-chrome')] })], 7, 'push');
   // The push run stays the fallback: a red, unfinished or unreadable queue run leaves the verdict to it.
   pass([queued({ jobs: [job('verify', 'failure'), job('lean')] }), run()], 7, 'push');
   pass([queued({ status: 'in_progress', jobs: undefined }), run()], 7, 'push');
@@ -34,6 +39,9 @@ test('the merge queue\'s run of this exact commit lets the release go once main 
   stops([queued({ jobs: [job('verify'), job('lean', 'failure')] })], /merge-queue run 5: lean is failure; ci\.yml has no push run on main/);
   stops([queued({ jobs: [job('verify'), job('lean', 'failure')] }), run({ status: 'queued', jobs: undefined })], /merge-queue run 5: lean is failure; ci\.yml run 7 on a{40} is queued/);
   stops([queued({ jobs: [job('lean')] })], /merge-queue run 5 has no verify job/);
+  // A required job still running, or not yet created in a run still running, is a wait, never a pass.
+  stops([queued({ status: 'in_progress', jobs: [job('verify'), { name: 'lean', status: 'in_progress', conclusion: null }] })], /merge-queue run 5: lean is in_progress; ci\.yml has no push run/);
+  stops([queued({ status: 'in_progress', jobs: [job('lean')] })], /merge-queue run 5 on a{40} is in_progress; wait/);
   // Main must hold the commit: a queue run whose group the queue dropped vouches for nothing.
   stops([queued()], /ci\.yml run 5, a merge-queue run of a{40}, is not on main; ci\.yml has no push run on main/, { onMain: false });
   stops([queued()], /no push run on main/, {});
@@ -121,6 +129,10 @@ test('the reader reads main\'s required checks, the push runs of the exact sha a
   assert.match(calls[2], /actions\/runs\/5\/jobs\?filter=latest/);
   assert.match(calls[3], /repos\/o\/r\/compare\/a{40}\.\.\.main$/);
   assert.equal(calls.length, 4);
+  calls.length = 0;
+  // A queue run still running is read too: its required jobs may already have passed.
+  const early = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ status: 'in_progress', jobs: undefined })] }, { jobs: [job('verify'), job('lean'), { name: 'real-chrome', status: 'in_progress', conclusion: null }] }, { status: 'identical' }]), wait: async () => {} });
+  assert.deepEqual(early, { pass: true, run: 5, event: 'merge_group', checks: ['verify', 'lean'] });
   calls.length = 0;
   // A queue commit main does not hold (diverged) falls back to the push run.
   const dropped = await readCiVerdict({ repository: 'o/r', sha, token: 't', fetchImpl: answers([rules(), { workflow_runs: [queued({ jobs: undefined })] }, { jobs: run().jobs }, { status: 'diverged', behind_by: 2 }, listed, { jobs: run().jobs }]), wait: async () => {} });
