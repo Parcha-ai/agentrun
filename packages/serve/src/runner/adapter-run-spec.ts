@@ -610,10 +610,13 @@ export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick
       return off;
     }
     current = await storeSettings(store);
-    const decision = await gate.decide(call.tool, call.args, options);
-    await sayOff();
-    // A tool quota's call: a deny still refuses first, then the quota (quotaDecide), then the rest below.
+    // A tool quota's call: a deny still refuses first, then the quota (quotaDecide), then the rest below. Where a quota
+    // asks, an ask no one can approve is refused in its words (its reason), not the setting's: the setting's ask is kept
+    // for it (keepAsk), whatever the setting says.
     const covering = coveringOf(call.tool, call.args);
+    const keepAsk = covering.some((i) => quotas[i]!.ask === true);
+    const decision = await gate.decide(call.tool, call.args, keepAsk ? { ...options, keepAsk } : options);
+    await sayOff();
     if (!covering.length) return afterSettings(call, options, decision);
     if (typeof decision === "object") return decision;
     return quotaDecide(call, options, covering, () => afterSettings(call, options, decision));

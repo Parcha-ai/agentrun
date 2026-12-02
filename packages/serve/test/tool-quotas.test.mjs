@@ -207,9 +207,10 @@ test("validation: tool_quotas is a list of at most 16 quotas, each naming 1 to 6
 
 /** The gate as a claim builds it (adapterRunGate), over a real store whose server settings are `settings`, keeping
  *  `toolQuotas`. */
-async function gateOf(t, settings, toolQuotas) {
+async function gateOf(t, settings, toolQuotas, { approvers = true } = {}) {
   const opened = await stores({ runners: 1 });
   await opened.server.settings.put("tool-settings", settings);
+  if (!approvers) await opened.server.settings.put("approvers", { approvers: false });
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "tool-quotas-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return adapterRunGate(opened.runners[0], { runId: "run-1" }, { kind: "agentic", body: { approvals: "ask" } }, root, undefined, { facts: undefined, quotas: toolQuotas });
@@ -243,6 +244,14 @@ test("the gate: a deny setting beats a quota, in the deny's words; most 0 refuse
   assert.match(refusal(await none(fetchCall("n1"), { ran: journal() })) ?? "", /at most 0 calls of web_fetch/);
   // A tool no quota names is untouched.
   assert.equal(await none({ callId: "s1", tool: "web_search", args: { query: "x" } }, { ran: journal() }), "allow");
+});
+
+test("the gate, where no one can approve: a call an asking quota covers is refused in the quota's words, its tool's ask setting included, and past most in the most's words; an ask setting no quota covers keeps the setting's words", async (t) => {
+  const quota = { tools: ["web_fetch"], most: 1, ask: true, reason: "a person reads every fetch first" };
+  const gate = await gateOf(t, { web_fetch: { permission: "ask" }, web_search: { permission: "ask" } }, [quota], { approvers: false });
+  assert.equal(refusal(await gate(fetchCall("a1"), { ran: journal() })), noApproverText("web_fetch", "no", quota.reason));
+  assert.match(refusal(await gate(fetchCall("a2"), { ran: journal({ ran: ["a0"] }) })) ?? "", /past this run's tool quota of at most 1 call of web_fetch \(a person reads every fetch first\): 1 has run/);
+  assert.equal(refusal(await gate({ callId: "s1", tool: "web_search", args: { query: "x" } }, { ran: journal() })), noApproverText("web_search", "no"));
 });
 
 /** A workflow of one `llm` call node whose output takes anything: only the call's own refusal fails it. */
