@@ -269,6 +269,15 @@ export function genAiTracing(env: NodeJS.ProcessEnv = otelEnv(process.env), test
   return shared;
 }
 
+/** The tracer of this process's tracing, made with it (made), for spans of its own beside a run's: the server's request
+ *  spans (request-spans.ts). Undefined while tracing is off or did not start. */
+let madeTracer: { readonly tracer: import("@opentelemetry/api").Tracer; readonly api: typeof import("@opentelemetry/api") } | undefined;
+
+/** This process's tracer (made with its tracing, genAiTracing), or undefined while `env` leaves tracing off. */
+export async function processTracer(env: NodeJS.ProcessEnv = otelEnv(process.env)): Promise<typeof madeTracer> {
+  return (await genAiTracing(env)) ? madeTracer : undefined;
+}
+
 /** This process's closing flush (GenAiTracing.flush) of its tracing, when it was made; at once when it never was (off:
  *  nothing of OpenTelemetry is loaded for it). Never throws. */
 export async function flushTraces(): Promise<void> {
@@ -347,6 +356,7 @@ async function made(env: NodeJS.ProcessEnv, test?: TracingTest): Promise<GenAiTr
     spanProcessors: [test ? new sdk.SimpleSpanProcessor({ exporter }) : new sdk.BatchSpanProcessor({ exporter })],
   });
   const tracer = provider.getTracer("agentrun", serveVersion());
+  if (!test) madeTracer = { tracer, api };
   const flush = async (): Promise<void> => {
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<void>((resolve) => (timer = setTimeout(resolve, FLUSH_MS)));

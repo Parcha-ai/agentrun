@@ -131,6 +131,7 @@ import { exportReadsOverStore } from "./run-export-store.js";
 import { listRunFiles as listRunFilesOverStore, readRunFile as readRunFileOverStore, runGraphView, type RunReadsDeps, runTimelines } from "./run-reads-over-store.js";
 import { type CutScrub, ExportFailed, restoreIdsOf, runExport } from "./run-export.js";
 import { shareHost } from "./share-host.js";
+import { requestSpans, type RequestSpans, templatesOf } from "./otel/request-spans.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelFilter, labelsIssues } from "./run-labels.js";
 import { toolQuotasIssues } from "./tool-quotas.js";
@@ -2284,6 +2285,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }).catch(() => undefined);
   const adapters = options.triggerAdapters ?? TRIGGER_ADAPTERS;
   const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters);
+  // Each operation's template (`/runs/{run_id}`), a request span's route: never the path, which holds ids.
+  const routeTemplates = templatesOf(openapi.paths as Record<string, unknown>);
   const sealKey = seal.key;
   // SDK runs' credentials are signed with a key from the seal key, never an API token: a rotation leaves them working.
   const sdkSecret = sdkRunSecret(sealKey);
@@ -2941,6 +2944,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const bearerOf = bearerCheck(tokens);
   const workspaceTokens = new Set(options.workspaceTokens ?? []);
   const tokenUsed = new WeakMap<IncomingMessage, string>();
+  // The operation each request was routed to (routeOf), for its span (otel/request-spans.ts): a request no route matched
+  // (the console's page and assets, a 404) has none.
+  const routed = new WeakMap<IncomingMessage, string>();
+  // The request spans, once this process's tracing has loaded: none before, none with tracing off (nothing loads then).
+  let spans: RequestSpans | undefined;
+  void requestSpans().then((made) => (spans = made), () => undefined);
   /** Whether `header` carries a token this server was started with: the one credential that stands in for the setup
    *  code (ownerRoute). A key made in the console never does. */
   const startToken = (header: string | undefined, req?: IncomingMessage): boolean => {
@@ -5835,6 +5844,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
     if (!matching.length) throw new ApiError("not_found", path.startsWith("/v2/") ? `no route /v2${path}: /v2 is in it twice. A path an answer gives (upload.url, a Location) starts at the server's root: send it to the server's address, not after the /v2 base.` : `no route ${path}`);
     const found = matching.find((r) => r.method === req.method || (req.method === "HEAD" && r.method === "GET"));
+    if (found) routed.set(req, found.name);
     if (!found) throw new ApiError("method_not_allowed", `${req.method} is not a method of ${path}`, {}, { allow: [...new Set(matching.map((r) => r.method))].join(", ") });
     // Liveness, from memory alone (liveness.ts): first, before anything that may read the store.
     if (found.name === "getLive") {
@@ -7842,6 +7852,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const serveRequest = (req: IncomingMessage, res: ServerResponse) => {
     const requestId = requestIdOf(req);
     res.setHeader("x-request-id", requestId);
+    // Its span, with tracing on, once its answer is sent: by the operation it was routed to, from its start.
+    const tracing = spans;
+    if (tracing) {
+      const startedAt = Date.now();
+      res.once("finish", () => {
+        const operation = routed.get(req);
+        if (operation) tracing.served({ method: req.method ?? "GET", operation, route: routeTemplates.get(operation), status: res.statusCode, startedAt, endedAt: Date.now(), requestId });
+      });
+    }
     if (log && !quiet) {
       const started = performance.now();
       const method = req.method ?? "GET";

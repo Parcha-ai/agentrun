@@ -73,6 +73,13 @@ variables, and those work as written: `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (the on
 `OTEL_LOGS_EXPORTER=none` to send traces alone. What a record holds is in
 [AgentRun Server](../packages/serve/README.md#logs-over-otlp).
 
+### The server's requests
+
+The server traces each API request it answers too, one span per request named by its route's template
+(`GET /v2/runs/{run_id}`), so a server with no runner beside it still sends traces. Sentry reads them as `http.server`
+transactions of the server's service. Health and liveness probes make none. What a span holds is in
+[AgentRun Server](../packages/serve/README.md#the-servers-requests).
+
 The service is `resource.service.name` in Sentry (`agentrun` unless `OTEL_SERVICE_NAME` says otherwise), and the
 environment is `deployment.environment.name` from `OTEL_RESOURCE_ATTRIBUTES`: set it to the environment your other
 projects' alerts read (`OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production`).

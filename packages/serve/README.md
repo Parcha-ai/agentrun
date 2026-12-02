@@ -382,6 +382,27 @@ URL`). Put a credential in `OTEL_EXPORTER_OTLP_HEADERS` instead.
 
 [otel-agent-spans]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-agent-spans.md#L213-L272
 
+### The server's requests
+
+With tracing on, the server also traces each API request it answers, so a server with no runner beside it (`serve
+--no-runner`, or a hosted server role) sends traces of its own. Each is one root span, made once the answer is sent,
+from the request's start to its end, as the [HTTP server conventions][otel-http-spans] name it:
+
+| Attribute | Value |
+| --- | --- |
+| span name | The method and the route's template: `GET /v2/runs/{run_id}`. Never the path, so a span holds no id, no query and no share's capability. |
+| `http.request.method`, `http.route`, `http.response.status_code` | The request's method, the route's template under `/v2`, the answer's status. |
+| `agentrun.operation` | The operation's id in the OpenAPI document (`getRun`). |
+| `agentrun.request_id` | The request's `x-request-id`, as its log line and any issue of it name it. |
+| `error.type` | The status of a 5xx, whose span is an error. A 4xx is no error of the server's. |
+
+A request no route matched (the console's page and assets, a 404 for no route) has no span, and neither does
+`GET /v2/health` or `GET /v2/live`, which a platform's probes send every few seconds. Each span is a root, so
+`OTEL_TRACES_SAMPLER=traceidratio` with `OTEL_TRACES_SAMPLER_ARG` keeps that share of requests. A stop waits for the
+spans still batched within the traces' bound.
+
+[otel-http-spans]: https://github.com/open-telemetry/semantic-conventions/blob/v1.37.0/docs/http/http-spans.md#http-server
+
 ### Sentry: `SENTRY_DSN`
 
 `SENTRY_DSN` alone sends all three to one Sentry project: errors as issues, and the traces and log lines over OTLP.
