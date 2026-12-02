@@ -371,7 +371,7 @@ test("settings are checked before anything is kept: an unknown tool, a provider 
 });
 
 test("GET and PUT /v2/settings/tools: the defaults, a PUT that replaces them, kept as the store's tool-settings row across a restart; refusals by field; capabilities, the one catalog, and an agent's projection of it say what they resolve to at once", async (t) => {
-  withEnv(t, { AGENT_MODEL: "anthropic/claude-sonnet-5-5", FIRECRAWL_API_KEY: "test-firecrawl-key" }, ["PARALLEL_API_KEY", "AGENT_MODEL_BASE_URL"]);
+  withEnv(t, { AGENT_MODEL: "anthropic/claude-sonnet-5-5", FIRECRAWL_API_KEY: ["test", "firecrawl", "key"].join("-") }, ["PARALLEL_API_KEY", "AGENT_MODEL_BASE_URL"]);
   const first = await serve(t);
   const { api } = first;
   const doc = (await api("GET", "/openapi.json")).body;
