@@ -31,7 +31,8 @@ jobs:
   cut:
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 15 minutes for the cut, and up to 40 for a release still unfinished (scripts/release-cut.mjs --wait-for-release).
+    timeout-minutes: 60
     permissions:
       # The commit and the tag (Git Data API), and the release run.
       contents: write
@@ -79,6 +80,14 @@ jobs:
           RELEASE_TAG: ${{ steps.cut.outputs.tag }}
           SHA: ${{ steps.proven.outputs.sha }}
         run: node scripts/release-gated-cut.mjs --tag "$RELEASE_TAG" --cut "$SHA"
+      # Every release run shares one concurrency group, where GitHub keeps one run pending: a release dispatched while another is
+      # pending cancels that one, and its tag would name a version npm never gets (beta.86). So the tag is created only once no
+      # release run is unfinished; a newer push's cut run waits behind this one, and replaces it only while it has not started.
+      - name: Wait until no release is unfinished
+        if: steps.cut.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-cut.mjs --wait-for-release
       - name: Create the commit and the tag on GitHub, and dispatch Publish verified beta at it
         if: steps.cut.outputs.skip != 'true'
         env:

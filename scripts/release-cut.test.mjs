@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, summary, withReleasedSections, writeCut } from './release-cut.mjs';
+import { bumpText, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, RELEASE_WAIT_MS, summary, waitForRelease, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -342,3 +342,55 @@ for (const { release, proven, tree, date } of golden) {
     assert.equal(made.tree, tree);
   });
 }
+
+// The release runs as GitHub lists them, newest first; each poll answers the next list, the last one again once they run out.
+const releaseRuns = lists => {
+  const asked = [];
+  let at = 0;
+  const fetchImpl = async (url, init) => {
+    asked.push({ url: String(url), auth: init?.headers?.authorization });
+    const list = lists[Math.min(at++, lists.length - 1)];
+    if (typeof list === 'number') return new Response(null, { status: list });
+    return Response.json({ total_count: list.length, workflow_runs: list });
+  };
+  return { asked, fetchImpl };
+};
+const run = (id, tag, status) => ({ id, head_branch: tag, status, conclusion: status === 'completed' ? 'success' : null });
+
+test('the cut creates its tag at once when every release run has completed, reading the release workflow\'s newest runs once', async () => {
+  const { asked, fetchImpl } = releaseRuns([[run(3, 'v0.1.0-beta.85', 'completed'), run(2, 'v0.1.0-beta.84', 'completed')]]);
+  const waits = [];
+  assert.equal(await waitForRelease({ repository: 'o/r', token: 't', fetchImpl, wait: async ms => { waits.push(ms); }, now: () => 0, log: () => {} }), 0);
+  assert.deepEqual(asked, [{ url: 'https://api.github.com/repos/o/r/actions/workflows/release.yml/runs?per_page=20', auth: 'Bearer t' }]);
+  assert.deepEqual(waits, []);
+});
+
+test('the cut waits while any release run is unfinished, queued, pending, waiting for its approval or in progress, and goes on once all are done', async () => {
+  for (const status of ['queued', 'pending', 'waiting', 'in_progress', 'requested']) {
+    let clock = 0;
+    const { asked, fetchImpl } = releaseRuns([[run(4, 'v0.1.0-beta.86', status), run(3, 'v0.1.0-beta.85', 'completed')], [run(4, 'v0.1.0-beta.86', status)], [run(4, 'v0.1.0-beta.86', 'completed')]]);
+    const lines = [];
+    const waited = await waitForRelease({ repository: 'o/r', fetchImpl, wait: async ms => { clock += ms; }, now: () => clock, log: line => lines.push(line) });
+    assert.equal(waited, 60_000, status);
+    assert.equal(asked.length, 3, status);
+    assert.match(lines[0], new RegExp(`v0\\.1\\.0-beta\\.86 \\(run 4, ${status}\\)`), status);
+  }
+});
+
+test('a list of runs that cannot be read counts as unfinished: the cut waits, and never tags on a failed read', async () => {
+  let clock = 0;
+  const { asked, fetchImpl } = releaseRuns([502, { not: 'a list' }, []]);
+  const lines = [];
+  assert.equal(await waitForRelease({ repository: 'o/r', fetchImpl: async (url, init) => { const answer = await fetchImpl(url, init); return answer; }, wait: async ms => { clock += ms; }, now: () => clock, log: line => lines.push(line) }), 60_000);
+  assert.equal(asked.length, 3);
+  assert.match(lines[0], /could not be read \(502\)/);
+});
+
+test('a release still unfinished when the budget runs out fails the cut, having created nothing, and says what to do', async () => {
+  let clock = 0;
+  const { asked, fetchImpl } = releaseRuns([[run(5, 'v0.1.0-beta.86', 'waiting')]]);
+  await assert.rejects(waitForRelease({ repository: 'o/r', fetchImpl, wait: async ms => { clock += ms; }, now: () => clock, log: () => {} }),
+    /a release is still unfinished after 40 minutes: v0\.1\.0-beta\.86 \(run 5, waiting\)\. Nothing was created; the next push's cut carries this commit's fragments/);
+  assert.equal(RELEASE_WAIT_MS, 40 * 60_000);
+  assert.equal(asked.length, RELEASE_WAIT_MS / 30_000 + 1, 'every 30 seconds, then once more at the budget');
+});

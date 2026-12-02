@@ -45,3 +45,18 @@ test('the commit is cut and tagged here, checked at the local tag, and only then
   assert.equal(steps[cut].if, undefined);
   for (const index of [checkout, version, gated, publish]) assert.equal(steps[index].if, "steps.cut.outputs.skip != 'true'", 'a commit with nothing to release tags nothing');
 });
+
+// beta.86 was tagged and dispatched while beta.85 published; beta.87's dispatch then cancelled its pending run (one pending run per
+// concurrency group), and its tag named a version npm never got. The tag is created only once no release run is unfinished.
+test('the tag is created only after the wait for any unfinished release, which runs right before it, with time for it in the job', () => {
+  const { steps } = workflow.jobs.cut;
+  const at = pattern => steps.findIndex(step => pattern.test(step.run ?? ''));
+  const waiting = at(/^node scripts\/release-cut\.mjs --wait-for-release$/);
+  const publish = at(/^node scripts\/release-cut\.mjs --publish --tag "\$RELEASE_TAG"$/);
+  const gated = at(/^node scripts\/release-gated-cut\.mjs /);
+  assert.ok(gated < waiting && waiting === publish - 1, 'after the checks, right before the tag');
+  assert.equal(steps[waiting].if, "steps.cut.outputs.skip != 'true'", 'nothing to release waits for nothing');
+  assert.equal(steps[waiting].env.GH_TOKEN, '${{ github.token }}', 'it reads the release runs');
+  assert.ok(workflow.jobs.cut['timeout-minutes'] >= 15 + 40, 'the cut and the 40-minute wait fit in the job');
+  assert.deepEqual(release.concurrency, { group: 'npm-beta-release', 'cancel-in-progress': false }, 'the group whose one pending run the wait protects');
+});
