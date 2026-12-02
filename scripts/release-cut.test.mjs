@@ -1,0 +1,284 @@
+// release-cut.mjs: the release commit made in release-cut.yml's run, on the main commit the merge queue proved. No network: GitHub is
+// a fake, and the repositories are throwaway ones, but for the golden test, which reads this repository's own history when it has it.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { bumpText, cutFiles, cutMessage, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, summary, writeCut } from './release-cut.mjs';
+
+const here = join(dirname(fileURLToPath(import.meta.url)), '..');
+const A = 'a'.repeat(40);
+const green = { pass: true, run: 5, event: 'merge_group', checks: ['verify', 'lean'] };
+
+test('the next beta, and the next patch of a version line of its own', () => {
+  assert.equal(nextBeta('0.1.0-beta.80'), '0.1.0-beta.81');
+  assert.equal(nextBeta('0.1.0-beta.9'), '0.1.0-beta.10');
+  assert.throws(() => nextBeta('0.1.0'), /not a beta version/);
+  assert.throws(() => nextBeta('0.1.0-rc.1'), /not a beta version/);
+  assert.equal(nextPatch('0.4.47'), '0.4.48');
+  assert.equal(nextPatch('0.3.9'), '0.3.10');
+  assert.throws(() => nextPatch('0.1.11.dev0'), /not an x\.y\.z version/);
+});
+
+test('a cut runs only from a commit on main whose merge queue run passed', () => {
+  const ok = { sha: A, onMain: true, ci: green };
+  assert.deepEqual(cutVerdict(ok), { pass: true });
+  assert.match(cutVerdict({ ...ok, sha: 'main' }).reason, /not a commit sha/);
+  assert.match(cutVerdict({ ...ok, onMain: false }).reason, /a{40} is not on main/);
+  assert.match(cutVerdict({ ...ok, ci: { pass: false, reason: 'ci.yml merge queue run 5: verify is failure' } }).reason, /no passing CI run to vouch for it: ci\.yml merge queue run 5: verify is failure/);
+  assert.match(cutVerdict({ ...ok, ci: { pass: false, reason: `ci.yml has no merge queue run and no push run on main for ${A}` } }).reason, /no merge queue run/, 'a missing run');
+  assert.match(cutVerdict({ ...ok, ci: undefined }).reason, /could not be read/);
+});
+
+test('the bump moves the release\'s version lines and nothing else', () => {
+  const moves = { workspace: ['0.1.0-beta.80', '0.1.0-beta.81'], own: ['0.4.48', '0.4.49'] };
+  const launcher = '{\n  "name": "@parcha/agentrun",\n  "version": "0.4.48",\n  "dependencies": {\n    "@parcha/agentrun-serve": "0.1.0-beta.80",\n    "other": "0.1.0-beta.80"\n  },\n  "agentrun": {\n    "hostedServeFloor": "0.1.0-beta.80"\n  }\n}\n';
+  assert.equal(bumpText('packages/agentrun/package.json', launcher, moves),
+    '{\n  "name": "@parcha/agentrun",\n  "version": "0.4.49",\n  "dependencies": {\n    "@parcha/agentrun-serve": "0.1.0-beta.81",\n    "other": "0.1.0-beta.80"\n  },\n  "agentrun": {\n    "hostedServeFloor": "0.1.0-beta.80"\n  }\n}\n',
+    'the hosted floor and a package that is not ours keep their versions');
+  assert.equal(bumpText('packages/dsl/package.json', '{\n  "version": "0.1.0-beta.80",\n  "x": "0.4.48"\n}\n', { workspace: moves.workspace }), '{\n  "version": "0.1.0-beta.81",\n  "x": "0.4.48"\n}\n');
+  assert.equal(bumpText('pnpm-lock.yaml', "  '@parcha/agentrun-dsl':\n    specifier: 0.1.0-beta.80\n    version: link:../dsl\n  left-pad@0.1.0-beta.80:\n    version: 0.1.0-beta.80\n", moves),
+    "  '@parcha/agentrun-dsl':\n    specifier: 0.1.0-beta.81\n    version: link:../dsl\n  left-pad@0.1.0-beta.80:\n    version: 0.1.0-beta.80\n", 'only the workspace specifiers');
+  assert.equal(bumpText('deploy/helm/agentrun/Chart.yaml', 'version: 0.1.0-beta.80\nappVersion: "0.1.0-beta.80"\nkubeVersion: 0.1.0-beta.800\n', moves),
+    'version: 0.1.0-beta.81\nappVersion: "0.1.0-beta.81"\nkubeVersion: 0.1.0-beta.800\n', 'a whole version only');
+  assert.equal(bumpText('render.yaml', 'image: ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.80\n', moves), 'image: ghcr.io/parcha-ai/agentrun-server:v0.1.0-beta.81\n');
+  const pyproject = '[project]\nname = "parcha-agentrun"\nversion = "0.3.45"\nrequires = "x==0.3.45"\n';
+  assert.equal(bumpText('python/pyproject.toml', pyproject, moves), pyproject, 'the client moves only when it is stale');
+  assert.equal(bumpText('python/pyproject.toml', pyproject, { ...moves, python: ['0.3.45', '0.3.46'] }), pyproject.replace('version = "0.3.45"', 'version = "0.3.46"'));
+  assert.equal(bumpText('python/agentrun/__init__.py', '__version__ = "0.3.45"\n', { ...moves, python: ['0.3.45', '0.3.46'] }), '__version__ = "0.3.46"\n');
+});
+
+/** A throwaway repository with the shape the cut reads: a workspace, the launcher on its own line, a chart, a lockfile, a client. */
+function repository(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'release-cut-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'r', GIT_AUTHOR_EMAIL: 'r@example.invalid', GIT_COMMITTER_NAME: 'r', GIT_COMMITTER_EMAIL: 'r@example.invalid' };
+  const git = (...args) => execFileSync('git', ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd: dir, env, encoding: 'utf8' }).trim();
+  const write = (path, text) => { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), text); };
+  const commit = (message, files = {}) => {
+    for (const [path, text] of Object.entries(files)) { if (text === null) rmSync(join(dir, path)); else write(path, text); }
+    git('add', '-A');
+    git('commit', '-qm', message);
+    return git('rev-parse', 'HEAD');
+  };
+  const json = value => `${JSON.stringify(value, null, 2)}\n`;
+  git('init', '-q', '-b', 'main');
+  const v = '0.1.0-beta.13';
+  commit('release: 0.1.0-beta.13', {
+    'package.json': json({ name: 'workspace', private: true, version: v }),
+    'packages/dsl/package.json': json({ name: '@parcha/agentrun-dsl', version: v }),
+    'packages/dsl/CHANGELOG.md': '# Changelog\n\n## Unreleased\n',
+    'packages/agentrun/package.json': json({ name: '@parcha/agentrun', version: '0.4.1', dependencies: { '@parcha/agentrun-serve': v }, agentrun: { hostedServeFloor: v } }),
+    'pnpm-lock.yaml': `importers:\n  packages/agentrun:\n    dependencies:\n      '@parcha/agentrun-serve':\n        specifier: ${v}\n        version: link:../serve\n`,
+    'deploy/helm/agentrun/Chart.yaml': `version: ${v}\nappVersion: "${v}"\n`,
+    'python/pyproject.toml': '[project]\nname = "parcha-agentrun"\nversion = "0.3.4"\n',
+    'python/agentrun/__init__.py': '__version__ = "0.3.4"\n',
+    'python/agentrun/_client.py': 'START = 1\n',
+    'CHANGELOG.md': '# Changelog\n\n## Unreleased\n\n## 0.1.0-beta.13 (2026-11-30)\n\n- Older.\n',
+    'changes/README.md': 'How to add a change.\n',
+    'src/a.js': 'a\n',
+  });
+  git('tag', 'v0.1.0-beta.13');
+  const sha = commit('fix: two changes (#2)', {
+    'changes/a-fix.md': '---\npackages: repo\nkind: fix\n---\nA fix.\n',
+    'changes/dsl-feature.md': '---\npackages: @parcha/agentrun-dsl\nkind: feature\n---\nA DSL feature.\n',
+    'src/a.js': 'a, fixed\n',
+    'python/agentrun/_client.py': 'START = 2\n',
+  });
+  return { dir, git, commit, write, sha };
+}
+
+const fake = ({ contained = true, ci = green } = {}) => ({
+  readMain: async ({ sha }) => (typeof contained === 'function' ? contained(sha) : contained),
+  readCi: async () => ci,
+});
+
+test('the cut is one commit on the proven sha, tagged here only: the version lines, the fold, and nothing else', async t => {
+  const repo = repository(t);
+  const cut = await prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake() });
+  assert.equal(cut.tag, 'v0.1.0-beta.14');
+  assert.equal(cut.previous, 'v0.1.0-beta.13');
+  assert.equal(repo.git('rev-parse', 'v0.1.0-beta.14^{commit}'), cut.commit);
+  assert.equal(repo.git('rev-list', '--parents', '-n', '1', cut.commit), `${cut.commit} ${repo.sha}`, 'its one parent is the proven commit');
+  assert.equal(repo.git('rev-parse', 'main'), repo.sha, 'main does not move');
+  assert.equal(repo.git('status', '--porcelain'), '', 'the working tree and index are untouched');
+  assert.equal(repo.git('log', '-1', '--format=%an <%ae>%n%B', cut.commit), `github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>\n${cutMessage('0.1.0-beta.14', repo.sha).trim()}`);
+  assert.deepEqual(repo.git('diff', '--name-status', repo.sha, cut.commit).split('\n'), [
+    'M\tCHANGELOG.md', 'D\tchanges/a-fix.md', 'D\tchanges/dsl-feature.md', 'M\tdeploy/helm/agentrun/Chart.yaml', 'M\tpackage.json',
+    'M\tpackages/agentrun/package.json', 'M\tpackages/dsl/CHANGELOG.md', 'M\tpackages/dsl/package.json', 'M\tpnpm-lock.yaml',
+    'M\tpython/agentrun/__init__.py', 'M\tpython/pyproject.toml',
+  ], 'the client changed since beta.13 and kept its version: it moves');
+  assert.match(repo.git('show', `${cut.commit}:python/pyproject.toml`), /version = "0\.3\.5"/);
+  assert.match(repo.git('show', `${cut.commit}:CHANGELOG.md`), /## Unreleased\n\n## 0\.1\.0-beta\.14 \(2026-12-02\)\n\n- A fix\. <!-- changes\/a-fix\.md -->/);
+  assert.match(repo.git('show', `${cut.commit}:packages/agentrun/package.json`), /"version": "0\.4\.2"[\s\S]*"@parcha\/agentrun-serve": "0\.1\.0-beta\.14"[\s\S]*"hostedServeFloor": "0\.1\.0-beta\.13"/);
+  // The gate's own check, on the local tag, against the proven parent: only the release's own files.
+  const gated = execFileSync(process.execPath, [join(here, 'scripts/release-gated-cut.mjs'), '--tag', cut.tag, '--cut', repo.sha], { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: '', GITHUB_STEP_SUMMARY: '' } });
+  assert.match(gated, /differ only in the release's own files/);
+  const said = await summary({ root: repo.dir, tag: cut.tag, parent: repo.sha, version: cut.version });
+  assert.match(said, /## v0\.1\.0-beta\.14, cut from a{0}[0-9a-f]{40}/);
+  assert.match(said, /-version: 0\.1\.0-beta\.13\n-appVersion: "0\.1\.0-beta\.13"\n\+version: 0\.1\.0-beta\.14/);
+  assert.match(said, /### Fragments folded \(2\)\n\n- `changes\/a-fix\.md`\n- `changes\/dsl-feature\.md`/);
+  assert.match(said, /### packages\/dsl\/CHANGELOG\.md\n\n## 0\.1\.0-beta\.14 \(2026-12-02\)\n\n- A DSL feature\./);
+});
+
+test('the same commit and date give the same tree, and a commit whose fragments a release shipped is not cut again', async t => {
+  const repo = repository(t);
+  const first = await cutFiles({ root: repo.dir, sha: repo.sha, date: '2026-12-02' });
+  const again = await cutFiles({ root: repo.dir, sha: repo.sha, date: '2026-12-02' });
+  const message = cutMessage(first.version, repo.sha);
+  const a = await writeCut({ root: repo.dir, sha: repo.sha, files: first.files, message, when: '2026-12-02T10:00:00Z' });
+  const b = await writeCut({ root: repo.dir, sha: repo.sha, files: again.files, message, when: '2026-12-02T10:00:00Z' });
+  assert.deepEqual(a, b);
+  const later = await cutFiles({ root: repo.dir, sha: repo.sha, date: '2026-12-03' });
+  assert.notEqual((await writeCut({ root: repo.dir, sha: repo.sha, files: later.files, message, when: '2026-12-02T10:00:00Z' })).tree, a.tree, 'the date is the fold\'s, and goes in the changelogs');
+  await prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake() });
+  const tags = repo.git('tag', '--list');
+  const rerun = await prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake() });
+  assert.equal(rerun.skip, true, 'its own tag is the previous release now, and shipped every fragment');
+  assert.match(rerun.reason, /has no changes\/ fragment that v0\.1\.0-beta\.14 did not ship: nothing to release/);
+  assert.equal(repo.git('tag', '--list'), tags, 'nothing is tagged');
+});
+
+test('each refusal stops the cut before anything is written or tagged', async t => {
+  const repo = repository(t);
+  const tags = () => repo.git('tag', '--list');
+  const cut = changes => prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake(changes) });
+  await assert.rejects(cut({ contained: false }), /is not on main: a release is cut from a commit main has/);
+  await assert.rejects(cut({ ci: { pass: false, reason: 'ci.yml merge queue run 5: verify is failure' } }), /no passing CI run to vouch for it: ci\.yml merge queue run 5: verify is failure/);
+  await assert.rejects(cut({ ci: { pass: false, reason: 'ci.yml has no merge queue run and no push run on main for x' } }), /no passing CI run/);
+  await assert.rejects(prepareCut({ root: repo.dir, sha: 'f'.repeat(40), date: '2026-12-02', ...fake() }), /is not a commit here/);
+  assert.deepEqual(tags().split('\n'), ['v0.1.0-beta.13'], 'no tag was made');
+});
+
+test('a main commit with no fragment is not cut', async t => {
+  const repo = repository(t);
+  const bare = repo.commit('docs: no change to release', { 'changes/a-fix.md': null, 'changes/dsl-feature.md': null });
+  const asked = [];
+  const said = await prepareCut({ root: repo.dir, sha: bare, date: '2026-12-02', when: '2026-12-02T10:00:00Z', readMain: async () => { asked.push('main'); return true; }, readCi: async () => { asked.push('ci'); return green; } });
+  assert.deepEqual(asked, [], 'nothing is read from GitHub');
+  assert.equal(said.skip, true);
+  assert.match(said.reason, /has no changes\/ fragment that v0\.1\.0-beta\.13 did not ship/);
+  assert.deepEqual(repo.git('tag', '--list').split('\n'), ['v0.1.0-beta.13']);
+});
+
+test('consecutive cuts off main: main never has a release commit, and each cut moves on from the last tag', async t => {
+  const repo = repository(t);
+  const first = await prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake() });
+  assert.equal(first.tag, 'v0.1.0-beta.14');
+  // main moves on without the release commit: one more fix, its fragment, and the fragments beta.14 folded still on main.
+  const next = repo.commit('fix: one more (#3)', { 'changes/b-fix.md': '---\npackages: repo\nkind: fix\n---\nAnother fix.\n', 'src/a.js': 'a, fixed twice\n' });
+  assert.equal(JSON.parse(repo.git('show', `${next}:package.json`)).version, '0.1.0-beta.13', 'main still says the old version');
+  const second = await prepareCut({ root: repo.dir, sha: next, date: '2026-12-03', when: '2026-12-03T10:00:00Z', ...fake() });
+  assert.equal(second.tag, 'v0.1.0-beta.15');
+  assert.equal(second.previous, 'v0.1.0-beta.14');
+  assert.deepEqual(second.folded, ['changes/b-fix.md'], 'the fragments beta.14 shipped are not folded again');
+  assert.equal(repo.git('rev-list', '--parents', '-n', '1', second.commit), `${second.commit} ${next}`);
+  assert.deepEqual(repo.git('diff', '--name-status', next, second.commit).split('\n').filter(line => line.includes('changes/')), ['D\tchanges/a-fix.md', 'D\tchanges/b-fix.md', 'D\tchanges/dsl-feature.md'], 'every fragment goes');
+  const changelog = repo.git('show', `${second.commit}:CHANGELOG.md`);
+  assert.match(changelog, /## Unreleased\n\n## 0\.1\.0-beta\.15 \(2026-12-03\)\n\n- Another fix\. <!-- changes\/b-fix\.md -->\n\n## 0\.1\.0-beta\.14 \(2026-12-02\)\n\n- A fix\. <!-- changes\/a-fix\.md -->/, 'beta.14\'s section is carried from its tag');
+  assert.equal(changelog.match(/A fix\./g).length, 1);
+  assert.match(repo.git('show', `${second.commit}:packages/dsl/CHANGELOG.md`), /## 0\.1\.0-beta\.14 \(2026-12-02\)\n\n- A DSL feature\./);
+  assert.match(repo.git('show', `${second.commit}:package.json`), /"version": "0\.1\.0-beta\.15"/);
+  assert.match(repo.git('show', `${second.commit}:packages/agentrun/package.json`), /"version": "0\.4\.3"[\s\S]*"@parcha\/agentrun-serve": "0\.1\.0-beta\.15"/, 'the launcher moves on from the tag\'s, not main\'s');
+  assert.match(repo.git('show', `${second.commit}:python/pyproject.toml`), /version = "0\.3\.5"/, 'the client did not change since beta.14: it keeps beta.14\'s version');
+  const gated = execFileSync(process.execPath, [join(here, 'scripts/release-gated-cut.mjs'), '--tag', second.tag, '--cut', next], { cwd: repo.dir, encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: '', GITHUB_STEP_SUMMARY: '' } });
+  assert.match(gated, /differ only in the release's own files/, 'the release gate holds the second cut to its parent too');
+});
+
+/** A fake GitHub: answers each request by its method and path, records them, and makes objects with git's own hashes. */
+function github(repo, { tree, commitSha, ref, dispatch } = {}) {
+  const calls = [];
+  const fetchImpl = async (url, { method = 'GET', body } = {}) => {
+    const path = new URL(url).pathname.replace('/repos/o/r/', '');
+    const sent = body ? JSON.parse(body) : undefined;
+    calls.push({ method, path, sent });
+    const ok = value => ({ ok: true, status: value === null ? 204 : 201, json: async () => value });
+    if (path === 'git/blobs') return ok({ sha: execFileSync('git', ['hash-object', '--stdin'], { cwd: repo.dir, input: Buffer.from(sent.content, 'base64') }).toString().trim() });
+    if (path === 'git/trees') return ok({ sha: tree ?? repo.git('rev-parse', `${calls.find(call => call.path === 'git/commits')?.sent?.tree ?? 'v0.1.0-beta.14'}^{tree}`) });
+    if (path === 'git/commits') return ok({ sha: commitSha ?? repo.git('rev-parse', 'v0.1.0-beta.14^{commit}'), tree: { sha: sent.tree }, parents: sent.parents.map(sha => ({ sha })) });
+    if (path === 'git/refs') return (Array.isArray(ref) ? ref.shift() : ref) ?? ok({ ref: sent.ref });
+    if (path === 'git/ref/tags/v0.1.0-beta.14') return ok({ object: { sha: repo.git('rev-parse', 'v0.1.0-beta.14^{commit}') } });
+    if (path === 'actions/workflows/release.yml/dispatches') return dispatch ?? ok(null);
+    return { ok: false, status: 404 };
+  };
+  return { calls, fetchImpl };
+}
+
+test('publishing creates the checked commit on GitHub, then the tag at it, then dispatches the release at the tag', async t => {
+  const repo = repository(t);
+  const cut = await prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake() });
+  const { calls, fetchImpl } = github(repo);
+  const made = await publishCut({ root: repo.dir, tag: cut.tag, repository: 'o/r', token: 't', fetchImpl, wait: async () => {}, log: () => {} });
+  assert.deepEqual(made, { commit: cut.commit, tree: cut.tree, parent: repo.sha });
+  const order = calls.map(call => `${call.method} ${call.path}`);
+  assert.deepEqual(order.slice(-4), ['POST git/trees', 'POST git/commits', 'POST git/refs', 'POST actions/workflows/release.yml/dispatches']);
+  assert.equal(order.filter(line => line === 'POST git/blobs').length, 9, 'one blob for each file changed or added; the deleted fragments are tree entries with no sha');
+  const tree = calls.find(call => call.path === 'git/trees').sent;
+  assert.equal(tree.base_tree, repo.git('rev-parse', `${repo.sha}^{tree}`));
+  assert.deepEqual(tree.tree.filter(entry => entry.sha === null).map(entry => entry.path), ['changes/a-fix.md', 'changes/dsl-feature.md']);
+  const commit = calls.find(call => call.path === 'git/commits').sent;
+  assert.deepEqual(commit.parents, [repo.sha]);
+  assert.equal(commit.message, cutMessage('0.1.0-beta.14', repo.sha));
+  assert.deepEqual(commit.author, { name: 'github-actions[bot]', email: '41898282+github-actions[bot]@users.noreply.github.com', date: '2026-12-02T10:00:00+00:00' });
+  assert.deepEqual(calls.find(call => call.path === 'git/refs').sent, { ref: 'refs/tags/v0.1.0-beta.14', sha: cut.commit });
+  assert.deepEqual(calls.at(-1).sent, { ref: 'v0.1.0-beta.14', inputs: { tag: 'v0.1.0-beta.14' } });
+});
+
+test('publishing tags nothing when GitHub\'s tree is not the checked one, and never moves a tag that exists elsewhere', async t => {
+  const repo = repository(t);
+  const cut = await prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake() });
+  const quiet = { root: repo.dir, tag: cut.tag, repository: 'o/r', token: 't', wait: async () => {}, log: () => {} };
+  const wrong = github(repo, { tree: 'e'.repeat(40) });
+  await assert.rejects(publishCut({ ...quiet, fetchImpl: wrong.fetchImpl }), /not the checked tree .*nothing is tagged/);
+  assert.ok(!wrong.calls.some(call => call.path === 'git/refs' || call.path.endsWith('dispatches')));
+  // A re-run: the tag is there at this commit already, so the release is dispatched again.
+  const rerun = github(repo, { ref: { ok: false, status: 422 } });
+  await publishCut({ ...quiet, fetchImpl: rerun.fetchImpl });
+  assert.ok(rerun.calls.at(-1).path.endsWith('dispatches'));
+  // A tag of that name at another commit is never moved.
+  const taken = github(repo, { ref: { ok: false, status: 422 }, commitSha: 'd'.repeat(40) });
+  await assert.rejects(publishCut({ ...quiet, fetchImpl: taken.fetchImpl }), /exists on GitHub at [0-9a-f]{40}, not at d{40}: a tag is never moved/);
+  assert.ok(!taken.calls.some(call => call.path.endsWith('dispatches')));
+});
+
+test('a tag POST that GitHub answered 5xx is tried again, and a tag that try made is taken; a failed dispatch says to dispatch by hand', async t => {
+  const repo = repository(t);
+  const cut = await prepareCut({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T10:00:00Z', ...fake() });
+  const quiet = { root: repo.dir, tag: cut.tag, repository: 'o/r', token: 't', log: () => {} };
+  const waits = [];
+  // The first POST made the tag and then answered 502; the second finds it there, at this commit.
+  const flaky = github(repo, { ref: [{ ok: false, status: 502 }, { ok: false, status: 422 }] });
+  await publishCut({ ...quiet, fetchImpl: flaky.fetchImpl, wait: async ms => { waits.push(ms); } });
+  assert.deepEqual(flaky.calls.filter(call => call.path === 'git/refs').length, 2, 'the tag POST is tried again after a 502');
+  assert.deepEqual(waits, [10_000]);
+  assert.ok(flaky.calls.at(-1).path.endsWith('dispatches'), 'and the release is dispatched');
+  // The tag is made and the dispatch fails: not retried (a 5xx may have started a run), and the error names the tag and the hand dispatch.
+  const down = github(repo, { dispatch: { ok: false, status: 503 } });
+  await assert.rejects(publishCut({ ...quiet, fetchImpl: down.fetchImpl, wait: async () => {} }),
+    /v0\.1\.0-beta\.14 is created at [0-9a-f]{40}, but dispatching Publish verified beta failed \(GitHub answered 503 for POST [^)]*\)\. If the Actions tab shows no release run of v0\.1\.0-beta\.14, dispatch Publish verified beta with the ref and the tag input set to v0\.1\.0-beta\.14\. Do not cut again/);
+  assert.equal(down.calls.filter(call => call.path.endsWith('dispatches')).length, 1, 'a failed dispatch is never sent twice');
+});
+
+// The golden test: cutting the commits beta.80 and beta.81 were released from gives, byte for byte, the trees of their release pull
+// requests' merge commits (#4487 and #4517), the folds at the dates those releases have. It needs this repository's history: a
+// shallow checkout skips it, but with AGENTRUN_RELEASE_GOLDEN_REQUIRED=1 (ci.yml's checks shard, which has the history) it fails.
+const golden = [
+  { release: '0.1.0-beta.80', proven: '96623927b577962e267013f7b67587240869abec', tree: 'f4e53e1eafff7157715e856969fcb0fd5317cb67', date: '2026-12-01' },
+  { release: '0.1.0-beta.81', proven: '0d16b6fdbd8dd1e37972436a44ee0c2319ac6fde', tree: 'f7caa3908d413d6da6fd363e85614ed7161baa09', date: '2026-12-01' },
+];
+const has = sha => { try { execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: here, stdio: 'ignore' }); return true; } catch { return false; } };
+const tagged = tag => { try { execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`], { cwd: here, stdio: 'ignore' }); return true; } catch { return false; } };
+for (const { release, proven, tree, date } of golden) {
+  const missing = !has(proven) || !tagged('v0.1.0-beta.79') || !tagged('v0.1.0-beta.80');
+  const required = process.env.AGENTRUN_RELEASE_GOLDEN_REQUIRED === '1';
+  test(`a cut of ${proven.slice(0, 10)} is ${release}'s release commit, tree ${tree.slice(0, 10)}`, { skip: missing && !required && 'this checkout lacks the release history (a shallow clone)' }, async () => {
+    assert.ok(!missing, `AGENTRUN_RELEASE_GOLDEN_REQUIRED is set and this checkout lacks ${proven} or the tags v0.1.0-beta.79 and v0.1.0-beta.80: fetch the full history and the tags`);
+    const cut = await cutFiles({ root: here, sha: proven, date });
+    assert.equal(cut.version, release);
+    const made = await writeCut({ root: here, sha: proven, files: cut.files, message: cutMessage(cut.version, proven), when: `${date}T00:00:00Z` });
+    assert.equal(made.tree, tree);
+  });
+}

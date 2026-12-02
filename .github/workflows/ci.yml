@@ -226,6 +226,14 @@ jobs:
       # TypeScript 5.4.5, the consumers' TypeScript floor.
       - if: matrix.shard == 'checks'
         run: node scripts/check-typescript-floor.mjs
+      # A release cut (scripts/release-cut.mjs) of the main commits beta.80 and beta.81 were released from gives their release
+      # commits' trees, byte for byte. It reads the release history, which only this shard's checkout has: the other shards
+      # skip the test, and here a missing history fails it.
+      - name: A cut of beta.80's and beta.81's main commits is their release trees
+        if: matrix.shard == 'checks'
+        env:
+          AGENTRUN_RELEASE_GOLDEN_REQUIRED: '1'
+        run: node --test --test-name-pattern="release commit, tree" scripts/release-cut.test.mjs
       # The Codex pins for every platform, not only this runner's: each platform package fetched from the registry at its
       # pinned integrity, and its binary and code-mode host hashed against the pins. The adapter checks both at every Codex
       # start, so a wrong pin refuses every Codex start on its platform. Run when a change reaches the pins or the check;
