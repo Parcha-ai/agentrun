@@ -1,5 +1,5 @@
 // fal on the model gateway (fal-gateway.ts): one fal job through the gateway at AGENT_MODEL_BASE_URL on the run's own
-// model key, as a model request goes. The tool submits to the model's own route (<gateway>/fal-queue/<model>), polls its
+// model key, as a model request goes, or, on a server that names no gateway, on fal's own queue with its own FAL_KEY. The tool submits to the model's own route (<gateway>/fal-queue/<model>), polls its
 // app's request routes (built from the model and the request id, never from the URLs fal answers), and saves each output
 // into the run's folder through web_save's guard. It books the job once on the run's ledger at the agent's price for the
 // model (tool_settings.fal.models), marked on the run's model key. The gateway is a recording fake; the files' host is a
@@ -11,7 +11,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { bookedIn } from "../dist/paid-calls.js";
-import { FAL_ANSWER_MAX_BYTES, FAL_TOOL, falJob } from "../dist/fal-gateway.js";
+import { FAL_ANSWER_MAX_BYTES, FAL_QUEUE_DIRECT, FAL_TOOL, falJob, falNoServerKey, falRouteOf, falToolOf } from "../dist/fal-gateway.js";
+import { missingEnv, needsWords, toolOf } from "../dist/tools.js";
 
 const BASE = "https://gw.example";
 const KEY = "sk-run-key-1";
@@ -312,4 +313,74 @@ test("a gateway answer past the most the tool reads is never read whole: the job
     assert.ok(JSON.stringify(answer).length < 2_000, "none of it in the answer");
     assert.deepEqual(book.settles.map(([, usd]) => usd), [0.003], "the submit's charge stands");
   }
+});
+
+
+// Direct mode: a self-hosted server that names no model gateway runs the same job straight on fal's queue on its own fal
+// key (FAL_KEY), as fal names it. A server that names a gateway (every hosted one) never reads that key.
+const FAL_KEY = "fal-server-key-1";
+const DIRECT = FAL_QUEUE_DIRECT;
+const completesDirect = () => ({
+  [`POST ${DIRECT}/${MODEL}`]: json({ request_id: REQ, status_url: `https://elsewhere.example/status/${REQ}` }),
+  [`GET ${DIRECT}/fal-ai/flux/requests/${REQ}/status`]: json({ status: "COMPLETED" }),
+  [`GET ${DIRECT}/fal-ai/flux/requests/${REQ}`]: json({ images: [{ url: CDN, content_type: "image/png" }], seed: 7 }),
+});
+
+test("direct: one job on fal's own queue with the server's fal key, booked as a tool's paid step, never on the run's model key", async () => {
+  const fal = gateway(completesDirect());
+  const net = png();
+  const book = ledger();
+  const answer = await run(book, { model: MODEL, input: { prompt: "a zebra" } }, deps({ route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: fal.fetch, work: work().ws, guard: net.guard }));
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  assert.deepEqual(fal.calls.map((c) => `${c.method} ${c.url}`), [
+    `POST ${DIRECT}/${MODEL}`,
+    `GET ${DIRECT}/fal-ai/flux/requests/${REQ}/status`,
+    `GET ${DIRECT}/fal-ai/flux/requests/${REQ}`,
+  ], "fal's own model, status and result routes, built from the model and the request id");
+  for (const call of fal.calls) {
+    assert.equal(call.auth, `Key ${FAL_KEY}`, "fal's key as fal names it");
+    assert.equal(call.redirect, "error");
+  }
+  assert.deepEqual(book.admits.map((a) => ({ holdUsd: a.holdUsd, chargedBy: a.chargedBy, tool: a.tool, onModelKey: a.onModelKey === true })), [{ holdUsd: 0.003, chargedBy: "fal", tool: FAL_TOOL, onModelKey: false }], "the run's tools_usd counts it: no gateway bills a model key for it");
+  assert.deepEqual(book.settles.map(([, usd]) => usd), [0.003]);
+  assert.ok(!JSON.stringify(net.dialled).includes(FAL_KEY), "the key never goes to the file host");
+  assert.ok(!JSON.stringify(answer).includes(FAL_KEY), "nor into the answer");
+});
+
+test("direct with no fal key of the server's: refused in words, nothing sent, nothing booked", async () => {
+  for (const key of [undefined, () => undefined, () => " "]) {
+    const fal = gateway(completesDirect());
+    const book = ledger();
+    const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ route: "direct", base: DIRECT, key, fetch: fal.fetch, work: work().ws, guard: png().guard }));
+    assert.deepEqual([answer.ok, answer.refused], [false, falNoServerKey]);
+    assert.equal(fal.calls.length, 0);
+    assert.equal(book.admits.length, 0);
+  }
+});
+
+test("a server that names a model gateway reaches fal through it alone: never on FAL_KEY, not even where the gateway's name is not one a key may go to", () => {
+  const hosted = falRouteOf({ AGENT_MODEL_BASE_URL: "https://gw.example/v1", FAL_KEY });
+  assert.deepEqual([hosted.route, hosted.base], ["gateway", "https://gw.example"]);
+  assert.notEqual(hosted.key?.(), FAL_KEY, "the run's model key reader, never the server's fal key");
+  const broken = falRouteOf({ AGENT_MODEL_BASE_URL: "ftp://gw.example", FAL_KEY });
+  assert.deepEqual([broken.route, broken.base], ["gateway", undefined], "each job refused unsent: no fall back to fal directly");
+  const own = falRouteOf({ FAL_KEY: ` ${FAL_KEY} ` });
+  assert.deepEqual([own.route, own.base, own.key()], ["direct", DIRECT, FAL_KEY]);
+  assert.equal(falRouteOf({}), undefined);
+  assert.equal(falRouteOf({ FAL_KEY: " " }), undefined);
+});
+
+test("the tool runs on a gateway or on a fal key: either is enough, and with neither both are named, each in its own words, joined by or", () => {
+  const fal = toolOf(FAL_TOOL);
+  assert.deepEqual(missingEnv(fal, { AGENT_MODEL_BASE_URL: "https://gw.example" }), []);
+  assert.deepEqual(missingEnv(fal, { FAL_KEY }), []);
+  const missing = missingEnv(fal, {});
+  assert.deepEqual(missing, ["AGENT_MODEL_BASE_URL", "FAL_KEY"]);
+  assert.equal(needsWords(fal, missing), "AGENT_MODEL_BASE_URL, set where the server starts; or a fal key: save one in Settings → API Keys (or set FAL_KEY where the server starts)");
+});
+
+test("the bound tool tells the model how its server reaches fal", () => {
+  const bound = (env) => falToolOf({ env, toolSettings: { fal: { models: MODELS } } }, () => work().ws, async () => ({})).description;
+  assert.match(bound({ FAL_KEY }), /with this server's own fal key/);
+  assert.match(bound({ AGENT_MODEL_BASE_URL: "https://gw.example", FAL_KEY }), /model gateway, on the run's own model key/);
 });

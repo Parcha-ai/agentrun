@@ -15,6 +15,9 @@ export const TOOL_KEY_ROWS = [
   { id: "kernel", kind: "tool", label: "Kernel", fields: ["KERNEL_API_KEY"], unlocks: ["browser"] },
   // Jev's decision provider (decisions.ts' `jev`), on TypeSafe's key: a workflow's judges, as Parallel's key unlocks its.
   { id: "typesafe", kind: "tool", label: "TypeSafe (Jev)", fields: ["TYPESAFE_API_KEY"], unlocks: ["decisions.jev"] },
+  // The fal tool's own account, on a server that names no model gateway (fal-gateway.ts falRouteOf): one that names a
+  // gateway runs fal on each run's model key and never reads this one.
+  { id: "fal", kind: "tool", label: "fal", fields: ["FAL_KEY"], unlocks: ["fal"] },
 ] as const;
 
 /** Every key Settings → API Keys saves, tool keys and model keys alike (a saved model key reaches every run): its label

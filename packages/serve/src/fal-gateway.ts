@@ -11,6 +11,11 @@
 // public, and the key never goes there. A job still running at the deadline answers its request id, and a call that names
 // it collects the job with no new submit and no new charge.
 //
+// With no model gateway named, a self-hosted server runs the same job straight on fal's queue (FAL_QUEUE_DIRECT, the
+// same model, app and request routes) on its own fal key (FAL_KEY_ENV), as fal names it (`Key`): its own account, as with
+// any provider. That job is an ordinary paid tool step, never marked as on the run's model key, so `tools_usd` counts it.
+// A server that names a gateway never reads that key (falRouteOf): a hosted server never falls back to it.
+//
 // The models and their prices are the agent's own (definition.tool_settings.fal.models, fal-gateway-models.ts): the
 // caller that owns the gateway sends its price list with the agent, so the run's cap holds exactly what the gateway
 // charges, and a model it lists no price for is never sent. Each id is checked so it reaches its own route alone
@@ -41,6 +46,11 @@ export { FAL_TOOL } from "./fal-gateway-models.js";
 
 /** The model gateway's fal queue route (LiteLLM's pass-through to queue.fal.run). */
 export const FAL_QUEUE_PATH = "/fal-queue";
+/** fal's own queue, which a server with no model gateway reaches on its own fal key (FAL_KEY_ENV). */
+export const FAL_QUEUE_DIRECT = "https://queue.fal.run";
+/** The server's own fal key, read only where it names no model gateway: a self-hosted server's own account, as with any
+ *  provider. A server that names one (AGENT_MODEL_BASE_URL) never reads it. */
+export const FAL_KEY_ENV = "FAL_KEY";
 /** How long one call waits for its job: then it answers the request id, to collect the job later at no new charge. As
  *  long as one web_save download may take (web-save.ts SAVE_TIMEOUT_MS). */
 export const FAL_DEADLINE_MS = 600_000;
@@ -76,9 +86,15 @@ export type FalAnswer =
   | { ok: false; model: string; request_id?: string; refused: string }
   | { ok: false; model: string; request_id?: string; error: string };
 
-/** What a job runs on: the gateway's base (falGatewayBase), the run's own key, the agent's models, the run's folder and
- *  web_save's guard for the outputs, and (tests) the gateway's fetch, the wait between polls, the deadline and the clock. */
+/** How a server reaches fal (falRouteOf): through its model gateway on each run's own model key, or, with no gateway,
+ *  straight to fal's queue on the server's own fal key. */
+export type FalRoute = "gateway" | "direct";
+
+/** What a job runs on: its route (the gateway, else direct), the base (falGatewayBase, or FAL_QUEUE_DIRECT), its key (the
+ *  run's own model key on the gateway, the server's fal key direct), the agent's models, the run's folder and web_save's
+ *  guard for the outputs, and (tests) the fetch, the wait between polls, the deadline and the clock. */
 export type FalJobDeps = {
+  route?: FalRoute;
   base: string | undefined;
   key: GatewayRunKeyReader | undefined;
   models: Readonly<Record<string, unknown>> | undefined;
@@ -103,6 +119,23 @@ export function falGatewayBase(env: NodeJS.ProcessEnv): string | undefined {
     return undefined;
   }
 }
+
+/** Why the tool makes no job where the server reaches fal directly and holds no fal key. */
+export const falNoServerKey = `fal runs on this server's own fal key (${FAL_KEY_ENV}) where it names no model gateway, and none is set: no job was made.`;
+
+/** How this server reaches fal. Through its model gateway wherever AGENT_MODEL_BASE_URL is named at all: a hosted server
+ *  names it, and never reaches fal any other way, not even when the name is not one a key may go to (each job is then
+ *  refused). Else straight to fal's queue on its own fal key (FAL_KEY_ENV), a self-hosted server's own account. Else none. */
+export function falRouteOf(env: NodeJS.ProcessEnv): { route: FalRoute; base: string | undefined; key: GatewayRunKeyReader | undefined } | undefined {
+  if (env.AGENT_MODEL_BASE_URL?.trim()) return { route: "gateway", base: falGatewayBase(env), key: gatewayRunKeyOf(env) };
+  if (env[FAL_KEY_ENV]?.trim()) return { route: "direct", base: FAL_QUEUE_DIRECT, key: () => env[FAL_KEY_ENV]?.trim() };
+  return undefined;
+}
+
+/** The queue a job's requests go to: the gateway's fal route, or fal's own. */
+const queueOf = (deps: FalJobDeps): string => (deps.route === "direct" ? `${deps.base}` : `${deps.base}${FAL_QUEUE_PATH}`);
+/** Who answers a job's requests, as an answer names it. */
+const peer = (deps: FalJobDeps): string => (deps.route === "direct" ? "fal" : "the gateway");
 
 /** Why the tool makes no job for a run that holds no model key of its own: the server's key never pays for one. */
 export const falNoRunKey = `fal runs through the model gateway at AGENT_MODEL_BASE_URL on this run's own model key (model_key), and this run holds none: no job was made, and no key of this server's is used in its place.`;
@@ -216,13 +249,14 @@ async function boundedText(response: Response): Promise<{ text: string; over?: t
 /** Words for an answer past FAL_ANSWER_MAX_BYTES. */
 const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more than this tool reads`;
 
-/** One request to the gateway on the run's key: its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past
- *  that). A redirect is an error, never followed with the key. */
+/** One request on the job's key (the gateway's on the run's key as a bearer, fal's own on the server's key as fal names
+ *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
+ *  with the key. */
 async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown): Promise<{ status: number; text: string; over?: true }> {
   const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
-    headers: { authorization: `Bearer ${key}`, accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    headers: { authorization: deps.route === "direct" ? `Key ${key}` : `Bearer ${key}`, accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     redirect: "error",
     signal,
@@ -243,9 +277,9 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     const names = list.map(([id, usd]) => `${id} (${money(usd)})`).join(", ");
     return { ok: false, model, refused: names ? `refused: ${model} is not one of this agent's fal models: ${names}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` };
   }
-  if (deps.base === undefined) return { ok: false, model, refused: "refused: this server names no model gateway (AGENT_MODEL_BASE_URL), which fal runs through. Nothing was sent." };
+  if (deps.base === undefined) return { ok: false, model, refused: "refused: this server names no model gateway (AGENT_MODEL_BASE_URL) a run's key may go to, which fal runs through. Nothing was sent." };
   const key = deps.key?.();
-  if (typeof key !== "string" || key.trim() === "") return { ok: false, model, refused: falNoRunKey };
+  if (typeof key !== "string" || key.trim() === "") return { ok: false, model, refused: deps.route === "direct" ? falNoServerKey : falNoRunKey };
   const requestId = given.request_id;
   if (requestId !== undefined) {
     if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return { ok: false, model, refused: "refused: request_id is the id fal's answer gave a job of this run (letters, digits and dashes). Nothing was sent." };
@@ -261,8 +295,10 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     const stepped = await paidStep(
       ledger.paid,
       ledger.call,
-      { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, the model gateway's price for its route`, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
-      () => ask(deps, key, "POST", `${deps.base}${FAL_QUEUE_PATH}/${model}`, input),
+      deps.route === "direct"
+        ? { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, made on this server's own fal key`, by: FAL_TOOL, tool: FAL_TOOL }
+        : { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, the model gateway's price for its route`, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
+      () => ask(deps, key, "POST", `${queueOf(deps)}/${model}`, input),
       // Taken: its price, as the gateway charges the key. Refused (a 4xx: the gateway's budget or route check, or fal's own
       // check of the input): nothing, as the gateway charges a refused pass-through nothing. A 408 or a 5xx, or an answer
       // lost after it was sent: its hold, since the job may have been made.
@@ -275,23 +311,23 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   } catch (error) {
     return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and is booked at its price; it is not sent again. Call fal again only to make a new job.`, key) };
   }
-  if (budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
-  if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(`the gateway answered ${submitted.status}: ${submitted.over ? `an answer ${overWords}` : detailOf(submitted.text)}`, key) };
-  if (submitted.over) return { ok: false, model, error: `the gateway took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
+  if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
+  if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(`${peer(deps)} answered ${submitted.status}: ${submitted.over ? `an answer ${overWords}` : detailOf(submitted.text)}`, key) };
+  if (submitted.over) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
   let id: unknown;
   try {
     id = (JSON.parse(submitted.text) as { request_id?: unknown }).request_id;
   } catch {
     id = undefined;
   }
-  if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: "the gateway took the job (it is charged) but its answer named no request id to collect it by." };
+  if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
   return collect(deps, key, model, id, price);
 }
 
 /** Waits for job `id` of `model`, then saves its outputs: its answer. `usd`: what this call charged for it (none when it
  *  collects a job made before). */
 async function collect(deps: FalJobDeps, key: string, model: string, id: string, usd: number | undefined): Promise<FalAnswer> {
-  const at = `${deps.base}${FAL_QUEUE_PATH}/${appOf(model)}/requests/${id}`;
+  const at = `${queueOf(deps)}/${appOf(model)}/requests/${id}`;
   const now = deps.now ?? Date.now;
   const wait = deps.wait ?? ((ms: number, signal?: AbortSignal) => sleep(ms, undefined, signal ? { signal } : {}));
   const deadline = now() + (deps.deadlineMs ?? FAL_DEADLINE_MS);
@@ -364,18 +400,19 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
 /** An answer as the model reads it. */
 export const falText = (answer: FalAnswer): string => JSON.stringify(answer);
 
-/** What the tool tells the model, its models and their prices the agent's own. */
-export function falDescription(models: FalJobDeps["models"]): string {
+/** What the tool tells the model, its models and their prices the agent's own, on the server's `route` to fal. */
+export function falDescription(models: FalJobDeps["models"], route: FalRoute = "gateway"): string {
   const list = priced(models);
   const names = list.length ? list.map(([id, usd]) => `${id} (${money(usd)})`).join(", ") : "none: this agent lists no fal models, so every call is refused";
-  return `Make one fal job (an image, a video, audio) through this server's model gateway, on the run's own model key: its price is charged to the run like a model request. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. Models, with the price of one job: ${names}.`;
+  const how = route === "direct" ? "on fal.ai with this server's own fal key: its price counts toward the run's spend as a tool's" : "through this server's model gateway, on the run's own model key: its price is charged to the run like a model request";
+  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. Models, with the price of one job: ${names}.`;
 }
 
 /** The fal tool on `deps` (falJob), each call's signal its own. */
-export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<FalJobDeps, "signal">, models: FalJobDeps["models"]): ToolRegistration<TSchema, JsonValue> {
+export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<FalJobDeps, "signal">, models: FalJobDeps["models"], route: FalRoute = "gateway"): ToolRegistration<TSchema, JsonValue> {
   return defineTool({
     name: FAL_TOOL,
-    description: falDescription(models),
+    description: falDescription(models, route),
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -400,7 +437,7 @@ export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<F
  *  Workspace and web_save's guard and slots for the outputs. */
 export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown; saveSlots?: SaveSlots }, work: () => Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">>): ToolRegistration<TSchema, JsonValue> {
   const models = falModelsOf((host.toolSettings as { fal?: { models?: unknown } } | undefined)?.fal?.models);
-  const base = falGatewayBase(host.env);
-  const key = gatewayRunKeyOf(host.env);
-  return falTool(async () => ({ base, key, models, work: work(), guard: await guard(), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models);
+  // A server that names no gateway and holds no fal key binds the gateway's route, whose every job is refused unsent.
+  const { route, base, key } = falRouteOf(host.env) ?? { route: "gateway" as const, base: undefined, key: undefined };
+  return falTool(async () => ({ route, base, key, models, work: work(), guard: await guard(), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models, route);
 }

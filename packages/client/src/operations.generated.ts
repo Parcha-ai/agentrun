@@ -1369,7 +1369,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    key?: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -6238,7 +6238,10 @@ export type GetTemplateResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6350,7 +6353,10 @@ export type ImportTemplateResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6455,7 +6461,10 @@ export type ListTemplatesResponse = {
     tools: Array<string> | null;
     checkout: "pull_request" | "repository" | null;
     tool_policy: {
-      bash: "read-only";
+      bash?: "read-only";
+      fal?: {
+        models: Record<string, number>;
+      };
     } | null;
     computer: Array<"shell" | "none"> | null;
     needs: Array<string> | null;
@@ -6516,7 +6525,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    id: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
     kind: "tool" | "model";
     label: string;
     unlocks: Array<string>;
