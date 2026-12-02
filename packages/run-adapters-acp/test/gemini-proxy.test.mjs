@@ -145,6 +145,42 @@ test("agy's side call on its title model is sent on the session's model, so noth
   assert.equal(ends.length, 1, 'the side call is paid, so it is booked');
 });
 
+test("agy's side calls reach the provider at a thinking level its gateway meters: a budget or MINIMAL goes as LOW, and each is booked at its usage", async (t) => {
+  // As agy 1.5.14 sends them (recorded): its title with a dynamic budget, its reason call at MINIMAL. A gateway answers both
+  // on Gemini 4 by a translation that reports every token count as 0, so neither may leave with that setting.
+  const { origin, post, turn, ends } = await started(t);
+  const title = { ...sideBody(), generationConfig: { maxOutputTokens: 32000, thinkingConfig: { includeThoughts: true, thinkingBudget: -1 } } };
+  const reason = { contents: [{ role: 'user', parts: [{ text: 'Rate this command.' }] }], generationConfig: { maxOutputTokens: 24882, thinkingConfig: { includeThoughts: true, thinkingLevel: 'MINIMAL' } } };
+  for (const [path, body] of [[`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, title], [turn, reason]]) {
+    const answer = await post(path, body);
+    assert.equal(answer.status, 200, answer.text);
+  }
+  assert.deepEqual(origin.requests.map((r) => r.body.generationConfig.thinkingConfig), [{ includeThoughts: true, thinkingLevel: 'LOW' }, { includeThoughts: true, thinkingLevel: 'LOW' }], seenBy(origin));
+  assert.deepEqual(ends.map((e) => [e.input, e.output, e.usd === null]), [[1000, 100, false], [1000, 100, false]]);
+  for (const level of ['LOW', 'MEDIUM', 'HIGH']) {
+    const out = applyGemini(agyBody({ extra: { generationConfig: { maxOutputTokens: 100, thinkingConfig: { thinkingLevel: level } } } }), { model: MODEL, tools: ['echo'] });
+    assert.deepEqual(out.generationConfig.thinkingConfig, { thinkingLevel: level }, `${level} is sent as asked`);
+  }
+  const both = applyGemini(agyBody({ extra: { generationConfig: { thinkingConfig: { thinkingLevel: 'HIGH', thinkingBudget: 4096 } } } }), { model: MODEL, tools: ['echo'] });
+  assert.deepEqual(both.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' }, 'a level beside a budget keeps the level');
+  const toolTurn = applyGemini(agyBody({ extra: { generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } } } }), { model: MODEL, tools: ['echo'] });
+  assert.deepEqual([toolTurn.generationConfig.thinkingConfig, toolTurn.tools.length], [{ thinkingLevel: 'LOW' }, 1], 'a turn offering tools goes at LOW too');
+  const sent = origin.requests.length;
+  const odd = await post(turn, agyBody({ extra: { generationConfig: { thinkingConfig: { thinkingLevel: 'ULTRA' } } } }));
+  assert.equal(odd.status, 400, odd.text);
+  assert.equal(origin.requests.length, sent, 'a level the session does not know is refused before the provider is asked');
+});
+
+test("an answer whose usage counts no prompt (a gateway's translation, every count 0) is booked at an unknown cost, never $0", async (t) => {
+  const { post, turn, ends } = await started(t, { origin: { usage: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 } } });
+  const answer = await post(turn, agyBody());
+  assert.equal(answer.status, 200, answer.text);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].usd, null);
+  const zeros = `data: ${JSON.stringify({ candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 } })}\n`;
+  assert.equal(geminiUsage(zeros), undefined);
+});
+
 test('what agy may not send is refused before the provider is asked: another model, a hosted tool, a provider-fetched part, a cache, a foreign key, another path', async (t) => {
   const { origin, post, turn, headers, booking } = await started(t);
   const refused = [

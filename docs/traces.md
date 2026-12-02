@@ -1,7 +1,8 @@
 # Send run traces to Sentry or any OpenTelemetry backend
 
-AgentRun's server can export a trace of every run on a pi or CLI harness over OTLP/HTTP: an `invoke_agent` span for
-the run, a `chat` span per model request with its tokens, and an `execute_tool` span per tool call. The spans follow the OpenTelemetry GenAI
+AgentRun's server can export a trace of every run over OTLP/HTTP (on a pi or CLI harness, a workflow, a backend SDK run
+or a native job): an `invoke_agent` span for the run, a `chat` span per model request with its tokens, and an
+`execute_tool` span per tool call. The spans follow the OpenTelemetry GenAI
 semantic conventions ([v0.1.0][genai]), so any backend that reads those shows a run's model calls, tool calls, tokens
 and cost with no SDK of its own in the run. This page sets it up for Sentry, and for any other backend through an
 OpenTelemetry Collector. What the trace holds and the variables it takes are in
@@ -35,25 +36,75 @@ Then open **Explore → Agents** in Sentry ([Sentry: Agents][sentry-agents]):
   `agentrun.harness`.
 - **Traces**: one trace per run. Its root is `invoke_agent {agent name}`; under it, `chat {model}` for each model request
   and `execute_tool {tool}` for each tool call, in order, each with its duration and any error. A run that a runner
-  took up again (a resume) has one `invoke_agent` span per claim, all in the same trace.
+  took up again (a resume) has one `invoke_agent` span per claim, all in the same trace. A backend SDK run's and a native
+  job's model requests are their own, never seen by the server: a backend SDK run's job is one `chat` span with the
+  usage its completion reports, and a native job's turn one `chat` span with the usage its CLI reports for the turn. A
+  job or turn that failed is in error with `error.type=error_after`, one cancelled or stopped with `stopped`, with no
+  token counts.
+  Their calls are the ones they report.
 - **LLM Calls**: each `chat` span with its provider, model and tokens: `gen_ai.usage.input_tokens` (the whole input,
   cache included), `gen_ai.usage.cache_read.input_tokens`, the cache write, and `gen_ai.usage.output_tokens`.
 - **Cost**: Sentry prices each `chat` span from its tokens and model when its price list knows the model
   ([Sentry: model costs][sentry-costs]); an unknown model costs 0 there. A request billed to a plan, and every turn of a
-  plan harness, has `agentrun.billing=plan` and no token counts, so Sentry gives it no cost.
-- **Conversations**: spans grouped by `gen_ai.conversation.id`, which is the run id. Content is off: no span holds a
-  prompt, a message, or a tool's arguments or result, so a conversation shows its calls and no transcript.
+  plan harness, has `agentrun.billing=plan` and no token counts, so Sentry gives it no cost. The run's `invoke_agent`
+  span carries `agentrun.billing=plan` too, so the Agents view can tell a plan run from one with an unknown price.
+- **Conversations**: spans grouped by `gen_ai.conversation.id`, which is the run id. Content is off by default: no span
+  holds a prompt, a message, or a tool's arguments or result, so a conversation shows its calls and no transcript.
+  [Content capture](#content-capture), below, puts a run's messages on its spans.
 
 Two attributes Sentry reads are filled in by Sentry rather than sent:
 
-- `gen_ai.response.model` is not set. Sentry uses `gen_ai.request.model` in its place
-  ([Relay][relay-model]).
+- `gen_ai.response.model` is set only on a native job's turn and a backend SDK run's job, whose harness says which
+  model answered. Elsewhere Sentry uses `gen_ai.request.model` in its place ([Relay][relay-model]).
 - The cache write goes under both names: `gen_ai.usage.cache_write.input_tokens` (OpenTelemetry's) and
   `gen_ai.usage.cache_creation.input_tokens` (the one Sentry's cost reads, [Relay][relay-cost]). Sentry prices the
   uncached input as `input_tokens - cache_read - cache_creation` ([Relay][relay-raw]), which is why `input_tokens`
   includes the cache for every provider, Anthropic's too.
 
 Reasoning tokens are not on chat spans yet.
+
+### Logs
+
+The same two variables send the server's and the runner's log lines (every line of their logs; a notice or a fault's
+stack the server writes straight to stderr is not one) to Sentry's **Logs** too ([Sentry: OTLP
+logs][sentry-otlp-logs]): the exporter adds `/v1/logs` to the combined endpoint. Sentry's page names the logs-only
+variables, and those work as written: `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (the one ending in
+`/integration/otlp/v1/logs`) and `OTEL_EXPORTER_OTLP_LOGS_HEADERS`. Each line is one log, its fields searchable as
+`agentrun.run`, `agentrun.agent`, `agentrun.status` and so on, and a run's lines show in its trace. Set
+`OTEL_LOGS_EXPORTER=none` to send traces alone. What a record holds is in
+[AgentRun Server](../packages/serve/README.md#logs-over-otlp).
+
+The service is `resource.service.name` in Sentry (`agentrun` unless `OTEL_SERVICE_NAME` says otherwise), and the
+environment is `deployment.environment.name` from `OTEL_RESOURCE_ATTRIBUTES`: set it to the environment your other
+projects' alerts read (`OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production`).
+
+## Content capture
+
+Content capture is opt-in and off by default. Set one variable where the server (and any runner) starts:
+
+```sh
+OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
+```
+
+or the pinned conventions' own, `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`, which decides whenever it is
+set (`NO_CONTENT` or `EVENT_ONLY` keep content off). A run never receives either. It covers a run on a pi or CLI
+harness (on pi, the model's text is each turn's answer); a workflow's run, a backend SDK run and a native job carry
+no content yet. The run's `invoke_agent` span then
+carries its system prompt (`gen_ai.system_instructions`), the messages its model was given (`gen_ai.input.messages`)
+and the model's text (`gen_ai.output.messages`), and each `execute_tool` span the call's arguments
+(`gen_ai.tool.call.arguments`) and, for a call that succeeded, its result (`gen_ai.tool.call.result`). Every string goes
+through the run's redactor first, then each attribute whole (a secret split across strings is cut too), and each
+attribute is at most 16,384 bytes. Details are in
+[AgentRun Server](../packages/serve/README.md#content-capture-opt-in).
+
+Sentry reads these five attributes under these names ([Sentry's conventions][sentry-conventions]). Before you turn it
+on, know where the content goes. It is stored in Sentry with the trace, for as long as Sentry keeps your traces, and
+anyone in your Sentry organization who can open the project can read every prompt, answer and tool result in it: every
+member while the organization's Open Membership is on (Sentry's default: any member can join any team), else the
+members of the teams that own the project, and always the organization's owners and managers
+([Sentry: membership][sentry-membership]). The runner's redactor cuts
+the secrets the run holds; anything else your runs read or write (a customer's document, a file a tool opened, a value
+the model wrote) is sent as it is. Leave it off unless your Sentry project may hold that data.
 
 ## Any other backend, through a Collector
 
@@ -100,9 +151,12 @@ endpoint's origin alone (`[otel] tracing is off: OTEL_EXPORTER_OTLP_ENDPOINT tak
 https://collector.example:4318`). The server and its runs carry on. Put the credential in `OTEL_EXPORTER_OTLP_HEADERS`.
 
 [genai]: https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0
+[sentry-membership]: https://docs.sentry.io/organization/membership/
+[sentry-conventions]: https://github.com/getsentry/sentry-conventions/tree/main/model/attributes/gen_ai
 [genai-agent]: https://github.com/open-telemetry/semantic-conventions-genai/blob/d0e74ba6c48bcc4ded473b1828a8212f06b23753/docs/gen-ai/gen-ai-agent-spans.md#L213-L272
 [otlp-env]: https://github.com/open-telemetry/opentelemetry-specification/blob/v1.62.0/specification/protocol/exporter.md
 [sentry-otlp]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/concepts/otlp/direct/traces.mdx
+[sentry-otlp-logs]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/concepts/otlp/direct/logs.mdx
 [sentry-agents]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/product/agents/index.mdx
 [sentry-costs]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/product/agents/costs.mdx
 [sentry-collector]: https://github.com/getsentry/sentry-docs/blob/fba2d1a3c4cf875cf51395a981e0e561880f1e8f/docs/concepts/otlp/forwarding/pipelines/collector.mdx

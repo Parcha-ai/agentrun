@@ -1564,8 +1564,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
         // can keep the slot.
         let traced: ReturnType<typeof tracePosts> | undefined;
+        // Whether this runner keeps content on its traces (otel/content.ts): the process is told, never handed the variable.
+        let content = false;
         try {
           const tracing = await (options.tracing ?? genAiTracing()).catch(() => undefined);
+          content = tracing?.content === true;
           // Its agent is the one this runner reads from the store, never one the process posts; a read that fails is the
           // agent's id alone (agentOfRun).
           traced = tracing ? tracePosts(tracing, claim.runId, cut, await agentOfRun(deps.store.agents, runRow.agentId)) : undefined;
@@ -1646,7 +1649,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           loopDeps.live?.(() => latest);
           const reach = await mcpReachOf(deps);
           const init = {
-            claim, data: deps.data, signal: loopDeps.signal, where: deps.store.where, ...(traced ? { traced: true } : {}),
+            claim, data: deps.data, signal: loopDeps.signal, where: deps.store.where, ...(traced ? { traced: true } : {}), ...(traced && content ? { content: true } : {}),
             // A learning child's deadline, its abort posted across (run-channel.ts) to the process's request gate.
             ...(loopDeps.pastDeadline ? { pastDeadline: loopDeps.pastDeadline } : {}),
             // The plane its keys were chosen by (`capped`): the process runs its tools on it, never on a later read of the

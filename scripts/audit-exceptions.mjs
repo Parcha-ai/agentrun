@@ -23,7 +23,9 @@ export const AUDIT_EXCEPTIONS = [
   // context. The two on the writing side (GHSA-mpg7-vg3p-wc3m, a newline in a file name written as it is into a PAX
   // record; GHSA-qv2w-fc3h-pm27, re-packing a listed path that starts with `@`) need a file name someone else chose, and
   // the only context this repository packs is packages/computer/box, whose names are fixed. This repository and its
-  // images run tar 8.0.4 (pnpm-workspace.yaml's overrides), where none applies. Taken out when e2b leaves
+  // images run tar 8.0.4 (pnpm-workspace.yaml's overrides), where none applies. Two published later on 2026-12-02 are
+  // on the reading side too: GHSA-xm6h-2993-3ch9 (PathReservations' memory on a deep symlink chain, in extraction)
+  // and GHSA-9hmx-4f52-v64x (decompression buffered without backpressure). Taken out when e2b leaves
   // @parcha/agentrun-computer's optionalDependencies, so a consumer no longer installs it.
   { package: 'tar', requiredBy: { e2b: '2.63.0' }, advisories: [
     'GHSA-25mm-r35j-6hgm',
@@ -43,6 +45,8 @@ export const AUDIT_EXCEPTIONS = [
     'GHSA-ffhw-4r4q-5cwv',
     'GHSA-7c32-79xj-j3jp',
     'GHSA-72fp-85cc-g945',
+    'GHSA-xm6h-2993-3ch9',
+    'GHSA-9hmx-4f52-v64x',
   ], expires: '2026-12-15' },
 ];
 

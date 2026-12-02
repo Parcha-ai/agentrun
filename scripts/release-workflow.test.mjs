@@ -389,6 +389,29 @@ test('the merge queue cuts its own commit and keeps that cut\'s archives, named 
   assert.equal(kept['if-no-files-found'], 'error');
 });
 
+// release-cut.yml folds the commits before a push into its release, or has released them alone, depending on when they were pushed.
+test('the merge queue also builds the cut that releases each commit before its own alone first, from a clean tree, under that tree\'s name', () => {
+  const { steps } = ci.jobs['release-archives'];
+  const at = pattern => steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
+  const first = at(/^node scripts\/release-cut\.mjs --local --sha /);
+  const alone = at(/node scripts\/release-cut\.mjs --local --alone --sha "\$GITHUB_SHA" >> "\$GITHUB_OUTPUT"\n$/);
+  const builds = steps.flatMap((step, index) => (step.uses === './.github/actions/release-archives' ? [index] : []));
+  const uploads = steps.flatMap((step, index) => (/^actions\/upload-artifact@[0-9a-f]{40}$/.test(step.uses ?? '') ? [index] : []));
+  assert.equal(builds.length, 2);
+  assert.equal(uploads.length, 2);
+  assert.ok(first < builds[0] && builds[0] < uploads[0] && uploads[0] < alone, 'the cut with every commit is built and kept first');
+  assert.equal(steps[alone].id, 'alone');
+  assert.equal(steps[alone].if, "steps.cut.outputs.skip != 'true'", 'nothing to release, nothing to cut again');
+  assert.equal(steps[alone].env.RELEASE_TAG, '${{ steps.cut.outputs.tag }}');
+  assert.match(steps[alone].run, /^git tag -d "\$RELEASE_TAG" > \/dev\/null\n/, 'the first cut\'s tag goes first: the second cut may make the same version');
+  const checkout = at(/^git checkout -q --force --detach "\$RELEASE_TAG"\ngit clean -ffdxq\n$/);
+  assert.ok(alone < checkout && checkout < builds[1] && builds[1] < uploads[1], 'cut, a clean checkout of it, build, keep');
+  assert.equal(steps[checkout].env.RELEASE_TAG, '${{ steps.alone.outputs.tag }}');
+  for (const index of [checkout, builds[1], uploads[1]]) assert.equal(steps[index].if, "steps.alone.outputs.tag != ''", 'only when the second cut cut something');
+  assert.equal(steps[builds[1]].with.version, '${{ steps.alone.outputs.tag }}');
+  assert.deepEqual(steps[uploads[1]].with, { ...steps[uploads[0]].with, name: 'release-archives-${{ steps.alone.outputs.tree }}' });
+});
+
 test('the GitHub release is published once every publish job passed, from the folded changelog, by the only job that may write the repository', () => {
   const release = jobs['github-release'];
   assert.deepEqual(needs('github-release').sort(), ['box', 'chart', 'fresh-install', 'image-release', 'pypi'], 'after npm (published, then installed fresh), PyPI, the server image, the Helm chart and the box image');

@@ -231,6 +231,10 @@ export type DefinitionInput = {
     web_save?: {
       permission?: "allow" | "ask" | "deny";
     };
+    fal?: {
+      permission?: "allow" | "ask" | "deny";
+      models?: Record<string, number>;
+    };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
       scope?: "thread" | "mailbox";
@@ -1272,6 +1276,9 @@ export type Capabilities = {
     pending: true;
     approve: boolean;
     approve_needs?: "password";
+    kept?: boolean;
+    judged_by?: "host" | null;
+    not_kept?: "no_launch_hook";
   };
   places: {
     modes: Array<"runner" | "sandbox">;
@@ -1529,6 +1536,7 @@ export type Features = {
     };
     public_url?: boolean;
   };
+  launch_hook?: boolean;
   sdk_runs?: {
     started_at: boolean;
     title: boolean;
@@ -5633,6 +5641,7 @@ export type GetRunUsageResponse = {
     attempt: number | null;
     billable: boolean;
     absorbed?: "create_race";
+    on_model_key?: true;
     usd: number | null;
     so_far_usd?: number;
     unpriced?: number;
@@ -6581,6 +6590,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  fal?: {
     permission?: "allow" | "ask" | "deny";
   };
   email_search?: {

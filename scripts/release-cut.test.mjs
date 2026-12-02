@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bumpText, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
+import { bumpText, commitsSinceRelease, cutAlone, cutFiles, cutHere, cutMessage, cutOutputs, cutVerdict, nextBeta, nextPatch, prepareCut, publishCut, RELEASE_WAIT_MS, summary, UNFINISHED_RUN_STATUSES, UPLOAD_JOBS, waitForRelease, waitForUploads, withReleasedSections, writeCut } from './release-cut.mjs';
 
 const here = join(dirname(fileURLToPath(import.meta.url)), '..');
 const A = 'a'.repeat(40);
@@ -500,4 +500,69 @@ test('the verify job goes on with a warning once the budget runs out, and refuse
   assert.equal(runs.waits.length, RELEASE_WAIT_MS / 30_000);
   assert.match(lines.at(-1), /^::warning::the uploads before this release have not finished after 40 minutes: v0\.1\.0-beta\.92 \(run 92, publish in_progress, pypi in_progress, box in_progress\)\. Going on/);
   for (const runId of [undefined, '', '0', 'abc', '12x']) await assert.rejects(waitForUploads({ repository: 'o/r', runId, ...releaseRuns([[]]), log: () => {} }), /not a run id/, String(runId));
+});
+
+const anotherFix = { 'changes/b-fix.md': '---\npackages: repo\nkind: fix\n---\nAnother fix.\n', 'src/a.js': 'a, fixed twice\n' };
+
+test('the commits since the last release: after a tag on main, after the commit a tag off main was cut from, or just the commit', async t => {
+  const repo = repository(t);
+  const bare = repo.commit('docs: nothing to release', { 'src/b.js': 'b\n' });
+  const next = repo.commit('fix: one more (#3)', anotherFix);
+  assert.deepEqual(await commitsSinceRelease({ root: repo.dir, sha: next }), [repo.sha, bare, next], 'after beta.13, on main');
+  assert.equal((await cutHere({ root: repo.dir, sha: repo.sha, date: '2026-12-02', when: '2026-12-02T09:00:00Z' })).tag, 'v0.1.0-beta.14');
+  assert.deepEqual(await commitsSinceRelease({ root: repo.dir, sha: next }), [bare, next], 'after the commit beta.14 was cut from');
+  assert.deepEqual(await commitsSinceRelease({ root: repo.dir, sha: repo.sha }), [repo.sha], 'the commit the tag was cut from');
+  repo.git('checkout', '-q', '-b', 'side', bare);
+  const side = repo.commit('fix: on a side branch', { 'changes/c-fix.md': '---\npackages: repo\nkind: fix\n---\nSide.\n' });
+  repo.git('checkout', '-q', 'main');
+  repo.git('merge', '-q', '--no-ff', '-m', 'merge the side branch', side);
+  const merged = repo.git('rev-parse', 'HEAD');
+  assert.deepEqual(await commitsSinceRelease({ root: repo.dir, sha: merged }), [bare, next, merged], 'first parents only: main\'s commits');
+  for (const tag of ['v0.1.0-beta.13', 'v0.1.0-beta.14']) repo.git('tag', '-d', tag);
+  assert.deepEqual(await commitsSinceRelease({ root: repo.dir, sha: next }), [next], 'no release tag');
+  await assert.rejects(commitsSinceRelease({ root: repo.dir, sha: 'f'.repeat(40) }), /is not a commit here/);
+});
+
+// beta.90, beta.93 and beta.97: the merge queue cut its commit with the commit before it still unreleased (its cut run waiting on a
+// release), folding both, and release-cut.yml then released the two alone: another tree, so the verify job built its own (7-9 min).
+test('the queue builds both cuts release-cut.yml can make: the commits before released with this one, or each alone first', async t => {
+  const repo = repository(t);
+  const next = repo.commit('fix: one more (#3)', anotherFix);
+  const day = { date: '2026-12-02' };
+  const alone = await cutAlone({ root: repo.dir, sha: next, ...day, when: '2026-12-02T09:00:00Z' });
+  assert.deepEqual([alone.before, alone.tag, alone.parent], [['v0.1.0-beta.14'], 'v0.1.0-beta.15', next]);
+  assert.deepEqual(alone.folded, ['changes/b-fix.md'], 'only its own fragment');
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  const together = await cutHere({ root: repo.dir, sha: next, ...day, when: '2026-12-02T09:00:00Z' });
+  assert.equal(together.tag, 'v0.1.0-beta.14');
+  assert.deepEqual(together.folded, ['changes/a-fix.md', 'changes/b-fix.md', 'changes/dsl-feature.md']);
+  assert.notEqual(together.tree, alone.tree, 'two trees, two artifacts');
+
+  // release-cut.yml, the two pushes cut one after the other: alone's tree. One push of both, or the first cut run replaced: together's.
+  repo.git('tag', '-d', 'v0.1.0-beta.14');
+  assert.equal((await prepareCut({ root: repo.dir, sha: repo.sha, ...day, when: '2026-12-02T10:00:00Z', ...fake() })).tag, 'v0.1.0-beta.14');
+  const second = await prepareCut({ root: repo.dir, sha: next, ...day, when: '2026-12-02T10:05:00Z', ...fake() });
+  assert.deepEqual([second.tag, second.tree], [alone.tag, alone.tree]);
+  for (const tag of ['v0.1.0-beta.14', 'v0.1.0-beta.15']) repo.git('tag', '-d', tag);
+  const once = await prepareCut({ root: repo.dir, sha: next, ...day, when: '2026-12-02T10:05:00Z', ...fake() });
+  assert.deepEqual([once.tag, once.tree], [together.tag, together.tree]);
+});
+
+test('the second cut is skipped when no commit before it since the last release has a fragment, and cuts each one that has, in order', async t => {
+  const repo = repository(t);
+  const day = { date: '2026-12-02', when: '2026-12-02T09:00:00Z' };
+  assert.match((await cutAlone({ root: repo.dir, sha: repo.sha, ...day })).reason, /no commit before [0-9a-f]{40} since the last release has a fragment to release/);
+  assert.equal((await cutHere({ root: repo.dir, sha: repo.sha, ...day })).tag, 'v0.1.0-beta.14');
+  const bare = repo.commit('docs: nothing to release', { 'src/b.js': 'b\n' });
+  const own = repo.commit('fix: one more (#3)', anotherFix);
+  const skipped = await cutAlone({ root: repo.dir, sha: own, ...day });
+  assert.equal(skipped.skip, true, 'beta.14 released the first; the one after it has nothing');
+  assert.deepEqual(repo.git('tag', '--list').split('\n'), ['v0.1.0-beta.13', 'v0.1.0-beta.14'], 'nothing tagged');
+  const third = repo.commit('feat: a third (#4)', { 'changes/c-feature.md': '---\npackages: repo\nkind: feature\n---\nA third.\n' });
+  const last = repo.commit('fix: the last (#5)', { 'changes/d-fix.md': '---\npackages: repo\nkind: fix\n---\nThe last.\n' });
+  const cut = await cutAlone({ root: repo.dir, sha: last, ...day });
+  assert.deepEqual([cut.before, cut.tag, cut.folded], [['v0.1.0-beta.15', 'v0.1.0-beta.16'], 'v0.1.0-beta.17', ['changes/d-fix.md']]);
+  assert.equal(repo.git('rev-parse', 'v0.1.0-beta.15^1'), own);
+  assert.equal(repo.git('rev-parse', 'v0.1.0-beta.16^1'), third);
+  assert.ok(bare);
 });
