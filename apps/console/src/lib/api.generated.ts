@@ -5622,7 +5622,7 @@ export interface operations {
         displayName?: string;
         displayDescription?: string;
       }[];
-      cursor: string | null;
+      next_cursor: string | null;
     };
   };
   listRemoteConnectors: {

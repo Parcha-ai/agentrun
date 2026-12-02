@@ -2545,7 +2545,7 @@ export type ListMonidEndpointsResponse = {
     displayName?: string;
     displayDescription?: string;
   }>;
-  cursor: string | null;
+  next_cursor: string | null;
 };
 
 /** Close an existing CLI prompt window exactly once (POST /cli-learning/runs/{run_id}/complete). */

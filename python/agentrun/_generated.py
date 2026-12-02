@@ -4135,7 +4135,7 @@ class GetCapacityResponseHandBacks(TypedDict):
 
 class ListMonidEndpointsResponse(TypedDict):
     items: list[ListMonidEndpointsResponseItemsItem]
-    cursor: str | None
+    next_cursor: str | None
 
 
 class _ListMonidEndpointsResponseItemsItemRequired(TypedDict):
