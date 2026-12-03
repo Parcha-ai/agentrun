@@ -13,7 +13,7 @@ import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { BROWSER_FIELDS, keysFor, needsOf, RUN_SECRETS, type RunNeeds } from "../run-secrets.js";
 import { BUILTIN_OWN_KEYS } from "../harness-table.js";
 import { DECISION_KEYS, withoutSecrets } from "../secrets.js";
-import { getSealedKey } from "../server-keys.js";
+import { getSealedKey, getSealedKeys } from "../server-keys.js";
 import { handingBack, PLAN_PROVIDER, planOf, type PlanReader, planReaderOf, withPlan } from "../chatgpt-plan.js";
 import type { SealedKeys } from "../store/store.js";
 import { handsJevWeb, handsParallel } from "../tool-plane.js";
@@ -39,7 +39,7 @@ export interface ClaimSecretsDeps {
   /** `put`, `replaceIf`, `removeIf` and `clock` for the ChatGPT sign-in alone, which a run renews and seals again under a
    *  lease on the store's clock (chatgpt-plan.ts). `runs.launch` for a claim given its run's id: its launch's sealed
    *  column, which holds the run's own tool keys. */
-  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get" | "put" | "replaceIf" | "removeIf" | "clock">; readonly runs?: RunLaunchReader };
+  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get" | "getMany" | "put" | "replaceIf" | "removeIf" | "clock">; readonly runs?: RunLaunchReader };
   /** The runner's seal key: with none, no saved key is opened, and only the environment's values are read. */
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv;
@@ -168,13 +168,16 @@ function reachesPlan(env: NodeJS.ProcessEnv, needs: RunNeeds, revision: Revision
  *  a key the run does not need is never put on the environment its tools run under. The server process's own environment
  *  value wins over the store's by the same name (the secrets rule 4: env always overrides a pasted value), so a key set
  *  where the server starts is not shadowed by a stale one saved in the store. `unread`: names the claim never lays, read
- *  from neither. */
+ *  from neither. The store's are one read of the rows of every name the environment does not hold (getSealedKeys), never a
+ *  read a row: each is a round trip on the way to the run's first model request. */
 async function workingEnv(deps: ClaimSecretsDeps, unread: readonly string[] = []): Promise<NodeJS.ProcessEnv> {
   const working: NodeJS.ProcessEnv = { ...withoutSecrets(deps.env ?? {}) };
+  const wanted = CANDIDATES.filter((name) => !unread.includes(name));
   // A name present with no value (`-e NAME`, an empty optional secret) is not a key: the store's saved one stands.
-  for (const name of CANDIDATES) {
-    if (unread.includes(name)) continue;
-    const value = await savedKey(deps, name);
+  const fromStore = wanted.filter((name) => !deps.env?.[name]);
+  const saved = deps.sealKey ? await getSealedKeys(deps.store, deps.sealKey, fromStore) : new Map<string, string>();
+  for (const name of wanted) {
+    const value = deps.env?.[name] || saved.get(name);
     if (value !== undefined) working[name] = value;
   }
   return working;
