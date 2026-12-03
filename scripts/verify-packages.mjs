@@ -179,8 +179,6 @@ const allowedEndpoints = {
     // The served skill and its source copy document that same local native-connect default.
     ['dist/skills/agentrun-serve/SKILL.md', 'http://127.0.0.1:7340'],
     ['skills/agentrun-serve/SKILL.md', 'http://127.0.0.1:7340'],
-    // The same address in the changelog entry the release fold writes from the package's fragment (#625).
-    ['CHANGELOG.md', 'http://127.0.0.1:7340'],
     // The agentrun.v2/0 contract, vendored unchanged for GET /v2/openapi.json: its servers list the local server's default address.
     ['dist/openapi/agentrun-v2.openapi.json', 'http://127.0.0.1:7340'],
     // The OpenCode adapter's MCP server listens on the loopback interface, on the free port it chose, and gives OpenCode that address.
