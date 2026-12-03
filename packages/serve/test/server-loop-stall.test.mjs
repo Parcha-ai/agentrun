@@ -124,6 +124,29 @@ test("the gauge says its line every interval until stopped, with this process's 
   assert.equal(lines.length, said, "none after its stop");
 });
 
+test("an idle loop's gauge reads no delay: the monitor's own sampling interval is not the loop's", async () => {
+  const lines = [];
+  const gauge = startServerGauge({ write: (line) => lines.push(line), inFlight: () => 0, everyMs: 400 });
+  for (let i = 0; i < 100 && lines.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  gauge.stop();
+  assert.ok(lines.length > 0, "a line");
+  const fields = fieldsOf(lines[0]);
+  assert.ok(Number(fields.loop_p50_ms) < 2, lines[0]);
+  assert.ok(Number(fields.loop_p99_ms) < 10, lines[0]);
+});
+
+test("a server that logs starts its gauge, and its close stops it", { timeout: 60_000 }, async (t) => {
+  const lines = [];
+  const server = await serve(t, { runner: false, log: (line) => lines.push(line), gaugeEveryMs: 50 });
+  const gauges = () => lines.filter((line) => line.includes("event=server_gauge")).length;
+  for (let i = 0; i < 200 && gauges() < 2; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(gauges() >= 2, "the gauge says its line");
+  await server.stop();
+  const said = gauges();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(gauges(), said, "none after the close");
+});
+
 test("a server whose loop is held past its bound logs server_loop_stall with how long, naming the request it was serving and one that ended within the hold", { timeout: 120_000 }, async (t) => {
   const clock = watchOnClock(2_000);
   const lines = [];

@@ -565,6 +565,8 @@ export type ServeOptions = {
   /** For tests: what GET /v2/live reads (liveness.ts), on a test's clock and ticked by the test. Default: one of the
    *  server's own, its bound AGENTRUN_LIVE_STALL_MS, started with the server and stopped with it. */
   loopWatch?: LoopWatch;
+  /** For tests: how often the server's gauge line is said (server-gauge.ts; default SERVER_GAUGE_EVERY_MS). */
+  gaugeEveryMs?: number;
   /** For tests: how the server opens its store (store/open.ts openStore, the default), so a test can hand it a double. */
   openStore?: typeof openStore;
   /** Where the log lines go (print.ts); none without it. AGENTRUN_LOG=quiet leaves out the request lines. */
@@ -1645,8 +1647,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const loopWatch = options.loopWatch ?? new LoopWatch({ stallMs: liveStallMsOf(process.env) });
   // A start that fails stops it first, before the store closes, as every timer it set is.
   stops.unshift(async () => loopWatch.stop());
-  // A hold of the loop past its stall bound is said once it is over, with the work that overlapped it, longest first
-  // (loop-doing.ts): a request, a listing's build, a webhook's notice. One of them held the loop.
+  // A hold of the loop past its stall bound is said once it is over, with the work that overlapped it, background builds
+  // first and then requests, newest first (loop-doing.ts): a listing's build, a webhook's notice, a request. One of them
+  // held the loop.
   loopWatch.onStall((heldMs) => {
     const doing = loopDoing.during(heldMs).map((work) => `${work.label} ${work.ms}ms`).join(", ");
     const line = logLine("server_loop_stall", { held_ms: Math.round(heldMs), doing: doing || "none" });
@@ -8119,7 +8122,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // The CLI's early listener answers with this server's routes from here on, where a new one would start to listen.
   if (!options.loopWatch) loopWatch.start();
   // Its gauge (server-gauge.ts): the loop's delay, its memory and the work under way, every minute, where it logs.
-  const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight() }) : undefined;
+  const gauge = log && !quiet ? startServerGauge({ write: log, inFlight: () => loopDoing.inFlight(), ...(options.gaugeEveryMs === undefined ? {} : { everyMs: options.gaugeEveryMs }) }) : undefined;
   stops.unshift(async () => gauge?.stop());
   if (options.listener) takeOver(server, onRequest, onUpgrade);
   else {

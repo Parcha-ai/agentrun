@@ -1,5 +1,6 @@
 // The server's gauge: a `server_gauge` line every SERVER_GAUGE_EVERY_MS with how long its event loop was held over the
-// interval (the delay's median, 99th percentile and longest, in whole ms, from node's own monitor), its heap and resident
+// interval (the delay's median, 99th percentile and longest past the monitor's own sampling interval, in whole ms, from
+// node's own monitor: 0 on an idle loop), its heap and resident
 // memory (MiB), and the work under way (loop-doing.ts). A loop held for seconds holds every request and every store
 // transaction open across it, which Postgres ends as idle; the gauge shows that pressure before a stall, and the stall's own
 // line (server.ts, server_loop_stall) names the work that held it.
@@ -37,11 +38,12 @@ export const serverGaugeLine = (gauge: ServerGauge): string =>
 
 /** Says the gauge line through `write` every `everyMs` (its timer never holds the process up) until stop(). `inFlight`: the
  *  work under way (loop-doing.ts). The monitor's histogram counts in ns and is reset at each line; with no sample yet, its
- *  figures are 0. */
+ *  figures are 0. Each sample it records is its whole sampling interval (LOOP_DELAY_RESOLUTION_MS) and the delay past it,
+ *  so the figures said are the delay alone: the interval taken off, never below 0. */
 export function startServerGauge({ write, inFlight, everyMs = SERVER_GAUGE_EVERY_MS }: { write: (line: string) => void; inFlight: () => number; everyMs?: number }): { stop(): void } {
   const monitor = monitorEventLoopDelay({ resolution: LOOP_DELAY_RESOLUTION_MS });
   monitor.enable();
-  const ms = (ns: number) => (Number.isFinite(ns) ? ns / 1e6 : 0);
+  const ms = (ns: number) => (Number.isFinite(ns) ? Math.max(0, ns / 1e6 - LOOP_DELAY_RESOLUTION_MS) : 0);
   const timer = setInterval(() => {
     try {
       const memory = process.memoryUsage();
