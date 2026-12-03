@@ -50,13 +50,17 @@ test('a gate job checks the tag and its CI run before anything else starts', () 
 // Every job a job waits for, and every job those wait for.
 const upstream = (name, seen = new Set()) => { for (const dep of needs(name)) if (!seen.has(dep)) { seen.add(dep); upstream(dep, seen); } return seen; };
 
-test('every other job starts after the gate, and the jobs npm-release holds all wait for it at the same moment, so one approval covers them', () => {
-  for (const name of Object.keys(jobs).filter(name => name !== 'gate')) assert.ok(upstream(name).has('gate'), `${name} runs after the gate`);
+test('every job but the verify job starts after the gate, and the jobs npm-release holds all wait for both at the same moment, so one approval covers them', () => {
+  for (const name of Object.keys(jobs).filter(name => !['gate', 'verify'].includes(name))) assert.ok(upstream(name).has('gate'), `${name} runs after the gate`);
   const held = Object.keys(jobs).filter(name => jobs[name].environment === 'npm-release').sort();
   assert.deepEqual(held, ['box', 'publish', 'pypi'], 'the jobs that publish or read the release environment\'s secret');
-  assert.deepEqual(needs('verify'), ['gate'], 'the verify job waits for nothing but the gate, and asks for no approval');
+  // The verify job builds beside the gate: it publishes nothing and holds no secret, no OIDC token and no write permission.
+  assert.deepEqual(needs('verify'), [], 'the verify job waits for nothing, and starts with the gate');
   assert.equal(jobs.verify.environment, undefined);
-  for (const name of held) assert.deepEqual(needs(name), ['verify'], `${name} waits for nothing but the verify job, so it asks for approval with the others`);
+  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read' }, 'it reads; nothing it runs before the gate passes can write');
+  assert.ok(!JSON.stringify(jobs.verify).includes('secrets.'), 'and it reads no secret');
+  for (const name of held) assert.deepEqual(needs(name).sort(), ['gate', 'verify'], `${name} waits for the gate and the verify job, and nothing else, so it asks for approval with the others`);
+  for (const name of Object.keys(jobs)) if (upstream(name).has('verify')) assert.ok(upstream(name).has('gate'), `${name}, after the verify job, is after the gate too`);
 });
 
 // The jobs a workflow's OIDC token is in: each can publish as the release (npm's and PyPI's trusted publishers).

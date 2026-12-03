@@ -376,7 +376,7 @@ test("the release publishes the box image beside agentrun-server, amd64, by the 
   const workflow = parse(readFileSync(new URL("../../../.github/workflows/release.yml", import.meta.url), "utf8"));
   const { box: job, image, publish } = workflow.jobs;
   assert.equal(workflow.jobs["box-e2b"], undefined, "one job: a second job under the approval would ask for it again");
-  assert.equal(job.needs, "verify", "after the verify job alone, as the publish job, so it asks for the npm-release approval with the publish job");
+  assert.deepEqual([job.needs].flat().sort(), ["gate", "verify"], "after the gate and the verify job, as the publish job, so it asks for the npm-release approval with the publish job");
   assert.equal(job.if, publish.if);
   assert.equal(job.environment, "npm-release", "under the release's own approval, whose E2B_API_KEY it reads");
   assert.deepEqual(job.permissions, image.permissions, "the image job's: read, and write packages");

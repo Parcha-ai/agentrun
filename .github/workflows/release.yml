@@ -21,11 +21,12 @@ permissions:
 # job would cancel the pending one.
 
 jobs:
-  # The release's preconditions, checked once before anything else starts: the tag is a reviewed beta tag, the run was
+  # The release's preconditions, checked once before anything publishes: the tag is a reviewed beta tag, the run was
   # dispatched at it, it is newer than what is out and is the version the manifests at it say, and the tagged commit passed
   # every check main requires, and its tree is the one the release gate ran on (the release pull request's "Gated cut:"
-  # line). Every other job needs it. The jobs the npm-release approval holds (publish, pypi, box) wait for it and for the
-  # verify job, so they all ask for approval at the same moment and one approval covers them: the verify job's last step waits until
+  # line). Every job but the verify job needs it; the verify job, which holds no secret and publishes nothing, builds beside
+  # it, so the gate's half a minute is off the release's path. The jobs the npm-release approval holds (publish, pypi, box)
+  # wait for it and for the verify job, so they all ask for approval at the same moment and one approval covers them: the verify job's last step waits until
   # the uploads of every older release have finished, so none of the three waits behind another run's in its group. Anyone with write access may dispatch the workflow;
   # the npm-release environment's required reviewers are the approval, and nothing here names a person.
   gate:
@@ -80,9 +81,9 @@ jobs:
   # artifact. It holds no OIDC token and no environment: its installs run code npm resolves fresh from the registry (the clean
   # consumer verify:packages installs has no lockfile of its own, as a user's has none), and that code must never run beside
   # the npm publishing identity. The jobs the npm-release environment holds wait for it, so they still ask for approval at the
-  # same moment, once these archives have passed.
+  # same moment, once these archives have passed. It needs no job: it starts with the gate, and builds the tag while the gate checks
+  # it (about 25 s a release), since nothing it does publishes or reaches past a read token. Every job that publishes needs both.
   verify:
-    needs: gate
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -178,7 +179,7 @@ jobs:
   # what it pins; its launcher step then waits for every older launcher's step to end, so the uploads keep their order and latest only
   # moves forward. A group would hold the newer release behind npm's whole processing time (beta.101 waited 564 s for beta.100's).
   publish:
-    needs: verify
+    needs: [gate, verify]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -532,7 +533,7 @@ jobs:
   # time. PyPI trusted publishing: no token or secret, only this job's OIDC token, so every action is
   # pinned by commit. A version already on PyPI is not published again.
   pypi:
-    needs: verify
+    needs: [gate, verify]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     concurrency:
       group: pypi-beta-release
@@ -840,7 +841,7 @@ jobs:
   # Every action is pinned by commit and BuildKit by digest. Its context is box/, which the npm package ships whole; the image
   # copies the helper alone from it, and the build takes no secret.
   box:
-    needs: verify
+    needs: [gate, verify]
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     concurrency:
       group: box-beta-release
