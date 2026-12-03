@@ -1023,7 +1023,7 @@ jobs:
     # the commit main moves to, and release-cut.yml cuts each release off it: this job cuts it the same way, in this checkout only
     # (scripts/release-cut.mjs --local: the same files, so the same tree, for a cut on the same day with the same previous
     # release), then builds and verifies the cut's archives as release.yml's verify job would (.github/actions/release-archives), and keeps
-    # .release/ as release-archives-<tree>. release.yml's gate waits for this job and takes the artifact only when its tree is the
+    # .release/ as release-archives-<tree>. release.yml's verify job, once its own build is done, waits for this job and takes the artifact only when its tree is the
     # tag's (scripts/release-prebuilt.mjs); a cut with another tree builds its own. When a commit before this one since the last
     # release has a fragment, the cut that releases it alone first is built and kept too (release-cut.mjs --alone). A commit with no
     # fragment to release is not cut. Not in verify's needs nor a required check: a failure here costs a release the time to build, and stops no merge.

@@ -31,19 +31,13 @@ jobs:
   gate:
     if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false
     runs-on: ubuntu-latest
-    # 10 minutes for the checks, and up to 12 more waiting for the merge queue's release-archives job (below).
-    timeout-minutes: 25
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
       pull-requests: read
     env:
       RELEASE_TAG: ${{ inputs.tag }}
-    # Whether the merge queue built and verified this tag's archives already (scripts/release-prebuilt.mjs), for the verify job.
-    outputs:
-      prebuilt: ${{ steps.prebuilt.outputs.prebuilt }}
-      prebuilt-run: ${{ steps.prebuilt.outputs.prebuilt-run }}
-      prebuilt-artifact: ${{ steps.prebuilt.outputs.prebuilt-artifact }}
     steps:
       - name: Validate requested tag
         shell: bash
@@ -81,16 +75,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-gated-cut.mjs --tag "$RELEASE_TAG"
-      # A tag cut off main whose tree the merge queue's run of its parent cut, built and verified: the verify job downloads
-      # those archives instead of building them. The queue merges on the jobs main requires, and its release-archives job is
-      # not one, so it is waited for, up to 12 minutes. Anything else (no such run or artifact, a job that failed or is still
-      # running then, a lookup that fails) leaves prebuilt=false, and the verify job builds them as before. Never a reason
-      # to stop the release.
-      - name: The archives the merge queue built for this tree, if it did
-        id: prebuilt
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/release-prebuilt.mjs
 
   # Builds, folds and checks the archives the release publishes, and hands them to the publish job as the release-verified
   # artifact. It holds no OIDC token and no environment: its installs run code npm resolves fresh from the registry (the clean
@@ -133,26 +117,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-ci-gate.mjs
-      # The archives: this job builds the tag on this runner either way (.github/actions/release-archives). When the gate found
-      # the merge queue's archives of this tree and they download, the action takes them if this build packs each one byte for
-      # byte, and skips the checks and the verification the queue ran on those bytes; else it drops them and checks and verifies
-      # its own build. An artifact that is gone (approved after its retention, or a re-run) is the second case, never a failure.
-      # Either way .release/ then holds the archives, their receipts and the tree, and the checkout holds the fold.
-      - name: Download the archives the merge queue built and verified
-        id: download
-        if: needs.gate.outputs.prebuilt == 'true'
-        continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: ${{ needs.gate.outputs.prebuilt-artifact }}
-          run-id: ${{ needs.gate.outputs.prebuilt-run }}
-          github-token: ${{ github.token }}
-          path: .release
+      # The archives: this job builds the tag on this runner either way (.github/actions/release-archives). Once its build is done,
+      # the action looks for the merge queue's archives of this tree, waiting a little for the queue's job, which may still run
+      # (find-prebuilt). The queue's job runs on while this one builds, so only what is left of it is waited for. When they download, the action takes them
+      # if this build packs each one byte for byte, and skips the checks and the verification the queue ran on those bytes;
+      # else it drops them and checks and verifies its own build. An artifact that is gone (a re-run after its retention) is
+      # the second case, never a failure. Either way .release/ then holds the archives, their receipts and the tree, and the
+      # checkout holds the fold.
       - name: Build the archives, and verify them unless they are the queue's
         uses: ./.github/actions/release-archives
         with:
           version: ${{ inputs.tag }}
-          prebuilt: ${{ steps.download.outcome == 'success' }}
+          find-prebuilt: 'true'
+          github-token: ${{ github.token }}
       # The fold's CHANGELOG.md is the GitHub release's notes (the github-release job), so the notes say what the archives say. The
       # package changelogs give the notes their Breaking entries; the artifact keeps the paths from the workspace root (packages/<dir>/).
       - name: Keep the folded changelog for the release notes
