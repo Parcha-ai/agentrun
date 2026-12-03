@@ -362,6 +362,9 @@ interface Made {
 
 type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promise<Result<{ deadline: Date }>>;
 
+/** One connection held by leases (shared): closed once every lease is closed, or by its own close. */
+type Shared = { lease(): ComputerConnection; close(): Promise<void> };
+
 /** The shared adapter's provider: a ComputerProvider whose vendor is host. */
 export class HostedProvider implements ComputerProvider {
 	readonly id: string;
@@ -393,6 +396,13 @@ export class HostedProvider implements ComputerProvider {
 	/** What the vendor said a machine this create made was given (Machine.resources), by machine id, from its read once it
 	 *  ran (#prepare) until the create answers with it (#createOnce). */
 	readonly #given = new Map<string, ComputerResources>();
+	/**
+	 * The connection a create opened and checked from inside (#start), by machine id, on a host reached by bridges: bound
+	 * to the computer's name, its first lease for the computer's first connect (#takeKept), shared with network none's
+	 * tripwire probe. Closed, and gone from here, once every lease is closed, or when the machine is deleted (#kill) or
+	 * released.
+	 */
+	readonly #kept = new Map<string, { name: string; held: Shared; first: ComputerConnection | undefined; archil: boolean }>();
 	/** Network none's outside-address probe on a computer just started (#start), by machine id, from its start beside the
 	 *  rest of create until the create answers with its tripwire (#createOnce). Never rejects. */
 	readonly #wires = new Map<string, Promise<Result<ProbeReport>>>();
@@ -1265,6 +1275,8 @@ export class HostedProvider implements ComputerProvider {
 
 	/** The host's delete, never signalled: a delete that cleans up after an abort must outlive it. Not found is done. */
 	async #kill(id: string): Promise<Result<void>> {
+		// Its bridge's kill is sent now, never waited on: the delete ends it either way.
+		this.#closeKept(id);
 		const killed = await this.#call(`the delete of ${id}`, (ctx) => this.host.delete(id, ctx), this.#timeouts.requestMs);
 		if (!killed.ok && killed.error.code !== "not_found") return killed;
 		return ok(undefined);
@@ -1507,6 +1519,7 @@ export class HostedProvider implements ComputerProvider {
 		let notes: string[];
 		const network = networkOfForm(formOf(spec.network));
 		let wire: Promise<Result<ProbeReport>> | undefined;
+		let kept = false;
 		try {
 			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
@@ -1515,10 +1528,14 @@ export class HostedProvider implements ComputerProvider {
 			marked(mark, "inside", at);
 			if (!inside.ok) return inside;
 			notes = inside.value;
+			// Over a bridge, this connection, its daemon just checked, is kept for the computer's first connect (#kept), with
+			// the hello read last (a desktop's, once its display answered). A dial machine's is the hub's socket: closed.
+			const held = this.#dialing ? undefined : this.#keep(ref, { ...opened.value, hello: inside.hello ?? opened.value.hello }, spec.mount?.kind === "archil");
+			kept = held !== undefined;
 			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
-			// rest of create and the caller's first call, never under create's signal; the connection closes once they end.
+			// rest of create and the caller's first call, never under create's signal; its lease closes once they end.
 			if (network === "none") {
-				const connection = opened.value;
+				const connection = held?.lease() ?? opened.value;
 				wire = this.#probe(connection, ref.name).then(async (read) => {
 					await connection.close().catch(() => undefined);
 					return read;
@@ -1526,7 +1543,7 @@ export class HostedProvider implements ComputerProvider {
 				this.#wires.set(ref.id, wire);
 			}
 		} finally {
-			if (wire === undefined) await opened.value.close();
+			if (wire === undefined && !kept) await opened.value.close();
 		}
 		return ok([...started, ...dialNotes, ...notes]);
 	}
@@ -1561,7 +1578,7 @@ export class HostedProvider implements ComputerProvider {
 		want: Expected,
 		signal?: AbortSignal,
 		folder?: RecordedFolder,
-	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string }> {
+	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string; hello?: ComputerConnection["hello"] }> {
 		let current = connection;
 		if (starting && this.#desktop) {
 			const shown = await startDisplay(connection.client, this.#desktop, { version: VERSION, vendor: this.id, signal });
@@ -1601,7 +1618,7 @@ export class HostedProvider implements ComputerProvider {
 		if (starting && current.hello.fence === "userns-netns") {
 			notes.push(`fence: userns-netns: init made its programs' network namespace inside a user namespace of its own, as root on ${want.isolation ?? "this machine"} may not make one itself`);
 		}
-		const said = user === undefined ? {} : { user };
+		const said = { ...(user === undefined ? {} : { user }), hello: current.hello };
 		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
 		if (!mount.ok) return mount;
@@ -1933,6 +1950,32 @@ export class HostedProvider implements ComputerProvider {
 		this.#listing.get(ref.id)?.abort();
 	}
 
+	/** connection, create's checked one, kept for ref's first connect (#kept): the held connection, its first lease set aside. */
+	#keep(ref: ComputerRef, connection: ComputerConnection, archil: boolean): Shared {
+		const held = shared(connection, () => {
+			if (this.#kept.get(ref.id)?.held === held) this.#kept.delete(ref.id);
+		});
+		this.#kept.set(ref.id, { name: ref.name, held, first: held.lease(), archil });
+		return held;
+	}
+
+	/** The connection kept for machine id closed, its bridge's kill sent and not waited on; where name is given, only if kept for that name. */
+	#closeKept(id: string, name?: string): void {
+		const entry = this.#kept.get(id);
+		if (entry === undefined || (name !== undefined && entry.name !== name)) return;
+		this.#kept.delete(id);
+		void entry.held.close().catch(() => undefined);
+	}
+
+	/** The first lease of the connection kept for ref, once, where it is kept for ref's machine id under ref's name. */
+	#takeKept(ref: ComputerRef): { connection: ComputerConnection; archil: boolean } | undefined {
+		const entry = this.#kept.get(ref.id);
+		if (entry?.name !== ref.name || entry.first === undefined) return undefined;
+		const connection = entry.first;
+		entry.first = undefined;
+		return { connection, archil: entry.archil };
+	}
+
 	/** This provider's machine for ref, as the vendor reads it, or why not. */
 	async #own(ref: ComputerRef, signal?: AbortSignal): Promise<Result<Machine>> {
 		const found = await this.#get(ref.id, signal);
@@ -1957,20 +2000,27 @@ export class HostedProvider implements ComputerProvider {
 	async connect(ref: ComputerRef): Promise<Result<ComputerConnection>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
-		const found = await this.#own(ref);
-		if (!found.ok) return found;
-		// A machine on its way out (past its deadline or released, the vendor still deleting it) is gone, not merely stopped.
-		if (found.value.state === "gone") return this.#fail("gone", `${ref.name} passed its deadline or was released: it is going`);
-		if (found.value.state !== "running") return this.#fail("refused", `${ref.name} is ${found.value.state}, not running: its daemon does not run`);
-		const opened = await this.#open(ref);
-		if (!opened.ok) return opened;
+		// The computer's first connect after its create here takes create's own connection, its daemon checked there (#kept):
+		// no read of the machine, no new bridge, no new hello. Any other connect reads the machine and opens its own.
+		let opened = this.#takeKept(ref);
+		if (opened === undefined) {
+			const found = await this.#own(ref);
+			if (!found.ok) return found;
+			// A machine on its way out (past its deadline or released, the vendor still deleting it) is gone, not merely stopped.
+			if (found.value.state === "gone") return this.#fail("gone", `${ref.name} passed its deadline or was released: it is going`);
+			if (found.value.state !== "running") return this.#fail("refused", `${ref.name} is ${found.value.state}, not running: its daemon does not run`);
+			const fresh = await this.#open(ref);
+			if (!fresh.ok) return fresh;
+			opened = { connection: fresh.value, archil: recordedFolder(found.value.labels)?.mount?.kind === "archil" };
+		}
+		const { connection, archil } = opened;
 		const { kind, groups } = this.capabilities();
 		// A desktop whose display is down says linux (an X server that died): drift, on dial as on exec.
-		const drifted = helloDrift(opened.value.hello, { version: VERSION, kind, groups, arch: this.host.facts.arch, fence: true });
+		const drifted = helloDrift(connection.hello, { version: VERSION, kind, groups, arch: this.host.facts.arch, fence: true });
 		// An Archil computer's client syncs the run's folder after every call that may change it, before it answers. A synced
 		// folder's sync is its runner's (the sink is serve's), which wraps the client itself.
-		if (drifted.length === 0) return recordedFolder(found.value.labels)?.mount?.kind !== "archil" ? opened : ok({ ...opened.value, client: syncingClient(opened.value.client, archilSync(opened.value.client)) });
-		await opened.value.close();
+		if (drifted.length === 0) return ok(archil ? { ...connection, client: syncingClient(connection.client, archilSync(connection.client)) } : connection);
+		await connection.close();
 		return this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`);
 	}
 
@@ -2224,6 +2274,8 @@ export class HostedProvider implements ComputerProvider {
 		if (how === "stop") return this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
 		if (how !== "delete") return this.#fail("invalid", `release is "delete", not ${String(how)}`);
 		this.#unkeep(ref);
+		// Create's connection, where one is still kept for this computer, goes with it, whatever the read below answers.
+		this.#closeKept(ref.id, ref.name);
 		const found = await this.#get(ref.id);
 		if (!found.ok) return found;
 		if (found.value === undefined) {
@@ -2364,6 +2416,30 @@ async function readMachine(host: MachineHost, id: string, ms: number, signal?: A
 	const read = await hostCall(host, `the read of ${id}`, (ctx) => host.get(id, ctx), ms, signal);
 	if (!read.ok) return read.error.code === "not_found" ? ok(undefined) : read;
 	return ok(read.value === undefined ? undefined : unpacked(host, read.value));
+}
+
+/**
+ * connection held by leases: each lease is the connection with a close of its own, which counts once; the connection is
+ * closed when the last lease open is closed, or at once by the holder's close, and onClosed runs then, once.
+ */
+function shared(connection: ComputerConnection, onClosed: () => void): Shared {
+	let leases = 0;
+	let closed: Promise<void> | undefined;
+	const close = () => {
+		if (closed === undefined) {
+			onClosed();
+			closed = connection.close();
+		}
+		return closed;
+	};
+	return {
+		close,
+		lease() {
+			leases += 1;
+			let mine: Promise<void> | undefined;
+			return { ...connection, close: () => (mine ??= --leases === 0 ? close() : Promise.resolve()) };
+		},
+	};
 }
 
 /**
