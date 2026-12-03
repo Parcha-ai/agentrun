@@ -194,6 +194,7 @@ function mapStore({ clock = () => Date.now() } = {}) {
         if (hold) await hold;
         return bytes;
       },
+      getMany: async (names) => new Map(names.filter((name) => sealed.has(name)).map((name) => [name, sealed.get(name)])),
       put: async (name, bytes) => void sealed.set(name, bytes),
       replaceIf: async (name, was, bytes) => (holds(name, was) ? (sealed.set(name, bytes), true) : false),
       remove: async (name) => void sealed.delete(name),
