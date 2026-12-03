@@ -56,6 +56,7 @@ On a box with a local key broker that holds the model key, point the gateway row
 out of every process: `AGENT_MODEL_BASE_URL=<broker>/v1` and `AGENT_MODEL_API_KEY=<dummy>` for pi and codex (the
 gateway form, with `AGENT_MODEL=<model>`), and `ANTHROPIC_BASE_URL=<broker>` and `ANTHROPIC_API_KEY=<dummy>` for
 claude-agent. `<dummy>` is a random string, never a word (see [Model and key caveats](#model-and-key-caveats): a word as a key stops learning).
+How the broker takes model ids is `AGENT_MODEL_GATEWAY_IDS`: unset, a revision's `agent-model/<id>` (the advertised `default_model` among them) goes to the broker as `<id>` and a namespaced id (`fireworks/kimi-k3`) goes whole; `AGENT_MODEL_GATEWAY_IDS=bare` also sends `<provider>/<id>` as `<id>`. QA states which it ran.
 Through a broker, the OpenRouter-native forms (codex managed through OpenRouter, pi's `openrouter/<vendor>/<model>`)
 are not covered; QA reports them as a gap.
 
