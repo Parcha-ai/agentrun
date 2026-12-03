@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -86,7 +86,7 @@ function syncedComputer() {
  * lines are `record.said`, each kind told to the run's journal `record.made`, and every call the provider's machines
  * were sent `record.calls` (method names).
  */
-async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false } = {}) {
+async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -170,6 +170,13 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
   if (archil) {
     const disk = archilWorkspace(archil, SYNCED);
     own.syncStore = () => disk.syncStore();
+    // Each command on the folder (the disk's serverless exec, run here on the local folder), with how many computers had
+    // been let go when it was sent.
+    record.execs = [];
+    own.exec = (argv, options) => {
+      record.execs.push({ argv, released: record.released.length });
+      return local.exec(argv, options);
+    };
   }
   const workspace = new Proxy(local, { get: (target, key) => (key in own ? own[key] : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   /** The run's claim at `epoch`, on this store and provider: a resume is a later one. */
@@ -190,6 +197,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     onMade: (kind) => void record.made.push(kind),
     ...(recreates === undefined ? {} : { recreates }),
     launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
+    ...(noExec === undefined ? {} : { noExec }),
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
@@ -199,7 +207,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
   /** One call of the computer's, inside a tool call of the run's. */
   const inCall = (method, params) => inTool(() => client.call(method, params));
   if (!lazy && answer.computer.lazy) await inTool(() => answer.computer.lazy.make());
-  return { record, answer, client, inCall, inTool, paused, store, at, workspace };
+  return { record, answer, client, inCall, inTool, paused, store, at, workspace, root };
 }
 
 const STAT = ["files.stat", { path: "/workspace" }];
@@ -241,6 +249,41 @@ test("an Archil-mounted sandbox lost and replaced, then released: the release re
   const meta = disk.calls.slice(before).filter((call) => call.op === "putObject" && call.key.endsWith("sync.json"));
   assert.equal(meta.length, 1, "sync.json written once at the release, read through c2");
   assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]], "the new one let go at the run's end");
+});
+
+/** The folder of a claim (`root`, the local stand-in for the Archil folder) given a script, a private folder and a link. */
+function modesAndLinks(root) {
+  writeFileSync(join(root, "tool.sh"), "#!/bin/sh\n");
+  chmodSync(join(root, "tool.sh"), 0o755);
+  mkdirSync(join(root, "private"), { mode: 0o700 });
+  chmodSync(join(root, "private"), 0o700);
+  symlinkSync("tool.sh", join(root, "latest"));
+  writeFileSync(join(root, "plain.txt"), "plain\n");
+}
+
+test("an Archil mount's release where the disk runs commands: the computer is let go first, then one command on the disk records the folder's modes and links, never a listing through the computer (a big folder's took over 60 s over the network and was cut off)", async () => {
+  const disk = new FakeArchilDisk();
+  const { record, answer, root } = await claim({ archil: disk });
+  modesAndLinks(root);
+  const listed = () => record.calls.filter((method) => method === "files.list").length;
+  const before = listed();
+  await answer.release();
+  assert.equal(listed(), before, "no listing through the computer at the release");
+  assert.deepEqual(record.released.map(([id]) => id), ["c1"]);
+  assert.equal(record.execs.length, 1, "one command on the disk");
+  assert.equal(record.execs[0].released, 1, "sent once the computer was let go");
+  assert.deepEqual(await archilWorkspace(disk, SYNCED).syncStore().readMeta(), { modes: { private: 0o700, "tool.sh": 0o755 }, links: { latest: "tool.sh" } });
+});
+
+test("an Archil mount's release where the disk's region runs no command: the folder's modes and links are listed through the computer before it is let go, as before", async () => {
+  const disk = new FakeArchilDisk();
+  const { record, answer, root } = await claim({ archil: disk, noExec: "gcp-us-central1" });
+  modesAndLinks(root);
+  const before = record.calls.filter((method) => method === "files.list").length;
+  await answer.release();
+  assert.ok(record.calls.filter((method) => method === "files.list").length > before, "listed through the computer");
+  assert.equal(record.execs.length, 0, "no command on the disk");
+  assert.deepEqual(await archilWorkspace(disk, SYNCED).syncStore().readMeta(), { modes: { private: 0o700, "tool.sh": 0o755 }, links: { latest: "tool.sh" } });
 });
 
 test("a lost synced sandbox: the new one is pushed the disk's folder and the claim's sync goes on from its listing, so the next exec puts the one file it wrote, never the whole folder", async () => {
