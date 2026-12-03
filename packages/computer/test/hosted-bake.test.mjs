@@ -542,9 +542,10 @@ test("a booting bake's entrypoint, run by sh: with no AGENTRUN_READY it does not
 test("a booting bake's entrypoint, run by sh through ready's real init: the daemon starts with init's env alone (PATH, HOME, its socket); nothing of AGENTRUN_READY or the machine's env is in its environ", async () => {
 	const { root, sh } = shellRoot("computer-scrub-");
 	try {
-		// The daemon a stand-in that writes its own environ, as the kernel gave it at exec, and stops.
+		// The daemon a stand-in that writes its own environ, as the kernel gave it at exec, and stops. Written beside, then
+		// renamed: the file is there only once it is whole, so the wait below never reads it half written.
 		const daemon = join(root, "computerd");
-		writeFileSync(daemon, `#!/bin/sh\ntr '\\000' '\\n' < /proc/$$/environ > "$HOME/init.env"\n`);
+		writeFileSync(daemon, `#!/bin/sh\ntr '\\000' '\\n' < /proc/$$/environ > "$HOME/init.env.part" && mv "$HOME/init.env.part" "$HOME/init.env"\n`);
 		chmodSync(daemon, 0o755);
 		const sha256 = createHash("sha256").update(readFileSync(daemon)).digest("hex");
 		const at = new Map([
