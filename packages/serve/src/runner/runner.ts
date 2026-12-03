@@ -276,6 +276,13 @@ export interface RunnerOptions {
    *  the server reads it (presence.ts runnersRefused); a throw is said as an error and that poll claims nothing. Absent:
    *  always. */
   claimGate?: (fresh: boolean) => Promise<string | undefined>;
+  /** Whether this runner may claim now, for a while only: undefined while it may, else why not (runner/main.ts: its
+   *  container near its memory limit, memory-pressure.ts memoryGate). Asked as claimGate is, before it. While it answers,
+   *  the runner claims nothing and says why once at each change (a `pausing` event), but its presence row stays as it is:
+   *  a pause is no refusal, so the server neither refuses a launch nor fails the runs queued (presence.ts runnersRefused),
+   *  and messages to the runs it holds go on. The runs queued wait for a runner with room, this one once it has some. A
+   *  throw is said as an error and that poll claims nothing. Absent: never. */
+  claimPause?: (fresh: boolean) => Promise<string | undefined>;
   /** For tests: the claim deadline's clock (the deadline a claim not renewed in time is lost at, and the time its claimed
    *  until is reckoned from). Default: the real one. Nothing else in the runner reads it. */
   clock?: BoundTimer & { now(): number };
@@ -314,6 +321,9 @@ export type RunnerEvent =
   | { type: "refused"; runId: string; commandId: number; reason: string }
   /** The runner stopped claiming (`reason`, its claimGate's words) or claims again (null): said once at each change. */
   | { type: "refusing"; reason: string | null }
+  /** The runner stopped claiming for a while (`reason`, its claimPause's words) or claims again (null): said once at each
+   *  change. Not on its presence row. */
+  | { type: "pausing"; reason: string | null }
   /** A learning child (a check's replay run, an audit's shadow run) held at its deadline: its cancel is written. */
   | { type: "learning-deadline"; runId: string }
   /** A claim that took over a turn which had lost its runner `lost` times in a row (lostInARow): the run ended failed,
@@ -1763,7 +1773,34 @@ export function startRunner(options: RunnerOptions): Runner {
   let refusing: string | null = null;
   /** Whether this runner may claim now (claimGate), its presence row and its lines told at each change of answer. A gate
    *  that throws is said, and claims nothing this poll; its last answer stands. */
+  /** The claim pause's last answer (RunnerOptions.claimPause): null while it lets this runner claim. */
+  let pausing: string | null = null;
+  /** Whether the claim pause lets this runner claim now, its lines told at each change of answer; never its presence. */
+  const pauseOpen = async (fresh: boolean): Promise<boolean> => {
+    if (!options.claimPause) return true;
+    let words: string | undefined;
+    try {
+      words = await options.claimPause(fresh);
+    } catch (error) {
+      emit({ type: "error", step: "claim pause", message: message(error) });
+      return false;
+    }
+    const now = words ?? null;
+    if (now !== pausing) {
+      pausing = now;
+      emit({ type: "pausing", reason: now });
+    }
+    return now === null;
+  };
+  /** Whether this runner may claim now: the claim pause lets it (pauseOpen) and its claim gate does. The gate is asked
+   *  during a pause too, so a refusal whose cause cleared (its disk settings saved) leaves its presence row then, not
+   *  once the pause ends. */
   const gateOpen = async (fresh: boolean): Promise<boolean> => {
+    const unpaused = await pauseOpen(fresh);
+    return (await refusalOpen(fresh)) && unpaused;
+  };
+  /** Whether the claim gate lets this runner claim now, its presence row and its lines told at each change of answer. */
+  const refusalOpen = async (fresh: boolean): Promise<boolean> => {
     if (!options.claimGate) return true;
     let words: string | undefined;
     try {
