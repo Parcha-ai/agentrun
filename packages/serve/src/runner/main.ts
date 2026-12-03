@@ -93,6 +93,9 @@ export interface RunnerProcessOptions {
   dataDir: string;
   /** Most runs held at once (--loops). */
   loops?: number;
+  /** How its runs run (run-child-host.ts RunIsolation's kind): only with `uid`, each run a user of its own, does it make
+   *  the seed of Codex's state databases (adapters.ts startCodexStateSeed). None said: as `process`, no seed. */
+  runsAs?: "uid" | "process";
   /** How long close() lets each busy run finish its turn (--drain-timeout; RunnerOptions.drainMs). Default 0. */
   drainMs?: number;
   /** Its memory budget and its runs' weights (RunnerOptions.memory). Default: this host's memory, each run weighed by its
@@ -373,7 +376,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
     // load, so each starts on a copy instead of making its own (adapters.ts startCodexStateSeed). A Codex run claimed
     // before it is made starts without it, as without one.
-    seeding = (await import("../adapters.js")).startCodexStateSeed(options.dataDir, env, warn);
+    seeding = (await import("../adapters.js")).startCodexStateSeed(options.dataDir, env, warn, { runsAs: options.runsAs ?? "process" });
     // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts),
     // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
     // removed.
@@ -787,6 +790,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       env,
       loops: holds.loops,
       drainMs: holds.drainMs,
+      runsAs: isolation.kind,
       // Each run a process of its own (`isolation`); its computer, with this runner's relay's dial, held here in the
       // runner, which the run's process asks for it over its channel (run-child-host.ts, held.ts computer).
       createLoop: ofStore((store, sealKey, dial, paired) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired)),

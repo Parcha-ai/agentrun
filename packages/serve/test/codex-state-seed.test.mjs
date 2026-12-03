@@ -1,7 +1,7 @@
 // A runner makes the seed of Codex's state databases once, at its start, for the binary its runs load, and each Codex run
 // is given it (the adapter's state-seed.ts says what a seed may hold and when a run reads one).
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, chownSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,7 @@ import { linkHarnesses } from "./support.mjs";
 
 const needs = { model: { provider: "openai", modelId: "gpt-6-luna" }, models: { getModel: () => undefined } };
 
-test("a runner's start makes the seed once for the installed Codex, and each Codex run is given it, the data's owner's", async (t) => {
+test("a runner's start makes the seed once for the installed Codex; a run of the data owner's own uid is given none", async (t) => {
   const codex = await import("@parcha/agentrun-harness-codex");
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
@@ -21,7 +21,7 @@ test("a runner's start makes the seed once for the installed Codex, and each Cod
   chmodSync(harnessesOf(data), 0o700);
   const env = { OPENAI_API_KEY: `not-a-secret-${"k"}` };
   const lines = [];
-  await makeCodexStateSeed(data, env, (line) => lines.push(line));
+  await makeCodexStateSeed(data, env, (line) => lines.push(line), { runsAs: "uid" });
   assert.equal(lines.length, 1);
   // A run's process, a slot's user, crosses it to the seed: traverse for every user, and nothing more.
   assert.equal(statSync(harnessesOf(data)).mode & 0o777, 0o711);
@@ -33,13 +33,14 @@ test("a runner's start makes the seed once for the installed Codex, and each Cod
   assert.ok("files" in read, read.why);
 
   // Made once: the next start finds it.
-  await makeCodexStateSeed(data, env, (line) => lines.push(line));
+  await makeCodexStateSeed(data, env, (line) => lines.push(line), { runsAs: "uid" });
   assert.match(lines[1], /state seed is in place/);
 
-  // A run's adapter is given the seed's folder and the data's owner as the only one it may be written by.
+  // A run of the data owner's own uid (this test's) is given no seed: it could rewrite it for the runs after it.
   let given;
   await codexOf({ AGENTRUN_SERVE_DATA: data, ...env }, needs, async () => ({ ...codex, codexAdapter: (options) => ((given = options), codex.codexAdapter(options)) }));
-  assert.deepEqual(given.stateSeed, { root, owner: statSync(data).uid });
+  assert.ok(given, "the run's adapter was made");
+  assert.equal(given.stateSeed, undefined);
 
   // The data folder still goes with a plain rm -rf by its owner, the seed in it included.
   rmSync(data, { recursive: true });
@@ -50,7 +51,7 @@ test("no Codex installed in the data: a runner's start makes no seed and says no
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   const lines = [];
-  await makeCodexStateSeed(data, {}, (line) => lines.push(line));
+  await makeCodexStateSeed(data, {}, (line) => lines.push(line), { runsAs: "uid" });
   assert.deepEqual(lines, []);
   assert.throws(() => statSync(codexStateSeedRoot(data)), { code: "ENOENT" });
 });
@@ -69,17 +70,14 @@ test("a runner's claims never wait on the seed: a run while its make is held sta
   const asked = new Promise((resolve) => (reached = resolve));
   const load = async () => ({ ...codex, makeStateSeed: async (options) => (reached(), await held, codex.makeStateSeed(options)) });
   const lines = [];
-  const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), { load });
+  const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), { runsAs: "uid", load });
   let ended = false;
   void seeding.done.then(() => (ended = true));
   // Back at once, with the make under way and not done: the runner goes on to its claims.
   assert.equal(ended, false);
   await asked;
   assert.equal(ended, false);
-  // A Codex run claimed now is given the seed's folder, finds none there, and starts as without one.
-  let given;
-  await codexOf({ AGENTRUN_SERVE_DATA: data, OPENAI_API_KEY: `not-a-secret-${"k"}` }, needs, async () => ({ ...codex, codexAdapter: (options) => ((given = options), codex.codexAdapter(options)) }));
-  assert.equal(given.stateSeed.root, root);
+  // A Codex run claimed now finds no seed there, and starts as without one.
   assert.match(codex.readStateSeed(root, seedOf).why, /no seed/);
   // Once the make ends, the next run's read finds it whole.
   release();
@@ -102,7 +100,7 @@ test("a runner's close stops a make under way: its Codex is killed, the close wa
     makeStateSeed: (options) => new Promise((resolve) => ((seen = options.signal), reached(), options.signal.addEventListener("abort", () => resolve({ why: "stopped" })))),
   });
   const lines = [];
-  const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), { load });
+  const seeding = startCodexStateSeed(data, {}, (line) => lines.push(line), { runsAs: "uid", load });
   await asked;
   assert.ok(seen, "the make was handed a stop");
   await seeding.stop();
@@ -120,7 +118,7 @@ test("a run's process, another user than the data's, reads the seed: the harness
   // The harnesses' folder as a check's note leaves it (writeChecked): its owner's alone.
   chmodSync(harnessesOf(data), 0o700);
   const lines = [];
-  await makeCodexStateSeed(data, {}, (line) => lines.push(line));
+  await makeCodexStateSeed(data, {}, (line) => lines.push(line), { runsAs: "uid" });
   assert.match(lines[0], /state seed made in/);
   const dir = join(codexStateSeedRoot(data), (await import("@parcha/agentrun-harness-codex")).CODEX_VERSION);
   // What a session's copy does, as uid 65534: open each file of the seed by its path, and list the harnesses' folder.
@@ -137,7 +135,26 @@ test("a run's process, another user than the data's, reads the seed: the harness
   // Made 0700 again, the seed is out of the other user's reach (what the start's chmod prevents); the next start gives it back.
   chmodSync(harnessesOf(data), 0o700);
   assert.match(asNobody().stderr, /EACCES/);
-  await makeCodexStateSeed(data, {}, (line) => lines.push(line));
+  await makeCodexStateSeed(data, {}, (line) => lines.push(line), { runsAs: "uid" });
   assert.match(lines[1], /is in place/);
   assert.equal(asNobody().status, 0);
+  // A run of another uid than the data owner's is given the seed's folder and that owner as its only writer.
+  const codex = await import("@parcha/agentrun-harness-codex");
+  chownSync(data, 65534, 65534);
+  let given;
+  await codexOf({ AGENTRUN_SERVE_DATA: data, OPENAI_API_KEY: `not-a-secret-${"k"}` }, needs, async () => ({ ...codex, codexAdapter: (options) => ((given = options), codex.codexAdapter(options)) }));
+  assert.deepEqual(given.stateSeed, { root: codexStateSeedRoot(data), owner: 65534 });
+});
+
+test("a runner whose runs run as its own user, the data's owner, makes no seed and says why once: a run could rewrite it for the runs after it", async (t) => {
+  const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  await linkHarnesses(data);
+  for (const runsAs of ["process", undefined]) {
+    const lines = [];
+    await startCodexStateSeed(data, {}, (line) => lines.push(line), runsAs ? { runsAs } : undefined).done;
+    assert.equal(lines.length, 1, String(runsAs));
+    assert.match(lines[0], /^no state seed for Codex [\d.]+: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases$/);
+    assert.throws(() => statSync(codexStateSeedRoot(data)), { code: "ENOENT" }, "nothing made");
+  }
 });

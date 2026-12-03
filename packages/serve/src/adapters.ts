@@ -554,6 +554,9 @@ export function reachableBySlots(dir: string): void {
 
 /** What makeCodexStateSeed is given beside its data: the adapter's module (tests hand their own) and a stop. */
 export interface CodexStateSeedOptions {
+  /** How the runner's runs run (run-child-host.ts RunIsolation): only runs of a uid of their own (`uid`) are given a
+   *  seed, as only they can't write it; with `process` (every run as the runner's user) none is made. */
+  runsAs: "uid" | "process";
   load?: () => Promise<typeof import("@parcha/agentrun-harness-codex")>;
   signal?: AbortSignal;
 }
@@ -564,7 +567,7 @@ export interface CodexStateSeedOptions {
  * PATH (the adapter's makeStateSeed). Each Codex session then starts on a copy of it. Said in one line: made, found, or
  * why there is none (a Codex not installed here says nothing: no run of it starts; a stop says nothing). Throws nothing.
  */
-export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, { load = () => import("@parcha/agentrun-harness-codex"), signal }: CodexStateSeedOptions = {}): Promise<void> {
+export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, { runsAs, load = () => import("@parcha/agentrun-harness-codex"), signal }: CodexStateSeedOptions): Promise<void> {
   // The data its runs are given (DATA_ENV), so the binary and the seed's folder are the ones they look at.
   const env: NodeJS.ProcessEnv = { ...given, [DATA_ENV]: data };
   try {
@@ -580,6 +583,9 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
     if (!binary) return;
     const sha256 = codex.CODEX_BINARY_SHA256[codex.codexTarget()?.target ?? ""];
     if (!sha256) return;
+    // A seed is shared by every run after the one that reads it: a run of the data owner's own uid could rewrite it, so
+    // with every run as this runner's user there is none, said once.
+    if (runsAs !== "uid") return log(`no state seed for Codex ${codex.CODEX_VERSION}: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases`);
     reachableBySlots(harnessesOf(dataOf(env)));
     const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)), ...(signal ? { signal } : {}) });
     if (signal?.aborted) return;
@@ -597,7 +603,7 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
  * and may wait up to 40 s on a Codex that hangs; no claim waits on it. `stop` (the runner's close) kills a make under way
  * and waits for it, so nothing of it outlives the runner. `done` settles when the make ends; it never rejects.
  */
-export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, options: Omit<CodexStateSeedOptions, "signal"> = {}): { readonly done: Promise<void>; stop(): Promise<void> } {
+export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, options: Omit<CodexStateSeedOptions, "signal">): { readonly done: Promise<void>; stop(): Promise<void> } {
   const stopping = new AbortController();
   const done = makeCodexStateSeed(data, given, log, { ...options, signal: stopping.signal });
   return {
@@ -615,7 +621,10 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot);
   // The runner's seed of Codex's state databases, used only when it is the data's owner's alone (the runner's uid: a
   // run's process, a slot's user, reads it and can't write it).
-  const stateSeed = binary ? { root: codexStateSeedRoot(dataOf(env)), owner: statSync(dataOf(env)).uid } : undefined;
+  // Given only to a run of another uid than the data owner's (a slot's), which can't write it; the adapter holds the same.
+  const owner = statSync(dataOf(env)).uid;
+  const runsAs = process.getuid?.();
+  const stateSeed = binary && runsAs !== undefined && runsAs !== owner ? { root: codexStateSeedRoot(dataOf(env)), owner } : undefined;
   // The id as the provider's endpoint names it (providerFor): a gateway's own name for the model as model.ts chose it,
   // whole (AGENT_MODEL_GATEWAY_IDS says whether it is provider-qualified), OpenAI's model id, which chooseModel has
   // already taken out of "openai/<id>", or OpenRouter's whole slug.

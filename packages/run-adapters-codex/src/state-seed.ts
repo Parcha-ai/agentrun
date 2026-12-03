@@ -27,6 +27,47 @@ import type { CacheFile } from './host/process.js';
 export const STATE_SEED_FILES = Object.freeze(['goals_1.sqlite', 'logs_2.sqlite', 'memories_1.sqlite', 'queue_1.sqlite', 'state_5.sqlite'] as const);
 /** The seed's stamp: which binary made it, and each file's sha256. */
 export const STATE_SEED_STAMP = 'seed.json';
+
+/** The rows the pinned binary writes itself when it makes its databases in an empty home, by file and table, and how
+ *  many: its migrations' own bookkeeping (`_sqlx_migrations`, as many as its version has: `undefined`), `sqlite_sequence`
+ *  at 0, and the fixed rows of an empty home (a finished backfill of nothing, the "Pinned" section, the memories'
+ *  consolidation singleton). A make whose databases hold any other row, or another count, is refused (seedRowsWhy). */
+export const STATE_SEED_ROWS: Readonly<Record<(typeof STATE_SEED_FILES)[number], Readonly<Record<string, number | undefined>>>> = Object.freeze({
+  'goals_1.sqlite': { _sqlx_migrations: undefined },
+  'logs_2.sqlite': { _sqlx_migrations: undefined, sqlite_sequence: 1 },
+  'memories_1.sqlite': { _sqlx_migrations: undefined, consolidation_progress: 1 },
+  'queue_1.sqlite': { _sqlx_migrations: undefined, sqlite_sequence: 1 },
+  'state_5.sqlite': { _sqlx_migrations: undefined, backfill_state: 1, thread_sections: 1 },
+});
+
+/** Why the databases in `dir` are not a seed's (a row of a table STATE_SEED_ROWS keeps empty, another count where it
+ *  names one, a sequence that says a row was ever inserted), or undefined. Each opened read-only. */
+export function seedRowsWhy(dir: string): string | undefined {
+  for (const name of STATE_SEED_FILES) {
+    const allowed: Readonly<Record<string, number | undefined>> = STATE_SEED_ROWS[name];
+    const file = join(dir, name);
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const tables = (db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all() as { name: string }[]).map((r) => r.name);
+      for (const table of tables) {
+        const quoted = table.replaceAll('"', '""');
+        const n = Number((db.prepare(`SELECT count(*) AS n FROM "${quoted}"`).get() as { n: number }).n);
+        if (n === 0) continue;
+        const rows = (count: number) => `${count} row${count === 1 ? '' : 's'}`;
+        if (!Object.hasOwn(allowed, table)) return `${name}: its table ${table} holds ${rows(n)}, and a seed holds none there`;
+        const want = allowed[table];
+        if (want !== undefined && n !== want) return `${name}: its table ${table} holds ${rows(n)}, and a seed holds ${want}`;
+      }
+      if (tables.includes('sqlite_sequence')) {
+        const seqs = (db.prepare('SELECT seq FROM sqlite_sequence').all() as { seq: unknown }[]).map((r) => Number(r.seq));
+        if (seqs.some((seq) => seq !== 0)) return `${name}: sqlite_sequence says a row was inserted (${seqs.join(', ')}), and in a seed none ever was`;
+      }
+    } finally {
+      db.close();
+    }
+  }
+  return undefined;
+}
 /** How long the binary may take to answer `initialize` in the seed's home (it takes well under a second). */
 const MAKE_MS = 20_000;
 /** How long it may take to exit once its input ends, before it is killed. */
@@ -161,6 +202,9 @@ export async function makeStateSeed(options: StateSeedBinary & { root: string; s
     const made = (await readdir(dirs.codexHome)).filter((f) => f.endsWith('.sqlite')).sort();
     if (made.join() !== [...STATE_SEED_FILES].sort().join()) return { why: `Codex ${version} made the databases ${made.join(', ') || 'none'}, not the seed's ${STATE_SEED_FILES.join(', ')}` };
     compactInto(dirs.codexHome, out, STATE_SEED_FILES);
+    // Schema only, checked here, at every make: a row the binary does not write itself would reach every run after it.
+    const rows = seedRowsWhy(out);
+    if (rows) return { why: rows };
     const files: Record<string, string> = {};
     for (const name of STATE_SEED_FILES) {
       files[name] = sha256(readFileSync(join(out, name)));
@@ -259,16 +303,24 @@ export function readStateSeed(root: string, expect: { version: string; sha256: s
     const bytes = new Map<string, Uint8Array>();
     for (const name of wanted) {
       const path = join(dir, name);
+      // A regular file with one name, before it is opened: a FIFO would hold the open (and the session's start), and a
+      // second name out of the folder is a way to its bytes that no check of the folder sees.
+      const before = lstatSync(path);
+      if (before.isSymbolicLink()) return { why: `${path} is a link` };
+      if (!before.isFile()) return { why: `${path} is not a regular file` };
+      if (before.nlink !== 1) return { why: `${path} has ${before.nlink} names` };
       let fd: number;
       try {
-        // Never through a link: one in a file's place is refused here, as the open fails.
-        fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+        // Never through a link, and never waiting: what was put in its place since is refused here or just below.
+        fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       } catch (error) {
         return { why: (error as NodeJS.ErrnoException).code === 'ELOOP' ? `${path} is a link` : `${path} can't be read (${(error as NodeJS.ErrnoException).code})` };
       }
       try {
         const st = fstatSync(fd);
-        if (!st.isFile()) return { why: `${path} is not a file` };
+        if (!st.isFile()) return { why: `${path} is not a regular file` };
+        if (st.nlink !== 1) return { why: `${path} has ${st.nlink} names` };
+        if (st.ino !== before.ino || st.dev !== before.dev) return { why: `${path} was replaced while it was read` };
         const why = notOwned(path, st, expect.owner);
         if (why) return { why };
         bytes.set(name, readFileSync(fd));

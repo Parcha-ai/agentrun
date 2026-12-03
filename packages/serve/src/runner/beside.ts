@@ -132,7 +132,8 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   await sweepEndedScratch(store, dataDir, { log: runnerLog });
   // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
   // load (adapters.ts startCodexStateSeed). A Codex run claimed before it is made starts without it, as without one.
-  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog);
+  // Only for runs of a uid of their own: a run of this runner's own user could rewrite it for the runs after it.
+  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog, { runsAs: isolation?.kind ?? "process" });
   // Its run start and end lines go where the server's lines do (print.ts runLine), the one stdout; `onLine` is where a
   // launcher in this process (a test) reads them instead. A claim it lost and an error (a renew or a stop that failed)
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on
