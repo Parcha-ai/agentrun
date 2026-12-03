@@ -33,6 +33,7 @@
 // The pull request (openPullRequest), EXPERIMENTAL: GitHub's REST API (github-pull-request.ts openPull) with the App's
 // token for the repository, pull requests write alone, for a branch a push of this claim made.
 import { randomUUID } from "node:crypto";
+import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,6 +49,8 @@ import { CHECKOUT_MS, checkoutEnv, GIT_CALLS, tail } from "./pr-checkout.js";
  *  call's own. */
 const CLONE_DIR = "/tmp/agentrun-clone-";
 const PUSH_DIR = "/tmp/agentrun-push-";
+/** Who a clone written as root belongs to: the tool user a computer's Archil mount runs every tool as. */
+const CLONE_OWNER = `${ARCHIL_TOOL_UID}:${ARCHIL_TOOL_UID}`;
 
 /** The App's token, its Authorization header (what goes on stdin), and every form of it the redactor holds. */
 async function tokenFor(mint: GithubAppMint | undefined, repo: string, permissions: Record<string, "read" | "write">): Promise<{ token?: string; header: string; secrets: string[]; why: string }> {
@@ -93,11 +96,18 @@ export const PUSH_WORDS = "You hold no GitHub token, so `git push` from here fai
 
 /** The clone's script, run in the workspace's root or a private folder: $1 the remote's URL (no credential), $2 the URL
  *  prefix the header is for, $3 the clone's id, $4 "copy" when the clone is then copied (Mode 1: links become files,
- *  core.symlinks false). Its stdin's first line is an Authorization header, or empty. Exit 0 with "present" when a .git is
- *  there; else "cloned <branch> <sha>". Its exit codes name the step that failed: 10 the folder, 11 the fetch, 12 the
- *  checkout, 13 no default branch. */
+ *  core.symlinks false), $5 the owner, uid:gid, an exec running as root writes the clone as. Its stdin's first line is an
+ *  Authorization header, or empty. Exit 0 with "present" when a .git is there; else "cloned <branch> <sha>". Its exit
+ *  codes name the step that failed: 10 the folder, 11 the fetch, 12 the checkout, 13 no default branch.
+ *
+ *  The private repository is made whole, files checked out, then copied into the workspace with their owner, modes and
+ *  times kept (cp -a), .git last under a name of its own and renamed into place. Archil's exec runs as root, and a
+ *  computer's mount gives the tool user every path that is not its own, one chown at a time over FUSE: a clone of
+ *  thousands of files outlasted the mount's bound. So, run as root, the script gives the private repository to the tool
+ *  user first, on the exec machine's own disk, and the copy writes nothing that walk would have to change. Run as anyone
+ *  else (Mode 1 on this machine, a computer's exec as the tool user) it owns what it writes already. */
 const CLONE_SCRIPT = `set -u
-url=$1 scope=$2 claim=$3 copy=$4
+url=$1 scope=$2 claim=$3 copy=$4 owner=$5
 IFS= read -r auth || true
 ${GIT_CALLS}
 here=$(pwd) || exit 10
@@ -121,11 +131,16 @@ g config "branch.$branch.remote" origin && g config "branch.$branch.merge" "refs
 net -c maintenance.auto=false -c gc.auto=0 checkout -q -f "$branch" || exit 11
 auth=
 sha=$(g rev-parse HEAD) || exit 12
+if [ "$(id -u)" = 0 ]; then chown -R -h "$owner" "$P" || exit 10; fi
 cd "$here" || exit 10
 if there; then printf 'present\\n'; exit 0; fi
-g --git-dir="$P/.git" --work-tree=. checkout -q -f || exit 12
+for f in "$P"/* "$P"/.[!.]* "$P"/..?*; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  [ "\${f##*/}" = .git ] && continue
+  cp -a "$f" . || exit 12
+done
 t=".git.agentrun-$claim"
-rm -rf "$t" && cp -R "$P/.git" "$t" || { rm -rf "$t"; exit 10; }
+rm -rf "$t" && cp -a "$P/.git" "$t" || { rm -rf "$t"; exit 10; }
 if there; then rm -rf "$t"; printf 'present\\n'; exit 0; fi
 mv "$t" .git || { rm -rf "$t"; exit 10; }
 printf 'cloned %s %s\\n' "$branch" "$sha"
@@ -174,7 +189,7 @@ export async function cloneAgentRepo(options: AgentRepoOptions & { readonly exec
   let result: ExecResult;
   try {
     const runIn = box ? box.workspace : local ? localWorkspace((made = await mkdtemp(join(tmpdir(), "agentrun-clone-")))) : workspace;
-    result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place"], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
+    result = await runIn.exec(["sh", "-c", CLONE_SCRIPT, "sh", `${web}/${repo}.git`, `${web}/`, claim, local ? "copy" : "in-place", CLONE_OWNER], { env: checkoutEnv(), stdin: Buffer.from(`${got.header}\n`, "utf8"), timeoutMs, ...(options.signal ? { signal: options.signal } : {}) });
   } catch (error) {
     if (made) await rm(made, { recursive: true, force: true });
     if (options.signal?.aborted) throw error;

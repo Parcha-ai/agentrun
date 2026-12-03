@@ -174,6 +174,37 @@ for (const disk of [false, true]) {
   });
 }
 
+// Archil's exec runs as root, and a computer's mount gives every path not the tool user's to it, one chown at a time
+// over FUSE: a clone written as root made that walk outlast the mount's bound. fakeroot stands in for the exec's root:
+// `id -u` reads 0 in it, and the owner each chown sets is what its stat reads back.
+const FAKEROOT = (() => {
+  try {
+    return system("fakeroot");
+  } catch {
+    return undefined;
+  }
+})();
+
+test("Mode 2 as root (Archil's exec): every file and folder the clone writes, its .git whole, is the tool user's (2510:2510) as written; the workspace's own files keep their owner", { timeout: 120_000, skip: FAKEROOT ? false : "fakeroot is not installed" }, async (t) => {
+  const dir = await scratch(t);
+  const gh = await privateRepo(t, dir);
+  const { folder, workspace } = await agentWorkspace(dir, { disk: true });
+  await ownTmp(t, dir);
+  await mkdir(join(folder, "notes"));
+  writeFileSync(join(folder, "notes", "mine.md"), "the agent's own notes\n");
+  const state = join(dir, "fakeroot.state");
+  spyExec(t, (argv, options, exec) => exec([FAKEROOT, "-u", "-s", state, "--", ...argv], options));
+  const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+  assert.equal(made.cloned, true, made.note);
+  const asRoot = (...argv) => execFileSync(FAKEROOT, ["-u", "-i", state, "--", ...argv], { encoding: "utf8" });
+  const owners = asRoot("find", folder, "-mindepth", "1", "-path", join(folder, "notes"), "-prune", "-o", "-printf", "%U:%G %P\\n").trim().split("\n");
+  assert.ok(owners.some((line) => line.endsWith(" main.txt")) && owners.some((line) => line.endsWith(" .git/HEAD")), owners.join("\n"));
+  assert.deepEqual(owners.filter((line) => !line.startsWith("2510:2510 ")), [], "nothing of the clone is left to the mount's chown");
+  const own = `${process.getuid()}:${process.getgid()}`;
+  assert.equal(asRoot("stat", "-c", "%u:%g", join(folder, "notes", "mine.md")).trim(), own, "the workspace's own file is not the clone's to give away");
+  assert.equal(git(folder, "status", "--porcelain", "--untracked-files=no"), "", "the work tree is the branch's");
+});
+
 test("a .git already in the workspace (a folder, a file, a link) means nothing is done: no token, no exec", { timeout: 60_000 }, async (t) => {
   const dir = await scratch(t);
   for (const [kind, make] of [
