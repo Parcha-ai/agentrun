@@ -178,9 +178,12 @@ const START = Date.now();
  *    "fail" (the snapshot throws), or "hold" (the snapshot answers once fake.releaseBake() is called); bakeScope, the
  *    hook's scope (default one of this fake's own); expiresIn, ms after which the vendor drops an image it made.
  *    fake.tamper(image) makes an image's daemon read another sha256 from then on; fake.bakes lists each snapshot,
- *    fake.forgotten each image the hook was asked to delete. boots: the hook's images run a create's ready themselves
- *    as the machine starts (MachineRequest.ready, Daytona's snapshot entrypoint), its words in the ready log
- *    (READY_LOG), which the log script reads by that path.
+ *    fake.forgotten each image the hook was asked to delete. boots: the images the hook makes run a create's ready
+ *    themselves as the machine starts (BakedImage.boots, MachineRequest.ready, Daytona's snapshot entrypoint), its words
+ *    in the ready log (READY_LOG), which the log script reads by that path; an image held with boots: true does too.
+ *    find: the hook has find (MachineBake.find), which answers the held image of that name and lists each name asked
+ *    in fake.finds; images: the images the vendor holds as the fake starts, [ref, { name, daemon, boots }] pairs, as
+ *    another process's bake left them.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -221,11 +224,13 @@ export function fakeHost({
 	bakeScope = `fake-scope-${++counter}`,
 	expiresIn,
 	boots = false,
+	find = false,
+	images = [],
 } = {}) {
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(), bakes: [], forgotten: [] };
+	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -844,7 +849,7 @@ export function fakeHost({
 					delete m.daemon.marker;
 					m.bakedFrom = req.image;
 					// A booting bake's image runs the create's ready itself as the machine starts, its words to the ready log.
-					if (boots && req.ready !== undefined) {
+					if (baked.boots === true && req.ready !== undefined) {
 						const said = { out: [] };
 						fake.events.push({ machine: m.id, what: "start ready" });
 						const [code, stderr] = readyOn(m, said, scriptOfWords(req.ready).args);
@@ -978,7 +983,16 @@ export function fakeHost({
 			: {
 					bake: {
 						scope: bakeScope,
-						...(boots ? { boots: true } : {}),
+						...(find
+							? {
+									async find(name, ctx) {
+										await step("find", ctx);
+										fake.finds.push(name);
+										const held = [...fake.images.entries()].find(([, one]) => one.name === name);
+										return held === undefined ? undefined : { image: held[0], ...(held[1].boots === true ? { boots: true } : {}) };
+									},
+								}
+							: {}),
 						async snapshot(id, name, ctx) {
 							const m = machines.get(id);
 							await step("snapshot", ctx, m);
@@ -991,8 +1005,8 @@ export function fakeHost({
 							}
 							if (bake === "fail") throw new Error("500: the snapshot could not be made");
 							const image = `baked-${++counter}`;
-							fake.images.set(image, { daemon: { ...m.daemon }, rootOnly: m.rootOnly, from: id, name });
-							return { image, ...(expiresIn === undefined ? {} : { expiresAt: new Date(Date.now() + expiresIn) }) };
+							fake.images.set(image, { daemon: { ...m.daemon }, rootOnly: m.rootOnly, from: id, name, ...(boots ? { boots: true } : {}) });
+							return { image, ...(expiresIn === undefined ? {} : { expiresAt: new Date(Date.now() + expiresIn) }), ...(boots ? { boots: true } : {}) };
 						},
 						async forget(image, ctx) {
 							await step("forget", ctx);

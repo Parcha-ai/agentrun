@@ -1091,3 +1091,28 @@ test("E2B's bake hook: the seed's createSnapshot, filesystem alone (a create fro
 	assert.equal(setup().provider.host.bake, undefined, "an SDK with no createSnapshot");
 	assert.equal(made({ connect: "dial" }).host.bake, undefined, "a dial machine fetches its daemon itself");
 });
+
+test("E2B's bake find (a process that starts again): listSnapshots by the name, with the key's connection; the snapshot whose name is that one (its team and tag aside) is the image; none: undefined; an SDK with no listSnapshots has no find", async () => {
+	const NAME = "agentrun-seed-89abcdef-0123456789ab";
+	const asked = [];
+	const listing = (items) => ({
+		...recorder().Sandbox,
+		createSnapshot: async () => ({ snapshotId: "unused", names: [] }),
+		deleteSnapshot: async () => true,
+		listSnapshots: (opts) => {
+			asked.push(opts);
+			return { hasNext: true, nextItems: async () => items };
+		},
+	});
+	const made = (Sandbox) => new E2BProvider({ apiKey: KEY, Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const held = { snapshotId: `team-fake/${NAME}:default`, names: [`team-fake/${NAME}:default`] };
+	const other = { snapshotId: `team-fake/${NAME}-x:default`, names: [`team-fake/${NAME}-x:default`] };
+	assert.deepEqual(await made(listing([other, held])).host.bake.find(NAME, { timeoutMs: 5_000 }), { image: held.snapshotId });
+	assert.equal(asked[0].name, NAME);
+	assert.equal(asked[0].apiKey, KEY);
+	assert.equal(await made(listing([other])).host.bake.find(NAME, { timeoutMs: 5_000 }), undefined, "another name is not it");
+	assert.equal(await made(listing([])).host.bake.find(NAME, { timeoutMs: 5_000 }), undefined);
+	const { listSnapshots, ...noList } = listing([]);
+	assert.equal(typeof listSnapshots, "function");
+	assert.equal(made(noList).host.bake.find, undefined);
+});

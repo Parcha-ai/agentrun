@@ -82,7 +82,7 @@ test("the seed: made for the bake alone, from the spec's image, with no network,
 	assert.ok(seed.request.lifetimeMs <= 300_000, `lifetime ${seed.request.lifetimeMs}`);
 	assert.equal(seed.request.boot, undefined);
 	assert.deepEqual(Object.keys(seed.request.labels).filter((key) => key.startsWith("agentrun.computer")), [], "no computer's labels");
-	assert.match(seed.request.labels["agentrun.seed"], /^agentrun-seed-[0-9a-f]{12}-[0-9a-f]{8}$/, "its own label, the image's name");
+	assert.match(seed.request.labels["agentrun.seed"], new RegExp(`^agentrun-seed-[0-9a-f]{8}-${SHA256.slice(0, 12)}$`), "its own label, the image's name");
 	assert.equal(fake.bakes[0].name, seed.request.labels["agentrun.seed"]);
 	assert.deepEqual(runsOf(fake, seed.id), ["run root-only", "run install"], "root-only, then the install; nothing started");
 	assert.deepEqual(seed.rootOnly, ["/usr/local", "/usr/bin/envd"]);
@@ -154,7 +154,7 @@ test("a pid1 host's baked create: the entrypoint, then one verify command that r
 	await provider.release(ref, "delete");
 });
 
-test("a host whose baked images start ready themselves (bake.boots, Daytona's): the create's request carries ready, and no command runs before the daemon's bridge; the daemon was held to this create's sha256 as the machine started, then init", async () => {
+test("a baked image its host answers as booting (BakedImage.boots, Daytona's): the create's request carries ready, and no command runs before the daemon's bridge; the daemon was held to this create's sha256 as the machine started, then init", async () => {
 	const { fake, provider } = setup({ boots: true, sockets: ["/tmp/dbus-Y8OW6E3FDx"] });
 	const first = made(await create(provider));
 	assert.equal(fake.machines.get(first.id).request.ready, undefined, "a create of the spec's image carries none");
@@ -317,11 +317,105 @@ test("an Archil computer, a provider with bake false and a host with no bake hoo
 	assert.equal((await plain.bakeImage("img")).error.code, "unsupported");
 });
 
-test("bake's prefix names the image and its seed (a live kit's agentrun-probe-*)", async () => {
-	const { fake, provider } = setup({}, { bake: { prefix: "agentrun-probe-r1" } });
+test("bake's prefix names the image and its seed (a live kit's agentrun-probe-*): <prefix>-<the account, host and image, 8 hex>-<the daemon's sha256, 12>, the same for one key in any process; another image or account is another name", async () => {
+	const { fake, provider } = setup({ bakeScope: "names-a" }, { bake: { prefix: "agentrun-probe-r1" } });
 	made(await provider.bakeImage("img"));
-	assert.match(fake.bakes[0].name, /^agentrun-probe-r1-[0-9a-f]{12}-[0-9a-f]{8}$/);
+	assert.match(fake.bakes[0].name, new RegExp(`^agentrun-probe-r1-[0-9a-f]{8}-${SHA256.slice(0, 12)}$`));
 	assert.equal(fake.seeds()[0].request.labels["agentrun.seed"], fake.bakes[0].name);
+	made(await provider.bakeImage("img-2"));
+	const other = setup({ bakeScope: "names-b" }, { bake: { prefix: "agentrun-probe-r1" } });
+	made(await other.provider.bakeImage("img"));
+	const [a, b, c] = [fake.bakes[0].name, fake.bakes[1].name, other.fake.bakes[0].name];
+	assert.equal(new Set([a, b, c]).size, 3, `${a} ${b} ${c}`);
+	const again = restarted({ scope: "names-a", prefix: "agentrun-probe-r1", images: [] });
+	assert.deepEqual(again.finds, [a], "a new process asks for the same name");
+});
+
+/**
+ * A process that starts again (a fresh module, so nothing of this one's bakes): a fake host of scope whose vendor holds
+ * images ([image, { name, daemon, boots }]), its provider's bakeImage("img") and one create; what it asked and made.
+ */
+function restarted({ scope, prefix, images, boots = false }) {
+	const script = `
+		const { fakeHost } = await import(${JSON.stringify(new URL("./fake-host.mjs", import.meta.url).href)});
+		const { HostedProvider } = await import(${JSON.stringify(new URL("../dist/hosted/provider.js", import.meta.url).href)});
+		const [scope, prefix, images, boots, daemonPath] = JSON.parse(process.argv[1]);
+		const fake = fakeHost({ bake: "ok", bakeScope: scope, find: true, boots, images });
+		const provider = new HostedProvider(fake.host, { daemonPath, timeouts: ${JSON.stringify(TIMEOUTS)}, bake: { prefix } });
+		const baked = await provider.bakeImage("img");
+		const created = await provider.create(${JSON.stringify(SPEC)}, { requestId: "restarted-1" });
+		const m = created.ok ? fake.machines.get(created.value.id) : undefined;
+		const runs = m ? fake.events.filter(({ machine, what }) => machine === m.id && what.startsWith("run ") && what !== "run stdio").map(({ what }) => what) : [];
+		if (created.ok) await provider.release(created.value, "delete");
+		console.log(JSON.stringify({ baked, finds: fake.finds, bakes: fake.bakes.map(({ name }) => name), seeds: fake.seeds().length, image: m?.request.image, ready: m?.request.ready !== undefined, runs, error: created.ok ? undefined : created.error }));
+	`;
+	const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script, JSON.stringify([scope, prefix, images, boots, DAEMON_PATH])], { encoding: "utf8" });
+	assert.equal(ran.status, 0, ran.stderr);
+	return JSON.parse(ran.stdout.trim().split("\n").at(-1));
+}
+
+test("a process that starts again finds the image its last bake made, by name (MachineBake.find): no seed, no snapshot, the create starts from it; whether it boots is the image's (Daytona's commit alone does not), not the host's; one the vendor has none of is baked", async () => {
+	const { fake, provider } = setup({ bakeScope: "restart-a", find: true }, { bake: { prefix: "agentrun-probe-r2" } });
+	const image = made(await provider.bakeImage("img"));
+	const [name] = fake.bakes.map(({ name }) => name);
+	assert.deepEqual(fake.finds, [name], "this process asked first, and the vendor had none");
+	const held = [...fake.images.entries()].map(([ref, one]) => [ref, { ...one, boots: false }]);
+	// A host whose bakes boot, holding one image that does not: ready by exec, as on any host.
+	const again = restarted({ scope: "restart-a", prefix: "agentrun-probe-r2", images: held, boots: true });
+	assert.equal(again.ready, false, "the image does not boot: no ready in the request");
+	assert.deepEqual(again.finds, [name]);
+	assert.deepEqual(again.baked, { ok: true, value: image }, "the image the last process made");
+	assert.deepEqual(again.bakes, [], "no snapshot");
+	assert.equal(again.seeds, 0, "no seed");
+	assert.equal(again.image, image, "the create starts from it");
+	assert.deepEqual(again.runs, ["run ready"], "held to its sha256 by ready, as any baked create");
+	const booting = restarted({ scope: "restart-a", prefix: "agentrun-probe-r2", images: held.map(([ref, one]) => [ref, { ...one, boots: true }]), boots: true });
+	assert.equal(booting.image, image);
+	assert.equal(booting.ready, true, "a found image that boots runs the create's ready itself");
+	assert.deepEqual(booting.runs, [], "no command before the daemon's bridge");
+	const none = restarted({ scope: "restart-a", prefix: "agentrun-probe-r2", images: [] });
+	assert.deepEqual(none.finds, [name]);
+	assert.deepEqual(none.bakes, [name], "none there: baked under the same name");
+	assert.equal(none.seeds, 1);
+});
+
+test("AGENTRUN_READY (a booting image's ready, in the create's env, which the vendor keeps) holds public values alone: paths, the daemon's sha256, init's deadline, user, display, network form and public egress; nothing that authenticates", () => {
+	const commands = hostedCommands({
+		sha256: SHA256,
+		deadline: "2026-12-03T10:00:00.000Z",
+		maxDeadline: "2026-12-04T10:00:00.000Z",
+		user: "2510:2510",
+		display: ":1",
+		network: "allow:example.com,api.example.org",
+		windowManager: true,
+		publicEgress: "192.0.2.40:8443",
+		rootOnly: ["/usr/local"],
+		sockets: ["/tmp/dbus-*"],
+		workspace: true,
+	});
+	const values = commands.ready.filter((word) => !word.startsWith("# agentrun-computer:") && word !== "sh" && word !== "-c");
+	assert.deepEqual(values, [
+		"1",
+		"/usr/local",
+		"/opt/agentrun/computerd",
+		SHA256,
+		"",
+		"/workspace",
+		"2510:2510",
+		"1",
+		"/tmp/dbus-*",
+		"/run/agentrun-init.log",
+		"/opt/agentrun/computerd",
+		"2026-12-03T10:00:00.000Z",
+		"2510:2510",
+		"/work",
+		"/run/agentrun",
+		":1",
+		"2026-12-04T10:00:00.000Z",
+		"allow:example.com,api.example.org",
+		"1",
+		"192.0.2.40:8443",
+	]);
 });
 
 // --- the scripts themselves, run by sh: stand-ins only for what needs root ---
@@ -438,6 +532,34 @@ test("a booting bake's entrypoint, run by sh: with no AGENTRUN_READY it does not
 		const until = Date.now() + 5_000;
 		while (!existsSync(started) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
 		assert.equal(existsSync(started), true, "init started");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a booting bake's entrypoint, run by sh through ready's real init: the daemon starts with init's env alone (PATH, HOME, its socket); nothing of AGENTRUN_READY or the machine's env is in its environ", async () => {
+	const { root, sh } = shellRoot("computer-scrub-");
+	try {
+		// The daemon a stand-in that writes its own environ, as the kernel gave it at exec, and stops.
+		const daemon = join(root, "computerd");
+		writeFileSync(daemon, `#!/bin/sh\ntr '\\000' '\\n' < /proc/$$/environ > "$HOME/init.env"\n`);
+		chmodSync(daemon, 0o755);
+		const sha256 = createHash("sha256").update(readFileSync(daemon)).digest("hex");
+		const at = new Map([
+			["/opt/agentrun/computerd", daemon],
+			["/work", root],
+			["/run/agentrun", root],
+			["/run/agentrun-init.log", join(root, "init.log")],
+		]);
+		const ready = hostedCommands({ sha256, deadline: "2026-12-03T10:00:00.000Z", sockets: [`${root}/dbus-*`] }).ready.map((word) => at.get(word) ?? word);
+		const entry = [...bakedEntrypoint.slice(0, 4), join(root, "ready.log")];
+		const ran = sh(entry, { AGENTRUN_READY: shellLine(ready), AGENTRUN_PROBE: "not-a-secret", HOME: "/nonexistent-home" });
+		assert.equal(ran.code, 0, `${ran.out}\n${readFileSync(join(root, "ready.log"), "utf8")}`);
+		const envFile = join(root, "init.env");
+		const until = Date.now() + 5_000;
+		while (!existsSync(envFile) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+		const env = readFileSync(envFile, "utf8").trim().split("\n").sort();
+		assert.deepEqual(env, [`AGENTRUN_COMPUTERD_SOCKET=${root}/computerd.sock`, `HOME=${root}`, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
