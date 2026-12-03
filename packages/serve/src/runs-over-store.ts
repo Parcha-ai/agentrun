@@ -495,6 +495,9 @@ export interface StartDeps {
    *  name) read as one the host holds. `held`: the run holds its computer (hold: true), so a refusal for its model alone
    *  is returned for its launch instead of thrown (computer-held.ts). */
   runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; agent?: string }): Promise<HeldRefusal | undefined>;
+  /** Why an agentic revision's run cannot start with `modelUsd` for its model requests: its harness sends each with room
+   *  for an output it cannot pay for (cap-short.ts shareShortOf); undefined when it can, or when that cannot be said. */
+  shareShort?(revision: Revision, modelUsd: number): Promise<string | undefined>;
   /** The revision a run starts on, its MCP tools pinned: one that grants an MCP tool and was saved with no pin (before
    *  pins were made at save, or an inline agent's version stored then) is pinned once, at its first run (server.ts
    *  pinFirst), from the servers its agent's (`agent`) workspace reaches; any other as it is. */
@@ -1027,6 +1030,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Checked as pinned: an earlier revision with no pin is pinned now, once (StartDeps.pinFirst); one that could not be, as
   // its server could not be listed, is refused with the rest (runnable). A held run kept from running by its model alone
   // is not refused: those words ride its hold, for its start to answer (computer-held.ts).
+  // A run whose model budget (its cap, less its time budget, which no model request spends) cannot pay for one of its
+  // harness's requests at the least output it is sent with: refused at its start, never at its first step.
+  const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap - (limits?.timeUsd ?? 0)) : undefined;
+  if (short !== undefined) throw invalid([{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short }]);
   const modelRefused = await deps.runnable(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, agent: entry.agent.id });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input

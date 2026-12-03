@@ -184,6 +184,16 @@ export interface RaiseData {
   readonly capUsd: number;
   readonly takes: readonly number[];
   readonly allowances?: readonly { readonly provider: string; readonly usd: number }[];
+  /** The raise's time budget (its limits' time_usd), when it carried limits: no model request spends it. */
+  readonly timeUsd?: number;
+}
+
+/** The time budget a run goes on under from its journal: its newest raise's (a KINDS.raise entry above 0 that carried
+ *  limits), else none (its launch's, from its spec). Read beside allowancesNowOf, from the same raise. */
+export function timeNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {
+  const raised = entries.findLast((entry) => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0);
+  const given = (raised?.data as RaiseData | undefined)?.timeUsd;
+  return typeof given === "number" && Number.isFinite(given) && given >= 0 ? given : undefined;
 }
 
 /** The allowances a run goes on under from its journal: its newest raise's (allowancesOf a KINDS.raise entry above 0),

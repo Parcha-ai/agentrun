@@ -180,10 +180,15 @@ export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly Rais
  *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf).
  *  With them, `servedBy`: on a run with allowances, a model request is booked to the provider of the deployment its
  *  gateway's answer named (model-charger.ts servedProviderOfHost), though it was held against its model's primary. */
-export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined } => {
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; timeBudgetUsd?: () => number } => {
   const allowances = launch.limits?.allowances;
-  return { servedBy: servedProviderOfHost, ...(allowances?.length ? { allowances: () => allowances } : {}) };
+  const timeUsd = launch.limits?.timeUsd;
+  return { servedBy: servedProviderOfHost, ...(allowances?.length ? { allowances: () => allowances } : {}), ...(timeUsd ? { timeBudgetUsd: () => timeUsd } : {}) };
 };
+
+/** The time budget a raise row's body carries (its `limits`' time_usd), when it carries limits: what a raise entry keeps
+ *  (RaiseData.timeUsd), so a model request's output share is sized without it from then on. */
+export const raisedTimeOf = (body: unknown): number | undefined => runLimitsOf((body as { limits?: unknown } | null)?.limits)?.timeUsd;
 
 /** The allowances a raise row's body carries (its `limits`, limitsBody), when it names any: what a raise entry keeps
  *  (RaiseData.allowances), so the run's cap draws them at their new figures. */

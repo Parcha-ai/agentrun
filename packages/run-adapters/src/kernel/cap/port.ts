@@ -5,9 +5,10 @@
 // records) until the cutover binds CapMarks to those records and createCap's own ledger goes.
 import type { BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
-import { inputBound, pricingOf } from "./price.js";
-import { capRule, isFigure } from "./rule.js";
+import { inputBound, mostOutput, pricingOf } from "./price.js";
+import { capRule, isFigure, priced } from "./rule.js";
 import { raiseFigure, roomLeftUsd, SPEND_CAP_REACHED, unmeasured } from "./words.js";
+import type { OutputShare } from "../../types.js";
 import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 
 /** The cap's refusal as the runner takes it: its words, its code, and what the run's end is decided from (parkOf): for
@@ -33,6 +34,10 @@ export interface BeforeRequestOptions {
   /** The run's allowances now (a raise's, else its launch's), read before every request: what only one provider's charges
    *  draw, each first, then the pool (the cap less all of them). None or empty: the cap alone, as ever (roomOf). */
   allowances?(): readonly Allowance[] | undefined;
+  /** The part of the cap no model request may spend: the run's budget for computer and browser time (its limits'
+   *  `time_usd`), which its model key does not hold. A request's output share (OutputShare) is sized without it, so it
+   *  never asks for more than the key can hold. Undefined: none. */
+  timeBudgetUsd?(): number | undefined;
   /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
    *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
    *  allowance. It is booked as ever, under its provider. Undefined: none. */
@@ -143,9 +148,17 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         throw error;
       }
     }
+    // A request of a harness that sends a turn's requests together (request.outputShare) asks for its share of what the
+    // run has left, as the rule then judges it: what a gateway holds for each, the output it asks priced in full, fits
+    // beside the others.
+    // What it sizes from is what the run has not spent (its requests in flight are its share's other parts), less what only
+    // computer and browser time may spend (timeBudgetUsd), which no model key holds.
+    const timeUsd = options.timeBudgetUsd?.();
+    const unspent = (room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0)) - (isFigure(timeUsd) ? timeUsd : 0);
+    const share = request.outputShare && spentUsd !== null ? sharedOutput(asked, request.outputShare, unspent) : undefined;
     const judge = (input: number | undefined) => {
       try {
-        const sized: ModelCapRequest = { ...asked, inputTokens: input };
+        const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input };
         const keepUsd = options.keepBackUsd?.(request, sized);
         const judged = capRule.judge(sized, { capUsd, spentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }), ...within });
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
@@ -171,6 +184,27 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     }
     return judge(request.inputTokensMax);
   };
+}
+
+/** What `asked` asks under its harness's output share (OutputShare): `inFlight` of its turn's requests may be out at once,
+ *  so it asks for the most output whose worst case is its share of `leftUsd` (what the run has not spent), never less than
+ *  `least` and never more than `most` (or what it asked). A gateway that holds each request's output asked, priced in
+ *  full, against the run's key then has room for all of them: 65,535 tokens of a model at $16.50 a million is a $1.08
+ *  hold, so a $1 run would send none of two. Below `least` it asks `least`, which the rule judges as ever (sent if the
+ *  run's room holds it, else refused in the cap's words, never at the gateway). `most` stands for the model's ceiling
+ *  where the host's is lower (a gateway model the host knows no ceiling of, which it lists at a placeholder): the
+ *  harness's own most for its models. Undefined: nothing to size (no price, no measure), judged as asked. */
+export function sharedOutput(asked: ModelCapRequest, share: OutputShare, leftUsd: number): Pick<ModelCapRequest, "model" | "outputAsked" | "outputTokensLeast"> | undefined {
+  const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+  if (!whole(share.inFlight) || !whole(share.least) || !whole(share.most) || share.least > share.most || !Number.isFinite(leftUsd)) return undefined;
+  const ceiling = asked.model.outputCeiling;
+  const model = ceiling !== null && ceiling < share.most ? { ...asked.model, outputCeiling: share.most } : asked.model;
+  const own = { ...asked, model, outputAsked: Math.min(asked.outputAsked ?? share.most, share.most) };
+  const p = priced(own);
+  if (!p || p.asked === undefined) return undefined;
+  const least = Math.min(Math.max(share.least, p.least), p.asked);
+  const fits = mostOutput(p.cost, 0, p.asked, Math.max(0, leftUsd) / share.inFlight) ?? 0;
+  return { model, outputAsked: Math.max(least, Math.min(fits, p.asked)), outputTokensLeast: least };
 }
 
 /** A request in flight with no figure held for it: its input uncached and its output limit at its model's price; no price,
