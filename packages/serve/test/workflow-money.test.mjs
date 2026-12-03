@@ -72,7 +72,9 @@ function gpt6Provider(fetch) {
     policy: anthropicPolicy({ model, tools: [] }),
     price: (_m, u) => bookOf(u.input ?? 0, u.output ?? 0),
     capModel: { id: model, api: "anthropic-messages", price: GPT6.cost, outputCeiling: GPT6.maxTokens },
-    // Its catalog window, as a real route carries it: an input past the tier is past the 200k a model with none takes.
+    // A window past the tier, stated here: this is a test of the tier's price, so its request must be sent. No route gives
+    // gpt-6.1-sol one today (the translated route states no window, so pi takes 200k and refuses an input past it; the
+    // gateway clamps at the tier), so the tier's price is reached only by a route that states a window past it.
     like: { contextWindow: GPT6.contextWindow },
     fetch,
   });
