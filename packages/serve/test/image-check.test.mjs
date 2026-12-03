@@ -116,7 +116,7 @@ test("the Dockerfile removes the CLIs from the dependencies the image takes, and
   assert.doesNotMatch(final, /^COPY --from=(?!runtime-deps )\S+ [^\n]*node_modules/m, "and no other stage's");
   const copies = [...final.matchAll(/^COPY [^\n]* \/opt\/agentrun\S*$/gm)].map((copy) => copy.index);
   const run = final.indexOf("RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun");
-  assert.equal(copies.length, 2, "the final stage puts two things under /opt/agentrun: the runtime's node_modules and the layout's packages");
+  assert.equal(copies.length, 3, "the final stage puts three things under /opt/agentrun: the runtime's node_modules, the layout's packages and the one repository script they import");
   assert.ok(run > Math.max(...copies), "the final stage runs the image check after everything under /opt/agentrun is in");
   assert.ok(run < final.indexOf("USER node"), "the check runs before the image drops to the node user");
 });

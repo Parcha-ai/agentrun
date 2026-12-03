@@ -231,9 +231,12 @@ RUN node /tmp/lay/packages/serve/docker/lay-packages.mjs /tmp/packed /src \
  && rm -rf /tmp/packed /tmp/lay
 COPY packages/serve/docker packages/serve/docker
 COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/
+# dial-conformance.mjs asks scripts/is-main.mjs whether it is the command: the one file of the repository's scripts/ the
+# image keeps.
+COPY scripts/is-main.mjs scripts/
 COPY --from=computerd /src/packages/computer/dist/computerd-fixture-linux-amd64 packages/computer/dist/
 COPY --from=phoned /src/packages/computer/dist/phoned.jar packages/computer/dist/
-RUN find /src/packages ! -type l \( ! -perm -444 -o -perm /022 -o \( \( -type d -o -perm /111 \) ! -perm -111 \) \) -exec chmod a+rX,go-w {} +
+RUN find /src/packages /src/scripts ! -type l \( ! -perm -444 -o -perm /022 -o \( \( -type d -o -perm /111 \) ! -perm -111 \) \) -exec chmod a+rX,go-w {} +
 
 # adb (Android platform-tools), which the phone provider drives its phone with from this machine: r35.0.2, its zip
 # pinned by sha256. Google builds platform-tools for x86-64 Linux alone, so the arm64 image carries no adb, and the
@@ -373,8 +376,10 @@ RUN chown root:node /usr/local/bin/agentrun-runas && chmod 0750 /usr/local/bin/a
 # The workspace's dependencies (the runtime-deps stage), the tree's node_modules, by far the image's largest layer: it is
 # laid before the build's tree, so a source edit keeps it. One COPY, so the files pnpm linked to one inode stay one.
 COPY --from=runtime-deps --chown=root:root /src/node_modules /opt/agentrun/node_modules
-# The packages, each laid from the archive the release packs (the layout stage), then the baked harnesses.
+# The packages, each laid from the archive the release packs (the layout stage), the one script they import from the
+# repository's scripts/, then the baked harnesses.
 COPY --from=layout --chown=root:root /src/packages /opt/agentrun/packages
+COPY --from=layout --chown=root:root /src/scripts /opt/agentrun/scripts
 COPY --from=build --chown=root:root /opt/harnesses /opt/harnesses
 # The build fails if any of it is left anywhere in the tree, a nested copy included, or if the Codex CLI the tree holds
 # is not the build its adapter is pinned to.

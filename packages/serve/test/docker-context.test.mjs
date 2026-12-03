@@ -333,12 +333,13 @@ test("the image's packages are laid from the archives the release packs: packed 
     "scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/",
     "packages/serve/docker packages/serve/docker",
     "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/",
+    "scripts/is-main.mjs scripts/",
   ], "of the checkout, the layout's tools and the image's own additions alone");
   assert.deepEqual([...layout.matchAll(/^COPY --from=(computerd|phoned) (\S+)/gm)].map(([, stage, path]) => `${stage} ${path}`), [
     "computerd /src/packages/computer/dist/computerd-fixture-linux-amd64",
     "phoned /src/packages/computer/dist/phoned.jar",
   ], "and the two computer files no package ships");
-  assert.match(runs(layout).at(-1), /^RUN find \/src\/packages ! -type l .* -exec chmod a\+rX,go-w \{\} \+$/, "every file readable by all and writable by root alone");
+  assert.match(runs(layout).at(-1), /^RUN find \/src\/packages \/src\/scripts ! -type l .* -exec chmod a\+rX,go-w \{\} \+$/, "every file readable by all and writable by root alone");
   // A workspace package the release does not pack leaves the image, and so does its link in node_modules.
   const unpacked = [];
   for (const directory of await readdir(join(ROOT, "packages"))) {
@@ -366,8 +367,45 @@ test("the runtime lays what changes least first: the tools, then the dependencie
   const copies = [...runtime.matchAll(/^COPY --from=(layout|build|computerd|phoned) (.*)$/gm)].map(([, stage, args]) => `${stage} ${args}`);
   assert.deepEqual(copies, [
     "layout --chown=root:root /src/packages /opt/agentrun/packages",
+    "layout --chown=root:root /src/scripts /opt/agentrun/scripts",
     "build --chown=root:root /opt/harnesses /opt/harnesses",
-  ], "the laid packages, then the baked harnesses");
+  ], "the laid packages, the one repository script they import, then the baked harnesses");
   assert.ok(at("\nCOPY --from=layout ") > deps, "after the dependencies, by far the image's largest layer");
   assert.equal(contextCopies(runtime).length, 0, "and nothing straight from the checkout");
+});
+
+test("every file the image adds beside the archives finds each file it imports by a relative path in the image", async () => {
+  const dockerfile = await readFile(DOCKERFILE, "utf8");
+  const layout = stageOf(dockerfile, "layout");
+  const { PACKED_DIRECTORIES } = await import(pathToFileURL(join(ROOT, "scripts/pack-packages.mjs")).href);
+  // What the layout adds from the context after the packages are laid (its own tools under /tmp/lay leave with the archives).
+  const added = contextCopies(layout).filter((args) => !args.endsWith(" /tmp/lay/") && !args.includes("/tmp/lay/")).flatMap((args) => {
+    const parts = args.split(" ");
+    const [dest, sources] = [parts.at(-1), parts.slice(0, -1)];
+    return sources.map((source) => ({ source, dest }));
+  });
+  const inImage = async (path) => {
+    for (const { source, dest } of added) {
+      if (path === source || (dest === source && path.startsWith(`${source}/`))) return true;
+      if (dest.endsWith("/") && path === `${dest}${source.split("/").at(-1)}`) return true;
+    }
+    // A file of a laid package: its archive holds what its package.json's `files` names (npm packs each entry whole).
+    const [top, directory, ...rest] = path.split("/");
+    if (top !== "packages" || !PACKED_DIRECTORIES.includes(directory)) return false;
+    const { files = [] } = JSON.parse(await readFile(join(ROOT, "packages", directory, "package.json"), "utf8"));
+    const under = rest.join("/");
+    return files.some((entry) => under === entry || under.startsWith(`${entry}/`));
+  };
+  const scripts = [];
+  for (const { source } of added) {
+    if (source.endsWith(".mjs")) scripts.push(source);
+    else if (source === "packages/serve/docker") for (const file of await readdir(join(ROOT, source))) if (file.endsWith(".mjs")) scripts.push(`${source}/${file}`);
+  }
+  assert.ok(scripts.includes("packages/serve/scripts/dial-conformance.mjs") && scripts.includes("packages/serve/scripts/bake-harnesses.mjs"));
+  for (const script of scripts) {
+    for (const file of await withImports(script)) {
+      if (file === script) continue;
+      assert.ok(await inImage(file), `${script} imports ${file}, which the image does not hold`);
+    }
+  }
 });
