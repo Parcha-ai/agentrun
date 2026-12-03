@@ -382,6 +382,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
     // removed.
     const runEnded = projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key }) : undefined);
+    const gates = runnerGates(store, options.dataDir, env, kind);
     runner = startRunner({
       store,
       createLoop,
@@ -398,7 +399,8 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       // so a claim never takes it to its OOM kill; the runs queued wait. A runner on a disk of its own claims nothing while
       // the server keeps runs' folders on the server's disk (Mode 1), and says why on its presence row (disk-free.ts):
       // those runs wait for a runner on the server's disk.
-      ...runnerGates(store, options.dataDir, env, kind),
+      claimPause: gates.claimPause,
+      claimGate: gates.claimGate,
       onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
     });
   } catch (error) {
