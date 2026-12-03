@@ -558,7 +558,8 @@ test("a booting bake's entrypoint, run by sh through ready's real init: the daem
 		const envFile = join(root, "init.env");
 		const until = Date.now() + 5_000;
 		while (!existsSync(envFile) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
-		const env = readFileSync(envFile, "utf8").trim().split("\n").sort();
+		// PWD and OLDPWD are the shell's own, set by init's cd to its home: directories, not anything the entry read.
+		const env = readFileSync(envFile, "utf8").trim().split("\n").filter((line) => !/^(OLD)?PWD=/.test(line)).sort();
 		assert.deepEqual(env, [`AGENTRUN_COMPUTERD_SOCKET=${root}/computerd.sock`, `HOME=${root}`, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
