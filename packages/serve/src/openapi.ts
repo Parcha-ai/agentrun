@@ -219,6 +219,11 @@ const HEALTH = {
       },
     },
     runner_refused: { type: "string", description: "With `checks.runner`: why no runner here can take a run, in the runners' own words and their fix.", "x-agentrun-serve": "runners/1" },
+    read_ahead: {
+      type: "object", additionalProperties: false, required: ["missed", "failed"], "x-agentrun-serve": "serve/1",
+      description: "The read-aheads of a run's view that went wrong since the server started, counts alone (absent while it is warming). `missed`: a read the read-ahead did not make, so the view was built again inside one store transaction; any is a bug. `failed`: a read-ahead the store failed, tried once more, then answered as an error.",
+      properties: { missed: { type: "integer", minimum: 0 }, failed: { type: "integer", minimum: 0 } },
+    },
   },
 };
 /** GET /live's answer (liveness.ts Live; listen-first.ts while the server is warming). */

@@ -1,9 +1,9 @@
 // The server's gauge: a `server_gauge` line every SERVER_GAUGE_EVERY_MS with how long its event loop was held over the
 // interval (the delay's median, 99th percentile and longest past the monitor's own sampling interval, in whole ms, from
 // node's own monitor: 0 on an idle loop), its heap and resident
-// memory (MiB), the work under way (loop-doing.ts), and the reads of the store built again inside a snapshot over the
-// interval (read-ahead.ts readAheadFallbacks: read_ahead_missed, a read its list did not make; read_ahead_failed, a read
-// ahead that failed), each such build holding a transaction open while it renders. A loop held for seconds holds every request and every store
+// memory (MiB), the work under way (loop-doing.ts), and the read-aheads that went wrong over the interval (read-ahead.ts
+// readAheadFallbacks: read_ahead_missed, a read its list did not make, so the view was built again holding a transaction
+// open while it renders; read_ahead_failed, a read-ahead the store failed, tried once more). A loop held for seconds holds every request and every store
 // transaction open across it, which Postgres ends as idle; the gauge shows that pressure before a stall, and the stall's own
 // line (server.ts, server_loop_stall) names the work that held it.
 import { monitorEventLoopDelay } from "node:perf_hooks";
