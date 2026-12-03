@@ -630,9 +630,14 @@ test("create's background listing check stops when its computer is released or c
 		const provider = (fake) => new HostedProvider({ ...fake.host, list: async () => [] }, { daemonPath: ${JSON.stringify(DAEMON_PATH)}, timeouts, onNote });
 		const timers = () => process.getActiveResourcesInfo().filter((kind) => kind === "Timeout").length;
 		const spec = { image: "img", lifetimeMs: 600000, network: "open" };
-		const released = provider(fakeHost({ descriptor: ${JSON.stringify(NETWORK_DESCRIPTOR)} }));
+		const fake = fakeHost({ descriptor: ${JSON.stringify(NETWORK_DESCRIPTOR)} });
+		const released = provider(fake);
 		const one = await released.create(spec, { requestId: "released" });
 		if (!one.ok) throw new Error(one.error.message);
+		// The vendor ended it already, so release answers at its first read, with no wait of its own: well inside the
+		// check's pause, which only the stop ends then.
+		await fake.host.delete(one.value.id, { timeoutMs: 1000 });
+		await new Promise((done) => setImmediate(done));
 		const two = await released.release(one.value, "delete");
 		if (!two.ok) throw new Error(two.error.message);
 		const afterRelease = timers();
