@@ -1520,24 +1520,35 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // The claim's step marks (step-marks.ts), each said as its step ends, on the runner's log.
         const mark = stepMarks(claim.runId, log);
         let at = stepNow();
-        const runRow = await deps.store.runs.get(claim.runId);
-        if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
-        // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
-        const read = readLaunchBody((await deps.store.runs.launch(claim.runId)).body);
-        const launch = read && launchOnItsDisk(read);
-        if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
+        // The claim's first reads need nothing of each other, so they are made at once, each a round trip to the store: its
+        // run's row (its revision's read as soon as the row is in), its launch, the server's sealed secrets its redactor
+        // holds and the saved gateway. They are read in this order below, so a read that fails is said as before; none
+        // left behind by an earlier throw is an unhandled rejection.
+        const rowRead = deps.store.runs.get(claim.runId);
+        const launchRead = deps.store.runs.launch(claim.runId);
         // Every secret the server keeps sealed held by the runner's one redactor before the run's process starts, as a claim
         // run in the runner holds them (adapter-run-spec.ts, workflow-spec.ts): the process holds none of them, so the words
         // it tells this runner for the server to show (a key's refusal, its log lines) are cut here.
-        await holdStored(cut, deps.store, deps.sealKey, deps.data);
-        const revisionRow = await deps.store.agents.revision(runRow.revisionId);
+        const storedHeld = holdStored(cut, deps.store, deps.sealKey, deps.data);
+        const revisionRead = rowRead.then((row) => (row ? deps.store.agents.revision(row.revisionId) : undefined));
+        // The model gateway saved in the console, read from the store now and laid over this claim's environment, as a run
+        // in this process has it laid (harness-loops.ts): the run's process reads no store row of it and holds no seal key.
+        const gatewayRead = withSavedGatewayDeps(deps);
+        for (const pending of [launchRead, storedHeld, revisionRead, gatewayRead]) pending.catch(() => undefined);
+        const runRow = await rowRead;
+        if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
+        // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
+        const read = readLaunchBody((await launchRead).body);
+        const launch = read && launchOnItsDisk(read);
+        if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
+        await storedHeld;
+        const revisionRow = await revisionRead;
         if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
+        // The gateway's read, begun with the others: its mark is its wait past them.
         at = stepNow();
-        // The model gateway saved in the console, read from the store now and laid over this claim's environment, as a run
-        // in this process has it laid (harness-loops.ts): the run's process reads no store row of it and holds no seal key.
-        const claimDeps = await withSavedGatewayDeps(deps);
+        const claimDeps = await gatewayRead;
         const claimEnv = claimDeps.env ?? {};
         mark("runner.gateway", at);
         // Refuse before taking a slot: even a slot's final reap normalizes modes in its run folders.
@@ -1557,13 +1568,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // Its keys are its capped plane's (harness-loops.ts underServerCeilings), as the run's own loop reads that plane: a
         // run kept on Parallel and claimed after the server set kernel or native is handed no Parallel key.
         at = stepNow();
-        const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
-        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
         // A run that holds a model key of its own (model_key, its launch's) spends that key alone: its process is handed
         // none of the server's model keys, as its spec drops them from its tools' (claim-secrets.ts withoutModelKeys). Read
-        // over the claim's environment, so a run on a --faux runner, or held, never has that key read for it.
+        // over the claim's environment, so a run on a --faux runner, or held, never has that key read for it. Read beside
+        // the ceilings and the claim's keys, which need nothing of it.
         // Copies: the runner's own reads (heldFor's `claimed`: what the run's learning must never keep) stay whole.
-        const keyed = (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId)) !== undefined;
+        const keyedRead = openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId);
+        keyedRead.catch(() => undefined);
+        const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
+        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
+        const keyed = (await keyedRead) !== undefined;
         // The monid key stays here too: the runner makes the run's monid calls for it (held.monidCall), so no code the run
         // runs can spend the server's monid account outside the run's grants and cap.
         const toProcess = withoutRunnerHeld(keyed ? withoutModelKeys({ ...claimed }) : claimed);
