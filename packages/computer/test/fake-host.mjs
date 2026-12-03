@@ -32,6 +32,10 @@ const STDIN_VERBS = new Set(["mount", "revoke"]);
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
 /** What boot says, after install's own words, when install failed: nothing else ran. */
 const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
+/** Where a child's init writes, and a built image's entrypoint (scripts.ts bakedStart) its words. */
+const INIT_LOG = "/run/agentrun-init.log";
+/** The last line a built image's entrypoint writes to init's log when it started nothing. */
+const BAKED_REFUSED = "agentrun-computer: the baked daemon was not started";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -185,6 +189,13 @@ const START = Date.now();
  *    fake.bakes[i].ran lists the commands run on the seed before its snapshot, and .open its processes still open then.
  *    idByName: the snapshot's id is its name's (`team/<name>:default`), as E2B answers it, so a bake of a name made
  *    before builds over it: the same id, now the new build's.
+ *  - build: with bake, the hook has build (MachineBake.build), Daytona's way: "ok" (the image, named the bake's name,
+ *    holds the daemon given and the entrypoint's script; a create of it with a MachineRequest.env runs that entrypoint
+ *    as root as the machine boots: the daemon read back and held to AGENTRUN_DAEMON_SHA256, the session buses closed,
+ *    then init started from AGENTRUN_INIT_ARGS, every word to init's log, BAKED_REFUSED last where it started nothing),
+ *    "fail" (it throws), or "hold" (it answers once fake.releaseBake() is called). Each build is in fake.builds.
+ *  - answersMachine: create answers the machine as the vendor's answer reads it ({ id, machine }), as Daytona's POST does.
+ *  - facts.uniqueNames: create throws a HostError exists for a name a machine not deleted carries, as Daytona's 409.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -228,11 +239,13 @@ export function fakeHost({
 	images = [],
 	listImages = false,
 	idByName = false,
+	build,
+	answersMachine = false,
 } = {}) {
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
+	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -799,6 +812,36 @@ export function fakeHost({
 			publicEgress: args.includes("--public-egress") ? flag("--public-egress") : "",
 		});
 	}
+	/**
+	 * A built image's entrypoint, run as the machine m boots from the create's env (scripts.ts bakedStart): with no
+	 * AGENTRUN_DAEMON_SHA256, nothing. Else the daemon read back ("sha256 <read>" to init's log; a tampered image's reads
+	 * another) and held to it, a synced folder made the computer user's, the session buses closed, then init started from
+	 * AGENTRUN_INIT_ARGS. A step that fails writes its words and BAKED_REFUSED, and nothing is started. Init's log is in
+	 * m.initLog (the log script) and at INIT_LOG (a download).
+	 */
+	function bakedEntry(m, env) {
+		const expected = env.AGENTRUN_DAEMON_SHA256;
+		if (!expected) return;
+		const read = m.daemon.tampered ? "1".repeat(64) : createHash("sha256").update(m.daemon.bytes).digest("hex");
+		let log = `sha256 ${read}\n`;
+		const wrote = () => m.files.set(INIT_LOG, Buffer.from((m.initLog = log)));
+		const refuse = (words) => {
+			log += `${words}\n${BAKED_REFUSED}\n`;
+			wrote();
+		};
+		if (read !== expected) return refuse(`the daemon at ${DAEMON} reads sha256 ${read}, not ${expected}, so it is not started`);
+		const args = (env.AGENTRUN_INIT_ARGS ?? "").split(" ");
+		const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : "");
+		if (env.AGENTRUN_WORKSPACE) m.box.workspace ??= { path: env.AGENTRUN_WORKSPACE, type: "dir", owner: flag("--user"), mode: 0o700 };
+		for (const path of sockets.filter((one) => one.startsWith("/tmp/dbus-")).sort()) log += `${path === socketsFail ? "failed" : "closed"} ${path}\n`;
+		if (socketsFail !== undefined && sockets.includes(socketsFail)) return refuse(START_REFUSED);
+		wrote();
+		startInit(m, { deadline: flag("--deadline"), user: flag("--user"), max: flag("--max-deadline"), network: flag("--network"), windowManager: args.includes("--window-manager"), publicEgress: flag("--public-egress") });
+		if (m.initLog !== log) {
+			log = `${log}${m.initLog}`;
+			wrote();
+		}
+	}
 	const chunks = (proc) => (proc.chunks.length === 0 ? undefined : Buffer.concat(proc.chunks).toString("utf8"));
 
 	const host = {
@@ -824,6 +867,11 @@ export function fakeHost({
 			fake.calls.push(["create", req]);
 			await onStep("create", undefined);
 			if (create === "fail") throw new Refused("400: no such image");
+			// A vendor whose names are unique (facts.uniqueNames) refuses one a machine already carries, making nothing.
+			const named = req.labels["agentrun.computer.name"];
+			if (host.facts.uniqueNames && named !== undefined && [...machines.values()].some((one) => !one.deleted && one.labels["agentrun.computer.name"] === named)) {
+				throw new HostError("exists", `409: a machine named ${req.name} exists`);
+			}
 			const make = () => {
 				const m = add({ labels: req.labels, network: req.egress ? "open" : "none", image: req.image, lifetimeMs: req.lifetimeMs, state: starting > 0 ? "starting" : "running", startingReads: starting });
 				m.hidden = unlisted;
@@ -847,6 +895,8 @@ export function fakeHost({
 					m.daemon = { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
 					delete m.daemon.marker;
 					m.bakedFrom = req.image;
+					// A built image's entrypoint runs as the machine boots, before create answers.
+					if (baked.built) bakedEntry(m, req.env ?? {});
 				}
 				if (req.command && scriptOfWords(req.command)?.kind === "entrypoint") {
 					// The entrypoint's words: the daemon, the wait, the home, the display, the nonce, then --gate <path> or not,
@@ -876,7 +926,8 @@ export function fakeHost({
 				await wait.promise;
 			}
 			void ctx;
-			return { id: make().id };
+			const m = make();
+			return answersMachine ? { id: m.id, machine: view(m) } : { id: m.id };
 		},
 		async get(id, ctx) {
 			const m = machines.get(id);
@@ -1013,6 +1064,22 @@ export function fakeHost({
 							fake.images.set(image, { daemon: { ...m.daemon }, rootOnly: m.rootOnly, from: id, name });
 							return { image, ...(expiresIn === undefined ? {} : { expiresAt: new Date(Date.now() + expiresIn) }) };
 						},
+						...(build === undefined
+							? {}
+							: {
+									async build(req, ctx) {
+										await step("build", ctx);
+										fake.builds.push({ name: req.name, image: req.image, sha256: req.sha256, daemon: Buffer.from(req.daemon), entrypoint: { ...req.entrypoint }, timeoutMs: ctx.timeoutMs });
+										if (build === "hold") {
+											const wait = deferred();
+											heldBakes.push(wait);
+											await wait.promise;
+										}
+										if (build === "fail") throw new Error("500: the build failed");
+										fake.images.set(req.name, { daemon: { path: DAEMON, bytes: Buffer.from(req.daemon) }, name: req.name, built: true, script: req.entrypoint.script, from: req.image });
+										return { image: req.name };
+									},
+								}),
 						async forget(image, ctx) {
 							await step("forget", ctx);
 							fake.forgotten.push(image);

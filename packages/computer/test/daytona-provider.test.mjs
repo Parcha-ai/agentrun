@@ -1437,11 +1437,13 @@ test("Daytona's descriptor declares the connect setting, with no default of its 
 	assert.deepEqual(DAYTONA.settings, [{ name: "daytonaConnect", option: "connect" }]);
 });
 
-test("a Daytona computer never bakes (no bake hook, on exec or dial): every create installs the daemon as before, from the spec's image, with no seed and no request to Daytona's snapshots", async () => {
+test("a Daytona computer bakes on exec alone, by a build (test/daytona-baked-start.test.mjs), never a machine's snapshot; with bake false, every create installs the daemon as before, from the spec's image, with no seed and no request to Daytona's snapshots", async () => {
 	const fetched = [];
-	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async (url) => (fetched.push(String(url)), assert.fail("no request to Daytona")), timeouts: { ...TIMEOUTS, listedStableMs: 0 } });
-	assert.equal(provider.host.bake, undefined, "exec: no bake hook");
-	assert.equal(new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS, connect: "dial", dial: dialOf() }).host.bake, undefined, "dial: none either");
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async (url) => (fetched.push(String(url)), assert.fail("no request to Daytona")), timeouts: { ...TIMEOUTS, listedStableMs: 0 }, bake: false });
+	const exec = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS });
+	assert.equal(typeof exec.host.bake?.build, "function", "exec: a bake hook that builds");
+	assert.equal(exec.host.bake.snapshot, undefined, "and never snapshots a machine");
+	assert.equal(new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS, connect: "dial", dial: dialOf() }).host.bake, undefined, "dial: none");
 	const { fake } = fakeHostFor(provider);
 	for (const requestId of ["r-no-bake-1", "r-no-bake-2"]) {
 		const made = await provider.create(SPEC, { requestId });
