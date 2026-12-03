@@ -495,11 +495,19 @@ test("create's background listing check needs two consecutive polls that show th
 
 test("create's background listing check holds a stability window: the polls that show the machine span at least listedStableMs", async () => {
 	const { provider, fake } = setup({ timeouts: { ...TIMEOUTS, listedStableMs: 60 } });
+	// Each listing's answer, timed: the check's first poll answers after create does, and its last 60 ms or more after that.
+	const listing = fake.host.list;
+	let answeredAt = 0;
+	fake.host.list = async (labels, ctx) => {
+		const listed = await listing(labels, ctx);
+		answeredAt = Date.now();
+		return listed;
+	};
 	made(await create(provider));
-	await listingQuiet(fake, 100);
-	const lists = fake.calls.filter(([name]) => name === "list").length;
-	// The name's listing, the convergence read before and after, and polls 5 ms apart until 60 ms passed: well over two.
-	assert.ok(lists >= 6, `the check polled on until the window passed (${lists} listings)`);
+	const createdAt = Date.now();
+	await listingQuiet(fake, 200);
+	// Timed by the clock, never by a count of polls: on a loaded machine two polls 5 ms apart may land 60 ms apart.
+	assert.ok(answeredAt - createdAt >= 55,`the check polled on until the window passed (its last listing ${answeredAt - createdAt} ms after create answered)`);
 	assert.throws(() => setup({ timeouts: { ...TIMEOUTS, listedStableMs: -1 } }), /timeouts\.listedStableMs must be a whole number of ms 0 or more/);
 });
 
