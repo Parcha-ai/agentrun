@@ -183,3 +183,23 @@ test("a second close before the first message waits, as the first does, for the 
   assert.equal(processAlive(ready.pid), false, 'the app-server is gone when the second close returns');
   await first;
 });
+
+test('an app-server started at open that ended before the first message is not used: the first turn runs on a fresh start', async (t) => {
+  const { codex, received } = adapter();
+  const store = memorySessionStore();
+  const session = await codex.open(spec(), await io(store, 'step:early'));
+  t.after(() => session.close());
+  const ready = await until(() => initialized(received()), 'the app-server is initialized at open');
+  process.kill(ready.pid, 'SIGKILL');
+  await until(() => !processAlive(ready.pid), 'the early app-server is gone', 5_000);
+  // Its end reaches the session (its pipes close) before the message is sent.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await session.send('the message');
+  const ended = await session.turnEnd();
+  assert.equal(ended.status, 'completed', JSON.stringify(ended));
+  const frames = received();
+  const pids = [...new Set(frames.filter((f) => f.frame.method === 'initialize').map((f) => f.pid))];
+  assert.equal(pids.length, 2, `a fresh start after the early one ended: ${methods(frames).join(' ')}`);
+  const turn = frames.find((f) => f.frame.method === 'turn/start');
+  assert.ok(turn && turn.pid !== ready.pid, 'the turn ran on the fresh process');
+});
