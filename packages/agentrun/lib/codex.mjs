@@ -8,11 +8,13 @@
 // socket, and for each connection of the TUI's re-sends its handshake to the server with the token (the TUI never sees
 // it), then pipes the bytes both ways. The session outlives the TUI: a closed laptop or an exit leaves it running (a turn
 // it was in goes on), it parks once nothing has used it for a while, and `agentrun codex --run RUN_ID` attaches again
-// (waking it) where it was left. `agentrun runs stop RUN_ID` ends it.
+// (waking it). `agentrun runs stop RUN_ID` ends it.
 //
 // The agent is the project: run in a checkout whose origin is on GitHub, it runs the agent bound to that repo (its
 // `repo`, owner/name), and makes one when there is none. The server answers a pane start of an agent with a live pane
-// with that pane (`existing: true`), so `agentrun codex` in the same checkout attaches to the same session again.
+// with that pane (`existing: true`), so `agentrun codex` in the same checkout joins the same session. As `codex` on this
+// machine, each TUI opens a new conversation of its own, several at once, in the agent's one workspace and sandbox;
+// `agentrun codex resume` opens an earlier one.
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as tcp } from "node:net";
@@ -241,12 +243,11 @@ function probe(base, path, token) {
 
 /** The TUI's arguments: `args`, with the box's folder (/workspace) for the working folder each thread starts in, unless
  *  they name one (the TUI would send this machine's). No sandbox or approval flag is added: the session's own config has
- *  them (the box is the sandbox), and Codex refuses a thread's resume that carries one. `again`: an attach to a pane
- *  already started, which with no arguments of its own opens the session's latest conversation where it was left
- *  (`resume --last`, which starts a new one when the session has none), as `codex resume` does on this machine. */
-export function tuiArgs(args, again = false) {
+ *  them (the box is the sandbox), and Codex refuses a thread's resume that carries one. As `codex` on this machine: with
+ *  no arguments a new conversation, beside any other open in the session; `resume` opens an earlier one. */
+export function tuiArgs(args) {
   const has = (...flags) => args.some((arg) => flags.some((flag) => arg === flag || arg.startsWith(`${flag}=`)));
-  return [...(has("-C", "--cd") ? [] : ["-C", "/workspace"]), ...(again && !args.length ? ["resume", "--last"] : args)];
+  return [...(has("-C", "--cd") ? [] : ["-C", "/workspace"]), ...args];
 }
 
 /** A unix socket the TUI dials, each connection re-sent to the server's `path` with the token. */
@@ -291,12 +292,12 @@ export const CODEX = {
   route: "POST /agents/{agent_id}/runs (pane), GET /runs/{run_id}/attach/codex",
   help: [
     ["--agent AGENT_ID", "the agent whose pane to start, or to attach to when one is live (its computer a sandbox, its model a Responses one) (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_CODEX_AGENT, else the agent codex)"],
-    ["--run RUN_ID", "attach to a pane already started, waking it if it parked, at its latest conversation"],
+    ["--run RUN_ID", "attach to a pane already started, waking it if it parked"],
     ["--task TEXT", "the run's input, as its record names it (default: \"Codex session\")"],
     ["--max-cost-usd USD", "the run's cap"],
     ["--effort LEVEL", "low, medium or high (default: model_reasoning_effort in your Codex config, else the agent's)"],
     ["--codex PATH", `the Codex CLI to run (default: CODEX_BIN, else codex on PATH when it is the session's version, ${CODEX_VERSION}, else that version's npm package, fetched once into ~/.cache/agentrun/codex/ and checked against its pinned integrity)`],
-    ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given)"],
+    ["-- ARGS", "passed to codex after --remote (default -C /workspace unless given). None: a new conversation, beside any other open in the session; `resume` picks an earlier one, `-- resume --last` opens the latest"],
   ],
   options: { agent: { type: "string" }, run: { type: "string" }, task: { type: "string" }, "max-cost-usd": { type: "string" }, effort: { type: "string" }, codex: { type: "string" } },
   restArgs: true,
@@ -328,9 +329,9 @@ export const CODEX = {
       if (made.refused) throw cli.fail(1, `The run was not started: ${made.refused.code}: ${made.refused.message}`);
       runId = made.answer?.run_id;
       if (typeof runId !== "string" || !ID.test(runId)) throw cli.fail(1, "The server started a run and named no run id.");
-      // The agent's pane already live (one pane per agent): attached again, at its latest conversation, as --run does.
+      // The agent's pane already live (one pane per agent): this TUI joins its session, as --run does.
       again = made.answer?.existing === true;
-      io.stderr.write(again ? `agentrun codex: reattaching to run ${runId}, the agent's live pane\n` : `agentrun codex: run ${runId}\n`);
+      io.stderr.write(again ? `agentrun codex: joining run ${runId}, the agent's live session (\`agentrun codex resume\` opens an earlier conversation)\n` : `agentrun codex: run ${runId}\n`);
     }
     const base = new URL(target.base);
     const path = `${base.pathname.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/attach/codex`;
@@ -377,7 +378,7 @@ export const CODEX = {
     // of this machine's.
     const work = join(dir, "workspace");
     mkdirSync(work, { mode: 0o700 });
-    const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(args, again)], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
+    const codex = spawn(program, ["--remote", `unix://${sock}`, ...tuiArgs(args)], { stdio: "inherit", cwd: work, env: { ...childEnv, CODEX_HOME: env.AGENTRUN_CODEX_HOME ?? home } });
     const ignore = () => {};
     process.on("SIGINT", ignore);
     // The run's end (a stop, a cancel, its cap) ends the session: the TUI is closed, said why.
