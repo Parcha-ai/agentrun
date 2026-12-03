@@ -576,6 +576,11 @@ export function keptVendor(plane: Plane): Plane {
  *  it is saved on. */
 export const browserKeyRow = (picked: string | undefined, resolution: string | undefined): string => (isVendor(resolution) ? resolution : isVendor(picked) ? picked : DEFAULT_BROWSER_VENDOR);
 
+/** The key row (tool-keys.ts) of web_search's or web_fetch's provider on `resolution` with `picked` the provider in
+ *  force: Parallel's where Parallel is resolved, or picked and missing its key; else Firecrawl's, the key `auto` asks
+ *  for first. So a missing key is linked to the row that fixes it, never to another provider's. */
+export const webKeyRow = (picked: string | undefined, resolution: string | undefined): string => (resolution === "parallel" || resolution === NO_PARALLEL_KEY || picked === "parallel" ? "parallel" : "firecrawl");
+
 /** The Plane a run's process is handed at a launch, under the server's `settings` now: its kept Plane (as keptVendor
  *  reads it) checked again (recheckPlane) against the one it would get today; with none kept, today's, its browser kept
  *  (keptFromBefore). At a launch after its first (a relaunch, a follow-up's, one after a restart) a capability set

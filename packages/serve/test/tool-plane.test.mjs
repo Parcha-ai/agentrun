@@ -448,7 +448,7 @@ test("a kept plane at a later launch: as it was, but Parallel with its key gone 
 
 test("a kept plane on Firecrawl's key at a later launch: as it was with the key, unavailable without it (a blank key is none), never keyless Firecrawl or Parallel", () => {
   const plane = { web_search: "firecrawl", web_fetch: "firecrawl" };
-  assert.deepEqual(recheckPlane(plane, { FIRECRAWL_API_KEY: "fc-not-a-secret" }), plane);
+  assert.deepEqual(recheckPlane(plane, { FIRECRAWL_API_KEY: "not-a-secret" }), plane);
   const gone = { web_search: "unavailable: firecrawl picked, no FIRECRAWL_API_KEY", web_fetch: "unavailable: firecrawl picked, no FIRECRAWL_API_KEY" };
   assert.deepEqual(recheckPlane(plane, { PARALLEL_API_KEY: "not-a-secret" }), gone);
   assert.deepEqual(recheckPlane(plane, { FIRECRAWL_API_KEY: "  " }), gone);

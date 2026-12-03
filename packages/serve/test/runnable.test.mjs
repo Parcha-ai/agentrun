@@ -193,5 +193,5 @@ test("a web tool on a picked keyed provider with no key is a blocker that names 
   assert.deepEqual(await missing({}, "firecrawl"), [["web_search", ["FIRECRAWL_API_KEY"]], ["web_fetch", ["FIRECRAWL_API_KEY"]]]);
   assert.deepEqual(await missing({ PARALLEL_API_KEY: "not-a-secret" }, "firecrawl"), [["web_search", ["FIRECRAWL_API_KEY"]], ["web_fetch", ["FIRECRAWL_API_KEY"]]], "Parallel's key never stands in");
   assert.deepEqual(await missing({}, "parallel"), [["web_search", ["PARALLEL_API_KEY"]], ["web_fetch", ["PARALLEL_API_KEY"]]]);
-  assert.deepEqual(await missing({ FIRECRAWL_API_KEY: "fc-not-a-secret" }, "firecrawl"), [], "with its key, nothing blocks");
+  assert.deepEqual(await missing({ FIRECRAWL_API_KEY: "not-a-secret" }, "firecrawl"), [], "with its key, nothing blocks");
 });
