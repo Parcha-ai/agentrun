@@ -38,7 +38,7 @@ import { quotaCovers, quotaKeysOf, quotaNodeText } from "../tool-quotas.js";
 import { loadToolSettings, planeOf, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parallelExtractFee, parallelSearchFee, searchArgs } from "@parcha/agentrun-web";
-import { bookedIn, type PaidBooking } from "../paid-calls.js";
+import { bookedIn, unraisedOf, type PaidBooking } from "../paid-calls.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { money, pricingOf, requestPrice, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, layJevRunKey, withoutModelKeys } from "./claim-secrets.js";
@@ -206,6 +206,9 @@ interface Claimed {
   readonly hold: RunLaunch["hold"];
   /** The launch's tool quotas (run-launch.ts RunLaunch.toolQuotas): a node's call of a tool one covers is refused. */
   readonly toolQuotas?: RunLaunch["toolQuotas"];
+  /** The launch's raises (run-launch.ts RunLaunch.raises): "never", a node's paid tool call refused for room answers the
+   *  node and parks nothing. */
+  readonly raises?: RunLaunch["raises"];
 }
 
 /** The newest raise's cap on the run's root, else none: the effective cap after takeRaises wrote this claim's raise, read
@@ -424,7 +427,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     // echo a key the run holds.
     const nodeTools = new Map<string, NodeToolBinding>();
     for (const [name, binding] of nodeBindings) {
-      const booked = bookedNodeTools(binding, () => paidTools, parkAt);
+      const booked = bookedNodeTools(binding, () => paidTools, parkAt, claimed.raises);
       const tools = (booked.tools as ToolRegistration[]).map((tool) => answersCutInside(tool, redact));
       nodeTools.set(name, { tools, extensions: [defineExtension({ name: `node-tool-${name}`, tools: tools as unknown as ToolRegistration[] })] });
     }
@@ -479,12 +482,14 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           // a call node's tool failure the driver recorded as its effect's outcome is thrown past the driver
           // (failingEffects, main's `failing`), on the first run and on a resume that answers it from its receipt alike.
           // Once the engine has admitted it, each call's most cost is held on the run's one ledger (holdAtEffects): a hold
-          // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable.
+          // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable; on a
+          // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
           cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { paused: () => hooks.paused(), pause: () => hooks.pause(), park: parkAt }) : identityWorkflowCap()), {
             paid: () => paidTools,
             holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel),
             park: parkAt,
             flush: () => deps.store.flush(),
+            ...(claimed.raises ? { raises: claimed.raises } : {}),
           }), hooks, flight),
         };
         return workflowHost(hostDeps) as { extensions: readonly Extension[]; host: never };
@@ -773,11 +778,14 @@ function reservedBooking(held: Reservation): PaidBooking {
  *     hold it counts. Held, the effect runs with the hold as its reservation; what is not taken is given back at its end.
  *     A hold the cap refuses ends the effect completed with nothing sent: refused for room, as held (CAP_HELD); refused
  *     for good, as the call's failure in the cap's words (TOOL_FAILED). So does the net: a call whose answer cost more
- *     than its hold (an `llm` answer priced at its usage).
+ *     than its hold (an `llm` answer priced at its usage). On a run its host never raises (`raises` "never",
+ *     RunLaunch.raises), a paid tool's call (a Parallel search or extract) refused for room ends as the call's failure
+ *     instead, in words that name no raise (paid-calls.ts unraisedOf), and nothing parks; an `llm` call's hold, a model
+ *     request's, is held and parks as ever.
  *   - `effect`, outside the driver: an effect this process ended held parks the run (`park`, as a model request's refusal
  *     does) once that end is durable (`flush`), and waits on the node's signal. One an earlier claim ended held (its
  *     receipt, replayed) is the park that claim made: the call goes again, a new effect judged at this claim's cap. */
-export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => RunTools | undefined; readonly holdOf: (tool: string, input: Record<string, unknown>) => CallHold; readonly park: (refusal: CapRefusal) => void; readonly flush: () => Promise<void> }): WorkflowCap {
+export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => RunTools | undefined; readonly holdOf: (tool: string, input: Record<string, unknown>) => CallHold; readonly park: (refusal: CapRefusal) => void; readonly flush: () => Promise<void>; readonly raises?: RunLaunch["raises"] }): WorkflowCap {
   let seq = 0;
   /** Effects between the driver's admission and its end, and the held ends waiting for none (see `effect`). */
   let running = 0;
@@ -831,6 +839,9 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
           await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}) });
         } catch (error) {
           if (error instanceof CapRefused && !error.forGood) {
+            // A run no raise will come to: a paid tool's call fails in words that name none, and nothing parks.
+            const unraised = deps.raises === "never" && !hold.llm ? unraisedOf(error) : undefined;
+            if (unraised !== undefined) return failed(params.node.label, unraised);
             // Held, nothing sent: an outcome a continuation never answers a call from (`ok: false`, a returned failure).
             const outcome = { ok: false, [CAP_HELD]: error.message, held_at: Date.now() };
             heldHere.set(outcome, error);
@@ -1226,15 +1237,16 @@ export function gatedNodeCall(name: string, policy: CallPolicy, execute: GatedEx
 
 /** `binding`'s tools with each call's paid requests booked on the run's one ledger (Ledger.paid, the paid tool calls on
  *  the run's cap, as an agentic run's are), a refusal for room parking the run (Ledger.pause, as main's paidCall pauses):
- *  a node's tool call is the node's own turn, so the run parks and resumes it from its journal. */
-function bookedNodeTools(binding: ToolBinding, paid: () => RunTools | undefined, park: (refusal: CapRefusal) => void): NodeToolBinding {
+ *  a node's tool call is the node's own turn, so the run parks and resumes it from its journal. On a run no raise will
+ *  come to (`raises`, Ledger.raises), the refusal is the call's answer instead, and nothing parks. */
+function bookedNodeTools(binding: ToolBinding, paid: () => RunTools | undefined, park: (refusal: CapRefusal) => void, raises?: RunLaunch["raises"]): NodeToolBinding {
   return {
     extensions: binding.extensions,
     tools: binding.tools.map((tool) => ({
       ...tool,
       execute: (args: never, api: { callId: string }, context: never) => {
         const ledger = paid();
-        return bookedIn(ledger ? { call: api.callId, paid: ledger, pause: async (refusal) => park({ message: refusal.refuse, forGood: false, ...(refusal.figures ? { figures: refusal.figures } : {}) }) } : undefined, () => (tool.execute as (a: never, b: never, c: never) => Promise<unknown>)(args, api as never, context));
+        return bookedIn(ledger ? { call: api.callId, paid: ledger, pause: async (refusal) => park({ message: refusal.refuse, forGood: false, ...(refusal.figures ? { figures: refusal.figures } : {}) }), ...(raises ? { raises } : {}) } : undefined, () => (tool.execute as (a: never, b: never, c: never) => Promise<unknown>)(args, api as never, context));
       },
     })) as unknown as NodeToolBinding["tools"],
   };
@@ -1269,7 +1281,7 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const read = readLaunchBody(launchRow.body);
   // Tool quotas that can't be read (the whole launch then unread) fail the claim: read as none, a node would call its tools unheld.
   if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}) };
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
 }
 
 export { BACKGROUND_CONTEXT };
