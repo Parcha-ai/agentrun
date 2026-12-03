@@ -12,6 +12,7 @@ import { learningSettingIssue, learningSettingOf, type LearningLoop } from "./le
 // the run's own trigger with owner === (the source is a schedule, whose words its owner wrote when they set it up), else
 // that trigger's own with owner false, so a forged or lost origin never reads as the person's or the owner's.
 import { HOLD_MINUTES } from "./computer-held.js";
+import { ATTACH_CLIS, type AttachCli } from "./attach-clis.js";
 import type { InputIssue } from "./errors.js";
 import { type MessageOrigin, originOf } from "./timeline/index.js";
 import type { Plane } from "./tool-plane.js";
@@ -124,6 +125,10 @@ export interface RunLaunch {
    *  every call. Absent: none. Kept as `tool_quotas`; one kept that can't be read makes the whole launch unreadable, so
    *  its claim fails rather than run its tools unheld. */
   readonly toolQuotas?: readonly ToolQuota[];
+  /** EXPERIMENTAL (runner/pane-loop.ts): the run is a person's own session of this CLI, its agent loop on the runner and
+   *  its commands in a sandbox made when it first runs one. It runs until it is stopped, and parks while nothing uses it;
+   *  attaching wakes it. */
+  readonly pane?: AttachCli;
 }
 
 /** A held run's model refusal, as its create would have answered it (409 agent_not_runnable): its message, its fields and
@@ -267,6 +272,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.archilDisk ? { archil_disk: { disk_id: launch.archilDisk.diskId, kind: launch.archilDisk.kind } } : {}),
     ...(launch.hold ? { hold: { minutes: launch.hold.minutes, ...(launch.hold.refused ? { refused: launch.hold.refused } : {}) } } : {}),
     ...(launch.toolQuotas?.length ? { tool_quotas: launch.toolQuotas.map((quota) => ({ ...quota, tools: [...quota.tools] })) as unknown as Json } : {}),
+    ...(launch.pane ? { pane: launch.pane } : {}),
   };
 }
 
@@ -318,6 +324,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const limits = runLimitsOf(stored.limits);
   const toolQuotas = readToolQuotas(stored.tool_quotas);
   if (toolQuotas === null) return undefined;
+  const pane = ATTACH_CLIS.find((cli) => cli === stored.pane);
   return {
     input: stored.input,
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -350,6 +357,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold } : {}),
     ...(toolQuotas?.length ? { toolQuotas } : {}),
+    ...(pane ? { pane } : {}),
   };
 }
 

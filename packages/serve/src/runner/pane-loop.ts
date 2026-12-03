@@ -1,0 +1,383 @@
+// EXPERIMENTAL (a run started with `pane: "codex"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a person's own Codex
+// session whose agent loop runs here on the runner, for their Codex TUI to attach to from wherever they are.
+//
+// The claim runs one Codex session (codex-attach.ts) until a person stops the run, or until nothing has used it for
+// PANE_IDLE_MS: no TUI attached, no model request, no command in the sandbox. Then the run parks, and an attach wakes it
+// (the server's attach route). A closed laptop is a TUI gone: the session and a turn it was in go on.
+//
+// What outlives the claim is the journal's: Codex's threads (its home's sessions/ files) are mirrored into the run's
+// journal as they grow (MIRROR_MS) and written back into a fresh home at the next claim, so a runner's restart, a park
+// and a TUI's `resume` find every thread as it was. Each model request is booked on the run (runner.request and
+// runner.turn, as the native loop books them) and refused past its cap. Commands run in a sandbox made when the session
+// first needs one, the run's folder mounted, and let go when idle (codex-attach.ts sharedBox): no sandbox is held.
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join, relative, sep } from "node:path";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
+import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
+import { putAgentAttach } from "../agent-attach.js";
+import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
+import { CODEX_CLI, CODEX_WIRE } from "../attach-clis.js";
+import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
+import type { ModelRef } from "../model.js";
+import { modelOn, providerFor } from "../provider.js";
+import type { RunLaunch } from "../run-launch.js";
+import type { RunPatch } from "../store/store.js";
+import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { scratchFolder } from "../workspace/paths.js";
+import { openRunWorkspace } from "../workspace/run-workspace.js";
+import { claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
+import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
+import { journalEntries } from "./journal-reader.js";
+import { KINDS } from "./journal-kinds.js";
+import { endedBy, stopEnd, type Claim, type LoopFactory, type StopReason } from "./loop-contract.js";
+import { bookedSpend } from "./metrics.js";
+import { holdClaimed, mustHold } from "./redact.js";
+import { SpecHolds } from "./spec-holds.js";
+
+const ROOT = ROOT_CONVERSATION_ID;
+const MARK = "agentrun.pane";
+/** A piece of one of Codex's thread files, as it grew: its path under the home's sessions/, and the text appended. */
+export const ROLLOUT = `${MARK}.rollout`;
+/** The pane's model, sent as a Codex run's is (adapters.ts codexOf), since its session is Codex: on Codex's wire, the run's
+ *  pinned model (else the one that wire chooses for the revision's `ref`) where providerFor sends it there (OpenAI's or
+ *  OpenRouter's Responses API, serve's gateway, the ChatGPT plan, or the route's own translation for a model it translates
+ *  onto the wire), priced by the catalog entry of whoever bills it (`priceOf`, by its `provider/model-id`); a plan's never.
+ *  Throws, in providerFor's words, for a model Codex does not run here. */
+export async function paneModel(pinned: ModelRef | undefined, ref: string | undefined, env: NodeJS.ProcessEnv, priceOf: (named: string) => Promise<CodexAttachModel["price"]>): Promise<CodexAttachModel> {
+  const chosen = pinned ? { model: pinned } : await modelOn(CODEX_WIRE, env, ref, CODEX_CLI);
+  if ("why" in chosen) throw new Error(chosen.why);
+  const provider = providerFor(CODEX_WIRE, env, chosen.model, CODEX_CLI);
+  const plan = provider.billing === "plan";
+  const price = plan ? undefined : await priceOf(`${provider.priceModel.provider}/${provider.priceModel.modelId}`);
+  return { model: provider.modelId, origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(price ? { price } : {}), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(provider.headers ? { headers: provider.headers } : {}) };
+}
+
+/** A pane's end on a person's stop or a cancel: over for good either way (outcome 'cancelled'), since a pane takes no
+ *  message that could reopen it; its words still say which. */
+const paneEnd = (cancel: boolean | undefined) => ({ ...stopEnd(true), summary: endedBy(cancel) });
+
+/** How long a pane goes with nothing using it before it parks. */
+export const PANE_IDLE_MS = 30 * 60_000;
+/** How often the home's thread files are read for what they gained. */
+export const MIRROR_MS = 2_000;
+/** Where Codex keeps its threads in its home. */
+const SESSIONS = "sessions";
+
+/** For tests: the pane's bounds. */
+export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number };
+
+export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string } }): LoopFactory {
+  return (deps) => {
+    const redact = mustHold(deps.redact, "A pane");
+    let stopped: StopReason | undefined;
+    let wake: (() => void) | undefined;
+    let settled: Promise<unknown> | undefined;
+    const idleMs = host.paneTimes?.idleMs ?? PANE_IDLE_MS;
+    const mirrorMs = host.paneTimes?.mirrorMs ?? MIRROR_MS;
+    return {
+      command: async () => ({ refused: "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`." }),
+      stop: async (reason) => {
+        stopped = reason;
+        wake?.();
+        await settled?.catch(() => undefined);
+      },
+      start(claim) {
+        const work = async () => {
+          const journal = deps.journal(claim);
+          const ctx = withAbortSignal(deps.signal, BACKGROUND_CONTEXT);
+          let rooted = false;
+          let sequence = Promise.resolve();
+          const append = (kind: string, data: unknown, patch?: RunPatch, take?: number) => {
+            const write = async () => {
+              const writes: StorageWrite[] = [];
+              if (!rooted && !(await journal.conversation(ROOT, ctx))) writes.push({ type: "conversation", value: { id: ROOT } } as StorageWrite);
+              const id = await journal.mintId();
+              writes.push({ type: "entry", value: { id, conversationId: ROOT, kind, data } } as StorageWrite);
+              if (patch || take !== undefined) journal.stage({ effect: id, ...(patch ? { run: patch } : {}), ...(take !== undefined ? { take: [{ command: take, effect: id }] } : {}) });
+              const result = await journal.commit([writes], () => {}, ctx);
+              if (!result.stored) throw result.refused;
+              rooted = true;
+            };
+            const written = sequence.then(write);
+            sequence = written.catch(() => undefined);
+            return written;
+          };
+          const interrupted = () => deps.signal.aborted || stopped?.kind === "claim-lost" || stopped?.kind === "shutdown";
+          const previous = await journalEntries(journal, ctx);
+          if (previous.some((e) => e.kind === KINDS.end)) return { state: "ended" as const };
+          // A stop or a cancel that woke a parked pane ends it here, before a session (and the sandbox its eager connection
+          // makes) is started only to be stopped.
+          const asked = (await host.store.commands(claim.runId, 0)).find((one) => (one.kind === "stop" || one.kind === "cancel") && one.takenAt === null && one.refused === null);
+          if (asked) {
+            const end = paneEnd(asked.kind === "cancel");
+            await append(KINDS.end, end, { ...end, costUsd: bookedSpend(previous as never, "model").usd }, asked.id);
+            return { state: "stopped" as const };
+          }
+          const run = await host.store.runs.get(claim.runId);
+          if (!run) throw new Error("The pane's run no longer exists.");
+          const revision = await host.store.agents.revision(run.revisionId);
+          if (!revision) throw new Error("The pane's revision no longer exists.");
+          // What the run booked, this claim's requests added as they are: its spend for the cap and its end.
+          const booked: { kind: string; data?: unknown }[] = [...previous];
+          const spend = () => bookedSpend(booked as never, "model").usd;
+
+          // What the claim holds for the sandbox (the run's Archil keys, the sandbox's own requests) outlives it: a runner's
+          // stop lets the sandbox go first (recording the folder's modes and links with those keys), then drops them. A lost
+          // claim drops them at once, since another runner may hold the run now.
+          const held = new AbortController();
+          const drop = () => held.abort(deps.signal.reason);
+          const cut = () => void (stopped?.kind !== "shutdown" && drop());
+          deps.signal.addEventListener("abort", cut, { once: true });
+          if (deps.signal.aborted) cut();
+          const holds = new SpecHolds();
+          holds.logTo((line) => host.log?.(`pane ${claim.runId}: ${line}`));
+          let session: { stop(): Promise<void>; readonly ended: Promise<string> } | undefined;
+          const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
+          let mirror: (() => Promise<void>) | undefined;
+          try {
+            // Codex's home, fresh: its threads written back from the journal.
+            await rm(home, { recursive: true, force: true });
+            const codexHome = join(home, "codex-home");
+            const sizes = await restoreThreads(codexHome, previous);
+
+            // The run's model route, as any claim of the run reads it (adapter-run-spec.ts).
+            const toolEnv = await claimSecrets({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, revision as never, launch, claim.runId);
+            const runKey = await claimModelKey({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId);
+            if (keyedAtClaim(runKey)) withoutModelKeys(toolEnv);
+            if (runKey) holdRunKey(deps.redact, runKey);
+            holdClaimed(deps.redact, toolEnv);
+            const modelEnv = claimModelEnv(host.env, [toolEnv], runKey, claim);
+            const body = revision.body as { model?: string };
+            const model = await paneModel(launch.model, body.model, modelEnv, async (named) => (await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact)).price);
+            await planBeforeRun(modelEnv, model.plan ? { provider: PLAN_PROVIDER } : undefined);
+
+            // The run's folder: on its Archil disk where the server keeps one (Mode 2), else on this machine.
+            const archilSettings = await loadArchilSettings(host.store, host.env);
+            const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
+            const noExec = noExecRegionOf(archilSettings);
+            const archil = archilSettings === undefined
+              ? undefined
+              : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
+            holds.hold({ archil, keys: archil });
+            const ws = archil === undefined
+              ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
+              : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
+            holds.hold({ ws });
+
+            // A sandbox each time the session needs one: the claim's computer, made anew (its own create request), the
+            // run's folder mounted. Its mount credential is the claim's, revoked at the claim's end, not at each release.
+            let made = 0;
+            const makeBox = async (): Promise<CodexBox> => {
+              const again = made++;
+              const computer = await host.computerForClaim(
+                { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
+                host.store,
+                { ...host.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}) } as never,
+              );
+              const box = computer.computer;
+              if (!box || box.kind !== "sandbox") {
+                await computer.release("ended").catch(() => undefined);
+                throw new Error("A Codex pane's commands run in a sandbox, and this agent's computer is none.");
+              }
+              return { client: box.computer.client, release: () => computer.release("ended") };
+            };
+
+            // What uses the pane: a TUI attached, a model request, a request in the sandbox. Idle once none has for idleMs.
+            let using = 0;
+            let lastUse = Date.now();
+            const touch = {
+              start: () => {
+                using += 1;
+              },
+              end: (at: number) => {
+                using = Math.max(0, using - 1);
+                lastUse = Math.max(lastUse, at);
+              },
+            };
+
+            // Each model request booked on the run, refused at its cap.
+            let turn = previous.filter((e) => e.kind === "runner.request").length;
+            const book = async (kind: string, data: Record<string, unknown>) => {
+              booked.push({ kind, data });
+              await append(kind, data);
+            };
+            const hooks: ModelProxyHooks = {
+              beforeRequest: async (request) => {
+                const cap = launch.maxCostUsd;
+                if (cap !== undefined && (spend() ?? 0) >= cap) throw new Error(`The run reached its $${cap.toFixed(2)} cap: raise it to go on.`);
+                touch.start();
+                turn += 1;
+                const ticket = { turn };
+                await book("runner.request", { turn, model: (request as { model?: string }).model ?? model.model, aggregate: true }).catch((error: unknown) => {
+                  touch.end(Date.now());
+                  throw error;
+                });
+                return ticket;
+              },
+              afterRequest: async (usage, ticket) => {
+                try {
+                  await book("runner.turn", { turn: (ticket as { turn?: number } | undefined)?.turn ?? turn, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite ?? 0 }, aggregate: true });
+                } finally {
+                  touch.end(Date.now());
+                }
+              },
+            };
+
+            const { startCodexAttach } = await import("./codex-attach.js");
+            const live = await claimLiveAt(host, claim.runId);
+            session = await startCodexAttach({
+              runId: claim.runId,
+              makeBox,
+              home: codexHome,
+              dir: join(home, "private"),
+              model,
+              hooks,
+              ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
+              ...(live ? { live: { host: live.host, bind: live.bind } } : {}),
+              hand: {
+                put: (handover) => {
+                  deps.redact.hold([handover.token]);
+                  if (!host.sealKey) throw new Error("A pane runs in its runner's process, which holds the seal key.");
+                  return putAgentAttach(host.store, host.sealKey, claim, handover);
+                },
+                drop: () => host.store.agentAttaches.drop(claim, CODEX_CLI),
+              },
+              touch,
+              ...(host.paneTimes?.boxIdleMs !== undefined ? { boxIdleMs: host.paneTimes.boxIdleMs } : {}),
+              ...(process.env.PATH ? { path: process.env.PATH } : {}),
+              ...(host.paneCodex?.binary ? { binary: host.paneCodex.binary } : {}),
+              ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
+              redact,
+              log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
+            });
+            lastUse = Date.now();
+
+            // The threads mirrored as they grow; one read at a time.
+            let mirroring = Promise.resolve();
+            mirror = () => (mirroring = mirroring.then(() => mirrorThreads(codexHome, sizes, (path, text) => append(ROLLOUT, { path, text }))));
+
+            // Until a stop, the session's own end, or idleMs with nothing using it.
+            const ended = session.ended.then((why) => `Codex's session ended: ${why}`);
+            let sessionEnd: string | undefined;
+            void ended.then((why) => {
+              sessionEnd = why;
+              wake?.();
+            });
+            while (!stopped && !deps.signal.aborted && sessionEnd === undefined) {
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, mirrorMs);
+                wake = () => {
+                  clearTimeout(timer);
+                  resolve();
+                };
+                deps.signal.addEventListener("abort", wake, { once: true });
+              });
+              await mirror().catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads could not be mirrored: ${(error as Error)?.message ?? error}`));
+              if (using === 0 && Date.now() - lastUse >= idleMs) break;
+            }
+
+            // The session stopped first, so its files are whole; then their last growth mirrored.
+            await session.stop();
+            session = undefined;
+            if (interrupted()) return { state: "interrupted" as const };
+            await mirror();
+            const patch = { costUsd: spend() };
+            if (stopped?.kind === "command") {
+              const end = paneEnd(stopped.cancel);
+              await append(KINDS.end, end, { ...end, ...patch }, stopped.commandId);
+              return { state: "stopped" as const };
+            }
+            if (sessionEnd !== undefined) {
+              const message = redact(sessionEnd);
+              await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, ...patch });
+              return { state: "failed" as const, error: { code: "pane_ended", message } };
+            }
+            const summary = `Nothing used the session for ${Math.round(idleMs / 60_000)} min: attach to wake it.`;
+            await append(`${MARK}.parked`, { summary }, { state: "parked", summary, ...patch });
+            return { state: "parked" as const };
+          } catch (error) {
+            await session?.stop().catch(() => undefined);
+            if (interrupted()) return { state: "interrupted" as const };
+            await mirror?.().catch(() => undefined);
+            const message = redact(error instanceof Error ? error.message : String(error));
+            if (stopped?.kind === "command") {
+              const end = paneEnd(stopped.cancel);
+              await append(KINDS.end, end, { ...end, costUsd: spend() }, stopped.commandId);
+              return { state: "stopped" as const };
+            }
+            await append(KINDS.end, { state: "failed", error: message }, { state: "failed", outcome: null, summary: message, costUsd: spend() });
+            return { state: "failed" as const, error: { code: "pane_failed", message } };
+          } finally {
+            // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
+            // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
+            deps.signal.removeEventListener("abort", cut);
+            await holds.release();
+            drop();
+            await rm(home, { recursive: true, force: true }).catch(() => undefined);
+          }
+        };
+        const running = work();
+        settled = running;
+        return running;
+      },
+    };
+  };
+}
+
+/** Codex's thread files written into `home`'s sessions/ from the journal's rollout pieces, in order; answers each file's
+ *  size, where its mirror starts. */
+export async function restoreThreads(home: string, entries: readonly { kind: string; data?: unknown }[]): Promise<Map<string, number>> {
+  const files = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.kind !== ROLLOUT) continue;
+    const { path, text } = (entry.data ?? {}) as { path?: unknown; text?: unknown };
+    if (typeof path !== "string" || typeof text !== "string" || !safePath(path)) continue;
+    files.set(path, (files.get(path) ?? "") + text);
+  }
+  const sizes = new Map<string, number>();
+  await mkdir(join(home, SESSIONS), { recursive: true, mode: 0o700 });
+  for (const [path, text] of files) {
+    const at = join(home, SESSIONS, path);
+    await mkdir(dirname(at), { recursive: true, mode: 0o700 });
+    await writeFile(at, text, { mode: 0o600 });
+    sizes.set(path, Buffer.byteLength(text));
+  }
+  return sizes;
+}
+
+/** Each thread file under `home`'s sessions/ read past what was mirrored (`sizes`, by path), up to its last whole line,
+ *  that growth handed to `put` and counted. A file that shrank (replaced) is not read again. */
+export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>): Promise<void> {
+  const root = join(home, SESSIONS);
+  for (const at of await filesUnder(root)) {
+    const path = relative(root, at).split(sep).join("/");
+    if (!safePath(path)) continue;
+    const from = sizes.get(path) ?? 0;
+    const size = (await stat(at)).size;
+    if (size <= from) continue;
+    const grown = (await readFile(at)).subarray(from, size);
+    const whole = grown.lastIndexOf(0x0a);
+    if (whole < 0) continue;
+    const text = grown.subarray(0, whole + 1).toString("utf8");
+    await put(path, text);
+    sizes.set(path, from + whole + 1);
+  }
+}
+
+/** A path under sessions/ that stays there: relative, no `..`, no empty part. */
+const safePath = (path: string) => path.length > 0 && !path.startsWith("/") && path.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+
+async function filesUnder(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const at = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await filesUnder(at)));
+    else if (entry.isFile()) out.push(at);
+  }
+  return out.sort();
+}
+
+export type { Claim };

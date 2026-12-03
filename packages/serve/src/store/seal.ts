@@ -32,6 +32,8 @@ export const sealedAt = {
   },
   /** A run's computer session's live viewer token (browser-live.ts): one row per run, computer kind and session tag. */
   liveViewer: (runId: string, kind: string, tag: string): SealedAt => ({ table: "computer_viewers", row: `${runId}/${kind}:${tag}`, column: "sealed" }),
+  /** A held run's agent session's attach token (agent-attach.ts): one row per run and CLI. */
+  agentAttach: (runId: string, cli: string): SealedAt => ({ table: "agent_attaches", row: `${runId}/${cli}`, column: "sealed" }),
   /** A run's launch secrets: the MCP credentials its caller handed it for its `per_run` servers (mcp_auth), and its own
    *  model key (model_key), with the gateway's origin it was handed for. */
   runLaunch: (runId: string): SealedAt => ({ table: "run_launch", row: runId, column: "sealed" }),
