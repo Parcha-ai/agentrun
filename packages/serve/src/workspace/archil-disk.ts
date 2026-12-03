@@ -45,6 +45,7 @@
 //   DEFAULT_ARCHIL_EXEC_IMAGE unless the owner saved another (archil-settings.ts).
 import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
 import type { Archil as ArchilClient, Disk as SdkDisk } from "disk";
+import type { SandboxesLike } from "./archil-sandbox.js";
 
 /** One object of a listing: its whole key, its size in bytes, and its time (S3's lastModified, in ms) when the listing
  *  gives one. */
@@ -151,6 +152,10 @@ export interface ArchilDisk {
   listPage(prefix: string, options: { readonly recursive: boolean; readonly token?: string }): Promise<ArchilListPage>;
   grep(request: ArchilGrepRequest): Promise<ArchilGrepAnswer>;
   exec(request: ArchilExecRequest): Promise<ArchilExecAnswer>;
+  /** The account's sandboxes in this disk's region, through this disk's client: a pane's own (archil-sandbox.ts). */
+  sandboxes?(): Promise<SandboxesLike>;
+  /** Revokes every delegation on the disk held by a client no longer connected (Archil's isOrphaned): how many. */
+  revokeOrphans?(): Promise<number>;
 }
 
 export type ArchilDiskOptions = {
@@ -304,7 +309,8 @@ class SdkArchilDisk implements ArchilDisk {
     const ready = (async () => {
       const { region, baseUrl } = this.#options;
       const { Archil } = await import("disk");
-      const client = new Archil({ apiKey, region, s3BaseUrl: this.#s3, ...(baseUrl === undefined ? {} : { baseUrl }) });
+      // maxThrottleWait is the SDK's own default (10 s), given so the SDK reads no ARCHIL_MAX_THROTTLE_WAIT.
+      const client = new Archil({ apiKey, region, s3BaseUrl: this.#s3, maxThrottleWait: 10, ...(baseUrl === undefined ? {} : { baseUrl }) });
       const disk = await client.disks.get(this.id).catch((error: unknown) => {
         if ((error as { status?: unknown } | null)?.status !== 404) throw error;
         throw new ArchilDiskMissing(this.id, region, String((error as Error)?.message ?? error), { cause: error });
@@ -591,6 +597,18 @@ class SdkArchilDisk implements ArchilDisk {
   async grep(request: ArchilGrepRequest): Promise<ArchilGrepAnswer> {
     const answer = await this.#call(({ disk }) => disk.grep({ ...request, globs: request.globs === undefined ? undefined : [...request.globs] }));
     return { matches: answer.matches.map(({ file, line, text }) => ({ file, line, text })), stoppedReason: answer.stoppedReason };
+  }
+
+  async revokeOrphans(): Promise<number> {
+    return this.#call(async ({ disk }) => {
+      const orphans = (await disk.listDelegations()).filter((d) => d.isOrphaned);
+      for (const d of orphans) await disk.revokeDelegation(d);
+      return orphans.length;
+    });
+  }
+
+  async sandboxes(): Promise<SandboxesLike> {
+    return (await this.#sdk()).client.sandboxes as unknown as SandboxesLike;
   }
 
   async exec(request: ArchilExecRequest): Promise<ArchilExecAnswer> {
