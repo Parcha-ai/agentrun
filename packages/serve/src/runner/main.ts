@@ -72,7 +72,7 @@ import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
-import { type ContainerMemory, containerMemory, memoryGate } from "./memory-pressure.js";
+import { type ContainerMemory, containerMemory, memoryGate, startMemoryEnder } from "./memory-pressure.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { listedHarnesses } from "../harness-allow.js";
@@ -842,7 +842,10 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return 0;
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory() });
+  // At 92% of its container's memory limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts
+  // memoryEnder): one run ended in words, before the OOM kill ends every run on it.
+  const ender = startMemoryEnder({ read: () => containerMemory(), runs: () => started.runner.endable(), write: (line) => outLine(line, null), runner: started.runner.name });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.
@@ -854,6 +857,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     // Past the floor: non-zero, so its platform starts a runner of the new release in its place.
     return outdated === undefined ? 0 : 3;
   } finally {
+    ender.stop();
     gauge.stop();
     // Its last lines out before the process exits, within LINES_FLUSH_MS; the rest are written as it exits (line-out.ts).
     await flushLines(LINES_FLUSH_MS);
