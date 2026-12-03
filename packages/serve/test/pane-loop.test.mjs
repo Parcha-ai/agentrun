@@ -178,7 +178,7 @@ test("the bridge sends the frames that came while a write was on its way in one 
 function localSandbox() {
   const procs = new Map();
   let next = 0;
-  const made = { count: 0, released: 0, started: [] };
+  const made = { count: 0, released: 0, started: [], startNow: [] };
   const client = {
     async call(method, params) {
       if (method === "process.start") {
@@ -206,6 +206,9 @@ function localSandbox() {
   };
   const computerForClaim = async (_claim, _store, deps) => {
     made.count += 1;
+    // How the pane asked for it: a sandbox not started now is made at the run's first tool call of it
+    // (computer-for-claim.ts lazyLaunch), and a pane's commands come from its Codex session, never from a tool call.
+    made.startNow.push(deps.startNow === true);
     // Whether what the claim holds (its Archil keys, its signal) was still held when the sandbox was let go.
     return { computer: { kind: "sandbox", computer: { client } }, release: async () => { made.released += 1; made.heldAtRelease = !deps.signal.aborted; for (const p of procs.values()) p.child.kill("SIGKILL"); } };
   };
@@ -286,6 +289,7 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "a parked pane hands over no session");
   assert.equal(sandbox.made.count, 1, "the session's eager environment connection made one sandbox");
+  assert.deepEqual(sandbox.made.startNow, [true], "the pane's sandbox is started when it is asked for, never left to a tool call of the run's");
   assert.equal(sandbox.made.released, 1, "the park let it go");
   assert.equal(requests.length, 1, `its model request reached the run's model: ${requests.join(" | ")} ${said()}`);
   const parked = await server.runs.get(RUN);

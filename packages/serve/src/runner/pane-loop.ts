@@ -168,13 +168,15 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
 
             // A sandbox each time the session needs one: the claim's computer, made anew (its own create request), the
             // run's folder mounted. Its mount credential is the claim's, revoked at the claim's end, not at each release.
+            // Started now (startNow): a sandbox left for later is made at the run's first tool call of it, and a pane's
+            // commands come from its Codex session, never from a tool call of the run's.
             let made = 0;
             const makeBox = async (): Promise<CodexBox> => {
               const again = made++;
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
                 host.store,
-                { ...host.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}) } as never,
+                { ...host.computerDeps, mode, noExec, workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, signal: held.signal, ...(archil ? { mountDisk: () => archil.disk.id } : {}) } as never,
               );
               const box = computer.computer;
               if (!box || box.kind !== "sandbox") {
