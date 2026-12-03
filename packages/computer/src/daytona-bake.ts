@@ -153,8 +153,8 @@ export function daytonaBake({ rest, fetch, scope, target, pause }: { rest: Rest;
 				{
 					json: {
 						name,
+						// The Dockerfile's ENTRYPOINT is the image's: Daytona refuses an entrypoint field beside buildInfo (400).
 						buildInfo: { dockerfileContent: bakeDockerfile(base.imageName, sha256, scriptSha256, entrypoint.path), contextHashes: [hash] },
-						entrypoint: ["sh", entrypoint.path],
 						...(base.cpu === undefined ? {} : { cpu: base.cpu }),
 						...(base.mem === undefined ? {} : { memory: base.mem }),
 						...(base.disk === undefined ? {} : { disk: base.disk }),
