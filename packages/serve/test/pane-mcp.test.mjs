@@ -146,3 +146,41 @@ test("a secret in a call's input or answer is redacted in the journal", { timeou
   assert.ok(written.includes("[redacted]"), written);
   assert.ok(!written.includes(token), written);
 });
+
+test("web_fetch: the server reads the page for the pane (offered with or without a repository), the answer reaches Codex, and the call is journaled as one safe to run again", { timeout: 120_000 }, async (t) => {
+  const journal = [];
+  const asked = [];
+  const mcp = await startPaneMcp({
+    fetch: async (args, signal) => (asked.push({ args, aborted: signal.aborted }), { ok: true, text: `# Example Domain\n${args.url}` }),
+    journal: async (kind, data) => void journal.push({ kind, data }),
+    redact: (text) => text,
+  });
+  t.after(() => mcp.close());
+  const client = await connect(t, mcp.url, `Bearer ${mcp.token}`);
+  assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name), ["web_fetch"], "no repository: no push, no pull request");
+  const answer = await client.callTool({ name: "web_fetch", arguments: { url: "https://example.com/", objective: "the title" } });
+  assert.equal(answer.isError, undefined);
+  assert.equal(answer.content[0].text, "# Example Domain\nhttps://example.com/");
+  assert.deepEqual(asked, [{ args: { url: "https://example.com/", objective: "the title" }, aborted: false }]);
+  assert.deepEqual(journal.map((entry) => [entry.kind, entry.data.tool ?? entry.data.status]), [[KINDS.callStart, `${PANE_MCP_NAME}.web_fetch`], [KINDS.callEnd, "done"]]);
+  assert.equal(journal[0].data.replaySafe, true);
+
+  const { mcp: withRepo } = await paneServer(t);
+  const both = await connect(t, withRepo.url, `Bearer ${withRepo.token}`);
+  assert.deepEqual((await both.listTools()).tools.map((tool) => tool.name).sort(), ["open_pull_request", "push_branch"], "no fetch given: no web_fetch");
+});
+
+test("a pane's web_fetch is the run's own, its public-host guard included: a loopback page is refused on the server, never fetched", async () => {
+  const { paneFetch } = await import("../dist/runner/pane-web.js");
+  let hit = false;
+  const local = createServer((_req, res) => ((hit = true), res.end("secret")));
+  await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve));
+  try {
+    const page = await paneFetch({}, { url: `http://127.0.0.1:${local.address().port}/` }, new AbortController().signal);
+    assert.equal(page.ok, false);
+    assert.match(page.text, /private|local|refused/i, page.text);
+    assert.equal(hit, false);
+  } finally {
+    await new Promise((resolve) => local.close(resolve));
+  }
+});

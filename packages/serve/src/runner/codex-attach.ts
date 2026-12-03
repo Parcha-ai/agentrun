@@ -403,7 +403,9 @@ export function sessionConfig(opts: { readonly model: string; readonly effort?: 
     // The box is the sandbox: Codex's own would only fight it, and no command runs here.
     'approval_policy = "never"',
     'sandbox_mode = "danger-full-access"',
-    'web_search = "disabled"',
+    // Codex's own live web search, OpenAI's hosted tool: it runs at the provider, past the box's egress, and the session's
+    // policy admits exactly the tool Codex sends for it (sessionPolicy).
+    'web_search = "live"',
     "check_for_update_on_startup = false",
     ...(opts.instructions ? [`developer_instructions = ${toml(opts.instructions)}`] : []),
     "",
@@ -482,6 +484,11 @@ export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy,
 /** Starts the pane's Codex session: the bridge, the run's model proxy, app-server behind its token over `home`, the front,
  *  then the hand-over. No sandbox is made until the session needs one. A failure at any step leaves nothing running and
  *  throws. */
+/** The session's provider policy for the tools Codex offers: its model's, with Codex's live web search admitted
+ *  (sessionConfig's `web_search = "live"`), on the plan's terms when the model is the person's plan. */
+export const sessionPolicy = (codex: Pick<typeof import("@parcha/agentrun-harness-codex"), "codexPolicy">, model: Pick<CodexAttachModel, "model" | "plan">) => (tools: readonly string[]): ProviderPolicy =>
+  codex.codexPolicy({ model: model.model, tools: [...tools], webSearch: "live", ...(model.plan ? { plan: true } : {}) }) as ProviderPolicy;
+
 export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexAttach> {
   const { log } = opts;
   const codex = await import("@parcha/agentrun-harness-codex");
@@ -529,7 +536,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
 
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
-    const make = opts.policy ?? ((tools: readonly string[]) => codex.codexPolicy({ model: opts.model.model, tools: [...tools], ...(opts.model.plan ? { plan: true } : {}) }));
+    const make = opts.policy ?? sessionPolicy(codex, opts.model);
     const proxy = await startModelProxy(
       {
         policy: attachPolicy(make, (fields, error) => log?.(`codex-attach model: refused (${(error as Error).message}); the body's fields: ${fields.join(", ")}`)),
@@ -537,7 +544,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         model: opts.model.model,
         origin: opts.model.origin,
         credential: async () => (await opts.model.credential()) ?? "",
-        ...(opts.model.price ? { price: opts.model.price as never } : {}),
+        // Each live search a response ran is added to its price, at the model's per-call price (sessionPolicy).
+        ...(opts.model.price ? { price: codex.withWebSearches(opts.model.price as never) as never } : {}),
         ...(opts.model.fetch ? { fetch: opts.model.fetch } : {}),
         ...(opts.model.headers ? { headers: opts.model.headers } : {}),
         ...(opts.redact ? { redact: opts.redact } : {}),

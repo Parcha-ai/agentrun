@@ -334,6 +334,9 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   const { server, sandbox, logged, requests, entries, dir } = await paneRun(t, { idleMs: 1_500 });
   const said = () => logged.join("\n");
   const rollouts = async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data);
+  // The thread's lines as mirrored, in order, whatever the mirror's batches: the stand-in's count of what it found at
+  // start, then the agentrun MCP server's tools it listed.
+  const lines = async () => (await rollouts()).map((r) => r.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   // A pane has no messages of its own (they are its session's): its status is its session's, live or parked.
   const view = () => viewOverStore(server, RUN, { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY });
   const status = async () => {
@@ -342,8 +345,9 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   };
   assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), "the session handed over"));
   assert.equal(await status(), "working/idle", "a live pane reads working, waiting on its person");
-  await until(async () => (await rollouts()).length === 1, `its first thread line mirrored: ${said()}`);
-  assert.deepEqual(await rollouts(), [{ path: "2026/11/30/rollout-pane.jsonl", text: '{"seen":0}\n' }]);
+  await until(async () => (await lines()).length === 2, `its first thread lines mirrored: ${said()}`);
+  assert.deepEqual((await rollouts()).map((r) => r.path), (await rollouts()).map(() => "2026/11/30/rollout-pane.jsonl"));
+  assert.deepEqual((await lines()).map((line) => line.seen ?? line.mcp), [0, ["web_fetch"]], "a pane with no repository is given the agentrun MCP server for web_fetch alone");
   await until(async () => (await server.runs.get(RUN)).state === "parked", `the pane parks when nothing uses it: ${said()}`);
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "a parked pane hands over no session");
   assert.equal(sandbox.made.count, 1, "the session's eager environment connection made one sandbox");
@@ -363,8 +367,8 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   // An attach wakes it: a new claim, its home restored from the journal (the stand-in counts the lines it found).
   const woken = await paneAttach(server, SEAL_KEY, RUN, "codex", { waitMs: 30_000 });
   assert.ok(woken, `the attach found the woken session's hand-over: ${said()}`);
-  await until(async () => (await rollouts()).length === 2, `the woken session's line mirrored: ${said()}`);
-  assert.deepEqual((await rollouts())[1], { path: "2026/11/30/rollout-pane.jsonl", text: '{"seen":1}\n' }, "the woken session found its thread as it was");
+  await until(async () => (await lines()).length === 4, `the woken session's lines mirrored: ${said()}`);
+  assert.deepEqual((await lines()).slice(2).map((line) => line.seen ?? line.mcp), [2, ["web_fetch"]], "the woken session found its thread as it was");
   await sendCommand(server, RUN, { kind: "stop" });
   const row = await until(async () => {
     const now = await server.runs.get(RUN);
@@ -378,7 +382,7 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
 });
 
-test("a pane of an agent with a repository: cloned into the agent's workspace at the claim, every thread told so, and Codex given the agentrun MCP server with its two tools", { timeout: 120_000 }, async (t) => {
+test("a pane of an agent with a repository: cloned into the agent's workspace at the claim, every thread told so, and Codex given the agentrun MCP server with its tools", { timeout: 120_000 }, async (t) => {
   const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
   const gh = join(scratch(t, "pane-gh"), "gh");
   const pull = pullRepo(gh, "acme/widgets");
@@ -388,7 +392,7 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
   const { server, entries, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url } });
   const said = () => logged.join("\n");
   const told = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.mcp), `the session's MCP line mirrored: ${said()}`);
-  assert.deepEqual(told.mcp, ["open_pull_request", "push_branch"], "Codex reached the server with the token its environment holds");
+  assert.deepEqual(told.mcp, ["open_pull_request", "push_branch", "web_fetch"], "Codex reached the server with the token its environment holds");
   assert.match(told.instructions, /cloned the repository acme\/widgets/, "every thread is told what the claim made of the repository");
   assert.match(told.instructions, /push_branch/);
   const workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
