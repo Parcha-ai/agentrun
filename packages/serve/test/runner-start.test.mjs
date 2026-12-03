@@ -237,7 +237,7 @@ test("a store a later server moved past this runner while it ran: it stops claim
   // Read again soon after the store says its file changed (Store.watchSchema), idle as it is; at its next renewal
   // (every 10 s) at the latest.
   assert.deepEqual(await child.exited, { code: 3, signal: null }, child.err.join("\n"));
-  assert.match(child.err.join("\n"), new RegExp(`Runner runner-floor stops claiming and hands its runs back: the store is at schema version ${SCHEMA_VERSION + 1}, and its runner floor rose to ${SCHEMA_VERSION + 1}, above the version this runner knows \\(${SCHEMA_VERSION}\\)`));
+  assert.match(child.err.join("\n"), new RegExp(`Runner runner-floor stops claiming and hands its runs back: the store is at schema version ${SCHEMA_VERSION + 1}, and its runner floor rose to ${SCHEMA_VERSION + 1}, above the version this runner \\(agentrun [^)]+\\) knows \\(${SCHEMA_VERSION}\\)`));
 });
 
 test("on the server's store the runner says it is ready in one line, then its memory budget in another, claims nothing with nothing queued, and SIGTERM closes it with exit 0", async (t) => {

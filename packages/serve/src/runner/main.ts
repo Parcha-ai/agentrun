@@ -76,6 +76,7 @@ import { type ContainerMemory, containerMemory, memoryGate } from "./memory-pres
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { listedHarnesses } from "../harness-allow.js";
+import { serveVersion } from "../otel/tracer.js";
 
 /** The role a supervisor starts this process in: `runner` for its runners (serves-others.ts). */
 const SUPERVISOR_ROLE_ENV = "AGENTRUN_SUPERVISOR_ROLE";
@@ -160,7 +161,7 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
     return { store, kind: target.kind, schema: target.kind === "sqlite" ? SCHEMA_VERSION : migrationsIn().at(-1)!.version };
   } catch (error) {
     if (error instanceof StoreAwaitsServer) throw new RunnerRefused(`The store in ${where} is behind this runner: start the server first, which upgrades the store in place, then the runner.`, { cause: error });
-    if (error instanceof RunnerBelowFloor) throw new RunnerRefused(`The store in ${where} is at schema version ${error.found}, and a runner on it must know version ${error.floor} or later; this runner knows ${error.known}: run a runner of the server's release.`, { cause: error });
+    if (error instanceof RunnerBelowFloor) throw new RunnerRefused(`The store in ${where} is at schema version ${error.found}, and a runner on it must know version ${error.floor} or later; this runner (agentrun ${serveVersion()}) knows ${error.known}: run a runner of the server's release.`, { cause: error });
     if (!(error instanceof SchemaVersionUnknown)) throw error;
     const { found, known } = error;
     throw new RunnerRefused(
@@ -476,7 +477,7 @@ export function watchFloor(store: Store, known: number, everyMs: number): { read
       const state = await store.schemaState!();
       if (done || state.runnerFloor === null || state.runnerFloor <= known) return;
       stop();
-      settle(`the store is at schema version ${state.version}, and its runner floor rose to ${state.runnerFloor}, above the version this runner knows (${known}): a later server changed the schema in a way this runner cannot run beside`);
+      settle(`the store is at schema version ${state.version}, and its runner floor rose to ${state.runnerFloor}, above the version this runner (agentrun ${serveVersion()}) knows (${known}): a later server changed the schema in a way this runner cannot run beside`);
     } catch {
       // Tried again at the next read.
     } finally {
