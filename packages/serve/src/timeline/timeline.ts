@@ -1116,7 +1116,9 @@ function createProjector(options: TimelineOptions) {
         const thinking = scrubUrls(redactText(textOf(message, "thinking", "thinking")));
         if (thinking) add(make("thinking", conv, `${base}:${first("thinking")}`, { summary: `Thinking: ${cut(firstSentence(thinking), caps.thinking)}`, text: thinking }));
         const text = redactText(textOf(message));
-        const final = message.stopReason === "stop" && !blocks.some((block) => block.type === "toolCall");
+        // A text the model's output limit cut is the answer its run ends on, unfinished (the run's read says so, result.cut),
+        // so it is the turn's answer as a finished one is: what audits, learning and a workflow's hand-back read.
+        const final = (message.stopReason === "stop" || (message.stopReason === "length" && text !== "")) && !blocks.some((block) => block.type === "toolCall");
         // A final stop's text block is its answer even when empty: the model ended its turn on purpose, with nothing to
         // say. A message with no text block (a request the adapter bridge writes without content) shows none.
         // An answer its turn goes on from is a text_block (provisional, below), an empty one too.
