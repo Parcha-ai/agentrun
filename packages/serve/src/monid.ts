@@ -8,7 +8,10 @@
 // list is refused in words, so is one that cannot be read now (no key, monid unreachable). A read monid refuses for its
 // rate, fails (5xx) or leaves unanswered past its limit is sent again inside the save's time (READ_BUDGET_MS, from the
 // save's start), and one server's saves share each read (monidReads): saves that arrive together read the listing once,
-// each waiting on it no longer than its own time. A run reads only its pin.
+// each waiting on it no longer than its own time. Their reads on one key keep under monid's rate (PACE_LIMIT in any
+// PACE_WINDOW_MS), and monid's hold on the key (a 429's Retry-After, RateLimit-Remaining 0) holds every one of them; an
+// endpoint's inspect is kept for PIN_READ_MS, so a save that ran out of time leaves what it read to the next save of the
+// agent. A run reads only its pin.
 //
 // An endpoint priced by usage (per result, per unit, metered, a matrix or tier with a usage part) is pinned too, with no
 // fixed price, and the save's warnings name it (usageWords): monid can't cap what such a call charges. Its maxCost
@@ -62,8 +65,17 @@ const READ_RESENDS = 20;
 const READ_BUDGET_MS = 45_000;
 /** Why a save's read is not sent, or not waited on, past its time (READ_BUDGET_MS). */
 const OUT_OF_TIME = "no answer within the save's time";
-/** How long one server's saves share a read of monid's listing or an inspect that answered (monidReads). */
+/** How long one server's saves share a read of monid's listing that answered (monidReads). */
 const SHARED_READ_MS = 60_000;
+/** How long one server's saves share an inspect that answered: an agent granted more endpoints than one save can read
+ *  under monid's rate is pinned over its next saves, each reading on from what the last one read. A price read this
+ *  long ago is safe to hold a call at: the call goes with it as maxCost, and monid refuses one it now prices above. */
+const PIN_READ_MS = 24 * 3_600_000;
+/** One server's saves send at most PACE_LIMIT of a key's reads (the listing, an inspect) in any PACE_WINDOW_MS, each at
+ *  once while there is room: monid allows a key 60 calls a minute (RateLimit-Limit 60), and answers a call past them
+ *  429, its Retry-After up to the minute's end. The rest of the 60 is left to the key's other calls (a run's). */
+const PACE_WINDOW_MS = 60_000;
+const PACE_LIMIT = 55;
 
 /** monid's answer, or `error` saying why there is none, with the HTTP `status` when one came. */
 export type MonidAnswer = Json & { error?: string };
@@ -95,6 +107,8 @@ export type MonidOptions = {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** When a save's reads (the listing, an inspect) stop being sent (epoch ms); READ_BUDGET_MS after the first, unset. */
   readsEnd?: number;
+  /** The pace one server's saves send a key's reads at (monidReads), unpaced when unset. */
+  pace?: MonidPace;
 };
 
 const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
@@ -150,14 +164,17 @@ export function chargeOf(answer: MonidAnswer): number | null | undefined {
 export function monidClient(options: MonidOptions) {
   const { key, requestMs = 30_000, pollMs = 2_000, waitMs = 150_000, sleep = pause } = options;
   const send = options.fetch ?? fetch;
-  const call = async (method: string, path: string, body: Json | undefined, signal?: AbortSignal, ms = requestMs): Promise<{ status: number; body: Json; retryAfter?: number; timedOut?: true }> => {
+  const call = async (method: string, path: string, body: Json | undefined, signal?: AbortSignal, ms = requestMs): Promise<{ status: number; body: Json; retryAfter?: number; spentFor?: number; timedOut?: true }> => {
     const limit = AbortSignal.timeout(ms);
     try {
       const res = await send(`${MONID_API}${path}`, { method, headers: { authorization: `Bearer ${key}`, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}), signal: signal ? AbortSignal.any([signal, limit]) : limit });
       const text = await res.text();
       const json: unknown = (() => { try { return JSON.parse(text); } catch { return undefined; } })();
-      const retryAfter = Number(res.headers?.get?.("retry-after") ?? NaN);
-      return { status: res.status, body: isObject(json) ? json : { message: text.slice(0, 500) }, ...(retryAfter >= 0 ? { retryAfter } : {}) };
+      const header = (name: string) => Number(res.headers?.get?.(name) ?? NaN);
+      const retryAfter = header("retry-after");
+      // monid's count of the key's calls: none left until RateLimit-Reset (seconds).
+      const spentFor = header("ratelimit-remaining") === 0 ? Math.max(1, header("ratelimit-reset") || 1) : undefined;
+      return { status: res.status, body: isObject(json) ? json : { message: text.slice(0, 500) }, ...(retryAfter >= 0 ? { retryAfter } : {}), ...(spentFor !== undefined ? { spentFor } : {}) };
     } catch (error) {
       const timedOut = !signal?.aborted && limit.aborted;
       return { status: 0, body: { message: signal?.aborted ? "stopped by the caller" : timedOut ? `no answer in ${ms / 1000} s` : String((error as Error)?.message ?? error) }, ...(timedOut ? { timedOut: true as const } : {}) };
@@ -170,14 +187,20 @@ export function monidClient(options: MonidOptions) {
    *  reach (a request that failed before its limit), is its answer. */
   const read = async (method: string, path: string, body: Json | undefined, signal?: AbortSignal) => {
     const end = (readsEnd ??= Date.now() + READ_BUDGET_MS);
-    if (Date.now() >= end) return { status: 0, body: { message: OUT_OF_TIME } };
+    const { pace } = options;
+    if (Date.now() >= end || (pace && !(await pace.slot(end, sleep, signal)))) return { status: 0, body: { message: OUT_OF_TIME } };
     for (let waited = 0, resends = 0; ; resends++) {
       const res = await call(method, path, body, signal, Math.min(requestMs, Math.max(MIN_READ_MS, end - Date.now())));
+      // monid holding the key holds every save's reads on it: a 429 for the whole of its Retry-After, which this read
+      // may not wait out; no call left, until monid's reset.
+      if (pace && res.status === 429) pace.hold(Math.max(READ_WAIT_MIN_MS, (res.retryAfter ?? 2) * 1000));
+      if (pace && res.spentFor !== undefined) pace.hold(res.spentFor * 1000);
       const wait = Math.min(READ_WAIT_MS, Math.max(READ_WAIT_MIN_MS, (res.retryAfter ?? 2) * 1000));
       const again = res.status === 429 || res.status >= 500 || res.timedOut === true;
       if (!again || signal?.aborted || resends >= READ_RESENDS || waited + wait > READ_WAITS_MS || Date.now() + wait >= end) return res;
       waited += wait;
-      await sleep(wait, signal);
+      if (!pace) await sleep(wait, signal);
+      else if (!(await pace.slot(end, sleep, signal, res.status === 429 ? 0 : wait))) return res;
     }
   };
   const stop = async (runId: string, why: string): Promise<MonidAnswer> => {
@@ -303,19 +326,59 @@ function inputSchema(input: unknown): Json {
  *  usage it holds (`warnings`, by the grant that named it or its wildcard: the save's warnings). */
 type MonidPinOutcome = { pin: MonidPinBody; warnings: { tool: string; message: string }[] } | { refused: { tool: string; message: string }[] };
 
-/** One server's reads of monid's listing and inspects, shared by its saves (monidReads). */
-export type MonidReads = Map<string, { answer: Promise<unknown>; at?: number }>;
+/** When one server's saves may send a key's next read (monidReads). */
+export type MonidPace = {
+  /** Waits for the key's next send, by `sleep`: false, with nothing reserved, when it would come at or past `end` or
+   *  the caller stops. `after`: the read's own wait first (a 5xx's, or an unanswered read's). */
+  slot(end: number, sleep: NonNullable<MonidOptions["sleep"]>, signal?: AbortSignal, after?: number): Promise<boolean>;
+  /** No read on the key is sent for `ms`: monid holds it. */
+  hold(ms: number): void;
+};
+/** One server's reads of monid's listing and inspects, shared by its saves, and the pace of each key's (monidReads). */
+export type MonidReads = Map<string, { answer: Promise<unknown>; at?: number; keep?: number }> & { readonly paces: Map<string, MonidPace>; readonly pace: { windowMs: number; limit: number } };
 /** The reads one server's saves share, by key and what is read: a read out now is joined, not sent again, and one that
- *  answered is reused for SHARED_READ_MS. One that failed is dropped once it ends: the next save reads anew. */
-export const monidReads = (): MonidReads => new Map();
+ *  answered is reused for SHARED_READ_MS (an inspect for PIN_READ_MS). One that failed is dropped once it ends: the
+ *  next save reads anew. Each key's reads are paced (monidPace): at most `limit` in any `windowMs`. */
+export const monidReads = (pace: { windowMs: number; limit: number } = { windowMs: PACE_WINDOW_MS, limit: PACE_LIMIT }): MonidReads =>
+  Object.assign(new Map(), { paces: new Map<string, MonidPace>(), pace });
+/** The pace of one key's reads: at most `limit` sent in any `windowMs`, each at once while there is room, and none while
+ *  monid holds the key. */
+export function monidPace({ windowMs, limit }: { windowMs: number; limit: number }): MonidPace {
+  /** When each read inside the last window went or is to go, in order. */
+  const sends: number[] = [];
+  let heldUntil = 0;
+  return {
+    async slot(end, sleep, signal, after = 0) {
+      const now = Date.now();
+      while (sends.length && sends[0]! <= now - windowMs) sends.shift();
+      // The window ending at a send holds at most `limit`: the `limit`th latest send is a window before it at least.
+      const at = Math.max(now + after, heldUntil, sends.length >= limit ? sends[sends.length - limit]! + windowMs : 0);
+      if (at >= end || signal?.aborted) return false;
+      let i = sends.length;
+      while (i > 0 && sends[i - 1]! > at) i--;
+      sends.splice(i, 0, at);
+      if (at > now) await sleep(at - now, signal);
+      return !signal?.aborted;
+    },
+    hold(ms) {
+      heldUntil = Math.max(heldUntil, Date.now() + ms);
+    },
+  };
+}
+/** The pace `reads` keeps for the key `keyId` names, made at its first read. */
+function paceOf(reads: MonidReads, keyId: string): MonidPace {
+  let pace = reads.paces.get(keyId);
+  if (!pace) reads.paces.set(keyId, (pace = monidPace(reads.pace)));
+  return pace;
+}
 
 /** `read`'s answer, shared through `reads` under `id` (monidReads): joined while it is out, kept while `kept` says it
  *  answered. A save that joins a read another started waits on it until its own `end` at most, then has `late()`.
  *  Without `reads`, read alone. */
-function sharedRead<T>(reads: MonidReads | undefined, id: string, read: () => Promise<T>, kept: (answer: T) => boolean, end: number, late: () => T): Promise<T> {
+function sharedRead<T>(reads: MonidReads | undefined, id: string, read: () => Promise<T>, kept: (answer: T) => boolean, end: number, late: () => T, keep = SHARED_READ_MS): Promise<T> {
   if (!reads) return read();
   const now = Date.now();
-  for (const [one, entry] of reads) if (entry.at !== undefined && now - entry.at >= SHARED_READ_MS) reads.delete(one);
+  for (const [one, entry] of reads) if (entry.at !== undefined && now - entry.at >= (entry.keep ?? SHARED_READ_MS)) reads.delete(one);
   const had = reads.get(id);
   if (had) {
     if (had.at !== undefined) return had.answer as Promise<T>;
@@ -323,7 +386,8 @@ function sharedRead<T>(reads: MonidReads | undefined, id: string, read: () => Pr
     const lateness = new Promise<T>((resolve) => (timer = setTimeout(() => resolve(late()), Math.max(0, end - now))));
     return Promise.race([had.answer as Promise<T>, lateness]).finally(() => clearTimeout(timer));
   }
-  const entry: { answer: Promise<T>; at?: number } = {
+  const entry: { answer: Promise<T>; at?: number; keep?: number } = {
+    keep,
     answer: read().then(
       (answer) => {
         if (reads.get(id) !== entry) return answer;
@@ -382,13 +446,13 @@ export async function pinMonid(grants: readonly string[], options: { key: string
 /** The grants `reads` read against monid's listing into `pin`; why each that could not be is refused. */
 async function readPins(named: readonly { tool: string; parsed: ToolName }[], pin: Record<string, MonidPinBody[string]>, options: { key: string; fetch?: typeof fetch; signal?: AbortSignal; sleep?: MonidOptions["sleep"]; shared?: MonidReads; readsEnd: number }): Promise<{ tool: string; message: string }[]> {
   const { readsEnd } = options;
-  const client = monidClient({ key: options.key, readsEnd, ...(options.fetch ? { fetch: options.fetch } : {}), ...(options.sleep ? { sleep: options.sleep } : {}) });
   // monid's own words, which a save's refusal returns to its caller: the key they were read with cut from them, in
   // every form a run's error is redacted of (key-refusal.ts redacted).
   const key = options.key;
   const said = (error: unknown) => redacted(String(error), [key]);
   // The shared reads are told apart by a digest of the key they were read with, never the key.
   const keyId = createHash("sha256").update(key).digest("hex");
+  const client = monidClient({ key, readsEnd, ...(options.fetch ? { fetch: options.fetch } : {}), ...(options.sleep ? { sleep: options.sleep } : {}), ...(options.shared ? { pace: paceOf(options.shared, keyId) } : {}) });
   const refused: { tool: string; message: string }[] = [];
   // Each endpoint to pin, by catalog name: each wildcard's provider's as monid lists them, then the grants' own.
   const wanted = new Map<string, { provider: string; endpoint: string }>();
@@ -427,7 +491,7 @@ async function readPins(named: readonly { tool: string; parsed: ToolName }[], pi
   const inspectOne = async (): Promise<void> => {
     for (let next = queue.shift(); next; next = queue.shift()) {
       const [tool, at] = next;
-      const res = await sharedRead(options.shared, `${keyId} inspect ${JSON.stringify([at.provider, at.endpoint])}`, () => client.inspect(at, options.signal), (answer) => answer.error === undefined, readsEnd, (): MonidAnswer => ({ error: OUT_OF_TIME }));
+      const res = await sharedRead(options.shared, `${keyId} inspect ${JSON.stringify([at.provider, at.endpoint])}`, () => client.inspect(at, options.signal), (answer) => answer.error === undefined, readsEnd, (): MonidAnswer => ({ error: OUT_OF_TIME }), PIN_READ_MS);
       if (res.status === 404) refused.push({ tool, message: `monid lists no endpoint ${at.endpoint} of a provider ${at.provider}.` });
       else if (res.error !== undefined) refused.push({ tool, message: `${tool} could not be pinned: monid's listing of it could not be read (${said(res.error)}).` });
       else pin[tool] = { description: [res.description, res.summary].find((said): said is string => typeof said === "string" && said.trim() !== "")?.trim() ?? `${at.provider} ${at.endpoint}, an endpoint of monid's.`, input: inputSchema(res.input), usd: fixedUsd(res.price) ?? null };
