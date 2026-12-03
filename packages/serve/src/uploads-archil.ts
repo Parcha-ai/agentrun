@@ -10,8 +10,9 @@
 // - At a run's start with file_ids (placeRunFiles), before its row is written: the run's disk is resolved as its claim
 //   resolves it (workspace/run-disk.ts runDiskOf: the launch's, else its agent's, made when the agent has none), and each
 //   file is copied into the run's folder at work/inputs/<path> as a claim copies it in Mode 1 (uploads.ts
-//   copyFilesInto), PLACE_CONCURRENCY at a time across every start on the server, all within PLACE_TIMEOUT_MS. A copy
-//   that fails, or runs past that, refuses the start in words, and what it wrote is removed. The launch then says so
+//   copyFilesInto), PLACE_CONCURRENCY at a time across every start on the server, all within PLACE_TIMEOUT_MS. A file
+//   whose write got no answer, or a 429 or 5xx, is written once more after COPY_AGAIN_MS (copyAgain). A copy that still
+//   fails, or runs past that, refuses the start in words, and what it wrote is removed. The launch then says so
 //   (RunLaunch.filesPlaced) and names the disk, so the claim mounts that disk and copies nothing.
 // - Retention (sweepUploads): a file older than the retention (AGENTRUN_UPLOAD_RETENTION, default 7d; "off" keeps every
 //   file) that no run in the store names is deleted. A mark of a run the store no longer has, or keeps only as a deleted
@@ -28,8 +29,9 @@ import { serialBy } from "./files.js";
 import { createHash } from "node:crypto";
 import { ID, type Json } from "./validate.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
-import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
+import { type ArchilDisk, ArchilDiskMissing, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
 import { availableDisk, diskNamed, ensureDisk } from "./workspace/archil-disks.js";
+import { stderrLog } from "./workspace/computer-intervals.js";
 import { archilApiKey } from "./workspace/archil-key.js";
 import type { ArchilControlOptions } from "./workspace/archil-mount-credential.js";
 import { archilWorkspace } from "./workspace/archil.js";
@@ -53,6 +55,29 @@ const MARKS = "runs";
  *  Archil's S3 host carries them all, and with 3 or more 10 MiB writes in flight Archil's gateway resets their streams
  *  (NGHTTP2_ENHANCE_YOUR_CALM), measured live. Two at a time copied 20 files of 10 MiB in 11 to 14 s. */
 export const PLACE_CONCURRENCY = 2;
+/** How long a file whose copy failed as copyAgain says waits before it is written once more, inside the copy's turn. */
+export const COPY_AGAIN_MS = 2_000;
+
+/** Whether a run file's write into its folder failed as one worth one more try: a call that got no answer (a lost
+ *  connection, a stream the gateway reset: no HTTP status, a network code on it or its cause), or a 429 or 5xx, after
+ *  the SDK's own short retries. Never a 4xx: the disk refused that write, and would again. */
+export function copyAgain(error: unknown): boolean {
+  if (!isWorkspaceError(error, "UNAVAILABLE")) return false;
+  let at: unknown = error.cause;
+  for (let depth = 0; depth < 5 && at !== null && typeof at === "object"; depth++, at = (at as { cause?: unknown }).cause) {
+    if (at instanceof ArchilDiskMissing) return false;
+    const status = (at as { status?: unknown }).status;
+    if (typeof status === "number") return status === 429 || (status >= 500 && status <= 599);
+    const code = (at as { code?: unknown }).code;
+    if (typeof code === "string" && NETWORK_CODE.test(code)) return true;
+    if ((at as { message?: unknown }).message === "fetch failed") return true;
+  }
+  return false;
+}
+/** Node's and undici's codes for a call that got no answer: a socket's (ECONNRESET, EPIPE...), undici's, an HTTP/2
+ *  stream's or session's. */
+const NETWORK_CODE = /^(?:E[A-Z]+|UND_ERR_[A-Z_]+|ERR_HTTP2_[A-Z_]+)$/;
+
 /** How long a start may spend copying its files (and making its agent's disk, when it has none) before it is refused:
  *  well inside a client's read timeout of a start (grep reads one for 90 s). */
 export const PLACE_TIMEOUT_MS = 45_000;
@@ -395,7 +420,9 @@ export function archilUploads(options: ArchilUploadsOptions) {
       const runDisk = diskOf(open.settings, open.key, disk.diskId);
       runs = archilWorkspace(runDisk, `agents/${agentDirName(agentId)}/runs`, { queueMs: 5_000 });
       await uploads.mark(ids, runId);
-      await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId)), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn: copying, signal });
+      // Archil's own words for a failed write go to the runner log under this run's id.
+      const tell = { runId, log: stderrLog, secrets: [open.key] };
+      await copyFilesInto(archilWorkspace(runDisk, runKey(agentId, runId), { tell }), files, (file) => uploads.bytes(file), { concurrency: PLACE_CONCURRENCY, turn: copying, signal, again: { when: copyAgain, afterMs: COPY_AGAIN_MS } });
     })();
     /** Removes what the placing wrote, once every read and write it started has settled, so none lands after. */
     const undo = async (): Promise<void> => {

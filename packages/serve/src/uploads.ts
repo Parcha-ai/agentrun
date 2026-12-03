@@ -532,14 +532,20 @@ export async function readyFilesOf(ids: readonly unknown[], get: (id: string) =>
   return files;
 }
 
+/** When a file's failed write is made once more (copyFilesInto `again`): `when` says which failures are, and `afterMs` is
+ *  the pause before the second write. */
+export type CopyAgain = { readonly when: (error: unknown) => boolean; readonly afterMs: number };
+
 /** Copies `files` into the workspace's `inputs/` (Uploads.copyInto), each at its `path` with its folders: a name taken
  *  already (the same path twice, a file where another's folder goes, or what the folder held before) gets the next free
  *  suffix (`notes-2.txt`, `docs-2/`), the same for the same files in the same order, every name chosen before the first
  *  byte is written. Each copy is a new file written whole by the Workspace. `read`: a file's bytes. `concurrency`: how
  *  many files are read and written at once (default 1, one after another); `turn`: each file's read and write runs
  *  inside it, as a limit shared with other copies (slots) takes them; `signal`: stops the copy before its next file,
- *  rejecting with the signal's reason. */
-export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal } = {}): Promise<void> {
+ *  rejecting with the signal's reason; `again`: a file whose write failed as `again.when` says is written once more,
+ *  whole, `again.afterMs` later and inside its turn, unless the signal has stopped the copy by then (a write replaces,
+ *  so a second one lands the same bytes). */
+export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain } = {}): Promise<void> {
   await uploadTestHooks.beforeCopy?.(workspace);
   const names = takenNames(workspace);
   // inputs/message.md is the run's message's (MESSAGE_FILE), never an upload's.
@@ -563,7 +569,16 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
         signal?.throwIfAborted();
         await turn(async () => {
           signal?.throwIfAborted();
-          await workspace.write(to, await read(file));
+          const bytes = await read(file);
+          try {
+            await workspace.write(to, bytes);
+          } catch (error) {
+            if (again === undefined || !again.when(error)) throw error;
+            signal?.throwIfAborted();
+            await new Promise((resolve) => setTimeout(resolve, again.afterMs));
+            signal?.throwIfAborted();
+            await workspace.write(to, bytes);
+          }
         });
       } catch (error) {
         failed = true;

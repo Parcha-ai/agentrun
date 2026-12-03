@@ -10,7 +10,8 @@
 //   internally, and no exported part of it says which it is. The same URL goes to the SDK's public `s3BaseUrl` option and to the ranged read below, so both talk to one
 //   endpoint. Since the account key goes to it, it must be https on an Archil host for the disk's region (the live one:
 //   s3.green.us-east-1.aws.prod.archil.com for aws-us-east-1); plain http only to this machine's loopback, in tests.
-// - Objects: putObject is one PUT up to 16 MiB, above it a multipart upload that appears whole when it completes;
+// - Objects: putObject is one PUT up to 16 MiB, above it a multipart upload that appears whole when it completes (its
+//   parts sent one at a time here, PARTS_AT_ONCE, not the SDK's 4);
 //   appendObject takes at most 1 MiB a call and the SDK never retries it (a retry could append twice); deleteObject is
 //   idempotent; listObjects is ListObjectsV2, one level under a "/" delimiter unless recursive, in pages. The disk is a
 //   filesystem, so "a/" is a directory: putting an empty "a/" makes one. There is no rename, copy or link call.
@@ -215,6 +216,11 @@ const READ_TIMEOUT_MS = 60_000;
  *  size of each part. */
 const ONE_PUT_MAX = 16 * 1024 * 1024;
 const PUT_TRIES = 3;
+/** How many parts of one putObject above ONE_PUT_MAX are sent at once: one, as #putNewInParts sends them. The SDK's
+ *  default is 4, and the server's one HTTP/2 connection to Archil's S3 host carries every write: with 3 or more large
+ *  writes in flight Archil's gateway resets their streams (uploads-archil.ts PLACE_CONCURRENCY), so two run files of
+ *  over 16 MiB copied at once were 8. With one, a write is one stream at a time whatever its size. */
+const PARTS_AT_ONCE = 1;
 /** How long one try of a create's PUT or complete may take. */
 const WRITE_TIMEOUT_MS = 300_000;
 const transient = (status: number): boolean => status === 429 || status >= 500;
@@ -436,7 +442,7 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   async putObject(key: string, body: Uint8Array): Promise<void> {
-    await this.#call(({ disk }) => disk.putObject(key, body));
+    await this.#call(({ disk }) => disk.putObject(key, body, { concurrency: PARTS_AT_ONCE }));
   }
 
   async createObject(key: string, body: Uint8Array): Promise<boolean> {

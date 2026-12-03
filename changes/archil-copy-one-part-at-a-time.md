@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A run started with files over 16 MiB on an Archil server is no longer refused with "The run's files could not be copied into its folder on Archil ... Archil answered with an error" when Archil's gateway resets streams. Before this change, the SDK sent each such file's parts 4 at a time, so two files copied at once put 8 writes on the server's one HTTP/2 connection to Archil. Archil's gateway resets streams once 3 or more large writes are in flight. Every Archil write over 16 MiB now sends its parts one at a time, so the copy keeps at most 2 writes in flight, the level measured safe. This covers a run's copied files, a file written into a run's folder, and an exec's stdin. A file whose copy got no answer (a reset stream, a lost connection), or a 429 or 5xx after the SDK's own retries, is written once more, whole, 2 s later. That retry stays inside the start's 45 s copy budget and is never tried past it. A 4xx is never tried again. Archil's own words for a failed copy are now logged under the run's id (`run <id> files: <class>: ...`), not `run (unknown)`.
