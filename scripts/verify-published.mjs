@@ -96,9 +96,10 @@ export async function waitForRegistryVersions(registry, packages, { fetchImpl = 
  *  the ones its manifest names in its dependencies, peers or optional dependencies (the edges `releaseLayers` orders by), the ones
  *  their manifests name, and so on. The publish step runs it before the launcher's publish: npm accepts a package whose pins it does
  *  not list yet, and an install of it then fails with ETARGET, at any depth (the launcher pins serve, which pins dsl, the kernel and
- *  the rest). It is one wait for all of them at once. A package that pins no release package asks the registry nothing. Returns the
- *  packages it waited for, in the plan's order. */
-export async function waitForPins(root, selected, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
+ *  the rest). It is one wait for all of them at once. A package that pins no release package asks the registry nothing. With `self`,
+ *  `selected` is waited for too, in the same wait: the launcher, uploaded under a holding tag beside the others, becomes latest only
+ *  once npm lists it as well as what it pins. Returns the packages it waited for, in the plan's order. */
+export async function waitForPins(root, selected, { self = false, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
   assert.ok(releasePackages.includes(selected), `--pins selects one release package, not ${selected}`);
   const plan = JSON.parse(await readFile(join(root, '.release/release-plan.json'), 'utf8'));
   assert.equal(plan.status, 'passed');
@@ -112,6 +113,7 @@ export async function waitForPins(root, selected, { fetchImpl = fetch, wait = sl
       if (pkg && pkg.directory !== selected && !needed.has(pkg)) { needed.add(pkg); queue.push(pkg.directory); }
     }
   }
+  if (self) needed.add(plan.packages.find(pkg => pkg.directory === selected));
   const pins = plan.packages.filter(pkg => needed.has(pkg));
   if (pins.length) await waitForRegistryVersions(plan.registry, pins, { fetchImpl, wait, now, budgetMs });
   return pins.map(pkg => `${pkg.name}@${pkg.version}`);
@@ -218,23 +220,23 @@ export async function verifyPublished(root, selected, { allowAbsent = false, can
 }
 
 /** The command's arguments (`argv` as process.argv): `--package <directory|all>`, then `--allow-absent` and `--canary` in any
- *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` alone (wait for the release
- *  packages one package pins; see waitForPins). Anything else throws the usage line. */
+ *  order, each at most once (--canary: the plan is a canary from main, not a release), or `--pins` (wait for the release packages
+ *  one package pins), then optionally `--self` (and for that package too; see waitForPins). Anything else throws the usage line. */
 export function commandArgs(argv) {
-  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins';
+  const usage = 'Usage: node scripts/verify-published.mjs --package dsl|jev|pi-browser|serve|all [--allow-absent] [--canary] | --package <one> --pins [--self]';
   const flags = argv.slice(4);
-  const pins = flags.length === 1 && flags[0] === '--pins' && argv[3] !== 'all';
+  const pins = flags[0] === '--pins' && (flags.length === 1 || (flags.length === 2 && flags[1] === '--self')) && argv[3] !== 'all';
   assert.ok(argv[2] === '--package' && argv.length >= 4 && (pins || (flags.every(flag => ['--allow-absent', '--canary'].includes(flag)) && new Set(flags).size === flags.length)), usage);
-  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins };
+  return { selected: argv[3], allowAbsent: flags.includes('--allow-absent'), canary: flags.includes('--canary'), pins, self: pins && flags.includes('--self') };
 }
 
 if (isMain(import.meta)) {
-  const { selected, allowAbsent, canary, pins } = commandArgs(process.argv);
+  const { selected, allowAbsent, canary, pins, self } = commandArgs(process.argv);
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   if (pins) {
     try {
-      const listed = await waitForPins(root, selected);
-      console.log(listed.length ? `Registry lists every release package ${selected} pins: ${listed.join(', ')}.` : `${selected} pins no release package.`);
+      const listed = await waitForPins(root, selected, { self });
+      console.log(listed.length ? `Registry lists every release package ${selected} ${self ? 'needs, itself included' : 'pins'}: ${listed.join(', ')}.` : `${selected} pins no release package.`);
     } catch (error) {
       console.error(error instanceof Error ? error.message : 'Registry wait for pins failed');
       process.exitCode = 1;
