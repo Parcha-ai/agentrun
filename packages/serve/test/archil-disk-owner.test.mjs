@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
-import { archilDisk } from "../dist/workspace/index.js";
+import { archilDisk, archilWorkspace } from "../dist/workspace/index.js";
 
 const DISK = "dsk-0000000000000002";
 const ROOT = "agents/acme-0123456789abcdef/workspace";
@@ -29,12 +29,17 @@ async function s3(t) {
         response.writeHead(200, { "content-type": "application/json" });
         return response.end(JSON.stringify({ success: true, data: { id: DISK, name: "dev", organization: "o", status: "ready", provider: "aws", region: "aws-us-east-1", createdAt: "2026-12-03T00:00:00Z" } }));
       }
+      if (request.method === "GET" && (url.pathname === `/${DISK}` || url.pathname === `/${DISK}/`)) {
+        seen.push({ what: "GET", key: "", archil: {} });
+        return xml(200, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>${DISK}</Name><Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`);
+      }
       if (!url.pathname.startsWith(`/${DISK}/`)) { response.writeHead(404); return response.end(); }
       const key = url.pathname.slice(DISK.length + 2).split("/").map(decodeURIComponent).join("/");
       const query = Object.fromEntries(url.searchParams);
       const archil = Object.fromEntries(Object.entries(request.headers).filter(([name]) => name.startsWith("x-archil-")));
       const what = "uploads" in query ? "create upload" : query.uploadId !== undefined ? (request.method === "PUT" ? "part" : request.method === "POST" ? "complete" : "abort") : query.append !== undefined ? "append" : request.method;
       seen.push({ what, key, archil });
+      if (request.method === "GET") return xml(200, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>${DISK}</Name><Prefix>${query.prefix ?? ""}</Prefix><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`);
       if (what === "create upload") return xml(200, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>${DISK}</Bucket><Key>${key}</Key><UploadId>up-${++uploads}</UploadId></InitiateMultipartUploadResult>`);
       if (what === "part") { response.writeHead(200, { etag: `"part-${query.partNumber}"` }); return response.end(); }
       if (what === "complete") return xml(200, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Bucket>${DISK}</Bucket><Key>${key}</Key><ETag>"whole"</ETag></CompleteMultipartUploadResult>`);
@@ -65,4 +70,16 @@ test("archil-disk: every write that can make an object (put, conditional create,
     ["PUT", "a/put.txt"], ["PUT", "folder/"], ["PUT", "b/new.txt"], ["create upload", "c/big.bin"], ["append", "d/log.txt"], ["create upload", "e/upload.bin"],
   ]);
   for (const { what, key, archil } of makes) assert.deepEqual(archil, TOOL, `${what} ${key}: the tool user's, mode left to the gateway`);
+});
+
+test("archil workspace: its root marker, a file and a folder all go out as the tool user's: no write that can make an object leaves without the owner", async (t) => {
+  const { disk, seen } = await s3(t);
+  const ws = archilWorkspace(disk, ROOT);
+  await ws.ensureRoot();
+  await ws.write("notes/a.txt", "one");
+  await ws.mkdir("empty");
+  const writes = seen.filter(({ what }) => what !== "GET" && what !== "part" && what !== "complete" && what !== "abort" && what !== "DELETE");
+  assert.ok(writes.some(({ key }) => key === `${ROOT}/`), `the root marker was written: ${JSON.stringify(writes.map(({ key }) => key))}`);
+  assert.ok(writes.length >= 3, JSON.stringify(writes));
+  for (const { what, key, archil } of writes) assert.deepEqual(archil, TOOL, `${what} ${key}`);
 });
