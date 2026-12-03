@@ -148,6 +148,23 @@ test("on the machine: the session's model proxy starts while the catalog is read
   }
 });
 
+test("on the machine: a catalog that can't be written into codex-home fails the acquire with the model proxy closed", async () => {
+  const dir = scratch();
+  const session = join(dir, 'session');
+  const catalog = join(dir, 'bundled.json');
+  writeFileSync(catalog, JSON.stringify({ models: [entry('luna-test')] }, null, 2));
+  // The dump makes a directory where the machine writes the catalog, so the write fails after the proxy started.
+  const command = binaryIn(dir, `mkdir -p '${join(session, 'codex-home', MODEL_CATALOG_FILE)}'; cat '${catalog}'`);
+  const listening = () => process.getActiveResourcesInfo().filter((kind) => kind === 'TCPServerWrap').length;
+  for (const end = Date.now() + 10_000; listening() > 0; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "no earlier test's server is left");
+  const acquired = localMachine({ dir: session, env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r4' }, model: gatewayHandler(route) });
+  const machine = await acquired.then((m) => m, (err) => err);
+  if (!(machine instanceof Error)) await machine.close();
+  assert.ok(machine instanceof Error, 'the acquire fails');
+  assert.match(machine.message, /EISDIR|illegal operation on a directory/);
+  assert.equal(listening(), 0, 'the model proxy is closed when the acquire fails');
+});
+
 test("a catalog that can't be read is said with the binary's name only: no host path, and no CODEX_HOME of its own", async () => {
   const bin = { command: '/opt/secret-place/bin/codex-b' };
   // It doesn't start: the spawn's error names the binary by its full path.
