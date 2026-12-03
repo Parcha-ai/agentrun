@@ -106,15 +106,6 @@ const allowedExtraFiles = {
   computer: ['package/media/Dockerfile', 'package/documents/Dockerfile', 'package/documents/documents.sh', 'package/box/agentrun-archil', 'package/box/Dockerfile', 'package/box/install.sh', 'package/box/build-daytona.py', 'package/box/build-modal.py', 'package/box/build-e2b.mjs', 'package/box/recipe.mjs', 'package/box/recipe.d.mts', 'package/box/README.md'],
   agentrun: ['package/bin/agentrun.mjs', 'package/lib/start.mjs', 'package/lib/cli.mjs', 'package/lib/local.mjs', 'package/lib/follow.mjs', 'package/lib/commands.generated.mjs', 'package/lib/login.mjs', 'package/lib/device.mjs', 'package/lib/skill.mjs', 'package/lib/template.mjs', 'package/lib/export.mjs', 'package/lib/share.mjs', 'package/lib/service.mjs', 'package/lib/tailscale.mjs', 'package/lib/harness.mjs', 'package/lib/public-url.mjs', 'package/lib/doctor.mjs', 'package/lib/deploy.mjs', 'package/lib/target.mjs', 'package/lib/own.mjs', 'package/lib/race.mjs', 'package/install.sh'],
 };
-/** `allowances` (each `[file, ...]`, the file a path in the package) for an archive whose JavaScript is bundled
- *  (scripts/pack-packages.mjs, `bundledFrom`): an allowance reviewed for a dist module applies to the bundled file that holds
- *  that module's code. A pattern, or a file no bundle holds, stays as it is. */
-function bundledAllowances(allowances, bundledFrom) {
-  if (!bundledFrom) return allowances;
-  const holder = new Map(Object.entries(bundledFrom).flatMap(([file, modules]) => modules.map(module => [module, file])));
-  return allowances.map(([file, ...rest]) => [typeof file === 'string' ? (holder.get(file) ?? file) : file, ...rest]);
-}
-
 const allowedEndpoints = {
   'run-adapters-claude-agent': [
     // The test kit's scripted Anthropic API (`./testing`) listens on the loopback interface, on a port it chose.
@@ -240,7 +231,6 @@ try {
     const cwd = join(root, 'packages', directory);
     const manifest = await json(join(cwd, 'package.json'));
     const packed = await packPackage(root, directory, temporary, env);
-    const endpoints = bundledAllowances(allowedEndpoints[directory] ?? [], packed.bundledFrom);
     assert.equal(packed.name, manifest.name);
     assert.equal(packed.version, manifest.version);
     const tarball = join(temporary, packed.filename);
@@ -272,7 +262,7 @@ try {
     for (const name of names.filter(n => !n.endsWith('/'))) {
       const content = await readFile(join(extracted, name), 'utf8');
       const decoded = content.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
-      const scanned = endpoints.reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
+      const scanned = (allowedEndpoints[directory] ?? []).reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
       const scannedDecoded = scanned.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
       for (const [kind, pattern] of forbid) assert.ok(!pattern.test(scanned) && !pattern.test(scannedDecoded), `${kind} found in ${manifest.name}/${name}; content omitted`);
       // What published text never says (published-text.denylist): a packed file is checked under its repository path, where
@@ -295,7 +285,7 @@ try {
     const fileHash = createHash('sha256').update(await readFile(tarball)).digest('hex');
     receipt.packages.push({ name: manifest.name, version: manifest.version, filename: packed.filename, sha256: fileHash, files: names, size: packed.size, unpackedSize: packed.unpackedSize, license: manifest.license });
     tarballs.push(tarball);
-    for (const [file, literal] of endpoints) assert.ok(usedEndpoints.has(`${file} ${literal}`), `Allowed endpoint literal no longer in ${manifest.name}: ${file} ${literal}`);
+    for (const [file, literal] of allowedEndpoints[directory] ?? []) assert.ok(usedEndpoints.has(`${file} ${literal}`), `Allowed endpoint literal no longer in ${manifest.name}: ${file} ${literal}`);
     // Every package, as packed: no dependency on or import of @workflow/*, @vercel/sandbox or @vercel/agent-runs, no Vercel
     // name or mark beyond the listed allowances, no image file, and a copied-file header only where UPSTREAM.json records it.
     // A package that carries vercel-labs/durable-harness code also ships NOTICE (upstream's copyright line verbatim), LICENSE
@@ -304,7 +294,7 @@ try {
       assert.deepEqual(await attributionProblems(join(extracted, 'package')), [], `${manifest.name}: the durable-harness attribution and boundary rules (scripts/upstream-attribution.mjs)`);
       attributed.push(manifest.name);
     } else {
-      assert.deepEqual(await boundaryProblems(join(extracted, 'package'), { allow: bundledAllowances(ALLOWED_MARKS[directory] ?? [], packed.bundledFrom) }), [], `${manifest.name}: the boundary rules every package keeps (scripts/upstream-attribution.mjs)`);
+      assert.deepEqual(await boundaryProblems(join(extracted, 'package'), { allow: ALLOWED_MARKS[directory] }), [], `${manifest.name}: the boundary rules every package keeps (scripts/upstream-attribution.mjs)`);
     }
     console.log(`Packed and inspected ${manifest.name}@${manifest.version} (${names.length} files)`);
   }

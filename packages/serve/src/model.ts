@@ -306,7 +306,12 @@ async function choose(env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefi
     const configured = configuredModels(env).includes(named);
     const id = ref ?? (configured ? undefined : named);
     const slash = id?.indexOf("/") ?? -1;
-    const sent = id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
+    // The gateway's route prefix (`agent-model/<id>`, MODEL_PROVIDER, as capabilities and the picker name its models) is
+    // AgentRun's, never part of the gateway's id: the id after it goes as the gateway names it, a namespaced one
+    // (fireworks/kimi-k3) whole, whether the gateway takes ids bare or whole. Sent with the prefix, a gateway that takes
+    // ids whole refuses every such model ("Invalid model name passed in model=agent-model/…").
+    const routed = !configured && id !== undefined && id.startsWith(`${MODEL_PROVIDER}/`) && id.length > MODEL_PROVIDER.length + 1;
+    const sent = routed ? id.slice(MODEL_PROVIDER.length + 1) : id && !configured && env.AGENT_MODEL_GATEWAY_IDS === "bare" ? id.slice(slash + 1) : named;
     return { model: { provider: MODEL_PROVIDER, modelId: sent }, ...(id && slash > 0 ? { namedProvider: id.slice(0, slash) } : {}) };
   }
   if (!named) return { why: withPlanWords(env, harness, `${none}: ${ollamaWouldRun(env, harness) ? START_OLLAMA : ""}${ADD_A_KEY}`), host: true, needs: "key" };

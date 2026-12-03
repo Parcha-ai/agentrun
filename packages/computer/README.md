@@ -1398,6 +1398,12 @@ runs on the VM runtime, or on gVisor for a GPU computer (below). Its unit tests 
   Modal's command router, not the sandbox's network, so network none still works. A Docker-gated test
   (`test/docker/pid1-commands.docker.test.mjs`) runs the entrypoint, the install and the bridge in a root container with
   no network.
+- **After the first create, from a baked image.** The provider bakes the image with the daemon installed
+  (`Sandbox.snapshotFilesystem`, kept a day, `ttlMs`) from a seed sandbox made for it alone (command `sleep 300`),
+  which is terminated once the image is made. Each later create is a new sandbox from that image (`images.fromId`).
+  Its one `verify` command reads the daemon back, checks it against the create's sha256 and writes the marker the
+  entrypoint waits for: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image"). The bake is scoped
+  to the client's token id, server and app, so it needs a token id in the client's profile.
 - **The daemon becomes the computer's user.** Modal containers always run as root and ignore an image's `USER`, so
   `--user` is how a Modal computer gets the non-root default the protocol asks for (2510:2510, or the `daemonUser`
   option), or the uid its spec asks for (`spec.user`, a uid or uid:gid in numbers). Init leaves itself and every program
@@ -1581,6 +1587,11 @@ snapshot gives the sandbox its class and its size. `image: "default"` sends no s
 the sandbox from its default snapshot; the provider never guesses a snapshot's name. (A snapshot that is itself named
 `default` is reached by its id.) Create records the image it was asked for in the label `agentrun.computer.image`,
 beside the deadline's in the provider's own namespace, and attach reports that as `image`.
+
+A Daytona computer is never baked ([PROVIDERS.md](PROVIDERS.md), "A baked image"): every create on connect exec
+uploads and installs the daemon. Daytona's hosted cloud refuses a snapshot over a sandbox's commit ("imageName may not
+reference an internal Daytona snapshot registry"), and a sandbox made from the commit alone took 2.4-4.5 s to create
+live, against 63-122 ms from Daytona's default pool.
 
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
@@ -2112,6 +2123,35 @@ The clouds whose docs say they speak E2B's API, and what each needs. None of the
 | Tencent Cloud Agent Runtime | `AGENTRUN_E2B_DOMAIN`, the endpoint its docs give | not yet run live |
 
 ### How the daemon gets in, and how it is reached
+
+The steps below are the first create of a template. After it, the provider bakes the template with the daemon
+installed into a full snapshot, memory and disk (`Sandbox.createSnapshot`, `mode: "full"`, named
+`agentrun-seed-<account and template, 8 hex>-<daemon's sha256, 12>`) from a seed sandbox made for it alone, which is
+killed once the snapshot is made. The name is the same in every process: one that starts again finds it
+(`Sandbox.listSnapshots`) and bakes nothing, and a bake of a name E2B holds builds over that template, never beside it.
+Each later create is a new sandbox resumed from that snapshot. Nothing of ours runs in the seed when it is taken: its
+env is E2B's alone, the upload and the install have exited, and init never started, so the only thing of ours in it is
+computerd at `/opt/agentrun/computerd` (0755, root's, its bytes read back to the daemon's sha256). Its one `ready`
+command reads the daemon back and checks it against the create's sha256, then closes the session buses and starts
+init: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image"). E2B keeps a snapshot until it is
+deleted, so after each bake the provider lists this key's snapshots of the same account and template
+(`Sandbox.listSnapshots`: each one's id, `team/name:tag`, and its names, `team/name`), reads each one's template by
+the name it listed (`GET /templates/aliases/{team/name}` for its template id, then `GET /templates/{templateID}`;
+`GET /templates/{snapshot id}` answers 404) and deletes, by the id the listing gave (`Sandbox.deleteSnapshot`), those
+of another daemon build whose `lastSpawnedAt`, else `createdAt`, is more than 7 days old (`bake.sweepAfterMs`), never
+the current build's. Live on 12-03, a sandbox made from a snapshot left its template's `lastSpawnedAt` null and
+`spawnCount` 0, so an E2B snapshot's age counts from its making: an old build still in use by a process of another
+daemon build is deleted all the same, and that process's next create from it fails `not_found`, drops the image and
+installs and bakes again. A cloud that speaks E2B's API without snapshots fails the bake once every 10 minutes, said on
+`onNote`, and installs as before.
+
+Sandboxes resumed from one snapshot share the seed's kernel memory, its `boot_id` too, as plain creates from one E2B
+template already do (three creates from E2B's base template read one `boot_id` live on 12-03). One thing in this repo
+keys off `boot_id`: serve's `processIdentity` (packages/serve/src/harness-install.ts), `<boot_id>:<process start>`,
+the owner of an install or CLI-learning hold (`takeHold`) on the server's own host, which tells a live owner from one a
+reboot ended. It never runs in a computer, and no hold is in a snapshot: the seed runs the daemon's upload and install
+alone, never serve, a harness install or a hook. A hold written in one sandbox is on that sandbox's disk, which no
+other reads, so sandboxes that share a `boot_id` never judge one hold.
 
 E2B's envd is the sandbox's first process, a systemd service with `Restart=always` (e2b-dev/infra
 `envd.service.tpl:26-30`), so computerd is a `child`, as on Daytona, and init's exit leaves the sandbox:
