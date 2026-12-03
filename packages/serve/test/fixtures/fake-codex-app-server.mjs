@@ -2,7 +2,8 @@
 // A stand-in for `codex app-server` (pane-loop.test.mjs), as far as a pane reads one: it says where it listens as Codex's
 // does, takes WebSocket clients, and keeps one thread file in its home's sessions/. At start it writes a line saying how
 // many lines the file had (a restored home has the earlier claims' lines), connects once to its environment (the
-// environments.toml url) with an initialize, and sends one model request through the provider config.toml names.
+// environments.toml url) with an initialize, and sends one model request through the provider config.toml names. Given
+// the agentrun MCP server, it lists its tools and writes them, with the session's developer instructions, as a thread line.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
@@ -37,4 +38,17 @@ const answer = await fetch(`${base}/responses`, {
   body: JSON.stringify({ model, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], stream: true }),
 }).then(async (r) => `${r.status} ${(await r.text()).length}`, (error) => `failed ${error.message}`);
 report(`model answered ${answer}`);
+// The agentrun MCP server (pane-mcp.ts), when the config names one: listed as Codex lists it (its URL, the bearer token
+// from the variable the config names), and what it offers, with the words every thread is given, kept as a thread line.
+const mcp = /^\[mcp_servers\."agentrun"\]\nurl = "([^"]+)"\nbearer_token_env_var = "([^"]+)"$/m.exec(config);
+if (mcp) {
+  const instructions = /^developer_instructions = (".*")$/m.exec(config);
+  const listed = await fetch(mcp[1], {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${process.env[mcp[2]]}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  }).then(async (r) => `${r.status} ${await r.text()}`, (error) => `failed ${error.message}`);
+  const tools = [...listed.matchAll(/"name":"([a-z_]+)"/g)].map((m) => m[1]).sort();
+  appendFileSync(thread, `${JSON.stringify({ mcp: tools.length ? tools : listed.slice(0, 200), instructions: instructions ? JSON.parse(instructions[1]) : null })}\n`);
+}
 writeFileSync(join(home, "stand-in.ready"), "1");

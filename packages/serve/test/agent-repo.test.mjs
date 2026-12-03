@@ -1,0 +1,344 @@
+// EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): the agent's repository in its workspace (runner/agent-repo.ts). The
+// server clones it once, partial, with a token that never reaches the workspace; a .git already there means nothing is
+// done; a clone that fails is told in words. A push copies the workspace's repository out and pushes from the copy with
+// a token for that one repository, never to the default branch, and no git with a token ever reads the agent's .git.
+// Git's own HTTP server on loopback stands in for GitHub, and a fake REST API for its pull requests: no network.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
+
+const { cloneAgentRepo, pushBranch, openPullRequest } = await import("../dist/runner/agent-repo.js");
+const { localWorkspace, localFolderOf } = await import("../dist/workspace/local.js");
+
+async function scratch(t) {
+  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agent-repo-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** The agent's workspace under `dir` (Mode 1: a local Workspace), or, `disk`, the same folder behind a Workspace that is
+ *  not known as a local one: what an Archil disk's is, whose exec runs on the disk at its root (Mode 2). */
+async function agentWorkspace(dir, { disk = false } = {}) {
+  const folder = join(dir, "workspace");
+  await mkdir(folder, { recursive: true });
+  const local = localWorkspace(folder);
+  if (!disk) return { folder, workspace: local };
+  const workspace = {};
+  for (const name of ["read", "write", "append", "stat", "list", "mkdir", "grep", "remove", "exec", "mountSpec", "attach"]) workspace[name] = (...args) => local[name](...args);
+  assert.equal(localFolderOf(workspace), undefined, "the disk's Workspace is not a local one");
+  return { folder, workspace };
+}
+
+/** This machine's temporary folder for the rest of test `t`, one of its own (os.tmpdir reads TMPDIR at each call): what a
+ *  clone or a push makes there is its alone, so a test reads what it left with no other test's beside it. */
+async function ownTmp(t, dir) {
+  const own = join(dir, "tmp");
+  await mkdir(own);
+  const was = process.env.TMPDIR;
+  process.env.TMPDIR = own;
+  t.after(() => {
+    if (was === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = was;
+  });
+  return own;
+}
+
+/** Every exec of a local Workspace during test `t` goes through `wrap`. */
+function spyExec(t, wrap) {
+  const proto = Object.getPrototypeOf(localWorkspace(tmpdir()));
+  const real = proto.exec;
+  proto.exec = function (argv, options) {
+    return wrap(argv, options, (argv_, options_) => real.call(this, argv_, options_));
+  };
+  t.after(() => {
+    proto.exec = real;
+  });
+}
+
+async function everyFile(dir) {
+  const out = [];
+  for (const entry of await readdir(dir, { withFileTypes: true, recursive: true })) if (entry.isFile()) out.push(await readFile(join(entry.parentPath, entry.name), "latin1"));
+  return out.join("\n");
+}
+
+const system = (name) => execFileSync("/bin/sh", ["-c", `command -v ${name}`], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }).trim();
+
+/** A git in front of the exec's PATH that logs, per call, whether the Authorization header is in its environment, its
+ *  working directory, and its arguments, then runs the real one. */
+async function gitSpy(t, dir) {
+  const spy = join(dir, "spy");
+  const log = join(dir, "git-calls.log");
+  await mkdir(spy);
+  writeFileSync(join(spy, "git"), `#!${system("sh")}\nprintf '%s\\t%s\\t%s\\n' "\${GIT_CONFIG_VALUE_0+header}" "$(pwd)" "$*" >> '${log}'\nexec '${system("git")}' "$@"\n`, { mode: 0o755 });
+  spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } }));
+  return {
+    log,
+    calls: () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => {
+      const [header, cwd, args] = line.split("\t");
+      return { header: header === "header", cwd, args };
+    }),
+  };
+}
+
+/** acme/private on a git server that takes only the token's header, partial clones and pushes allowed, and a mint
+ *  that gives that token and records each ask. */
+async function privateRepo(t, dir) {
+  const gh = join(dir, "gh");
+  const pull = pullRepo(gh, "acme/private", { shared: 3, ahead: 2, behind: 2 });
+  for (const [key, value] of [["uploadpack.allowFilter", "true"], ["uploadpack.allowAnySHA1InWant", "true"], ["http.receivepack", "true"]]) git(pull.bare, "config", key, value);
+  const token = `ghs_${"K".repeat(36)}`;
+  const authorization = `Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
+  const server = await gitHttp(t, gh, { authorization });
+  const mints = [];
+  const revoked = [];
+  const held = [];
+  return {
+    ...server, pull, token, authorization, mints, revoked, held,
+    secrets: [token, authorization, authorization.slice("Basic ".length)],
+    access: {
+      mint: async (target, permissions) => (mints.push({ target, permissions }), { ok: true, token, expires_at: Date.now() + 3600_000 }),
+      revoke: async (gone) => void revoked.push(gone),
+      hold: (secrets) => held.push(...secrets),
+      web: server.url,
+    },
+  };
+}
+
+for (const disk of [false, true]) {
+  const mode = disk ? "Mode 2 (an exec on the disk)" : "Mode 1 (cloned privately, copied in)";
+  test(`${mode}: the clone is partial with the default branch's whole history, a local branch tracking a plain origin, the token for that one repository (contents read) revoked after, and nothing of it in the workspace`, { timeout: 120_000 }, async (t) => {
+    const dir = await scratch(t);
+    const gh = await privateRepo(t, dir);
+    const { folder, workspace } = await agentWorkspace(dir, { disk });
+    const tmp = await ownTmp(t, dir);
+    await mkdir(join(folder, "notes"));
+    writeFileSync(join(folder, "notes", "mine.md"), "the agent's own notes\n");
+    const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+    assert.equal(made.cloned, true, made.note);
+    assert.equal(git(folder, "symbolic-ref", "HEAD"), "refs/heads/main", "the default branch is checked out as a branch");
+    assert.equal(git(folder, "rev-parse", "HEAD"), gh.pull.base, "at the default branch's tip");
+    assert.equal(git(folder, "rev-parse", "--abbrev-ref", "main@{upstream}"), "origin/main", "tracking origin");
+    assert.equal(git(folder, "rev-list", "--count", "HEAD"), "5", "the whole history of the branch");
+    assert.equal(git(folder, "remote", "get-url", "origin"), `${gh.url}/acme/private.git`, "a plain URL, no credential");
+    assert.equal(git(folder, "config", "remote.origin.promisor"), "true");
+    assert.equal(git(folder, "config", "remote.origin.partialclonefilter"), "blob:none", "partial");
+    assert.equal(readFileSync(join(folder, "main.txt"), "utf8"), "base 1\n", "the tip's files are there");
+    assert.equal(git(folder, "status", "--porcelain", "--untracked-files=no"), "", "the work tree is the branch's");
+    assert.equal(readFileSync(join(folder, "notes", "mine.md"), "utf8"), "the agent's own notes\n", "the workspace's own files are kept");
+    assert.deepEqual(gh.mints, [{ target: { repo: "acme/private" }, permissions: { contents: "read" } }]);
+    assert.deepEqual(gh.revoked, [gh.token], "revoked once the clone was done");
+    assert.ok(gh.held.includes(gh.token), "held by the run's redactor before it was used");
+    assert.ok(gh.seen.length > 0 && gh.seen.every((request) => request.authorization === gh.authorization), "every request to GitHub carried the token");
+    const config = readFileSync(join(folder, ".git", "config"), "utf8");
+    assert.ok(!/extraheader|x-access-token|credential/i.test(config), config);
+    const left = await everyFile(folder);
+    for (const secret of gh.secrets) assert.ok(!left.includes(secret), "no file of the workspace holds the token");
+    assert.ok(!made.note.includes(gh.token));
+    assert.match(made.note, /cloned the repository acme\/private/);
+    assert.match(made.note, /push_branch/, "the first thread is told how work leaves");
+    assert.deepEqual(await readdir(tmp), [], "no private folder is left");
+  });
+
+  test(`${mode}: the token is in the environment of the git calls that reach GitHub alone, never in an argument, the script's environment, the log or a git call that reads the workspace`, { timeout: 120_000 }, async (t) => {
+    const dir = await scratch(t);
+    const gh = await privateRepo(t, dir);
+    const { folder, workspace } = await agentWorkspace(dir, { disk });
+    const spy = await gitSpy(t, dir);
+    const envs = [];
+    spyExec(t, (argv, options, exec) => (envs.push({ argv, env: options.env, stdin: options.stdin }), exec(argv, options)));
+    const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+    assert.equal(made.cloned, true, made.note);
+    for (const { argv, env } of envs) {
+      for (const secret of gh.secrets) {
+        assert.ok(!argv.join(" ").includes(secret), "no argument of the exec");
+        assert.ok(!Object.values(env ?? {}).join(" ").includes(secret), "no variable of the exec's environment");
+      }
+    }
+    const calls = spy.calls();
+    t.diagnostic(calls.map((call) => `${call.header ? "H" : "-"} ${call.cwd} ${call.args}`).join(" | "));
+    const log = readFileSync(spy.log, "utf8");
+    for (const secret of gh.secrets) assert.ok(!log.includes(secret), "no git argument holds it");
+    const withHeader = calls.filter((call) => call.header);
+    assert.ok(withHeader.some((call) => / fetch /.test(` ${call.args} `)), "the fetch carried it");
+    for (const call of withHeader) {
+      assert.ok(call.cwd.startsWith("/tmp/agentrun-clone-"), `a git call with the token runs in the private repository, never the workspace: ${call.cwd} ${call.args}`);
+      assert.ok(!call.args.includes(folder), call.args);
+    }
+    for (const place of new Set(withHeader.map((call) => call.cwd))) assert.equal(existsSync(place), false, `the private repository is gone: ${place}`);
+  });
+}
+
+test("a .git already in the workspace (a folder, a file, a link) means nothing is done: no token, no exec", { timeout: 60_000 }, async (t) => {
+  const dir = await scratch(t);
+  for (const [kind, make] of [
+    ["folder", (folder) => git(folder, "init", "-q")],
+    ["file", (folder) => writeFileSync(join(folder, ".git"), "gitdir: /elsewhere\n")],
+    ["link", (folder) => execFileSync("ln", ["-s", "/etc", join(folder, ".git")])],
+  ]) {
+    const { folder, workspace } = await agentWorkspace(join(dir, kind));
+    make(folder);
+    const asked = [];
+    let execs = 0;
+    const counted = { ...Object.fromEntries(["read", "write", "stat", "list", "mkdir", "remove"].map((name) => [name, workspace[name].bind(workspace)])), exec: async () => (execs++, { code: 1, stdout: new Uint8Array(), stderr: "", signal: null, timedOut: false, truncated: false }) };
+    const made = await cloneAgentRepo({ workspace: counted, repo: "acme/private", mint: async (...args) => (asked.push(args), { ok: false, reason: "not_installed", message: "no" }), web: "http://127.0.0.1:9" });
+    assert.equal(made.cloned, false, kind);
+    assert.match(made.note, /cloned nothing/, kind);
+    assert.deepEqual(asked, [], `${kind}: no token was asked for`);
+    assert.equal(execs, 0, `${kind}: nothing ran`);
+  }
+  // A .git with no HEAD: an earlier copy cut short. Nothing is done, and the thread is told how to clone it again.
+  const { folder, workspace } = await agentWorkspace(join(dir, "cut"));
+  await mkdir(join(folder, ".git", "objects"), { recursive: true });
+  const made = await cloneAgentRepo({ workspace, repo: "acme/private", web: "http://127.0.0.1:9" });
+  assert.equal(made.cloned, false);
+  assert.match(made.note, /no HEAD/);
+});
+
+test("a clone that fails (the App not installed, GitHub refusing) leaves no .git, tells the thread why, and is tried again at the next pane; no repository named, nothing is cloned", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const gh = await privateRepo(t, dir);
+  const { folder, workspace } = await agentWorkspace(dir);
+  const refused = await cloneAgentRepo({ workspace, repo: "acme/private", mint: async () => ({ ok: false, reason: "not_installed", message: "no" }), web: gh.url });
+  assert.equal(refused.cloned, false);
+  assert.match(refused.note, /could not be cloned/);
+  assert.match(refused.note, /not installed on acme\/private/);
+  assert.match(refused.note, /next pane/);
+  assert.deepEqual(await readdir(folder), [], "nothing was written");
+  const wrong = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access, mint: async () => ({ ok: true, token: "ghs_wrong", expires_at: Date.now() + 1000 }) });
+  assert.equal(wrong.cloned, false);
+  assert.ok(!wrong.note.includes("ghs_wrong"), wrong.note);
+  assert.deepEqual(await readdir(folder), []);
+  const again = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+  assert.equal(again.cloned, true, again.note);
+  const none = await cloneAgentRepo({ workspace: (await agentWorkspace(join(dir, "none"))).workspace, repo: undefined });
+  assert.equal(none.cloned, false);
+  assert.match(none.note, /names no repository/);
+});
+
+/** acme/private cloned into a fresh workspace, and a commit the agent makes on `branch` (or on main). */
+async function clonedWithCommit(t, dir, { disk = false, branch } = {}) {
+  const gh = await privateRepo(t, dir);
+  const { folder, workspace } = await agentWorkspace(dir, { disk });
+  const made = await cloneAgentRepo({ workspace, repo: "acme/private", ...gh.access });
+  assert.equal(made.cloned, true, made.note);
+  if (branch) git(folder, "switch", "-q", "-c", branch);
+  writeFileSync(join(folder, "change.txt"), "the agent's change\n");
+  git(folder, "add", "change.txt");
+  git(folder, "commit", "-q", "-m", "the agent's change");
+  gh.mints.length = 0;
+  gh.revoked.length = 0;
+  gh.seen.length = 0;
+  return { gh, folder, workspace, sha: git(folder, "rev-parse", "HEAD") };
+}
+
+for (const where of ["copy", "disk"]) {
+  test(`push (${where}): the workspace's HEAD goes to its current branch with a token for the one repository (contents write) revoked after; git with the token never reads the workspace's .git, its hooks or its config`, { timeout: 120_000 }, async (t) => {
+    const dir = await scratch(t);
+    const { gh, folder, workspace, sha } = await clonedWithCommit(t, dir, { disk: where === "disk", branch: "fix-build" });
+    // The agent's .git names a hook, an fsmonitor, a URL rewrite and a header of its own: none is ever used.
+    const marks = join(dir, "marks.log");
+    await mkdir(join(folder, ".git", "hooks"), { recursive: true });
+    for (const hook of ["pre-push", "reference-transaction", "post-checkout"]) writeFileSync(join(folder, ".git", "hooks", hook), `#!/bin/sh\necho ${hook} >> '${marks}'\n`, { mode: 0o755 });
+    writeFileSync(join(dir, "fsmonitor"), `#!/bin/sh\necho fsmonitor >> '${marks}'\n`, { mode: 0o755 });
+    git(folder, "config", "core.fsmonitor", join(dir, "fsmonitor"));
+    git(folder, "config", `url.http://127.0.0.1:9/.insteadOf`, `${gh.url}/`);
+    git(folder, "config", "http.extraheader", "X-Planted: yes");
+    const spy = await gitSpy(t, dir);
+    const tmp = await ownTmp(t, dir);
+    const pushed = await pushBranch({ workspace, repo: "acme/private", ...gh.access, where });
+    assert.equal(pushed.ok, true, pushed.text);
+    assert.equal(pushed.branch, "fix-build");
+    assert.equal(pushed.sha, sha);
+    assert.equal(pushed.base, "main");
+    assert.equal(git(gh.pull.bare, "rev-parse", "refs/heads/fix-build"), sha, "the branch is on GitHub");
+    assert.equal(git(gh.pull.bare, "rev-parse", "refs/heads/main"), gh.pull.base, "the default branch is untouched");
+    assert.deepEqual(gh.mints, [{ target: { repo: "acme/private" }, permissions: { contents: "write" } }]);
+    assert.deepEqual(gh.revoked, [gh.token]);
+    assert.ok(gh.seen.every((request) => request.authorization === gh.authorization), "the right server, with the token");
+    assert.throws(() => readFileSync(marks, "utf8"), "no hook or fsmonitor of the agent's ran");
+    const calls = spy.calls();
+    t.diagnostic(calls.map((call) => `${call.header ? "H" : "-"} ${call.cwd} ${call.args}`).join(" | "));
+    const withHeader = calls.filter((call) => call.header);
+    assert.ok(withHeader.some((call) => / push /.test(` ${call.args} `)), "the push carried the token");
+    for (const call of withHeader) {
+      assert.match(call.args, /--git-dir=\/tmp\/agentrun-push-[^/ ]+\/repo\.git/, `a git with the token runs on the server's copy: ${call.cwd} ${call.args}`);
+      assert.match(call.cwd, /^\/tmp\/agentrun-push-[^/]+$/, `and in its private folder, never the workspace: ${call.cwd}`);
+    }
+    for (const place of new Set(withHeader.map((call) => call.cwd))) assert.equal(existsSync(place), false, `the server's copy is gone: ${place}`);
+    for (const call of calls) assert.ok(!/(^| )--git-dir=\.git( |$)/.test(call.args) && !call.args.includes(join(folder, ".git")), `no git reads the agent's .git: ${call.args}`);
+    if (where === "copy") for (const call of calls) assert.ok(!call.cwd.startsWith(folder), `copied out, git runs outside the workspace: ${call.cwd}`);
+    const left = await everyFile(folder);
+    for (const secret of gh.secrets) assert.ok(!left.includes(secret), "no file of the workspace holds the token");
+    for (const secret of gh.secrets) assert.ok(!pushed.text.includes(secret));
+    assert.deepEqual(await readdir(tmp), [], "no copy is left");
+  });
+
+  test(`push (${where}) never goes to the default branch, in any case of its name: nothing is pushed, and the agent is told to branch`, { timeout: 120_000 }, async (t) => {
+    const dir = await scratch(t);
+    const { gh, workspace } = await clonedWithCommit(t, dir, { disk: where === "disk" });
+    for (const branch of [undefined, "main", "MAIN"]) {
+      const pushed = await pushBranch({ workspace, repo: "acme/private", ...gh.access, where, ...(branch ? { branch } : {}) });
+      assert.equal(pushed.ok, false, String(branch));
+      assert.match(pushed.text, /default branch/, pushed.text);
+      assert.match(pushed.text, /git switch -c/);
+    }
+    assert.equal(git(gh.pull.bare, "rev-parse", "refs/heads/main"), gh.pull.base, "main never moved");
+    assert.equal(git(gh.pull.bare, "for-each-ref", "--format=%(refname)", "refs/heads/MAIN"), "");
+    assert.equal(gh.seen.filter((request) => request.url.includes("git-receive-pack") && request.method === "POST").length, 0, "no push was sent");
+  });
+}
+
+test("push: a branch given by name takes HEAD there; a ref, a workspace with no .git and no token are refused in words", { timeout: 120_000 }, async (t) => {
+  const dir = await scratch(t);
+  const { gh, workspace, sha } = await clonedWithCommit(t, dir, { branch: "work" });
+  const named = await pushBranch({ workspace, repo: "acme/private", ...gh.access, where: "copy", branch: "agent/fix-1" });
+  assert.equal(named.ok, true, named.text);
+  assert.equal(git(gh.pull.bare, "rev-parse", "refs/heads/agent/fix-1"), sha);
+  const ref = await pushBranch({ workspace, repo: "acme/private", ...gh.access, where: "copy", branch: "refs/heads/x" });
+  assert.equal(ref.ok, false);
+  assert.match(ref.text, /short name/);
+  const bare = await pushBranch({ workspace: (await agentWorkspace(join(dir, "empty"))).workspace, repo: "acme/private", ...gh.access, where: "copy" });
+  assert.equal(bare.ok, false);
+  assert.match(bare.text, /no \.git/);
+  const tokenless = await pushBranch({ workspace, repo: "acme/private", where: "copy", web: gh.url });
+  assert.equal(tokenless.ok, false);
+  assert.match(tokenless.text, /no GitHub App/);
+});
+
+test("open_pull_request: POST /repos/{repo}/pulls with a token for the one repository (pull requests write), revoked after; GitHub's refusal is told in words", { timeout: 60_000 }, async (t) => {
+  const seen = [];
+  const api = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      seen.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: body ? JSON.parse(body) : undefined });
+      if (req.method === "POST" && req.url === "/repos/acme/private/pulls" && JSON.parse(body).head === "fix-build") {
+        res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ number: 12, html_url: "https://github.com/acme/private/pull/12", state: "open" }));
+      } else res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ message: "Not Found" }));
+    });
+  });
+  await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => api.close(resolve)));
+  const url = `http://127.0.0.1:${api.address().port}`;
+  const token = `ghs_${"P".repeat(36)}`;
+  const mints = [];
+  const revoked = [];
+  const access = { repo: "acme/private", api: url, mint: async (target, permissions) => (mints.push({ target, permissions }), { ok: true, token, expires_at: Date.now() + 3600_000 }), revoke: async (gone) => void revoked.push(gone) };
+  const opened = await openPullRequest(access, { branch: "fix-build", base: "main", title: "Fix the build", body: "It builds now." });
+  assert.equal(opened.ok, true, opened.text);
+  assert.equal(opened.number, 12);
+  assert.equal(opened.url, "https://github.com/acme/private/pull/12");
+  assert.deepEqual(seen[0], { method: "POST", url: "/repos/acme/private/pulls", authorization: `Bearer ${token}`, body: { title: "Fix the build", head: "fix-build", base: "main", body: "It builds now." } });
+  assert.deepEqual(mints, [{ target: { repo: "acme/private" }, permissions: { pull_requests: "write" } }]);
+  assert.deepEqual(revoked, [token]);
+  const refused = await openPullRequest(access, { branch: "other", base: "main", title: "t", body: "" });
+  assert.equal(refused.ok, false);
+  assert.match(refused.text, /No pull request was opened/);
+  assert.ok(!refused.text.includes(token));
+});
