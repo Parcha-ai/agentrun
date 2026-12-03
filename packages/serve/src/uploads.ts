@@ -580,15 +580,14 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
     while (!failed && next < targets.length) {
       const { file, to } = targets[next++]!;
       try {
-        let bytes: Uint8Array | undefined;
         for (let tries = 1; ; tries++) {
           // Checked once the turn is had too: a file that waited for one past the deadline is not started.
           signal?.throwIfAborted();
           try {
+            // Read inside the turn each try: a file waiting for its next try holds no turn, and so none of its bytes.
             await turn(async () => {
               signal?.throwIfAborted();
-              bytes ??= await read(file);
-              await workspace.write(to, bytes);
+              await workspace.write(to, await read(file));
             });
             break;
           } catch (error) {

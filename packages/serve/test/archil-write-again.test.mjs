@@ -127,10 +127,16 @@ async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, u
   await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const disks = new Map();
   const puts = new Map();
+  const reads = new Map();
   const failing = { fail: () => undefined };
   const wrap = (disk) => new Proxy(disk, {
     get(target, name) {
       const value = Reflect.get(target, name, target);
+      // Each read of an upload's bytes (the copy's read of its file), counted by key.
+      if (typeof name === "string" && name.startsWith("getRange") && typeof value === "function") return (key, ...rest) => {
+        if (key.endsWith("/bytes")) reads.set(key, (reads.get(key) ?? 0) + 1);
+        return value.call(target, key, ...rest);
+      };
       if (name === "putObject") return async (key, body) => {
         const tries = (puts.get(key) ?? 0) + 1;
         puts.set(key, tries);
@@ -153,7 +159,8 @@ async function mode2(t, { backoff = { baseMs: 50, capMs: 50 }, placeTimeoutMs, u
   const launch = (fileIds = ids) => ({ input: { content: "x" }, title: "x", place: { mode: "runner" }, files: fileIds });
   const inputs = (run) => [...disks.values()].flatMap((disk) => [...disk.files.keys()]).filter((key) => key.includes(`/runs/${run}/work/inputs/`)).sort();
   const putsOf = (suffix) => [...puts].filter(([key]) => key.endsWith(suffix)).reduce((sum, [, n]) => sum + n, 0);
-  return { files, uploads, failing, launch, inputs, putsOf, ids };
+  const readsOf = (id) => [...reads].filter(([key]) => key.endsWith(`${id}/bytes`)).reduce((sum, [, n]) => sum + n, 0);
+  return { files, uploads, failing, launch, inputs, putsOf, readsOf, ids };
 }
 
 const resetStream = () => new TypeError("fetch failed", { cause: Object.assign(new Error("Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM"), { code: "ERR_HTTP2_STREAM_ERROR" }) });
@@ -161,13 +168,14 @@ const invalidPart = () => Object.assign(new Error("S3 CompleteMultipartUpload fa
 
 test("a start whose file copy got no answer 3 times copies it again on the backoff and starts", async (t) => {
   runnerLines(t);
-  const { files, failing, launch, inputs, putsOf } = await mode2(t);
+  const { files, failing, launch, inputs, putsOf, readsOf, ids } = await mode2(t);
   failing.fail = (key, tries) => (key.includes("/inputs/") && key.endsWith("triton.whl.02.part") && tries <= 3 ? resetStream() : undefined);
   const placed = await files.place("run-again", "agent-again", launch());
   assert.equal(placed.launch.filesPlaced, true, "the start goes on");
   assert.deepEqual(inputs("run-again").map((key) => key.split("/work/")[1]), ["inputs/head-smoke3.tar", "inputs/wheels/triton.whl.02.part"]);
   assert.equal(putsOf("inputs/wheels/triton.whl.02.part"), 4, "3 failed tries and the one that landed");
   assert.equal(putsOf("inputs/head-smoke3.tar"), 1);
+  assert.equal(readsOf(ids[1]), 4, "its bytes read again for each try, none held while it waited");
 });
 
 test("a copy waiting for its next try holds no copy slot: another start's copy goes on meanwhile", async (t) => {
