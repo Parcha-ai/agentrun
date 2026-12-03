@@ -99,18 +99,19 @@ export interface HostedTimeouts {
 	goneMs: number;
 	/**
 	 * The first pause between two reads while release waits; the pauses double up to 5 s. The longest pause between two
-	 * listings while create waits for the new computer to show: those start at 150 ms and double up to it.
+	 * listings while the check after a create looks for the new computer: those start at 150 ms and double up to it.
 	 */
 	pollMs: number;
 	/**
-	 * How long create waits for the listing to show the new computer. A computer still not listed then is read by its id:
-	 * one that reads running with its labels is kept, with a note, since a vendor's listing may trail its create (Daytona's
-	 * is eventually consistent); any other is a timeout.
+	 * How long the check after a create looks for the new computer in the vendor's listing. Create never waits for it:
+	 * until the listing shows the computer, list() and a retry of its request read it by its id. A computer still not
+	 * listed then is read by its id: one that reads running with its labels is kept, since a vendor's listing may trail
+	 * its create (Daytona's is eventually consistent); any other is deleted. Either is said on onNote.
 	 */
 	listedMs: number;
 	/**
-	 * The listing's stability window: create's wait ends once the listing has shown the new computer on two consecutive
-	 * polls, the first of them at least this long before the last, and on every poll between.
+	 * The listing's stability window: the check after a create ends once the listing has shown the new computer on two
+	 * consecutive polls, the first of them at least this long before the last, and on every poll between.
 	 */
 	listedStableMs: number;
 	/** Each root step of an Archil mount (the preflight, mount or revoke, serve), and its checkin at release. */
@@ -137,7 +138,10 @@ export interface HostedOptions {
 	 * host:port/udp, a DNS query over UDP.
 	 */
 	probeTargets?: string[];
-	/** Told what is no failure of the call it came from: a release that did not let an Archil folder go cleanly. */
+	/**
+	 * Told what is no failure of the call it came from: a release that did not let an Archil folder go cleanly, or a new
+	 * computer the vendor's listing still left out at listedMs (kept, or deleted where a read by its id finds it not running).
+	 */
 	onNote?: ProviderNote;
 	/**
 	 * The egress gateway an Archil computer's archil client reaches Archil through, `<IPv4 gateway>:<mount lane>:<data
@@ -370,15 +374,17 @@ export class HostedProvider implements ComputerProvider {
 	 *  ran (#prepare) until the create answers with it (#createOnce). */
 	readonly #given = new Map<string, ComputerResources>();
 	/** Network none's outside-address probe on a computer just started (#start), by machine id, from its start beside the
-	 *  listing's wait until the create answers with its tripwire (#createOnce). Never rejects. */
+	 *  rest of create until the create answers with its tripwire (#createOnce). Never rejects. */
 	readonly #wires = new Map<string, Promise<Result<ProbeReport>>>();
 	/**
-	 * Each computer create kept while the vendor's listing still left it out (#unlisted), by name to machine id: a retry
-	 * of its request finds it here, read by its id, where the name's listing would not show it yet. An entry goes once
-	 * the listing shows the name, a read finds the machine gone or not this one, or release deletes it. This instance's
-	 * alone: another instance's retry still waits on the listing.
+	 * Each computer create answered that the vendor's listing has not yet shown, by name to its machine id and the labels
+	 * create gave it: a retry of its request finds it here, and list() reads it, by its id, where the listing would not
+	 * show it yet. An entry goes once the listing shows the computer (#checkListed), a read finds the machine gone or not
+	 * this one, or release deletes it. This instance's alone: another instance's retry and list() go by the listing.
 	 */
-	readonly #keptUnlisted = new Map<string, string>();
+	readonly #keptUnlisted = new Map<string, { id: string; labels: Record<string, string> }>();
+	/** The stop of each create's listing check still running (#checkListed), by machine id. */
+	readonly #listing = new Map<string, AbortController>();
 	/** A dial host's server: what its machines reach, and what holds their tokens and sockets. */
 	readonly #dial: HostedDial | undefined;
 	/** The host's descriptor's mounts as its machines reach this server (mountsOf): a dial host's take no Archil mount. */
@@ -781,13 +787,15 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "converge.last", at);
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
+		this.#checkListed(ref, made.labels, signal, nameAsk(this.host, spec));
 		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
 		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
 	}
 
 	/**
 	 * Network none's tripwire on a computer create made (CreatedComputer.tripwire): the outside addresses' probe started
-	 * beside the listing's wait (#start), read once it ends. An answer from any of them, or a probe that ended in no report
+	 * once its gate passed (#start), beside the rest of create and the caller's first call, read once it ends. An answer
+	 * from any of them, or a probe that ended in no report
 	 * (it failed, exited non-zero, wrote no report or did not end within probeMs), deletes the computer and gives up its
 	 * request (no create of it makes another), and fails in words. An address that accepted and sent nothing back is said
 	 * on onNote, as the read-back's notes said it before: a firewall that accepts first and decides after looks so.
@@ -797,6 +805,7 @@ export class HostedProvider implements ComputerProvider {
 		const words = !read.ok ? `network none's tripwire could not try the outside addresses, so it proves nothing: ${read.error.message}` : probeNetworkDrift(read.value).join("; ");
 		if (read.ok) for (const note of probeNotes(read.value, "none")) this.#onNote?.({ computer: ref.name, note });
 		if (words === "") return ok(undefined);
+		this.#unkeep(ref);
 		this.#end(ref.name);
 		const killed = await this.#kill(ref.id);
 		return this.#fail("refused", `the computer ${ref.name} ${killed.ok ? "was deleted" : `could not be deleted (${killed.error.message}); it ends at its deadline`}: ${words}`);
@@ -808,7 +817,7 @@ export class HostedProvider implements ComputerProvider {
 	 * create, the entry kept: a retry never asks the vendor for a second computer while the first may still be up.
 	 */
 	async #keptOf(name: string, signal?: AbortSignal): Promise<Result<Machine | undefined>> {
-		const id = this.#keptUnlisted.get(name);
+		const id = this.#keptUnlisted.get(name)?.id;
 		if (id === undefined) return ok(undefined);
 		const read = await this.#get(id, signal);
 		if (!read.ok) return this.#fail(read.error.code, `${name} (machine ${id}), which create kept while the listing left it out, could not be read, so no second computer is made: ${read.error.message}`);
@@ -1048,7 +1057,7 @@ export class HostedProvider implements ComputerProvider {
 	 * Every machine carrying a name create gave, deleted and read back gone: for a create that may have made one whose
 	 * id never came (mayHaveMade), never after a refusal, where a machine under the name is another's. The
 	 * listing shows a new machine a moment after the vendor makes it, so it is read for the name until one shows or
-	 * listedMs passes, as create's own wait reads it. Best effort, in words. `also`: this create's run and epoch
+	 * listedMs passes, as create's listing check reads it. Best effort, in words. `also`: this create's run and epoch
 	 * (nameAsk), which a machine it made carries in its name.
 	 */
 	async #deleteNamed(name: string, also?: Record<string, string>): Promise<string> {
@@ -1188,7 +1197,7 @@ export class HostedProvider implements ComputerProvider {
 		return done;
 	}
 
-	/** The rest of #prepare from the daemon's install on: init started, its first connection checked, the listing waited for. */
+	/** The rest of #prepare from the daemon's install on: init started, its first connection checked. */
 	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const closed: string[] = [];
 		let at = performance.now();
@@ -1226,7 +1235,7 @@ export class HostedProvider implements ComputerProvider {
 			if (!inside.ok) return inside;
 			notes = inside.value;
 			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
-			// listing's wait and the caller's first call, never under create's signal; the connection closes once they end.
+			// rest of create and the caller's first call, never under create's signal; the connection closes once they end.
 			if (network === "none") {
 				const connection = opened.value;
 				wire = this.#probe(connection, ref.name).then(async (read) => {
@@ -1238,10 +1247,7 @@ export class HostedProvider implements ComputerProvider {
 		} finally {
 			if (wire === undefined) await opened.value.close();
 		}
-		at = performance.now();
-		const listed = await this.#waitListed(ref, signal, nameAsk(this.host, spec));
-		marked(mark, "listed", at);
-		return listed.ok ? ok([...closed, ...dialNotes, ...notes, ...listed.value]) : listed;
+		return ok([...closed, ...dialNotes, ...notes]);
 	}
 
 	/** What init wrote to its log (child) or the vendor's words of the machine (pid1): the end of it, or nothing. */
@@ -1536,12 +1542,25 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * Create waits until the listing shows the new computer on two consecutive polls at least listedStableMs apart (and on
-	 * every poll between), so list() shows it once create returns: a listing that showed it once and then not starts over.
-	 * The polls are 150 ms apart at first, the pause doubling up to pollMs, so a vendor slow to list costs a few calls.
-	 * A listing that has not settled by listedMs is no failure alone (#unlisted): the computer is read by its id.
+	 * The listing's check of a computer create answers, after it answers: create never waits on the vendor's listing.
+	 * Until the listing shows the computer, it is kept by its id (#keptUnlisted), so list() and a retry of its request
+	 * read it by its id. The check ends once the listing shows it on two consecutive polls at least listedStableMs apart
+	 * (and on every poll between): a listing that showed it once and then not starts over. The polls are 150 ms apart at
+	 * first, the pause doubling up to pollMs, so a vendor slow to list costs a few calls. One not settled by listedMs is
+	 * read by its id (#unlisted). The check stops, with nothing said, once release or a failed tripwire lets the computer
+	 * go (#unkeep), or create's signal aborts.
 	 */
-	async #waitListed(ref: ComputerRef, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<string[]>> {
+	#checkListed(ref: ComputerRef, labels: Record<string, string>, signal?: AbortSignal, also?: Record<string, string>): void {
+		this.#keptUnlisted.set(ref.name, { id: ref.id, labels: { ...labels } });
+		const stop = new AbortController();
+		this.#listing.set(ref.id, stop);
+		const stopped = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
+		void this.#untilListed(ref, stopped, also).finally(() => {
+			if (this.#listing.get(ref.id) === stop) this.#listing.delete(ref.id);
+		});
+	}
+
+	async #untilListed(ref: ComputerRef, signal: AbortSignal, also?: Record<string, string>): Promise<void> {
 		const { listedMs, listMs, pollMs, listedStableMs } = this.#timeouts;
 		const began = Date.now();
 		const until = began + listedMs;
@@ -1549,36 +1568,51 @@ export class HostedProvider implements ComputerProvider {
 		const seen = { polls: 0, shown: 0 };
 		for (let hits = 0, delay = Math.min(LISTED_POLL_MS, pollMs); ; delay = Math.min(delay * 2, pollMs)) {
 			const listed = await listedBy(this.host, "the listing by name", byName(ref.name), listMs, signal, also);
-			if (!listed.ok) return listed;
+			if (signal.aborted || this.#keptUnlisted.get(ref.name)?.id !== ref.id) return;
 			seen.polls += 1;
-			if (listed.value.some((machine) => machine.id === ref.id)) {
+			// A listing that failed shows nothing: the polls in a row start over, and listedMs still bounds the check.
+			if (listed.ok && listed.value.some((machine) => machine.id === ref.id)) {
 				hits += 1;
 				seen.shown += 1;
 				since ??= Date.now();
 			} else [hits, since] = [0, undefined];
-			if (hits >= LISTED_ROUNDS && since !== undefined && Date.now() - since >= listedStableMs) return ok([]);
+			if (hits >= LISTED_ROUNDS && since !== undefined && Date.now() - since >= listedStableMs) {
+				this.#keptUnlisted.delete(ref.name);
+				return;
+			}
 			if (Date.now() >= until) return this.#unlisted(ref, { ...seen, ms: Date.now() - began }, signal);
 			await pause(Math.min(delay, until - Date.now()), signal);
-			if (signal?.aborted) return this.#fail("aborted", "create was aborted while it waited for the listing");
+			if (signal.aborted) return;
 		}
 	}
 
 	/**
-	 * A new computer the listing did not show twice in a row within listedMs, read by its id: one that reads running and
-	 * carries its labels is kept, the note saying so (create already reached its daemon and checked it from inside, so only
-	 * the vendor's listing lags; list() leaves it out until that listing shows it). Any other answer, or a read that fails,
-	 * is a timeout naming the labels asked for, the machine, the polls and the time waited.
+	 * A new computer the listing did not show twice in a row within listedMs, read by its id, said on onNote with the labels
+	 * asked for, the machine, the polls and the time waited. One that reads running and carries its labels is kept (create
+	 * reached its daemon and checked it from inside, so only the vendor's listing lags; list() and a retry read it by its
+	 * id), and so is one the read could not reach: a vendor's passing error never ends a computer in use. One the read
+	 * finds not running, or not there, is deleted, never signalled, and its request ends.
 	 */
-	async #unlisted(ref: ComputerRef, seen: { polls: number; shown: number; ms: number }, signal?: AbortSignal): Promise<Result<string[]>> {
+	async #unlisted(ref: ComputerRef, seen: { polls: number; shown: number; ms: number }, signal: AbortSignal): Promise<void> {
 		const asked = Object.entries(byName(ref.name)).map(([key, value]) => `${key}=${value}`).join(", ");
 		const what = `the listing by the labels ${asked} did not show ${ref.name} (machine ${ref.id}) on ${LISTED_ROUNDS} polls in a row within ${seconds(this.#timeouts.listedMs)} (${seen.polls} polls in ${seconds(seen.ms)}, ${seen.shown} of them showed it)`;
-		const read = await this.#own(ref, signal);
-		if (signal?.aborted) return this.#fail("aborted", "create was aborted while it waited for the listing");
-		if (read.ok && read.value.state === "running") {
-			this.#keptUnlisted.set(ref.name, ref.id);
-			return ok([`${what}; a read by its id finds it running with its labels, so it is kept: the vendor's listing trails its create, and list() leaves the computer out until it shows it`]);
-		}
-		return this.#fail("timeout", `${what}; ${read.ok ? `a read by its id finds it ${read.value.state}` : `a read by its id: ${read.error.message}`}`);
+		const read = await this.#get(ref.id, signal);
+		if (signal.aborted || this.#keptUnlisted.get(ref.name)?.id !== ref.id) return;
+		const say = (note: string) => this.#onNote?.({ computer: ref.name, note: `${what}; ${note}` });
+		if (!read.ok) return say(`a read by its id failed (${read.error.message}), so it is kept: list() and a retry read it by its id`);
+		const machine = read.value !== undefined && ours(read.value.labels, ref.name) ? read.value : undefined;
+		if (machine?.state === "running") return say("a read by its id finds it running with its labels, so it is kept: the vendor's listing trails its create, and list() and a retry read the computer by its id until the listing shows it");
+		this.#unkeep(ref);
+		this.#end(ref.name);
+		const { gone } = await this.#remove(ref, machine);
+		const found = machine === undefined ? (read.value === undefined ? "none" : "another machine, not this computer") : `it ${machine.state}`;
+		say(`a read by its id finds ${found}, so it ${gone.ok ? "was deleted" : `could not be deleted (${gone.error.message}); it ends at its deadline`}`);
+	}
+
+	/** The listing's check of ref stopped, and its entry gone (#checkListed): its computer is let go. */
+	#unkeep(ref: ComputerRef): void {
+		if (this.#keptUnlisted.get(ref.name)?.id === ref.id) this.#keptUnlisted.delete(ref.name);
+		this.#listing.get(ref.id)?.abort();
 	}
 
 	/** This provider's machine for ref, as the vendor reads it, or why not. */
@@ -1717,17 +1751,27 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * Every computer this provider made that carries all of these labels, running or stopped: the listing finds them, and
-	 * a get of each reads its state, labels and end (foundBy). Its network is the one its label records, as create made
-	 * it (none without one); attach and network() read it from inside.
+	 * a get of each reads its state, labels and end (foundBy). A computer create answered that the listing does not show
+	 * yet (#keptUnlisted) is read by its id where its labels match, so a sweep finds it the moment create answers. Its
+	 * network is the one its label records, as create made it (none without one); attach and network() read it from inside.
 	 */
 	async list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
 		const problem = filterProblem(labels);
 		if (problem) return this.#fail("invalid", problem);
-		const { listMs } = this.#timeouts;
-		const listed = await foundBy(this.host, "the listing", { ...labels, [COMPUTER_LABEL]: "1" }, this.#timeouts, signal);
+		const { listMs, requestMs } = this.#timeouts;
+		const wanted = { ...labels, [COMPUTER_LABEL]: "1" };
+		const listed = await foundBy(this.host, "the listing", wanted, this.#timeouts, signal);
 		if (!listed.ok) return listed.error.code === "timeout" ? this.#fail("timeout", `list did not finish within ${seconds(listMs)}: ${listed.error.message}`) : listed;
+		const shown = new Set(listed.value.map(({ id }) => id));
+		const kept = [...this.#keptUnlisted.values()].filter((entry) => !shown.has(entry.id) && carries(entry, wanted));
+		const reads = await Promise.all(kept.map(({ id }) => readMachine(this.host, id, requestMs, signal)));
+		const machines = [...listed.value];
+		for (const read of reads) {
+			if (!read.ok) return read;
+			if (read.value !== undefined && carries(read.value, wanted)) machines.push(read.value);
+		}
 		const infos: ComputerInfo[] = [];
-		for (const machine of listed.value) {
+		for (const machine of machines) {
 			if (!ours(machine.labels) || (machine.state !== "running" && machine.state !== "stopped")) continue;
 			// list runs nothing in a computer: a computer's mount is the one its label records, under its epoch label.
 			const folder = recordedFolder(machine.labels);
@@ -1858,7 +1902,7 @@ export class HostedProvider implements ComputerProvider {
 		if (how === "detach") return this.#fail("unsupported", `the ${this.#label} provider keeps no computer for an agent (it declares no persistence), so release detach is refused: release it with delete`);
 		if (how === "stop") return this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
 		if (how !== "delete") return this.#fail("invalid", `release is "delete", not ${String(how)}`);
-		if (this.#keptUnlisted.get(ref.name) === ref.id) this.#keptUnlisted.delete(ref.name);
+		this.#unkeep(ref);
 		const found = await this.#get(ref.id);
 		if (!found.ok) return found;
 		if (found.value === undefined) {
@@ -1918,7 +1962,7 @@ const byName = (name: string): Record<string, string> => ({ [COMPUTER_LABEL]: "1
  * What a listing by a create's name asks beside byName on a host whose names carry the run and epoch (facts.labels.named):
  * the spec's run and epoch, where it has both, so the host can look up the whole name. Only asked, never required: a
  * machine of the name is kept whatever its get says of them (a sandbox before its labels file, read by its name alone).
- * Only the sweeps for a machine this create made ask it (#waitListed, #deleteNamed), and the first look for a racing
+ * Only the sweeps for a machine this create made ask it (#checkListed, #deleteNamed), and the first look for a racing
  * create's machine right after the vendor's answer, which only stops a create early: that machine's name is the whole
  * name. The first check and the convergence that settles a create look for any machine of the request, whatever run or
  * epoch it was made with.
@@ -1969,7 +2013,7 @@ export async function listedBy(host: MachineHost, what: string, labels: Record<s
 }
 
 /** Whether a machine carries every one of these labels. */
-const carries = (machine: Machine, labels: Record<string, string>) => Object.entries(labels).every(([key, value]) => machine.labels?.[key] === value);
+const carries = (machine: Pick<Machine, "labels">, labels: Record<string, string>) => Object.entries(labels).every(([key, value]) => machine.labels?.[key] === value);
 
 /**
  * The listing finds, get answers (MachineHost.list): the machines the host's listing by labels names, each read now by

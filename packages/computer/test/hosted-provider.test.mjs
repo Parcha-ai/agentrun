@@ -451,8 +451,9 @@ test("create waits while the machine starts, and answers before the listing show
 	made(await create(provider));
 	const m = only(fake);
 	assert.equal(m.state, "running");
-	// The name's listing, then the convergence reads before and after the machine's checks: none of them shows it yet.
-	assert.equal(listsBefore(), 3, "create answered with no listing of its own past the convergence reads");
+	// The name's listing, then the convergence reads before and after the machine's checks, none of them showing it yet;
+	// the check's first poll is asked as create answers.
+	assert.ok(listsBefore() <= 4, `create answered with no listing of its own past the convergence reads (${listsBefore()})`);
 	await listingQuiet(fake);
 	assert.ok(listsBefore() >= 5, "the background check polled until the listing showed it twice");
 	assert.equal(m.deleted, false);
@@ -465,7 +466,7 @@ test("create answers before the vendor's listing shows the new computer: with a 
 	const fake = fakeHost();
 	const host = { ...fake.host, list: async () => [] };
 	const { notes, onNote } = noted();
-	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 1_000, listedMs: 15_000, listedStableMs: 1_000 }, onNote });
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 15_000, listedStableMs: 1_000 }, onNote });
 	const began = Date.now();
 	let answer;
 	create(provider, { ...SPEC, labels: { team: "a" } }).then((result) => (answer = result));
@@ -616,7 +617,7 @@ test("create's background listing check stops when its computer is released or c
 	const script = `
 		import { HostedProvider } from ${JSON.stringify(new URL("../dist/hosted/provider.js", import.meta.url).href)};
 		import { fakeHost } from ${JSON.stringify(new URL("./fake-host.mjs", import.meta.url).href)};
-		const timeouts = ${JSON.stringify({ ...TIMEOUTS, listedMs: 60_000, listedStableMs: 1_000, pollMs: 1_000 })};
+		const timeouts = ${JSON.stringify({ ...TIMEOUTS, listedMs: 60_000, listedStableMs: 1_000 })};
 		const notes = [];
 		const onNote = (n) => n.note.startsWith("the listing by the labels") && notes.push(n);
 		const provider = (fake) => new HostedProvider({ ...fake.host, list: async () => [] }, { daemonPath: ${JSON.stringify(DAEMON_PATH)}, timeouts, onNote });

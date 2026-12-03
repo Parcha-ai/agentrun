@@ -71,10 +71,10 @@ export interface DaytonaProviderOptions extends Omit<HostedOptions, "desktop" | 
 	 */
 	publicEgress?: string;
 	/**
-	 * How long create waits for Daytona's label listing to show a new sandbox, in ms (timeouts.listedMs; serve's
-	 * DAYTONA_LISTED_MS): a whole number above 0, as a number or its digits. Daytona's `GET /sandbox` is eventually
-	 * consistent (an index, not the database), so a sandbox still unlisted then is read by its id and kept when it reads
-	 * started. Unset, the adapter's 15 s; timeouts.listedMs, when given, wins.
+	 * How long the check after a create looks for a new sandbox in Daytona's label listing, in ms (timeouts.listedMs;
+	 * serve's DAYTONA_LISTED_MS): a whole number above 0, as a number or its digits. Create never waits for it. Daytona's
+	 * `GET /sandbox` is eventually consistent (an index, not the database), so a sandbox still unlisted then is read by
+	 * its id and kept when it reads started. Unset, the adapter's 15 s; timeouts.listedMs, when given, wins.
 	 */
 	listedMs?: number | string;
 	/**

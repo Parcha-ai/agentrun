@@ -1738,13 +1738,14 @@ the TTL.
   name lists, as a retry does (or answers `exists` when none lists). A create that fails without a 4xx
   answer, or is aborted, may still have made the sandbox, so the adapter deletes the name it chose. Then it waits for
   `started` (polling `GET /sandbox/{id}`), pushes in and starts the daemon, checks the daemon and probes its network
-  none from inside, and waits until the label listing shows the new computer twice running. Daytona's `GET /sandbox`
-  is eventually consistent (`daytonaio/daytona@b5a5d9e7:apps/api/src/sandbox/controllers/sandbox.controller.ts:130-146`:
-  an OpenSearch index the API never writes itself), and on a hosted deployment it left new sandboxes unlisted past
-  15 s. So a sandbox still unlisted after `listedMs` (15 s unset; `listedMs` or `DAYTONA_LISTED_MS`, in ms) is read by
-  its id: one that reads `started` with its labels is kept, with a note naming the labels, the sandbox and the wait,
-  and `list()` leaves it out until the listing shows it; a retry of its request on the same provider finds it by its
-  id. Any other answer fails create `timeout` in those words. A sandbox that reads `error` or `build_failed` is gone, and create fails `vendor` with Daytona's
+  none from inside, and answers: it never waits for the label listing. Daytona's `GET /sandbox` is eventually
+  consistent (`daytonaio/daytona@b5a5d9e7:apps/api/src/sandbox/controllers/sandbox.controller.ts:130-146`: an
+  OpenSearch index the API never writes itself), and on a hosted deployment it left new sandboxes unlisted past 15 s.
+  So until the listing shows the new sandbox twice running, `list()` (and every sweep through it) and a retry of its
+  request on the same provider read it by its id, and a check after create polls the listing. A sandbox still unlisted
+  after `listedMs` (15 s unset; `listedMs` or `DAYTONA_LISTED_MS`, in ms) is read by its id: one that reads `started`
+  with its labels is kept, one that reads otherwise is deleted, and either is said on `onNote`, naming the labels, the
+  sandbox and the wait. Release, or create's signal ending, stops the check. A sandbox that reads `error` or `build_failed` is gone, and create fails `vendor` with Daytona's
   `errorReason`. Any failure or abort after the sandbox exists deletes it, and create never returns ok once its signal
   has aborted.
 - `attach({ id })` takes a sandbox id (or a computer's name, which Daytona answers to as well); `attach({ labels })`
@@ -2251,9 +2252,10 @@ words, whatever its value, and every sandbox is made with public traffic off.
   `cpus`, `memoryMb` or `pids` (a template's size is its own), `user`, `workdir` and any other field.
 - `create` waits for the sandbox to run; E2B's create options are not read back. Then the daemon: hello (version,
   `linux`, `amd64`, kind and groups), `/proc/self/status` (uid and gid 1000, no groups, `NoNewPrivs` 1, every
-  capability set zero), `/proc/self/cwd` (`/work`), `/proc/self/exe`; and for none, the probe. It waits until the label
-  listing shows the new computer, or, still unlisted after `listedMs`, keeps it when a read by its id finds it running
-  with its labels (the shared adapter's rule, as on Daytona). A failure, mismatch or abort at any step kills the sandbox and waits for it to go;
+  capability set zero), `/proc/self/cwd` (`/work`), `/proc/self/exe`; and for none, the probe. It never waits for the
+  label listing: until the listing shows the new computer, `list()` and a retry read it by its id, and a check after
+  create reads it by its id at `listedMs`, keeping one that runs with its labels and deleting any other (the shared
+  adapter's rule, as on Daytona). A failure, mismatch or abort at any step kills the sandbox and waits for it to go;
   create never returns ok once its signal has aborted.
 - `attach({ id })` or `attach({ labels })` reads the computer from E2B and, for a running computer, the daemon, as at
   create. `image` is the template create was asked for, from its label.
