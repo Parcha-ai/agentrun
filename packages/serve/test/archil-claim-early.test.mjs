@@ -1,0 +1,105 @@
+// A Mode 2 claim run in a process of its own (run-child-host.ts childLoops) begins its Archil claim (archil-claim.ts: the
+// server's Archil settings, its key, the run's disk read at Archil) as soon as its runner has read the claim, beside its
+// keys, its slot, its viewer, its tracing and its scratch, not after them at its inputs: the disk's read at Archil is one
+// round trip on the way to the run's process. The one claim begun is the one its inputs and its process use: the run's
+// disk is read at Archil once a claim. No mount credential is minted for it there: that waits for the first use of one.
+//
+// Over the control fake (archil-control-fake.mjs, a fetch with no port) and the in-memory disk: no call leaves this
+// machine.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
+
+// No host model setting or model key from this process reaches the run below: its model is the loopback gateway's.
+for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_|ARCHIL_)/.test(name)) delete process.env[name];
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
+const { computerForClaim, ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
+const { childLoops } = await import("../dist/runner/run-child-host.js");
+const { routeOf } = await import("../dist/runner/model-route.js");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+
+const RUN = "run-1";
+const AGENT = "agent-1";
+const SEAL_KEY = Buffer.alloc(32, 9);
+const DISK = { diskId: "dsk-0000000000000e01", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+after(closeOpenSessions);
+
+const until = async (done, what, ms = 60_000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await done();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+};
+
+test("a Mode 2 claim reads its run's disk at Archil while its runner still makes the claim's other steps, once, and mints nothing there", { timeout: 120_000 }, async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "archil-claim-early-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const lines = [];
+  const log = (line) => lines.push(line);
+  const gw = await startFauxGateway({ text: "done" });
+  const control = archilControlFetch({ region: DISK.region, strict: true, disks: [{ id: DISK.diskId, name: "agent-disk" }] });
+  const disk = new FakeArchilDisk();
+  disk.id = DISK.diskId;
+  let runner;
+  t.after(async () => {
+    await runner?.close().catch(() => {});
+    await gw.close();
+    await store.close().catch(() => {});
+    await server.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: AGENT, name: "Early" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: [] } });
+  await putSealedKey(server, SEAL_KEY, "ANTHROPIC_API_KEY", "fake-test-key-archil-claim-early-0001");
+  await saveArchilSettings(server, DISK);
+  await storeAgentDisk(server, AGENT, { diskId: DISK.diskId });
+  await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-archil-claim-early-0002"));
+  await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: { input: { content: "Say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5-5" } } });
+  await server.flush?.();
+  const diskRead = (one) => one.method === "GET" && one.path === `/api/disks/${DISK.diskId}`;
+  // The claim's tracing (a step before its inputs) is read only once the run's disk was read at Archil, or after 5 s
+  // with it still unread: a claim that reads the disk at its inputs, after its tracing, reads it late.
+  let early;
+  const tracing = Promise.race([
+    control.seen(diskRead).then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 5_000)),
+  ]).then((seen) => {
+    early = seen;
+    return undefined;
+  });
+  const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, AGENTRUN_TELEMETRY: "0", NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
+  const computerDeps = { kinds: KINDS, providers: {}, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log };
+  let disks = 0;
+  const deps = {
+    env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim, computerDeps, log,
+    mountControl: { baseUrl: control.baseUrl, fetch: control.fetch },
+    makeArchilDisk: () => (disks += 1, disk),
+  };
+  const createLoop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log, tracing });
+  runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000, createLoop });
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return ["ended", "failed", "stopped", "parked"].includes(now.state) && now.runner === null && now;
+  }, "the run rests");
+  assert.equal(row.state, "ended", lines.slice(-30).join("\n"));
+  assert.equal(early, true, "the run's disk was read at Archil before the claim's tracing was read, not at its inputs after it");
+  assert.equal(control.requests.filter(diskRead).length, 1, `the run's disk read at Archil once for the claim: ${JSON.stringify(control.requests.map((one) => `${one.method} ${one.path}`))}`);
+  assert.equal(disks, 1, "one disk client made for the claim");
+  assert.deepEqual(control.requests.filter((one) => one.method === "POST"), [], "no mount credential minted (and no disk made) for a run with no computer");
+});
