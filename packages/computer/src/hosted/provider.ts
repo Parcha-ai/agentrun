@@ -68,7 +68,7 @@ import {
 	type ReleaseHow,
 	runLifetimeMs,
 } from "../provider.js";
-import type { DaemonMethod, DaemonMethods } from "../protocol.js";
+import type { ComputerClient, DaemonMethod, DaemonMethods } from "../protocol.js";
 import { type ComputerError, failFor, ok, type Result } from "../result.js";
 import { daemonWatch, type ScreenWatch, type ScreenWatchHandlers, type WatchOptions } from "../screen-watch.js";
 import { countTested } from "../test-connection.js";
@@ -1542,8 +1542,9 @@ export class HostedProvider implements ComputerProvider {
 			if (!inside.ok) return inside;
 			notes = inside.value;
 			// Over a bridge, this connection, its daemon just checked, is kept for the computer's first connect (#kept), with
-			// the hello read last (a desktop's, once its display answered). A dial machine's is the hub's socket: closed.
-			const held = this.#dialing ? undefined : this.#keep(ref, { ...opened.value, hello: inside.hello ?? opened.value.hello }, spec.mount?.kind === "archil");
+			// the hello read last (a desktop's, once its display answered), until its bridge ends. A dial machine's is the hub's
+			// socket: closed.
+			const held = this.#dialing ? undefined : this.#keep(ref, { ...opened.value, hello: inside.hello ?? opened.value.hello }, spec.mount?.kind === "archil", opened.ended);
 			kept = held !== undefined;
 			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
 			// rest of create and the caller's first call, never under create's signal; its lease closes once they end.
@@ -1683,7 +1684,7 @@ export class HostedProvider implements ComputerProvider {
 		const download = this.host.download?.bind(this.host);
 		const { execMs, uploadMs } = this.#timeouts;
 		const connection = download === undefined ? opened.value : downloadingConnection(this.host, download, ref.id, opened.value, { execMs, downloadMs: uploadMs });
-		return ok(deletedSaid(this.host, ref, this.#label, requestMs, connection));
+		return { ...ok(deletedSaid(this.host, ref, this.#label, requestMs, connection)), ...(opened.ended ? { ended: opened.ended } : {}) };
 	}
 
 	/** #open, tried again while the bridge finds no daemon listening, until hello or helloMs in all. */
@@ -1963,12 +1964,24 @@ export class HostedProvider implements ComputerProvider {
 		this.#listing.get(ref.id)?.abort();
 	}
 
-	/** connection, create's checked one, kept for ref's first connect (#kept): the held connection, its first lease set aside. */
-	#keep(ref: ComputerRef, connection: ComputerConnection, archil: boolean): Shared {
+	/**
+	 * connection, create's checked one, kept for ref's first connect (#kept): the held connection, its first lease set
+	 * aside. Once its bridge ends (ended: its close, or the vendor's end of the machine), nothing is kept: a later connect
+	 * reads the machine. A first lease no connect took is closed then; one a connect took stays its caller's to close, so
+	 * its calls keep their answers (deletedSaid).
+	 */
+	#keep(ref: ComputerRef, connection: ComputerConnection, archil: boolean, ended?: Promise<void>): Shared {
 		const held = shared(connection, () => {
 			if (this.#kept.get(ref.id)?.held === held) this.#kept.delete(ref.id);
 		});
-		this.#kept.set(ref.id, { name: ref.name, held, first: held.lease(), archil });
+		const first = held.lease();
+		this.#kept.set(ref.id, { name: ref.name, held, first, archil });
+		void ended?.then(() => {
+			const entry = this.#kept.get(ref.id);
+			if (entry?.held !== held) return;
+			this.#kept.delete(ref.id);
+			if (entry.first !== undefined) void entry.first.close().catch(() => undefined);
+		});
 		return held;
 	}
 
@@ -2432,8 +2445,9 @@ async function readMachine(host: MachineHost, id: string, ms: number, signal?: A
 }
 
 /**
- * connection held by leases: each lease is the connection with a close of its own, which counts once; the connection is
- * closed when the last lease open is closed, or at once by the holder's close, and onClosed runs then, once.
+ * connection held by leases: each lease is the connection with a close of its own, which counts once, whether by the
+ * lease's close or its client's (the only two closes a connection has); the connection is closed when the last lease open
+ * is closed, or at once by the holder's close, and onClosed runs then, once.
  */
 function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 	let leases = 0;
@@ -2450,7 +2464,14 @@ function shared(connection: ComputerConnection, onClosed: () => void): Shared {
 		lease() {
 			leases += 1;
 			let mine: Promise<void> | undefined;
-			return { ...connection, close: () => (mine ??= --leases === 0 ? close() : Promise.resolve()) };
+			const release = () => (mine ??= --leases === 0 ? close() : Promise.resolve());
+			const client: ComputerClient = {
+				call: connection.client.call.bind(connection.client),
+				close() {
+					void release().catch(() => undefined);
+				},
+			};
+			return { ...connection, client, close: release };
 		},
 	};
 }
