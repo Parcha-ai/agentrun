@@ -327,7 +327,8 @@ test("the runtime lays what changes least first: the tools, then the dependencie
     "--chown=root:root /src/scripts /opt/agentrun/scripts",
     "--chown=root:root /src/packages /opt/agentrun/packages",
     "--chown=root:root /opt/harnesses /opt/harnesses",
-  ], "the build's tree without node_modules, then the baked harnesses");
+    "--chown=root:root /opt/agentrun-codex /opt/agentrun-codex",
+  ], "the build's tree without node_modules, then the baked harnesses and the pane's pinned Codex");
   assert.ok(at("\nCOPY --from=build ") > deps, "after the dependencies, by far the image's largest layer");
   for (const entry of await allowlist()) assert.ok(tree.some((args) => args.split(" ").includes(`/src/${entry}`)), `the runtime takes ${entry}, which the context's allowlist lets in`);
   const packages = at("\nCOPY --from=build --chown=root:root /src/packages /opt/agentrun/packages\n");

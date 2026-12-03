@@ -192,6 +192,16 @@ RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
     install -d -m 0755 /opt/harnesses \
  && if [ -n "$AGENTRUN_BAKE_HARNESSES" ]; then node packages/serve/scripts/bake-harnesses.mjs /opt/harnesses "$AGENTRUN_BAKE_HARNESSES"; fi \
  && chmod -R go-w /opt/harnesses
+# The pinned Codex a Codex pane runs (runner/codex-attach.ts ATTACH_CODEX_VERSION: its agent loop on the server), laid at
+# /opt/agentrun-codex (BAKED_CODEX, outside the tree image-check.sh reads) by the pane's own script, its platform package
+# checked against the pinned integrity before it is unpacked (scripts/bake-pane-codex.mjs). A pane's start then fetches
+# no Codex on the server: the script finds this copy first. AGENTRUN_BAKE_PANE_CODEX=0 leaves it out, and a pane fetches it
+# on first use, as before.
+ARG AGENTRUN_BAKE_PANE_CODEX=1
+RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
+    install -d -m 0755 /opt/agentrun-codex \
+ && if [ "$AGENTRUN_BAKE_PANE_CODEX" = 1 ]; then node packages/serve/scripts/bake-pane-codex.mjs /opt/agentrun-codex; fi \
+ && chmod -R a+rX,go-w /opt/agentrun-codex
 
 # What the image keeps of the workspace's dependencies: the installed tree without the coding-agent CLIs (the build stage's
 # list), every file readable by all and writable by root alone. It reads none of the checkout's source, so the runtime's
@@ -349,6 +359,7 @@ COPY --from=build --chown=root:root /src/packages /opt/agentrun/packages
 COPY --from=computerd --chown=root:root /src/packages/computer/dist/ /opt/agentrun/packages/computer/dist/
 COPY --from=phoned --chown=root:root /src/packages/computer/dist/phoned.jar /opt/agentrun/packages/computer/dist/phoned.jar
 COPY --from=build --chown=root:root /opt/harnesses /opt/harnesses
+COPY --from=build --chown=root:root /opt/agentrun-codex /opt/agentrun-codex
 # The build fails if any of it is left anywhere in the tree, a nested copy included, or if the Codex CLI the tree holds
 # is not the build its adapter is pinned to.
 RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
