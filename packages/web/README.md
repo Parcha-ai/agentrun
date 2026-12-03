@@ -47,6 +47,17 @@ const page = await web.fetch("https://example.org/", { offset: 0, maxChars: 20_0
   keyed Exa's or Firecrawl's 402 or 429, a hosted search's) says, on the call that met it as on every call it holds,
   what its breaker says: that search is busy for the seconds left of its wait, or unavailable for the rest of the run;
   the receipt's turn keeps the provider's words.
+- `admit(host, url)` is asked before a fetch reads a page the run's pages do not hold, with the host the read would
+  reach (`hostOf`: the URL's hostname, lowercase, without a trailing dot) and the URL as parsed (its `href`). Undefined
+  lets the read go; words refuse it:
+  nothing is sent, and the fetch answers a failed page whose `refused` is `refused: ` and those words. An `admit` that
+  throws, or does not answer within `bounds.admitMs` (`ADMIT_MS`, 10 s), refuses the read. A part of a page the run
+  already holds is never asked about, nor a URL no read sends (a port but 80 or 443, a user name or password, an href
+  past `URL_MAX`), which is refused in the read's own words. A redirect the direct fetch
+  would follow to a host the read was not admitted for is asked about before it is followed (the guard's fetch takes
+  `beforeRedirect`), each host once a read: refused, its target is never dialled, and the page says the same words.
+  AgentRun's server counts each host's new pages against a run's budget and its workspace's through it, and past a
+  run's first pages of a host, reads only what the host's robots.txt allows.
 - `native` is the model's own hosted search, as a function. `send` and `endpoints` replace a provider's fetch or
   address (a test's fakes). `now` is the breakers' clock. `bounds` sets the searches' deadlines. `log` receives what a
   fetch notes that the model is not told.
@@ -188,7 +199,8 @@ The pieces `createWeb` is built from are exported too: `searchInTurn` and `break
 providers (`exaSearch`, `firecrawlFetch`, `firecrawlScrape`, `firecrawlSearch`, `parallelExtract`, `parallelSearched`)
 and Parallel's prices and fees (`PARALLEL_EXTRACT_USD`, `PARALLEL_SEARCH_USD`, `PARALLEL_SEARCH_INCLUDED`,
 `PARALLEL_SEARCH_MODE_USD`, `PARALLEL_SEARCH_RESULT_USD`, `parallelExtractFee`, `parallelSearchFee`, `parallelFeeOf`,
-`PaidRefused` and `unmetered`). The package's entry names each export; nothing else in it is API.
+`parallelChargeOf` (an extract charged the URLs Parallel's `usage` says it billed: none for a URL it lists in `errors`,
+the hold when its answer says nothing certain), `PaidRefused` and `unmetered`). The package's entry names each export; nothing else in it is API.
 `@parcha/agentrun-web/text-urls` holds the link finder alone, for code that only finds the URLs in a text (the
 console's timeline compiles it from source).
 

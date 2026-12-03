@@ -54,6 +54,10 @@ export type LearningCommitResult =
 
 type Computed = LearningCommitResult | { pending: true; refusedCorrection?: Problem[]; droppedLines?: number };
 
+/** What refuses a correction's line as the merge would save corrections.md (`file`, the line appended to the newest):
+ *  none to keep it. The host's judge on an API-only server (runner/learning-end.ts). */
+export type CorrectionJudge = (correction: { readonly line: string; readonly file: string }) => Promise<Problem[]>;
+
 /** A write's failure as a result: a precondition (a file changed since the seed, or the seed gone: a conflict), or the
  *  store unavailable (retry later). */
 function failure(error: unknown): LearningCommitResult {
@@ -71,12 +75,14 @@ function failure(error: unknown): LearningCommitResult {
  * or, with no draft beside it, its line alone is past corrections.md's cap (nothing written); `unavailable` when the store
  * failed. A kept correction that would take the file past its cap drops the file's oldest lines to fit (`droppedLines`):
  * the newest correction wins. The draft and the correction are judged apart: a line past the cap alone beside a draft is
- * left out alone, and the draft merges, `ok` with the cap's refusal as `refusedCorrection`. A merge whose run already
+ * left out alone, and the draft merges, `ok` with the cap's refusal as `refusedCorrection`. `judge` (the host's, on an
+ * API-only server) reads corrections.md as it would be saved, on each try of the save: a line it refuses is left out as
+ * the cap leaves one out, `refused` with no draft beside it. A merge whose run already
  * merged (this round) is `ok` with the save that holds it, and
  * writes nothing: its merge key is taken once, in the save's own transaction, so two calls racing for one round (a
  * reclaimed run) merge it once.
  */
-export async function learningCommit(learning: AgentLearning, change: LearningChange, opts: { retries?: number } = {}): Promise<LearningCommitResult> {
+export async function learningCommit(learning: AgentLearning, change: LearningChange, opts: { retries?: number; judge?: CorrectionJudge } = {}): Promise<LearningCommitResult> {
   try {
     const known = await runMergeOf(learning, change.runId, change.round);
     if (known) return await already(learning, change, known.merge, known);
@@ -100,13 +106,21 @@ export async function learningCommit(learning: AgentLearning, change: LearningCh
     const done = await writeLearning<Computed>(learning, async (read) => {
       const writes = [...drafts];
       let droppedLines = 0;
+      let judged: Problem[] = [];
       if (line !== undefined && !tooLarge) {
         const { text, dropped } = withCorrection(correctionsOf(read), line);
-        writes.push({ path: CORRECTIONS_FILE, text });
-        droppedLines = dropped;
+        // The file as it would be saved, judged on each try: a write that lost the race asks again over the newest, so
+        // what is saved is what was judged. A line refused (or not judged) is left out; a draft beside it still lands.
+        judged = opts.judge ? await opts.judge({ line, file: text }).catch((): Problem[] => [{ rule: "host_unjudged", path: CORRECTIONS_FILE, detail: "the host could not check it" }]) : [];
+        if (!judged.length) {
+          writes.push({ path: CORRECTIONS_FILE, text });
+          droppedLines = dropped;
+        }
       }
+      if (!writes.length) return { result: { ok: false, reason: "refused", problems: judged } };
+      const left = tooLarge ? [tooLarge] : judged.length ? judged : undefined;
       // `mustHold`: the whole merge is refused when the agent's learning no longer holds it (a reset removed it).
-      return { result: { pending: true, ...(tooLarge ? { refusedCorrection: [tooLarge] } : {}), ...(droppedLines ? { droppedLines } : {}) }, change: { by: run(change.runId, change.reason, change.round), writes, ...(same.length ? { same } : {}), ...(change.mustHold ? { seed: change.mustHold } : {}), ...(readAt.length ? { readAt } : {}) } };
+      return { result: { pending: true, ...(left ? { refusedCorrection: left } : {}), ...(droppedLines ? { droppedLines } : {}) }, change: { by: run(change.runId, change.reason, change.round), writes, ...(same.length ? { same } : {}), ...(change.mustHold ? { seed: change.mustHold } : {}), ...(readAt.length ? { readAt } : {}) } };
     }, opts.retries ?? 3);
     const { result, saved } = done;
     return "pending" in result ? { ok: true, main: saved!.id, commit: saved!.id, files: [...saved!.files], ...(result.refusedCorrection ? { refusedCorrection: result.refusedCorrection } : {}), ...(result.droppedLines ? { droppedLines: result.droppedLines } : {}) } : result;
@@ -120,11 +134,13 @@ export async function learningCommit(learning: AgentLearning, change: LearningCh
 }
 
 /** A round that merged already, `merge` its save: `ok` with it and the paths its diff names, nothing written again. Its
- *  merge left the correction out only for its line past the cap alone. How many lines its correction dropped is not
- *  read again. */
+ *  merge left the correction out for its line past the cap alone, or for the host's judge. How many lines its
+ *  correction dropped is not read again. */
 async function already(learning: AgentLearning, change: LearningChange, merge: string, known: RunDiff | undefined): Promise<LearningCommitResult> {
   const left = known !== undefined && change.correction !== undefined && !known.files.some((file) => file.path === CORRECTIONS_FILE);
-  const refused = left ? capProblem(correctionLine(change.correction!)) : undefined;
+  // Left out for its line past the cap alone, else by the host's judge (the merge's own call said which; this one reads
+  // only that it is not there).
+  const refused = left ? capProblem(correctionLine(change.correction!)) ?? { rule: "host_refused" as const, path: CORRECTIONS_FILE, detail: "the host's check left it out of this run's merge" } : undefined;
   return { ok: true, main: (await readView(learning))?.main ?? merge, commit: merge, files: known ? known.files.map((file) => file.path) : [], already: true, ...(refused ? { refusedCorrection: [refused] } : {}) };
 }
 

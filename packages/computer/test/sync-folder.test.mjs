@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { after, before, describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DaemonClient, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES } from "../dist/index.js";
+import { MAX_CHUNK_BYTES } from "../dist/protocol.js";
 import { computerdListening } from "./computerd-listening.mjs";
 import { CASES, fakeSink, folderOf } from "./sync-folder-cases.mjs";
 
@@ -50,8 +51,8 @@ describe("the synced folder's delta against computerd in a user namespace", { sk
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	CASES.forEach(({ name, setup, run }, n) => {
-		it(name, async () => run(await folderOf(client, join(dir, "folders"), `case-${n}`, setup)));
+	CASES.forEach(({ name, setup, run, pieces }, n) => {
+		it(name, async () => run(await folderOf(client, join(dir, "folders"), `case-${n}`, setup, { pieces })));
 	});
 });
 
@@ -114,9 +115,19 @@ test("a truncated listing is paged: the next page asked for at the count read so
  * A computer scripted by state: `state.entries` is the folder (a whole listing of /workspace), `state.unreadable` the
  * directories a files.list of their own refuses, as computerd does where it can't read one (its walk keeps the
  * directory, without what it holds); each file's bytes are "A", and a tar.pull is refused while `state.noTar`.
+ * `state.gone`: paths the listing names that went since (another call moved or removed them): their files.read,
+ * files.stat, files.list and tar.pull.begin answer not_found. `state.unseen`: paths whose files.read and tar.pull.begin
+ * answer not_found while their files.stat still finds them. `state.walkStops`: directories whose tar.pull.begin answers
+ * not_found, as computerd's walk stops where a file under one goes while it is walked.
  */
 const scripted = (state) => ({
 	async call(method, params) {
+		const under = params.path?.slice("/workspace/".length);
+		const notFound = { ok: false, error: { code: "not_found", message: `${params.path}: no such file or directory` } };
+		if (state.gone?.includes(under) && ["files.read", "files.stat", "files.list", "tar.pull.begin"].includes(method)) return notFound;
+		if (state.unseen?.includes(under) && (method === "files.read" || method === "tar.pull.begin")) return notFound;
+		if (state.walkStops?.includes(under) && method === "tar.pull.begin") return notFound;
+		if (method === "files.stat") return { ok: true, value: { type: "file", size: 1, mode: 0o644, mtimeMs: 1 } };
 		if (method === "files.list" && params.path === "/workspace") return { ok: true, value: { entries: state.entries, truncated: false } };
 		if (method === "files.list") {
 			if (state.unreadable?.includes(params.path)) return { ok: false, error: { code: "refused", message: `open ${params.path}: permission denied` } };
@@ -190,6 +201,109 @@ test("a new directory none of whose files landed is new again: emptied since, th
 	state.entries = [dir("d")];
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 1, removed: 0, meta: false } });
 	assert.deepEqual(sink.calls, [["mkdir", "d"]]);
+});
+
+test("a file listed and gone when it is read (another call's temporary file, moved into place since) is no failure and writes nothing, read whole or as a tar; one a read can't find while it is still there fails the sync", async () => {
+	const state = { entries: [] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [file("t"), file("big", MAX_CHUNK_BYTES + 1), file("n")];
+	state.gone = ["t", "big"];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 0, meta: false } });
+	assert.deepEqual(sink.calls, [["put", "n", "A"]]);
+	// The next listing has neither, and nothing was written for them: nothing to remove.
+	state.entries = [file("n")];
+	state.gone = [];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: false } });
+	assert.deepEqual(sink.calls, [["put", "n", "A"]]);
+	// A not_found for a file still there is no file gone: the sync fails, and sends it again at the next.
+	state.entries = [file("n"), file("u")];
+	state.unseen = ["u"];
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "not_found", message: "1 of the folder's changes did not land, and are sent again at the next sync: u: /workspace/u: no such file or directory" } });
+	state.unseen = [];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 0, meta: false } });
+	assert.deepEqual(sink.calls, [["put", "n", "A"], ["put", "u", "A"]]);
+});
+
+test("a new directory whose tar stops where a file under it went since the listing: each listed file is read on its own, the gone one writing nothing", async () => {
+	const state = { entries: [] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [dir("d"), file("d/a"), file("d/t")];
+	state.walkStops = ["d"];
+	state.gone = ["d/t"];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 0, meta: false } });
+	assert.deepEqual(sink.calls, [["put", "d/a", "A"]]);
+});
+
+test("a file moved twice around a sync (a to b, listed, then b to c before its read) keeps its old copy: no delete lands in a sync that found a listed file gone, until one that lands where it went", async () => {
+	const state = { entries: [file("a")] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [file("b")];
+	state.gone = ["b"];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: false } });
+	assert.deepEqual(sink.calls, []);
+	state.entries = [file("c")];
+	state.gone = [];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 1, meta: false } });
+	assert.deepEqual(sink.calls, [["put", "c", "A"], ["remove", "a", "file"]]);
+});
+
+test("a delete the sink refuses holds the meta too: a file still on the sink keeps the mode it was recorded with until its delete lands", async () => {
+	const state = { entries: [{ ...file("a"), mode: 0o600 }] };
+	const refusing = new Set(["remove a"]);
+	const sink = refusingSink(refusing);
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	state.entries = [];
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: a: the store is down" } });
+	assert.deepEqual(sink.calls, []);
+	refusing.clear();
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: true } });
+	assert.deepEqual(sink.calls, [["remove", "a", "file"], ["meta", { modes: {}, links: {} }]]);
+});
+
+test("a new directory's tar that stops past a header (tar.pull.read not_found) gives back what that header took: the files read on their own after it fit the sync's bytes", async () => {
+	let listed = [];
+	const client = {
+		async call(method, params) {
+			if (method === "files.list" && params.path === "/workspace") return { ok: true, value: { entries: listed, truncated: false } };
+			if (method === "files.list") return { ok: true, value: { entries: listed.filter((entry) => entry.path.startsWith(`${params.path}/`)), truncated: false } };
+			// d's tar: x's header, grown to every byte a sync reads, then the walk stops at a file that went.
+			if (method === "tar.pull.begin" && params.path === "/workspace/d") return { ok: true, value: { id: "t" } };
+			if (method === "tar.pull.read") return (client.reads = (client.reads ?? 0) + 1) === 1 ? { ok: true, value: { data: fileHeader("./x", SYNC_MAX_BYTES).toString("base64"), eof: false } } : { ok: false, error: { code: "not_found", message: "lstat /workspace/d/t: no such file or directory" } };
+			if (method === "tar.pull.end") return { ok: true, value: {} };
+			// x is gone by its own read; s reads whole.
+			if ((method === "tar.pull.begin" || method === "files.stat") && params.path === "/workspace/d/x") return { ok: false, error: { code: "not_found", message: "no such file" } };
+			if (method === "files.read" && params.path === "/workspace/d/s") return { ok: true, value: { data: Buffer.from("A").toString("base64"), size: 1, eof: true } };
+			return { ok: false, error: { code: "unsupported", message: method } };
+		},
+		close() {},
+	};
+	const sink = fakeSink();
+	const sync = new FolderSync(client, sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	listed = [dir("d"), file("d/x", SYNC_MAX_BYTES - 1), file("d/s", 1)];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 0, meta: false } });
+	assert.deepEqual(sink.calls, [["put", "d/s", "A"]]);
+});
+
+test("a directory gone since the listing (its own files.list says not_found) is not one the computer's user can't read: the sync goes on", async () => {
+	const state = { entries: [dir("d"), file("d/a")] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	// rm -r d, while the listing still had d, emptied.
+	state.entries = [dir("d")];
+	state.gone = ["d"];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 1, removed: 1, meta: false } });
+	state.entries = [];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: false } });
+	assert.deepEqual(sink.calls, [["mkdir", "d"], ["remove", "d/a", "file"], ["remove", "d", "dir"]]);
 });
 
 test("a listing past the entry cap fails as its pages come, never held whole", async () => {

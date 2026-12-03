@@ -1,0 +1,124 @@
+// A run whose computer's create its provider refuses for capacity (code limit: a vendor's quota, tier or concurrency
+// refusal, as Daytona's 400 "Total memory limit exceeded ... upgrade your organization's Tier" maps to): the run fails
+// computer_unavailable, retryable, in the server's own words, on its read and its Timeline; the vendor's words go to the
+// server's log alone. Any other create failure is said in serve's words for its class (provider-error-words.ts), the
+// provider's on the server's log, and is not retryable. The sandbox starts at the run's first tool call that uses it
+// (computer-for-claim.ts lazyLaunch), so the refusal ends the run at that call, after the model's first request. Through
+// the runner, its store and the spec builder pi really uses (adapter-run-spec.ts); the provider is a stand-in whose
+// create answers the refusal, and the model a script whose first answer writes a file.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+const { computerForClaim } = await import("../dist/workspace/index.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+
+const RUN = "run-1";
+const SEAL_KEY = Buffer.alloc(32, 7);
+const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+after(closeOpenSessions);
+
+/** Daytona's own refusal of a create past its organization's memory limit, as its REST host words it. */
+const VENDOR = "Daytona's create failed: POST /api/sandbox: 400 {\"statusCode\":400,\"message\":\"Total memory limit exceeded. Maximum allowed: 10GiB. To increase concurrency limits, upgrade your organization's Tier by visiting https://app.daytona.io/dashboard/limits.\",\"error\":\"Bad Request\"}";
+const OURS = "Docker could not start a sandbox computer: the computer provider is at capacity; try again shortly or choose another computer.";
+
+const until = async (done, what, ms = 60_000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await done();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`not within ${ms} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+};
+
+/** A provider whose every create answers `refusal`; it makes nothing. */
+function refusing(refusal) {
+  const creates = [];
+  const provider = {
+    id: "fake",
+    version: "0",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    check: () => [],
+    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+    list: async () => ({ ok: true, value: [] }),
+    async create(_spec, context) {
+      creates.push(context.requestId);
+      return { ok: false, error: refusal };
+    },
+    connect: async () => ({ ok: false, error: { code: "not_found", message: "nothing was made" } }),
+    attach: async () => ({ ok: false, error: { code: "not_found", message: "nothing was made" } }),
+    release: async () => ({ ok: true, value: undefined }),
+  };
+  return { provider, creates };
+}
+
+async function failedRun(t, refusal) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-computer-capacity-"));
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const stores = [server];
+  const runners = [];
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    for (const store of stores.reverse()) await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "docker" }, tools: ["read", "write"] } });
+  const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  await server.flush?.();
+  const vendor = refusing(refusal);
+  const logged = [];
+  const computerDeps = { kinds: KINDS, providers: { docker: () => vendor.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log: (line) => logged.push(line) };
+  const ends = [];
+  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  stores.push(store);
+  const requests = [];
+  const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin([{ call: "write", args: { path: "notes.txt", content: "x" } }, { say: "done" }], requests) };
+  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim, computerDeps };
+  const onEvent = (event) => event.type === "released" && ends.push(event.end);
+  runners.push(startRunner({ store, name: "runner-a", ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) }));
+  const row = await until(async () => {
+    const now = await server.runs.get(RUN);
+    return now.state === "failed" && now.runner === null && ends.at(-1) === "failed" && now;
+  }, "the run is released failed");
+  const timeline = await runTimeline(server, RUN, ctx);
+  const served = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+  return { row, timeline, served, logged, creates: vendor.creates, requests };
+}
+
+test("a create the provider refuses for capacity fails the run computer_unavailable, retryable, in the server's words on the run read and the Timeline; the vendor's words reach the server's log alone", { timeout: 120_000 }, async (t) => {
+  const run = await failedRun(t, { code: "limit", message: VENDOR });
+  assert.deepEqual(run.creates, [`${RUN}#1`], "one create, never sent again by the claim");
+  assert.equal(run.requests.length, 1, "the model's first request alone: the run ended at the call that needed the sandbox");
+  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: OURS, retryable: true, details: { reason: "capacity" } }, JSON.stringify(run.served.error));
+  assert.equal(run.served.status, "failed");
+  const rows = run.timeline.filter((row) => [row.summary, row.text].some((text) => typeof text === "string" && text.includes(OURS)));
+  assert.ok(rows.length > 0, `a Timeline row says why in the server's words: ${JSON.stringify(run.timeline.map((row) => [row.kind, row.summary, row.text]))}`);
+  for (const said of [JSON.stringify(run.served), JSON.stringify(run.timeline), run.row.summary]) {
+    assert.doesNotMatch(said, /Total memory|daytona\.io|organization|POST \/api\/sandbox/, "nothing of the vendor's body is served");
+  }
+  const line = run.logged.find((one) => one.includes(RUN) && one.includes(VENDOR));
+  assert.ok(line, `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);
+});
+
+test("a create that fails for any other reason is said in serve's words for its class, the provider's on the server's log, and is not retryable", { timeout: 120_000 }, async (t) => {
+  const run = await failedRun(t, { code: "vendor", vendor: "docker", message: "Docker answered 500: the daemon is restarting" });
+  assert.equal(run.served.error.code, "run_failed", JSON.stringify(run.served.error));
+  assert.equal(run.served.error.retryable, false);
+  assert.match(run.served.error.message, /^Docker could not start a sandbox computer: Docker couldn't be reached\. Try again, or pick another place in Settings\.$/);
+  assert.doesNotMatch(JSON.stringify(run.served), /daemon is restarting/, "nothing of the provider's words is served");
+  const line = run.logged.find((one) => one.includes(RUN) && one.includes("the daemon is restarting"));
+  assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
+});

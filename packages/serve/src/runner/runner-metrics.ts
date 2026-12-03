@@ -1,19 +1,34 @@
 // A runner's metrics as log lines, in the server's one log format (print.ts logLine: `at=<ISO> event=<name> key=value`),
 // so a log-based metric counts them or reads a figure from them with no metrics server. Runner names, run ids, epochs,
-// causes and numbers only: never a prompt, a key, a path or a customer's word. Six lines:
+// causes and numbers only: never a prompt, a key, a path or a customer's word. Nine lines:
 //
 // - `runner_claimed runner run epoch from`, one per claim; `took_over=1` when it took the run over from a runner whose
 //   lease ran out (`lost_runner`, that runner): the run's earlier runner died or lost its claim.
 // - `runner_hand_back runner run epoch cause`, one per run the runner gave back still running (runner.ts HandBackCause:
-//   drain, interrupted, end_retry, give_back), and `cause=claim_lost` with `why` (fenced, not_renewed) for a claim it lost.
+//   drain, interrupted, end_retry, give_back), and `cause=claim_lost` with `why` (fenced, not_renewed) for a claim it lost,
+//   with `late_ms` for not_renewed: how late its loss deadline fired (a held event loop fires it late).
+// - `runner_claim_revived runner run epoch late_ms`, one per claim whose loss deadline fired late and that the one renew
+//   after it kept (runner.ts revive).
 // - `runner_drained runner ms held left`, once per close that held a run: how long the drain took, how many runs it began
 //   with and how many it handed back at its end.
-// - `runner_gauge runner active slots rss_mib`, every RUNNER_GAUGE_EVERY_MS while the runner runs: the runs it holds, the
-//   most it holds at once, and its process's resident memory.
-// - `runner_census_failed runner run cause`, one per end that made no census (runner.ts census-failed: the error's code
-//   or name, or "timeout"): that end writes "unscanned" and the run's files are withheld after it. Any of these is worth
-//   an alert: a runner that can't count a run's files (its Archil key, its disk) fails every end the same way.
+// - `runner_gauge runner active slots rss_mib loop_delay_ms`, every RUNNER_GAUGE_EVERY_MS while the runner runs: the runs
+//   it holds, the most it holds at once, its process's resident memory, and the longest its event loop was held over the
+//   interval (its renews wait as long).
+// - `runner_census runner run ms files bytes capped`, one per census made: at a run's end, and with `retry=1` for the one
+//   retry after an end that made none, once it is written in the marker's place. `ms` how long it took, `files` and
+//   `bytes` what it read, `capped=1` when a cap cut the walk short (2,000 files, 64 MiB, a file past 256 KiB, a folder
+//   past the list's depth: run-census.ts CensusTally).
+// - `runner_census_failed runner run cause ms files bytes`, one per end that made no census (runner.ts census-failed: the
+//   error's code or name, "timeout", or "unscanned" / "uncovered" / "locked" when no count can be made over an earlier end's
+//   marker): that end writes "unscanned" and the run's files are withheld after it. `ms` how long the end waited,
+//   `files` and `bytes` what the count had read by then. Any of these is worth an alert: a runner that can't count a
+//   run's files (its Archil key, its disk) fails every end the same way.
+// - `runner_census_retry_failed runner run cause ms files bytes`, when that one retry made no census either or could not
+//   write it (`cause=moved`: a message or a later census replaced the marker first). Its own event, so the count of
+//   `runner_census_failed` stays one per end.
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { logLine } from "../print.js";
+import { stepLine } from "../step-marks.js";
 import type { RunnerEvent } from "./runner.js";
 
 /** How often a runner says its gauge line. */
@@ -32,28 +47,56 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
     case "handed-back":
       return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: event.cause });
     case "claim-lost":
-      return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: "claim_lost", why: event.why === "not-renewed" ? "not_renewed" : event.why });
+      return logLine("runner_hand_back", { runner, run: event.runId, epoch: event.epoch, cause: "claim_lost", why: event.why === "not-renewed" ? "not_renewed" : event.why, ...(event.lateMs === undefined ? {} : { late_ms: Math.round(event.lateMs) }) });
+    case "claim-revived":
+      return logLine("runner_claim_revived", { runner, run: event.runId, epoch: event.epoch, late_ms: Math.round(event.lateMs) });
     case "drained":
       return logLine("runner_drained", { runner, ms: event.ms, held: event.held, left: event.left });
     case "census-failed":
-      return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause });
+      return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes });
+    case "step":
+      // A run's step mark the runner says itself (step-marks.ts): the one step line every site says, no runner field.
+      return stepLine(event.runId, event.step, event.ms, event.fields, event.at);
+    case "census":
+      return logLine("runner_census", { runner, run: event.runId, ms: event.ms, files: event.files, bytes: event.bytes, capped: event.capped ? 1 : 0, ...(event.retry ? { retry: 1 } : {}) });
+    case "census-retry-failed":
+      return logLine("runner_census_retry_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes });
     default:
       return undefined;
   }
 }
 
-/** The gauge line: `active` runs held of `slots`, and `rssBytes` as MiB. */
-export const gaugeLine = (runner: string, active: number, slots: number, rssBytes: number): string => logLine("runner_gauge", { runner, active, slots, rss_mib: Math.round(rssBytes / MIB) });
+/** The gauge line: `active` runs held of `slots`, `rssBytes` as MiB, and the event loop's longest delay over the
+ *  gauge's interval in whole ms (`loop_delay_ms`): a loop held that long held its runner's renews as long. */
+export const gaugeLine = (runner: string, active: number, slots: number, rssBytes: number, loopDelayMs: number): string => logLine("runner_gauge", { runner, active, slots, rss_mib: Math.round(rssBytes / MIB), loop_delay_ms: Math.round(loopDelayMs) });
 
-/** Says runner `runner`'s gauge line through `write` every `everyMs` (its timer never holds the process up) until stop(). */
-export function startRunnerGauge({ runner, held, slots, write, everyMs = RUNNER_GAUGE_EVERY_MS, rssBytes = () => process.memoryUsage.rss() }: { runner: string; held: () => number; slots: number; write: (line: string) => void; everyMs?: number; rssBytes?: () => number }): { stop(): void } {
+/** How finely the gauge's monitor samples the event loop's delay (perf_hooks monitorEventLoopDelay), in ms. */
+const LOOP_DELAY_RESOLUTION_MS = 20;
+
+/** Says runner `runner`'s gauge line through `write` every `everyMs` (its timer never holds the process up) until stop().
+ *  `loopDelayMs`: the event loop's longest delay since the line before (a test's); by default a perf_hooks monitor's
+ *  max over the interval, reset at each line. */
+export function startRunnerGauge({ runner, held, slots, write, everyMs = RUNNER_GAUGE_EVERY_MS, rssBytes = () => process.memoryUsage.rss(), loopDelayMs }: { runner: string; held: () => number; slots: number; write: (line: string) => void; everyMs?: number; rssBytes?: () => number; loopDelayMs?: () => number }): { stop(): void } {
+  const monitor = loopDelayMs ? undefined : monitorEventLoopDelay({ resolution: LOOP_DELAY_RESOLUTION_MS });
+  monitor?.enable();
+  // The histogram counts in ns, and its max is 0 until it has a sample.
+  const delayMs = loopDelayMs ?? (() => {
+    const max = monitor!.max / 1e6;
+    monitor!.reset();
+    return max;
+  });
   const timer = setInterval(() => {
     try {
-      write(gaugeLine(runner, held(), slots, rssBytes()));
+      write(gaugeLine(runner, held(), slots, rssBytes(), delayMs()));
     } catch {
       // A gauge it could not read or write never stops the runner.
     }
   }, everyMs);
   timer.unref();
-  return { stop: () => clearInterval(timer) };
+  return {
+    stop: () => {
+      clearInterval(timer);
+      monitor?.disable();
+    },
+  };
 }

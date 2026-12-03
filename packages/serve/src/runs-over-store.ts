@@ -14,11 +14,13 @@ import { launchNative } from "./native/connection.js";
 // A run's live moment — whether it is working, waiting on a person, paused at its cap, which tool call waits for approval —
 // is the run view's to read from the journal (the server's view layer, run-view.ts). These writers take it as `RunMoment`
 // and never recompute it; the coarse facts a row already holds (its state, its launch cap) they read from the store.
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { Revision } from "./agent-rows.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
+import { capOfBody, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { toolQuotasOf } from "./tool-quotas.js";
 import { heldRefused, holdOf } from "./computer-held.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
@@ -31,7 +33,7 @@ import { thinkingLevel } from "./model.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
-import { type HeldRefusal, type LaunchDisk, launchBody, readLaunchBody, sourceProjectOf, type RunLaunch } from "./run-launch.js";
+import { type HeldRefusal, type LaunchDisk, launchBody, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch } from "./run-launch.js";
 import { learningDiskOf } from "./learn/learning-of.js";
 import { type LearningLoop, runLearningSettingsOf, triggerLearningIssue, workflowLearningIssue } from "./learning-setting.js";
 import { noteRunLearning } from "./agent-run-learning.js";
@@ -39,13 +41,14 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { refuseLearnWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
 import { type Plane, planeFor, type ToolSettingsMap } from "./tool-plane.js";
 import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
 import type { RunTrigger } from "./triggers.js";
+import { callerNow, triggerCaller } from "./run-caller.js";
 import { clip } from "@parcha/agentrun-web";
 import { isObject, type Json } from "./validate.js";
 
@@ -302,12 +305,21 @@ async function raiseRows(store: RunsStore, runId: string): Promise<{ capUsd: num
 /** Raises the cap of an agentic or workflow run that names one, to `cap`: above its own (by more than CAP_TOLERANCE), or the
  *  same as its newest raise (a retry, which changes nothing). A raise command row the run's runner reads: it resumes a run
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
- *  step. The answer reports whether the run resumed; the runner owns the resume itself. */
-export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+ *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
+ *  row `limits` were built on (0: none), the row written only while it is still the newest (CommandRaced). */
+export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number, limits?: RunLimits, after?: number): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   const from = moment.maxCostUsd;
   if (from === undefined) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run has no cap to raise: a cap is named when a run starts." }]);
+  // A run whose cap is split into budgets is raised by its budgets (raiseBudgets): a cap alone would not say which. The
+  // fix says the body to send: the same cap, as a raise of the run's other budget.
+  if (limits === undefined && moment.limits !== undefined) {
+    const other = moment.limits.otherUsd;
+    const sent = Number((other + cap - from).toFixed(9));
+    const body = cap > from ? `Send {"limits":{"other_usd":${sent}}}: the run's other budget raised by ${money(cap - from)}, its cap then ${money(cap)}.` : `Send {"limits":{"other_usd":<more than ${other}>}}.`;
+    throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "This run's cap is split into budgets (limits): a cap alone does not say which of them to raise.", fix: `${body} Or raise time_usd or an allowance the same way: a budget left out keeps its own, and the cap is their new sum.` }]);
+  }
   const raises = await raiseRows(store, moment.id);
   const last = raises.at(-1);
   // An agentic run paused at its cap goes on with one follow-up turn the runner sends under its pause's id
@@ -320,9 +332,9 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number)
   if (Math.abs(cap - from) <= CAP_TOLERANCE && last !== undefined && Math.abs(last.capUsd - cap) <= CAP_TOLERANCE) {
     return moment.paused && !last.taken ? resumed() : { resumed: false };
   }
-  if (!(cap > from + CAP_TOLERANCE)) throw invalid([{ field: "max_cost_usd", reason: "invalid", message: `A cap is only raised: name more than the run's ${money(from)}.` }]);
+  if (!(cap > from + CAP_TOLERANCE)) throw invalid([limits ? { field: "limits", reason: "invalid", message: `A raise raises a budget: the run's budgets add up to ${money(from)}, and these to no more.`, fix: "Send a higher figure for at least one budget." } : { field: "max_cost_usd", reason: "invalid", message: `A cap is only raised: name more than the run's ${money(from)}.` }]);
   try {
-    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap } });
+    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
     // until a message reopens it: refused in words, nothing written. (Main took the raise and held it for the run's next
@@ -335,6 +347,33 @@ export async function raiseCap(store: RunsStore, moment: RunMoment, cap: number)
   // A run its runner holds takes the raise as its next command: its next step is admitted under the raised cap (the
   // runner's loop holds the run to its newest raise), and a step already under way keeps the cap it was admitted at.
   return { resumed: false, ...(moment.live ? { note: `The ${money(cap)} cap holds from the run's next step; a step already under way keeps the ${money(from)} cap it was admitted at.` } : {}) };
+}
+
+/** How many times a raise of budgets is built and written when other raises of the run keep landing between its read and
+ *  its write (CommandRaced): each try reads the newest again. */
+const RAISE_TRIES = 3;
+
+/** Raises the budgets of a run started with them (PATCH /runs/{run_id} `limits`, raisedLimits): each figure only rises,
+ *  and the cap rises to their new sum, as raiseCap raises it, the budgets on its raise row. Built on the newest raise
+ *  written, taken or not (limitsAfterRaisesOf), and written only while that raise is still the newest, so a raise its
+ *  runner has not taken yet, or one written at the same moment, is never lost. A run started without budgets gains none.
+ *  `known`: the providers an allowance may name. */
+export async function raiseBudgets(store: RunsStore, moment: RunMoment, body: { readonly limits?: unknown; readonly max_cost_usd?: unknown }, known: KnownProviders): Promise<{ resumed: boolean; messageId?: string; note?: string; capUsd: number; limits: RunLimits }> {
+  if (moment.importedSource !== undefined) throw importedRefusal(moment);
+  if (moment.cancelled || moment.terminal) throw finished(moment);
+  if (moment.limits === undefined) throw invalid([{ field: "limits", reason: "not_allowed", message: "This run was started without budgets: a raise names none.", fix: moment.maxCostUsd === undefined ? "Remove limits." : "Send max_cost_usd alone, the cap to raise." }]);
+  for (let tries = 1; ; tries++) {
+    const commands = await store.commands(moment.id, 0);
+    const newest = commands.findLast((command) => command.kind === "raise")?.id ?? 0;
+    const raised = raisedLimits(limitsAfterRaisesOf(moment.limits, commands), body, known);
+    if ("issues" in raised) throw invalid(raised.issues);
+    try {
+      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest)), capUsd: raised.capUsd, limits: raised.limits };
+    } catch (error) {
+      if (!(error instanceof CommandRaced)) throw error;
+      if (tries >= RAISE_TRIES) throw new ApiError("precondition_failed", "Other raises of this run kept landing while this one was written, so it was not: read the run's limits and send it again.");
+    }
+  }
 }
 
 /** The refusal for a tool call already answered, in the old runs.ts words, by how it was answered; a withdrawal by a run
@@ -389,7 +428,10 @@ export async function approve(store: RunsStore, moment: RunMoment, id: string, d
   if (decision === "allow" && !confirmed && moment.destructiveIds?.has(id)) throw invalid([{ field: "confirm_destructive", reason: "missing", message: `The tool call ${id} is one its MCP server marks destructive. To allow it, confirm a second time and send the allow again with confirm_destructive: true.`, example: true }]);
   const ending = await endBefore(store, moment.id);
   if (ending) throw alreadyAnswered(id, ending.decision);
-  const body: Record<string, unknown> = { approval: id, ...(note !== undefined ? { note } : {}) };
+  // The card the person answered, as this view shows it (approval-card.ts): a runner lets the call go only with the tool
+  // and arguments that card names, whatever the run writes in its journal after.
+  const card = moment.approvalCards?.get(id);
+  const body: Record<string, unknown> = { approval: id, ...(note !== undefined ? { note } : {}), ...(card !== undefined ? { card } : {}) };
   let sent: { id: number };
   try {
     sent = await sendCommand(store, moment.id, { kind: decision === "allow" ? "approve" : "deny", body });
@@ -432,6 +474,9 @@ type StartBody = { readonly maxCostUsd?: number; readonly place?: unknown; reado
 export interface StartDeps {
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
+  /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
+   *  reserves it in the store (reserveRunId) before it prepares anything under it. Absent for an id the start mints. */
+  readonly callerRunId?: boolean;
   /** Why no runner here can take a run, in their words, while every runner there refused to claim (runner/presence.ts
    *  runnersRefused); undefined while one can, or none is there yet. prepareLaunch, which holds no store, refuses a start
    *  with it (runner_refused); a reader that holds the store calls refuseWhileNoRunner on its runners instead. */
@@ -586,6 +631,92 @@ export function startOfSeed(seed: Seed, shown: Shown, own: Pick<NonNullable<RunL
   return { seed: seed.sha, section: learnedSection(seed, shown), ...(workflows.length ? { workflows } : {}), ...(seed.at !== undefined ? { seededAt: seed.at } : {}), ...own };
 }
 
+/** 409 idempotency_mismatch: an Idempotency-Key used with another body (server.ts answers it in the same words). */
+export const idempotencyMismatch = (): ApiError => new ApiError("idempotency_mismatch", "this Idempotency-Key was used with another body");
+
+/** 409 run_exists: a create whose `run_id` names a run already made, under another Idempotency-Key or none. */
+export const runExists = (runId: string): ApiError =>
+  new ApiError("run_exists", `There is already a run ${runId}: a run id names one run. Mint another for a new run, or send no run_id and the server makes one.`);
+
+/** A start whose run the store refused (StoreConstraint), told from what is there now. Under `origin`, a key that already
+ *  started a run gets that run when it was asked with the same fingerprint (another writer of the store started it first:
+ *  a replay), and 409 idempotency_mismatch when with another, never a run made for a different body. Else a run already
+ *  under `runId` (a caller's id another start took) is 409 run_exists. Undefined when neither explains the refusal. */
+async function refusedStart(store: Pick<Store, "runs" | "runOfOrigin">, runId: string, origin: RunOrigin | undefined): Promise<RunRow | undefined> {
+  if (origin) {
+    const existing = await store.runOfOrigin(origin.key);
+    if (existing) {
+      if (existing.fingerprint !== (origin.fingerprint ?? null)) throw idempotencyMismatch();
+      const row = await store.runs.get(existing.runId);
+      if (row) return row;
+    }
+  }
+  if (await store.runs.get(runId)) throw runExists(runId);
+  return undefined;
+}
+
+/** The settings key that reserves a caller's run id (reserveRunId) while one start prepares its run. */
+const RUN_ID_RESERVED = "run.id_reserved.";
+/** A reservation older than this was left by a start that never finished (its process went down mid-start): another start
+ *  takes it over. Longer than any start's preparation: a Mode 2 copy of the run's files is cut at 45 s (uploads-archil.ts
+ *  PLACE_TIMEOUT_MS). */
+export const RUN_ID_RESERVATION_STALE_MS = 10 * 60_000;
+
+interface RunIdReservation {
+  readonly token: string;
+  readonly at: number;
+  /** The origin key and fingerprint of the start that holds it, to tell a retry of that start from another. */
+  readonly origin: string | null;
+  readonly fingerprint: string | null;
+}
+
+const isReservation = (value: unknown): value is RunIdReservation =>
+  typeof value === "object" && value !== null && typeof (value as RunIdReservation).token === "string" && typeof (value as RunIdReservation).at === "number";
+
+/**
+ * Reserves a caller's run id for one start before it prepares anything under the id: the run's held files (uploads.ts
+ * hold), its Mode 2 folder (uploads-archil.ts place), its learning name. Each is keyed by the run id, and each start's undo
+ * removes all of it, so two starts preparing one id at once would remove each other's. The reservation is one settings row
+ * written only when absent (Settings.putIfAbsent, one row across store handles), so one start holds it:
+ *   - another start under the same origin key and fingerprint is 409 idempotency_in_progress (retryable), as a second
+ *     request under an Idempotency-Key in flight is; under that key with another fingerprint, 409 idempotency_mismatch;
+ *     any other, 409 run_exists. None of them prepares anything.
+ *   - the holder then reads the run under the id: one made before (its reservation since let go) answers as refusedStart
+ *     does (the first create's replay, idempotency_mismatch or run_exists), the reservation let go.
+ * A reservation older than RUN_ID_RESERVATION_STALE_MS is taken over (compare-and-set), so a start that died holding one
+ * does not keep the id. Answers `{ row }` for a replay, else `release`, which the start calls once it ends.
+ */
+async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigin">, runId: string, origin: RunOrigin | undefined): Promise<{ readonly row: RunRow } | { release(): Promise<void> }> {
+  const key = RUN_ID_RESERVED + runId;
+  const mine: RunIdReservation = { token: randomUUID(), at: Date.now(), origin: origin?.key ?? null, fingerprint: origin?.fingerprint ?? null };
+  const saved = await store.settings.putIfAbsent(key, mine);
+  const held = isReservation(saved) && saved.token === mine.token;
+  if (!held && !(isReservation(saved) && Date.now() - saved.at > RUN_ID_RESERVATION_STALE_MS && (await store.settings.replaceIf(key, saved, mine)))) {
+    const row = await refusedStart(store, runId, origin);
+    if (row) return { row };
+    if (origin && isReservation(saved) && saved.origin === origin.key) {
+      if (saved.fingerprint !== (origin.fingerprint ?? null)) throw idempotencyMismatch();
+      throw new ApiError("idempotency_in_progress", "the first request with this Idempotency-Key is still in flight", { retry_after_ms: 500 });
+    }
+    throw runExists(runId);
+  }
+  const letGo = async (): Promise<void> => void (await store.settings.removeIf(key, mine).catch(() => false));
+  try {
+    const row = await refusedStart(store, runId, origin);
+    if (row) { await letGo(); return { row }; }
+  } catch (error) {
+    await letGo();
+    throw error;
+  }
+  return {
+    // Let go once the start ends with its run made, or with none made; kept (until it is stale) while that is unknown, so
+    // no other start prepares under an id whose run may yet be there.
+    release: async () => {
+      if (await store.runs.get(runId).then(() => true, () => false)) await letGo();
+    },
+  };
+}
+
 /** Starts a run of `entry`'s agent from a create body, as POST /agents/{id}/runs starts it: every check the old start made
  *  before a run started (prepareLaunch), then an INSERT — a queued run and its launch body in one transaction
  *  (store.runs.create), which a runner reads at its claim. No process, no door, no setup file: where the run runs is the
@@ -612,12 +743,21 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
+  const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
+  if (reserved && "row" in reserved) return reserved.row;
   // A run that asks to learn is named among its agent's that did, whose newest that is there its agent-level reads take
-  // the settings of (agent-run-learning.ts), BEFORE it is made: the store writes no settings row in the run's own
-  // transaction, so a name that fails to write refuses the start (the error answers, nothing made), never a run its agent
-  // reads nothing of. A start that then makes no run of this id takes back its own name alone; a reader passes over a
-  // name whose run is not there.
-  const named = launch.learning?.settings ? await noteRunLearning(store, entry.agent.id, runId, Date.now()) : undefined;
+  // the settings of (agent-run-learning.ts), BEFORE it is made: its own settings key, no other start's read or written,
+  // so starts never contend. The store writes no settings row in the run's own transaction, so a name that fails to
+  // write refuses the start (the error answers, nothing made), never a run its agent reads nothing of. A start that then
+  // makes no run of this id removes its own key; a reader passes over a name whose run is not there.
+  let named: Awaited<ReturnType<typeof noteRunLearning>> | undefined;
+  try {
+    named = launch.learning?.settings ? await noteRunLearning(store, entry.agent.id, runId, Date.now()) : undefined;
+  } catch (error) {
+    // Nothing of the run is written: its id's reservation goes with the refusal.
+    await reserved?.release();
+    throw error;
+  }
   try {
     const labels = labelsOf(body.labels);
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
@@ -627,13 +767,15 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     // commit keeps its name).
     if (named && (await store.runs.get(runId).then((row) => row === undefined, () => false))) await named.undo().catch(() => undefined);
     if (error instanceof RevisionMoved) throw new ApiError("precondition_failed", "The agent changed while this run was prepared. Start again using its current setup.");
-    // Only another writer of the store got here first under the same origin key: its run is the one asked for.
-    if (origin && error instanceof StoreConstraint) {
-      const existing = await store.runOfOrigin(origin.key);
-      const row = existing && (await store.runs.get(existing.runId));
+    // Another writer of the store got here first: under the same origin key and body its run is the one asked for, under
+    // another body or with this run's id, the start is refused (refusedStart).
+    if (error instanceof StoreConstraint) {
+      const row = await refusedStart(store, runId, origin);
       if (row) return row;
     }
     throw error;
+  } finally {
+    await reserved?.release();
   }
 }
 
@@ -750,7 +892,7 @@ const bodyConflict = ({ source, kind, id, version }: InlineAgent["external"]): A
  *  agent already mapped to the reference is the run's (its id, its learning), so a run of a later version learns from the
  *  earlier ones. A different definition under a version already run is 409 external_body_conflict, nothing written; under
  *  `origin`, a key that already started a run gets that run, as startRun's. */
-export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys"> = {}): Promise<RunRow> {
+export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys"> = {}): Promise<RunRow> {
   const ref = externalKey(inline.external);
   // A reference's first starts that overlap in this server share one agent id: each prepares its launch, and in Mode 2
   // places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's transaction
@@ -776,7 +918,7 @@ export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "a
 /** The agent id each reference's first starts in progress share, and a failed first start's kept (startInline). */
 const tentativeAgents = new Map<string, { readonly id: string; starts: number }>();
 
-async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys }: Pick<StartOptions, "origin" | "sealed" | "keys">, newAgentId: string): Promise<RunRow> {
+async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys }: Pick<StartOptions, "origin" | "sealed" | "keys">, newAgentId: string): Promise<RunRow> {
   const { external, revision, stored: storedRevision } = inline;
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
@@ -802,6 +944,8 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const target = keyTargetOf(launch, storedRevision ?? revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
+  const reserved = deps.callerRunId ? await reserveRunId(store, runId, origin) : undefined;
+  if (reserved && "row" in reserved) return reserved.row;
   const labels = labelsOf(body.labels);
   try {
     return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.createInline({
@@ -812,12 +956,13 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
     }));
   } catch (error) {
     if (error instanceof ExternalBodyConflict) throw bodyConflict(external);
-    if (origin && error instanceof StoreConstraint) {
-      const existing = await store.runOfOrigin(origin.key);
-      const row = existing && (await store.runs.get(existing.runId));
+    if (error instanceof StoreConstraint) {
+      const row = await refusedStart(store, runId, origin);
       if (row) return row;
     }
     throw error;
+  } finally {
+    await reserved?.release();
   }
 }
 
@@ -850,6 +995,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const native = nativeOf(revision.body);
   if (native && !nativeOf(entry.revision?.body)?.connected) throw new ApiError("agent_not_runnable", "This native connection is disconnected. Reconnect its source project before starting any revision.");
   if (native && nativeRunOverrides(body).length) throw new ApiError("input_invalid", NATIVE_RUN_OVERRIDES_UNSUPPORTED);
+  // A native job's tool calls are its source's own, past this server's gate: its quotas could be kept by nothing.
+  if (native && body.tool_quotas !== undefined) throw invalid([{ field: "tool_quotas", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_quotas.", fix: "Remove tool_quotas." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
   const rbody = revision.body as StartBody;
   const input = body.input as Json;
@@ -860,7 +1007,11 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const undeclared = carried.length ? undeclaredKeys(carried, await declaredKeys(revision)) : [];
   if (undeclared.length) throw invalid(undeclared);
   // The run's own cap, else the agent's default: the caller chose its own.
-  const cap = typeof body.max_cost_usd === "number" ? body.max_cost_usd : rbody.maxCostUsd;
+  // Its budgets, when it names them, split that cap: without a max_cost_usd of its own, the cap is their sum (capOfBody).
+  const cap = capOfBody(body) ?? rbody.maxCostUsd;
+  const limits = runLimitsOf(body.limits);
+  // The run's tool quotas (tool-quotas.ts), checked with the body's fields (runBodyIssues): kept in its launch for its gate.
+  const toolQuotas = toolQuotasOf(body.tool_quotas);
   if (capped && cap === undefined) throw invalid([{ field: "max_cost_usd", reason: "missing", message: "Every run a trigger starts is capped: give the trigger's target a max_cost_usd or set the agent's." }]);
   // A run no runner here can claim is never taken to wait for good: refused in the runners' words, once the request reads
   // right and before anything is pinned or made for it (runner/presence.ts).
@@ -914,15 +1065,19 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (trigger && namedRepo !== undefined) throw invalid([{ field: "repo", reason: "not_allowed", message: "A run a trigger starts takes its repository from the event that fired it.", fix: "Remove repo." }]);
   const picked = trigger ? {} : repoOf(await (deps.boundRepos?.(entry.agent.id) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
   if (picked.refused) throw invalid([{ field: "repo", reason: "not_allowed", message: picked.refused }]);
+  // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
+  const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
+  const caller = startedFor !== undefined ? { caller: startedFor } : {};
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
-    title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), 80),
+    title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), RUN_TITLE_CHARS),
     place,
     harness: harnessOfBody(revision.body),
     ...(effort !== undefined ? { effort } : {}),
     ...(cap !== undefined ? { maxCostUsd: cap } : {}),
+    ...(limits ? { limits } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
@@ -932,10 +1087,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(learning ? { learning } : {}),
     ...(body.workflow_first === false ? { workflowFirst: false as const } : {}),
     ...(trigger ? { trigger } : {}),
+    ...caller,
     ...(from ? { inputOrigin: from } : {}),
     ...(model ? { model } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold: modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
+    ...(toolQuotas ? { toolQuotas } : {}),
   };
   return { launch, revision };
 }

@@ -9,7 +9,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
 import { type InputIssue, invalid } from "./errors.js";
-import { frontMatter } from "./manifest.js";
+import { frontMatter, MAX_EVAL_FILE_BYTES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES } from "./manifest.js";
 import { DOCKER_IMAGE_FIX, needsIssues } from "./computer-needs.js";
 // Where a package's MCP tools come from (a Composio toolkit, GitHub's MCP server, or any other server by its address): a
 // saved MCP server records one too, and apply maps each need to a server whose record matches.
@@ -18,7 +18,8 @@ import type { GitHubConnectionView } from "./github-connection.js";
 import { HARNESSES } from "./harness.js";
 import { TOOL_KEY_ROWS } from "./key-words.js";
 import { harnessOf } from "./harness-table.js";
-import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
+import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, MODEL_PROVIDER, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
+import { gatewayLists } from "./model-gateway.js";
 import { harnessModel } from "./runnable.js";
 import { isPinKeys, type PinKeys, type PinScalar, type PinValue } from "./tool-gate.js";
 import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
@@ -29,6 +30,7 @@ import { BOUND_TOOLS, toolOf } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { MOVE_FIELD } from "./trigger-composio.js";
 import { triggerBodyIssues } from "./triggers.js";
+import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
 import { schemaCheck } from "./answer-json.js";
 import { webFixtureOf } from "./web-fake.js";
@@ -76,13 +78,8 @@ const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const PARAMETER = /^[a-z][a-z0-9_]{0,63}$/;
 /** The keys a package may need: those Settings saves (a tool's or a model provider's), each one a run is handed. */
 export const PACKAGE_SECRETS: readonly string[] = [...new Set([...TOOL_KEY_ROWS.flatMap((row) => row.fields as readonly string[]), ...MODEL_KEYS.map((row) => row.field)])];
-/** A package's bounds: each file, all its files together (POST /agents' own body limit), and how many it holds. */
-export const MAX_FILE_BYTES = 256 << 10;
-export const MAX_PACKAGE_BYTES = 1 << 20;
-export const MAX_PACKAGE_FILES = 256;
-/** A file of a package's evals/ (a case's fake MCP server fixture, say), which no agent is given: its own bound, apart
- *  from the agent's files' limits above. The answer's schema is given to the agent, so under evals/ too it keeps those. */
-export const MAX_EVAL_FILE_BYTES = 32 << 20;
+/** A package's bounds (manifest.ts, where `agentrun deploy` reads them too). */
+export { MAX_EVAL_FILE_BYTES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES };
 /** A parameter's sample, of its type, for the check that compiles a package before any apply. */
 const SAMPLES = { string: "x", number: 1, integer: 1, boolean: true } as const;
 /** A string of each format a parameter (or a list parameter's items) may say, for that check. */
@@ -698,10 +695,17 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   const f = manifest?.data ?? {};
   for (const issue of unknownFields(f, FIELDS)) bad(MANIFEST, `no field ${issue.field}: the fields are ${FIELDS.join(", ")}`);
   if (f.display_name !== undefined && (typeof f.display_name !== "string" || !f.display_name.trim())) bad(MANIFEST, "display_name is the agent's name, text (it may hold ${parameters.<name>})");
-  if (typeof f.name !== "string" || !NAME.test(f.name) || f.name.length > 64 || f.name !== name) bad(MANIFEST, `name is the folder's name, ${JSON.stringify(name)}: lowercase letters, digits and dashes, at most 64`);
-  if (typeof f.version === "number") bad(MANIFEST, `version is ${f.version}, a number: a package's version is SemVer text ("1.2.3"), kept as package.version, never as definition.version, which is the agent's revision number`);
+  // A required field the front matter leaves out, or leaves empty, is said missing, apart from the words for a bad value.
+  // Only once the front matter reads: front matter that does not says so, and nothing in it is called missing.
+  const missing = (value: unknown) => manifest !== undefined && (value === undefined || value === null);
+  const nameHere = NAME.test(name) && name.length <= 64;
+  if (missing(f.name)) bad(MANIFEST, nameHere ? `has no name: add \`name: ${name}\`, the folder's name, to its front matter` : "has no name: add `name:` with the package's name, lowercase letters, digits and dashes, at most 64, to its front matter");
+  else if (typeof f.name !== "string" || !NAME.test(f.name) || f.name.length > 64 || f.name !== name) bad(MANIFEST, `name is the folder's name, ${JSON.stringify(name)}: lowercase letters, digits and dashes, at most 64`);
+  if (missing(f.version)) bad(MANIFEST, "has no version: add `version: 1.2.3`, the package's SemVer 2 version, to its front matter");
+  else if (typeof f.version === "number") bad(MANIFEST, `version is ${f.version}, a number: a package's version is SemVer text ("1.2.3"), kept as package.version, never as definition.version, which is the agent's revision number`);
   else if (typeof f.version !== "string" || !SEMVER.test(f.version)) bad(MANIFEST, "version is SemVer 2 (1.2.3)");
-  if (typeof f.description !== "string" || !f.description.trim() || f.description.length > 1024) bad(MANIFEST, "description is text of 1 to 1024 characters");
+  if (missing(f.description)) bad(MANIFEST, "has no description: add `description:` with what the agent does, 1 to 1024 characters, to its front matter");
+  else if (typeof f.description !== "string" || !f.description.trim() || f.description.length > 1024) bad(MANIFEST, "description is text of 1 to 1024 characters");
   if (f.license !== undefined && typeof f.license !== "string") bad(MANIFEST, "license is an SPDX id");
   if (f.author !== undefined && !(isObject(f.author) && !unknownFields(f.author, ["name", "email", "url"]).length && typeof f.author.name === "string" && Object.values(f.author).every((v) => typeof v === "string"))) bad(MANIFEST, "author is {name, email?, url?}");
   if (f.repository !== undefined && !(typeof f.repository === "string" && URL.canParse(f.repository) && /^https?:$/.test(new URL(f.repository).protocol))) bad(MANIFEST, "repository is an http(s) URL");
@@ -1059,7 +1063,8 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
 export function madeTriggerIssues(made: Json[], now: number, inputSchema?: Json): InputIssue[] {
   const schema = inputSchemaOf(inputSchema);
   return made.flatMap((trigger, i) => {
-    const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now);
+    // A target's allowance names a provider as this process prices it; the apply's POST /triggers checks it again.
+    const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now, () => budgetProviders(process.env));
     const input = isObject(trigger.target) ? trigger.target.input : undefined;
     if (isObject(input)) issues.push(...inputIssues(input, schema, "target.input"));
     return issues.map((issue) => ({ ...issue, field: `triggers.${i}.${issue.field}` }));
@@ -1195,17 +1200,19 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
 
 /** The model a package's agent gets here, as `{model?, warning?}`: its `prefer` when this server runs it on `harness`
  *  with a key for its provider, else `refused` (preferUnrunnable): apply makes nothing, never the tier's model in its
- *  place. Through a gateway (AGENT_MODEL_BASE_URL), which never said it serves `prefer`, it is not used and a warning says
- *  so. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
+ *  place. Through a gateway (AGENT_MODEL_BASE_URL), `prefer` when the gateway lists it as `harness` sends it there
+ *  (gatewayUnserved), else it is not used and a warning says why. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
  *  or AGENT_MODEL_STRONG, else the default of a model key it holds), unless that is a gateway's own id with no provider,
  *  which no definition can name: then no model, and the agent runs on the server's default (a warning when the tier's
  *  model is not that default). No model either when the package names none or the server has none. */
 export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model"], harness: string): Promise<{ model?: string; warning?: string; refused?: { why: string; fix: string } }> {
   if (!model) return {};
-  // Through a gateway, only the gateway knows what it serves: a preferred model it never named is not picked, and the
+  // Through a gateway, only the gateway knows what it serves: a preferred model it does not list is not picked, and the
   // owner is told (overrides.model picks one it serves).
   const gateway = Boolean(env.AGENT_MODEL_BASE_URL);
-  const skipped = model.prefer && gateway ? `model.prefer ${model.prefer} is not used: this server reaches its models through a gateway, which has not said it serves that model.` : undefined;
+  const unserved = model.prefer && gateway ? await gatewayUnserved(env, model.prefer, harness) : undefined;
+  if (model.prefer && gateway && unserved === undefined) return { model: model.prefer };
+  const skipped = unserved ? `model.prefer ${model.prefer} is not used: this server reaches its models through a gateway, and ${unserved}.` : undefined;
   if (model.prefer && !gateway) {
     const refused = await preferUnrunnable(env, model.prefer, harness, Boolean(model.choices?.length));
     return refused ? { refused } : { model: model.prefer };
@@ -1221,6 +1228,25 @@ export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model
     : undefined;
   const warning = [skipped, runsOn, skipped ? "overrides.model picks another the gateway serves." : undefined].filter(Boolean).join(" ");
   return { ...(id && !bare ? { model: id } : {}), ...(warning ? { warning } : {}) };
+}
+
+/** Why serve's gateway does not run `model` on `harness`, in words; undefined when it does. The harness's own rule comes
+ *  first (harnessRuns): a model the harness does not run is never taken because the gateway lists it. Then the model as a
+ *  save and a run take it on the harness's route (harnessModel): one it sends to the gateway is served when the gateway
+ *  lists the id it is sent as (gatewayLists, GET <base>/v1/models; with AGENT_MODEL_GATEWAY_IDS=bare, the part after the
+ *  provider); one the harness reaches on a key of its own is asked as without a gateway (modelHere). */
+async function gatewayUnserved(env: NodeJS.ProcessEnv, model: string, harness: string): Promise<string | undefined> {
+  if (!harnessRuns(env, model, harness)) return `${harness} does not run that model`;
+  const chosen = await harnessModel(env, harness, model, true);
+  if (chosen === undefined) return `${harness} does not run here`;
+  if ("refused" in chosen) return chosen.refused.replace(/\.$/, "");
+  if ("why" in chosen) return chosen.why.replace(/\.$/, "");
+  if (chosen.model.provider !== MODEL_PROVIDER) {
+    const here = await modelHere(env, harness, model);
+    return here && "model" in here ? undefined : here === undefined ? `${harness} does not run here` : ("refused" in here ? here.refused : here.why).replace(/\.$/, "");
+  }
+  const listed = await gatewayLists(env, chosen.model.modelId);
+  return listed.listed ? undefined : listed.why;
 }
 
 /** `model` on `harness` as a save and a run take it (runnable.ts harnessModel, on the harness's own route), and where it
@@ -1255,11 +1281,15 @@ async function preferUnrunnable(env: NodeJS.ProcessEnv, prefer: string, harness:
 /** Why this server can't run a model choice's model on its harness, in words; undefined when it can. As with `prefer`
  *  (packageModel), a choice is never swapped for the tier's model: the owner who picked it gets it, or apply refuses. The
  *  harness is the server's offer of it (`offer`, capabilities' harnesses): one not available here runs nothing. The model
- *  is asked of the harness's own route, as a save and a run ask it (runnable.ts harnessModel). A gateway
- *  (AGENT_MODEL_BASE_URL) never said it serves the model, so a choice is refused there, as `prefer` is skipped. */
+ *  is asked of the harness's own route, as a save and a run ask it (runnable.ts harnessModel). Through a gateway
+ *  (AGENT_MODEL_BASE_URL), a choice runs where the gateway lists its model as its harness sends it (gatewayUnserved), and
+ *  is refused otherwise, as `prefer` is then skipped. */
 export async function choiceUnrunnable(env: NodeJS.ProcessEnv, choice: ModelChoice, offer: { available: boolean; reason?: string } | undefined): Promise<string | undefined> {
   if (!offer?.available) return `${choice.harness} is not available here${offer?.reason ? `: ${offer.reason.replace(/\.$/, "")}` : ""}`;
-  if (env.AGENT_MODEL_BASE_URL) return "this server reaches its models through a gateway, which has not said it serves that model; overrides.model picks one it serves";
+  if (env.AGENT_MODEL_BASE_URL) {
+    const unserved = await gatewayUnserved(env, choice.model, choice.harness);
+    return unserved && `this server reaches its models through a gateway, and ${unserved}; overrides.model picks one it serves`;
+  }
   if (!harnessRuns(env, choice.model, choice.harness)) return `${choice.harness} does not run that model here`;
   const chosen = await modelHere(env, choice.harness, choice.model);
   return chosen === undefined ? `${choice.harness} does not run here` : "refused" in chosen ? chosen.refused : "why" in chosen ? chosen.why : undefined;
@@ -1277,9 +1307,18 @@ export type ShellHere = { computer: PickedSetting; tools: readonly string[]; wor
 export type ComputerPick = { entry: ComputerEntry; computer: PickedSetting; shell: string | null; dropped: string[]; defaults: string[]; note: string | null };
 
 /** What to do where a package's computer list has no shell to take: in the apply's refusal and its fallback warning. */
+/** An apply's warning reason for MCP tools of its package that it leaves ungranted (server.ts prepareApply). */
+export const NOT_GRANTED = "not_granted";
 export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run AgentRun where Docker answers, then apply again to give it a shell.";
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;
+
+/** The words an apply says of a package that takes a sandbox none of its tools runs in: each run would start it unused.
+ *  Archil's serverless exec starts nothing until a command asks, so a package on it is told nothing. */
+function idleShell(name: string, tools: readonly string[], words: string): string {
+  const named = new Intl.ListFormat("en", { type: "conjunction" }).format(tools);
+  return `The ${name} template takes a shell, but none of its tools (${named}) runs in one, so each run starts ${words} and leaves it unused. Add bash to tools to use it, or set computer to [none].`;
+}
 
 /** The first entry of a package's computer list (`[shell, none]`) this server meets now, given the shell it has
  *  (`here`): shell, where it has one; none, always (kind none, and no shell tool: a run on the runner in Mode 2 has bash,
@@ -1310,7 +1349,9 @@ export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "n
   const without = new Intl.ListFormat("en", { type: "conjunction" }).format(dropped);
   const note = entry === "none" && p.computer[0] === "shell" && !shell
     ? `${lack.charAt(0).toUpperCase()}${lack.slice(1)}, so the agent was made with the template's next choice, no computer${dropped.length ? `, and without ${without}` : ""}. ${fix}`
-    : dropped.length && shell ? `The shell here is ${shell.words}, which runs ${runs.join(", ")} alone, so the agent was made without ${without}.` : null;
+    : dropped.length && shell ? `The shell here is ${shell.words}, which runs ${runs.join(", ")} alone, so the agent was made without ${without}.`
+    : entry === "shell" && shell?.computer.kind === "sandbox" && p.tools && !p.tools.some((tool) => runs.includes(tool)) ? idleShell(p.name, p.tools, shell.words)
+    : null;
   return entry === "shell" && shell
     ? { entry, computer: { ...shell.computer, ...(p.needs ? { needs: [...p.needs] } : {}) }, shell: shell.words, dropped, defaults: [...shell.tools], note }
     : { entry, computer: { kind: "none" }, shell: null, dropped, defaults: [], note };
@@ -1318,7 +1359,7 @@ export function pickComputer(p: Pick<Package, "name" | "computer" | "tools" | "n
 
 /** The model of each tier a package's subagents run on here (the definition's model_tiers), as `{modelTiers?, warning?}`:
  *  a tier's model the package names (`model.fast`, `model.strong`) when this server runs it on `harness` with a key for its
- *  provider, never through a gateway, as packageModel keeps `prefer`; else none, the tier then this server's own
+ *  provider, or through a gateway one it lists (gatewayUnserved), as packageModel keeps `prefer`; else none, the tier then this server's own
  *  (AGENT_MODEL_FAST, AGENT_MODEL_STRONG), and a warning says so. The agent's own tier, named nowhere else, is the model
  *  the agent itself got (`own`), so a subagent on the agent's tier runs on the agent's model. */
 export async function packageTiers(env: NodeJS.ProcessEnv, model: Package["model"], harness: string, own?: string): Promise<{ modelTiers?: Record<string, string>; warning?: string }> {
@@ -1329,8 +1370,9 @@ export async function packageTiers(env: NodeJS.ProcessEnv, model: Package["model
   for (const tier of MODEL_TIER_NAMES) {
     const named = model[tier];
     if (!named) continue;
-    if (!gateway && harnessRuns(env, named, harness) && !("why" in (await chooseModel(env, named, tier, harness)))) tiers[tier] = named;
-    else skipped.push(`model.${tier} ${named} is not used: ${gateway ? "this server reaches its models through a gateway, which has not said it serves that model" : "this server cannot run it"}, so the agent's ${tier} subagents run on this server's model for the tier.`);
+    const unserved = gateway ? await gatewayUnserved(env, named, harness) : undefined;
+    if (gateway ? unserved === undefined : harnessRuns(env, named, harness) && !("why" in (await chooseModel(env, named, tier, harness)))) tiers[tier] = named;
+    else skipped.push(`model.${tier} ${named} is not used: ${gateway ? `this server reaches its models through a gateway, and ${unserved}` : "this server cannot run it"}, so the agent's ${tier} subagents run on this server's model for the tier.`);
   }
   const mine = (MODEL_TIER_NAMES as readonly string[]).includes(model.tier) ? (model.tier as (typeof MODEL_TIER_NAMES)[number]) : undefined;
   if (mine && !model[mine] && own) tiers[mine] = own;

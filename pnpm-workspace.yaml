@@ -1,0 +1,52 @@
+# The workspace pnpm installs: the same packages as package.json's `workspaces` (scripts/build-workspaces.mjs and npm's
+# script runner read that one; scripts/pnpm-workspace.test.mjs holds the two equal).
+packages:
+  - packages/*
+
+# A flat node_modules, laid out as npm's was: every package resolves what it resolved under npm, and each file is a hard
+# link into pnpm's one store, so a second checkout costs links, not copies.
+nodeLinker: hoisted
+
+# A workspace package names another at its exact version, never `workspace:`, so the manifests publish unchanged; this
+# links that dependency to the workspace's own copy instead of the registry's.
+linkWorkspacePackages: true
+
+# Every zod in the tree is the root's, and the packages that bring their own undici take the one the rest of the tree
+# runs (npm's `overrides` before).
+overrides:
+  zod: $zod
+  '@earendil-works/pi-coding-agent>undici': ^8.14.0
+  disk>undici: ^8.14.0
+  e2b>undici: ^8.14.0
+  eve>undici: ^8.14.0
+  # Patched copies of four packages whose advisories reach the tree through exact or narrow upstream ranges, so this
+  # checkout and the images built from it run none of them. A consumer of the published packages still resolves its own
+  # copies; scripts/audit-exceptions.mjs names what that install keeps, and until when.
+  # cross-spawn before 7.1.0: GHSA-ghv9-86vm-4v8m (pi-coding-agent and pi-mcp pin 7.0.6).
+  cross-spawn@<7.1.0: ^7.1.2
+  # minimatch 7.4.0 through 11.0.7: GHSA-cf2h-pxjq-68xw, GHSA-hqmv-qgp3-jx75, GHSA-c859-jr93-m5j4 (pi-coding-agent pins
+  # 11.0.3; glob 13 takes 10.x, which has no patched release).
+  minimatch@>=7.4.0 <11.0.8: ^11.0.10
+  # tar 7: every advisory npm's audit names on it (e2b requires ^7.5.22, through its latest release;
+  # scripts/audit-exceptions.mjs lists them).
+  tar@>=7.5.22 <8.0.0: ^8.0.4
+  # ws 8 before 8.23.0: GHSA-37g9-w4hg-h9qr (chord names 8.21.0 as its peer).
+  ws@>=8.0.0 <8.23.0: ^8.23.1
+
+# No dependency runs an install script (npm ci --ignore-scripts before). A new dependency with one fails the install
+# until it is named here: false keeps it off.
+allowBuilds:
+  '@google/genai': false
+  cbor-extract: false
+  cpu-features: false
+  esbuild: false
+  opencode-ai: false
+  protobufjs: false
+  ssh2: false
+
+# Nor does pnpm install the agent skills a package ships.
+permissions:
+  '@parcha/agentrun-dsl':
+    skills: false
+  '@parcha/agentrun-serve':
+    skills: false

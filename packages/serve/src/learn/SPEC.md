@@ -97,12 +97,14 @@ learning is on. Such a run's loop numbers are its start's settings when it gave 
 whose learning is off, the start is refused (`400 learning_off`). The agent's own reads (its pending count, the loop and
 promotions reads, an owner's replay, an audit's hold) take the newer of its newest asking run's settings (by its start)
 and its current revision's definition (by its save): a revision saved later wins, one with no learning reading as not
-learning, until another run asks (agent-run-learning.ts learningOfAgentNow). Every asking run is named in its agent's
-settings row (a list, newest start first, written by compare-and-swap) before it is made; a failed write refuses the
-start with nothing made. Reads take the newest named run that exists, so a start that makes no run takes back only its
-own name and never hides an older one, whatever the order of overlapping starts. The row names every asking run that is
-there, older ones included: a run's purge takes its name out (agent-delete.ts purgeRun), and the newest left reads
-again. A follow-up to an asking run brings
+learning, until another run asks (agent-run-learning.ts learningOfAgentNow). Every asking run is named in a settings key
+of its own (`agent.run_learning.<agent>.<run>`, its start's time) before it is made; a failed write refuses the start
+with nothing made. A start writes its own key and reads no other, so starts never contend, however many asking runs the
+agent has or starts at once. Reads list the agent's keys and take the newest named run that exists, so a start that
+makes no run removes only its own key and never hides an older one, whatever the order of overlapping starts. Every
+asking run that is there stays named, older ones included: a run's purge removes its key (agent-delete.ts purgeRun),
+and the newest left reads again; an agent's purge removes its keys alone (a dotted id's, `a.b` of `a`, are left). A
+follow-up to an asking run brings
 its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
 feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
 `422` at `learning`, before anything is stored.
@@ -215,7 +217,27 @@ person's save), or `compile_after` of the agent's own completed runs started aft
 restart is a first compile again: the stopped revision's revise (or, after a first compile's failed drafts, a new
 compile) is attempt 1, and its one recompile attempt 2, which stops again (`reviseAttemptOf`, `newCompileAttempt`).
 Evidence from before the newest stop restarts nothing, so each restart costs at most two compiles. A stop with nothing
-checked and a recompile's failed draft restart the same way. The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
+checked and a recompile's failed draft restart the same way. A correction merged into `corrections.md` after a revision
+was promoted (a run's or a person's save, after the promote record that began its digest's newest run of them) holds it
+at the first claim of a run it would serve (`runner/promotion.ts` holdCorrected): a `hold` record of its digest, told
+apart by its reason (`a correction merged after it was promoted`), no check on it. That run is the agent's, which reads
+the correction under `# Learned`, and its end asks the hold's one revise under the run's own cap (a cap that can't cover
+it asks none, and the hold stays for the next run); the revision is checked before it serves, as every revision is. A
+correction merged before the promotion was there when it was checked, and holds nothing. The claim reads the
+promotion again before it holds: a claim that read the revision promoted and then finds any newer record of its digest
+(another claim's hold, say) serves nothing. A run launched before the correction reads the agent's seed again at its
+first claim, before any turn (`runner/learning-reseed.ts`: a correction merged after the save its start names), so the
+agent turn the hold sends it to, and the revise asked in that session, read the correction under `# Learned`; a replay
+or a shadow keeps its start. The run whose merge kept the correction says when it applies (`correction_applies` on its
+learning, and its `detail`): `now`, `after_revise` or `waits`, about the revision a claim of a run of its job would
+serve, read as the claim's first choice reads it, a champion held since still named (`runner/learning-end.ts`
+correctionAppliesOf, `runner/promotion.ts` servingChoiceOf), and about main's revision that takes the run's input, the
+one a revise rewrites (revisedFor, which compileAskOf picks its revision with). `now` when the agent answers the job from
+the next run and no revise comes: none serves it, or only a champion does in place of main's revision that does not take
+the input (the next claim holds the champion, but no revise is ever asked of it). `after_revise` when main's revision is
+the promoted one serving, or is held, at its first check or after a promotion, with its one revise not asked yet.
+`waits` when that revise was asked, or main's revision is unchecked or still in its check (its promotion comes after the
+correction and holds nothing). The record keeps `check`: the bar it was held to, `n`, `agreed`, `alone`, the runs it read, the tools that stopped
 skipped inputs (`skipped_tools`), each field's verdict (`fields`) and, on a hold, the disagreements. A promotion by
 check is never moved by its served runs' grades. The
 inputs are the agent's last `compile_after` runs of its own picked first, however many runs its workflow served since.
@@ -318,6 +340,8 @@ person's whole-file edit past it, are refused, nothing dropped.
 | `workflow` | a draft the workflow DSL refuses (a tool off the list among it), one not JSON, one whose dry run failed, one whose answering step (the model node writing the key `output.path` reads) names tier `fast`, one whose model step off the fast tier reads a page it fetched (compact state, below), one whose answer carries quotes of pages it fetched with no code quote check (below), or a README that does not name its folder or has no description (a draft is always both files: one answer gives them) |
 | `no_tool_list` | a draft that names a tool, checked with no tool list |
 | `executable_node` | a draft with a `code` node, or a call via shell or executor |
+| `host_refused` | on an API-only server, a draft that passed every other check, or `corrections.md` with a run's new line, that the launch hook's host refused (`learning-judge.ts`) |
+| `host_unjudged` | the same, where the host did not answer `keep` or `refuse` within 10 s, or the server has no launch hook: nothing unjudged is kept |
 
 - A character a reader does not see: format and default-ignorable characters (zero-width, bidi controls, tag
   characters), private use, line and paragraph separators and control characters other than tab and newline. An
@@ -496,6 +520,14 @@ diff goes with its save. The next save starts a new history.
 A run on a disk its launch named learns nothing (`learning-of.ts`): its start reads no seed (`other_disk`), the runner
 drops any seed and workflow from its launch, and with no seed it stops before its compile. So the agent's records are
 its own, and every learning read of its runs reads only runs on no named disk (`runs.disk` null).
+
+A run learns only from runs of its own caller (`run-caller.ts`: the credential that started it, the person a backend
+named in `AgentRun-Caller`, or its trigger), written into its launch at its start (`RunLaunch.caller`) and read with
+`runs.list({ caller })`. The compile turn's traces and the runs compile_after counts (`compileAskOf`, `lastOwnRuns`),
+the inputs a claim's check replays (`promotion.ts` checkInputs) and the check and audit disagreements a revise is told
+are that caller's alone; the agent's corrections and promoted workflows stay the agent's. A run with no caller is no
+run's history, and its own end compiles nothing and its claim starts no check. An owner's replay is no run's: it reads
+every caller's runs.
 
 Before anything goes, the reset sets the agent's watermark (`learning.reset-at.<agent>`, beside the ledger; the agent's
 delete removes both): when it began. Learning reads only the

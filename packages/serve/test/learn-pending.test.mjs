@@ -34,15 +34,15 @@ async function learnedPending(t, options = {}) {
 
 test("a pending draft waits until a person acts on it: a retire takes it out of the waiting list, as it retires an active one, and capabilities say a draft waits", { timeout: 150_000 }, async (t) => {
   const { api, store, readme } = await learnedPending(t);
-  assert.deepEqual((await api("GET", "/capabilities")).body.learning, { pending: true, approve: false, approve_needs: "password" });
-  assert.deepEqual((await api("GET", "/agents/buyer")).body.learning, { pending: 1 });
+  assert.deepEqual((await api("GET", "/capabilities")).body.learning, { pending: true, approve: false, approve_needs: "password", kept: true, judged_by: null });
+  assert.deepEqual((await api("GET", "/agents/buyer")).body.learning, { on: true, pending: 1 });
   const etag = (await api("GET", FILE)).headers.get("etag");
   const retired = await api("POST", `${FILE}/retire`, undefined, { "if-match": etag });
   assert.equal(retired.status, 200, JSON.stringify(retired.body));
   assert.match(await readme(), /\nstatus: retired\nretired_from: pending\n---\n$/);
   const [top] = await savesOf(store, "buyer");
   assert.deepEqual([top.by, top.reason, top.files], [{ person: "retired", file: README }, `retired by a person: ${README}`, [README]]);
-  assert.deepEqual((await api("GET", "/agents/buyer")).body.learning, { pending: 0 });
+  assert.deepEqual((await api("GET", "/agents/buyer")).body.learning, { on: true, pending: 0 });
 });
 
 test("a run's whole learning reads no status unless its merge held something for the owner's OK", { timeout: 150_000 }, async (t) => {
@@ -113,8 +113,8 @@ test("approving a pending draft takes the owner's password session in the consol
   assert.equal((await approve({ ...json, cookie, origin, "if-match": approved.headers.etag })).status, 400, "an active draft is not waiting");
   // Capabilities, as each caller reads them: the owner's password session may approve; the token, on the same server,
   // reads what approving needs.
-  assert.deepEqual(JSON.parse((await call(port, { path: "/v2/capabilities", headers: { cookie } })).text).learning, { pending: true, approve: true });
-  assert.deepEqual((await api("GET", "/capabilities")).body.learning, { pending: true, approve: false, approve_needs: "password" });
+  assert.deepEqual(JSON.parse((await call(port, { path: "/v2/capabilities", headers: { cookie } })).text).learning, { pending: true, approve: true, kept: true, judged_by: null });
+  assert.deepEqual((await api("GET", "/capabilities")).body.learning, { pending: true, approve: false, approve_needs: "password", kept: true, judged_by: null });
   // The next run starts from it: its seed lays it.
   assert.deepEqual((await seedOf(data, store, "buyer")).workflows.map(({ name }) => name).sort(), ["answer-in-tables", WAITS]);
 });
@@ -137,7 +137,7 @@ test("a run's own credentials cannot approve: each secret the runner holds for i
 test("with accounts off nothing approves, the launch link's console session included, and capabilities say so", { timeout: 150_000 }, async (t) => {
   const server = await learnedPending(t);
   const { api, port } = server;
-  const unavailable = { pending: true, approve: false, approve_needs: "password" };
+  const unavailable = { pending: true, approve: false, approve_needs: "password", kept: true, judged_by: null };
   assert.deepEqual((await api("GET", "/capabilities")).body.learning, unavailable);
   // The launch link sets the accounts-off console session: no password session, so it approves nothing.
   const link = await call(port, { path: `/?launch=${server.launchCode}` });

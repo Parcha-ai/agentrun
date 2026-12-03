@@ -1,8 +1,9 @@
 // What a keyed Firecrawl request holds and is charged, against Firecrawl's own credit rule: 2 credits per 10 search
 // results (rounded up), and each document scraped at 1 credit, a PDF at 1 a page parsed (https://docs.firecrawl.dev/billing).
 // A keyed search asks no scrape of its results (its snippets are Firecrawl's descriptions, as Exa's highlights and
-// Parallel's excerpts), so it is the 2 credits per 10 alone. A web_fetch is not capped unless the pdfMaxPages setting
-// says so, and is held at the most Firecrawl parses of a PDF, 10,000 pages; the proxy is pinned to basic. The charge is
+// Parallel's excerpts), so it is the 2 credits per 10 alone. A web_fetch gives Firecrawl its timeout and asks a PDF's
+// pages to what that timeout reads (200) unless the pdfMaxPages setting says otherwise, and is held at those pages;
+// the proxy is pinned to basic. The charge is
 // the creditsUsed Firecrawl reports, never above the hold, and the hold when it reports none it can be read by. A 408
 // or a 5xx is charged the creditsUsed it reports, else 0 credits (Firecrawl does not charge a request that fails
 // outright); a send that fails after the request may have left is charged the hold.
@@ -11,13 +12,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
 import * as web from "../dist/index.js";
-import { firecrawlScrapeBody, firecrawlSearchBody, firecrawlSettingsProblems } from "../dist/providers/firecrawl.js";
+import { FIRECRAWL_PDF_PAGES_IN_TIME, FIRECRAWL_SCRAPE_TIMEOUT_MS, firecrawlScrapeBody, firecrawlSearchBody, firecrawlSettingsProblems } from "../dist/providers/firecrawl.js";
 import { KEYED_MAX_BYTES } from "../dist/providers/keyed.js";
 import { network } from "./fixtures/fake-network.mjs";
 
 const CREDIT = 0.00099;
 const credits = (n) => Math.round(n * CREDIT * 1e6) / 1e6;
 const PUBLIC = "http://public.example/";
+const IN_TIME = FIRECRAWL_PDF_PAGES_IN_TIME;
 const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
 const page = (metadata, markdown = "Page text.") => json({ success: true, data: { markdown, metadata: { title: "T", sourceURL: PUBLIC, url: PUBLIC, statusCode: 200, ...metadata } } });
 const results = (creditsUsed, rows = [{ url: "https://a.example/", title: "A", markdown: "A's text." }]) => json({ success: true, data: { web: rows }, ...(creditsUsed === undefined ? {} : { creditsUsed }) });
@@ -55,9 +57,10 @@ function firecrawlWeb(answer, settings) {
   return { w, sent, booked };
 }
 
-test("a keyed search asks no scrape of its results; a fetch pins the proxy to basic and caps a PDF only when pdfMaxPages says so", () => {
+test("a keyed search asks no scrape of its results; a fetch pins the proxy to basic, gives Firecrawl its timeout, and caps a PDF at the 200 pages that timeout reads unless pdfMaxPages says otherwise", () => {
   assert.deepEqual(firecrawlSearchBody("q", 4), { query: "q", limit: 4 });
-  assert.deepEqual(firecrawlScrapeBody(PUBLIC), { url: PUBLIC, formats: ["markdown"], onlyMainContent: true, proxy: "basic" });
+  assert.equal(IN_TIME, 200);
+  assert.deepEqual(firecrawlScrapeBody(PUBLIC), { url: PUBLIC, formats: ["markdown"], onlyMainContent: true, proxy: "basic", timeout: FIRECRAWL_SCRAPE_TIMEOUT_MS, parsers: [{ type: "pdf", maxPages: IN_TIME }] });
   assert.deepEqual(firecrawlScrapeBody(PUBLIC, { pdfMaxPages: 7 }).parsers, [{ type: "pdf", maxPages: 7 }]);
   assert.deepEqual(firecrawlSettingsProblems({ pdfMaxPages: 10_000 }), []);
   for (const bad of [0, 10_001, 2.5, "100"]) assert.equal(firecrawlSettingsProblems({ pdfMaxPages: bad }).length, 1, `pdfMaxPages ${JSON.stringify(bad)} is refused`);
@@ -72,13 +75,13 @@ test("the search hold: 2 credits per 10 results, rounded up; a body that scrapes
   assert.equal(web.firecrawlFeeOf("/v2/search", scraping(10)).usd, credits(2 + 10 * 2), "limit 10, each at 2 pages: 22 credits");
 });
 
-test("the scrape hold: Firecrawl's most pages of a PDF, 10,000 (1 credit a page parsed), its cap when pdfMaxPages sets one, and 4 more for JSON", () => {
-  assert.equal(web.firecrawlFeeOf("/v2/scrape", firecrawlScrapeBody(PUBLIC)).usd, credits(10_000));
+test("the scrape hold: the PDF pages asked, the 200 Firecrawl's timeout reads unless pdfMaxPages sets them (1 credit a page parsed), and 4 more for JSON", () => {
+  assert.equal(web.firecrawlFeeOf("/v2/scrape", firecrawlScrapeBody(PUBLIC)).usd, credits(IN_TIME));
   assert.equal(web.firecrawlFeeOf("/v2/scrape", firecrawlScrapeBody(PUBLIC, { pdfMaxPages: 7 })).usd, credits(7));
   assert.equal(web.firecrawlFeeOf("/v2/scrape", { ...firecrawlScrapeBody(PUBLIC, { pdfMaxPages: 100 }), formats: ["markdown", { type: "json", prompt: "p" }] }).usd, credits(104));
 });
 
-test("a body asking for a proxy other than basic, or leaving it to Firecrawl, has no price here and is never sent", () => {
+test("a body asking for a proxy other than basic, or leaving it to Firecrawl, has no price here", () => {
   for (const proxy of ["enhanced", "auto", "stealth", undefined]) {
     const scrape = { ...firecrawlScrapeBody(PUBLIC), proxy };
     if (proxy === undefined) delete scrape.proxy;
@@ -104,17 +107,17 @@ test("a search is charged the creditsUsed Firecrawl reports, under its hold; the
   assert.match(fees[0].basis, /hold 2 credits/);
 });
 
-test("a fetch of an HTML page is charged the 1 credit Firecrawl reports, not its 10,000-page hold; a PDF its pages", async () => {
+test("a fetch of an HTML page is charged the 1 credit Firecrawl reports, not its 200-page hold; a PDF its pages", async () => {
   const { w, booked } = firecrawlWeb(() => page({ creditsUsed: 1 }));
   const { receipt } = await w.fetch(PUBLIC);
-  assert.deepEqual(booked, [{ name: "Firecrawl's scrape", hold: credits(10_000), usd: credits(1) }]);
+  assert.deepEqual(booked, [{ name: "Firecrawl's scrape", hold: credits(IN_TIME), usd: credits(1) }]);
   assert.equal(receipt.cost.usd, credits(1));
   assert.match(receipt.cost.lines[0].basis, /Firecrawl reported 1 credit\b/);
-  assert.match(receipt.cost.lines[0].basis, /hold 10000 credits/);
+  assert.match(receipt.cost.lines[0].basis, /hold 200 credits/);
   const pdf = firecrawlWeb(() => page({ creditsUsed: 128, numPages: 128, totalPages: 128, contentType: "application/pdf" }, "A long report."));
   const read = await pdf.w.fetch(PUBLIC);
-  assert.deepEqual(pdf.booked, [{ name: "Firecrawl's scrape", hold: credits(10_000), usd: credits(128) }]);
-  assert.equal(read.answer.text, "A long report.", "an uncapped PDF read whole carries no note");
+  assert.deepEqual(pdf.booked, [{ name: "Firecrawl's scrape", hold: credits(IN_TIME), usd: credits(128) }]);
+  assert.equal(read.answer.text, "A long report.", "a PDF read whole within its pages carries no note");
 });
 
 test("creditsUsed above the hold is charged at the hold, and the receipt says Firecrawl reported more", async () => {
@@ -172,12 +175,12 @@ const failed = (status, body) => new Response(body === undefined ? null : JSON.s
 const SEARCH = [{ objective: "Find the Fed's 2024 report", queries: ["fed report"] }, { n: 4 }];
 
 for (const status of [408, 500, 502, 503]) {
-  test(`a ${status} with no credit count is charged 0 credits, as Firecrawl charges a request that fails outright; an uncapped fetch is not charged its 10,000-credit hold`, async () => {
+  test(`a ${status} with no credit count is charged 0 credits, as Firecrawl charges a request that fails outright; an uncapped fetch is not charged its 200-credit hold`, async () => {
     const fetchWeb = firecrawlWeb(() => failed(status, { success: false, error: "Scrape failed" }));
     const fetched = await fetchWeb.w.fetch(PUBLIC);
     assert.equal(fetched.answer.ok, false, "the fetch failed");
     assert.ok(fetchWeb.booked.length >= 1);
-    for (const row of fetchWeb.booked) assert.deepEqual(row, { name: "Firecrawl's scrape", hold: credits(10_000), usd: 0 });
+    for (const row of fetchWeb.booked) assert.deepEqual(row, { name: "Firecrawl's scrape", hold: credits(IN_TIME), usd: 0 });
     assert.equal(fetched.receipt.cost.usd, 0);
     assert.match(fetched.receipt.cost.lines[0].basis, new RegExp(`Firecrawl answered ${status} and reported no credit count: 0 credits`));
     assert.match(fetched.receipt.cost.lines[0].basis, /a request that fails outright is not charged/);
@@ -194,7 +197,7 @@ test("a 5xx that reports creditsUsed is charged it, under the hold: a search's t
   assert.match(searched.receipt.cost.lines[0].basis, /Firecrawl reported 1 credit \(hold 2 credits\)/);
   const fetchWeb = firecrawlWeb(() => failed(500, { success: false, data: { metadata: { creditsUsed: 3 } } }));
   await fetchWeb.w.fetch(PUBLIC);
-  assert.deepEqual(fetchWeb.booked[0], { name: "Firecrawl's scrape", hold: credits(10_000), usd: credits(3) });
+  assert.deepEqual(fetchWeb.booked[0], { name: "Firecrawl's scrape", hold: credits(IN_TIME), usd: credits(3) });
 });
 
 test("a 5xx that reports creditsUsed above the hold is charged at the hold", async () => {
@@ -218,7 +221,7 @@ test("a 5xx whose body breaks while it is read is charged 0 credits, as one with
   const { w, booked } = firecrawlWeb(() => breaking(503));
   const { answer, receipt } = await w.fetch(PUBLIC);
   assert.equal(answer.ok, false);
-  assert.deepEqual(booked[0], { name: "Firecrawl's scrape", hold: credits(10_000), usd: 0 });
+  assert.deepEqual(booked[0], { name: "Firecrawl's scrape", hold: credits(IN_TIME), usd: 0 });
   assert.match(receipt.cost.lines[0].basis, /Firecrawl answered 503 and reported no credit count: 0 credits/);
 });
 

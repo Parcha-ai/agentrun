@@ -48,7 +48,8 @@ export const computerStillOffWords = (kind: string): string => `The ${kind} is o
  *  save's warning says it, and the run's timeline. */
 export const computerDeniedWords = (kind: string): string => `Every tool for this agent's ${kind} is set to deny, so a run never starts it: allow one, or set the computer to none.`;
 /** Why an agent saved asking to learn learns nothing here: this server's learning switch is off (learning.ts learningOf).
- *  A save's warning at definition.learning says it (server.ts saveable). */
+ *  A save's warning at definition.learning says it (server.ts saveable), and every read of the agent's view after
+ *  (its `learning.message`, server.ts learningOfAgent). */
 export const learningOffWords = "This server's learning is off (--learning, AGENTRUN_SERVE_LEARNING): the agent is saved with its learning setting, and its runs learn nothing until the server's learning is on.";
 /** A workflow model node's tool set to ask: a model node cannot wait for a person's approval (the gate parks no workflow
  *  call), so the call is refused unrun and the model reads why (tool-gate.ts RunGate, on main and on the runner). */

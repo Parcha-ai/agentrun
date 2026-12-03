@@ -109,6 +109,9 @@ export type GrepOptions = {
   /** How long it searches before it stops and returns what it has, truncated "time" (default and ceiling
    *  GREP_TIME_MS). The deadline holds whatever the regex does: the search is stopped, not asked. */
   readonly timeMs?: number;
+  /** A folder, by its path from the root, never searched: nothing in it is read or counts toward `max`. A path whose
+   *  names fold to its own (folded.ts foldedBelow: ".AGENTS./Skills" for ".agents/skills") is in it too. */
+  readonly skip?: string;
 };
 
 export type ExecOptions = {
@@ -172,9 +175,9 @@ export interface Workspace {
   write(path: string, data: Uint8Array | string): Promise<void>;
   /** File `path` made with `data` only when nothing is at it, in one step: true when made, false when something (a file,
    *  a folder, a link) is already there, which is kept and never followed. Its parent directories made. Durable as
-   *  write. The local Workspace links a temporary file in; an attached one moves it without overwrite. A backend that
-   *  cannot make a file without the chance of replacing one (an Archil run disk, Parcha-ai/agentrun#3777) leaves this
-   *  out, so a caller that must never replace refuses there (save-once.ts). */
+   *  write. The local Workspace links a temporary file in; an attached one moves it without overwrite; an Archil one
+   *  makes a conditional PUT (If-None-Match: *). A Workspace that cannot make a file without the chance of replacing
+   *  one leaves this out, so a caller that must never replace refuses there (save-once.ts). */
   writeNew?(path: string, data: Uint8Array | string): Promise<boolean>;
   /** `data` added at the end of file `path`, durably; the file and its parents made when absent. A backend may split
    *  a large append into several (a disk API that takes a bounded size per call), so a reader during it can see part

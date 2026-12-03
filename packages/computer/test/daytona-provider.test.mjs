@@ -39,8 +39,8 @@ const EGRESS = "192.0.2.40:18100:42050";
  * facts the provider's own: what the adapter does with the Daytona provider's options (archilEgress) is then what the
  * fake records, with no Daytona request.
  */
-function fakeHostFor(provider) {
-	const fake = fakeHost({ descriptor: provider.host.descriptor, facts: { ...provider.host.facts }, box: { reached: [] } });
+function fakeHostFor(provider, options = {}) {
+	const fake = fakeHost({ descriptor: provider.host.descriptor, facts: { ...provider.host.facts }, box: { reached: [] }, ...options });
 	for (const call of ["create", "get", "list", "delete", "exec", "upload", "errorCode"]) provider.host[call] = fake.host[call].bind(fake.host);
 	return { host: provider.host, rootRuns: fake.rootRuns, fake };
 }
@@ -367,6 +367,15 @@ test("a name Daytona already holds (409) is exists, and makes and deletes nothin
 	assert.equal(rec.requests.filter((r) => r.method === "DELETE").length, 0);
 });
 
+test("a create Daytona refuses for its organization's memory limit (400) is limit, sent once, and makes and deletes nothing", async () => {
+	const body = { statusCode: 400, message: "Total memory limit exceeded. Maximum allowed: 10GiB. To increase concurrency limits, upgrade your organization's Tier by visiting https://app.daytona.io/dashboard/limits.", error: "Bad Request" };
+	const { rec, provider } = setup({ "GET /api/sandbox": { body: { items: [] } }, "POST /api/sandbox": { status: 400, body } });
+	const made = await provider.create(SPEC, { requestId: "r-capacity" });
+	assert.equal(made.error?.code, "limit", JSON.stringify(made));
+	assert.equal(rec.requests.filter((r) => r.method === "POST").length, 1);
+	assert.equal(rec.requests.filter((r) => r.method === "DELETE").length, 0);
+});
+
 test("the read-back: Daytona's states as the adapter's, its end, its GPUs and its words for a failure; a destroyed sandbox is none", async () => {
 	const read = async (fields) => {
 		const sb = sandbox(fields);
@@ -561,6 +570,83 @@ test("a read past one chunk on a Daytona computer comes through the toolbox's fi
 	// Its removal never holds up the read: a moment for it to run.
 	for (let i = 0; i < 100 && m.files.has(downloads[0]); i++) await new Promise((done) => setTimeout(done, 5));
 	assert.equal(m.files.has(downloads[0]), false, "the copy is removed");
+	await connected.value.close();
+});
+
+/** A body of `bytes` handed out 64 KiB at a time as it is read, and how many bytes were read of it. */
+function counted(bytes) {
+	let at = 0;
+	const body = new ReadableStream({
+		pull(controller) {
+			if (at >= bytes.length) return controller.close();
+			const piece = bytes.subarray(at, at + 64 * 1024);
+			at += piece.length;
+			controller.enqueue(new Uint8Array(piece));
+		},
+	});
+	return { body, read: () => at };
+}
+
+test("download: a body past the byte cap it is given is cut off as it comes, never held whole, and fails limit; one within it comes whole", async () => {
+	const cap = 1024 * 1024;
+	const big = Buffer.alloc(64 * 1024 * 1024, 1);
+	let served;
+	const fetch = async (url) => {
+		const at = new URL(url);
+		if (at.pathname === `/api/sandbox/${REF.id}`) return Response.json(sandbox());
+		const path = at.searchParams.get("path");
+		served = counted(path === "/run/agentrun-read/big" ? big : big.subarray(0, cap));
+		return new Response(served.body, { headers: { "content-type": "application/octet-stream" } });
+	};
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, timeouts: TIMEOUTS });
+	await assert.rejects(provider.host.download(REF.id, "/run/agentrun-read/big", { timeoutMs: 5_000 }, cap), (error) => {
+		assert.equal(error.code, "limit", `${error.code}: ${error.message}`);
+		assert.match(error.message, /past 1048576 bytes/);
+		return true;
+	});
+	// The stream reads a piece or two ahead of the reader: a few pieces past the cap at most, never the body.
+	assert.ok(served.read() <= cap + 4 * 64 * 1024, `read ${served.read()} bytes of a 64 MiB body with a cap of ${cap}: a few pieces past the cap at most`);
+	const whole = await provider.host.download(REF.id, "/run/agentrun-read/fits", { timeoutMs: 5_000 }, cap);
+	assert.equal(whole.length, cap, "a body of the cap's size comes whole");
+});
+
+test("a Daytona read of a file that grows after its first chunk downloads at most the size the daemon read and one byte, and the read still ends in the file's bytes", async () => {
+	const chunk = 512 * 1024;
+	const first = Buffer.alloc(2 * chunk + 3);
+	for (let i = 0; i < first.length; i++) first[i] = i % 251;
+	// What the run wrote while the read went on: the file 32 MiB longer than the daemon's size by the time it is copied.
+	const grown = Buffer.concat([first, Buffer.alloc(32 * 1024 * 1024, 9)]);
+	const served = [];
+	let fake;
+	const fetch = async (url, init = {}) => {
+		const at = new URL(url);
+		const sandboxAt = /^\/api\/sandbox\/([^/]+)$/.exec(at.pathname);
+		if (init.method === "GET" && sandboxAt) return Response.json(sandbox({ id: sandboxAt[1] }));
+		const fileAt = /^\/toolbox\/([^/]+)\/files\/download$/.exec(at.pathname);
+		if (init.method === "GET" && fileAt) {
+			const bytes = fake.machines.get(fileAt[1])?.files.get(at.searchParams.get("path"));
+			if (bytes === undefined) return Response.json({ statusCode: 404, message: "file not found" }, { status: 404 });
+			const body = counted(bytes);
+			served.push(body);
+			return new Response(body.body);
+		}
+		return assert.fail(`no other request to Daytona: ${init.method} ${at.pathname}`);
+	};
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, timeouts: { ...TIMEOUTS, listedStableMs: 0 } });
+	const onStep = (step, m) => {
+		if (step === "exec read-stage" && m.files.get("/work/grow.bin") === first) m.files.set("/work/grow.bin", grown);
+	};
+	({ fake } = fakeHostFor(provider, { onStep }));
+	const made = await provider.create(SPEC, { requestId: "r-grow-read" });
+	assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
+	fake.machines.get(made.value.id).files.set("/work/grow.bin", first);
+	const connected = await provider.connect({ id: made.value.id, name: made.value.name });
+	assert.equal(connected.ok, true, connected.ok ? "" : `${connected.error.code}: ${connected.error.message}`);
+	const read = await readFile(connected.value.client, "/work/grow.bin");
+	assert.equal(served.length, 1, "the copy was asked for once");
+	assert.ok(served[0].read() <= first.length + 1 + 4 * 64 * 1024, `read ${served[0].read()} bytes of the copy for a file the daemon read as ${first.length}`);
+	assert.equal(read.ok, true, read.ok ? "" : `${read.error.code}: ${read.error.message}`);
+	assert.equal(Buffer.compare(Buffer.from(read.value).subarray(0, first.length), first), 0, "the daemon answers the read the copy could not");
 	await connected.value.close();
 });
 

@@ -27,17 +27,22 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, readmeOf, startAt, putPromotions } from "./learned-workflow-seed-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { promotionsOf } = await import("../dist/learn/promote.js");
+const { CORRECTED_HOLD } = await import("../dist/runner/promotion.js");
 const { learningCommit } = await import("../dist/learn/commit.js");
 const { learningOf } = await import("../dist/learn/rows.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
 const { askedForCompile } = await import("../dist/learn/compile.js");
 const { readAudits } = await import("../dist/learn/audit.js");
+const { noteRunLearning } = await import("../dist/agent-run-learning.js");
 const { agentCostOverStore, runAllInOverStore } = await import("../dist/store-reads/learning.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
@@ -143,7 +148,7 @@ async function world(t, { learning, prior = 0, submit, paused = false, env = {},
     const row = await server.runs.get(id);
     return FINAL.includes(row?.state) && row.runner === null && row;
   }, `run ${id} ended`);
-  const launchOf = (question, learningStart, extra = {}) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...(learningStart ? { learning: learningStart } : {}), ...extra });
+  const launchOf = (question, learningStart, extra = {}) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learningStart ? { learning: learningStart } : {}), ...extra });
   for (let i = 0; i < prior; i++) {
     await server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(`Question ${i}`) });
     await ended(`prior-${i}`);
@@ -341,8 +346,8 @@ test("(run learning) the hold takes the numbers of the agent's newest run that a
   const asked = async () => ({ learning: { ...startAt((await w.server.learning.seed("agent-1")).save.id), settings } });
   const first = await w.start(skipped, `Question for ${skipped}`, await asked());
   assert.equal(first.metrics?.path, "workflow");
-  // Named the agent's newest run that asked, in the row its start writes (agent-run-learning.ts noteRunLearning).
-  await w.server.settings.put("agent.run_learning.agent-1", { runs: [{ run: first.id, at: first.startedAt }] });
+  // Named the agent's newest run that asked, as its start names it (agent-run-learning.ts noteRunLearning).
+  await noteRunLearning(w.server, "agent-1", first.id, first.startedAt);
   for (const id of picked) assert.equal((await w.start(id, `Question for ${id}`, await asked())).metrics?.path, "workflow");
   assert.deepEqual((await w.shadows()).map(({ launch }) => launch.audit.of).sort(), [...picked].sort(), "drawn at the runs' audit_every 5");
   const next = await w.start("rl-next", "Question next", await asked());
@@ -477,7 +482,7 @@ test("(r3) a shadow that ends after 1,300 newer runs of the agent started still 
   // 1,300 runs of the agent started after it (imported: ended, never claimed), each newer than the shadow.
   const from = Date.now() + 1_000;
   for (let i = 0; i < 1_300; i++) {
-    await w.server.importRun({ id: `newer-${i}`, agentId: "agent-1", revisionId: "rev-1", importedFrom: { source: "pi", session: `s-${i}` }, launch: { body: { input: { content: "hi" }, title: "t", place: { mode: "runner" } } }, startedAt: from + i, transcript: [] });
+    await w.server.importRun({ id: `newer-${i}`, agentId: "agent-1", revisionId: "rev-1", importedFrom: { source: "pi", session: `s-${i}` }, launch: { body: { input: { content: "hi" }, title: "t", place: { mode: "runner" }, caller: CALLER } }, startedAt: from + i, transcript: [] });
   }
   const next = await w.start("late-next", "Question next");
   const rows = await w.audits();
@@ -541,7 +546,7 @@ test("(r2) the served count reads past the shadows: audit_every 1 over 1,100 ser
   const { lastRunsOf } = await import("../dist/learn/compile.js");
   const learning = { audit_every: 1, audit_every_later: 1000, audit_later_after: 1000 };
   const runId = Array.from({ length: 1000 }, (_, i) => `next-${i}`).find((id) => !drawn(id, 1000));
-  const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, learning: startAt("0".repeat(40)) };
+  const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, learning: startAt("0".repeat(40)) };
   const serve = { name: "answer", digest: DIGEST };
   // A drawn run's started line is written to the agent's audit records before its shadow is made.
   const claimOf = async (served) => {
@@ -561,7 +566,7 @@ test("(r2) the served count reads past the shadows: audit_every 1 over 1,100 ser
 test("a run before the agent's learning reset, or on a named disk, starts no audit at its end (a reopened one included): drawn at 1 in 1, no shadow is made", async (t) => {
   const { startAudit } = await import("../dist/runner/audit.js");
   const learning = { audit_every: 1 };
-  const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, learning: startAt("0".repeat(40)) };
+  const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, learning: startAt("0".repeat(40)) };
   const serve = { name: "answer", digest: DIGEST };
   const servedRow = (id, startedAt, disk = null) => ({ id, agentId: "agent-1", state: "ended", runner: null, archivedAt: null, importedFrom: null, outcome: "completed", startedAt, disk, metrics: { path: "workflow", workflow: "answer", workflow_digest: DIGEST } });
   const endOf = async (row, resetAt) => {
@@ -673,7 +678,7 @@ test("(run learning) a run that asked with agree_on is audited on it: a served a
   const asked = async () => ({ learning: { ...startAt((await w.server.learning.seed("agent-1")).save.id), settings } });
   const served = await w.start("asked-1", "What is six times seven", await asked());
   assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
-  await w.server.settings.put("agent.run_learning.agent-1", { runs: [{ run: served.id, at: served.startedAt }] });
+  await noteRunLearning(w.server, "agent-1", served.id, served.startedAt);
   const shadow = await w.shadowOf("asked-1");
   assert.ok(shadow, "drawn at the run's audit_every 1");
   assert.deepEqual(shadow.launch.audit?.settings?.agree_on, ["answer", "sure"], "the shadow's launch carries the served run's settings");
@@ -693,7 +698,7 @@ test("(run learning) a revision saved after the asking run wins for a run served
   const served = await w.start("moved-1", "Question for moved-1", await asked());
   assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
   assert.ok(await w.shadowOf("moved-1"), "drawn at the run's audit_every 1");
-  await w.server.settings.put("agent.run_learning.agent-1", { runs: [{ run: served.id, at: served.startedAt }] });
+  await noteRunLearning(w.server, "agent-1", served.id, served.startedAt);
   // Saved after the asking run, current from here, at every default; the runs here stay on the revision before it.
   await w.server.agents.addRevision({ id: "rev-2", agentId: "agent-1", kind: "agentic", body: { instructions: "Answer.", tools: [], learning: true } });
   assert.ok((await w.server.agents.revision("rev-2")).createdAt > served.startedAt, "the revision was saved after the asking run");
@@ -822,14 +827,17 @@ test("(r5) a follow-up asks something else and the run answers it: no false disa
   const next = await w.start("other-next", "Question 99");
   const row = (await w.audits()).find((one) => one.run === "other-1");
   assert.deepEqual([row?.agreed, row?.turn], [true, first.id], JSON.stringify(row));
-  assert.equal(next.metrics?.path, "workflow", `not held: ${JSON.stringify(next.metrics)}`);
+  // The follow-up's words merged into corrections.md after the promotion: that holds the workflow (a correction-hold,
+  // runner/promotion.ts holdCorrected), never the audit, whose row agreed.
+  const held = (await promotionsOf(w.server.learning, "agent-1")).at(-1);
+  assert.deepEqual([next.metrics?.path, held.decided, held.reason.startsWith(CORRECTED_HOLD), held.audit], ["agent", "hold", true, undefined], `${JSON.stringify(next.metrics)} ${JSON.stringify(held)}`);
 });
 
 test("(r4) a drawn run whose cap leaves under a run's smallest cap (or a spend not known) starts no shadow: its row says skipped \"no allowance\", no verdict", async (t) => {
   const { startAudit } = await import("../dist/runner/audit.js");
   const learning = { audit_every: 1 };
   const serve = { name: "answer", digest: DIGEST };
-  const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, maxCostUsd: 1, learning: startAt("0".repeat(40)) };
+  const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, maxCostUsd: 1, learning: startAt("0".repeat(40)) };
   const learned = memoryRecords();
   const endOf = async (runId, room) => {
     const { store, made, launches } = servedStore(3, learning, DIGEST);
@@ -859,7 +867,7 @@ test("a drawn run whose workflow version a purge took after the draw starts no s
   t.after(async () => { await real.close().catch(() => {}); rmSync(dir, { recursive: true, force: true }); });
   await landWorkflows(real, "agent-1", [{ name: "answer", description: "Answers a question", workflow: FIRST }]);
   const serve = { name: "answer", digest: DIGEST };
-  const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, learning: startAt("0".repeat(40)) };
+  const launch = { input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, learning: startAt("0".repeat(40)) };
   const endOf = async (runId, room) => {
     const { store, made } = servedStore(3, { audit_every: 1 }, DIGEST);
     store.learning = real.learning;
@@ -914,6 +922,7 @@ test('a moved project refuses an auxiliary audit before starting a shadow and pr
 // grade, never against its shadow; an audit hold's recompile shows the known answer and asks for it.
 const { gradeRow } = await import("../dist/runner/audit.js");
 const { putGrade } = await import("../dist/learn/promote.js");
+
 const CORRECTED = { answer: 43, sure: true };
 /** Grades run `runId` as PUT /runs/{id}/grade keeps it: the grade, then its audit row (runner/audit.ts gradeRow). */
 const gradeIn = (w) => async (runId, correct, expected) => {

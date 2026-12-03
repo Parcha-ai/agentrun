@@ -8,6 +8,7 @@
 import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
 import type { RunSignIn } from "../sign-ins-store.js";
+import type { PlaneBrowsers } from "./plane-browser.js";
 import type { LiveHandover } from "../browser-live.js";
 import type { ComputerHoldChange } from "./computer-journal.js";
 import type { ApprovalPrice, ToolEffect } from "../tool-gate.js";
@@ -36,6 +37,13 @@ export interface HeldMcpTool {
   readonly effect?: ToolEffect;
   call(args: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<{ text: string; isError?: true }>;
 }
+
+/** The most characters of one monid answer's JSON text one channel message carries (held.monidCall): at most 8 MiB as
+ *  the channel writes it, well inside its frame limit (run-channel.ts MAX_FRAME). */
+export const MONID_PART_CHARS = 4 * 1024 * 1024;
+
+/** A monid answer as the runner hands it to the run's process (held.monidCall). */
+export type HeldMonidAnswer = { readonly json: string } | { readonly parts: number; part(index: number): Promise<string> };
 
 /** The claim's MCP as the runner holds it: its tools, and its credentials' refresh and release. */
 export interface HeldMcp {
@@ -76,6 +84,10 @@ export interface HeldComputerAsk {
   readonly onStarting?: (said: string) => void;
   readonly onConnected?: (said: string) => void;
   readonly onComputerNote?: (words: string) => void;
+  /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
+  readonly onMade?: (kind: string) => Promise<void>;
+  /** The run's sandbox starts at the claim, not at its first call (ComputerForClaimDeps.startNow). */
+  readonly startNow?: true;
 }
 
 export interface Held {
@@ -99,10 +111,21 @@ export interface Held {
   signInReadsBack(): Promise<boolean>;
   /** The run's browser sign-in for vendor `resolution` (sign-ins-store.ts runSignIn). */
   runSignIn(resolution: string): Promise<RunSignIn | undefined>;
+  /** The plane's browser for the claim (plane-browser.ts PlaneBrowsers): which vendors' keys the runner holds for it, and
+   *  each vendor's browser the runner opens on them. The run's process is handed no vendor key (run-secrets.ts
+   *  SERVER_ONLY); a session's CDP URL, bytes and usage are what it gets, through the runner's calls. */
+  planeBrowsers(): Promise<PlaneBrowsers>;
   /** The run's kept sign-in marked verified at `at` (sign-ins-store.ts verifyRunSignIn). */
   verifySignIn(kept: RunSignIn, at: number): Promise<boolean>;
   /** The claim's MCP (mcp-run.ts mcpForClaim); none when its revision grants no MCP tool. */
   mcp(ask: HeldMcpAsk): Promise<HeldMcp | undefined>;
+  /** One call of the claim's monid endpoint `name` (its catalog name, `monid:<provider>/<endpoint>`) with `input`, made by
+   *  the runner on the monid key it holds (monid-run.ts monidCaller), which no run's process is handed: a paid step on the
+   *  run's one ledger, which the call carries. Only an endpoint of the pin the runner reads from the claim's revision is
+   *  sent; any other name is refused unsent. monid's answer as JSON text, cut by the runner's redactor: whole (`json`), or
+   *  for one longer than MONID_PART_CHARS in `parts` pieces read in order with `part(index)`, so an answer of any size
+   *  crosses the channel's frame limit and reaches the run's files. */
+  monidCall(name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }): Promise<HeldMonidAnswer>;
   /** The GitHub App's access for the run's pull-request checkout (pr-checkout.ts): none unless its revision checks one
    *  out and its launch's payload names the pull request. Its mint makes a token of that repository alone, contents
    *  read, whatever the process names; its MCP mints on the runner (mcp). */
@@ -169,9 +192,10 @@ export interface Held {
    *  claim's seed: `laid` says only whether the process's seed lay laid any (false: none is laid). Its audits, promotion
    *  and replay reads are the runner's. */
   learnedFirst(ask: { readonly laid: boolean }): Promise<LearnedFirst>;
-  /** The runner's live address (live-reach.ts runnerLiveOf) with the claim's own proof key (liveForRun): what proves a
-   *  request for this run's viewers alone. None on a runner on its server's machine. */
-  liveAt(): Promise<{ readonly host: string; readonly bind: string; readonly key: Uint8Array } | undefined>;
+  /** The runner's live address (live-reach.ts runnerLiveOf) with what checks a request for this run's viewers alone
+   *  (liveForRun): the claim's own HMAC proof key, or the server's public key (SPKI PEM) where the runner has it, and
+   *  then no HMAC key. None on a runner on its server's machine. */
+  liveAt(): Promise<({ readonly host: string; readonly bind: string } & ({ readonly key: Uint8Array } | { readonly publicKey: string })) | undefined>;
 }
 
 /** What a run's process hands its runner for the end-of-run step: EndOfRunTurn's input, its keptOf asked over the

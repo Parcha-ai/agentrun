@@ -1,4 +1,4 @@
-// A live run's page names the model request it waits on while the model has not answered (GRE-4835): on a real server,
+// A live run's page names the model request it waits on while the model has not answered: on a real server,
 // a scripted model held until the test lets it answer. The page lists the request from when it was sent, and nothing once
 // the run is over.
 import assert from "node:assert/strict";

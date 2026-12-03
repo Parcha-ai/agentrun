@@ -10,12 +10,25 @@
 // listing is pulled again at the first sync at least 1 s later. Bytes read that are the ones last put there (that
 // re-read, a touch) are not put again. While a directory the computer's user can't read hides what the sink holds under
 // it (files.list lists one without what it holds), a sync writes nothing and fails in words.
+//
+// The folder changes while a sync reads it: another call's write moves its temporary file into place, a program removes
+// what it made. A file or directory listed and gone by the time it is read is no failure: nothing is written for it, and
+// the call that moved or removed it syncs after it, from a listing of its own. Before, one such move failed every call
+// sharing the sync, not_found, while their own writes were fine. A sync that found a listed file gone deletes nothing
+// (nor writes the meta): the file may be on the sink only under a path the listing no longer has, until a sync lists it
+// where it went and puts it there.
+//
+// What a sync holds is bounded by bytes, never by files: each file's bytes are held under a grant of the process's
+// ByteBudget (syncBudget unless given one), a file up to SYNC_WINDOW_BYTES whole, a larger one in pieces handed to the
+// sink as they come (SyncSink.putStream) under a grant of SYNC_WINDOW_BYTES. A sink that takes no pieces is handed each
+// file whole, under a grant of its size (cut to the budget, so it runs alone).
 import { createHash } from "node:crypto";
 import { pullTarStream, pushTar } from "./files.js";
 import { WORKSPACE } from "./mount.js";
 import { type ComputerClient, type FileEntry, MAX_CHUNK_BYTES, MAX_LIST_DEPTH, MAX_LIST_ENTRIES } from "./protocol.js";
 import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
-import { type TarEntry, tarStream, untarStream } from "./tar.js";
+import { type ByteBudget, type Release, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
+import { type TarEntry, tarStream, untarPieces } from "./tar.js";
 
 /** The most entries (files, directories and links) a synced folder holds: over it, a sync fails, kind limit. */
 export const SYNC_MAX_ENTRIES = 20_000;
@@ -53,6 +66,13 @@ export interface FolderMeta {
 export interface SyncSink {
 	/** A file's bytes at path, replacing what was there. */
 	put(path: string, body: Uint8Array): Promise<Result<void>>;
+	/**
+	 * A file's bytes at path as they come (`chunks`, `size` of them), replacing what was there, holding at most
+	 * SYNC_WINDOW_BYTES of them at once: a file larger than that is handed here, never whole to put, where a sink has it.
+	 * Nothing is at path from it until every chunk landed: where `chunks` throws, or the write fails part way, what was
+	 * there stays and it answers a failure (or throws).
+	 */
+	putStream?(path: string, size: number, chunks: AsyncIterable<Uint8Array>): Promise<Result<void>>;
 	/** An empty directory at path, which no file under it records. */
 	mkdir(path: string): Promise<Result<void>>;
 	/** What path held: a file, or a directory's own record. What is under a directory comes first, each on its own. */
@@ -141,6 +161,31 @@ function metaOf(listing: ReadonlyMap<string, FileEntry>): FolderMeta {
 	return { modes: Object.fromEntries(modes), links: Object.fromEntries(links) };
 }
 
+/** How a sync hands a file larger than SYNC_WINDOW_BYTES to a sink that takes pieces (SyncSink.putStream). */
+interface Pieces {
+	/** Puts the bytes as they come, hashed on the way; the entry advances once the sink answered. */
+	put(path: string, size: number, chunks: AsyncIterable<Uint8Array>, entry: FileEntry): Promise<void>;
+	/** Whether `path` was last put as `size` bytes of a known hash, so a read can find them unchanged without a put. */
+	known(path: string, size: number): boolean;
+	/** The bytes read through and hashed: true, and the entry advanced with nothing put, where they are the ones last put. */
+	same(path: string, size: number, chunks: AsyncIterable<Uint8Array>, entry: FileEntry): Promise<boolean>;
+}
+
+const NONE: AsyncIterable<Uint8Array> = { async *[Symbol.asyncIterator]() {} };
+/** A file entry's body as untarPieces gives it. */
+const bodyOf = (entry: TarEntry): AsyncIterable<Uint8Array> => entry.chunks ?? NONE;
+
+/** `size` bytes from `chunks` (an untarPieces body, which gives exactly that many), in one buffer of that size. */
+async function joined(chunks: AsyncIterable<Uint8Array>, size: number): Promise<Uint8Array> {
+	const body = Buffer.allocUnsafeSlow(size);
+	let at = 0;
+	for await (const chunk of chunks) {
+		body.set(chunk, at);
+		at += chunk.length;
+	}
+	return at === size ? body : body.subarray(0, at);
+}
+
 const knownOf = (entry: FileEntry, settled: boolean): Known => ({
 	type: entry.type as Known["type"],
 	size: entry.size,
@@ -160,17 +205,20 @@ export class FolderSync {
 	readonly #sink: SyncSink;
 	readonly #root: string;
 	readonly #now: () => number;
+	readonly #budget: ByteBudget;
 	#manifest = new Map<string, Known>();
 	/** Files found racy, by the runner's time of the listing that found them. */
 	#racy = new Map<string, number>();
 	/** The meta last written, as JSON; undefined before any. */
 	#meta: string | undefined;
 
-	constructor(client: ComputerClient, sink: SyncSink, { root = WORKSPACE, now = Date.now }: { root?: string; now?: () => number } = {}) {
+	/** `budget`: what the bytes this sync holds are granted from, the process's syncBudget unless given. */
+	constructor(client: ComputerClient, sink: SyncSink, { root = WORKSPACE, now = Date.now, budget = syncBudget }: { root?: string; now?: () => number; budget?: ByteBudget } = {}) {
 		this.#client = client;
 		this.#sink = sink;
 		this.#root = root;
 		this.#now = now;
+		this.#budget = budget;
 	}
 
 	/**
@@ -293,6 +341,14 @@ export class FolderSync {
 			left -= bytes;
 			return true;
 		};
+		/** Bytes taken for a body never held after all (a tar that stopped before it), given back before a retry. */
+		const giveBack = (bytes: number): void => {
+			left += bytes;
+		};
+		// The listed files found gone when read: each wrote nothing, and while any did this sync deletes nothing, since a
+		// file that went from where it was listed may be where the manifest still has it on the sink and nowhere else yet
+		// (moved a to b, listed at b, moved b to c): the next sync, listing it where it is, puts it, then deletes.
+		const went: string[] = [];
 		// The puts, IN_FLIGHT pulls at once and IN_FLIGHT puts at once; each advances its entry once it answered.
 		const pulls = new Slots(IN_FLIGHT);
 		const puts = new Slots(IN_FLIGHT);
@@ -312,14 +368,59 @@ export class FolderSync {
 			counts.put++;
 			landed(path, entry, sha256);
 		};
+		// A file in pieces, put as they come and hashed on the way. Where the pull failed part way, its failure is thrown
+		// for the pull to sort (gone, over the bytes, or failed), never the sink's words for it.
+		const sink = this.#sink;
+		const putPieces = async (path: string, size: number, chunks: AsyncIterable<Uint8Array>, entry: FileEntry) => {
+			const hash = createHash("sha256");
+			let sent = 0;
+			let broke: { error: unknown } | undefined;
+			const hashed = (async function* () {
+				try {
+					for await (const chunk of chunks) {
+						hash.update(chunk);
+						sent += chunk.length;
+						yield chunk;
+					}
+				} catch (error) {
+					broke = { error };
+					throw error;
+				}
+			})();
+			const wrote = await (sink.putStream as NonNullable<SyncSink["putStream"]>).call(sink, path, size, hashed).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
+			if (broke !== undefined) throw broke.error;
+			if (!wrote.ok) return void failed(wrote.error.code, `${path}: ${wrote.error.message}`);
+			if (sent !== size) return void failed("refused", `${path}: the sink took ${sent} of its ${size} bytes`);
+			counts.put++;
+			landed(path, entry, hash.digest("hex"));
+		};
+		const lastHash = (path: string, size: number): string | undefined => {
+			const known = manifest.get(path);
+			return known?.type === "file" && known.size === size ? known.sha256 : undefined;
+		};
+		const pieces: Pieces | undefined =
+			this.#sink.putStream === undefined
+				? undefined
+				: {
+						put: putPieces,
+						known: (path, size) => lastHash(path, size) !== undefined,
+						same: async (path, size, chunks, entry) => {
+							const hash = createHash("sha256");
+							for await (const chunk of chunks) hash.update(chunk);
+							const sha256 = hash.digest("hex");
+							if (sha256 !== lastHash(path, size)) return false;
+							landed(path, entry, sha256);
+							return true;
+						},
+					};
 		const tasks: Promise<void>[] = [];
 		for (const dir of trees) {
 			const wanted = new Map(files.filter(([path]) => under(path, dir)));
-			tasks.push(pulls.run(() => this.#pullTree(dir, wanted, puts, put, failed, take, signal)));
+			tasks.push(pulls.run(() => this.#pullTree(dir, wanted, puts, put, pieces, failed, (path) => void went.push(path), take, giveBack, signal)));
 		}
 		for (const [path, entry] of files) {
 			if (inTree(path)) continue;
-			tasks.push(pulls.run(() => this.#pullFile(path, entry, put, failed, take, signal)));
+			tasks.push(pulls.run(() => this.#pullFile(path, entry, put, pieces, failed, (gone) => void went.push(gone), take, giveBack, signal)));
 		}
 		await Promise.all(tasks);
 
@@ -353,8 +454,10 @@ export class FolderSync {
 			}
 		}
 
-		// Deletes, once every put landed: a moved file is never missing from both places.
-		if (failures.length === 0) {
+		// Deletes, once every put landed and no listed file went before its read: a moved file is never missing from both
+		// places.
+		const settledListing = failures.length === 0 && went.length === 0;
+		if (settledListing) {
 			for (const path of removed) {
 				const known = manifest.get(path) as Known;
 				if (known.type === "symlink") manifest.delete(path);
@@ -362,10 +465,11 @@ export class FolderSync {
 			}
 		}
 
-		// The modes and links last, once everything else landed, where they differ from the last written.
+		// The modes and links last, once everything else landed (the deletes too, read again here), where they differ from
+		// the last written.
 		const meta = metaOf(listing);
 		const json = JSON.stringify(meta);
-		if (failures.length === 0 && json !== this.#meta) {
+		if (settledListing && failures.length === 0 && json !== this.#meta) {
 			const wrote = await this.#sink.meta(meta).catch((error: unknown) => fail("refused", error instanceof Error ? error.message : String(error)));
 			if (wrote.ok) {
 				this.#meta = json;
@@ -397,14 +501,15 @@ export class FolderSync {
 		this.#manifest.delete(path);
 	}
 
-	/** Of `dirs`, the ones a files.list of their own refuses: unreadable, so what the listing left out of them is unknown. */
+	/** Of `dirs`, the ones a files.list of their own refuses: unreadable, so what the listing left out of them is unknown.
+	 *  One gone since the listing (not_found) holds nothing, and is not one. */
 	async #unreadable(dirs: readonly string[], signal?: AbortSignal): Promise<string[]> {
 		const slots = new Slots(IN_FLIGHT);
 		const listed = await Promise.all(
 			dirs.map((dir) =>
 				slots.run(() =>
 					this.#client.call("files.list", { path: `${this.#root}/${dir}`, depth: 1, offset: 0 }, signal ? { signal } : {}).then(
-						(page) => page.ok,
+						(page) => page.ok || page.error.code === "not_found",
 						() => false,
 					),
 				),
@@ -413,79 +518,219 @@ export class FolderSync {
 		return dirs.filter((_, index) => !listed[index]);
 	}
 
+	/** Whether nothing is at `at` now, never following a link: what a read answered not_found for went since the listing. */
+	async #gone(at: string, signal?: AbortSignal): Promise<boolean> {
+		const stat = await this.#client.call("files.stat", { path: at, follow: false }, signal ? { signal } : {}).catch(() => undefined);
+		return stat !== undefined && !stat.ok && (stat.error.code === "not_found" || stat.error.code === "not_dir");
+	}
+
+	/** A grant of `bytes` from the budget, or undefined where the signal aborted while it waited. */
+	async #grant(bytes: number, signal?: AbortSignal): Promise<Release | undefined> {
+		try {
+			return await this.#budget.acquire(bytes, signal);
+		} catch {
+			return undefined;
+		}
+	}
+
 	/**
 	 * One changed file: one files.read where it was listed at MAX_CHUNK_BYTES or less and reads whole in it, else a
 	 * tar.pull of it, whose header gives its size before its bytes come. Each body takes its bytes (`take`) before it is
-	 * kept; one that would pass what is left of the sync's bytes fails, kind limit.
+	 * kept; one that would pass what is left of the sync's bytes fails, kind limit. A body up to SYNC_WINDOW_BYTES is held
+	 * whole, under a grant of its size; a larger one goes to the sink in pieces (`pieces`, where the sink takes them) under
+	 * a grant of SYNC_WINDOW_BYTES. A file gone when it is read (moved or removed since the listing, as a write's temporary
+	 * file is once it is moved into place) is no failure and writes nothing: the manifest keeps what it knew, and the call
+	 * that moved it syncs after it, from a listing of its own. A not_found for a file files.stat still finds fails as any
+	 * read does.
 	 */
 	async #pullFile(
 		path: string,
 		entry: FileEntry,
 		put: (path: string, body: Uint8Array, entry: FileEntry) => Promise<void>,
+		pieces: Pieces | undefined,
 		failed: (code: ComputerErrorCode, words: string) => void,
+		went: (path: string) => void,
 		take: (bytes: number) => boolean,
+		giveBack: (bytes: number) => void,
 		signal?: AbortSignal,
+		recheck = true,
 	): Promise<void> {
 		const at = `${this.#root}/${path}`;
 		const over = `${path}: it grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`;
+		const aborted = () => void failed("aborted", `${path}: the sync was aborted while it waited for memory to read it in`);
 		if (entry.size <= MAX_CHUNK_BYTES) {
-			const read = await this.#client.call("files.read", { path: at, offset: 0, length: MAX_CHUNK_BYTES }, signal ? { signal } : {});
-			if (!read.ok) return void failed(read.error.code, `${path}: ${read.error.message}`);
-			const body = Buffer.from(read.value.data, "base64");
-			// One that grew past a chunk since the listing is read as a tar, below.
-			if (read.value.eof || body.length === 0) return take(body.length) ? put(path, body, entry) : void failed("limit", over);
+			// A files.read answers at most MAX_CHUNK_BYTES, whatever the file holds by now.
+			const release = await this.#grant(MAX_CHUNK_BYTES, signal);
+			if (release === undefined) return aborted();
+			try {
+				const read = await this.#client.call("files.read", { path: at, offset: 0, length: MAX_CHUNK_BYTES }, signal ? { signal } : {});
+				if (!read.ok) return read.error.code === "not_found" && (await this.#gone(at, signal)) ? went(path) : void failed(read.error.code, `${path}: ${read.error.message}`);
+				const body = Buffer.from(read.value.data, "base64");
+				// One that grew past a chunk since the listing is read as a tar, below.
+				if (read.value.eof || body.length === 0) return take(body.length) ? await put(path, body, entry) : void failed("limit", over);
+			} finally {
+				release();
+			}
 		}
+		let held = Math.min(entry.size, SYNC_WINDOW_BYTES);
+		let release = await this.#grant(held, signal);
+		if (release === undefined) return aborted();
 		const pulled = pullTarStream(this.#client, at, signal ? { signal } : {});
 		let body: Uint8Array | undefined;
+		let streamed = false;
+		/** Read through and found changed since its last put, which needs its bytes again: pulled once more, after. */
+		let again: number | undefined;
 		let refused = false;
+		let stopped = false;
+		/** Whether the grant goes on to cover the put of `body`, below. */
+		let kept = false;
 		const taking = (bytes: number) => take(bytes) || ((refused = true), false);
 		try {
-			for await (const one of untarStream(pulled.chunks, { take: taking })) if (one.type === "file" && body === undefined) body = one.body ?? new Uint8Array();
+			for await (const one of untarPieces(pulled.chunks, { take: taking })) {
+				if (one.type !== "file" || body !== undefined || streamed) continue;
+				const size = one.size ?? 0;
+				const whole = size <= SYNC_WINDOW_BYTES || pieces === undefined;
+				// It grew since the listing: what is held of it is granted anew, the grant before let go first.
+				const need = whole ? size : SYNC_WINDOW_BYTES;
+				if (need > held) {
+					release();
+					held = need;
+					release = await this.#grant(need, signal);
+					if (release === undefined) {
+						stopped = true;
+						break;
+					}
+				}
+				if (whole) body = await joined(bodyOf(one), size);
+				else {
+					streamed = true;
+					// Bytes that may be the ones last put (a racy re-read, a touch) are read through first, as a whole body's
+					// hash is: the same writes nothing, and changed ones are pulled again for the sink.
+					if (recheck && pieces.known(path, size)) {
+						if (!(await pieces.same(path, size, bodyOf(one), entry))) again = size;
+					} else await pieces.put(path, size, bodyOf(one), entry);
+				}
+			}
+			kept = body !== undefined;
 		} catch (error) {
 			const done = await pulled.done;
 			if (refused) return void failed("limit", over);
+			if (!done.ok && done.error.code === "not_found" && (await this.#gone(at, signal))) return went(path);
 			return void failed(done.ok ? "refused" : done.error.code, `${path}: ${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			// Let go before any pull again, which asks a grant of its own.
+			if (!kept) release?.();
 		}
+		if (stopped) return aborted();
+		if (again !== undefined) {
+			// The bytes read through are given back: the sync counts this file's once.
+			giveBack(again);
+			return this.#pullFile(path, entry, put, pieces, failed, went, take, giveBack, signal, false);
+		}
+		if (streamed) return;
 		if (body === undefined) return void failed("refused", `${path}: its tar held no file`);
-		return put(path, body, entry);
+		try {
+			return await put(path, body, entry);
+		} finally {
+			release?.();
+		}
 	}
 
 	/**
-	 * A new directory's tree as one tar.pull: each file of it the listing has (`wanted`) put as it comes. Each entry takes
-	 * its bytes (`take`) at its header, before they are held; one past what is left of the sync's bytes fails it, kind limit.
+	 * A new directory's tree as one tar.pull: each file of it the listing has (`wanted`) put as it comes, one up to
+	 * SYNC_WINDOW_BYTES held whole under a grant of its size while its put is in flight, a larger one handed to the sink
+	 * in pieces (`pieces`, where the sink takes them) under a grant of SYNC_WINDOW_BYTES before the tar reads on. Each
+	 * entry takes its bytes (`take`) at its header, before they are held; one past what is left of the sync's bytes fails
+	 * it, kind limit. A listed file the tar does not hold went since the listing (`went`).
 	 */
 	async #pullTree(
 		dir: string,
 		wanted: ReadonlyMap<string, FileEntry>,
 		puts: Slots,
 		put: (path: string, body: Uint8Array, entry: FileEntry) => Promise<void>,
+		pieces: Pieces | undefined,
 		failed: (code: ComputerErrorCode, words: string) => void,
+		went: (path: string) => void,
 		take: (bytes: number) => boolean,
+		giveBack: (bytes: number) => void,
 		signal?: AbortSignal,
 	): Promise<void> {
 		const pulled = pullTarStream(this.#client, `${this.#root}/${dir}`, signal ? { signal } : {});
 		const writing: Promise<void>[] = [];
+		/** The listed files the tar reached, each handed to a put. */
+		const taken = new Set<string>();
+		/** The bytes this tar's headers took, and those of the bodies handed to a put. */
+		let charged = 0;
+		let kept = 0;
 		let refused = false;
-		const taking = (bytes: number) => take(bytes) || ((refused = true), false);
+		let stopped = false;
+		const taking = (bytes: number) => {
+			if (!take(bytes)) return ((refused = true), false);
+			charged += bytes;
+			return true;
+		};
 		try {
-			for await (const one of untarStream(pulled.chunks, { take: taking })) {
+			for await (const one of untarPieces(pulled.chunks, { take: taking })) {
 				const name = one.name.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
 				if (one.type !== "file" || name === "") continue;
 				const path = `${dir}/${name}`;
 				const entry = wanted.get(path);
 				// Only a file the listing has, of a confined path: one made since is the next sync's.
 				if (entry === undefined || folderPathProblem(path) !== undefined) continue;
-				const release = await puts.acquire();
-				writing.push(put(path, one.body ?? new Uint8Array(), entry).finally(release));
+				const size = one.size ?? 0;
+				const whole = size <= SYNC_WINDOW_BYTES || pieces === undefined;
+				const release = await this.#grant(whole ? size : SYNC_WINDOW_BYTES, signal);
+				if (release === undefined) {
+					stopped = true;
+					break;
+				}
+				if (!whole) {
+					try {
+						await pieces.put(path, size, bodyOf(one), entry);
+					} finally {
+						release();
+					}
+					taken.add(path);
+					kept += size;
+					continue;
+				}
+				let body: Uint8Array;
+				try {
+					body = await joined(bodyOf(one), size);
+				} catch (error) {
+					release();
+					throw error;
+				}
+				taken.add(path);
+				kept += body.length;
+				const slot = await puts.acquire();
+				writing.push(
+					put(path, body, entry).finally(() => {
+						slot();
+						release();
+					}),
+				);
 			}
 		} catch (error) {
 			await Promise.all(writing);
 			const done = await pulled.done;
 			if (refused) return void failed("limit", `${dir}/: its files grew since the listing past what is left of the ${SYNC_MAX_BYTES} bytes a sync reads`);
+			// Something under the directory, or the directory itself, went since the listing (computerd's walk stops at a
+			// file that goes while it is walked, as a temporary file moved into place does; tar.pull.begin or a
+			// tar.pull.read answers not_found), so the tar ended there: the bytes its headers took for bodies never handed
+			// to a put are given back, and each listed file it did not reach is read on its own, where one gone since
+			// writes nothing either.
+			if (!done.ok && done.error.code === "not_found") {
+				giveBack(charged - kept);
+				for (const [path, entry] of wanted) if (!taken.has(path)) await this.#pullFile(path, entry, put, pieces, failed, went, take, giveBack, signal);
+				return;
+			}
 			return void failed(done.ok ? "refused" : done.error.code, `${dir}/: ${error instanceof Error ? error.message : String(error)}`);
 		}
-		// A file listed but not in the tar was removed or replaced since: the next sync sees what it is now.
 		await Promise.all(writing);
+		if (stopped) return void failed("aborted", `${dir}/: the sync was aborted while it waited for memory to read it in`);
+		// A file listed but not in the tar was removed or replaced since: the next sync sees what it is now.
+		for (const path of wanted.keys()) if (!taken.has(path)) went(path);
 	}
 
 	/**

@@ -20,6 +20,7 @@ import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { RATE_LIMITED } from "../dist/web-run.js";
 import { runModels } from "../dist/model.js";
 import { callFailed, labelOf } from "../dist/timeline/index.js";
+import { TOOL_VALUE } from "../dist/result.js";
 import { outcomeOf } from "../dist/timeline/labels.js";
 import { resetFauxExa } from "./fixtures/faux-exa.mjs";
 import { CANARY, resetFauxParallel } from "./fixtures/faux-parallel.mjs";
@@ -48,7 +49,7 @@ const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathnam
 const plane = (web_search, model) => JSON.stringify({ web_search, ...(model ? { model } : {}) });
 
 /** One run's web_search, bound as a run binds it (TOOLS' bind, on a host of its own): a call answers what the model
- *  reads (its text) and what the timeline keeps (its details). Each call runs in a call of the run's one ledger, as the
+ *  reads (its text) and its value for a script (its details, under TOOL_VALUE). Each call runs in a call of the run's one ledger, as the
  *  adapter loop runs a host tool, so a request to Parallel is booked. */
 async function bindRun(env, search) {
   const { tools: [tool] } = await TOOLS.web_search.bind({ env, install() {}, ...(search ? { search } : {}) });
@@ -263,7 +264,7 @@ test("a call the breaker answers reads on the timeline as a failed search in its
   await search("widgets");
   const answer = await search("widgets delaware");
   assert.equal(answer.text, JSON.stringify({ error: UNAVAILABLE }), "the model reads these words alone, exactly");
-  assert.deepEqual(answer.details, { error: UNAVAILABLE }, "the details the timeline keeps");
+  assert.deepEqual(answer.details, { [TOOL_VALUE]: { error: UNAVAILABLE } }, "its value for a script, under TOOL_VALUE");
   const view = { text: answer.text, details: answer.details, isError: answer.isError };
   assert.deepEqual(outcomeOf("web_search", view), { failed: true, text: `failed: ${UNAVAILABLE}` });
   assert.equal(callFailed("web_search", view), true);

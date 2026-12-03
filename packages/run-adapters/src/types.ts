@@ -211,10 +211,12 @@ export interface ModelRequest {
    *  cost after its calls, Codex starts a call with its response open), so the call never waits on it (runBooking).
    *  Not written on its record. `reported`: what it is settled at is the provider's own figure for the call (its answer
    *  says what it charged), not a price this server set; written on its record, so a read of the booking can say how a
-   *  charge's figure was reached. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
+   *  charge's figure was reached. `on_model_key`: it was sent on the run's own model key (a fal job through the model
+   *  gateway on model_key), whose gateway bills that key for it: written on its record, so the run's usage marks its line
+   *  and leaves it out of the paid tools' figure. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
    *  that does not fit is held at what the cap has left when that holds the least (its admission's fitUsd says what was
    *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; least?: { usd: number; basis: string } };
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;
@@ -276,6 +278,9 @@ export interface ModelUsage {
    *  id such as LiteLLM's `x-litellm-call-id`): what joins this booking to the provider's own log. A cut request has
    *  them only if its response had begun. */
   providerIds?: Record<string, string>;
+  /** The host of the deployment the response's gateway says served the request (LiteLLM's api_base, the model proxy's
+   *  `servedHostOf`): kept on its booking so a reader can say whose money it drew. */
+  servedHost?: string;
   /** A response its client stopped part way, its cost unknown, with what of it the client was sent (the model proxy's
    *  `stoppedAfterBytes`: its content's UTF-8 bytes where the policy reads it): the host counts it by what streamed
    *  (`Admission.stoppedUsd`), never more than its hold. */
@@ -299,6 +304,8 @@ export interface ModelPort {
   afterRequest(usage: ModelUsage, ticket?: ModelTicket, ended?: Ended): Promise<void>;
   /** Records the ids a paid request's response gave it, as its headers arrive and before its answer is read. */
   responded?(ids: Record<string, string>, ticket?: ModelTicket): Promise<void>;
+  /** Told once per request, as its stream first shows the model's output (ModelProxyHooks.began): a timing mark only. */
+  began?(ticket?: ModelTicket): void;
   /** A note its host has for the session's next main-model request (the spend cap's wrap-up), taken by this call; the
    *  session's model proxy adds it to that request's body (ModelProxyHooks.note). `request`: that request as its client
    *  sent it, measured before the note is placed (NoteRequest), so the host prices it as its admission will. */
@@ -306,6 +313,10 @@ export interface ModelPort {
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
+  /** The host's cut of what its session's model requests carry (ModelProxyHooks.cutRequest): each string of every request
+   *  body the session's model proxy forwards, given here before the body is measured or sent, comes back with every
+   *  secret the host holds cut out of it. Absent: the body goes as its policy shaped it. */
+  cutRequest?(text: string): string;
 }
 
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local
@@ -483,10 +494,13 @@ export interface AdapterSession {
 
 /** The API a harness's model proxy speaks: what its provider, its keys and its catalog follow from. */
 export type Wire = "anthropic-messages" | "openai-responses";
-/** What a harness's facts say its model is reached on: a Wire of the host's proxy, or `plan`: none, its model is its
+/** A wire a harness's proxy speaks: a Wire, or `gemini-generate`, Google's Gemini API
+ *  (`/v1beta/models/<model>:streamGenerateContent`), which only a harness speaks, on serve's gateway alone. */
+export type ProxyWire = Wire | "gemini-generate";
+/** What a harness's facts say its model is reached on: a ProxyWire of the host's proxy, or `plan`: none, its model is its
  *  vendor's, billed to its owner's plan on the owner's own key (Cursor), so no request of it reaches a proxy of the host's
  *  and no provider, key or catalog of the host's is its. */
-export type HarnessWire = Wire | "plan";
+export type HarnessWire = ProxyWire | "plan";
 
 /** What a harness is, as its adapter states it: the host reads these and never branches on a harness's name. They
  *  describe the harness; none renames or reshapes what its model sees, and none turns its own built-ins, sandbox or

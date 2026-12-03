@@ -71,9 +71,11 @@ import {
 	type ComputerSpec,
 	type CreateContext,
 	type CreatedComputer,
+	type CreateMark,
 	type KeyChoice,
 	checkGpu,
 	checkTenure,
+	marked,
 	type NetworkPolicy,
 	type NetworkSpec,
 	type Refusal,
@@ -447,20 +449,25 @@ export class OrgoProvider implements ComputerProvider {
 		return this.#requests.create(spec, context, {
 			refuse: fail,
 			...(refusals.length > 0 ? { refused: refusals.map(({ field, message }) => `${field}: ${message}`).join("; ") } : {}),
-			make: (request) => this.#createNamed(spec, request, context.signal),
+			make: (request) => this.#createNamed(spec, request, context.signal, context.mark),
 		});
 	}
 
-	/** Everything create does under the request's name: the computer Orgo holds under it, or a new one. */
-	async #createNamed(spec: ComputerSpec, request: string, signal?: AbortSignal): Promise<Result<CreatedComputer>> {
+	/** Everything create does under the request's name: the computer Orgo holds under it, or a new one. `mark`: the
+	 *  caller's step marks (CreateMark), the same steps a hosted provider's create tells where Orgo has them. */
+	async #createNamed(spec: ComputerSpec, request: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+		let at = performance.now();
 		let daemon: Buffer;
 		try {
 			daemon = readFileSync(this.#daemonPath);
 		} catch {
-			return fail("not_found", `no daemon binary at ${this.#daemonPath}: run npm run build:daemon -w @parcha/agentrun-computer`);
+			return fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
 		}
+		marked(mark, "daemon_read", at);
 		if (signal?.aborted) return fail("aborted", "create was aborted before Orgo was called");
+		at = performance.now();
 		const workspace = await this.#workspace.read(signal);
+		marked(mark, "workspace", at);
 		if (!workspace.ok) return workspace;
 		// An agent's own computer outlives the run: no janitor's deadline and no Orgo end, the owner in its name and labels.
 		// Init still takes one, maxLifetimeMs out, since it ends its programs at its deadline, with no most in practice:
@@ -474,9 +481,11 @@ export class OrgoProvider implements ComputerProvider {
 		// The request's name first, then the janitor's deadline, so list() and the sweep read it with nothing run inside.
 		const name = orgoName(labels, request.slice("computer-".length), owner === undefined ? new Date(deadline) : undefined, owner);
 		if (name.length > NAME_MAX || nameParts(name) === undefined) return fail("invalid", `the name ${name} is not one Orgo holds: at most ${NAME_MAX} of letters, digits and dashes`);
+		at = performance.now();
 		const held = await this.#held(spec, request, labels, signal);
+		marked(mark, "list", at);
 		if (!held.ok || held.value !== undefined) return held as Result<CreatedComputer>;
-		const ram = spec.memoryMb === undefined ? 4 : spec.memoryMb / 1024;
+		const ram =spec.memoryMb === undefined ? 4 : spec.memoryMb / 1024;
 		const cpu = spec.cpus ?? (CPU_FOR_RAM[ram] as number);
 		const body = {
 			workspace_id: workspace.value,
@@ -488,7 +497,9 @@ export class OrgoProvider implements ComputerProvider {
 			...(owner === undefined ? { ends_in_hours: Math.max(1, Math.ceil(runLifetimeMs(spec) / HOUR)) } : {}),
 			...(spec.image === BASE ? {} : { template_ref: spec.image }),
 		};
+		at = performance.now();
 		const made = await this.#rest.request<OrgoComputer>("POST", "/computers", { body, timeoutMs: this.#timeouts.createMs, ...(signal ? { signal } : {}) });
+		marked(mark, "create", at);
 		if (!made.ok) {
 			// A name Orgo holds already (409) is another process's create of this request in the same second: that computer
 			// is answered as a retry's would be.
@@ -509,7 +520,9 @@ export class OrgoProvider implements ComputerProvider {
 		this.#requests.made(request);
 		const ref = { id, name };
 		// Another process's create of this request may have made one too (#converge): the older is kept.
+		at = performance.now();
 		const first = await this.#converge(spec, request, labels, made.value, signal);
+		marked(mark, "converge", at);
 		if (first !== undefined) return first;
 		// An agent's computer's labels go in the ledger at once, so list finds it as the agent's whatever happens next.
 		if (owner !== undefined) {
@@ -517,11 +530,13 @@ export class OrgoProvider implements ComputerProvider {
 			if (!kept.ok) return this.#abandon(ref, kept.error);
 		}
 		const file: LabelsFile = { name, labels, deadline: owner === undefined ? deadline : NO_DEADLINE, maxDeadline: owner === undefined ? maxDeadline : NO_DEADLINE, image: spec.image, cpus: cpu, memoryMb: ram * 1024 };
-		const prepared = await this.#prepare(ref, made.value.status, file, daemon, signal, init);
+		const prepared = await this.#prepare(ref, made.value.status, file, daemon, signal, init, mark);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" });
 		if (!prepared.ok) return this.#abandon(ref, prepared.error);
 		// The last read of the workspace, once this computer is up: an older one listed only now is answered here.
+		at = performance.now();
 		const last = await this.#converge(spec, request, labels, made.value, signal);
+		marked(mark, "converge.last", at);
 		if (last !== undefined) return last;
 		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...orgoSize(made.value, { cpus: cpu, memoryMb: ram * 1024 }) });
 	}
@@ -618,15 +633,21 @@ export class OrgoProvider implements ComputerProvider {
 	 * installed (its sha256 read back), Orgo's X server's path socket there, the labels file, init started, its first
 	 * connection, then the daemon's report and the probe. Its value is the probe's notes.
 	 */
-	async #prepare(ref: ComputerRef, status: string, file: LabelsFile, daemon: Buffer, signal?: AbortSignal, init: { deadline: string; maxDeadline: string } = file): Promise<Result<string[]>> {
+	async #prepare(ref: ComputerRef, status: string, file: LabelsFile, daemon: Buffer, signal?: AbortSignal, init: { deadline: string; maxDeadline: string } = file, mark?: CreateMark): Promise<Result<string[]>> {
 		const { uploadMs, execMs } = this.#timeouts;
+		let at = performance.now();
 		const running = status === "running" ? ok(undefined) : await this.#untilRunning(ref, signal);
+		marked(mark, "running", at);
 		if (!running.ok) return running;
 		const staging = `${STAGING}${randomBytes(8).toString("hex")}`;
+		at = performance.now();
 		const uploaded = await this.#channel.upload(ref.id, staging, daemon, { timeoutMs: uploadMs, ...(signal ? { signal } : {}) });
+		marked(mark, "upload", at);
 		if (!uploaded.ok) return fail(uploaded.error.code, `the daemon's upload into ${ref.name} failed: ${uploaded.error.message}`);
 		const commands = childCommands({ staging, deadline: init.deadline, user: `${this.#uid}:${this.#gid}`, display: this.#display, maxDeadline: init.maxDeadline });
+		at = performance.now();
 		const install = await this.#channel.run(ref.id, ["sh", "-c", commands.install], { timeoutMs: execMs, ...(signal ? { signal } : {}) });
+		marked(mark, "install", at);
 		if (!install.ok) return install;
 		if (install.value.exitCode !== 0) return fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${install.value.output.trim().slice(0, 500)}`);
 		const sha256 = createHash("sha256").update(daemon).digest("hex");
@@ -635,6 +656,8 @@ export class OrgoProvider implements ComputerProvider {
 		// The tools live in init's own network namespace, which cuts the X server's abstract socket: they reach it through
 		// its path socket alone, so a display with none is no desktop here.
 		const socket = `/tmp/.X11-unix/X${(DISPLAY.exec(this.#display) as RegExpExecArray)[1]}`;
+		// Orgo's own: the display's socket, the labels, root's ports, the lockdown and the selection sync, as one step.
+		at = performance.now();
 		const x11 = await this.#channel.run(ref.id, ["sh", "-c", X11_SCRIPT, "sh", socket], { timeoutMs: execMs, ...(signal ? { signal } : {}) });
 		if (!x11.ok) return x11;
 		if (x11.value.exitCode !== 0) {
@@ -651,16 +674,23 @@ export class OrgoProvider implements ComputerProvider {
 		// Orgo's PRIMARY autocutsel ended, before any tool runs, so a text selection never replaces a cut; one left running
 		// is a warning in the notes, and the create goes on.
 		const primary = await this.#endPrimarySync(ref, signal);
+		marked(mark, "lockdown", at);
 		if (!primary.ok) return primary;
+		at = performance.now();
 		const started = await this.#channel.start(ref.id, ["sh", "-c", commands.init], { how: this.#start, timeoutMs: execMs, ...(signal ? { signal } : {}) });
+		marked(mark, "init", at);
 		if (!started.ok) return fail(started.error.code, `starting the daemon in ${ref.name} failed: ${started.error.message}`);
+		at = performance.now();
 		const opened = await this.#openWhenListening(ref, signal);
+		marked(mark, "hello", at);
 		if (!opened.ok) {
 			if (opened.error.code === "aborted") return opened;
 			return fail(opened.error.code, `the daemon did not answer: ${opened.error.message}; in the computer: ${await this.#status(ref, signal)}`);
 		}
 		try {
+			at = performance.now();
 			const inside = await this.#checkInside(opened.value, ref.name, ports.value, signal);
+			marked(mark, "inside", at);
 			if (!inside.ok) return inside;
 			return ok([
 				...inside.value,
@@ -1190,7 +1220,7 @@ export class OrgoProvider implements ComputerProvider {
 		try {
 			daemon = readFileSync(this.#daemonPath);
 		} catch {
-			return fail("not_found", `${ref.name}'s daemon needs replacing, since ${why}, and there is no daemon binary at ${this.#daemonPath}: run npm run build:daemon -w @parcha/agentrun-computer`);
+			return fail("not_found", `${ref.name}'s daemon needs replacing, since ${why}, and there is no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
 		}
 		const renewed = await renewEntry(this.#ledger, ref, lease, "its daemon being replaced by an attach");
 		if (!renewed.ok) return fail(renewed.error.code, `${ref.name}'s daemon needs replacing, since ${why}, and is left as it is: ${renewed.error.message}`);

@@ -183,33 +183,67 @@ test("8 children all answering at their whole hold: what is booked reaches the c
 const request = (turn, heldUsd, extra = {}) => ({ kind: "runner.request", data: { turn, model: "m", heldUsd, ...extra } });
 const answered = (turn, usd) => ({ kind: "runner.turn", data: { turn, usd, bookedUsd: usd } });
 
-test("the wrap-up's figure: each in-flight model request at the lesser of its hold and the reserve, one more reserve for the conversation waiting while any is out; every other hold whole", () => {
+test("the wrap-up's figure: each in-flight model request at the lesser of its hold and the reserve, one more reserve for the conversation waiting while any is out; a hold-only step whole", () => {
   const R = 0.25;
   // The run's model session: one answer at $0.125 and three requests in flight, each held at $0.50: each at the reserve,
   // and one reserve more for the conversation waiting on them, under the $1.625 every hold whole comes to.
   const own = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.5), request(3, 0.5), request(4, 0.5)]);
-  const taken = wrapUpTaken([{ read: own, own: true }], 0, R);
+  const taken = wrapUpTaken([{ read: own }], 0, R);
   assert.equal(taken, 0.125 + 3 * R + R);
   // At its boundary: the caller's own step and answer on top fit a cap of exactly that, and not a hair under it.
   assert.equal(wrappingUp(1.375, taken, R), false);
   assert.equal(wrappingUp(1.375 - 1e-6, taken, R), true);
   // A request held below the reserve counts at its hold.
   const small = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.5), request(3, 0.5), request(4, 0.5), request(5, 0.0625)]);
-  assert.equal(wrapUpTaken([{ read: small, own: true }], 0, R), 0.125 + 3 * R + 0.0625 + R);
+  assert.equal(wrapUpTaken([{ read: small }], 0, R), 0.125 + 3 * R + 0.0625 + R);
   // With nothing out, no conversation waits on one: the session's spend alone.
   const settled = sessionSpendOf([request(1, 0.5), answered(1, 0.125)]);
-  assert.equal(wrapUpTaken([{ read: settled, own: true }], 0, R), 0.125);
-  // A hold-only step of the model session, a paid call in flight, an earlier session's unanswered request and what was
-  // spent beside the run count whole; a hold-only step is no model request out.
+  assert.equal(wrapUpTaken([{ read: settled }], 0, R), 0.125);
+  // A hold-only step (a browser session's reserve) counts whole and is no request out; so does what was spent beside it.
   const holdOnly = sessionSpendOf([request(1, 0.5, { hold: true })]);
-  assert.equal(wrapUpTaken([{ read: holdOnly, own: true }], 0, R), 0.5);
-  const paid = sessionSpendOf([request(1, 0.5, { paid: true })]);
-  const earlier = sessionSpendOf([request(1, 0.5)]);
-  assert.equal(wrapUpTaken([{ read: own, own: true }, { read: paid, own: false }, { read: earlier, own: false }], 0.0625, R), 0.125 + 4 * R + 0.5 + 0.5 + 0.0625);
+  assert.equal(wrapUpTaken([{ read: holdOnly }], 0, R), 0.5);
   // With no reserve priced yet, a request in flight counts at its hold; an unknown figure leaves it unknown.
-  assert.equal(wrapUpTaken([{ read: own, own: true }], 0, undefined), 0.125 + 1.5);
-  assert.equal(wrapUpTaken([{ read: own, own: true }], null, R), null);
-  assert.equal(wrapUpTaken([{ read: sessionSpendOf([{ kind: "runner.request", data: { turn: 1, model: "m" } }]), own: true }], 0, R), null);
+  assert.equal(wrapUpTaken([{ read: own }], 0, undefined), 0.125 + 1.5);
+  assert.equal(wrapUpTaken([{ read: own }], null, R), null);
+  assert.equal(wrapUpTaken([{ read: sessionSpendOf([{ kind: "runner.request", data: { turn: 1, model: "m" } }]) }], 0, R), null);
+});
+
+test("the wrap-up's figure pools every session's requests in flight: a paid call's or a decision's still out counts at the lesser of its hold and the reserve beside the model's, one reserve more for the conversation waiting; a pending or hold-only step whole", () => {
+  const R = 0.25;
+  // The run's model session: $0.125 answered, three requests out at $0.50 each. Its paid tool session: one search answered
+  // at $0.0625, one still out at $0.50. Its decision session: one decision out at $0.50. One pool of five requests in
+  // flight, each at R, one R more for the conversation waiting: $1.50, under the $2.50 their holds come to whole.
+  const own = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.5), request(3, 0.5), request(4, 0.5)]);
+  const paid = sessionSpendOf([request(1, 0.5, { paid: true }), answered(1, 0.0625), request(2, 0.5, { paid: true })]);
+  const decided = sessionSpendOf([request(1, 0.5)]);
+  const taken = wrapUpTaken([{ read: own }, { read: paid }, { read: decided }], 0.03125, R);
+  assert.equal(taken, 0.03125 + 0.125 + 0.0625 + 5 * R + R);
+  // At its boundary: the caller's own step and answer on top fit a cap of exactly that, and not a hair under it.
+  assert.equal(wrappingUp(taken + R, taken, R), false);
+  assert.equal(wrappingUp(taken + R - 1e-6, taken, R), true);
+  // A paid call alone in flight beside a settled model session: its request at R, one R for the conversation waiting on it.
+  const settled = sessionSpendOf([request(1, 0.5), answered(1, 0.125)]);
+  const search = sessionSpendOf([request(1, 0.9, { paid: true })]);
+  assert.equal(wrapUpTaken([{ read: settled }, { read: search }], 0, R), 0.125 + 2 * R);
+  // Never more than every hold whole: one held under R counts at its hold.
+  const small = sessionSpendOf([request(1, 0.1, { paid: true })]);
+  assert.equal(wrapUpTaken([{ read: settled }, { read: small }], 0, R), 0.125 + 0.1);
+  // A pending paid step (its call returned; a later call settles it) is committed spend: whole, beside the pool, and no
+  // request out that a conversation waits on.
+  const pending = sessionSpendOf([request(1, 0.9, { paid: true, pending: true })]);
+  assert.deepEqual([...pending.pending], [1]);
+  assert.equal(wrapUpTaken([{ read: settled }, { read: pending }], 0, R), 0.125 + 0.9);
+  assert.equal(wrapUpTaken([{ read: own }, { read: pending }], 0, R), 0.125 + 3 * R + R + 0.9);
+  // Once settled it is spend at what it charged, and no longer pending.
+  const charged = sessionSpendOf([request(1, 0.9, { paid: true, pending: true }), answered(1, 0.4)]);
+  assert.deepEqual([...charged.pending], []);
+  assert.equal(wrapUpTaken([{ read: settled }, { read: charged }], 0, R), 0.125 + 0.4);
+  // A hold-only step stays whole beside the pool too.
+  const reserve = sessionSpendOf([request(1, 0.9, { paid: true, hold: true })]);
+  assert.equal(wrapUpTaken([{ read: own }, { read: reserve }], 0, R), 0.125 + 3 * R + R + 0.9);
+  // Unknown: a request out in another session with no hold, or a figure beside the run no one knows.
+  assert.equal(wrapUpTaken([{ read: settled }, { read: sessionSpendOf([{ kind: "runner.request", data: { turn: 1, model: "m" } }]) }], 0, R), null);
+  assert.equal(wrapUpTaken([{ read: settled }, { read: search }], null, R), null);
 });
 
 test("the wrap-up's figure is never stricter than every hold at worst case: where those come to less, it is theirs", () => {
@@ -218,10 +252,10 @@ test("the wrap-up's figure is never stricter than every hold at worst case: wher
   // reading would make it; the figure is the $0.25, so the wrap-up comes no sooner than with every hold whole.
   const low = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.0625), request(3, 0.0625)]);
   assert.equal(low.spentUsd, 0.25);
-  assert.equal(wrapUpTaken([{ read: low, own: true }], 0, R), low.spentUsd);
-  assert.equal(wrappingUp(0.5, wrapUpTaken([{ read: low, own: true }], 0, R), R), false);
+  assert.equal(wrapUpTaken([{ read: low }], 0, R), low.spentUsd);
+  assert.equal(wrappingUp(0.5, wrapUpTaken([{ read: low }], 0, R), R), false);
   // One request out held between one reserve and two: $0.375 whole, $0.50 by the reserve's reading.
   const one = sessionSpendOf([request(1, 0.5), answered(1, 0.125), request(2, 0.375)]);
-  assert.equal(wrapUpTaken([{ read: one, own: true }], 0, R), 0.125 + 0.375);
-  assert.equal(wrappingUp(0.75, wrapUpTaken([{ read: one, own: true }], 0, R), R), false);
+  assert.equal(wrapUpTaken([{ read: one }], 0, R), 0.125 + 0.375);
+  assert.equal(wrappingUp(0.75, wrapUpTaken([{ read: one }], 0, R), R), false);
 });

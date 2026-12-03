@@ -177,7 +177,7 @@ test("this repository's shards cover every test file of every suite once, and ci
   // share of the store's suite on Postgres, and on an import scanner that its source does not rebuild byte for byte.
   assert.deepEqual(workflow.jobs.lean.needs, ['test-lean']);
   const verify = workflow.jobs.verify;
-  assert.deepEqual(verify.needs, ['test', 'test-lean', 'serve-postgres', 'console', 'import-wasm']);
+  assert.deepEqual(verify.needs, ['plan', 'test', 'test-lean', 'serve-postgres', 'console', 'import-wasm']);
   const gate = verify.steps.find((step) => step.env);
   for (const job of verify.needs) {
     const name = Object.entries(gate.env).find(([, value]) => value === `\${{ needs.${job}.result }}`)?.[0];
@@ -205,7 +205,13 @@ test("on a pull request this repository's any pool runs the tests its changes re
   assert.equal(shard.env.CI_SHARD_UNTIMED_RUNNER, "${{ runner.environment == 'github-hosted' && '1' || '' }}");
   // HEAD^1 is in the checkout only with a depth of 2 or more (0 is the whole history).
   const depth = steps.find((step) => /^actions\/checkout@/.test(step.uses ?? '')).with['fetch-depth'];
-  assert.match(depth, /github\.event_name == 'pull_request' && startsWith\(matrix\.shard, 'any-'\)\) && '2'/, depth);
+  assert.match(depth, /\(github\.event_name == 'pull_request' && startsWith\(matrix\.shard, 'any-'\)\) \|\| \(github\.event_name != 'push' && matrix\.shard == 'packages'\)\) && '2'/, depth);
+  // The packages shard's audit blocks only a change to the dependencies against that base; main and the rest report.
+  const mode = steps.find((step) => step.id === 'audit-mode');
+  assert.equal(mode.if, "matrix.shard == 'packages'");
+  assert.match(mode.run, /mode=report\n.*"\$GITHUB_EVENT_NAME" != push \] && git diff --name-only HEAD\^1 HEAD \| grep -qE '\(\^\|\/\)package\\\.json\$\|\^pnpm-lock\\\.yaml\$\|\^pnpm-workspace\\\.yaml\$'; then mode=block; fi/);
+  const verify = steps.find((step) => /^node scripts\/verify-packages\.mjs/.test(step.run ?? ''));
+  assert.equal(verify.env.AGENTRUN_AUDIT, '${{ steps.audit-mode.outputs.mode }}');
 });
 
 test("the build, the test shards and the required Postgres, console and import-wasm jobs run on Blacksmith in the merge queue and on a pull request from this repository's own branch; a fork's pull request and main stay on GitHub's runners", () => {
@@ -235,7 +241,7 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   const listed = job.strategy.matrix.shard;
   const n = listed.length;
   assert.deepEqual(listed, Array.from({ length: n }, (_, index) => index + 1), 'the job runs the shares 1 to n');
-  assert.ok(job.steps.some((step) => (step.run ?? '').endsWith(` npm run test:pg -w packages/serve -- --shard=\${{ matrix.shard }}/${n}`)), `the suite's step runs the matrix's share of ${n}`);
+  assert.ok(job.steps.some((step) => (step.run ?? '').endsWith(` pnpm --filter ./packages/serve run test:pg --shard=\${{ matrix.shard }}/${n}`)), `the suite's step runs the matrix's share of ${n}`);
   assert.equal(job.name, `serve store on Postgres (\${{ matrix.shard }}/${n})`);
   for (const k of listed) assert.ok(shareOf(files, { k, n }).length, `share ${k} of ${n} has a file`);
 });

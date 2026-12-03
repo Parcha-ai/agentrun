@@ -1,4 +1,5 @@
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
+import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_TOOL } from "./fal-gateway-models.js";
 import { OBSERVATION_PATHS } from './observation/schema.js';
 import { SDK_BINDING, SDK_PATHS, SDK_RUN } from "./sdk/schema.js";
 import { NATIVE_BINDING, NATIVE_RUN, NATIVE_PATHS } from "./native/schema.js";
@@ -16,23 +17,29 @@ import { CORRECTIONS_CAP } from "./learn/index.js";
 import { API_KEY_NAME_MAX, API_KEY_PREFIX } from "./api-keys.js";
 import { ERROR_STATUS } from "./errors.js";
 import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
+import { CAP_LIMITS } from "./cap.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
 import { LEARN_FLOOR, RUNNER_REFUSED_CODE } from "./runner/presence.js";
+import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
+import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
 import { TAKE_OVER_MINUTES } from "./computer-routes.js";
 import { VIEWER_CREDENTIAL_MS } from "./viewer-credential.js";
 import { HOLD_MAX_MINUTES, HOLD_MINUTES } from "./computer-held.js";
 import { CALL_GRACE_MS, CALL_MAX_MS, CALL_MS, PROTOCOL_METHODS } from "./computer-channel.js";
 import { LAUNCH_LOST, SETUP_LOST } from "./files.js";
+import { CAPACITY_REASON } from "./computer-capacity.js";
+import { OUTPUT_LIMIT } from "./runner/loop-contract.js";
 import { HARNESS_ID_PATTERN, HARNESSES } from "./harness.js";
 import { HARNESS_KEY_REENTER } from "./server-keys.js";
 import { LEARNING_LABEL, LEARNING_MODES, LEARNING_REASONS, LEARNING_STATES, RUN_LEARNING_USE, SAID_MAX } from "./learning.js";
+import { CORRECTION_APPLIES } from "./learning-words.js";
 import { AUDIT_DEFAULTS, AUDIT_MAX, REPICK_MAX_CHARS_DEFAULT, REPICK_MAX_CHARS_MAX } from "./learning-setting.js";
 import { AFTER_STATES, CHEAPER_AFTER_RUNS, COST_CSV_COLUMNS, COST_WINDOW, COST_RUNS_DEFAULT, COST_RUNS_MAX, RUN_PATHS, WORKFLOW_CALL_OUTCOMES, WORKFLOW_CALLERS } from "./learning-cost.js";
 import { FEEDBACK_ROUNDS, FEEDBACK_STATUSES } from "./runner/feedback-round.js";
 import { COMPILE_AFTER_MAX } from "./learning-setting.js";
 import { LOOP_COMPILES_MAX } from "./store-reads/loop.js";
 import { GRADE_SOURCES, GRADES_KEPT, LABEL_MAX } from "./learn/promote.js";
-import { MODEL_SOURCES, THINKING_LEVELS } from "./model.js";
+import { FALLBACK_METADATA, MODEL_SOURCES, THINKING_LEVELS } from "./model.js";
 // Also registers its operations as the owner's alone (secret-writes.ts).
 import { INKLING, INKLING_OLLAMA, LOCAL_MODEL_TAGS, QWEN3_DEFAULT } from "./local-model.js";
 import { MAX_MODEL_KEY_CHARS } from "./run-model-key.js";
@@ -61,8 +68,9 @@ import { SLACK_EVENTS, SLACK_HOST, SLACK_MESSAGE_TYPES } from "./slack.js";
 import { DEFAULT_SCHEME, SCHEME_NAMES, SIGNATURE_SCHEMES } from "./trigger-signatures.js";
 import { HOOK_BODY_MS } from "./push-handler.js";
 import { CATCHUP_WINDOW_S, DUE_KEPT, MAX_ACTIVE_RUNS, SEEN_KEPT, FAILURES_TO_PAUSE, FIRING_STATUSES, HISTORY_KEPT, MAX_EVERY_S, RELEASE_WORDS_MAX, SOURCE_KINDS, TARGET_KINDS } from "./triggers.js";
-import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF } from "./validate.js";
-import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS } from "./templates.js";
+import { DEFINITION_FIELDS, EXTERNAL_NAME, MODEL_REF, RUN_ID_AHEAD_MS } from "./validate.js";
+import { UUIDV7 } from "./ids.js";
+import { CATEGORIES, COMPUTER_ENTRIES, GRADER_TYPES, MODEL_TIERS, NOT_GRANTED } from "./templates.js";
 import { MARKETPLACE_ENV, MARKETPLACE_LIMITS, MARKETPLACE_RETRY_MS, MARKETPLACE_TTL_MS, MARKETPLACE_URL } from "./marketplace.js";
 import { EXPORT_NOTE_KINDS } from "./agent-package.js";
 import { MCP_SOURCES } from "./mcp-sources.js";
@@ -73,6 +81,7 @@ import { BROWSER_VENDOR_IDS, DECISION_PROVIDER_KEYS, JEV_TOOLS, KIND_KEYS, MAX_P
 import { tableTools } from "./tool-list.js";
 import { SECRET_META_SCHEMA } from "./secret-writes.js";
 import { LABEL_KEY, MAX_LABEL_VALUE, MAX_LABELS } from "./run-labels.js";
+import { MAX_QUOTA_CALLS, MAX_QUOTA_REASON, MAX_QUOTA_TOOLS, MAX_TOOL_QUOTAS } from "./tool-quotas.js";
 import { COST_BASES } from "./runner/metrics.js";
 import { FIRST_REASONS, PAST_RUNS } from "./runner/workflow-first.js";
 import { BASH_POLICIES } from "./bash-read-only.js";
@@ -90,6 +99,24 @@ import { DAEMON_FETCHES_PER_MINUTE, PAIR_TRIES_PER_MINUTE, PAIRED_NAME_MAX } fro
 
 type Json = Record<string, unknown>;
 
+/** caller/1: who opened a request (GET /caller). One shape for both backends; each answers only the kinds it makes. */
+const CALLER_REF: Json = {
+  type: "object", additionalProperties: false, required: ["id", "name"],
+  properties: { id: { type: "string", minLength: 1 }, name: { type: "string", minLength: 1 } },
+};
+const CALLER: Json = {
+  type: "object", additionalProperties: false, required: ["kind", "key", "workspace"],
+  properties: {
+    kind: {
+      type: "string", enum: ["workspace_key", "personal_key", "session", "server_token", "oauth_grant"],
+      description: "`workspace_key`: a key made for a workspace (on this server, a key made in its console). `personal_key`: a person's own key (hosted; its `workspace` is that person's own, never null). `session`: a signed-in console page. `server_token`: a token the server was started with. `oauth_grant`: an OAuth access token a person granted (hosted; `key` null, `workspace` the grant's).",
+    },
+    key: { oneOf: [CALLER_REF, { type: "null" }], description: "The key's or token's id and name as its owner configured them, never anything of its secret; null for a session, a grant, or a credential with no such id." },
+    workspace: { oneOf: [CALLER_REF, { type: "null" }], description: "The workspace the request acts in, as the backend took it; null when it acts in none. Never null for a `personal_key`: it acts in its person's own workspace." },
+  },
+  "x-agentrun-serve": "caller/1",
+};
+
 /** runlabels/1: a run's labels, given at its start and served on every read of it (run-labels.ts). */
 const RUN_LABELS: Json = {
   type: "object",
@@ -98,12 +125,32 @@ const RUN_LABELS: Json = {
   additionalProperties: { type: "string", minLength: 1, maxLength: MAX_LABEL_VALUE },
   "x-agentrun-serve": "runlabels/1",
 };
+/** toolquotas/1: one of a run's tool quotas (tool-quotas.ts), its fields as RunCreate takes them and the run read serves them. */
+const TOOL_QUOTA_FIELDS: Json = {
+  tools: {
+    type: "array", minItems: 1, maxItems: MAX_QUOTA_TOOLS, uniqueItems: true, items: { type: "string", minLength: 1 },
+    description: "The settings keys the quota covers, as the tool settings name them: a tool's own (`bash`, `web_fetch`), `mcp:<server>/<tool>`, a server's `mcp:<server>/*`, `monid:<provider>/<endpoint>` or a provider's `monid:<provider>/*`. A call is covered when a key its tool's setting is read under is one of them.",
+  },
+  writes: { type: "boolean", description: "true: an MCP tool is covered only where the run's pin does not mark it read-only (its server's `readOnlyHint`); a tool with no such mark is covered. Absent: false, every call of the tools." },
+  most: { type: "integer", minimum: 0, maximum: MAX_QUOTA_CALLS, description: "At most this many covered calls run in the run (across its subagents and served workflows): counted are the calls that ran to a good end and those let through that have not ended; a call that failed or was refused frees its slot, and a call run again after a crash is not counted twice. The next call is refused before it runs, never parked, in words naming the quota and its reason, saying it was not run and not to retry it." },
+  ask: { type: "boolean", description: "true: every covered call needs a person's approval, its card saying the quota's `reason`, whatever the tool's setting or the agent's `approvals` (`never` does not lift it); a deny still refuses first. On a server where no one can approve (accounts off), each covered call is refused at once." },
+  reason: { type: "string", minLength: 1, maxLength: MAX_QUOTA_REASON, description: `The operator's words for why, 1 to ${MAX_QUOTA_REASON} characters with no control character: said in a refusal, and on an asked call's card (\`because\`).` },
+};
+
 /** runlabels/1: GET /runs' and GET /agents/{agent_id}/runs' filter on a run's labels. */
 const LABEL_PARAMETER: Json = {
   name: "label", in: "query", required: false,
   description: "Only runs holding this label: `<key>:<value>`, split at the first `:` (a key holds none). Once per request; a second `label`, or one that does not read as a label, is 400.",
   schema: { type: "string" },
   "x-agentrun-serve": "runlabels/1",
+};
+
+/** replayonly/1: a run create sent as a read of the answer its Idempotency-Key holds. */
+const REPLAY_ONLY_PARAMETER: Json = {
+  name: "AgentRun-Replay-Only", in: "header", required: false,
+  description: "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates.",
+  schema: { type: "string", enum: ["true"] },
+  "x-agentrun-serve": "replayonly/1",
 };
 
 /** runsource/1: GET /runs' filter on where a run came from. */
@@ -170,6 +217,14 @@ const HEALTH = {
       },
     },
     runner_refused: { type: "string", description: "With `checks.runner`: why no runner here can take a run, in the runners' own words and their fix.", "x-agentrun-serve": "runners/1" },
+  },
+};
+/** GET /live's answer (liveness.ts Live; listen-first.ts while the server is warming). */
+const LIVE = {
+  type: "object", additionalProperties: false, required: ["status", "checks"],
+  properties: {
+    status: { enum: ["ok", "failing"], description: "`failing` (503): the event loop was held past its bound within the last 5 s." },
+    checks: { type: "object", additionalProperties: false, required: ["event_loop"], properties: { event_loop: { enum: ["ok", "stalled"] } } },
   },
 };
 
@@ -416,12 +471,14 @@ const RUN_USAGE_LINE = {
     meter: { enum: ["tokens", "tools", "browser_time", "compute_time"], description: "`tokens`: model requests, by model. `tools`: paid tool calls, by who charged for them; a workflow decision Parallel answered on its own API (this server's PARALLEL_API_KEY) is one, on the `parallel` line, never on `tokens`. `browser_time`: browser session time, by browser provider. `compute_time`: the time of the computers the run made, by provider and resource (`resource`, a GPU's `gpu_type`), priced by the operator's per-resource settings; sum a provider's lines for its compute figure.", "x-agentrun-serve": "runusage/5" },
     model: { type: ["string", "null"], description: "On `tokens`: the model the requests were sent on, as the run's booking names it (a workflow decision's model too, but for a decision Parallel charged, which is on the `parallel` `tools` line). One line per model and route: the same model reached two ways is two lines. Null on the other meters, and when the record names none." },
     provider: { type: ["string", "null"], description: "On `tokens`: the provider the requests went to, named only when this server sent them there itself (the run's own model on a provider's key). Null behind a model gateway, whose upstream this server does not know, and for a model it did not route (a workflow decision's). On `tools`: the vendor that charged for the calls, the same name as `charged_by` (the vendor that charges for a call is its provider). On `browser_time`: the browser provider. On `compute_time`: the computer provider, as this server's registry names it. Null where the record names none." },
-    charged_by: { type: ["string", "null"], description: "On `tools`: who charged for the calls, whose invoice they land on (`monid`, an MCP server's name, `parallel`). On `compute_time`: the computer provider, the same name as `provider`. Null on the other meters, and when the record names none." },
+    charged_by: { type: ["string", "null"], description: "On `tokens`: whose money the run's own model requests drew, the name a run's allowance for it is kept under (`openai`, `azure`, `anthropic`): the provider of the deployment the model gateway's response said served them (LiteLLM's api_base: `*.openai.azure.com` and `*.services.ai.azure.com` are `azure`, `api.openai.com` is `openai`, `api.anthropic.com` is `anthropic`), else the provider this server sent them to, else the model's primary provider, marked `charged_by_fallback`. The same model served by two deployments is a line each. Null for a workflow decision's and for a model no provider's money pays (a ChatGPT plan's, a Claude login's, a local or faux model). On `tools`: who charged for the calls, whose invoice they land on (`monid`, an MCP server's name, `parallel`). On `compute_time`: the computer provider, the same name as `provider`. Null on `browser_time`, and when the record names none." },
+    charged_by_fallback: { const: true, description: "On `tokens`: `charged_by` is the model's primary provider, because the requests' responses named no deployment that served them. Absent when `charged_by` is the deployment's or this server's own route's.", "x-agentrun-serve": "runusage/8" },
     quantity: { type: ["number", "null"], minimum: 0, description: "In `unit`, as measured: never rounded to a billing increment, never topped up to a minimum. On `tokens`, the requests' input, cache read, cache write and output tokens as each reported them (a workflow decision's as its receipt does; a request that reported none is in `unmetered_requests`, in no token); on `tools`, the charges booked, one per paid call (a decision Parallel charged is one); on `browser_time`, the seconds this server's clock charged the provider's sessions for, its minimum per session included as the browser charged it; on `compute_time`, every second of every such computer of the run's times its figure (vCPUs, GiB of memory, GPUs, or GB of disk over a 730-hour month), a computer still open counted up to `measured_to`. Null when nothing measured it, or when a computer's figure is unknown (its provider said none and its create asked none)." },
     unit: { enum: ["token", "call", "second", "vcpu_second", "gib_second", "gpu_second", "gb_month"] },
     basis: { enum: ["reported", "estimate", "unpriced"], description: "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null." },
     ...ATTEMPT_FIELDS,
     absorbed: { enum: ["create_race"], description: "Why the line's cost is the infrastructure's own, booked on the run's ledger and in `total` and `cost.usd` but never billed, its `billable` false. `create_race`, on `browser_time`: the time of browsers a create race left running that the run never held (a session the provider made for a create whose caller had already gone, released at the run's let-go or by a release by a session's tag beside its own). Absent on every other line.", "x-agentrun-serve": "runusage/7" },
+    on_model_key: { const: true, description: "On `tools`: these charges were sent through the model gateway on the run's own model key (`model_key`): a job of the built-in `fal` tool, at the agent's price for its model, which is the gateway's price for the route. The gateway bills that key for them beside the run's model requests, so a caller that bills the key's spend at its gateway has billed them already. Booked on the run's ledger (its cap holds them) and in `total` and `cost.usd`, never in `cost.tools_usd`; a line of its own beside the same charger's other calls. Absent on every other line.", "x-agentrun-serve": "runusage/9" },
     usd: { type: ["number", "null"], minimum: 0, description: "The line's cost on this server, as booked, joined by the rule `cost.usd` is (float noise rounded off at 1e-12). Null when a charge of it is unknown: never $0 for unknown." },
     ...COST_WORDS,
     requests: { type: "integer", minimum: 0, description: "On `tokens`: the model requests booked." },
@@ -483,6 +540,12 @@ const COMPUTER_INTERVAL = {
     ...ATTEMPT_FIELDS,
   },
 };
+/** credits/1: what a run billed in credits holds, on a host that bills that way (its dollar figures are null). Optional,
+ *  and never set by this server, which bills in dollars. */
+const CREDIT_FIELDS = {
+  credits_charged: { type: "integer", minimum: 0, description: "Set only on a run billed in credits, by a host that bills that way, whose dollar figures are then null: the credits the run's own charges count, a held charge at its hold, a settled one at what it settled, a released one at 0. Absent on this server, which bills in dollars.", "x-agentrun-serve": "credits/1" },
+  credits_held: { type: "integer", minimum: 0, description: "Set only beside `credits_charged`: the part of it still held, which may settle lower. 0 once nothing is held. Absent on this server.", "x-agentrun-serve": "credits/1" },
+};
 const RUN_USAGE = {
   type: "object", additionalProperties: false, required: ["run_id", "ended_at", "currency", "total", "lines", "browser_sessions", "computer_intervals", "infra_usd", "reason"],
   properties: {
@@ -497,7 +560,11 @@ const RUN_USAGE = {
     browser_sessions: { type: ["array", "null"], items: BROWSER_SESSION, description: "One record per browser session the run opened, in the order it opened them, for matching `browser_time` to the provider's own records and invoice by its session id. Empty for a run that opened none. Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/2" },
     computer_intervals: { type: ["array", "null"], items: COMPUTER_INTERVAL, description: "One record per computer the run made through its provider (a sandbox, a desktop, a phone), by when each was made: how long each lived for the run, one left running after it (`ended_at` null), and the provider's own id to match its invoice by. Not the agent's own persistent computer, a paired computer, or a browser's sessions (those are `browser_sessions`). Their time is on the `compute_time` lines. Empty for a run that made none (or one made before this server kept them). Null exactly when `lines` is. Its words are cut of this server's secrets and the run's sign-ins, as the lines' names are.", "x-agentrun-serve": "runusage/3" },
     infra_usd: { type: ["number", "null"], minimum: 0, description: "What the infrastructure's own redo and absorbed time cost: the sum of the lines that are not `billable` (requests a cut attempt never finished and a later attempt sent again, after a deploy's drain, a crash, a lost lease or a retry; and `absorbed` lines). 0 for a run with none. A request cut in flight has no known cost, so a run that has one reads null here: never a guess. Inside `total` and `cost.usd`, never beside them: the run's cost record is whole, and a bill for its task leaves this out. Null exactly when `lines` is, and when one such line's cost is unknown.", "x-agentrun-serve": "runusage/5" },
-    reason: { enum: ["running", "not_booked", null], description: "Why `lines` is null: `running`, the run is at work and its booking still moves; `not_booked`, its figure is not its booking's (an imported run's, a native or SDK run's harness figure, a CLI run whose model requests went past its model proxy). Null with lines. A learning run a follow-up opened again has lines since `runusage/6`: its job's and every follow-up turn's up to its latest end, each round's end-of-run turn left out; before, it read `reopened` with no lines.", "x-agentrun-serve": "runusage/6" },
+    reason: { enum: ["running", "not_booked", "credits", null], description: "Why `lines` is null: `running`, the run is at work and its booking still moves; `not_booked`, its figure is not its booking's (an imported run's, a native or SDK run's harness figure, a CLI run whose model requests went past its model proxy); `credits` (`credits/1`), a host that bills in credits billed the run in credits, so it has no dollar figure, and `credits_charged`, `credits_held` and `charge_state` say what its charges hold. This server never answers `credits`. Null with lines. A learning run a follow-up opened again has lines since `runusage/6`: its job's and every follow-up turn's up to its latest end, each round's end-of-run turn left out; before, it read `reopened` with no lines.", "x-agentrun-serve": "runusage/6" },
+    ...CREDIT_FIELDS,
+    charge_state: { type: ["string", "null"], enum: ["held", "settled", "released", null], description: "Set only beside `credits_charged`: the run's charges' state together, `held` while any is held, else `settled` when any settled, else `released`. Absent on this server.", "x-agentrun-serve": "credits/1" },
+    purged: { const: true, description: "Present only on a purged run (`DELETE /runs/{run_id}`, or its agent's `DELETE /agents/{agent_id}`): the run's content is gone (every other route of it answers `410 purged`), and this answer is the one its purge kept, as it read at the purge. It changes no more: a purged run takes no follow-up. Absent on every run that is not purged.", "x-agentrun-serve": "runusage/8" },
+    purged_at: { type: "string", format: "date-time", description: "Beside `purged`: when the run was purged, its tombstone's `purged_at`.", "x-agentrun-serve": "runusage/8" },
   },
 };
 /** GET /runs/{run_id}/trace's answer (run-trace.ts). */
@@ -680,6 +747,19 @@ const TOOL_KEYS_VIEW = closed({
           { type: "null" },
         ],
         description: "Whether the key (its first field) was checked against its provider, with one call that costs nothing: a key stored here when it was saved (`accepted`, or `not_checked` and why; a key the provider refuses is never saved, PUT's 422), a tool's key the server is started with once as it starts (`accepted`, `not_checked`, or `refused`). Null when the key is not set, or is the server's and its check has not answered yet.",
+      },
+      run_refusal: {
+        anyOf: [
+          closed({
+            kind: { enum: ["refused", "no_credit"], description: "`refused`: the provider refused the key itself (401: revoked, or wrong); `no_credit`: it took the key and refused the request for its account's credit (Anthropic's 400 \"credit balance is too low\", OpenAI's 429 `insufficient_quota`, a 402)." },
+            status: { type: "integer", description: "The provider's status." },
+            words: { type: "string", maxLength: 300, description: "The provider's own words, as the run's harness was sent them: the key cut out, and the runner's redactor's. Empty when its answer said none (a 401 with no body, say): `status` then says it." },
+            at: { type: "string", format: "date-time", description: "When the run's request heard it." },
+            run_id: { type: "string", description: "The run whose request it was." },
+          }),
+          { type: "null" },
+        ],
+        description: "What a run's model request last heard the provider say of the key in use, when the provider refused it or its account's credit: a check costs nothing, so it cannot see credit, and it is made only when the key is saved or the server starts. Kept from a run on the pi harness or a workflow's model node whose model's route sends the server's own key (an Anthropic model on its own key, never a run's model key or the model gateway's), since that key was saved, or since the server started with it; the key's next request its provider takes clears it. Null for a tool's key, and when no run has heard one.",
       },
     }),
   },
@@ -908,7 +988,15 @@ const FILE_SETTING = {
   description: `An agent's own setting on an MCP tool's own key (mcp:<server>/<tool>) only, never a server's wildcard and never the server's settings: each answer of the tool, an error answer and a server's protocol error too, is written whole (its credentials scrubbed) at <folder>/<tool>-<time>-<id>.json in the run's files before the model is answered, for the skill's code. The answer is not returned as the tool's result, and goes through neither the clip nor evidence/mcp/: the result is a summary of the answer's bytes, the file's path, the value at each show path, and the answer's shape (keys that read as plain names, lowercase words joined by _ or camelCase, and types to depth 2, each array's length, never a value), and it is an error when the answer is, its last line then saying what the error's structure gives (an HTTP status, a JSON-RPC code, a retry time from a known field or the Retry-After header), never its words. The tool gate refuses a call that names a path at or under the folder, naming this setting, for these tools only: the agent's own read, write and edit (claude-agent's Read, Write and Edit, a computer script's file ops, computer_screenshot's and the browser screenshot's save_as), web_save, browser_upload, and a learned workflow's call node that opens a run file (pdf_pages). It reads the path as given and as pi's file tools take it (one leading @ dropped), with ./ and .. resolved and every name of the run's folder, and a pdf_pages path as pdf_pages opens it and computer_screenshot's save_as as it saves it (each normalized, so a ~ or file: segment a .. follows is gone), and compares each segment as a disk that folds names would (case, fullwidth and compatibility forms, ignorable characters dropped); it reads no file, so it doesn't follow a link. On a computer that mounts the run's folder, while a folder is filed, a script's file ops (files.read, files.list, files.write, files.stat) must name an absolute path inside /workspace, any other refused (a relative path, which the computer is handed as written, and a path under the run folder's name on the runner's machine included), since the computer reaches the folder by names no word check follows (/proc/self/root, /proc/self/cwd, /dev/fd): its file ops can't reach the rest of the computer's disk while a folder is filed. Anything else that opens the run's files is outside the gate: bash, on the runner or a computer, is not gated by path, so a command, a link it makes, or any program the run starts can open the folder, and only bash set to deny stops it (a script's shell.run and processes.start follow bash's setting, not whether bash is among the agent's tools); the computer's screen (input on a terminal or file manager, apps.open with a path or file:// URL), which a desktop's scripts reach with no screen tools too (surface code); a link already inside /workspace; a harness's own reads that never ask the host (Cursor's); and a tool that writes into a fixed folder of its own (browser_downloads' downloads/). A template that must keep the model off the answer sets bash to deny and gives the run no desktop or sets the desktop kind to deny, or runs its skill's code where the model can't read the output. A write that fails answers an error with none of the answer. A stored setting that no longer reads refuses every call of the tool, sending nothing. Removing the setting gives the tool's answers to the model again. A template's apply writes it from the package's mcp[].file.`,
   "x-agentrun-serve": "filed-results/1",
 };
-/** An agent's own tool settings (definition.tool_settings): the map, with bash's policy, the email read tools' scope, the web tools' jev and an MCP tool's file setting. */
+/** falgateway/1: fal's models and their prices in an agent's own tool settings (fal-gateway-models.ts falModelsIssues). */
+const FAL_MODELS = {
+  type: "object", minProperties: 1, maxProperties: FAL_MODELS_MAX,
+  propertyNames: { maxLength: FAL_MODEL_MAX_CHARS, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)+$" },
+  additionalProperties: { type: "number", minimum: 0, maximum: FAL_PRICE_MAX_USD },
+  description: `An agent's own setting on fal only, never the server's: the fal models its fal tool may make a job on, each to the price of one job in USD (from 0 to ${FAL_PRICE_MAX_USD}), such as {"fal-ai/flux/schnell": 0.003}. The tool sends a job through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, to the model's own route (/fal-queue/<model>), so set each price to what the gateway charges for that route: the run's cap holds it before the job is sent, and the run books it, marked \`on_model_key\` on its usage line. A model not listed is refused unsent. Each id is <owner>/<app>[/<path>], each segment a letter or digit then letters, digits, dots, dashes and underscores, and no \`requests\` segment past the app's: it reaches its own route alone. The caller that owns the gateway sends its price list with the agent, so a change of price is a new revision. Left out: the tool makes no job.`,
+  "x-agentrun-serve": "falgateway/1",
+};
+/** An agent's own tool settings (definition.tool_settings): the map, with bash's policy, the email read tools' scope, the web tools' jev, an MCP tool's file setting and fal's models. */
 const AGENT_TOOL_SETTINGS = {
   ...TOOL_SETTINGS,
   additionalProperties: { type: "object", additionalProperties: false, properties: { permission: PERMISSION, pin: PIN, pin_broken: PIN_BROKEN, file: FILE_SETTING } },
@@ -917,6 +1005,7 @@ const AGENT_TOOL_SETTINGS = {
     bash: { ...TOOL_SETTINGS.properties.bash, properties: { ...TOOL_SETTINGS.properties.bash!.properties, policy: BASH_POLICY } },
     ...Object.fromEntries(SCOPED_TOOLS.map((name) => [name, { ...TOOL_SETTINGS.properties[name], properties: { ...TOOL_SETTINGS.properties[name]!.properties, scope: EMAIL_SCOPE } }])),
     ...Object.fromEntries(JEV_TOOLS.map((name) => [name, { ...TOOL_SETTINGS.properties[name], properties: { ...TOOL_SETTINGS.properties[name]!.properties, jev: JEV_OFF } }])),
+    [FAL_TOOL]: { ...TOOL_SETTINGS.properties[FAL_TOOL], properties: { ...TOOL_SETTINGS.properties[FAL_TOOL]!.properties, models: FAL_MODELS } },
   },
 };
 /** What a capability resolves to on each harness: `native`, `kernel`, `firecrawl-keyless`, `exa-keyless`, `parallel`, `browserbase`, or `unavailable: <reason>`. */
@@ -1508,13 +1597,35 @@ const TRIGGER_SOURCE = sourceSchemaOf(TRIGGER_ADAPTERS);
  *  signature and accept, absent when the write left them out). */
 const sentOf = (adapters: readonly TriggerAdapter[]) => ({ ...sourceSchemaOf(adapters), oneOf: adapters.flatMap((a) => a.sent ?? a.schemas) });
 const TRIGGER_SOURCE_SENT = sentOf(TRIGGER_ADAPTERS);
+/** budgets/1: a run's budgets (run-limits.ts), as a run body, a trigger's target, a raise's answer and a run's cost carry
+ *  them. */
+const RUN_LIMITS_FIGURES = {
+  time_usd: { type: "number", minimum: 0, description: "The dollars of computer and browser time the run may spend beyond its providers' allowances. 0 or more. With `other_usd`, one pool every charge its provider's allowance does not cover draws: the split between them is kept and shown, not enforced (`capabilities.budgets.limits` false)." },
+  other_usd: { type: "number", minimum: 0, description: "The dollars of everything else (model requests, paid tool calls) the run may spend beyond its providers' allowances. 0 or more. With `time_usd`, one pool every charge its provider's allowance does not cover draws: the split between them is kept and shown, not enforced (`capabilities.budgets.limits` false)." },
+};
+const RUN_LIMITS_ALLOWANCE = {
+  type: "object", additionalProperties: false, required: ["provider", "usd"],
+  properties: {
+    provider: { type: "string", minLength: 1, description: "The provider whose charges it pays, named letter for letter as its charges name it: a computer or browser provider GET /v2/settings/prices lists, a model provider (anthropic, openai, azure, particle, openrouter), or `fal`, whose jobs the built-in `fal` tool makes. A model request's charge names the provider that served it, as the model gateway's answer says (the deployment it was routed to), else the model's own provider, marked as a fallback. Any other name, another case among them, is `422 not_an_option`." },
+    usd: { type: "number", exclusiveMinimum: 0, description: "Its dollars, above 0: what only this provider's charges draw, before the rest of the cap." },
+  },
+};
+const RUN_LIMITS = {
+  type: "object", additionalProperties: false, required: ["time_usd", "other_usd"],
+  properties: {
+    ...RUN_LIMITS_FIGURES,
+    allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "What each provider's own allowance pays: each provider at most once (422 `duplicate` at its `provider`). Absent: none. Always sent on a read, `[]` for none." },
+  },
+  description: "The run's budgets: its cap split into `time_usd`, `other_usd` and each provider's allowance, which add up to `max_cost_usd` within 1e-9 (422 `invalid` at `limits` otherwise); with no `max_cost_usd`, the cap is their sum, and $0 in all is 422. Kept with the run and shown on its `cost.limits`. Each provider's allowance is enforced: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to. A model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider); computer or browser time that neither covers winds the run down, as its cap does. The split of the pool between `time_usd` and `other_usd` is not enforced (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false). A run without allowances is held to its cap alone, as before.",
+  "x-agentrun-serve": "budgets/1",
+};
 const START_RUN = closedWith(
   {
     kind: { const: "start_run" },
     agent_id: { type: "string", description: "The agent whose run each firing starts, an agentic agent or a workflow: capped either way." },
     input: { type: "object", description: "The run's input, as POST /agents/{agent_id}/runs takes it: `{content}`. Each run's content ends with a line naming the trigger and the time it fired for, in its zone." },
   },
-  { effort: { $ref: "#/components/schemas/Effort" }, max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Each run's spend cap. Absent, the agent's default (its definition's `max_cost_usd`) as it stands when the firing starts; one of the two is required, so every run a trigger starts is capped: a target with neither is 422, and a firing that finds neither (the agent's default removed since) fails. The exception is a connected (native) agent, whose own CLI keeps its own limits: its target takes no max_cost_usd and no effort (422 not_allowed), and its runs start uncapped." } },
+  { limits: { ...RUN_LIMITS, description: "Each run's budgets, as POST /agents/{agent_id}/runs takes them: they split `max_cost_usd`, and with no `max_cost_usd` the target's cap is their sum (read back as its `max_cost_usd`). A connected (native) agent's target takes none (422 `not_allowed`)." }, effort: { $ref: "#/components/schemas/Effort" }, max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "Each run's spend cap. Absent, the agent's default (its definition's `max_cost_usd`) as it stands when the firing starts; one of the two is required, so every run a trigger starts is capped: a target with neither is 422, and a firing that finds neither (the agent's default removed since) fails. The exception is a connected (native) agent, whose own CLI keeps its own limits: its target takes no max_cost_usd and no effort (422 not_allowed), and its runs start uncapped." } },
 );
 const TRIGGER_TARGET = {
   oneOf: [
@@ -1785,14 +1896,14 @@ const TEMPLATE_APPLY = {
     servers: { type: "object", additionalProperties: { type: "string" }, description: "The owner's pick of a saved MCP server, by the package's toolkit, where several saved servers match its source and toolkit; one that does not match is 422. Absent for a toolkit: its one match; where several match, the apply is 422 under `servers.<toolkit>`, naming them (a server is never picked for the owner)." },
     grants: { type: "array", items: { type: "string" }, description: "The owner's answer to the consent screen: the package's MCP tools, by the package's own names (`mcp:<toolkit>/<tool>`, GET /templates `mcp[].tools[].tool`; apply grants each as the tool of the server it maps the toolkit to), the agent is granted: the only MCP tools the agent gets. Any other is 422. A grant writes no permission: each call follows this server's tool settings, so under approvals `ask` a write asks the owner unless the owner allowed it there (PUT /settings/tools), and a read runs unasked only where the owner turned on Allow reads for its server; approvals `never` lifts those asks. Where no one can answer an ask (accounts off, as on an API-only server), an ask is refused at once, so there each granted tool is allowed in the agent's own `tool_settings` instead: the grant is the owner's one answer. One the owner denies on this server stays denied, with a warning; a deny set on this server, before or after the apply, still refuses the tool there, as a server deny is absolute (edit the agent's `definition.tools` to take a grant back). Absent, none: the agent gets no tool of the package's MCP servers." },
     agent_id: { type: "string", description: "An agent this package made here (GET /agents `template.id` is the package's id): the apply writes a new revision of it in place of making another, answered 200 with the same id. Its runs and its learning (corrections and workflows) stay. The parameters and grants are checked as a fresh apply checks them. Its triggers are reconciled by name: one of a name it has is changed in place (its id, a feed trigger's seen items, a webhook trigger's secret and whether it is on are kept; a `catchup_window_s` or `max_active_runs` the package leaves out goes back to its default, as a fresh apply makes it; a source the package leaves as it was is not rewritten, so a schedule keeps its next time, and an `every_s` one with no `start_at` the grid its first apply set), a new name is made, and one this package's apply made or kept that the package no longer lists is removed (a feed trigger whose feeds are left empty is not listed). Which triggers are the package's is kept on each trigger, never in an API body: one the owner made, one moved to the agent from another (or away and back), and one made before this was kept are never removed. A Composio trigger it removes (the package dropped it, or makes it again) goes at Composio first: one whose instance Composio does not delete is kept here as it was (on or off, the package's, its config sealed), and the next apply removes it; a dropped one is said in `warnings` under `triggers`, naming it and what is left at Composio. Such an unmarked trigger with a package trigger's name is adopted only when it can be changed in place (the same kind, and for a Composio trigger the same server, event and config), and is the package's from then on; one that would have to be made again, or one another package made, is 409 name_taken under `triggers.<i>.name` before anything is written: rename or delete it, then apply again. A trigger moved to another agent while the update runs is neither changed nor removed; its name is made anew. A Composio trigger it keeps keeps its sealed config when the package sends the same values; one whose server, event or config the package changes (another key too) is made again, as one whose source kind changed is: the old trigger and its Composio instance are removed first, and the new one is off where the owner turned the old one off. When Composio does not delete the old instance, the new one is not made, and the apply is 424 upstream_failed with the new revision standing and the old trigger kept as it was (remove the instance at Composio, or wait, and apply again: the old trigger's off carries to the new one). What the package owns and its new version leaves out (an input or answer schema, a checkout, a default cap, learning) is gone from the agent; what the host set (its harness, computer, sdk and native references) is kept. Updates of one agent run one after the other on a server, and each writes only onto the revision it read: one whose read went stale meanwhile (an edit, or an update elsewhere) is 412 precondition_failed, with nothing changed. An agent made otherwise, or from another package, is 422 under `agent_id`, saying which; an unknown id is 404; an archived agent is 409 agent_archived.", "x-agentrun-serve": "template-update/1" },
-    overrides: { type: "object", additionalProperties: false, properties: { model: { type: "string", pattern: MODEL_REF.source, description: "The agent's model in place of the one the package's tier and preference pick, \"provider/model-id\". Not with `choice` (422)." }, choice: { type: "string", description: "One of the package's model choices (GET /templates `model.choices[].id`): the agent runs on its model and harness. An id the package does not offer is 422; `choice` with `model` is 422, as they say different things. The choice's `secrets` missing is 409 `agent_not_runnable`, as the package's are; a model this server can't run on that harness (not in its catalog, no key for it, or behind a gateway that never said it serves it) is 409 naming the model, never a fallback.", "x-agentrun-serve": "template-model-choices/1" }, approvals: { enum: ["ask", "never"], description: "The agent's approvals (its definition's): never runs it unattended (each tool that would ask allowed, a deny still refusing), ask makes it ask. Absent: the package's `approvals_default` (`ask` only when it names none).", "x-agentrun-serve": "unattended/1" } } },
+    overrides: { type: "object", additionalProperties: false, properties: { model: { type: "string", pattern: MODEL_REF.source, description: "The agent's model in place of the one the package's tier and preference pick, \"provider/model-id\". Not with `choice` (422)." }, choice: { type: "string", description: "One of the package's model choices (GET /templates `model.choices[].id`): the agent runs on its model and harness. An id the package does not offer is 422; `choice` with `model` is 422, as they say different things. The choice's `secrets` missing is 409 `agent_not_runnable`, as the package's are; a model this server can't run on that harness (not in its catalog, no key for it, or behind a gateway whose GET /v1/models does not list it as that harness sends it) is 409 naming the model, never a fallback.", "x-agentrun-serve": "template-model-choices/1" }, approvals: { enum: ["ask", "never"], description: "The agent's approvals (its definition's): never runs it unattended (each tool that would ask allowed, a deny still refusing), ask makes it ask. Absent: the package's `approvals_default` (`ask` only when it names none).", "x-agentrun-serve": "unattended/1" } } },
     revision: { type: "string", description: "With `agent_id`: the agent's revision as you read it (GET /agents/{agent_id} `revision`, or a plan's `current_revision_id`). The apply, or its plan, writes only while it is the agent's current one: another is 412 precondition_failed, nothing changed. Without `agent_id` it is 422.", "x-agentrun-serve": "template-plan/1" },
     sha: { type: "string", pattern: "^(?:[0-9a-f]{40}|[0-9a-f]{64})$", description: "The package's sha as you read it (GET /templates `sha`, or an import's answer): the apply, or its plan, is 412 precondition_failed when the package stored under this id is another (an upload of the same name replaced it), nothing changed.", "x-agentrun-serve": "template-plan/1" },
   },
 };
 /** POST /templates/{template}/apply with dry_run's answer: what the apply would do, nothing written. */
 const TEMPLATE_PLAN = closed({
-  plan: closed({
+  plan: closedWith({
     action: { enum: ["create", "revise"], description: "`create`: the apply makes a new agent; `revise`: it writes a new revision of the agent `agent_id` names." },
     agent_id: { ...NULLABLE_STRING, description: "The agent a revise writes onto; null for a create." },
     current_revision_id: { ...NULLABLE_STRING, description: "That agent's current revision as the plan read it; null for a create." },
@@ -1812,6 +1923,24 @@ const TEMPLATE_PLAN = closed({
       }),
     },
     computer: { anyOf: [closed({ kind: { type: "string" }, provider: NULLABLE_STRING }), { type: "null" }], description: "The computer the apply picks from the package's list; null when the package names none." },
+  }, {
+    mcp_tools: {
+      type: "array",
+      items: closed({
+        tool: { type: "string", description: "Its name in the package, `mcp:<toolkit>/<tool>`: what `grants` names." },
+        toolkit: { type: "string" },
+        required: { type: "boolean", description: "Its need's: true, the package can't do its job without that toolkit." },
+        granted: { type: "boolean", description: "True: the apply grants it, named in `grants` and of a need a saved server here serves. False: the agent is made without it, and its runs can't call it." },
+      }),
+      description: "Every MCP tool the package lists, in its order, granted or not. Only the tools `grants` names are the agent's.",
+      "x-agentrun-serve": "template-plan/2",
+    },
+    warnings: {
+      type: "array",
+      items: ref("schemas/InputIssue"),
+      description: "The apply's warning about its grants, the same the apply answers: `grants` (reason `not_granted`) when it leaves a tool of a required need ungranted, or grants none of the package's MCP tools a saved server here serves, each named. Empty when there is none.",
+      "x-agentrun-serve": "template-plan/2",
+    },
   }),
 });
 const TEMPLATE_APPLIED = closedWith({
@@ -1870,6 +1999,7 @@ const RUN_LEARNING = {
       workflows: { type: "array", items: MERGED_WORKFLOW, description: "The workflow draft its merge wrote, `pending` while it waits for the owner's OK; empty when none." },
       corrections: { ...COUNT, description: "How many lines of its owner's words its merge added to corrections.md: 1 when a correction was kept, else 0." },
       dropped_lines: { ...COUNT, description: `How many of corrections.md's oldest lines the kept correction pushed out to keep the file within its ${CORRECTIONS_CAP}-byte cap (the newest correction wins); 0 when none. \`detail\` says it too.` },
+      correction_applies: { enum: [...CORRECTION_APPLIES, null], description: "When the correction its merge kept reaches the answers of a run of the same job: `now`, from the next run (the agent answers the job and reads it under # Learned: no learned workflow answers it first, or only an older revision does in place of the workflow's newest, which does not take the input, so no revise comes); `after_revise`, the agent answers the job until the next run whose cap covers the revise asks the job's learned workflow to follow the correction (one that served, or one held at its check whose revise is not asked yet), and the revision serves once its replay check passes; `waits`, that workflow is not revised for it on its own (its hold's one revise was asked, or a revision of it is still in its check). null when the merge kept no correction, and on a connected agent's run (its workflows are offered at its start, which no correction holds). `detail` says it too." },
       problems: { type: "array", items: PROBLEM, description: "The checker's, when the reason is `checker`; on a merge, what the checks refused of a part that was not kept (an owner's correction whose line alone is past the cap, say) while the rest merged." },
       compiled: { oneOf: [closed({
         workflow: { type: "string", description: "The learned workflow the compile turn wrote: the agent's whole job, or a revision of the one it has." },
@@ -2186,7 +2316,7 @@ const LEARNING_EXTENSIONS: Record<string, Record<string, Json>> = {
       parameters: [AGENT_ID],
       responses: { "200": json(closed({
         agent: { type: "string" },
-        completed_runs: { ...COUNT, description: "The agent's completed runs of its own (never one a learned workflow answered alone, a replay, an imported or an archived run) toward its first compile, at most its definition's `learning.compile_after`." },
+        completed_runs: { ...COUNT, description: "The agent's completed runs of its own (never one a learned workflow answered alone, a replay, an imported or an archived run) toward its first compile, at most its definition's `learning.compile_after`: those started by the caller reading it (its server token, console key or `AgentRun-Caller` person), as a run compiles on its own caller's runs alone." },
         compiles: { type: "array", items: closed({
           run_id: { type: "string", description: "The run whose end compiled it." },
           round: { type: "integer", minimum: 1, description: "The run's round that compiled it: 1 its first end, more for an end after a follow-up opened it again." },
@@ -2453,7 +2583,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     delete: {
       operationId: "deleteAgent", tags: ["agents"], summary: "Delete an agent another system owns, or purge an archived agent made here",
       description:
-        "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\n" +
+        "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept, its `GET /runs/{run_id}/usage` answered as it read at the purge). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\n" +
         "An agent made by an inline run (`POST /runs` with `external`) is deleted whole, archived or not: its runs and everything kept of them (journals, launch records, messages, files), its triggers, its learning, its saved sign-ins, its own computer and disk, its revisions and the agent. A run whose launch named an Archil disk (`archil_disk`, the caller's) has its own folder there deleted; the disk and everything else on it are kept, and a disk Archil says is gone has nothing left to delete. Shared things (MCP servers, keys, computers) are kept. In order: the agent refuses new runs (a mark in the store that outlives a restart: a run, an inline run, a trigger's firing, an SDK run or a message that would open one of its runs again is `409 agent_not_runnable`, as is a new trigger of it, off too, a trigger moved to it or turned on, and a write to its home or learning), and its runs still going are cancelled and waited for; then its learning (its saves, its promotions, grades and audits); then the rest. `204` when it is gone; a second `DELETE` is `404`. `409 runs_in_flight` (a run did not end in time, or only its application ends it) and `409 learning_busy` (learning work in flight; each names what in `details.runs`) leave the agent refusing runs, as does `503 unavailable` while something it owns elsewhere is not deleted there yet: a trigger's registration upstream (Composio), a saved sign-in at its vendor, its own computer at its provider, its Archil disk (Archil failing or not reached, a run of another agent on it, or Archil off on this server), or a run's folder on a disk its launch named (Archil failing, a computer still holding the folder, or Archil off), or a trigger that reached the agent after its triggers were removed. Each is deleted there before the record here that names it, so none is left behind: send the `DELETE` again, which also finishes a delete that stopped part way.",
       parameters: [AGENT_ID],
       responses: { "204": { description: "Deleted, or purged." }, ...errors(401, 403, 404, 409, 429, 500, 503) },
@@ -2508,6 +2638,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       responses: { "200": json({ type: "object" }, "The OpenAPI document: the contract, with this server's marks."), ...errors(429, 500) },
     },
   },
+  "/live": {
+    get: {
+      operationId: "getLive", tags: ["capabilities"], summary: "Whether this server's process is up and its event loop turns", security: [{}],
+      description: "Readable without a credential: the liveness check. Answered from memory alone, reading no store, file or network, so a server whose store connections are all in use, or whose store does not answer, still answers 200. 503 with `checks.event_loop` `stalled` while the event loop was held for `AGENTRUN_LIVE_STALL_MS` (2000 by default) or more within the last 5 s. 200 while the server is still starting. Point a platform's liveness check here and its readiness check at GET /health.",
+      responses: {
+        "200": json(LIVE, "Up: the event loop turns."),
+        "503": json(LIVE, "The event loop was held past its bound within the last 5 s."),
+        ...errors(429, 500),
+      },
+      "x-agentrun-serve": "live/1",
+    },
+  },
   "/health": {
     get: {
       operationId: "getHealth", tags: ["capabilities"], summary: "Whether this server can serve", security: [{}],
@@ -2540,11 +2682,11 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "createInlineRun", tags: ["runs"], summary: "Start a run of an agent another system owns, given inline",
       description: "Starts a run as POST /agents/{agent_id}/runs does, with that route's run fields, checks and answer, of an agent given inline: `definition` (with `skills` and `note`) as POST /agents takes one and checked as it checks one, in its words, and `external`, the agent's reference in the system that owns it. The agent here is one per `external` source, kind and id, made by its first run; its revision is one per `external.version`, made by that version's first run and made current then, which also brings the agent's name and description up to it. A later run of a version reuses its revision and changes nothing. A version's definition never changes here: another definition under a version already run is `409 external_body_conflict`, nothing written, and the source publishes a new version. Two first runs at once make one agent and one revision. The agent is read-only here (its edits, current revision and archive are `403 forbidden`); it is read, run, learns and is triggered as any agent. `revision` is not taken: the run runs its version's. The run reads, on every read route, as a run of an agent made with POST /agents.",
-      parameters: [ref("parameters/IdempotencyKey")],
+      parameters: [ref("parameters/IdempotencyKey"), REPLAY_ONLY_PARAMETER],
       requestBody: { required: true, content: { "application/json": { schema: ref("schemas/RunCreateInline") } } },
       responses: {
-        "202": { description: "The run, accepted, as POST /agents/{agent_id}/runs answers it. Follow it on its timeline.", headers: { Location: ref("headers/Location"), "Idempotent-Replayed": ref("headers/IdempotentReplayed") }, content: { "application/json": { schema: ref("schemas/Run") } } },
-        ...errors(400, 401, 409, 422, 429, 500, 503),
+        "202": { description: "The run, accepted, as POST /agents/{agent_id}/runs answers it. Follow it on its timeline. With `AgentRun-Replay-Only: true`, the run the key holds.", headers: { Location: ref("headers/Location"), "Idempotent-Replayed": ref("headers/IdempotentReplayed") }, content: { "application/json": { schema: ref("schemas/Run") } } },
+        ...errors(400, 401, 404, 409, 422, 429, 500, 503),
       },
       "x-agentrun-serve": "inlineagent/1",
     },
@@ -2632,6 +2774,14 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "stats/1",
     },
   },
+  "/caller": {
+    get: {
+      operationId: "getCaller", tags: ["capabilities"], summary: "Who opened this request: its kind, its key and its workspace",
+      description: "Read from the credential this request carries, on every request: nothing of it is kept between requests, and no part of a secret is answered (no prefix, suffix or hash of a key or token). `kind` names the credential; a backend answers only the kinds it makes (this server: `session`, `workspace_key`, `server_token`). `key` is a key's or token's id and name as its owner configured them, else null; `workspace` is the workspace the request acts in once the backend has taken it, else null. A request with no credential, or one the backend does not take, is 401, never a caller of null; a workspace header the backend refuses on any route is refused here the same way. `capabilities.features.caller` says a backend serves this route.",
+      responses: { "200": json(CALLER, "Who opened this request."), ...errors(400, 401, 403, 429, 500) },
+      "x-agentrun-serve": "caller/1",
+    },
+  },
   "/capacity": {
     get: {
       operationId: "getCapacity", tags: ["capabilities"], summary: "The runs waiting and held, the live runners and the recent hand-backs",
@@ -2673,9 +2823,9 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/runs/{run_id}/usage": {
     get: {
       operationId: "getRunUsage", tags: ["runs"], summary: "What a run cost, by model, by who charged for its tools, and by browser provider",
-      description: "One run's cost, line by line: its model requests by model (and the provider they went to, where this server sent them itself), its paid tool calls by who charged for them, and its browser time by provider. Each line has its quantity as measured, its dollars as the run's booking holds them, and how those were reached (`basis`). This server prices nothing here: the lines are the charges `cost.usd` already joins, so they add up to the run's `cost.usd` (`total`), and a charge no one knows is null, never $0. It reads the same for every kind of run that books its cost: an agentic run on any harness that sends its model requests through this server, and a workflow run with its decisions. Learning's spend for the run is not here: its end-of-run learning turn is this server's work for the agent, which `cost.usd` leaves out too; it is on the run read's `learning_usd`. While the run works, and for a run the server cannot split, `lines` is null and `reason` says why. A name on a line (a model, a provider, a charger) is cut of this server's secrets and the sign-ins the run was handed, as the run's trace is; 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its trace answers.",
+      description: "One run's cost, line by line: its model requests by model (and the provider they went to, where this server sent them itself), its paid tool calls by who charged for them, and its browser time by provider. Each line has its quantity as measured, its dollars as the run's booking holds them, and how those were reached (`basis`). This server prices nothing here: the lines are the charges `cost.usd` already joins, so they add up to the run's `cost.usd` (`total`), and a charge no one knows is null, never $0. It reads the same for every kind of run that books its cost: an agentic run on any harness that sends its model requests through this server, and a workflow run with its decisions. Learning's spend for the run is not here: its end-of-run learning turn is this server's work for the agent, which `cost.usd` leaves out too; it is on the run read's `learning_usd`. While the run works, and for a run the server cannot split, `lines` is null and `reason` says why. A name on a line (a model, a provider, a charger) is cut of this server's secrets and the sign-ins the run was handed, as the run's trace is; 403 `forbidden` while this server can't read the browser sign-in the run was handed, as its trace answers. A purged run's usage outlives its content (`runusage/8`): its purge keeps this answer as it read then (figures, codes, the names on its lines, times and a vendor's ids, never a prompt, an input, a call's arguments or results, or a file's name) on the run's tombstone for as long as the tombstone is kept, and this route answers it with `purged: true` and `purged_at`, while every other route of the run answers `410 purged`. `410 purged` here only for a run purged with nothing kept: one purged before this server kept it, or one withheld (`403` above) when it was purged.",
       parameters: [ref("parameters/RunId")],
-      responses: { "200": json(RUN_USAGE, "The run's usage lines, or why it has none."), ...errors(401, 403, 404, 429, 500) },
+      responses: { "200": json(RUN_USAGE, "The run's usage lines, or why it has none; a purged run's as its purge kept them."), ...errors(401, 403, 404, 429, 500) },
       "x-agentrun-serve": "runusage/1",
     },
   },
@@ -2814,23 +2964,26 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     delete: {
       operationId: "deleteRun", tags: ["runs"], summary: "Purge a run's content and keep its cost",
       description:
-        "Purges a run that is not live: what it was given and what it did go, what it cost stays. Gone: its launch record (its input and prompt), its journal and timeline, its messages and commands, its outputs and files, the answers kept under its idempotency keys, its folders (on this machine, and its own folder on an Archil disk, its agent's or one its launch named; the disk and everything else on it are kept), its settings, the grades its agent keeps of it, and its kept learning's content (its learning's end, merged or dropped, stays, as `/stats` counts it). Its row stays as its tombstone: every route of it answers `410 purged` with `details` {run_id, agent_id, state, started_at, ended_at, cost_usd, cost_upper_bound, tools_usd, purged_at}, and no run list shows it. `/usage`, `/stats` and the spend a cap reads sum it as before: no total moves. The runs made from it are purged with it, each the same way: its audit's shadow run, the replay runs of its input and a learning run its kept learning names. Once it is purged, no replay or shadow run of it is started. Its agent, the agent's other runs and what its agent learned are kept: a promotion record keeps its decision, numbers and run ids (the run's among them), and what it copied from the run (a disagreement's input and answers, the grader's words, and the words a hold's reason quoted from them) is blanked. A run's purge deletes its learning rows in the same transaction: each note and workflow version it wrote (each workflow then reads as the version before it, the newest no purged run wrote, or none when it wrote it new), its grades and audits, and the promotion and audit records of each revision only it wrote; its saves stay as facts with no words, and its learning diff goes (a purged run's routes answer `410 purged`). `204` when it is purged; a second `DELETE` is `204` too; a run this server never had is `404`. Live (queued, working, waiting on a person or an approval, or held by a runner): `409 run_not_final` (`details.runs`, the run or each run made from it that is live, or a replay or shadow run of it a check or an audit started while the `DELETE` ran, which the next `DELETE` purges first), nothing purged; cancel it first (`POST /runs/{run_id}/cancel`). A run that ended and takes a follow-up (`idle`), or that a person stopped, is not live; one that reads so before its runner has written it ended is waited for (up to 30 seconds), then purged. `503 unavailable` while its folder on an Archil disk is not deleted there yet (Archil failing or off, a computer still holding the folder): the run is not purged, and the `DELETE` sent again finishes it, as it finishes a purge that stopped part way. Takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.",
+        "Purges a run that is not live: what it was given and what it did go, what it cost stays. Gone: its launch record (its input and prompt), its journal and timeline, its messages and commands, its outputs and files, the answers kept under its idempotency keys, its folders (on this machine, and its own folder on an Archil disk, its agent's or one its launch named; the disk and everything else on it are kept), its settings, the grades its agent keeps of it, and its kept learning's content (its learning's end, merged or dropped, stays, as `/stats` counts it). Its row stays as its tombstone: every route of it answers `410 purged` with `details` {run_id, agent_id, state, started_at, ended_at, cost_usd, cost_upper_bound, tools_usd, purged_at}, but `GET /runs/{run_id}/usage`, which answers the run's usage as it read at the purge, with `purged: true` (`runusage/8`); no run list shows it. `/usage`, `/stats` and the spend a cap reads sum it as before: no total moves. The runs made from it are purged with it, each the same way: its audit's shadow run, the replay runs of its input and a learning run its kept learning names. Once it is purged, no replay or shadow run of it is started. Its agent, the agent's other runs and what its agent learned are kept: a promotion record keeps its decision, numbers and run ids (the run's among them), and what it copied from the run (a disagreement's input and answers, the grader's words, and the words a hold's reason quoted from them) is blanked. A run's purge deletes its learning rows in the same transaction: each note and workflow version it wrote (each workflow then reads as the version before it, the newest no purged run wrote, or none when it wrote it new), its grades and audits, and the promotion and audit records of each revision only it wrote; its saves stay as facts with no words, and its learning diff goes (a purged run's routes answer `410 purged`). `204` when it is purged; a second `DELETE` is `204` too; a run this server never had is `404`. Live (queued, working, waiting on a person or an approval, or held by a runner): `409 run_not_final` (`details.runs`, the run or each run made from it that is live, or a replay or shadow run of it a check or an audit started while the `DELETE` ran, which the next `DELETE` purges first), nothing purged; cancel it first (`POST /runs/{run_id}/cancel`). A run that ended and takes a follow-up (`idle`), or that a person stopped, is not live; one that reads so before its runner has written it ended is waited for (up to 30 seconds), then purged. `503 unavailable` while its folder on an Archil disk is not deleted there yet (Archil failing or off, a computer still holding the folder): the run is not purged, and the `DELETE` sent again finishes it, as it finishes a purge that stopped part way. Takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.",
       parameters: [ref("parameters/RunId")],
       responses: { "204": { description: "Purged, now or before. A run's purge removes its diff files and its feedback lines from the folder's current files and puts each learned workflow whose workflow.json it changed last back to the version before it, the newest no purged run wrote (off main when it wrote it new), and the folder's history no longer serves its merge; the bytes stay in the folder's .git until a learning reset (DELETE /v2/agents/{id}/learning) or the agent's purge, which delete the folder whole." }, ...errors(401, 403, 404, 409, 429, 500, 503) },
       "x-agentrun-serve": "purge/1",
     },
     patch: {
       operationId: "raiseRunCap", tags: ["runs"], summary: "Raise a run's spend cap",
-      description: "Raises `max_cost_usd` of a run that named one, agentic or workflow; only a raise: the new cap is above the run's current cap, its last raise included (422 otherwise, and for a run with no cap); the same raise sent again (a retry) changes nothing and answers as the first did. The run's serve.json keeps it before anything else, so its next process and a server started again run under it. A run paused at its cap (`pending.kind` budget) goes on: the answer comes at once (`resumed` true, its `message_id`), and once its process has been let go the server sends it one follow-up turn under that id, \"The cap was raised to $X; continue the task.\", which runs under the new cap; it is sent once, by a server started again if this one stopped before it went. A second raise before it goes answers the same `message_id`; one that cannot be sent is tried again, then the run ends failed, saying why. Caps within 1e-9 are the same cap. A run working holds the new cap from its next step; a step already under way keeps the cap it was admitted at (`note` says so). A workflow run takes no follow-up: paused at its cap, the step that waits there is judged again under the new cap in its process, or, once the pause let its process go (10 minutes on), the run is opened again under it and resumes from its journal, sending no completed node again (`resumed` true, no `message_id`); a working one's process holds the new cap from its next check. 409 not_continuable for an ended run, and for a run a person stopped (send it a message to go on, then raise its cap).",
+      description: "Raises `max_cost_usd` of a run that named one, agentic or workflow; only a raise: the new cap is above the run's current cap, its last raise included (422 otherwise, and for a run with no cap); the same raise sent again (a retry) changes nothing and answers as the first did. The run's serve.json keeps it before anything else, so its next process and a server started again run under it. A run paused at its cap (`pending.kind` budget) goes on: the answer comes at once (`resumed` true, its `message_id`), and once its process has been let go the server sends it one follow-up turn under that id, \"The cap was raised to $X; continue the task.\", which runs under the new cap; it is sent once, by a server started again if this one stopped before it went. A second raise before it goes answers the same `message_id`; one that cannot be sent is tried again, then the run ends failed, saying why. Caps within 1e-9 are the same cap. A run working holds the new cap from its next step; a step already under way keeps the cap it was admitted at (`note` says so). A workflow run takes no follow-up: paused at its cap, the step that waits there is judged again under the new cap in its process, or, once the pause let its process go (10 minutes on), the run is opened again under it and resumes from its journal, sending no completed node again (`resumed` true, no `message_id`); a working one's process holds the new cap from its next check. 409 not_continuable for an ended run, and for a run a person stopped (send it a message to go on, then raise its cap). A run started with budgets (`limits`) is raised by them: send `limits`, and the cap rises to their new sum. Each raise of budgets builds on the newest one sent, taken by the run yet or not, so two sent close together keep both; 412 precondition_failed when other raises kept landing while it was written (read the run and send it again).",
       parameters: [ref("parameters/RunId")],
-      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["max_cost_usd"], properties: { max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The new cap, above the run's current cap." } } } } } },
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, properties: {
+        max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`)." },
+        limits: { type: "object", additionalProperties: false, properties: { ...RUN_LIMITS_FIGURES, allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "The allowances to raise or add, each provider at most once: one the run has is raised to this figure, a new one is added, and one left out keeps its own." } }, description: "A run started with budgets (`limits`) raises them: every figure given is at least the run's own (422 `invalid` at it otherwise), a figure left out keeps its own, and the run's cap is raised to their new sum, as a raise of `max_cost_usd` is; a raise that raises none is 422 `invalid` at `limits`. A run started without budgets gains none (422 `not_allowed`).", "x-agentrun-serve": "budgets/1" },
+      } } } } },
       responses: {
         "200": json({ type: "object", additionalProperties: false, required: ["run_id", "max_cost_usd", "resumed", "status", "state"], properties: {
-          run_id: { type: "string" }, max_cost_usd: { type: "number" }, resumed: { type: "boolean", description: "A run paused at its cap goes on: its follow-up turn is sent once its process has been let go." },
+          run_id: { type: "string" }, max_cost_usd: { type: "number" }, limits: { ...RUN_LIMITS, description: "On a raise of budgets: the run's budgets as raised, `max_cost_usd` their sum." }, resumed: { type: "boolean", description: "A run paused at its cap goes on: its follow-up turn is sent once its process has been let go." },
           message_id: { type: "string", description: "That follow-up's id, when `resumed`." }, note: { type: "string", description: "Said when the run is working: the raised cap holds from its next step, and a step already under way keeps the cap it was admitted at." },
           status: ref("schemas/RunStatus"), state: ref("schemas/RunState"),
         } }, "The run, its cap raised."),
-        ...errors(401, 404, 409, 422, 429, 500),
+        ...errors(401, 404, 409, 412, 422, 429, 500),
       },
       "x-agentrun-serve": "cappause/1",
     },
@@ -3972,9 +4125,13 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     delete: {
       operationId: "deleteTemplate", tags: ["local"], summary: "Remove an imported template package",
-      description: "The package is no longer listed or applied here. Agents applied from it stay as they are. A bundled package is 403 forbidden: it ships with this server. An uploaded package also goes with the last agent applied from it (`DELETE /agents/{agent_id}`).",
-      parameters: [{ name: "template", in: "path", required: true, schema: { type: "string" }, description: "The package's id (GET /templates `id`), URL-encoded: `github%3Aacme%2Fagents%2Fkyb`." }],
-      responses: { "204": { description: "Removed." }, ...errors(401, 403, 404, 429, 500) },
+      description: "The package is no longer listed or applied here. Agents applied from it stay as they are. A bundled package is 403 forbidden: it ships with this server. An uploaded package also goes with the last agent applied from it (`DELETE /agents/{agent_id}`). With `sha`, only the package of that sha256 is removed: another stored under the id since (a later upload or import of the same name) is 412 precondition_failed and stays.",
+      parameters: [
+        { name: "template", in: "path", required: true, schema: { type: "string" }, description: "The package's id (GET /templates `id`), URL-encoded: `github%3Aacme%2Fagents%2Fkyb`." },
+        { name: "sha", in: "query", required: false, schema: { type: "string" }, description: "The sha256 of the package to remove (its import's `template.sha`): any other under the id is 412 and kept." },
+      ],
+      responses: { "204": { description: "Removed." }, ...errors(401, 403, 404, 412, 429, 500) },
+      "x-agentrun-options-second": "It shipped as (template, options) before it took `sha`: a call written that way still passes its options.",
       ...TEMPLATE_MARK,
     },
   },
@@ -4049,7 +4206,7 @@ const CONSOLE_URL = (what: string): Json => ({ type: "string", format: "uri", de
 /** The RUN_FIELDS every run's view and summary hold (runs.ts): required, beside the contract's. */
 export const RUN_FIELDS_SENT = ["revision", "kind", "archived_at"];
 /** The capabilities every answer carries beside the contract's required ones (server.ts capabilitiesWith). */
-export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses"];
+export const CAPABILITIES_SENT = ["learning_model", "models", "places", "tools", "learning", "switches", "harnesses", "budgets"];
 /** This server's own agent fields every agent answer carries (agents-store.ts agentView): required, beside the contract's. */
 export const AGENT_FIELDS_SENT = ["kind", "revision", "revisions", "archived_at"];
 /** The field every saved sign-in is sent with beside the contract's, required: `secret`, its one secret's metadata
@@ -4197,8 +4354,8 @@ const RUN_PLACE: Json = {
 };
 /** inlineagent/1: an agent's reference in the system that owns it, as POST /runs names it. */
 const EXTERNAL_REF = closed({
-  source: { type: "string", pattern: EXTERNAL_NAME.source, description: "The system that owns the agent, such as `grep`. No colon." },
-  kind: { type: "string", pattern: EXTERNAL_NAME.source, description: "What the agent is there, such as `expert`. No colon." },
+  source: { type: "string", pattern: EXTERNAL_NAME.source, description: "The system that owns the agent, such as `acme`. No colon." },
+  kind: { type: "string", pattern: EXTERNAL_NAME.source, description: "What the agent is there, such as `agent` or `playbook`. No colon." },
   id: { type: "string", minLength: 1, maxLength: 255, description: "The agent's id there." },
   version: { oneOf: [{ type: "string", minLength: 1, maxLength: 128 }, { type: "integer", minimum: 0 }], description: "The version there of the definition sent: one revision here per version, kept as text (7 and \"7\" are one version). A version's definition never changes: another under a version already run is 409 external_body_conflict." },
 }, "The agent's reference in the system that owns it: one agent here per source, kind and id; one revision per version.") as Json & { properties: Record<string, Json> };
@@ -4256,7 +4413,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     observed_at: { type: "string", format: "date-time", description: "When this scoped read began. Each run is a consistent snapshot; pages are not one frozen snapshot. Re-read from the first page to discover newer admissions.", "x-agentrun-serve": "factory/1" },
   },
   Limits: {
-    free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
+    free_model_requests: { type: "integer", minimum: 1, description: "The most requests on free models a run makes: a free model's catalog price is all zeros, so a dollar cap cannot stop it. AGENTRUN_FREE_MODEL_REQUESTS, else 60. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 60-request limit for free models.\" (the number is this one). Every free model's request counts, the run's own, its subagents', its side calls and any cut by a crash, capped or not; a paid request, a paid tool call and a workflow decision never do. ChatGPT-plan requests don't count.", "x-agentrun-serve": "freerequests/1" },
   },
   MessageCreate: {
     // messagesaid/1: the person's own words beside a host's text, for learning.
@@ -4269,6 +4426,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   Cost: {
     ...SO_FAR,
+    ...CREDIT_FIELDS,
+    limits: { ...RUN_LIMITS, description: "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false)." },
     // costunknown/1: why an ended run's cost is unknown when no charge it counts says so.
     unknown: { type: "string", enum: ["booking_unread"], description: "Set only on a run that has ended, beside a null `usd` that neither `unpriced` nor `upper_bound` explains: why its cost is unknown. `booking_unread`: its end could not read the run's booking within its bound and stored the cost unknown, and this read found no booked request to read it from. A reader that bills holds the run, as on any null. Absent whenever the booking reads: an end that stored its cost unknown while the booking is priced reads the booking's figure (and `unpriced` with `so_far_usd` beside a null for a charge of no known cost).", "x-agentrun-serve": "costunknown/1" },
     // costbasis/1: a run's tokens beside its cost.
@@ -4286,7 +4445,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "costbasis/1",
     },
     learning_usd: { type: ["number", "null"], minimum: 0, description: "On the run read (GET /v2/runs/{run_id}) alone, where `usd` is the run's own spend, the job's: what learning spent for it, on the agent's own model route. Its audit shadow's cost (the agent on its input with learning off), what the replays of a check it started on its own model key cost (`check_usd`), and its share of its workflow revision's learning spend: the compile turn that drafted that revision and its check's replay runs, spread over the first `compile_after` runs the revision serves (GET /agents/{agent_id}/learning/cost `bill.revisions`). A compile turn is never in the `usd` or `learning_usd` of the run whose session asked it: it is its revision's (a recompile's, its recompiled revision's), or, when it kept no draft (every draft failed its checks, or the cap stopped it), on no run (`bill.unattributed_usd`). 0 for a replay or shadow run, whose spend is on the runs it serves. As booked (float noise rounded off at 1e-12, as `usd` is); null while the run, its shadow or an own-key check's replay is at work, or a part is unknown: never $0 for unknown.", "x-agentrun-serve": "allin/1" },
-    tools_usd: { type: ["number", "null"], minimum: 0, description: "On the run read (GET /v2/runs/{run_id}) alone: the part of `usd` that went to the run's paid tool calls (a monid endpoint's charge, an MCP tool's saved price, Parallel's behind `web_search` and `web_fetch`, the browser's session time but none a create race left running that the run never held, which is absorbed: `billable_usd`, and a workflow decision Parallel answered on its own API on this server's PARALLEL_API_KEY, at Parallel's list price), as the run's ledger booked them, joined and rounded as `usd` is, so `usd` less this is its model requests and its other decisions (Jev's, an OpenRouter model's, Parallel's model reached through OpenRouter). Inside `usd`, never added to it. A paid call in the run's end-of-run turn is learning's, in `learning_usd` and never here; one in a follow-up turn (a run a follow-up opened again, since `toolsusd/3`) is the job's, here and in `usd`. 0 when the run made no paid call. An MCP tool with no price is in neither (`not_metered` on its trace span). Null while a paid call's charge is unknown (one charged an unknown amount, cut, or still running), or counted at its hold; while the run is at work (until it ended, stopped or failed); and for an imported, native or SDK run, whose `usd` is its import's or its harness's own figure and whose tool calls the server never books: never $0 for unknown.", "x-agentrun-serve": "toolsusd/4" },
+    tools_usd: { type: ["number", "null"], minimum: 0, description: "On the run read (GET /v2/runs/{run_id}) alone: the part of `usd` that went to the run's paid tool calls (a monid endpoint's charge, an MCP tool's saved price, Parallel's behind `web_search` and `web_fetch`, the browser's session time but none a create race left running that the run never held, which is absorbed: `billable_usd`, and a workflow decision Parallel answered on its own API on this server's PARALLEL_API_KEY, at Parallel's list price), as the run's ledger booked them, joined and rounded as `usd` is, so `usd` less this is its model requests and its other decisions (Jev's, an OpenRouter model's, Parallel's model reached through OpenRouter), and its fal jobs, which went through the model gateway on the run's own model key (`model_key`) and are billed on that key (their usage line's `on_model_key`). Inside `usd`, never added to it. A paid call in the run's end-of-run turn is learning's, in `learning_usd` and never here; one in a follow-up turn (a run a follow-up opened again, since `toolsusd/3`) is the job's, here and in `usd`. 0 when the run made no paid call. An MCP tool with no price is in neither (`not_metered` on its trace span). Null while a paid call's charge is unknown (one charged an unknown amount, cut, or still running), or counted at its hold; while the run is at work (until it ended, stopped or failed); and for an imported, native or SDK run, whose `usd` is its import's or its harness's own figure and whose tool calls the server never books: never $0 for unknown.", "x-agentrun-serve": "toolsusd/5" },
     billable_usd: { type: ["number", "null"], minimum: 0, description: "On the run read (GET /v2/runs/{run_id}) alone: `usd` less what its absorbed usage lines cost (`absorbed` on GET /v2/runs/{run_id}/usage: the time of a browser a create race left running that the run never held, the infrastructure's own), the figure a caller bills the run's owner by. `usd`, `total` and `all_in_usd` keep the absorbed time, so the run's cost record is whole; this alone leaves it out. With no absorbed line it is exactly `usd` (an imported, native or SDK run has none), so a run whose `usd` is known never has this null for want of a race. While the run is at work it is `usd` less the absorbed time booked so far. While `usd` is only a bound (`upper_bound`), this is that bound less the absorbed time, a bound too. Null only when `usd` is null or an absorbed line's cost is unknown: never `usd` for unknown.", "x-agentrun-serve": "billable/1" },
     all_in_usd: { type: ["number", "null"], minimum: 0, description: "On the run read alone: `usd` and `learning_usd` together, what the run cost its owner all in. 0 for a replay or shadow run. Over every run of an agent, these and the cost route's `bill.unattributed_usd` add up to its `bill.booked_usd`. Null when either is, or `usd` is only a bound (`upper_bound`).", "x-agentrun-serve": "allin/1" },
     compile_usd: { type: ["number", "null"], minimum: 0, description: "On the run read alone: the compile turns the run's own session asked, as booked. Never in its `usd` or `learning_usd`: each is its revision's (its share is in the `learning_usd` of the runs that revision serves, `share_usd`), or no run's when it kept no draft (the cost route's `bill.unattributed_usd`). 0 for a run asked none; null while the run is at work or the turn's cost is unknown. The cost route's `runs[].compile_usd` is the same figure.", "x-agentrun-serve": "ledger/1" },
@@ -4306,6 +4465,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunCreate: {
+    limits: RUN_LIMITS,
     model_key: RUN_MODEL_KEY,
     keys: RUN_TOOL_KEYS,
     mcp_auth: { ...MCP_RUN_AUTH, description: `${MCP_RUN_AUTH.description as string} Each names a saved MCP server that takes that shape: headers for one whose \`auth.type\` is per_run, a binding for a per-run Composio server (422 at \`mcp_auth.<server>\` otherwise, and at the binding's field for a malformed user or account, no run made). Sealed into the run's launch for its life, read at each claim, and erased by the write that ends it; never in its saved body, its timeline, its view or an Idempotency-Key's fingerprint (a retry with a new credential answers the first request's run).` },
@@ -4329,17 +4489,28 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     hold: { type: "boolean", description: `true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after \`hold_minutes\` with no call from the owner: before the start, the run then ends cancelled. The run read's \`computer.held\` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 \`hold\` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and \`computer.held.why\` is \`lost\`.`, "x-agentrun-serve": "held/1" },
     hold_minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: `With \`hold: true\`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: ${HOLD_MINUTES}. Above ${HOLD_MAX_MINUTES}, or without hold, is 422.`, "x-agentrun-serve": "held/1" },
+    run_id: {
+      type: "string", pattern: UUIDV7.source,
+      description: `The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most ${RUN_ID_AHEAD_MS / 60_000} minutes after this server's clock; anything else is 422 \`input_invalid\` at \`run_id\`, nothing made. An id a run already has is 409 \`run_exists\`, nothing made, unless the same \`Idempotency-Key\` and body ask again, which replays the first create; the same key with another \`run_id\` is 409 \`idempotency_mismatch\`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 \`idempotency_in_progress\` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: \`run_exists\` tells a tenant that some workspace has the id. Never on a run for a trigger firing (\`trigger_firing\`). Absent: the server mints one. \`capabilities.features.caller_run_id\` says a server takes it.`,
+      "x-agentrun-serve": "runid/1",
+    },
+    tool_quotas: {
+      type: "array", maxItems: MAX_TOOL_QUOTAS,
+      items: { type: "object", additionalProperties: false, required: ["tools"], properties: TOOL_QUOTA_FIELDS },
+      description: `An operator's limits on some of the run's tools, kept by its gate at every call: at most ${MAX_TOOL_QUOTAS} quotas, each naming its \`tools\` and giving \`most\`, \`ask: true\`, or both (neither is 422). A tool's deny still refuses first; then a call past a covering quota's \`most\` is refused; then one a covering quota asks about is put to a person. A workflow run's node never counts or waits, so its call of a covered tool is refused. A native job takes none (422). Another shape is 422 under \`tool_quotas\` or \`tool_quotas[i].<field>\`. Kept on the run, served with \`used\` on its read (Run.tool_quotas). Absent: none. \`capabilities.features.tool_quotas\` says a server takes it.`,
+      "x-agentrun-serve": "toolquotas/1",
+    },
     trigger_firing: {
       type: "object", additionalProperties: false, required: ["trigger_id", "firing_id"],
       properties: {
         trigger_id: { type: "string", description: "The trigger's id, as the launch hook sent it." },
         firing_id: { type: "string", pattern: "^fir_[0-9a-f]{32}$", description: "The firing's id, as the launch hook sent it (its webhook-id too)." },
       },
-      description: "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the firing the hook handed this host, which this run is for. The run is that firing's, as a run the trigger started here would be: its `trigger` names the trigger and the firing, its input's origin is the trigger's, its title is the trigger's, its effort is the target's when the target sets one (else this body's), its input (this body's) is followed by the trigger's previous result as the trigger's own run's is, and its cap is the target's `max_cost_usd` (with none on the target, the agent's default), which this body's `max_cost_usd` may lower and never raise. It runs on the agent's current revision and holds no computer: `revision`, `hold` or `hold_minutes` with it is 422 `not_allowed`, naming the field. The firing reads `started` with it, so the trigger's overlap check and `max_active_runs` count it. A second start for the same firing answers its run: the firing is the run's key, so the request takes no Idempotency-Key (422 with one). The host may start it before or after it answers the hook: a firing it answered 2xx with no run yet still takes this one start until its `start_by`, 10 minutes after that answer (not after `fired_at`, so a firing that reached the host late gets the same time). A firing still `due` (being handed over, or waiting on its retry after the hook failed) takes it too, while its trigger has room for it by the overlap check and `max_active_runs`. Every 422 for it is `input_invalid`, with `retryable` false and its field saying which case: `trigger_firing` with reason `not_allowed` when this server has no launch hook; `trigger_firing.trigger_id` with reason `not_found` when the trigger is not one of this agent's that starts runs, and `trigger_firing.firing_id` with reason `not_found` for a firing it does not have; `trigger_firing.firing_id` with reason `not_due` when the firing can't start now (failed, skipped, past its `start_by`, or its trigger has no room, which the message says). A firing its host released is that `not_due`, in words that say so and give the host's, with `details.reason` `host_released`. A client matches `details.reason`; this adds no error code. The run and the firing's start are one write: a firing its host released meanwhile is refused that way, and no run is left.",
+      description: "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the firing the hook handed this host, which this run is for. The run is that firing's, as a run the trigger started here would be: its `trigger` names the trigger and the firing, its input's origin is the trigger's, its title is the trigger's, its effort is the target's when the target sets one (else this body's), its input (this body's) is followed by the trigger's previous result as the trigger's own run's is, and its cap is the target's `max_cost_usd` (with none on the target, the agent's default), which this body's `max_cost_usd` may lower and never raise. It runs on the agent's current revision, holds no computer and is made under an id the server mints: `revision`, `hold`, `hold_minutes` or `run_id` with it is 422 `not_allowed`, naming the field. The firing reads `started` with it, so the trigger's overlap check and `max_active_runs` count it. A second start for the same firing answers its run: the firing is the run's key, so the request takes no Idempotency-Key (422 with one). The host may start it before or after it answers the hook: a firing it answered 2xx with no run yet still takes this one start until its `start_by`, 10 minutes after that answer (not after `fired_at`, so a firing that reached the host late gets the same time). A firing still `due` (being handed over, or waiting on its retry after the hook failed) takes it too, while its trigger has room for it by the overlap check and `max_active_runs`. Every 422 for it is `input_invalid`, with `retryable` false and its field saying which case: `trigger_firing` with reason `not_allowed` when this server has no launch hook; `trigger_firing.trigger_id` with reason `not_found` when the trigger is not one of this agent's that starts runs, and `trigger_firing.firing_id` with reason `not_found` for a firing it does not have; `trigger_firing.firing_id` with reason `not_due` when the firing can't start now (failed, skipped, past its `start_by`, or its trigger has no room, which the message says). A firing its host released is that `not_due`, in words that say so and give the host's, with `details.reason` `host_released`. A client matches `details.reason`; this adds no error code. The run and the firing's start are one write: a firing its host released meanwhile is refused that way, and no run is left.",
       "x-agentrun-serve": "launchhook/1",
     },
   },
-  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts, GRE-4835).
+  // inflight/1: what a live run waits on now, beside its page's rows (in-flight.ts).
   TimelinePage: {
     in_flight: {
       type: "array",
@@ -4366,6 +4537,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
     ...RUN_FIELDS,
+    tool_quotas: {
+      type: "array",
+      items: {
+        type: "object", additionalProperties: false, required: ["tools", "used"],
+        properties: { ...TOOL_QUOTA_FIELDS, used: { type: "integer", minimum: 0, description: "The covered calls the run's record shows run to a good end, in every conversation of its agent: as of every turn's end at least (a call still running is counted once it ends)." } },
+      },
+      description: "On the run read alone, never a list's: the tool quotas the run was started with (RunCreate.tool_quotas), as given, each with `used`. Absent for a run started with none.",
+      "x-agentrun-serve": "toolquotas/1",
+    },
     approvals: { enum: ["ask", "never"], description: "Whether the run runs unattended: its revision's approvals, as it started (a run keeps the revision it started on). never: each tool that would ask was allowed at its gate, a deny still refused; ask: a tool set to ask parks it for an approval.", "x-agentrun-serve": "unattended/1" },
     last_progress_at: {
       type: ["string", "null"],
@@ -4467,9 +4647,14 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   RunError: {
     details: {
       type: "object", additionalProperties: false, required: ["reason"],
-      properties: { reason: { enum: [LAUNCH_LOST, SETUP_LOST] } },
-      description: `Why the run failed, when its code alone does not say: \`${LAUNCH_LOST}\`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; \`${SETUP_LOST}\`, the server went down after the run was made and before it was set up, so it never started.`,
-      "x-agentrun-serve": "launch/1",
+      properties: { reason: { enum: [LAUNCH_LOST, SETUP_LOST, CAPACITY_REASON, OUTPUT_LIMIT] } },
+      description: `Why the run failed, when its code alone does not say: \`${LAUNCH_LOST}\`, the server went down while it started the run's process, which never came up, so the next start failed the run rather than start it again; \`${SETUP_LOST}\`, the server went down after the run was made and before it was set up, so it never started; \`${CAPACITY_REASON}\`, with \`computer_unavailable\`, the provider refused to create the run's computer for capacity (the one retryable failure); \`${OUTPUT_LIMIT}\`, with \`run_failed\`, the answer the run would end on was cut at the model's output limit, so it is unfinished: read from that answer's stop, never from the error's words, and set by the run's end, so a run that ended before this value was added has none. \`result.final_answer\` holds the text it wrote before the cut.`,
+      "x-agentrun-serve": "outputlimit/1",
+    },
+    limit: {
+      enum: [...CAP_LIMITS],
+      description: "Which limit ended a run whose `code` is `spend_cap_reached`, and only then: `usd`, its dollar cap (`cost.cap_usd`, the run's or its agent's `max_cost_usd`), which a raise lifts; `requests`, its limit of requests on free models (`limits.free_model_requests`, or the agent's lower `max_requests`), which no raise lifts. Absent on every other error. Read from the run's end, so a run that ended before this field was added has it too.",
+      "x-agentrun-serve": "caplimit/1",
     },
   },
   TimelineRow: {
@@ -4609,7 +4794,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       repick_max_chars: { type: "integer", minimum: 1, maximum: REPICK_MAX_CHARS_MAX, default: REPICK_MAX_CHARS_DEFAULT, description: "The most characters of state a re-pick over the pages sends its model: past it, the longest strings (the pages) are cut first, each to one length and marked where it was cut. Its cost is the served run's, under the run's cost cap like every model request of the run. Read with `repick`, at each compile." },
     } }], default: false, description: "Whether an agentic revision's runs learn: `true`, its owner's corrections and learned workflows; an object, the same with the loop's numbers set on it (`compile_after`, `agree_min`, `alone_min`, `agree_on`, `audit_every`, `audit_every_later`, `audit_later_after`, `hold_window`, `hold_disagree`, `stop_window`, `repick`, `repick_max_chars`, each optional: one left out is its default; `true` is every default); `false`, nothing. A run that learns starts from what its agent has learned, its corrections.md whole in its instructions under `# Learned` and its learned workflows behind its learned_workflow tool; once its job is due, it is asked one compile turn that writes the job as a learned workflow, checked and committed. Kept when a definition says so, true, false or an object (its numbers in one order); a number out of range or an unknown key is a 422 `wrong_type`; absent, off, and an answer shows none. An edit that leaves it out keeps the agent's. A workflow revision keeps none. On a server whose learning is off (`capabilities.features.learning`), no run learns, whatever this says.", "x-agentrun-serve": "learning/1" },
     checkout: { enum: ["pull_request", "repository", "none"], description: "What the server checks out in each run's folder before its first turn, an agentic definition's alone. `repository` (suggestions/1): the repository the run names (its start's `repo`, else the first https://github.com/<owner>/<repo> its first message names), at the head of its default branch, one commit deep, detached, in `repo/` (ref `repo/head`), its files listed one a line in `repo/.git/agentrun-files` for an agent with no shell; fetched as below. `pull_request`: the pull request the run's GitHub event names (a GitHub trigger's firing: its repository, number, head and base), at its head, detached, in `repo/`, with its base and their merge base fetched beside it (refs `pr/head`, `pr/base`, `pr/merge-base`). The fetch is the server's own, one command on the run's folder, with an installation token of the server's GitHub App narrowed to that repository and `contents: read`, which the agent never holds: it is never in the folder, the checkout's git config, its remote's URL, the agent's environment or the log. With no App, or one not installed there, the fetch is anonymous, which a public repository answers. The run's system prompt says what was checked out, or why nothing was (no pull request named, the fetch failed), so it can read the change another way, such as the GitHub MCP. The checkout is removed when the run's claim ends. An edit that leaves it out keeps the agent's; `none` clears it. A template sets it from its manifest's `checkout`.", "x-agentrun-serve": "checkout/1" },
-    max_requests: { type: "integer", minimum: 0, description: "The most requests on free models (a catalog price of all zeros, which a dollar cap cannot stop) each of the agent's runs makes, below the server's own limit (`limits.free_model_requests`, AGENTRUN_FREE_MODEL_REQUESTS): a run stops at the lower of the two. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached`: \"Not sent: this run reached its 20-request limit for free models.\" (the number is the limit it stopped at). It counts what the server's limit counts, and a local model's (`ollama/<tag>`), which the server's limit does not: a run on Ollama stops at it too. A paid request never counts. Above 0 sets it, 0 clears it, and an edit that leaves it out keeps the agent's. A template sets it from its manifest's `budget.max_requests`.", "x-agentrun-serve": "maxrequests/1" },
+    max_requests: { type: "integer", minimum: 0, description: "The most requests on free models (a catalog price of all zeros, which a dollar cap cannot stop) each of the agent's runs makes, below the server's own limit (`limits.free_model_requests`, AGENTRUN_FREE_MODEL_REQUESTS): a run stops at the lower of the two. The request after that many is not sent, and the run ends `failed`, its error `spend_cap_reached` with `limit` `requests`: \"Not sent: this run reached its 20-request limit for free models.\" (the number is the limit it stopped at). It counts what the server's limit counts, and a local model's (`ollama/<tag>`), which the server's limit does not: a run on Ollama stops at it too. A paid request never counts. Above 0 sets it, 0 clears it, and an edit that leaves it out keeps the agent's. A template sets it from its manifest's `budget.max_requests`.", "x-agentrun-serve": "maxrequests/1" },
   },
   AgentCreate: {
     note: { type: "string", maxLength: 2000, description: "What the revision changes, kept with it (GET /agents/{agent_id}/revisions).", "x-agentrun-serve": "definitionbody/1" },
@@ -4635,10 +4820,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     revisions: { type: "integer", minimum: 0, description: "How many revisions the agent has.", "x-agentrun-serve": "serve/1" },
     archived_at: { type: ["string", "null"], description: "When the agent was archived, while it is; else null.", "x-agentrun-serve": "serve/1" },
     learning: {
-      type: "object", additionalProperties: false, required: ["pending"],
-      description: "For an agent that learns (its current revision `learning: true`, on a server whose learning is on): what waits on it. Absent for any other agent.",
+      type: "object", additionalProperties: false, required: ["on"],
+      description: "For an agentic agent that asks to learn (the newer of its newest run that asked to learn and its current revision says so): whether it learns on this server, and what waits on it. `definition.learning` stays as saved either way. Absent for any other agent.",
       properties: {
-        pending: { type: "integer", minimum: 0, description: "How many of its learned workflow drafts wait for its owner's OK: held with `status: pending` on its newest learning save (approve them on GET /agents/{agent_id}/learning)." },
+        on: { type: "boolean", description: "Whether its runs learn here: true when this server's learning is on, false when it is off (--learning, AGENTRUN_SERVE_LEARNING; `capabilities.features.learning`), when `reason` and `message` say why." },
+        pending: { type: "integer", minimum: 0, description: "With `on` true: how many of its learned workflow drafts wait for its owner's OK, held with `status: pending` on its newest learning save (approve them on GET /agents/{agent_id}/learning). Left out when the count can't be read." },
+        reason: { enum: ["learning_off"], description: "With `on` false, why it isn't learning: `learning_off`, this server's learning is off." },
+        message: { type: "string", description: "With `on` false, the same in words: the words of the save's `definition.learning` warning." },
       },
       "x-agentrun-serve": "serve/1",
     },
@@ -4689,6 +4877,16 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "What this host still lacks for the agent to run, as a create (POST /agents) or a commit (PUT .../definition) answers it, the same shape apply's warnings take. Absent from every other answer (GET and list never send it).", "x-agentrun-serve": "warnings/1" },
   },
   Capabilities: {
+    budgets: {
+      type: "object", additionalProperties: false, required: ["limits", "allowances"],
+      properties: {
+        limits: { type: "boolean", description: "Whether this server enforces each of a run's budgets (`limits` on a run create, a trigger's target and PATCH /runs/{run_id}), the split of the pool between `time_usd` and `other_usd` included. False: it takes, keeps, shows and raises them, and enforces each provider's allowance (`allowances`) and the cap they add up to, never the split of the pool." },
+        tool_providers: { type: "array", items: { type: "string" }, description: "The paid tools whose provider a run's allowance may name (`limits.allowances[].provider`), beside the computer, browser and model providers: `fal`, whose jobs the built-in `fal` tool makes, each charged by `fal`. A server that leaves it out takes an allowance for none of them (`422 not_an_option`)." },
+        allowances: { type: "boolean", description: "Whether this server enforces each provider's allowance (`limits.allowances`). True: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to; a model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider), and computer or browser time that neither covers winds the run down, as the cap does. A model request's charge names the provider that served it, as the model gateway's answer says, else the model's own provider, marked as a fallback." },
+      },
+      description: "What this server does with a run's budgets.",
+      "x-agentrun-serve": "budgets/1",
+    },
     learning_model: { ...LEARNING_MODEL, "x-agentrun-serve": "learningmodel/1" },
     store_schema: {
       type: "object", additionalProperties: false, required: ["version", "runner_floor", "known"],
@@ -4707,7 +4905,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         approve: { type: "boolean", description: "Whether this caller can approve a workflow draft that waits for its owner's OK: true only for the owner's password session in the console. A token (the server's own included), a run, and every caller on a server with accounts off (AGENTRUN_ACCOUNTS=0) read false." },
         approve_needs: { type: "string", enum: ["password"], description: "Present when `approve` is false: what approving needs, the owner's password sign-in (set one in Settings, or sign in with it)." },
       },
-      description: "Who approves what a run's learning holds for its owner's OK.",
+      description: "Who approves what a run's learning holds for its owner's OK, and whether what agents learn here is kept and who judges it first.",
       "x-agentrun-serve": "learning/1",
     },
     places: {
@@ -4754,7 +4952,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
           permission: { ...PERMISSION, description: "The server's permission of the tool: its setting, else the owner's default.", "x-agentrun-serve": "approvals/1" },
           default_permission: { enum: [...PERMISSIONS], description: "The owner's default: allow for this server's tools, ask for a catalog tool.", "x-agentrun-serve": "approvals/1" },
           permissions: { type: "array", items: { enum: [...PERMISSIONS] }, description: "The permissions it may be set to.", "x-agentrun-serve": "approvals/1" },
-          ask_needs: { const: "password", description: "Present on a server with accounts off (AGENTRUN_ACCOUNTS=0), on each tool ask is offered for: an approval takes the owner's password sign-in, which this server has none of, so an ask is refused at each call (`needs the owner's approval, and this server has accounts off`), never parked. Absent with accounts on.", "x-agentrun-serve": "approvals/1" },
+          ask_needs: { const: "password", description: "Present on a server with accounts off (AGENTRUN_ACCOUNTS=0), on each tool ask is offered for: an approval takes the owner's password sign-in, which this server has none of, so an ask is refused at each call (`needs the owner's approval, and this server has no owner sign-in`), never parked. Absent with accounts on.", "x-agentrun-serve": "approvals/1" },
           key: { enum: TOOL_KEYS.map((row) => row.id), description: "The tool key that unlocks it (GET /settings/tool-keys' id; the browser's, its vendor's: kernel where Kernel is picked or resolved, else browserbase): saved there, it is read by name like a secret the server is started with, and the tool's `missing` goes at once. Absent when no tool key does.", "x-agentrun-serve": "toolkeys/1" },
         },
       },
@@ -4810,6 +5008,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "switches/1",
     },
   },
+  // learninghost/1: whether what agents learn here is kept, and who judges it first (learning-judge.ts learningKeptOf).
+  "Capabilities/learning": {
+    kept: { type: "boolean", description: "Whether this server keeps what its agents learn. False on an API-only server (AGENTRUN_API_ONLY=1) with no launch hook: no host judges what they learn, so none of it is kept (`not_kept`). Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
+    judged_by: { enum: ["host", null], description: "Who judges each correction and workflow draft before it is kept: `host`, the launch hook's host, on an API-only server (it answers keep or refuse; anything else keeps nothing); null on any other server, which keeps what passes its own checks. Absent on older servers.", "x-agentrun-serve": "learninghost/1" },
+    not_kept: { type: "string", enum: ["no_launch_hook"], description: "Present when `kept` is false: why. `no_launch_hook`: set AGENTRUN_LAUNCH_HOOK_URL and AGENTRUN_LAUNCH_HOOK_SECRET.", "x-agentrun-serve": "learninghost/1" },
+  },
   // decisions/2: the providers took on parallel (and, here, openrouter). A client that validates against decisions/1 refuses it, so the
   // widening is a mark of its own. decisions/3: a provider takes `route` (parallel's, on Parallel's API or OpenRouter), which a
   // client that validates against decisions/2 refuses.
@@ -4855,6 +5059,10 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     thinking: { type: "array", items: { type: "string" }, description: "The thinking levels an agentic revision may name.", "x-agentrun-serve": "serve/1" },
     learning: { enum: [...LEARNING_MODES], description: "This server's learning switch (`--learning`): `on`, a run of an agent whose definition says `learning: true` starts from what its agent learned and adds to it; `off`, no run this server starts does, whatever its agent says, and its `learning` is null.", "x-agentrun-serve": "learning/1" },
+    caller: { type: "boolean", description: "Whether GET /caller answers who opened a request (caller/1). Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
+    replay_only: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true`: the create reads the answer its `Idempotency-Key` holds and starts nothing (replayonly/1). Absent on an earlier server, which ignores the header and treats the request as a create: check this before sending it.", "x-agentrun-serve": "replayonly/1" },
+    tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
+    caller_run_id: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "runid/1" },
     run_learning: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs takes `learning: {settings?}`: the run learns for its agent with those loop numbers whatever its revision says, all its learning work on its own `model_key` inside its own `max_cost_usd` (else `400 learning_needs_cap`). True only while this server's learning is on; off, the object is `400 learning_off`.", "x-agentrun-serve": "runlearning/1" },
     browser_live: {
       type: "object", additionalProperties: false, required: ["read_only", "take_over", "ask"],
@@ -4903,11 +5111,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "webhook/1",
     },
     workspaces: {
-      type: "object", additionalProperties: false, required: ["header", "enforced", "required_for_tokens", "routes"],
+      type: "object", additionalProperties: false, required: ["header", "enforced", "required_for_tokens", "echoed", "routes"],
       properties: {
         header: { const: "AgentRun-Workspace", description: "The request header that names a request's workspace: an opaque name, 1 to 128 letters, digits, `:`, `.`, `_` or `-`, sent with a server token." },
         enforced: { type: "boolean", description: "Whether this server keeps workspaces apart: true on an API-only server (AGENTRUN_API_ONLY=1), where a request that names a workspace reaches that workspace's agents, runs, imported template packages, files and MCP servers alone (and the shared MCP servers' names), another workspace's reading as missing (404), and is refused any operation outside `routes` (403 not_scoped). False on any other server, which refuses the header (400). A proxy that forwards one tenant's requests checks this first, on each instance it sends to: a server of an earlier build ignores the header." },
         required_for_tokens: { type: "boolean", description: "Whether a request without the header is refused (403) for some token: true when the server names the tokens that must send it (AGENTRUN_WORKSPACE_TOKENS). False when every token may leave it out, and a request without it is served every workspace's rows." },
+        echoed: { type: "boolean", description: "Whether every answer to a request served in a workspace carries the `AgentRun-Workspace` response header, its value the request's workspace exactly: JSON, an event stream, a file's bytes, `HEAD`, an idempotent replay and an error alike. True wherever `enforced` is; false on a server that refuses the header. No answer to a request without the header carries it, nor one refused before it is served in its workspace (a malformed name, no server token, an operation outside `routes`). A proxy that forwards one tenant's requests may require the header on each answer below 400 once the instance said `echoed`: an answer without it, or naming another workspace, came from a server that did not keep the request in its workspace. A server of an earlier build leaves this field out.", "x-agentrun-serve": "workspaces/2" },
         routes: { type: "array", items: { type: "string" }, description: "The operationIds a request in a workspace is served, sorted." },
       },
       description: "Workspaces: how a backend in front of this server keeps each of its tenants to its own rows.",
@@ -4930,6 +5139,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "/triggers: schedules and signed webhooks that start an agent's capped runs or message a run: the source and target kinds this server takes, the shortest interval, how many firings each trigger keeps, the default catch-up window, and how many failed firings in a row turn a trigger off.",
       ...TRIGGER_MARK,
     },
+    launch_hook: { type: "boolean", description: "Whether this server has its launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`): each trigger firing that would start a run is handed to the hook's host, which decides on it and starts its run, and on a server that serves the run API only (`AGENTRUN_API_ONLY=1`) so is a workspace's repository scan. False on a server with no hook: on one that serves the run API only, nothing is handed to a host, and its start says so in one error-level line, `launch_hook_off`, naming each. Absent on an earlier server, which doesn't say.", "x-agentrun-serve": "launchhookstate/1" },
     sdk_runs: {
       type: "object", additionalProperties: false, required: ["started_at", "title", "labels", "max_open_s"],
       properties: {
@@ -5008,7 +5218,7 @@ export const REQUEST_EXAMPLES: Record<string, Record<string, { summary: string; 
     agentic: {
       summary: "A run, capped at $1, of version 3 of an agent another system owns, given inline",
       value: {
-        external: { source: "grep", kind: "expert", id: "due-diligence", version: 3 },
+        external: { source: "acme", kind: "agent", id: "due-diligence", version: 3 },
         definition: { name: "Due diligence", instructions: "Research the company you are given on the web and write a short brief: what it does, who runs it, red flags, and the sources you read.", tools: ["web_search", "web_fetch"] },
         input: { content: "Research https://stripe.com and write the brief." },
         max_cost_usd: 1,
@@ -5104,6 +5314,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const fields: string[] = [];
   // composioperrun/1 again: capabilities' mcp_client.composio_per_run says this server takes that binding (Features).
   fields.push("Features.mcp_client.composio_per_run");
+  // workspaces/2: every answer served in a workspace names it (Features.workspaces.echoed).
+  fields.push("Features.workspaces.echoed");
   for (const [where, added] of Object.entries(FIELD_EXTENSIONS)) {
     const [name, ...down] = where.split("/");
     let object = schemas[name!] as Json & { properties: Record<string, Json> };
@@ -5117,6 +5329,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push(...SCOPED_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.scope`));
   // agentjev/1: an agent's own Jev off on its web tools, inside its tool settings (AGENT_TOOL_SETTINGS).
   fields.push(...JEV_TOOLS.map((name) => `DefinitionInput.tool_settings.${name}.jev`));
+  // falgateway/1: fal's models and their prices, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).
+  fields.push(`DefinitionInput.tool_settings.${FAL_TOOL}.models`);
   // inlineagent/1: POST /runs' body, the run fields of POST /agents/{agent_id}/runs (RunCreate, as extended above) but a
   // pinned revision and a trigger firing (an inline agent has no trigger), with the agent given inline as POST /agents takes
   // one and its reference in the system that owns it.
@@ -5326,7 +5540,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // A run create's key is kept with its run in the agent store (its origin), so it replays that run past the key's day.
   const createRun = (doc.paths["/agents/{agent_id}/runs"] as Json).post as Json;
   createRun.description = `${String(createRun.description).trimEnd()}\nHere a create's \`Idempotency-Key\` is also kept with the run it started, written in the agent store with the run itself: the same key and body replays that run, as it reads now, for as long as the run exists (after any restart, and past \`limits.idempotency_ttl_s\`, which bounds the other creates' keys); another body under the key is \`409 idempotency_mismatch\`.\n`;
-  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1" };
+  // replayonly/1: the create read as what its key holds, with `AgentRun-Replay-Only: true` (its 404 is the contract's own).
+  createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER];
+  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1" };
   changed.push("POST /agents/{agent_id}/runs");
   // models/2: capabilities' `models.source` takes on the values this server answers with that the contract's enum (managed,
   // chatgpt, env, faux) lacks, `gateway` and `providers`. A client that validates against the contract's enum refuses them,
@@ -5420,6 +5636,16 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     issueReason.enum = [...issueReason.enum, PRICED_BY_USAGE];
     fields.push(`InputIssue.reason.${PRICED_BY_USAGE}`);
   }
+  // template-plan/2: an apply's warning, and its plan's, for MCP tools of its package it leaves ungranted (server.ts prepareApply).
+  if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(NOT_GRANTED)) {
+    issueReason.enum = [...issueReason.enum, NOT_GRANTED];
+    fields.push(`InputIssue.reason.${NOT_GRANTED}`);
+  }
+  // A save's warning for a model a harness's own catalog has no metadata for (model.ts catalogMissWarning).
+  if (Array.isArray(issueReason.enum) && !issueReason.enum.includes(FALLBACK_METADATA)) {
+    issueReason.enum = [...issueReason.enum, FALLBACK_METADATA];
+    fields.push(`InputIssue.reason.${FALLBACK_METADATA}`);
+  }
   // A paid tool's charges (monid's) are a meter of their own on /usage, beside the model's tokens.
   const meter = schemas.Meter as Json & { enum?: string[] };
   if (Array.isArray(meter.enum) && !meter.enum.includes("tools")) {
@@ -5447,9 +5673,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const own = Object.keys(ERROR_STATUS).filter((code) => Array.isArray(errorCode.enum) && !errorCode.enum.includes(code));
   if (own.length) {
     errorCode.enum = [...errorCode.enum!, ...own];
-    // The newest addition that widened it: a client that validates against runners/1 refuses run_not_final, purged and
-    // agent_not_archived.
-    errorCode["x-agentrun-serve"] = "purge/1";
+    // The newest addition that widened it: a client that validates against runid/1 refuses harness_not_allowed.
+    errorCode["x-agentrun-serve"] = "harnesses/1";
     fields.push(...own.map((code) => `ErrorCode.${code}`));
   }
   // A start (or a message) while every runner here refused to claim any run: 503 runner_refused, not retryable, in the
@@ -5458,13 +5683,16 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   errorBodyCode["x-agentrun-serve-note"] = `503 \`${RUNNER_REFUSED_CODE}\` (POST /agents/{agent_id}/runs, POST /runs, a learned workflow's replay, POST /agents/{agent_id}/sdk-runs, POST /runs/{run_id}/messages): every runner of this server refused to claim any run (its run isolation refused), so the run would wait queued for good. Not retryable: no try again changes it until a runner that can claim is started. Its message is the runners' own words and their fix (\`set AGENTRUN_RUN_USER=same\`, for one), as \`GET /capabilities\`' \`runner_refused\` says them; a trigger's firing fails with the same code and words.`;
   noted.push("ErrorBody.code");
   // A failed run's own codes beside the contract's (store-view.ts errorOfRow): a run whose sandbox was lost more times than
-  // its claim starts new ones (computer-lost.ts), and a run still queued while every runner here refused to claim
-  // (runner/presence.ts).
+  // its claim starts new ones (computer-lost.ts), a run still queued while every runner here refused to claim
+  // (runner/presence.ts), a run whose runner refused its claim for a harness it does not offer (harness-allow.ts), a
+  // workflow run that reached a code node on a runner that ran none (older runs), and one whose code node stopped short of
+  // an outcome in its engine (runner/code-nodes-off.ts).
   const runErrorCode = schemas.RunErrorCode as Json & { enum?: string[] };
-  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
+  const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, HARNESS_NOT_ALLOWED, CODE_NODES_OFF_CODE, CODE_NODE_FAILED_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
   if (runOwn.length) {
     runErrorCode.enum = [...runErrorCode.enum!, ...runOwn];
-    runErrorCode["x-agentrun-serve"] = "runners/1";
+    // The newest addition that widened it: a client that validates against runners/1 refuses harness_not_allowed.
+    runErrorCode["x-agentrun-serve"] = "harnesses/1";
     fields.push(...runOwn.map((code) => `RunErrorCode.${code}`));
   }
   const details = ((schemas.ErrorBody as Json).properties as Record<string, Json>).details!;
@@ -5516,7 +5744,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   (doc.components as Json).responses = {
     ...((doc.components as Json).responses as Record<string, Json>),
     Gone: {
-      description: "`purged`: the run or agent was purged (`DELETE /runs/{run_id}`, `DELETE /agents/{agent_id}`); `details` is its tombstone. On a learned workflow's file (`readLearningFile`, its approve and restore): the run that wrote its workflow.json was purged, and `details` is that run's tombstone.",
+      description: "`purged`: the run or agent was purged (`DELETE /runs/{run_id}`, `DELETE /agents/{agent_id}`); `details` is its tombstone. A purged run's `GET /runs/{run_id}/usage` answers `200` with what its purge kept instead, and is `410` only when it kept none. On a learned workflow's file (`readLearningFile`, its approve and restore): the run that wrote its workflow.json was purged, and `details` is that run's tombstone.",
       headers: { "X-Request-Id": ref("headers/RequestId") },
       content: { "application/json": { schema: ref("schemas/Error") } },
       "x-agentrun-serve": "purge/1",

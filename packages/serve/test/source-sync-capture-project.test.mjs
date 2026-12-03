@@ -39,13 +39,13 @@ async function current(work) {
 const exclude = [{ path: "inputs/message.md", recursive: false }];
 const bytesOf = (snapshot, path) => Buffer.from(snapshot.blobs[snapshot.entries.find(entry => entry.path === path).sha256], "base64");
 
-for (const backend of ["local", "archil"]) test(`${backend}: capture preserves source configuration while recording additions, deletions and current binary skill assets`, async t => {
+for (const backend of ["local", "archil"]) test(`${backend}: capture preserves source configuration while recording additions and deletions, and keeps the baseline's skill assets over the run's`, async t => {
   const { work } = await fixture(t, backend), before = baseline(), original = structuredClone(before); await current(work);
   const after = await captureProject({ workspace: work, baseline: before, exclude });
   assert.deepEqual(after.source, before.source); assert.deepEqual(after.instructions, before.instructions); assert.deepEqual(after.configuration, before.configuration);
   assert.deepEqual(after.skills, before.skills); assert.equal(after.complete, true); assert.deepEqual(after.blockers, []);
   assert.equal(bytesOf(after, "project/keep.txt").toString(), "after\n"); assert.deepEqual(bytesOf(after, "project/new.bin"), Buffer.from([0, 128, 255]));
-  assert.deepEqual(bytesOf(after, "skills/source/check/assets/input.bin"), Buffer.from([9, 0, 255]));
+  assert.deepEqual(bytesOf(after, "skills/source/check/assets/input.bin"), Buffer.from([0, 255, 1]), "the run's rewrite of a skill asset is not carried");
   assert.ok(after.entries.some(entry => entry.path === "project/inputs/project-notes.txt"));
   assert.ok(!after.entries.some(entry => entry.path === "project/inputs/message.md" || entry.path === "project/delete.txt"));
   assert.equal(after.digest, sourceSnapshotDigest(after)); assert.notEqual(after.digest, before.digest); assert.deepEqual(before, original);

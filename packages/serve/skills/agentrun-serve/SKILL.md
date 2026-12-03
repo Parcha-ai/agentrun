@@ -55,14 +55,17 @@ to connect, or enable learning solely because an agent was connected.
 
 The OSS server supports the same metadata observer protocol as hosted AgentRun. Probe
 `/api/v2/control/connectors/capabilities`; compatible servers advertise polling and metadata-only OTLP logs.
-Use the existing Python CLI's ordinary `connect`, not `remote connect`. Observation does not need a Node bridge,
-imported definition or model key. Confirm the exact destination and selected sources. Never switch to a hosted
+Use the Python connector's ordinary `agentrun-connector connect`, not `remote connect`. Observation does not need a
+Node bridge, imported definition or model key. Install the connector with `pipx install parcha-agentrun-connector`
+(or `uv tool install parcha-agentrun-connector`); until it is on PyPI, install it from a checkout of this repository
+with `uv tool install ./connector`. Its command is `agentrun-connector` (or `python -m agentrun_connector`); `agentrun`
+is the Node management CLI. The PyPI package `agentrun-cli` is a different company's product, not this project. Confirm the exact destination and selected sources. Never switch to a hosted
 destination because an older OSS server lacks the receiver; explain that the selected server needs upgrading.
 
-For a deployment, run `agentrun setup --target deployment` in the actual agent execution environment, then:
+For a deployment, run `agentrun-connector setup --target deployment` in the actual agent execution environment, then:
 
 ```sh
-agentrun connect --origin https://console.example.com --workspace-id local \
+agentrun-connector connect --origin https://console.example.com --workspace-id local \
   --telemetry --subscribe-harness claude --name "Backend agent" \
   --state-dir /private/agent-observer
 ```
@@ -82,14 +85,14 @@ merge lifecycle hooks with existing hooks. Preserve any existing trace exporter.
 Collector queue across container replacement. Installing the CLI in an API container that never executes the
 agent does not connect its sandbox automatically.
 
-For sessions already running locally, use `agentrun discover` and interactive `agentrun connect` to select sessions
+For sessions already running locally, use `agentrun-connector discover` and interactive `agentrun-connector connect` to select sessions
 or future project/harness subscriptions. Polling uses the CLI daemon; OTLP uses the external Collector. Stop the
-Collector via its supervisor to pause OTLP; `daemon stop` only stops polling. `agentrun disconnect` stops local
+Collector via its supervisor to pause OTLP; `daemon stop` only stops polling. `agentrun-connector disconnect` stops local
 observation and requires a fresh OSS owner credential for remote revocation; the retained connector credential
 cannot revoke itself. For authorized unattended use:
 
 ```sh
-agentrun disconnect --state-dir /private/agent-observer \
+agentrun-connector disconnect --state-dir /private/agent-observer \
   --credential-file /private/disconnect-owner.json --yes
 ```
 
@@ -98,7 +101,7 @@ credential. Alternatively, with the owner credential securely injected as `AGENT
 the same destination origin used to connect:
 
 ```sh
-agentrun disconnect --state-dir /private/agent-observer \
+agentrun-connector disconnect --state-dir /private/agent-observer \
   --origin https://your-console.example --credential-env AGENTRUN_OWNER_KEY --yes
 ```
 
@@ -178,7 +181,7 @@ user's selection. Verify sign-in separately from model execution. Reconnecting r
 
 ### Live connection from another machine
 
-Use the existing Python connector with its **remote** command from the same reviewed build as the OSS server.
+Use the Python connector (`agentrun-connector`) with its **remote** command from the same reviewed build as the OSS server.
 The ordinary observer mode does not execute jobs. Do not assume an older published launcher includes
 this extension. A source checkout can be installed with `uv tool install ./connector` after building its matching
 Node runtime. The source machine needs `agentrun-serve remote-bridge` from that build; the connector accepts an
@@ -187,17 +190,18 @@ explicit `--bridge` path to its compiled `remote-worker-bridge.js` for checkout-
 For a checkout-based installation, use Python 3.12+ and Node 24.22.3+ in that reviewed checkout:
 
 ```sh
-npm ci --ignore-scripts
-npm run build
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run build
 uv tool install ./connector
 ```
 
 Pass `--bridge /absolute/path/to/checkout/packages/serve/dist/native/remote-worker-bridge.js` to discovery and
 connection: building the checkout does not install `agentrun-serve` on PATH. Do not substitute a published older
-connector or fetch an unrelated branch when the named server uses this development build. The Python connector
-and Node management CLI both use the command name `agentrun`; verify which is on PATH before invoking it.
+connector or fetch an unrelated branch when the named server uses this development build. The Python connector's
+command is `agentrun-connector`; `agentrun` is the Node management CLI.
 
-Run `python -m agentrun_cli remote --help` in the installed connector environment (or its `agentrun` entry point).
+Run `agentrun-connector remote --help` (or `python -m agentrun_connector remote --help` in the installed connector
+environment).
 Discover the selected project with `remote discover --project /absolute/project --runtime claude-code` or
 `--runtime codex`. Present the supported project default, Claude named agents or Codex profiles before importing.
 
@@ -208,15 +212,15 @@ arguments, shell history or logs. For an explicitly approved unattended setup, u
 owner-only credential file; keep its contents out of chat. Do not send a broad server API key to the source.
 
 ```sh
-agentrun remote connect --origin https://console.example.com --project /absolute/project --runtime claude-code
+agentrun-connector remote connect --origin https://console.example.com --project /absolute/project --runtime claude-code
 ```
 
 Replace the origin with the intended instance. Add `--selector-kind agent --selector-name NAME` for a Claude
 named agent, or `--selector-kind profile --selector-name NAME` for Codex. Use a separate private `--state-dir` for
 each connection. Import registers the selected source-bound setup as a normal agent/revision; it does not copy
 provider credentials, project files or historical conversations. Connection starts the source worker by default.
-Check `agentrun remote status`, the console's machine status and the imported agent link. Keep the source worker
-running for jobs. `agentrun remote worker --state-dir /private/connector --foreground` owns it in a terminal;
+Check `agentrun-connector remote status`, the console's machine status and the imported agent link. Keep the source worker
+running for jobs. `agentrun-connector remote worker --state-dir /private/connector --foreground` owns it in a terminal;
 persistent service installation is a separate user choice. Revocation prevents further remote work.
 
 The worker uses outbound HTTPS, the selected native target and a restricted connector credential. Native files,
@@ -230,7 +234,7 @@ must explicitly select it. Use the same reviewed Python connector and Node bridg
 and runtime without uploading anything:
 
 ```sh
-agentrun remote history-preview --project /absolute/project --runtime claude-code
+agentrun-connector remote history-preview --project /absolute/project --runtime claude-code
 ```
 
 Use `--runtime codex` for Codex. Show the candidate session counts and selected destination before upload; the
@@ -244,17 +248,17 @@ After the user approves the history scope, choose the matching code in the conso
 
 ```sh
 # History only: no executing worker or self-improvement.
-agentrun remote connect --origin https://console.example.com --project /absolute/project --runtime claude-code --history-only
+agentrun-connector remote connect --origin https://console.example.com --project /absolute/project --runtime claude-code --history-only
 
 # Both: connect the project for future jobs and import its completed history.
-agentrun remote connect --origin https://console.example.com --project /absolute/project --runtime claude-code --history
+agentrun-connector remote connect --origin https://console.example.com --project /absolute/project --runtime claude-code --history
 ```
 
 Run only the chosen command, with the intended origin, runtime and private `--state-dir`. With neither flag,
 connection imports no history. History-only needs no native sign-in or paid model call and cannot execute later;
 connecting it live requires a new owner grant. Historical records retain their source provenance and are excluded
 from live execution and automatic learning. Verify the imported/skipped counts and console links. Repeating
-`agentrun remote import-history --state-dir /private/connector` imports new eligible sessions for that approved
+`agentrun-connector remote import-history --state-dir /private/connector` imports new eligible sessions for that approved
 target; duplicates are skipped. The worker does not continuously upload historical conversations.
 
 ### Optional self-improvement
@@ -297,7 +301,7 @@ If no checkout is available, obtain the intended reviewed source ref before inst
 for the source connector and Node bridge:
 
 ```sh
-npm ci --ignore-scripts && npm run build || exit 1
+pnpm install --frozen-lockfile --ignore-scripts && pnpm run build || exit 1
 umask 077
 node packages/serve/dist/cli.js --data "$PWD/.agentrun" > serve.log 2>&1 &
 agentrun_server_pid=$!

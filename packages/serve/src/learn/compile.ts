@@ -216,11 +216,11 @@ export const agentRun = (run: { readonly id: string; readonly state: string; rea
 const OWN_PAGE_MIN = 200;
 const OWN_PAGE_GROWTH = 4;
 
-/** The agent's newest `n` runs that `keep` keeps (of those the store lists by `listed`: e.g. only ended, not archived),
- *  newest first, picked before anything else limits them: runs it does not keep, however many, never push them out of the
- *  read (it reads more of the agent's runs until it has `n`, or there are no more). Only runs on no named disk: a run on
- *  one learns nothing (learn/learning-of.ts), so learning never reads it. */
-export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, listed: { readonly state?: "ended"; readonly archived?: false } = {}): Promise<RunRow[]> {
+/** The agent's newest `n` runs that `keep` keeps (of those the store lists by `listed`: e.g. only ended, not archived,
+ *  or only one caller's, run-caller.ts), newest first, picked before anything else limits them: runs it does not keep,
+ *  however many, never push them out of the read (it reads more of the agent's runs until it has `n`, or there are no
+ *  more). Only runs on no named disk: a run on one learns nothing (learn/learning-of.ts), so learning never reads it. */
+export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, listed: { readonly state?: "ended"; readonly archived?: false; readonly caller?: string } = {}): Promise<RunRow[]> {
   for (let limit = Math.max(OWN_PAGE_MIN, 3 * n); ; limit *= OWN_PAGE_GROWTH) {
     const page = await store.runs.list({ agentId, disk: null, ...listed, limit });
     const found = page.filter(keep).slice(0, n);
@@ -244,10 +244,13 @@ export async function sinceReset(store: Pick<Store, "runs" | "settings">, agentI
 /** The agent's last `n` completed runs of its own (agentRun: not one its learned workflow answered alone, not a replay
  *  nor a shadow audit; never `exceptRunId`, an archived run or an imported one) since its learning's reset (sinceReset),
  *  newest first (lastRunsOf: runs its workflow served since never push them out of the read). The one read of what
- *  compile_after counts and of a check's inputs. */
-export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string): Promise<RunRow[]> => {
+ *  compile_after counts and of a check's inputs. `caller`: only the runs started for that caller (run-caller.ts), as a
+ *  run's own learning reads them; none when it is null (a run no caller started reads no other run); undefined: every
+ *  caller's (an agent-wide count). */
+export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null): Promise<RunRow[]> => {
+  if (caller === null) return [];
   const since = await sinceReset(store, agentId);
-  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row), { state: "ended", archived: false });
+  return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) });
 };
 
 /** Whether a run's look-back compiles its agent's job: the run completed, the agent has no learned workflow (active or
@@ -628,7 +631,9 @@ export function readCompile(answer: string, ask: CompileAsk): CompileRead {
 /** What the checks made of one draft (runner/learning-end.ts checkDraftOf): why it is refused, each in the checks' words
  *  (empty when it passed), and, when it passed, what is committed (`kept`) and its workflow.json's digest
  *  (runner/workflow-first.ts workflowDigest's, so a run serving it records the same). */
-export type DraftChecked<K> = { readonly errors: readonly string[]; readonly problems?: readonly Problem[]; readonly kept?: K; readonly digest?: string };
+/** One draft through the checks: its errors (and the problems behind them), else what they kept and its digest. `final`:
+ *  a refusal no attempt answers (the host's, learning-judge.ts), so the turn asks the model no more. */
+export type DraftChecked<K> = { readonly errors: readonly string[]; readonly problems?: readonly Problem[]; readonly kept?: K; readonly digest?: string; readonly final?: true };
 
 /** The errors one attempt keeps: at most ERRORS_MAX, each cut to ERROR_MAX characters. */
 const keptErrors = (errors: readonly string[]): string[] => errors.slice(0, ERRORS_MAX).map((error) => error.slice(0, ERROR_MAX));
@@ -639,7 +644,7 @@ const keptProblems = (problems: readonly Problem[]): Problem[] => problems.slice
 export const UNNAMED = "(unnamed)";
 
 /** The compile turn, start to end: ask, read, check (`check` over the one draft the answer gives), and on a refusal ask
- *  again with the errors, at most 1 + COMPILE_RETRIES times and within `deadlineMs`. What it ends with: `kept`, what the
+ *  again with the errors (never after a `final` one), at most 1 + COMPILE_RETRIES times and within `deadlineMs`. What it ends with: `kept`, what the
  *  checks kept of the draft that passed; else none, with every attempt, and `drafted` when an attempt answered (its
  *  drafts failed their checks: the compile's attempt, DRAFT_FAILED; a turn that never answered is none). */
 export async function compileTurn<K>(input: {
@@ -676,6 +681,7 @@ export async function compileTurn<K>(input: {
     answered = true;
     const read = readCompile(said.answer, input.compile);
     let errors: string[];
+    let final = false;
     if (!read.ok) errors = [read.error];
     else {
       name = read.name;
@@ -687,8 +693,11 @@ export async function compileTurn<K>(input: {
       }
       if (checked && !errors.length) errors = ["the draft is the very text the folder holds already"];
       else if (checked?.problems?.length) problemsOf.set(attempts.length, keptProblems(checked.problems));
+      final = checked?.final === true && errors.length > 0;
     }
     attempts.push({ ok: false, errors });
+    // A refusal no rewrite answers ends the turn: the model is never asked to write around it.
+    if (final) break;
     const again = compileAgain(errors, attempt + 1);
     // Native/managed sessions retain the earlier turn. SDK booked requests are independent: every retry must carry
     // the same bounded contract/catalog and only its immediately preceding, redacted failed answer as data.

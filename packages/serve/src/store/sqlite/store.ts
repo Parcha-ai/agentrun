@@ -14,9 +14,9 @@ import { JOURNAL_FIRST_ID, RunStorage } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { COMMANDS_ONE_ANSWER, COMPUTER_INTERVALS, COMPUTER_INTERVALS_ADDED, COMPUTER_INTERVALS_RUN, DDL, diskUpgrade, HAND_BACKS, HAND_BACKS_AT, HAND_BACKS_KEPT_MS, HAND_BACKS_RUN, IMPORTED_TEMPLATES, IMPORTED_TEMPLATES_KEYS, LEARNING_LEDGER, LEARNING_LEDGER_ADDED, LEARNING_LEDGER_AGENT, LEARNING_LEDGER_BY_HAND, LEARNING_ROWS, LEARNING_SPEND, LEARNING_SPEND_AGENT, LEARNING_SPEND_OF_RUN, ledgerUpgrade, learningRowsUpgrade, listingUpgrade, MINTED_TOKENS, purgeUpgrade, relayUpgrade, NATIVE_COMMANDS_INDEX, PI_TABLE, PI_TABLES, REVISIONS_MCP_PIN, REVISIONS_MONID_PIN, RUN_ATTEMPTS, RUNNERS, RUNNERS_ADDED, RUN_LAUNCH_CENSUS, RUN_LAUNCH_CENSUS_ERASED, RUN_LAUNCH_CENSUS_ERASED_MADE, RUN_LAUNCH_CENSUS_SETTLE, RUNS_COST_UPPER_BOUND, RUNS_LABELS, SCHEMA_VERSION, SETTLED_LIST_STATUS, splitUpgrade, STORE_META_LEDGER_BACKFILLED, STORE_META_LEDGER_RERECORDED, TRIGGER_FIRINGS_HOOKED, TRIGGERS_TEMPLATE_ID, uploadKeysUpgrade, WORKSPACE_ADDED, WORKSPACE_INDEXES } from "../schema.js";
 import {
-  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandTaken, ExternalBodyConflict, Fenced, FiringMoved, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents,
+  ActiveRuns, AgentArchived, AgentDeleting, AgentPurged, CommandRaced, CommandTaken, ExternalBodyConflict, Fenced, FiringMoved, RunFinal, RunPurged, RunnerBelowFloor, RunsMadeFromLeft, SchemaVersionUnknown, STORE_WRITE_DEADLINE_MS, StoreAwaitsServer, StoreBusy, StoreConstraint, StoreFromEarlierVersion, TriggerFull, TriggersLeft, UPLOAD_PREFIX, type AgentRow, type Agents,
   type Claim, type Command, type FiringHooked, type FiringRow, type FiringStatus, type ImportRunInput, type Journal, type NewRevision, type RevisionRow, type RunRow, type Runs,
-  type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
+  type CommandWrite, type JournalReads, type KeptListing, type LaunchSealedWrite, type RunLabels, type UpdatedRun,
   type ReleasedState, type RunState, type SecureRewriteOptions, type Store, type StoreRole, type TemplatePackage, type Templates, type TriggerDef, type TriggerPatch, type TriggerRow, type Triggers, type TriggerScope,
   FINAL_STATES, MCP_REFRESH_CALL_MS, MCP_REFRESH_LEASE_MS, type Learning, type LearningProposal, type LearningSpend, type Live, type LiveRow, type LiveViewerRow, type LiveViewers, type Mcp, type McpCredentialMark, type McpPinRow, type McpRemoved, type McpServerRow, type McpServerWrite, type McpTokensMark, type McpOwnersMark,
   type McpOauth, type McpOauthPendingRow, type SealedKeyRow, type SealedKeys, type SealedSecretRow, type SealedSecrets, type Settings, type SettingRow, type TriggerSettingRow, type TriggerSettings, type Channels, type ChannelAttemptRow, type ChannelPostRow,
@@ -45,7 +45,7 @@ import { inMemory } from "./memory.js";
 import { dropAgentLearning, dropRunLearning, learningRows } from "./learning-rows.js";
 import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteValue, type Statement, type StoreConnection, type Tx } from "./connection.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, NOT_A_LEARNING_RUN, recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord } from "./run-patch.js";
-import { launchDiskOf, readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeLaunchSealed } from "./run-launch.js";
+import { launchDiskOf, readableJson,readLaunch, readLearningStarts, readSeededBefore, readUsageMetadata, writeLaunch, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { mcpRecordKeys } from "../mcp-record-keys.js";
 import type { LedgerRow, SpendRow } from "../../learn/ledger.js";
@@ -1652,6 +1652,7 @@ class SqliteStore implements Store {
       },
       launch: (runId) => readLaunch(db, runId),
       reseedLearning: (runId, learning, epoch) => db.transaction((tx) => writeLaunchLearning(tx, runId, learning, epoch, d.shareLock, clock())),
+      recensus: (runId, census, over) => db.transaction((tx) => writeRecensus(tx, runId, census, over)),
       learningDeadlines: async (runIds) => {
         const out = new Map<string, number>();
         if (runIds.length === 0) return out;
@@ -1670,7 +1671,7 @@ class SqliteStore implements Store {
       projectCheckpoints: (filter) => readProjectCheckpoints(db, filter),
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
       seededBefore: (agentId, at) => readSeededBefore(db, agentId, at),
-      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace }) => {
+      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace, caller }) => {
         // A built-in learning run (a run's grade and merge, queued with its kept learning) is no run of a person's: no list,
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
@@ -1687,6 +1688,8 @@ class SqliteStore implements Store {
         for (const [key, value] of Object.entries(labels ?? {})) (where.push(d.jsonObjectHas("labels")), params.push(key, value));
         if (disk === null) where.push("disk IS NULL");
         else if (disk !== undefined) (where.push("disk = ?"), params.push(disk));
+        // The caller its launch was written with, once, in the run's own transaction (run-caller.ts): bound, never spliced.
+        if (caller !== undefined) (where.push(`EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${d.jsonText(readableJson(d, "run_launch.body"), ["caller"])} = ?)`), params.push(caller));
         // Factory visibility is selected before the page limit: an old parked run must not disappear behind newer
         // history. A person's stopped agentic turn remains continuable; an imported session never executes here.
         if (scope !== undefined) {
@@ -1996,7 +1999,7 @@ class SqliteStore implements Store {
         const rows = await db.all<{ id: string; epoch: number | string; claimed_until: number | string }>(`SELECT id, epoch, claimed_until FROM runs WHERE runner = ? AND claimed_until >= ${n.sql}`, runner, ...n.params);
         return rows.map((row) => ({ runId: row.id, runner, epoch: Number(row.epoch), until: Number(row.claimed_until), from: "running" as const }));
       },
-      claimMany: (runner, k,{ leaseMs = DEFAULT_LEASE_MS } = {}) => this.#claimRuns(runner, leaseMs, { k }),
+      claimMany: (runner, k, { leaseMs = DEFAULT_LEASE_MS, except = [] } = {}) => this.#claimRuns(runner, leaseMs, { k, except }),
       update: async (claim, patch, rows = {}) => {
         if (Array.isArray(rows) || typeof rows !== "object" || rows === null) throw new TypeError("runs.update's third argument is { also?, take?, signInSettleMs? }");
         const { also = [], take = [], signInSettleMs = 0 } = rows;
@@ -3016,8 +3019,8 @@ class SqliteStore implements Store {
 
   /** Claims, in one transaction, the run `runId` when it is claimable, or up to `k` claimable runs oldest first: each read
    *  with its state (the claim's `from`) and moved to its next epoch under the same BEGIN IMMEDIATE, so no other claimer
-   *  takes it between. */
-  async #claimRuns(runner: string, leaseMs: number, pick: { runId: string } | { k: number }): Promise<Claim[]> {
+   *  takes it between. `except`: runs a poll leaves out (claimMany's). */
+  async #claimRuns(runner: string, leaseMs: number, pick: { runId: string } | { k: number; except: readonly string[] }): Promise<Claim[]> {
     if ("k" in pick && !(Number.isSafeInteger(pick.k) && pick.k > 0)) return [];
     return this.#db.transaction(async (tx) => {
       // The clock is read once the transaction holds the writer lock: a claim that waited for another writer runs its
@@ -3031,9 +3034,10 @@ class SqliteStore implements Store {
       // claim of one named run waits for a write in flight on its row (Dialect.claimOneLock), then reads it as it is: a
       // run whose holder is merely writing is never answered held.
       const lock = "runId" in pick ? this.#db.dialect.claimOneLock : this.#db.dialect.claimLock;
+      const except = "except" in pick && pick.except.length > 0 ? ` AND id NOT IN (${pick.except.map(() => "?").join(", ")})` : "";
       const picked = "runId" in pick
         ? await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE id = ? AND ${claimable.sql}${lock}`, pick.runId, ...claimable.params)
-        : await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE ${claimable.sql} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, pick.k);
+        : await tx.all<{ id: string; state: RunState; runner: string | null }>(`SELECT id, state, runner FROM runs WHERE ${claimable.sql}${except} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, ...pick.except, pick.k);
       if (picked.length === 0) return [];
       const stamp = this.#clock();
       const rows = await tx.all<{ id: string; epoch: number; claimed_until: number }>(
@@ -3120,7 +3124,7 @@ class SqliteStore implements Store {
     return { ...claim, until };
   }
 
-  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS }: { leaseMs?: number } = {}): Promise<(Claim | Fenced)[]> {
+  async renewMany(claims: readonly Claim[], { leaseMs = DEFAULT_LEASE_MS, revive = false }: { leaseMs?: number; revive?: boolean } = {}): Promise<(Claim | Fenced)[]> {
     if (claims.length === 0) return [];
     // One transaction for every claim, in a few statements whatever their count: the rows held in one, then one update
     // for each RENEW_CHUNK claims, each claim under its own fence. A runner's 300 claims are never 300 round trips with
@@ -3135,7 +3139,8 @@ class SqliteStore implements Store {
         const chunk = claims.slice(at, at + RENEW_CHUNK);
         // The deadlines' clock (the database's on Postgres) judges each lease and stamps the next one.
         const now = this.#clock();
-        const fences = chunk.map((claim) => claimFence(claim, now));
+        // `revive`: a lease that ran out is renewed too, while the claim's epoch and runner still hold the run (fence.ts).
+        const fences = chunk.map((claim) => claimFence(claim, now, revive ? "revive" : "held"));
         const rows = await tx.all<{ id: string; epoch: number; runner: string; claimed_until: number }>(
           `UPDATE runs SET claimed_until = ${now.sql} + ? WHERE ${fences.map((fence) => `(${fence.where} AND runner = ?)`).join(" OR ")} RETURNING id, epoch, runner, claimed_until`,
           ...now.params, leaseMs, ...fences.flatMap((fence, i) => [...fence.params, chunk[i]!.runner]),
@@ -3228,9 +3233,15 @@ class SqliteStore implements Store {
     await this.#db.write([{ sql: "UPDATE store_meta SET flushes = flushes + 1 WHERE singleton = 1" }], { full: true });
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed }: LaunchSealedWrite = {}): Promise<Command> {
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after }: CommandWrite = {}): Promise<Command> {
     const result = await this.#db.transaction(async (tx) => {
       await lockCommandsOf(tx, runId);
+      // Under the run's commands lock, so no other command of the run lands between this read and the insert.
+      if (after) {
+        // Number: Postgres answers a bigint as text.
+        const newest = await tx.get<{ id: number | string | null }>("SELECT MAX(id) AS id FROM commands WHERE run_id = ? AND kind = ?", runId, after.kind);
+        if (Number(newest?.id ?? 0) !== after.id) throw new CommandRaced(runId, after.kind);
+      }
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).

@@ -49,8 +49,11 @@ import { dayIn, serverZone } from "./environment.js";
 import { instantOf } from "./trigger-adapter.js";
 import { applyBodyOf, compiled, filledPins, filledSource, onServerName, onServers, type Package, packageView, readPackage } from "./templates.js";
 import { INPUTS_DIR } from "./uploads.js";
+import { foldedName } from "./workspace/folded.js";
+import { AGENTS_DIR } from "./workspace/paths.js";
 import { inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF } from "./validate.js";
 import { RUN_FILE_CUT_MAX } from "./run-files.js";
+import { errLine } from "./line-out.js";
 import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 import { PATTERN_MS, PatternTimeout, testPattern } from "./pattern-bound.js";
 import { EvalComputerCleanup, type EvalComputerCleanupIssue } from "./eval-computer-cleanup.js";
@@ -95,6 +98,9 @@ export { ON_DATA_WITH_SERVER };
 export { PATTERN_MS };
 
 const PROMPT_FIELDS = ["description", "runs", "max_cost_usd", "input"];
+/** The run folder's own configuration a case's files never seed, by its folded name (folded.ts foldedName): the agent's
+ *  skills (only the server lays them, from the revision) and Claude's settings and skills, which a harness loads. */
+const OWN_CONFIG_DIRS: readonly string[] = [AGENTS_DIR, ".claude"];
 const CASE_FIELDS = ["parameters", "grants", "mcp", "web", "monid", "learning", "now", "email", "calendar", "feed", "previous", "files"];
 const GRADER_FIELDS: Record<string, string[]> = {
   llm: ["type", "target"],
@@ -580,7 +586,9 @@ export function readCases(dir: string, names?: readonly string[]): { pkg: Packag
     }
     // The case's files: each run's work folder holds them before its first turn, as a run that resumes finds what the run
     // before it left (a keys file, say). Text only, each path in the folder and outside inputs/, which the server fills
-    // with the run's uploads and its message.
+    // with the run's uploads and its message, and outside the agent's own configuration (OWN_CONFIG_DIRS): its skills,
+    // which only the server lays from the revision, and a harness's own settings. That folder's name is folded as a
+    // filesystem that folds names would resolve it (".AGENTS", ".Claude.").
     let files: Record<string, string> | undefined;
     if (c.files !== undefined) {
       if (!isObject(c.files)) bad(`${at}/case.yaml: files is a mapping of a path in the run's work folder to the text that file starts with`);
@@ -590,6 +598,7 @@ export function readCases(dir: string, names?: readonly string[]): { pkg: Packag
           const shown = JSON.stringify(path);
           if (!path || path.startsWith("/") || /[\\\0]/.test(path) || path.split("/").some((part) => part === "" || part === "." || part === "..")) bad(`${at}/case.yaml: files: ${shown} is not a path in the run's work folder (relative, with no empty, . or .. segment)`);
           else if (path.split("/")[0] === INPUTS_DIR) bad(`${at}/case.yaml: files: ${shown} is under ${INPUTS_DIR}/, where the server puts the run's uploads and its message`);
+          else if (OWN_CONFIG_DIRS.includes(foldedName(path.split("/")[0]!))) bad(`${at}/case.yaml: files: ${shown} is under ${foldedName(path.split("/")[0]!)}/, the agent's own configuration (its skills, a harness's settings), which a case never seeds`);
           else if (typeof text !== "string") bad(`${at}/case.yaml: files: ${shown} is the file's text, a string`);
           // An own property, so a path such as __proto__ is a file, never the object's prototype.
           else Object.defineProperty(files, path, { value: text, writable: true, enumerable: true, configurable: true });
@@ -1921,8 +1930,9 @@ export async function evalTemplate(options: EvalOptions): Promise<Report> {
     const { fauxEnvOf } = await import("./server.js");
     const { withoutFaux } = await import("./model.js");
     const serveOptions = options.serve ?? {};
-    // Its run lines go to stderr: stdout is the eval's report.
-    const beside = await runnerBeside(data!, { mcpLoopback: serve.localInstall, mcpOwn: serve.own, ollamaHost: serve.ollamaHost, evalFakes: (agentId) => fakes.get(agentId), harnessInstall, ...(computerCleanup ? { computerLoad: computerCleanup.load } : {}), onLine: (line) => console.error(line), ...(serveOptions.faux ? { env: { ...withoutFaux(process.env), ...fauxEnvOf({ data: data!, ...serveOptions } as Parameters<typeof fauxEnvOf>[0]) } } : {}) }).catch(async (error: unknown) => {
+    // Its run lines go to stderr: stdout is the eval's report. Off the event loop when stderr is a file (line-out.ts), so a
+    // disk that stalls never holds the runner's renews.
+    const beside = await runnerBeside(data!, { mcpLoopback: serve.localInstall, mcpOwn: serve.own, serverFacts: serve.serverFacts, ollamaHost: serve.ollamaHost, evalFakes: (agentId) => fakes.get(agentId), harnessInstall, ...(computerCleanup ? { computerLoad: computerCleanup.load } : {}), onLine: errLine, ...(serveOptions.faux ? { env: { ...withoutFaux(process.env), ...fauxEnvOf({ data: data!, ...serveOptions } as Parameters<typeof fauxEnvOf>[0]) } } : {}) }).catch(async (error: unknown) => {
       await closeServe();
       removeTree(scratch!);
       throw error;

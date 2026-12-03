@@ -1,4 +1,4 @@
-// What a run waits on (GRE-4835): its model requests sent and not answered, read from the booking's records in its
+// What a run waits on: its model requests sent and not answered, read from the booking's records in its
 // journal, and its tool calls made and not returned, read from its Timeline rows.
 import assert from "node:assert/strict";
 import { test } from "node:test";

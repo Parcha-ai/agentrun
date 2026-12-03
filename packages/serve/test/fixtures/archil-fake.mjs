@@ -5,6 +5,9 @@
 //   the real code is not documented, and the workspace does not read it);
 // - a put or an append is invisible until it is acknowledged: the bytes are staged, the call waits on `hold` (a promise
 //   a test can keep pending), and only then are they committed, at once, and the call resolves;
+// - a create (createObject: a PUT with If-None-Match: *, as a live probe showed Archil honour it) is a put that commits
+//   only when nothing is at the key when it is acknowledged, and answers whether it did (false: Archil's 412). Over a
+//   folder it is refused as a put is (the probe did not cover a folder there);
 // - a ranged read takes the Range header itself ("bytes=a-b"): 206 with the slice, 416 past the end;
 // - an append takes at most 1 MiB a call (400 EntityTooLarge above it);
 // - a listing comes in pages of `pageSize` entries: one level under a "/" delimiter, or, recursive, every key flat,
@@ -203,6 +206,18 @@ export class FakeArchilDisk {
     return { status: 206, body: Uint8Array.from(bytes.subarray(start, end + 1)) };
   }
 
+  /** getRange's bytes as one read's body streams, in pieces of 64 KiB. */
+  async *getRangeStream(key, range) {
+    this.#record({ op: "getRangeStream", key, range });
+    if (this.links.has(key)) throw new FakeDiskError(501, "NotImplemented", "Not Implemented");
+    const bytes = this.files.get(key);
+    if (bytes === undefined) throw new FakeDiskError(404, "NoSuchKey", `${key} is not there`);
+    const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+    if (!match) throw new FakeDiskError(400, "InvalidRange", range);
+    const end = Math.min(Number(match[2]), bytes.length - 1);
+    for (let at = Number(match[1]); at <= end; at += 64 * 1024) yield Uint8Array.from(bytes.subarray(at, Math.min(at + 64 * 1024, end + 1)));
+  }
+
   /** With `parentless`: a put or an append whose folder is not there is 404, as staging's Archil answered. */
   #refuseParentless(key) {
     if (!this.parentless) return;
@@ -234,6 +249,22 @@ export class FakeArchilDisk {
     this.files.set(key, staged);
   }
 
+  async createObject(key, body) {
+    this.#record({ op: "createObject", key, size: body.length });
+    this.#refuseParentless(key);
+    this.#refuseHeld(key);
+    const staged = Uint8Array.from(body);
+    const there = () => this.files.has(key) || this.links.has(key);
+    if (this.#linkOnTheWay(key) === undefined && there()) return false;
+    this.#checkFile(key);
+    await this.#ack();
+    if (this.#linkOnTheWay(key) === undefined && there()) return false;
+    this.#checkFile(key);
+    this.#makeParents(key);
+    this.files.set(key, staged);
+    return true;
+  }
+
   async appendObject(key, body) {
     this.#record({ op: "appendObject", key, size: body.length, head: Buffer.from(body.subarray(0, 8)).toString("latin1") });
     if (body.length > APPEND_MAX) throw new FakeDiskError(400, "EntityTooLarge", `an append takes at most ${APPEND_MAX} bytes`);
@@ -246,6 +277,52 @@ export class FakeArchilDisk {
     this.#makeParents(key);
     const before = this.files.get(key) ?? new Uint8Array(0);
     this.files.set(key, Buffer.concat([before, staged]));
+  }
+
+  /** Multipart uploads begun and not yet completed or aborted: id -> { key, parts }. */
+  uploads = new Map();
+  #uploadIds = 0;
+
+  async createUpload(key) {
+    this.#record({ op: "createUpload", key });
+    this.#refuseParentless(key);
+    this.#refuseHeld(key);
+    const uploadId = `upload-${++this.#uploadIds}`;
+    this.uploads.set(uploadId, { key, parts: new Map() });
+    return uploadId;
+  }
+
+  async uploadPart(key, uploadId, partNumber, body) {
+    this.#record({ op: "uploadPart", key, partNumber, size: body.length });
+    const upload = this.uploads.get(uploadId);
+    if (upload === undefined || upload.key !== key) throw new FakeDiskError(404, "NoSuchUpload", `${uploadId} is no upload of ${key}`);
+    upload.parts.set(partNumber, Uint8Array.from(body));
+    return { partNumber, etag: `"${uploadId}-${partNumber}"` };
+  }
+
+  async completeUpload(key, uploadId, parts) {
+    this.#record({ op: "completeUpload", key, parts: parts.length });
+    const upload = this.uploads.get(uploadId);
+    if (upload === undefined || upload.key !== key) throw new FakeDiskError(404, "NoSuchUpload", `${uploadId} is no upload of ${key}`);
+    const bodies = parts.map(({ partNumber, etag }) => {
+      if (etag !== `"${uploadId}-${partNumber}"` || !upload.parts.has(partNumber)) throw new FakeDiskError(400, "InvalidPart", `part ${partNumber} of ${uploadId}`);
+      return upload.parts.get(partNumber);
+    });
+    for (const [at, body] of bodies.entries()) if (at < bodies.length - 1 && body.length < 5 * 1024 * 1024) throw new FakeDiskError(400, "EntityTooSmall", `part ${at + 1} of ${uploadId} is under 5 MiB`);
+    this.#refuseParentless(key);
+    this.#refuseHeld(key);
+    if (this.links.has(key)) throw new FakeDiskError(409, "OperationAborted", `Cannot create the object: an existing object at /${key} blocks the path. Delete or rename it first.`);
+    this.#checkFile(key);
+    await this.#ack();
+    this.#checkFile(key);
+    this.#makeParents(key);
+    this.files.set(key, Buffer.concat(bodies));
+    this.uploads.delete(uploadId);
+  }
+
+  async abortUpload(key, uploadId) {
+    this.#record({ op: "abortUpload", key });
+    this.uploads.delete(uploadId);
   }
 
   async deleteObject(key) {

@@ -319,11 +319,16 @@ export interface RunRow {
  *  its spend that read the journal answer from it after (store-reads/cap.ts). `meters`: /usage's meter figures
  *  (metersOverStore); `spend`: what it spent as a run that reads running reads it (spendOverStore); `learning`: how its
  *  learning ended as GET /stats counts it (store-reads/learning.ts learningCountsOverStore), its state and reason alone,
- *  null for none. */
+ *  null for none; `usage`: GET /runs/{run_id}/usage's answer as it was served at the purge, less its `run_id` (run-usage.ts
+ *  keptRunUsage: figures, codes, a model's, a provider's and a charger's names, times, and a vendor's ids for a browser
+ *  session or a computer, never a prompt, an input, a call's arguments or results, or a file's name), which the route
+ *  answers after the purge; null when none could be read (a run withheld, its sign-in unreadable), absent on a tombstone
+ *  from before it was kept. */
 export interface PurgeKept {
   readonly meters: unknown;
   readonly spend: { readonly usd: number | null; readonly basis?: string };
   readonly learning: { readonly state: string; readonly reason: string | null } | null;
+  readonly usage?: unknown;
 }
 
 /** A run's metrics as its tombstone keeps them (Runs.purge): what the totals and the analytics read of them, never a
@@ -408,6 +413,11 @@ export interface RunLaunchRow {
 export type LaunchSealed = Uint8Array | ((current: Uint8Array | null) => Uint8Array | null);
 export interface LaunchSealedWrite {
   readonly launchSealed?: LaunchSealed;
+}
+/** A command's write (Store.command). `after`: written only while the run's newest command of `kind` is the one of id
+ *  `id` (0: the run has none), the one its writer read and built on; else CommandRaced, and nothing is written. */
+export interface CommandWrite extends LaunchSealedWrite {
+  readonly after?: { readonly kind: string; readonly id: number };
 }
 
 /** Internal authorization fence: lock this settings row and compare its named JSON fields before a guarded write.
@@ -1191,6 +1201,12 @@ export interface Runs {
    *  written only while the run's epoch is still `epoch` and its lease has not run out, else nothing (false: the claim
    *  was lost or lapsed). StoreLaunchMissing when the run has no launch. */
   reseedLearning(runId: string, learning: unknown, epoch: number): Promise<boolean>;
+  /** Writes `census` as run `runId`'s launch census in the place of a marker an end wrote (run-census.ts CensusMarker),
+   *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
+   *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
+   *  marker has not landed yet); "moved" otherwise (a message sealed secrets again, a later end or another count wrote
+   *  the census, the run is gone): a count made for one marker never replaces another census. */
+  recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
    *  that member alone: what a runner reads for a whole batch of claims before any loop starts on them. A run that is no
@@ -1231,8 +1247,10 @@ export interface Runs {
    *  `scope` selects, before the limit, the runs the Agent Factory shows, never an imported one: `active`, every
    *  execution still going (a resumable agentic stop and a built-in learning run included); `review`, unarchived ended
    *  escalations and failures. `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
-   *  only the runs in it (Runs.workspace: the run's own, else its agent's). */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review"; before?: { startedAt: number; id: string }; workspace?: string }): Promise<RunRow[]>;
+   *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
+   *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
+   *  caller's and none's. */
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review"; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
@@ -1339,8 +1357,9 @@ export interface Runs {
    *  whether it landed. `from` is "running" (the claim's own `from` is not kept). */
   claimsOf(runner: string): Promise<Claim[]>;
   /** Claims up to `k` claimable runs for `runner`, oldest first, in one transaction: each at its own epoch + 1, with its
-   *  `from`. A runner fills its free loops with one call. */
-  claimMany(runner: string, k: number, options?: { leaseMs?: number }): Promise<Claim[]>;
+   *  `from`. A runner fills its free loops with one call. `except`: runs left out whatever their state (the runs the
+   *  runner still holds, whose lease may have run out while its process was held: runner.ts). */
+  claimMany(runner: string, k: number, options?: { leaseMs?: number; except?: readonly string[] }): Promise<Claim[]>;
   /** Changes the run's row under `claim`, and in the same commit writes `also` and marks `take`'s command rows taken (a
    *  stop the runner applies itself ends the run with its stop row taken, or neither). Refused, nothing written: Fenced when
    *  the run's epoch is not the claim's; CommandTaken when a command in `take` is taken already, or not the run's. When the
@@ -2155,6 +2174,12 @@ export interface Store {
   /** Reads the store's schema version and its runner floor now, without a lock or a write: a runner reads it at each
    *  renewal (runner/main.ts), and stops once the floor is above the version its build knows. */
   schemaState?(): Promise<StoreSchemaState>;
+  /** The reads the server's readiness check makes (GET /v2/health: host.ts healthOf), on a connection the store keeps for
+   *  them alone: on Postgres a pool of one beside the store's pool (as a renew's lease connection is), so requests holding
+   *  every client of the pool never make a busy server read as not ready. Absent on SQLite, where every call takes its
+   *  turn on the one connection's queue, as these reads always have, and there is no pool to fill; and on a runner's
+   *  store. The server reads the store itself when it is absent. */
+  readonly readiness?: Pick<Store, "agents" | "runners">;
   /** Calls `hint` when the store may have changed under another process's write, so a reader of schemaState reads again
    *  at once rather than at its next timer (runner/main.ts watchFloor). A hint only, which may come for any write, its own
    *  too: SQLite's, from its file. None on Postgres, whose runner reads at each renewal. Answers the unsubscribe. */
@@ -2176,8 +2201,10 @@ export interface Store {
   /** Moves the claim's end to now + `leaseMs`. Fenced when the run's epoch moved on. */
   renew(claim: Claim, options?: { leaseMs?: number }): Promise<Claim>;
   /** Renews every claim in one transaction, each to now + `leaseMs`: a runner's renew of all it holds. Each answer is the
-   *  renewed claim, or Fenced for one whose epoch moved on (nothing written to it; the others renew). */
-  renewMany(claims: readonly Claim[], options?: { leaseMs?: number }): Promise<(Claim | Fenced)[]>;
+   *  renewed claim, or Fenced for one whose epoch moved on (nothing written to it; the others renew). A claim whose lease
+   *  ran out is Fenced too, unless `revive`: then it is renewed while its epoch and runner still hold the run and the run is
+   *  running (fence.ts "revive"), the renew a runner sends once when its loss deadline fired late (runner.ts). */
+  renewMany(claims: readonly Claim[], options?: { leaseMs?: number; revive?: boolean }): Promise<(Claim | Fenced)[]>;
   /** Gives the run back (no runner, no claimed_until; `state` when given; `wakeAt` and `backoffUntil` or none), in a
    *  durable commit (as flush). Fenced when the epoch moved on. Never a final state: the run's end commit is the one write
    *  that makes it final (a release asked for one is refused with a TypeError). */
@@ -2208,8 +2235,9 @@ export interface Store {
   /** One durable commit: every commit before it, of every run, is on the disk when it resolves. Before a call that must
    *  not run twice, at a run's end and when a claim is released. */
   flush(): Promise<void>;
-  /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. */
-  command(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite): Promise<Command>;
+  /** Writes a command for the run. RunFinal when the run is final; unknown runs are refused the same way. CommandRaced when
+   *  `after` names a command of its kind that is no longer the run's newest. */
+  command(runId: string, command: { kind: string; body?: unknown }, options?: CommandWrite): Promise<Command>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
@@ -2392,6 +2420,19 @@ export interface StoreSchemaState {
   readonly runnerFloor: number | null;
   /** The version this build knows (its newest migration on Postgres, SCHEMA_VERSION on SQLite). */
   readonly known: number;
+}
+
+/** A command written on the newest command of its kind its writer read (CommandWrite `after`), when another of that kind
+ *  has landed since: nothing is written, and the writer reads again. */
+export class CommandRaced extends Error {
+  readonly runId: string;
+  readonly kind: string;
+  constructor(runId: string, kind: string) {
+    super(`run ${runId}: a ${kind} command was written since this one's writer read the run's commands, so it was not written`);
+    this.name = "CommandRaced";
+    this.runId = runId;
+    this.kind = kind;
+  }
 }
 
 /** A command for a run that is final, or that does not exist. */

@@ -26,9 +26,15 @@ export const UNWATCHED = "(unwatched answer)";
  *  are live; or hold it, as no script is known yet. */
 export type Tie = { kind: "tied"; exec: string } | { kind: "held"; exec: string } | { kind: "ambiguous"; live: string[] } | { kind: "none" };
 
-/** What a rollout line says of a script: its `exec` line opened it (`input`, the script), or an output finished it (`output`,
- *  that output's text; `failed`, the script failed, as its status header says). */
-export type ScriptEvent = { kind: "opened"; exec: string; input: string } | { kind: "finished"; exec: string; output: string; failed: boolean };
+/** What a rollout line says of a script: its `exec` line opened it (`input`, the script; `yieldMs`, how long Codex waits on
+ *  it before it yields); it yielded (`cell`: its exec's output, or a `wait`'s, said "Script running with cell ID N"); a `wait`
+ *  on its cell began (`yieldMs`, that wait's); or an output finished it (`output`, that output's text; `failed`, the script
+ *  failed, as its status header says; `unrun`, Codex's own words when no script status came back, SCRIPT_STATUS). */
+export type ScriptEvent =
+  | { kind: "opened"; exec: string; input: string; yieldMs: number }
+  | { kind: "yielded"; exec: string; cell: string }
+  | { kind: "waiting"; exec: string; cell: string; yieldMs: number }
+  | { kind: "finished"; exec: string; output: string; failed: boolean; unrun?: string };
 
 /** Codex's status header of an exec's or a wait's output: the text it starts with (its first part), never what the script printed after it. */
 const statusOf = (output: unknown): string =>
@@ -38,6 +44,58 @@ const RUNNING = /^Script running with cell ID (\S+)/;
 /** A script that failed (it threw, or its cell was gone), as its status header says. The rollout's output line has no
  *  status field of its own: this header is the only place Codex says how a script ended. */
 const FAILED = /^Script failed\b/;
+/**
+ * The status headers Codex 0.164.0 puts first on an exec's or a wait's output when its code-mode host ran the script and
+ * said how it went: it completed, failed (threw, or its cell was gone), was terminated (a `wait` with `terminate`), or still
+ * runs (RUNNING). Each is followed by a line of its own ("Wall time ..."). An output that starts with none of them is Codex's
+ * own words, not the script's: the host never ran it to an end it could report (it was not there, did not start, answered
+ * outside its protocol, or died with the script in it). Codex hands those words to the model and ends the turn completed; the
+ * session fails the turn instead (CodeModeDeps.hostFailed), a nested call of that script run first or not. Only the first text
+ * of an output is read: what a script prints comes after Codex's header, never before it. test/code-mode-host-down.test.mjs,
+ * which CI runs on the pinned binary under AGENTRUN_CODEX_REQUIRE_BINARY=1, finds each header in the pinned binary (Codex
+ * builds "Script failed" at run time: a real script that throws holds that one), so a release that rewords one fails there.
+ */
+export const SCRIPT_STATUS: readonly string[] = Object.freeze(["Script completed", "Script failed", "Script terminated", "Script running with cell ID"]);
+/**
+ * Codex's answers to an `exec` the model wrote wrong (no script, or a bad first-line pragma), each by its fixed part (the words
+ * before any detail Codex adds): the model's own mistake, which it reads and can put right in the same turn. No script status
+ * comes with them, and none is owed: Codex answers them from the exec's text alone, before it starts or asks the host, so
+ * they come back the same with no host beside Codex at all (the sweep and the live rows of test/code-mode-host-down.test.mjs).
+ * Each is in the pinned binary (the same test).
+ */
+export const EXEC_MISTAKES: readonly string[] = Object.freeze([
+  "exec expects raw JavaScript source text",
+  "exec pragma must be valid JSON with supported fields `yield_time_ms` and `max_output_tokens`: ",
+  "exec pragma must be a JSON object with supported fields `yield_time_ms` and `max_output_tokens`",
+  "exec pragma must be followed by JavaScript source on subsequent lines",
+  "exec pragma only supports `yield_time_ms` and `max_output_tokens`; got `",
+  "exec pragma fields `yield_time_ms` and `max_output_tokens` must be non-negative safe integers: ",
+  "exec pragma field `yield_time_ms` must be a non-negative safe integer",
+  "exec pragma field `max_output_tokens` must be a non-negative safe integer",
+]);
+/** Whether an output's first text is a script status (a header, then its line's end) or Codex's answer to an exec the model
+ *  wrote wrong: anything else, the host never reported the script. */
+export const scriptStatusSaid = (status: string): boolean =>
+  SCRIPT_STATUS.some((header) => status.startsWith(header) && /^(?:\s|$)/.test(status.slice(header.length))) || EXEC_MISTAKES.some((words) => status.startsWith(words));
+
+/** How long Codex waits on an `exec` before it yields when the script's first-line pragma names no `yield_time_ms` (the pinned
+ *  Codex's default: a script that never ends yields at about 30 s), and on a `wait` that names none (its tool's description:
+ *  10000 ms). */
+export const EXEC_YIELD_MS = 30_000;
+export const WAIT_YIELD_MS = 10_000;
+/** The `yield_time_ms` an exec's first-line pragma (`// @exec: {...}`) names, if it names a valid one. */
+export function execYieldMs(input: string): number {
+  const pragma = /^\s*\/\/\s*@exec:(.*)$/.exec(input.split("\n", 1)[0] ?? "")?.[1];
+  try {
+    return pragma === undefined ? EXEC_YIELD_MS : yieldOf(JSON.parse(pragma), EXEC_YIELD_MS);
+  } catch {
+    return EXEC_YIELD_MS;
+  }
+}
+const yieldOf = (args: unknown, fallback: number): number => {
+  const ms = (args as { yield_time_ms?: unknown } | null)?.yield_time_ms;
+  return typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? ms : fallback;
+};
 
 const textOf = (output: unknown): string =>
   typeof output === "string" ? output : Array.isArray(output) ? output.map((part: { text?: unknown }) => (typeof part?.text === "string" ? part.text : "")).join("\n") : "";
@@ -61,20 +119,28 @@ export class Scripts {
       if (this.open.some((x) => x.exec === id)) return undefined;
       const input = typeof p.input === "string" ? p.input : "";
       this.open.push({ exec: id, input });
-      return { kind: "opened", exec: id, input };
+      return { kind: "opened", exec: id, input, yieldMs: execYieldMs(input) };
     } else if (p.type === "custom_tool_call_output") {
       const at = this.open.findIndex((x) => x.exec === id);
       if (at < 0) return undefined;
-      if (running) this.open[at]!.cell = running[1]!;
-      else return this.finish(at, p.output);
+      if (!running) return this.finish(at, p.output);
+      this.open[at]!.cell = running[1]!;
+      return { kind: "yielded", exec: id, cell: running[1]! };
     } else if (p.type === "function_call" && p.name === "wait") {
       try {
-        const cell = (JSON.parse(String(p.arguments)) as { cell_id?: unknown }).cell_id;
-        if (cell !== undefined) this.waitsOn.set(id, String(cell));
+        const args = JSON.parse(String(p.arguments)) as { cell_id?: unknown; yield_time_ms?: unknown };
+        if (args?.cell_id === undefined) return undefined;
+        const cell = String(args.cell_id);
+        this.waitsOn.set(id, cell);
+        const exec = this.execOn(cell);
+        if (exec !== undefined) return { kind: "waiting", exec, cell, yieldMs: yieldOf(args, WAIT_YIELD_MS) };
       } catch {}
-    } else if (p.type === "function_call_output" && this.waitsOn.has(id) && !running) {
+    } else if (p.type === "function_call_output" && this.waitsOn.has(id)) {
       const at = this.open.findIndex((x) => x.cell === this.waitsOn.get(id));
-      if (at >= 0) return this.finish(at, p.output);
+      if (at < 0) return undefined;
+      if (!running) return this.finish(at, p.output);
+      this.open[at]!.cell = running[1]!;
+      return { kind: "yielded", exec: this.open[at]!.exec, cell: running[1]! };
     }
     return undefined;
   }
@@ -82,7 +148,8 @@ export class Scripts {
   private finish(at: number, output: unknown): ScriptEvent {
     const exec = this.open.splice(at, 1)[0]!.exec;
     this.done.add(exec);
-    return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(statusOf(output)) };
+    const status = statusOf(output);
+    return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(status), ...(scriptStatusSaid(status) ? {} : { unrun: status }) };
   }
 
   /** The unfinished `exec` that yielded on cell `cell`, if any. */
@@ -329,21 +396,31 @@ export function waitResumedText(cell: string, resumed: readonly NestedFact[], bu
 /** waitResumedText, and the calls whose outcome it tells. */
 export function waitResumed(cell: string, resumed: readonly NestedFact[], budget?: ResultBudget): Recovered {
   const told = resumed.map((fact, i) => describeCall(fact, `${i + 1}. ${fact.tool}`, budget));
-  return fitted(told, (cap) => `${waitCutOpener(cell)}${told.map((t) => lineOf(t, cap)).join("\n")}\nNothing else of the script was run again. Check the actual state before relying on it.`, budget);
+  return fitted(told, (cap) => `${waitCutOpener(cell)}${told.map((t) => lineOf(t, cap)).join("\n")}\nNothing else of the script was run again. Check the actual state before relying on it.${declinedTail(resumed)}`, budget);
 }
+
+/** What follows the outcomes when a person declined one of the calls: their answer, not a failure to work around. Without
+ *  it, a model told its script was cut off read the refusal as the stop's and made the same call again, asking the person
+ *  the same question until they cancelled. */
+const DECLINED_TAIL = "\nA refused call (a person declined it, or a setting on this server denies it) is an answer, not a failure: don't make it again. Finish without it, or say what you needed it for.";
+const declinedTail = (facts: readonly NestedFact[]): string => (facts.some((fact) => fact.resumed && !fact.resumed.ran) ? DECLINED_TAIL : "");
 
 /** The words a resumed `wait`'s output opens with (waitResumed): the model is told its cell's script went with the session. */
 const waitCutOpener = (cell: string): string => `The session stopped while waiting on cell ${cell}; that cell's script was cut off. Its calls that waited for a person's approval were answered since, each once:\n`;
 /** The words a cut-off `exec`'s output opens with when it lists its own calls (execRecovery). */
 const EXEC_CUT_OPENER = "The exec was cut short after these calls (the session stopped), and nothing was run again. Their outcomes, in order:\n";
+/** The words a recovered `exec`'s output opens with when the session stopped for a person's approval of one of its calls
+ *  (a call of it was resumed): the stop was the wait for their answer, never a crash to retry past. */
+const EXEC_ANSWERED_OPENER = "The exec stopped at a call that waited for a person's approval, and its script did not go on after their answer; nothing was run again. Its calls' outcomes, in order:\n";
 
 /** What the host's row of an `exec` a recovery answered shows: the model is told its script was cut short, but on the record
  *  those words belong to an exec that failed (recoveredFailed). One that ended ok shows its calls' outcomes alone. */
 export function recoveredRowText(output: string, failed: boolean): string {
   if (failed) return output;
   const cell = /^The session stopped while waiting on cell (\S+);/.exec(output)?.[1];
-  const opener = cell === undefined ? EXEC_CUT_OPENER : waitCutOpener(cell);
-  return output.startsWith(opener) ? output.slice(opener.length) : output;
+  const openers = cell === undefined ? [EXEC_ANSWERED_OPENER, EXEC_CUT_OPENER] : [waitCutOpener(cell)];
+  const opener = openers.find((o) => output.startsWith(o));
+  return opener ? output.slice(opener.length) : output;
 }
 
 /** Whether a cut-off `exec` answered with its recovered output (execRecovery) failed, by the rule a codemode script stopped
@@ -371,8 +448,8 @@ export function execRecovery(facts: readonly NestedFact[], loose: readonly Neste
     const apart = others.length
       ? `\n${others.length} ${others.length === 1 ? "call" : "calls"} ran whose script could not be told (an answer of the model's could not be read to its end):\n${others.map((t) => lineOf(t, cap)).join("\n")}`
       : "";
-    if (own.length === 0) return `The exec was cut short, and no call of its own was recorded; the calls below ran, though which script made them could not be told, so do not run it again to find out.${apart}`;
-    return `${EXEC_CUT_OPENER}${own.map((t) => lineOf(t, cap)).join("\n")}${apart}`;
+    if (own.length === 0) return `The exec was cut short, and no call of its own was recorded; the calls below ran, though which script made them could not be told, so do not run it again to find out.${apart}${declinedTail(loose)}`;
+    return `${facts.some((fact) => fact.resumed) ? EXEC_ANSWERED_OPENER : EXEC_CUT_OPENER}${own.map((t) => lineOf(t, cap)).join("\n")}${apart}${declinedTail([...facts, ...loose])}`;
   }, budget);
 }
 

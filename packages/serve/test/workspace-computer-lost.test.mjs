@@ -19,6 +19,8 @@ import { putSealedKey } from "../dist/server-keys.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { KEEP_MS, readKept, writeKept } from "../dist/workspace/computer-kept.js";
 import { bookedIn } from "../dist/paid-calls.js";
+import { runHands } from "../dist/workspace/run-tools.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
@@ -29,8 +31,11 @@ after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true
 
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
 const GONE = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended` } });
-/** The answer of the call a loss cut: gone, never not_found, saying it was lost and not run again, the provider's words kept. */
-const LOST = (id) => ({ ok: false, error: { code: "gone", message: `the computer ${id} was lost while this call ran, and it was not run again: the connection to ${id} ended. A new computer starts at the next call.` } });
+/** Serve's sentence for a machine its provider refused or no longer has (provider-error-words.ts). */
+const MACHINE = (provider) => `${provider} refused the sandbox, or no longer has it. Try again, and a new one starts.`;
+/** The answer of the call a loss cut: gone, never not_found, saying it was lost and not run again, in serve's words (the
+ *  provider's own are the runner log's). */
+const LOST = (id, provider = "Modal") => ({ ok: false, error: { code: "gone", message: `the computer ${id} was lost while this call ran, and it was not run again: ${MACHINE(provider)}` } });
 
 /** The server's settings in memory, as the store keeps them: a compare-and-set on the JSON text, a prefix read. */
 function memorySettings() {
@@ -71,12 +76,17 @@ function syncedComputer() {
 /**
  * A Mode 2 claim (epoch 3) of a Modal sandbox. Its provider deletes a computer at the call `record.lose(id, method)`
  * picks; `record.attachOf(ref)`, when set, answers the provider's read of a machine in place of its own; `record.refuse`
- * refuses that many creates first. `kept`: the run parked at epoch 2 keeping sandbox c0, which this claim takes back.
- * `synced`: a fake disk; the sandbox is then Daytona's with no DAYTONA_ARCHIL_EGRESS, each one holding the run's folder
- * synced from that disk (syncedComputer). `archil`: a fake disk whose sync.json the Archil mount's park and release
- * record the folder's modes and links in (syncStore), the sandbox Modal's as without it.
+ * refuses that many creates first, each with `record.refusal`. `kept`: the run parked at epoch 2 keeping sandbox c0,
+ * which this claim takes back. `synced`: a fake disk; the sandbox is then Daytona's with no DAYTONA_ARCHIL_EGRESS, each
+ * one holding the run's folder synced from that disk (syncedComputer). `archil`: a fake disk whose sync.json the Archil
+ * mount's park and release record the folder's modes and links in (syncStore), the sandbox Modal's as without it.
+ * `keys`: the provider's saved keys (dummies), in place of the default ones. The runner log lines are `record.lines`.
+ * The sandbox starts at the run's first call of it (computer-for-claim.ts lazyLaunch): the claim makes it as such a call
+ * does, inside a tool call, before it answers, unless `lazy`, which leaves it unmade. The Timeline's starting and ready
+ * lines are `record.said`, each kind told to the run's journal `record.made`, and every call the provider's machines
+ * were sent `record.calls` (method names).
  */
-async function claim({ recreates, kept = false, synced, archil } = {}) {
+async function claim({ recreates, kept = false, synced, archil, keys: saved, lazy = false } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -91,8 +101,9 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
   };
   const sealKey = randomBytes(32);
   const vendor = synced ? "daytona" : "modal";
-  for (const [name, value] of Object.entries(synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" })) await putSealedKey(store, sealKey, name, value);
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lose: () => false, attachOf: undefined, refuse: 0, lostAnswer: GONE };
+  for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
+  // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -107,9 +118,10 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
     list: async () => ({ ok: true, value: [] }),
     async create(spec, context) {
       record.requests.push(context.requestId);
+      await record.gate;
       if (record.refuse > 0) {
         record.refuse -= 1;
-        return { ok: false, error: { code: "vendor", vendor: "modal", message: "Modal answered 503" } };
+        return { ok: false, error: record.refusal };
       }
       record.created.push(spec);
       const id = `c${record.created.length}`;
@@ -119,6 +131,8 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
     async connect(ref) {
       const client = {
         async call(method, params) {
+          record.calls.push(method);
+          record.sent.push([method, params]);
           if (!held.has(ref.id)) return record.lostAnswer(ref.id);
           if (record.lose(ref.id, method)) {
             held.delete(ref.id);
@@ -143,18 +157,21 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
       return { ok: true, value: undefined };
     },
   };
-  // The run's folder: a local one standing in for the Archil folder, its mount minted (counted) at each ask.
+  // The run's folder: a local one standing in for the Archil folder, its mount minted (counted) at each ask. Its other
+  // methods are the local one's, called on it.
   const local = localWorkspace(root);
-  const workspace = Object.assign(Object.create(Object.getPrototypeOf(local)), local);
-  workspace.mountSpec = async () => {
-    record.minted += 1;
-    return local.mountSpec();
+  const own = {
+    mountSpec: async () => {
+      record.minted += 1;
+      return local.mountSpec();
+    },
+    attach: (computer, check) => local.attach(computer, check),
   };
-  workspace.attach = (computer, check) => local.attach(computer, check);
   if (archil) {
     const disk = archilWorkspace(archil, SYNCED);
-    workspace.syncStore = () => disk.syncStore();
+    own.syncStore = () => disk.syncStore();
   }
+  const workspace = new Proxy(local, { get: (target, key) => (key in own ? own[key] : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
   /** The run's claim at `epoch`, on this store and provider: a resume is a later one. */
   const at = (epoch) => computerForClaim({ runId: "run-1", epoch, computer: { kind: "sandbox", provider: vendor } }, store, {
     mode: 2,
@@ -167,14 +184,21 @@ async function claim({ recreates, kept = false, synced, archil } = {}) {
     revokeMount: async () => void (record.revoked += 1),
     inheritMount: () => void (record.inherited += 1),
     onComputerNote: (words) => void record.notes.push(words),
+    log: (line) => void record.lines.push(line),
+    onStarting: (said) => void record.said.push(["starting", said.kind]),
+    onConnected: (said) => void record.said.push(["ready", said.kind]),
+    onMade: (kind) => void record.made.push(kind),
     ...(recreates === undefined ? {} : { recreates }),
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
   const paused = [];
-  /** One call of the computer's, inside a tool call of the run's (its ledger, whose pause the run stops through). */
-  const inCall = (method, params) => bookedIn({ call: "toolu_1", pause: async (refusal) => void paused.push(refusal) }, () => client.call(method, params));
-  return { record, answer, client, inCall, paused, store, at };
+  /** `body` inside a tool call of the run's (its ledger, whose pause the run stops through). */
+  const inTool = (body) => bookedIn({ call: "toolu_1", pause: async (refusal) => void paused.push(refusal) }, body);
+  /** One call of the computer's, inside a tool call of the run's. */
+  const inCall = (method, params) => inTool(() => client.call(method, params));
+  if (!lazy && answer.computer.lazy) await inTool(() => answer.computer.lazy.make());
+  return { record, answer, client, inCall, inTool, paused, store, at, workspace };
 }
 
 const STAT = ["files.stat", { path: "/workspace" }];
@@ -223,7 +247,7 @@ test("a lost synced sandbox: the new one is pushed the disk's folder and the cla
   for (const name of ["a.txt", "b.txt", "c.txt"]) disk.files.set(`${SYNCED}/${name}`, Buffer.from(name));
   const { record, answer, inCall } = await claim({ synced: disk });
   record.lose = (id, method) => id === "c1" && method === "files.stat";
-  assert.deepEqual(await inCall(...STAT), LOST("c1"));
+  assert.deepEqual(await inCall(...STAT), LOST("c1", "Daytona"));
   const before = disk.calls.length;
   const ran = await inCall("exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 });
   assert.equal(ran.ok, true, JSON.stringify(ran));
@@ -240,7 +264,7 @@ test("a lost synced sandbox found by an exec, which syncs after it: that sync st
   record.lose = (id, method) => id === "c1" && method === "exec.run";
   const before = disk.calls.length;
   const exec = ["exec.run", { argv: ["sh", "-c", "echo made by the exec > out.txt"], cwd: "/workspace", timeoutMs: 10_000 }];
-  assert.deepEqual(await inCall(...exec), LOST("c1"));
+  assert.deepEqual(await inCall(...exec), LOST("c1", "Daytona"));
   const ran = await inCall(...exec);
   assert.equal(ran.ok, true, JSON.stringify(ran));
   assert.equal(record.created.length, 2, "a new sandbox, c2, ran it");
@@ -275,7 +299,7 @@ test("two calls in flight when a hosted provider's vendor deletes the sandbox (i
   record.lostAnswer = (id) => ({ ok: false, error: { code: "not_found", message: deleted(id) } });
   record.lose = (id) => id === "c1";
   const both = await Promise.all([inCall(...STAT), inCall(...STAT)]);
-  const words = `the computer c1 was lost while this call ran, and it was not run again: ${deleted("c1")}. A new computer starts at the next call.`;
+  const words = `the computer c1 was lost while this call ran, and it was not run again: ${MACHINE("Modal")}`;
   assert.deepEqual(both, [{ ok: false, error: { code: "gone", message: words } }, { ok: false, error: { code: "gone", message: words } }], "a not_found would read as a file or program not there, and a shell's fallback would send its command again");
   assert.equal(record.created.length, 1, "nothing made while they ran");
   assert.equal((await inCall(...STAT)).ok, true, "the next call ran on the new sandbox");
@@ -286,8 +310,9 @@ test("two calls in flight when a hosted provider's vendor deletes the sandbox (i
 test("a call outside the run's tool calls (the run's end, the owner's channel) gets the loss's answer and starts nothing", async () => {
   const { record, client, answer } = await claim();
   record.lose = (id) => id === "c1";
-  assert.deepEqual(await client.call(...STAT), GONE("c1"), "the call that found the loss answers in the provider's own words");
-  assert.deepEqual(await client.call(...STAT), GONE("c1"), "and so does the next one");
+  const gone = { ok: false, error: { code: "gone", message: MACHINE("Modal") } };
+  assert.deepEqual(await client.call(...STAT), gone, "the call that found the loss answers in serve's words");
+  assert.deepEqual(await client.call(...STAT), gone, "and so does the next one");
   assert.equal(record.created.length, 1);
   await answer.release();
 });
@@ -297,7 +322,7 @@ test("the loss once `recreates` new sandboxes were started stops the run at once
   record.lose = () => true;
   assert.deepEqual(await inCall(...STAT), LOST("c1"), "the first loss: a new one may still be started");
   assert.deepEqual(paused, []);
-  const words = "computer_unavailable: the run's sandbox was lost 2 times, and a run starts at most 1 new one in place of a lost one: the connection to c2 ended.";
+  const words = `computer_unavailable: the run's sandbox was lost 2 times, and a run starts at most 1 new one in place of a lost one: ${MACHINE("Modal")}`;
   const stopped = await inCall(...STAT);
   assert.deepEqual(stopped, { ok: false, error: { code: "not_found", message: words } }, "the call that lost the one new sandbox ends the run");
   assert.equal(record.created.length, 2, "one new one, which is lost too");
@@ -316,13 +341,37 @@ test("a start that fails answers its words and counts for nothing: the next call
   for (let i = 0; i < 2; i++) {
     const refused = await inCall(...STAT);
     assert.equal(refused.ok, false);
-    assert.equal(refused.error.message, "the connection to c1 ended; a new sandbox could not be started: Modal answered 503");
+    // "Modal answered 503", by the one text table: down; Modal's own words are the runner log's.
+    assert.equal(refused.error.message, "the computer c1 was lost, and a new one could not be started: Modal couldn't be reached. Try again, or pick another place in Settings.");
   }
   const next = await inCall(...STAT);
   assert.equal(next.ok, true, "the third try started one, though the bound is 1");
   assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1", "run-1#3#lost-1", "run-1#3#lost-1"], "each try under the same request");
   assert.deepEqual(record.released, [["c1", "delete"]], "the lost one let go once");
   assert.deepEqual(paused, []);
+  await answer.release();
+});
+
+test("a loss and a failed replacement start whose words carry the provider's own key (opaque, no secret's shape): the runner log lines have the words, never the key", async () => {
+  // Dummy keys, neither of a secret's shape: only the provider's keys, passed to the loss's log line, cut them.
+  const TOKEN = "plain-modal-token-for-tests";
+  const SECRET = "plain-modal-secret-for-tests";
+  const { record, inCall, answer } = await claim({ keys: { MODAL_TOKEN_ID: TOKEN, MODAL_TOKEN_SECRET: SECRET } });
+  record.lose = (id) => id === "c1";
+  record.lostAnswer = (id) => ({ ok: false, error: { code: "gone", message: `the connection to ${id} ended for ${TOKEN}` } });
+  const cut = await inCall(...STAT);
+  assert.equal(cut.ok, false);
+  record.refuse = 1;
+  record.refusal = { code: "vendor", vendor: "modal", message: `Modal answered 503 to ${TOKEN}:${SECRET}` };
+  const refused = await inCall(...STAT);
+  assert.equal(refused.ok, false);
+  for (const words of [cut.error.message, refused.error.message]) assert.ok(!words.includes(TOKEN) && !words.includes(SECRET), words);
+  for (const [site, mark] of [["lost", "the connection to c1 ended"], ["lost-start", "Modal answered 503"]]) {
+    const lines = record.lines.filter((line) => line.includes(mark));
+    assert.equal(lines.length, 1, `${site}: one runner log line: ${JSON.stringify(record.lines)}`);
+    assert.ok(lines[0].startsWith(`run run-1 ${site}: `), lines[0]);
+    assert.ok(!lines[0].includes(TOKEN) && !lines[0].includes(SECRET), `${site}: the provider's keys are cut from the log line: ${lines[0]}`);
+  }
   await answer.release();
 });
 
@@ -384,4 +433,218 @@ test("a kept sandbox replaced under this claim, then parked, is kept as the new 
   assert.equal(resumed.computer.computer.id, "c1", "it took back c1");
   assert.equal(resumed.computer.check.epoch, 3, "its mount read back under epoch 3");
   await resumed.release();
+});
+
+// A sandbox starts at the run's first call of it (computer-for-claim.ts lazyLaunch), not at the claim: one no tool call
+// uses is never made. Serve's words for a call before it is made, outside a tool call (computer-for-claim.ts
+// NO_COMPUTER_YET).
+const NO_COMPUTER_YET = "there is no computer yet: the run's sandbox starts at its first tool call that uses it";
+const intervalsOf = async (store) => (await store.computerIntervals.forRun("run-1")).map((one) => [one.providerId, one.endedAt !== null]);
+
+test("a sandbox no tool call uses is never made: the claim rents nothing, mints no mount, books no time and says nothing, and its release lets nothing go", async () => {
+  const { record, answer, store } = await claim({ lazy: true });
+  assert.deepEqual(record.requests, [], "no create asked");
+  assert.equal(record.minted, 0, "no mount credential minted");
+  assert.deepEqual(record.said, [], "no starting line on the Timeline");
+  assert.deepEqual(record.made, [], "nothing told to the run's journal");
+  assert.equal(await answer.computer.lazy.made(), false);
+  await answer.release();
+  assert.deepEqual([record.requests, record.released], [[], []], "the release made none and let none go");
+  assert.deepEqual(await intervalsOf(store), [], "no computer time");
+});
+
+test("a sandbox never made holding an Archil mount or a synced folder: its release records and syncs nothing, through no computer, and does not fail", async () => {
+  for (const [what, options] of [["an Archil mount", { archil: new FakeArchilDisk() }], ["a synced folder", { synced: new FakeArchilDisk() }]]) {
+    const disk = options.archil ?? options.synced;
+    const { record, answer } = await claim({ ...options, lazy: true });
+    const before = disk.calls.length;
+    await answer.release();
+    assert.deepEqual(record.calls, [], `${what}: no call to a computer`);
+    assert.deepEqual(disk.calls.slice(before).filter((call) => call.op === "putObject"), [], `${what}: nothing written to the disk`);
+    assert.deepEqual([record.requests, record.released], [[], []], `${what}: none made, none let go`);
+  }
+});
+
+test("the first call inside a tool call makes it once, as a start at the claim does: its starting and ready lines inside that call, its mount minted then, the run's journal told; concurrent first calls share the one start", async () => {
+  const { record, answer, client, inTool, store } = await claim({ lazy: true });
+  const answers = await inTool(async () => {
+    record.said.push(["tool_use"]);
+    const both = await Promise.all([client.call(...STAT), client.call(...STAT)]);
+    record.said.push(["tool_result"]);
+    return both;
+  });
+  assert.deepEqual(answers.map((one) => one.ok), [true, true], JSON.stringify(answers));
+  assert.deepEqual(record.requests, ["run-1#3"], "one create, the claim's own request");
+  assert.deepEqual(record.said, [["tool_use"], ["starting", "sandbox"], ["ready", "sandbox"], ["tool_result"]], "the Timeline's lines between the call's tool_use and its tool_result");
+  assert.equal(record.minted, 1, "the run's mount minted for it");
+  assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
+  assert.deepEqual(record.created[0].labels, { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "the claim's labels");
+  assert.deepEqual(record.made, ["sandbox"], "told to the run's journal once");
+  assert.equal(answer.computer.computer.id, "c1");
+  assert.equal(await answer.computer.lazy.made(), true);
+  assert.deepEqual(await intervalsOf(store), [["c1", false]]);
+  assert.equal((await inTool(() => client.call(...STAT))).ok, true);
+  assert.equal(record.created.length, 1, "a later call goes to it");
+  await answer.release();
+  assert.deepEqual(record.released, [["c1", "delete"]]);
+  assert.deepEqual(await intervalsOf(store), [["c1", true]]);
+});
+
+test("a call outside the run's tool calls before it is made (the owner's channel, the run's end) starts nothing and answers that there is no computer yet; the next tool call makes it", async () => {
+  const { record, answer, client, inCall } = await claim({ lazy: true });
+  assert.deepEqual(await client.call(...STAT), { ok: false, error: { code: "refused", message: NO_COMPUTER_YET } });
+  await assert.rejects(answer.computer.lazy.make(), { message: NO_COMPUTER_YET }, "made as a call makes it: not outside a tool call");
+  assert.deepEqual(record.requests, [], "nothing made");
+  assert.equal((await inCall(...STAT)).ok, true, "a tool call makes it");
+  assert.equal(record.created.length, 1);
+  await answer.release();
+});
+
+test("a sandbox made at its first call and then lost is started again as any is: under the claim's labels and its own request, its mount minted anew", async () => {
+  const { record, answer, inCall } = await claim({ lazy: true });
+  assert.equal((await inCall(...STAT)).ok, true, "made at the first call");
+  record.lose = (id, method) => id === "c1" && method === "files.stat";
+  assert.deepEqual(await inCall(...STAT), LOST("c1"));
+  assert.equal((await inCall(...STAT)).ok, true, "a new one serves the next call");
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#lost-1"]);
+  assert.deepEqual(record.created[1].labels, record.created[0].labels);
+  assert.notEqual(record.created[1].mount, undefined, "the run's folder mounted in the new one");
+  assert.deepEqual([record.minted, record.revoked], [2, 1], "the lost one's credential removed, a new one minted");
+  assert.deepEqual(record.notes, ["Its computer was lost; started a new one (c2)."]);
+  assert.deepEqual(record.made, ["sandbox"], "the journal told once: the new one is the claim's own as the first was");
+  await answer.release();
+  assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]]);
+});
+
+test("a first start that fails ends the run in the start's words, at the call that asked, and every later call answers them, making nothing", async () => {
+  const { record, answer, inCall, paused, store } = await claim({ lazy: true });
+  record.refuse = 1;
+  const refused = await inCall(...STAT);
+  assert.equal(refused.ok, false);
+  assert.match(refused.error.message, /Modal couldn't be reached/, refused.error.message);
+  assert.deepEqual(paused.map((one) => [one.refuse, one.forGood]), [[refused.error.message, true]], "the run stopped for good in them");
+  assert.deepEqual(await inCall(...STAT), refused, "a later call answers the same");
+  assert.deepEqual(record.requests, ["run-1#3"], "tried once");
+  assert.deepEqual(await intervalsOf(store), []);
+  assert.equal(record.revoked, 1, "the mount credential minted for it removed");
+  await answer.release();
+});
+
+test("a park with nothing made keeps nothing, and the run's next claim starts its sandbox at its first call again; one made is kept as one made at the claim is", async () => {
+  const unmade = await claim({ lazy: true });
+  assert.equal(await unmade.answer.park("approval"), false, "nothing to keep");
+  assert.equal(await readKept(unmade.store.settings, "run-1"), undefined, "no kept row");
+  const resumed = await unmade.at(4);
+  assert.deepEqual(unmade.record.requests, [], "the resume made nothing either");
+  assert.equal(await resumed.computer.lazy.made(), false, "its sandbox starts at its first call");
+  await resumed.release();
+  assert.deepEqual(unmade.record.released, []);
+
+  const made = await claim({ lazy: true });
+  assert.equal((await made.inCall(...STAT)).ok, true);
+  assert.equal(await made.answer.park("approval"), true, "the park keeps the one the first call made");
+  const row = await readKept(made.store.settings, "run-1");
+  assert.deepEqual([row.id, row.kind, row.epoch], ["c1", "sandbox", 3]);
+  const back = await made.at(4);
+  assert.equal(back.computer.computer.id, "c1", "the next claim takes it back");
+  assert.equal(back.computer.lazy, undefined, "a kept one taken back is there at the claim");
+  assert.equal(made.record.created.length, 1);
+  await back.release();
+});
+
+test("a Mode 2 sandbox's folder: mounted when it is made, at the run's first call of it; filing makes none; a later file write goes to the computer", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  assert.deepEqual([record.requests, record.minted], [[], 0], "the run's tools made nothing and minted no mount");
+  await hands.filed.write("filed.txt", "filed\n");
+  assert.deepEqual(record.requests, [], "filing into the run's folder makes no sandbox");
+  const before = record.calls.length;
+  await inTool(() => hands.workspace.write("note.txt", "written\n"));
+  assert.equal(record.created.length, 1, "the first write made it");
+  assert.equal(record.minted, 1, "its mount minted then");
+  assert.notEqual(record.created[0].mount, undefined, "the run's folder mounted in it");
+  assert.ok(record.calls.slice(before).some((method) => method.startsWith("files.")), `the write went to the computer: ${JSON.stringify(record.calls.slice(before))}`);
+  const later = record.calls.length;
+  await inTool(() => hands.workspace.write("again.txt", "again\n"));
+  assert.ok(record.calls.slice(later).some((method) => method.startsWith("files.")), "and so does a later one");
+  assert.equal(record.created.length, 1);
+  hands.ending();
+  await answer.release();
+});
+
+/** Waits (bounded) until `ready()` holds. */
+async function until(ready) {
+  for (let tries = 0; !ready() && tries < 400; tries += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+test("a Mode 2 filing made while the run's first start is underway waits for it and goes through the computer, never over the disk its mount holds; a filing with no start underway makes none", async () => {
+  const { record, answer, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  await hands.filed.write("before.txt", "before\n");
+  assert.deepEqual(record.requests, [], "a filing with no start underway makes none");
+  let open;
+  record.gate = new Promise((resolve) => (open = resolve));
+  const first = inTool(() => hands.workspace.write("note.txt", "written\n"));
+  await until(() => record.requests.length === 1);
+  assert.equal(record.requests.length, 1, "the first write's create is underway, held open");
+  const filing = hands.filed.write("filed.txt", "filed\n");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  open();
+  await Promise.all([first, filing]);
+  // A write lands as a temporary file moved into place: the filing's name is in one of the computer's file calls.
+  const filed = record.sent.filter(([method, params]) => method.startsWith("files.") && JSON.stringify(params ?? {}).includes("/filed.txt"));
+  assert.ok(filed.length > 0, `the filing went through the computer: ${JSON.stringify(record.sent.map(([method]) => method))}`);
+  assert.equal(record.created.length, 1, "the one start");
+  hands.ending();
+  await answer.release();
+});
+
+test("a first start whose run's folder its sandbox does not read back (the attach refused) ends the run in those words, code computer_unavailable as at the claim: the sandbox let go, its time ended, and a later call answers the same and makes no second one", async () => {
+  const { record, answer, inTool, paused, store, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  // The provider reads back no mount in the sandbox it made.
+  record.attachOf = (ref) => ({ ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none" } } });
+  const refused = await inTool(() => hands.workspace.write("note.txt", "written\n")).then(() => undefined, (error) => error);
+  assert.ok(refused instanceof Error, "the first call fails");
+  assert.equal(refused.code, "computer_unavailable", `${refused.code}: ${refused.message}`);
+  assert.match(refused.message, /did not say what it mounts/);
+  assert.deepEqual(paused.map((one) => [one.refuse, one.forGood]), [[refused.message, true]], "the run stopped for good in them");
+  assert.deepEqual(record.released, [["c1", "delete"]], "the sandbox let go");
+  assert.deepEqual(await intervalsOf(store), [["c1", true]], "its time ended");
+  const again = await inTool(() => hands.workspace.write("again.txt", "again\n")).then(() => undefined, (error) => error);
+  assert.equal(again?.message, refused.message, "a later call answers the same");
+  assert.equal(record.created.length, 1, "no second create");
+  hands.ending();
+  await answer.release();
+});
+
+test("while a first start sets its sandbox up, only the set-up's own calls reach it: a tool call's direct computer call waits for the start and, when the set-up fails, runs nothing and answers its words; the owner's channel gets no computer yet", async () => {
+  const { record, answer, client, inCall, inTool, workspace } = await claim({ lazy: true });
+  const hands = await runHands(workspace, answer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  // A slow read-back that then finds no mount: the set-up fails once `open` lets it answer.
+  let open;
+  const held = new Promise((resolve) => (open = resolve));
+  let reading = false;
+  record.attachOf = async (ref) => {
+    reading = true;
+    await held;
+    return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none" } } };
+  };
+  const first = inTool(() => hands.workspace.write("note.txt", "written\n")).then(() => undefined, (error) => error);
+  await until(() => reading);
+  assert.ok(reading, "the set-up's read-back is underway");
+  const from = record.sent.length;
+  const direct = inCall(...STAT);
+  const owner = await client.call(...STAT);
+  assert.deepEqual(owner, { ok: false, error: { code: "refused", message: NO_COMPUTER_YET } }, "the owner's channel: no computer yet");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(record.sent.slice(from), [], "nothing reached the sandbox while it was set up");
+  open();
+  const refused = await first;
+  assert.ok(refused instanceof Error, "the start failed");
+  assert.deepEqual(await direct, { ok: false, error: { code: "refused", message: refused.message } }, "the direct call answers the start's words");
+  assert.deepEqual(record.sent.slice(from), [], "and ran nothing on it");
+  assert.deepEqual(record.released, [["c1", "delete"]]);
+  hands.ending();
+  await answer.release();
 });

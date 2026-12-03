@@ -417,17 +417,18 @@ test("the heartbeat check, on an injected clock and file times: younger than twi
 // machine with no Go has none). The fake docker never runs it: the provider only copies and binds it.
 const DAEMON = fileURLToPath(new URL(`../../computer/dist/computerd-linux-amd64`, import.meta.url));
 
-test("a box-placed run gets its Docker computer through the runner process (the composer's claim): made under its run's labels with its folder mounted, never refused; a runner-placed run beside it gets none", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run npm run build:daemon -w @parcha/agentrun-computer (CI's build job does)" }, async (t) => {
+test("a box-placed run gets its Docker computer through the runner process (the composer's claim): made under its run's labels with its folder mounted, never refused; a runner-placed run beside it gets none", { skip: !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)" }, async (t) => {
   // A fresh host first on the runner's PATH (docker-host-fake.mjs): it keeps its images (none yet; the provider builds the
   // recipe's there first) over the computer package's fake docker, which answers run, inspect, exec (the daemon's hello)
-  // and rm. No Docker is reached. The daemon answers hello and no file call, so the box-placed run holds once its computer
+  // and rm. No Docker is reached. The computer is made at the run's first tool call that uses it: each run's model calls
+  // bash first, then answers. The daemon answers hello and no file call, so the box-placed run holds once its computer
   // is attached: the case reads what the runner made, then stops the runner.
   const docker = dockerHost();
   const shim = docker.dir;
-  const fake = await fakeAnthropic({ reply: () => ({ text: "Done." }) });
+  const fake = await fakeAnthropic({ reply: (request) => (Object.keys(request.results ?? {}).length === 0 ? { tool: { name: "bash", input: { command: "true" } } } : { text: "Done." }) });
   t.after(() => fake.close());
   const { dir, kind, plant, open } = await storePlant(t, {
-    agent: { instructions: "Answer." },
+    agent: { instructions: "Answer.", tools: ["bash"] },
     runs: [["run-box", "box", { mode: "sandbox", box: "docker" }], ["run-here", "here", { mode: "runner" }]],
   });
   const child = runnerChild(t, ["--data", dir, "--loops", "2"], {

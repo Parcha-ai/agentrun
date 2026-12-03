@@ -18,10 +18,23 @@ export type { AlsoRow, Claim, Command, Journal };
 export const cutAtLimit = (tokens?: number): string =>
   `the model stopped at its output limit${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` (${tokens} tokens)` : ""} before finishing its answer`;
 
+/** Why a run failed, kept on its end (EndData.stop) and served as its error's `details.reason`: the answer it would end on
+ *  was cut at the model's output limit (loop.ts cutOf `limit`), read from the answer's stop, never from the words. */
+export const OUTPUT_LIMIT = "output_limit";
+
 /** Why a run ends failed when the answer it would end on was cut at the output its cap limited it to (a CLI's turn_end
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
 export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
   `the run's ${money(cut.capUsd)} cap stopped the model${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` at ${tokens} tokens` : ""} before it finished its answer: raise the cap to at least $${cut.raiseToUsd.toFixed(2)} to let it finish`;
+
+/** The words of a run cut at the model's output limit (cutAtLimit), and of one its cap cut (cutByCap, the cap as money
+ *  says it). */
+export const CUT_AT_LIMIT = /^the model stopped at its output limit( \(\d+ tokens\))? before finishing its answer$/;
+export const CUT_BY_CAP = /^the run's \$\d+(\.\d+)? cap stopped the model( at \d+ tokens)? before it finished its answer: raise the cap to at least \$\d+\.\d{2} to let it finish$/;
+
+/** Whether a failed run's summary says its answer was cut (cutAtLimit or cutByCap): the run ended on text the model wrote
+ *  and never finished, which its read serves as the answer, cut as it came. */
+export const cutAnswerEnd = (summary: string | null | undefined): boolean => typeof summary === "string" && (CUT_AT_LIMIT.test(summary) || CUT_BY_CAP.test(summary));
 
 /** What the step keeps with its end-of-run turn as the turn is first asked (EndOfRunTurn ask's `keep`): written with the
  *  turn's prompt, durable before the turn's first request leaves. */
@@ -184,6 +197,10 @@ export interface LoopDeps {
    *  claim's run folder may be a later claim's. Never the signal's reason, which a shutdown sets before a loss can.
    *  Absent: unknown, and nothing is swept. */
   stillHolds?: () => boolean | Promise<boolean>;
+  /** Whether this runner lost the claim (its fence, as stillHolds reads it) while it goes on claiming, never once it is
+   *  closing: its next poll may claim the run again, so the run's spec leaves its computer running for that claim
+   *  (spec-holds.ts, computer-left.ts). Absent: no, and a lost claim's computer goes as before. */
+  claimLost?: () => boolean;
   /** A learning child's (a check's replay run, an audit's shadow run): aborted at its deadline (runner.ts
    *  cancelOverdue), after which its loop sends no model request; the runner's cancel then stops it. Absent for any other
    *  run. */

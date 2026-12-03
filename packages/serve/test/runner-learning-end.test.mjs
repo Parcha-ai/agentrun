@@ -16,6 +16,9 @@ import { startRunner } from "../dist/runner/runner.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { mergesOf } from "./learn-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { runReflect } = await import("../dist/store-reads/journal.js");
@@ -99,7 +102,7 @@ async function world(t, body, launchOf, setup = async () => {}) {
   return { dir, server, launch, start, ended, turnOf, textsOn };
 }
 
-const runner = (learning) => (dir) => ({ input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, ...(learning ? { learning: learning(dir) } : {}) });
+const runner = (learning) => (dir) => ({ input: { content: "Follow the script." }, title: "t", place: { mode: "runner" }, caller: CALLER, ...(learning ? { learning: learning(dir) } : {}) });
 /** A learning start over agent-1's learning as it is now (its definition's compile_after says when it is asked to compile). */
 const learnsFrom = (dir, server) => seedOf(dir, server, "agent-1").then((seed) => runner(() => ({ seed: seed.sha, section: "" }))(dir));
 /** The compile turn's first ask among a run's user messages. */
@@ -115,13 +118,13 @@ test("a learning agent's run with its owner's feedback, through a real runner, i
   assert.deepEqual(turn.users, ["Follow the script.", FEEDBACK], "the job's message, then the owner's feedback");
   const kept = await w.server.learning.proposal("run-1");
   assert.deepEqual([kept?.proposal?.state, kept?.proposal?.corrections, kept?.proposal?.workflows], ["merged", 1, undefined], JSON.stringify(kept?.proposal));
-  assert.equal(kept.proposal.detail, said.merged([], 1, []));
+  assert.equal(kept.proposal.detail, said.merged([], 1, [], 0, "now"), "no learned workflow answers the job: the correction applies from the next run");
   assert.equal(kept.proposal.look_back_usd, 0, "nothing asked, nothing spent");
   assert.deepEqual((await mergesOf(w.server, "agent-1", "run-1")).map((save) => save.id), [kept.proposal.merged], "one save of the agent's learning, by the run");
   const texts = await w.textsOn(kept.proposal.merged, ["corrections.md"]);
   assert.ok(texts["corrections.md"].includes(FEEDBACK), texts["corrections.md"]);
   const end = await runLearningEnd(w.server, "run-1");
-  assert.deepEqual({ state: end?.state, reason: end?.reason, detail: end?.detail }, { state: "merged", reason: null, detail: said.merged([], 1, []) }, "the run's learning end reads it");
+  assert.deepEqual({ state: end?.state, reason: end?.reason, detail: end?.detail }, { state: "merged", reason: null, detail: said.merged([], 1, [], 0, "now") }, "the run's learning end reads it");
 });
 
 test("a run that does not learn, through the same runner, is asked nothing and keeps nothing", async (t) => {
@@ -386,7 +389,7 @@ test("compile: a draft the checks refuse goes back with their words, up to 3 tim
   const kept = await w.server.learning.proposal("run-1");
   const json = "workflows/answer/workflow.json";
   assert.deepEqual([kept?.proposal?.state, kept?.proposal?.corrections, kept?.proposal?.workflows], ["merged", 1, [{ file: json, name: "answer" }]], JSON.stringify(kept?.proposal));
-  assert.equal(kept.proposal.detail, said.merged([{ name: "answer" }], 1, []));
+  assert.equal(kept.proposal.detail, said.merged([{ name: "answer" }], 1, [], 0, "now"), "the draft it kept was told the correction");
   const { compiled } = kept.proposal;
   assert.equal(compiled.workflow, "answer");
   assert.deepEqual(compiled.attempts.map(({ ok }) => ok), [false, false, true]);

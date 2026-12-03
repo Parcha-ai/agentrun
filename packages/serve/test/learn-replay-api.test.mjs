@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { agentRunLearningKey } from "../dist/agent-run-learning.js";
+import { noteRunLearning } from "../dist/agent-run-learning.js";
 import { GRADES_KEPT, promotionsOf, recordPromotion } from "../dist/learn/promote.js";
 import { putLearning } from "./learn-support.mjs";
 import { putPromotions } from "./learned-workflow-seed-support.mjs";
@@ -220,11 +220,11 @@ test("an owner's replay of an agent whose definition has no learning, after a ru
   const { api, store, replay, runs } = await world(t, { graded: 4, learning: false });
   const settings = { compile_after: 2 };
   // The asking run as its start makes it (runs-over-store.ts startRun, which needs a model gateway for its key, which
-  // this server has none of): its launch with the settings, and its agent's row naming it after the revision's save.
+  // this server has none of): its launch with the settings, and its name among its agent's after the revision's save.
   const launch = (await store.runs.launch(runs[0])).body;
   const asking = randomUUID();
   await store.runs.create({ id: asking, agentId: "source", revisionId: (await store.agents.get("source")).currentRevision }, { body: { ...launch, input: { content: "What is 9 plus 42?" }, learning: { ...launch.learning, settings } } });
-  await store.settings.put(agentRunLearningKey("source"), { runs: [{ run: asking, at: Date.now() }] });
+  await noteRunLearning(store, "source", asking, Date.now());
   await follow(api, asking, ["completed"], { deadlineMs: 60_000 });
 
   const started = await replay();

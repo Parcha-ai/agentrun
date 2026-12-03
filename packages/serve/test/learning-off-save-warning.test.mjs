@@ -1,7 +1,8 @@
 // An agent saved asking to learn (learning: true, or the loop's object) on a server whose learning switch is off
 // (--learning off, AGENTRUN_SERVE_LEARNING=off): the save still answers 201 (200 for an edit) and keeps learning as the
 // definition says, and its `warnings` say at `definition.learning` (reason not_allowed) that this server's runs learn
-// nothing until the switch is on. No such warning with the switch on, nor for a definition that does not ask to learn.
+// nothing until the switch is on; every later read of the agent says the same in its `learning` block. No such warning
+// with the switch on, nor for a definition that does not ask to learn.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -19,7 +20,10 @@ test("learning: true under the server's learning off is saved (201, reads back l
   const made = await api("POST", "/agents", agent("muted", { learning: true, instructions: "Answer the question." }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   assert.equal(made.body.definition.learning, true, "reads back as learning");
-  assert.equal((await api("GET", "/agents/muted")).body.definition.learning, true, "and so does a read");
+  const read = (await api("GET", "/agents/muted")).body;
+  assert.equal(read.definition.learning, true, "and so does a read");
+  // Every later read says it isn't learning, in the warning's words.
+  assert.deepEqual(read.learning, { on: false, reason: "learning_off", message: learningOffWords }, JSON.stringify(read.learning));
   assert.deepEqual(learningWarnings(made.body), [WARNING], JSON.stringify(made.body.warnings));
   assert.match(learningOffWords, /--learning/);
   assert.match(learningOffWords, /AGENTRUN_SERVE_LEARNING/);
@@ -27,6 +31,7 @@ test("learning: true under the server's learning off is saved (201, reads back l
   const loop = await api("POST", "/agents", agent("muted-loop", { learning: { compile_after: 5 }, instructions: "Answer the question." }));
   assert.equal(loop.status, 201, JSON.stringify(loop.body));
   assert.deepEqual(learningWarnings(loop.body), [WARNING], JSON.stringify(loop.body.warnings));
+  assert.deepEqual((await api("GET", "/agents/muted-loop")).body.learning, { on: false, reason: "learning_off", message: learningOffWords });
   // An SDK agent's runs learn by the same rule (learningStartFor), so its save is warned too.
   const sdk = await api("POST", "/agents", { definition: { id: "muted-sdk", name: "muted-sdk", instructions: "Keep the policy.", sdk: { runtime: "claude-agent-sdk" }, learning: true, tools: [] } });
   assert.equal(sdk.status, 201, JSON.stringify(sdk.body));

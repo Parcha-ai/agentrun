@@ -9,6 +9,10 @@
 //                                                no Workspace: a harness's working directory, and its private files
 //                                                in harness/<claim's epoch>, swept at that claim's end
 //                                                (runner/cli-run-spec.ts)
+//   <data>/scratch-aside/<run>.<epoch>.<ms>.<hex>
+//                                                a run's scratch folder moved aside whole, in one rename under the
+//                                                scratch's hold, and removed after the hold is let go
+//                                                (scratchAsideFolder; runner/cli-run-spec.ts setAside)
 //   <data>/disk/agents/<agent>/runs/<run>/recordings
 //                                                a run's screen recordings (recordingsFolder): beside work/, never in
 //                                                its Workspace, so the agent neither reads nor changes them; on this
@@ -25,6 +29,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { ID } from "../validate.js";
+import { foldedName } from "./folded.js";
 import { WorkspaceError } from "./workspace.js";
 
 /** The disk's folder under the data directory: everything the agents make. */
@@ -73,6 +78,10 @@ export const sourceRunControlFolder = (dataDir: string, agentId: string, runId: 
 export const scratchFolder = (dataDir: string, agentId: string, runId: string): string =>
   join(dataDir, "scratch", agentDirName(agentId), checkId(runId, "run"));
 
+/** Where a run's scratch folder goes, whole, in one rename under the scratch's hold, to be removed once the hold is let
+ *  go: `<data>/scratch-aside` (0700). Beside `<data>/scratch`, on the same file system, so the move is one rename. */
+export const scratchAsideFolder = (dataDir: string): string => join(dataDir, "scratch-aside");
+
 /**
  * The segments of relative path `path`: "" and "." are the root itself (no segments). Anything that could name a place
  * outside the root, or name one place two ways, is ESCAPE: an absolute path, a "." or ".." segment, an empty segment
@@ -93,8 +102,26 @@ export function relativeSegments(path: string): string[] {
   return segments;
 }
 
+/** The segments of grep's `skip` (GrepOptions skip), checked as every path is (relativeSegments): a folder below the
+ *  root. "" and "." name the root, and a grep that skips the root would answer nothing, so they are REFUSED. */
+export function skipSegments(skip: string): string[] {
+  const segments = relativeSegments(skip);
+  if (segments.length === 0) throw new WorkspaceError("REFUSED", `grep's skip ${JSON.stringify(skip)} names the root: it names a folder below the root, never the root itself`, { path: skip });
+  return segments;
+}
+
 /** `path` checked by relativeSegments and joined again: "" for the root. */
 export const relativePath = (path: string): string => relativeSegments(path).join("/");
+
+/** The agent's own configuration in a run's folder, its skills among it: only the server lays it, from the revision.
+ *  A run's tools never write it, and a moved project never carries a run's copy of it into later runs. */
+export const AGENTS_DIR = ".agents";
+
+/** Whether the relative path `path` is AGENTS_DIR or under it, as a filesystem that folds case or Unicode
+ *  compatibility forms, or drops trailing dots and spaces (".AGENTS", ".agents."), would resolve it. */
+export function underAgents(path: string): boolean {
+  return foldedName(path.split("/")[0] ?? "") === AGENTS_DIR;
+}
 
 /**
  * `text` with the folder's absolute names taken out: `<work>/notes/a.md` reads `notes/a.md`, the folder itself `.`, a

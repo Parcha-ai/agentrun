@@ -1,7 +1,7 @@
 # Provider scorecard
 
 AgentRun is an open-source platform for running AI agents, and it gives each agent a computer on a vendor's machines.
-This page reads 26 sandbox and machine vendors against the provider contract in [PROVIDERS.md](PROVIDERS.md) and
+This page reads 28 sandbox and machine vendors against the provider contract in [PROVIDERS.md](PROVIDERS.md) and
 [spec/computer/provider.md](../../spec/computer/provider.md). For each it says whether a provider fits on the shared
 machine-host adapter, what the provider would take, and what is still open. It is for a vendor's engineer, or a
 contributor, deciding whether to write one.
@@ -25,8 +25,10 @@ documented calls, not from written code. The size column is an estimate, and siz
 
 Of 31 rows (27 vendors; Google, Fly.io, Beam and boxes.dev have two rows each): 0 clean, 5 fit if unverified facts hold,
 16 need a workaround, 10 are blocked. Render's row is built since (`src/render.ts`, a dial sandbox), and so are
-Vercel's (`src/vercel.ts`), Fly.io Sprites' (`src/sprites.ts`), InstaBox's (`src/instabox.ts`) and Northflank's
-(`src/northflank.ts`), hosted sandboxes whose unverified facts wait on their live runs.
+Vercel's (`src/vercel.ts`), Fly.io Sprites' (`src/sprites.ts`), InstaBox's (`src/instabox.ts`), Northflank's
+(`src/northflank.ts`) and Freestyle's (`src/freestyle.ts`, a dial sandbox), hosted sandboxes whose unverified facts
+wait on their live runs. Maritime's row came after that count, built (`src/maritime.ts`, a dial sandbox whose
+unverified facts wait on its live run).
 
 | Vendor | Rents | Fit | Size (estimate) | Shared pieces it would use |
 | --- | --- | --- | --- | --- |
@@ -44,7 +46,7 @@ Vercel's (`src/vercel.ts`), Fly.io Sprites' (`src/sprites.ts`), InstaBox's (`src
 | [DigitalOcean MicroVMs](https://docs.digitalocean.com/products/microvms) | a microVM running one OCI image | blocked (the idle pause can't be switched off; exec would also need a shim of ours over the pty console) | about 300 if the pause could be switched off | [packed labels][pl], [prepareImage][pi] |
 | [Fly Machines](https://docs.fly.io/machines/api/machines-resource) | KVM microVMs from an OCI image | blocked (`exec`: answers once the command ends) | n/a | none |
 | [Fly.io Sprites](https://docs.fly.io/sprites) | persistent Linux VMs that sleep when idle | built (`src/sprites.ts`, a sandbox alone: no image or snapshot a create can name, so no desktop or Archil; `extend` left out; unverified until the live run: amd64, a label string's 64 bytes, a taken name's 409, root and its network namespace, 75 s of exec silence, an exec keeping a sprite awake) | 304, built | [framedExec][fe], [packed labels][pl] |
-| [Freestyle VMs](https://www.freestyle.sh/docs/vms.md) | Linux VMs | needs a workaround (a per-VM SSH identity made and deleted outside create, delete and the sweep) | about 280 | [ssh-exec][se], [packed labels][pl], [prepareImage][pi] |
+| [Freestyle VMs](https://www.freestyle.sh/docs/vms.md) | Linux VMs | built (`src/freestyle.ts`, a dial sandbox: its SSH gateway publishes no host key to pin and its exec answers once the command ends, so one exec as root starts agentrun-dial, the boot env its env, and the VM dials AgentRun; prepareImage builds the box image's snapshot on freestyle/ubuntu once per account; unverified until the live run: exec's env and a setsid process outliving the call, a taken slug's 409, a deleted VM's 404, the metadata filter, amd64 and root's network namespace) | 576, built | [dial-out][dl], [packed labels][pl], [backstopAt][bs], [prepareImage][pi] |
 | [Google Agent Platform sandboxes](https://docs.cloud.google.com/gemini-enterprise-agent-platform/scale/sandbox?hl=en) | Google-managed gVisor containers | blocked (`exec`: one-shot, not root) | n/a | none |
 | [Google GKE Agent Sandbox](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/agent-sandbox) | gVisor pods on the user's cluster | needs a workaround (a Kubernetes client and GKE auth in the host; unverified: root makes a network namespace under GKE's gVisor, the exec stream has no idle cut) | 300-380 | [framedExec][fe], [packed labels][pl], [prepareImage][pi] |
 | [Hugging Face Sandboxes](https://huggingface.co/docs/huggingface_hub/main/concepts/sandbox) | a VM per Job | blocked (network fence: no nested namespaces, per the vendor's docs) | about 240 if the fence held | [ssh-exec][se], [packed labels][pl], [backstopAt][bs], [prepareImage][pi] |
@@ -52,6 +54,7 @@ Vercel's (`src/vercel.ts`), Fly.io Sprites' (`src/sprites.ts`), InstaBox's (`src
 | [InstaBox](https://instabox.sh/llms-full.txt) | Firecracker microVMs from InstaBox's templates | built (`src/instabox.ts`, a sandbox alone: exec over InstaBox's SSH gateway as a token the API mints per machine, the gateway's host key pinned; no upload, since its file API writes as the machine's user; no desktop or Archil, since a create names InstaBox's templates alone; a paid plan, since the free one won't switch the idle pause off; unverified until the live run: the token's none auth and host key, a taken name's 409, a deleted machine's read, sshd the one vendor listener, `minimal` on every paid plan, the 8 KiB metadata on compact JSON, 75 s of SSH silence) | 459, built | [ssh-exec][se], [packed labels][pl], [backstopAt][bs] |
 | [Kasm Workspaces](https://docs.kasm.com/docs/reference/developer-api) | a container session streamed to a person | blocked (`exec`: no two-way exec stream) | n/a | none |
 | [Koyeb Sandboxes](https://www.koyeb.com/docs/sandboxes) | microVMs as Koyeb services | fits if (unverified: `idle_timeout` 0 never sleeps; the exec WebSocket has no idle cut and runs as root; root makes a network namespace; a taken name's status; labels kept on our side or by the vendor, since a service has the name and no label) | 260-300 | [framedExec][fe] |
+| [Maritime](https://maritime.sh/docs) | micro-VMs with their own kernel, from a template or a saved snapshot | built (`src/maritime.ts`, a dial sandbox: a command's stdin is one string given at its start, so the VM dials the server, `agentrun-dial` started as root through `sudo -n` of its launcher, the one command the box snapshot grants, in a background command over the VM's data plane; the box snapshot built once in the account on `base`, since an OCI reference is refused; unverified until the live run: a background command's env through `sudo`, the box build's time, metadata limits, a reused name after an end) | 362, built | [dial][dl], [prepareImage][pi] |
 | [microsandbox](https://docs.microsandbox.dev/cloud/overview.md) | libkrun microVMs (hosted cloud in private beta) | needs a workaround (exec only through an SDK whose backend and key are process-wide) | 220-240 | [prepareImage][pi] |
 | [Morph Cloud](https://cloud.morph.so/docs) | VM instances booted from snapshots | fits if (unverified: SSH lands as root; `/ttl` counts from now; `morphvm-minimal` runs `install.sh`; root makes a network namespace) | 240-270 | [ssh-exec][se], [packed labels][pl], [prepareImage][pi] |
 | [Northflank Sandboxes](https://northflank.com/docs/v1/application/sandboxes) | microVMs as Northflank services | built (`src/northflank.ts`, a sandbox alone in the customer's project, from the box image: exec over the command-exec WebSocket with the pid wrapper's kill; the expiry set at the backstop; no desktop or Archil yet; unverified until the live run: latin1 byte-exact both ways, 75 s of exec silence, output trailing the exit message, root, a taken name's 409, the id being the name, annotations read back as given, the scale call after create, a deleted service's 404, amd64 with no vendor agent on TCP, root's network namespace) | 439, built | [framedExec][fe] (pid wrapper), [backstopAt][bs] |
@@ -266,16 +269,32 @@ provider spec.
 ### Freestyle VMs
 
 - **Rents:** full Linux VMs with a guest kernel ([VMs](https://www.freestyle.sh/docs/vms.md)).
-- **Exec:** SSH through Freestyle's proxy ([SSH](https://www.freestyle.sh/docs/vms/ssh.md)), with
-  [`SshExec`](PROVIDERS.md#exec-shapes-that-work). The login is a per-VM identity and token, which the host makes at
-  create and deletes at delete, outside the adapter's sweep.
-- **Labels and lifetime:** metadata, packed (`labels: { packed }`); a TTL set at create and moved by update
-  ([lifecycle](https://www.freestyle.sh/docs/vms/lifecycle.md)).
-- **Image:** the box image built on Freestyle's base and kept as a snapshot in [prepareImage](PROVIDERS.md#wire-it-up)
-  ([base snapshots](https://www.freestyle.sh/docs/vms/base-snapshots.md)).
-- **Open:** ours, a pattern for a per-machine credential, and a word for isolation when a vendor names no hypervisor.
-  Unverified: an exec channel without a pty that holds 75 s of silence through the proxy, root's network namespace,
-  `install.sh` on the base, the status of a taken name.
+- **Exec:** none; the VM [dials AgentRun](PROVIDERS.md#machines-that-dial-in). Freestyle's SSH gateway takes a token
+  in the username and publishes no host key to pin ([SSH](https://www.freestyle.sh/docs/vms/ssh.md)), and its REST exec
+  (`POST /v5/vms/{id}/exec-await`) answers once the command ends, its stdin given whole. Create waits for the VM to run,
+  then one exec-await as root starts agentrun-dial detached (`setsid`), with the boot env as the command's env, so the
+  token is never written in the VM.
+- **Labels and lifetime:** metadata (64 entries, keys and values at most 63 characters), packed (`labels: { packed }`);
+  the listing filters by metadata pairs. `ttlSeconds` is set at create to the backstop, the VM is ephemeral
+  (`autoDeleteSeconds: 0`) and never restarted, and the janitor ends it at its deadline
+  ([lifecycle](https://www.freestyle.sh/docs/vms/lifecycle.md)). A 409 create is a taken slug or no capacity: the
+  slug's read tells them apart.
+- **Image:** the box image's snapshot in the key's account, slug `agentrun-box-<recipe hash>`.
+  [prepareImage](PROVIDERS.md#wire-it-up) finds it, or builds it once the way Morph's is built: boot Freestyle's Ubuntu
+  base ([base snapshots](https://www.freestyle.sh/docs/vms/base-snapshots.md)), run `install.sh` detached, poll its exit
+  file, and snapshot the VM. There is no OCI import, and no create field makes a snapshot public.
+- **Built:** `src/freestyle.ts`, key `FREESTYLE_API_KEY`. Its tests run on a fake of the REST API, through the dial to
+  the daemon's hello, the provider's Core cases and the snapshot build. No `exec`, `upload` or `extend`.
+- **Unverified until the live run:**
+  - exec-await's env reaching its command as root;
+  - a process exec-await detached living on after the call;
+  - a call that asks for no background request being answered inline;
+  - a taken slug's 409;
+  - a deleted VM's 404;
+  - the metadata filter matching every pair;
+  - amd64 and root's `unshare -n`;
+  - the public-egress rule resolving names;
+  - a VM booted from a snapshot of a running VM.
 
 ### Google
 
@@ -379,6 +398,38 @@ provider spec.
   `egress.py`), so `allow` is init's proxy; blocking the network is hardening.
 - **Open:** ours, a docs line on finding the exec in a vendor's CLI, and a listing hint if a rate limit bites. The
   facts in the table are unverified.
+
+### Maritime
+
+- **Rents:** an isolated Linux micro-VM with its own kernel per sandbox, from a stock template or a snapshot the
+  account saved ([docs](https://maritime.sh/docs); the docs' OCI image reference is refused live), over a REST control plane (`https://api.maritime.sh/v1`, a Bearer API key)
+  and a data plane per VM (its `dataPlaneUrl`, its `secret` in `X-Maritime-Token`).
+- **Built:** [`src/maritime.ts`](src/maritime.ts), a [dial](PROVIDERS.md#machines-that-dial-in) host, kind linux, key
+  `MARITIME_API_KEY` (the name Maritime's own SDK reads).
+- **Exec:** a command's `stdin` is one string given at its start ([SDK](https://www.npmjs.com/package/maritime-sdk)
+  0.13.0, `RunParams`), so there is no `exec`: the VM dials the server. Once it reads `running`, create runs
+  `sudo -n /usr/local/sbin/agentrun-maritime-dial` (every data-plane command runs as the VM's `user`, uid 1000, and
+  `RunParams` has no user field) in a background command with the boot env as the command's env, and keeps the
+  command's id in the process for `dialLog` (its stdout and stderr), `dialExit` (its exit code, or 128 and the signal
+  of a killed one) and `redial` (the same command again).
+- **Labels and lifetime:** a native name (a live one answers `200` to a create of it, which is `exists`) and a
+  `metadata` map, listed by `namePrefix` with the labels matched on our side. `timeLimitSeconds` (60 s to 24 h) is the
+  backstop; the janitor ends a VM at its deadline first. `keepAwake` keeps the idle pause off.
+- **Image:** the box snapshot `agentrun-box-<recipe hash>-<build hash>`, from
+  [prepareImage](PROVIDERS.md#wire-it-up): found in `GET /v1/snapshots`, or built once in the account (a VM of `base`,
+  the recipe written, `install.sh` as root, then `sudo` given back to `user` for the dial launcher alone, with the boot
+  env's names kept, as [PROVIDERS.md](PROVIDERS.md#machines-that-dial-in) says; saved with
+  `POST /v1/sandboxes/{id}/save`, the build VM deleted). `check()` refuses an OCI reference and the stock templates,
+  which hold no `agentrun-dial`.
+- **Network:** egress `all`, since the VM fetches its daemon and dials; `none`, `open` and an allow list are init's.
+- **Measured live:** amd64 Ubuntu 24.04 with systemd and apt, 12 GiB of disk; data-plane commands run as uid 1000 with
+  passwordless `sudo`, and root makes a network namespace; a snapshot round trip (save, boot from it, delete) works;
+  `DELETE` takes the id alone.
+- **Unverified until the live run:** no vendor agent on a TCP port; a background command's env reaching its process
+  through `sudo`'s kept names; the data plane running commands once `user` has left the group `sudo`; the box build's
+  time on `base`; metadata takes dotted keys with room for every label; a name reused after its VM ended makes a new
+  one.
+- **Open:** ours, a dial log and exit read after the creating process restarts (the command id lives in its memory).
 
 ### microsandbox
 
@@ -544,7 +595,7 @@ The open gaps on our side, by how many rows they hold back:
 | No two-way exec stream: a computer that dials out to AgentRun instead | 9: Alibaba, AWS, Azure, Beam Sandbox, Cloudflare, DigitalOcean (if its caps cut the bridge), Fly Machines, Google Agent Platform, Kasm | planned |
 | Exec shapes `framedExec` doesn't take: a one-socket PTY, stdout and stderr on two feeds | 3: DigitalOcean, OpenSandbox (PTY); Runloop (two SSE feeds) | adapter helper |
 | An image that isn't one of [prepareImage](PROVIDERS.md#wire-it-up)'s paths: a deploy-time digest, or the vendor's agent as entrypoint | 4: Cloudflare, Blaxel, Baseten, Fly Sprites | docs and box |
-| One each: a per-machine credential (Freestyle); `e2b.ts` taking an API URL (Cube); an SDK that keeps keys process-wide (microsandbox) | 3 | adapter or docs |
+| One each: `e2b.ts` taking an API URL (Cube); an SDK that keeps keys process-wide (microsandbox) | 2 | adapter or docs |
 
 Two blocks are the vendor's to lift: DigitalOcean's auto-pause, which can't be switched off, and Hyperbrowser's sandbox
 record, which carries no name or label.

@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { agentFolderOf, homeKey } from "../dist/files.js";
 import { said } from "../dist/learning-words.js";
-import { CORRECTIONS_INTRO, learningAt, NOTHING_YET, overStore, pinOf, putLearning, savesOf } from "./learn-support.mjs";
+import { CORRECTIONS_INTRO, CORRECTIONS_REACH, learningAt, NOTHING_YET, overStore, pinOf, putLearning, savesOf } from "./learn-support.mjs";
 import { agent, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
@@ -18,7 +18,7 @@ const CORRECTIONS = "- Answer in tables.\n- Quote the page each figure came from
 /** The learning as a run's merge would leave it: two of the owner's corrections. */
 const MAIN = { "corrections.md": CORRECTIONS };
 /** What `# Learned` holds for MAIN. */
-const SECTION = `${CORRECTIONS_INTRO}\n\n- Answer in tables.\n- Quote the page each figure came from.`;
+const SECTION = `${CORRECTIONS_INTRO}\n\n- Answer in tables.\n- Quote the page each figure came from.\n\n${CORRECTIONS_REACH}`;
 
 const answer = async (api, runId) => (await api("GET", `/runs/${runId}`)).body.result?.final_answer ?? "";
 /** What a prompt holds under `# Learned`, to the end of the run's instructions (pi's closes them with
@@ -106,8 +106,26 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
     assert.equal((await api("POST", "/agents", agent(id, { learning: true, harness, instructions: "Answer the question." }))).status, 201);
     const { runId, prompt } = await ran(api, id);
     assert.deepEqual(await pinOf({ data }, runId), { seed: (await newestOf(data, id)).id }, "a first run has a pin, with nothing learned");
-    assert.ok(prompt.includes(`Answer the question.\n\n# Learned\n\n${NOTHING_YET}`), prompt);
+    // Its instructions, then # Learned as its own section (a CLI harness's sections are lines of their own).
+    assert.ok(prompt.includes(`# Learned\n\n${NOTHING_YET}`) && prompt.indexOf("Answer the question.") < prompt.indexOf("# Learned"), prompt);
     assert.equal(prompt.split("# Learned").length, 2, "one section");
+  });
+}
+
+// The contract says "end with exactly one json block"; # Learned comes after it on every harness, so an owner's "end
+// your answer with X" is read as covering everything the run hands back, the report it writes included.
+for (const harness of ["pi", "claude-agent", "codex"]) {
+  test(`a ${harness} run with an output schema reads # Learned after its output contract, told its corrections cover everything it hands back`, { timeout: 120_000 }, async (t) => {
+    const { api, data } = await serve(t, { faux: SYSTEM, harnessTable: fauxTable(SYSTEM) });
+    const id = `contract-${harness}`;
+    await learned(api, data, id, { harness, instructions: "Answer the question.", output_schema: { type: "object" } });
+    const { prompt } = await ran(api, id);
+    const contract = prompt.indexOf("End your final answer with exactly one ```json block that matches this JSON Schema");
+    const at = prompt.indexOf("\n# Learned\n\n");
+    assert.ok(contract > prompt.indexOf("Answer the question."), `the contract follows the instructions: ${prompt}`);
+    assert.ok(at > contract, `# Learned follows the output contract: ${prompt}`);
+    assert.equal(learnedIn(prompt), SECTION, prompt);
+    assert.equal(prompt.split(CORRECTIONS_REACH).length, 2, "said once");
   });
 }
 
@@ -118,10 +136,10 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
     const sha = await learned(api, data, id, { harness, instructions: "Answer the question." });
     const { runId, prompt } = await ran(api, id);
     assert.equal(learnedIn(prompt), SECTION, `${prompt}\n${JSON.stringify((await learningOf(api, id, runId)).whole)}`);
-    assert.ok(prompt.includes(`Answer the question.\n\n# Learned\n\n${SECTION}`), `the section follows the instructions: ${prompt}`);
+    assert.ok(prompt.indexOf("Answer the question.") < prompt.indexOf("\n# Learned\n\n"), `the section follows the instructions: ${prompt}`);
     assert.equal(prompt.split(CORRECTIONS_INTRO).length, 2, "said once");
     assert.ok(!prompt.includes(NOTHING_YET), prompt);
-    assert.deepEqual(await pinOf({ data }, runId), { seed: sha, section: SECTION.slice(CORRECTIONS_INTRO.length + 2) });
+    assert.deepEqual(await pinOf({ data }, runId), { seed: sha, section: "- Answer in tables.\n- Quote the page each figure came from." });
     const { whole } = await learningOf(api, id, runId);
     assert.deepEqual([whole.state, whole.reason], ["dropped", "empty"], "seeded, and nothing to keep");
   });
@@ -161,7 +179,7 @@ test("a correction holding a value made one of the server's secrets after it was
   assert.ok((await learningAt(data, "leaky")).text("corrections.md").includes(value), "the save holds it");
   const { runId, prompt } = await ran(api, "leaky");
   assert.ok(!prompt.includes(value), prompt);
-  assert.equal(learnedIn(prompt), `${CORRECTIONS_INTRO}\n\n- Sign in with [redacted].`, prompt);
+  assert.equal(learnedIn(prompt), `${CORRECTIONS_INTRO}\n\n- Sign in with [redacted].\n\n${CORRECTIONS_REACH}`, prompt);
   assert.ok(!JSON.stringify(await pinOf({ data }, runId)).includes(value), "nor the pin");
 });
 

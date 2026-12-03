@@ -339,7 +339,7 @@ export function runTimelines(deps: TimelineDeps): { page(store: Store, runId: st
     const log = logOf(calls ? `${runId}\0calls` : runId);
     // Final when the run is terminal and settled (the view says so with poll_after_ms 0, as the old final did).
     const final = view.poll_after_ms === 0;
-    // What it waits on now, while it is live: a request sent or answered is a change, as a row is (GRE-4835).
+    // What it waits on now, while it is live: a request sent or answered is a change, as a row is.
     const waiting = final ? inFlightOf([], []) : inFlightOf(deps.inFlight ? await deps.inFlight(store, runId, deps.context) : [], toolsInFlight(rows));
     // A queued run reads queued whether a runner holds it or not (its first rows not shown yet), so whether one does (the
     // view's claim, true or false: never its renewal) is a change too: a long poll on a queued page ends when a claim

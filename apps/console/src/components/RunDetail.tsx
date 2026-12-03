@@ -7,7 +7,7 @@ import { Composer } from "@/components/Composer";
 import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap } from "@/components/NeedsYou";
 import { type RunActions, RunHeader } from "@/components/RunHeader";
 import { RunError } from "@/components/RunError";
-import { ArtifactViewer, listedFiles, RunFiles } from "@/components/RunFiles";
+import { ArtifactViewer, listedFiles, RunFiles, unshownFile } from "@/components/RunFiles";
 import { RunResult } from "@/components/RunResult";
 import { RunTrace } from "@/components/RunTrace";
 import { NativeRun } from "@/components/NativeRun";
@@ -35,7 +35,7 @@ import { isMedia, latest, NO_ANSWER, pendingQuestion, viewKind } from "@/lib/vie
 import type { ComputerHoldAnswer, Computers, GradeAnswer, GradeBody, HandBackOutcome, Run, RunComputer, RunFile, RunLearningRead, RunTrace as RunTraceData, RunUsage, TimelineRow } from "@/lib/v2";
 
 export type RunDetailProps = {
-  /** What the run waits on now (the timeline page's `in_flight`), shown under its header while it is live (GRE-4835). */
+  /** What the run waits on now (the timeline page's `in_flight`), shown under its header while it is live. */
   inFlight?: readonly InFlightItem[];
   run: Run;
   agentName: string;
@@ -152,7 +152,7 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
   const tab = picked === "graph" && !graphView ? defaultTab : picked;
   // Files in hidden folders (.git, __pycache__…) show on asking; the Files tab and its count in the tab bar share this.
   const [showHidden, setShowHidden] = useState(false);
-  const [open, setOpen] = useState<{ file: RunFile; text: string | null } | null>(openFile ? { file: openFile, text: null } : null);
+  const [open, setOpen] = useState<{ file: RunFile; text: string | null; notice?: string } | null>(openFile ? { file: openFile, text: null } : null);
   // A tool call waiting on the owner's approval takes the question's place: an earlier question, answered, may still be
   // the newest waiting row, and is no question now.
   const approval = approvalOf(run);
@@ -177,8 +177,9 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
     if (fileUrl && isMedia(viewKind(file))) return setOpen({ file, text: "" });
     setOpen({ file, text: null });
     if (!readFile) return;
-    const text = await readFile(file);
-    if (reads.current(token)) setOpen({ file, text });
+    // The read is the run's cut read (client.ts readFile): a file it refuses says why, in the viewer's words (unshownFile).
+    const read = await readFile(file).then((text) => ({ text }), (error: unknown) => ({ text: null, notice: unshownFile(error) }));
+    if (reads.current(token)) setOpen({ file, ...read });
   };
   const close = () => { reads.cancel(); setOpen(null); };
   // What the run's learning changed: read once, shown under the report and under the timeline's look-back.
@@ -298,7 +299,7 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
     // keep their own heights and the tab body takes what it needs, instead of what is left of 390 px (nothing).
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       <RunHeader run={run} agentName={agentName} embedded={embedded} actions={actions} costText={costText} raiseBelow={bannerRaise ? toBannerRaise : undefined} readUsage={readUsage} />
-      {/* What it waits on now, each with how long: under the header, whatever tab is open (GRE-4835). */}
+      {/* What it waits on now, each with how long: under the header, whatever tab is open. */}
       <InFlight items={inFlight} />
       <Tabs id="run-views" label="Run views" value={tab} onChange={(value) => setTab(value as Tab)} tabs={tabs.map(([id, label]) => ({ id, label }))} />
       {tab === "graph" ? <div {...tabPanelProps("run-views", tab)} className="min-h-0 flex-1 short:min-h-96">{graphView}</div>
@@ -353,7 +354,7 @@ export function RunDetail({ run, agentName, inFlight = [], messages, harnessStee
       {view.canMessage && (
         <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} onSend={onMessage} purpose={approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
       )}
-      {open && <ArtifactViewer file={open.file} text={open.text} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} />}
+      {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} />}
     </div>
   );
 }

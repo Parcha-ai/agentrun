@@ -28,15 +28,65 @@ function v6Groups(ip: string): number[] | null {
 }
 const inV6 = (groups: number[], base: number[], bits: number) =>
   groups.every((group, i) => { const span = Math.max(0, Math.min(16, bits - 16 * i)); const mask = (0xffff << (16 - span)) & 0xffff; return (group & mask) === (base[i]! & mask); });
-/** Any address but a public unicast one, v4 and v6 (see V4_PRIVATE and V6_PRIVATE); what does not parse as one too. */
+/** The environment variable listing the hosting cluster's own internal ranges: comma-separated CIDRs (an address alone is
+ *  one host) that are public address space on paper but internal where the server runs, such as a
+ *  managed Kubernetes cluster's Service range. Its value replaces the default; unset or blank, the default holds. */
+const CLUSTER_INTERNAL_CIDRS_ENV = "CLUSTER_INTERNAL_CIDRS";
+/** GKE's default Service range: Google-owned space that is never routed publicly, where in-cluster names resolve. */
+const DEFAULT_CLUSTER_INTERNAL_CIDRS = "34.118.224.0/20";
+type ClusterRanges = { v4: Array<readonly [number, number]>; v6: Array<readonly [number[], number]> };
+let parsedClusterRanges: { value: string; ranges: ClusterRanges | null } | undefined;
+/** One CIDR (or a lone address) as its base and prefix length; null when it is not one, or when it sets bits past its
+ *  prefix (a typo such as `34.118.236.1/20` is refused, not read as a wider or narrower range). */
+function clusterRange(entry: string): { family: 4; base: number; bits: number } | { family: 6; groups: number[]; bits: number } | null {
+  const [address, prefix, extra] = entry.split("/");
+  if (extra !== undefined || !address) return null;
+  const family = net.isIPv4(address) ? 4 : net.isIPv6(address) ? 6 : 0;
+  if (!family) return null;
+  const width = family === 4 ? 32 : 128;
+  const bits = prefix === undefined ? width : /^\d{1,3}$/.test(prefix) ? Number(prefix) : NaN;
+  if (!(bits >= 0 && bits <= width)) return null;
+  if (family === 4) {
+    const base = v4(address);
+    return base % 2 ** (32 - bits) === 0 ? { family, base, bits } : null;
+  }
+  const groups = v6Groups(address);
+  if (!groups) return null;
+  const hostBits = groups.some((group, i) => { const span = Math.max(0, Math.min(16, bits - 16 * i)); return (group & ~(0xffff << (16 - span)) & 0xffff) !== 0; });
+  return hostBits ? null : { family, groups, bits };
+}
+/** The cluster's internal ranges, read from this process's environment at each use (CLUSTER_INTERNAL_CIDRS_ENV); null when
+ *  the value holds an entry that is not a CIDR, or names none, so a bad setting refuses every address instead of opening
+ *  one. */
+function clusterInternalRanges(): ClusterRanges | null {
+  const value = process.env[CLUSTER_INTERNAL_CIDRS_ENV]?.trim() || DEFAULT_CLUSTER_INTERNAL_CIDRS;
+  if (parsedClusterRanges?.value === value) return parsedClusterRanges.ranges;
+  let ranges: ClusterRanges | null = { v4: [], v6: [] };
+  for (const entry of value.split(",").map((part) => part.trim()).filter(Boolean)) {
+    const range = clusterRange(entry);
+    if (!range) { ranges = null; break; }
+    if (range.family === 4) ranges.v4.push([range.base, range.bits]);
+    else ranges.v6.push([range.groups, range.bits]);
+  }
+  // A value of separators alone names no range: as malformed as a bad entry, never an empty list.
+  if (ranges && !ranges.v4.length && !ranges.v6.length) ranges = null;
+  parsedClusterRanges = { value, ranges };
+  return ranges;
+}
+const inV4 = (ip: string, base: number, bits: number) => Math.floor(v4(ip) / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits));
+/** Any address but a public unicast one, v4 and v6 (see V4_PRIVATE and V6_PRIVATE), or one in the hosting cluster's
+ *  internal ranges (CLUSTER_INTERNAL_CIDRS_ENV); what does not parse as one too. The one address judgment every
+ *  outbound guard here uses: web_fetch, web_save, the webhook and the MCP, calendar and feed checks. */
 export function isPrivateAddress(ip: string): boolean {
-  if (net.isIPv4(ip)) return V4_PRIVATE.some(([base, bits]) => Math.floor(v4(ip) / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits)));
+  const cluster = clusterInternalRanges();
+  if (!cluster) return true;
+  if (net.isIPv4(ip)) return V4_PRIVATE.some(([base, bits]) => inV4(ip, base, bits)) || cluster.v4.some(([base, bits]) => inV4(ip, base, bits));
   const groups = net.isIPv6(ip) ? v6Groups(ip) : null;
   if (!groups) return true;
   if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) return isPrivateAddress([groups[6]! >> 8, groups[6]! & 0xff, groups[7]! >> 8, groups[7]! & 0xff].join("."));
   // 6to4 (2002::/16, RFC 3056) carries an IPv4 address in its next 32 bits, which a relay delivers to: judged as that one.
   if (groups[0] === 0x2002) return isPrivateAddress([groups[1]! >> 8, groups[1]! & 0xff, groups[2]! >> 8, groups[2]! & 0xff].join("."));
-  return V6_PRIVATE.some(([base, bits]) => inV6(groups, v6Groups(base)!, bits));
+  return V6_PRIVATE.some(([base, bits]) => inV6(groups, v6Groups(base)!, bits)) || cluster.v6.some(([base, bits]) => inV6(groups, base, bits));
 }
 
 /** Answers `address` for any name: the address a request was checked against is the one it connects to. */
@@ -75,10 +125,16 @@ export type PublicFetchOptions = {
   /** The most redirects followed, a whole number from 0 to 5; with 0 any redirect is refused before its target is
    *  dialled. Default 5. */
   maxRedirects?: number;
+  /** Asked with each redirect's target (its href) once that hop's checks pass, before it is dialled; never with the
+   *  first hop. What it throws ends the fetch there, the target unsent, as it was thrown. The signal bounds it. */
+  beforeRedirect?: (url: string) => void | Promise<void>;
+  /** The User-Agent every hop sends, the first and each redirect's. Default `pi-browser`. */
+  userAgent?: string;
 };
 
-/** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. */
-export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null };
+/** The answer that ended the redirects: its URL, status and type, and its body when it is a 2xx text answer. `cut` when
+ *  that body is only its first `maxBytes` (publicFetch's `cut`): the rest was not read. */
+export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true };
 
 /** The content types read as text: any text/*, application/json and application/xml, and any application/<name>+xml
  *  or application/<name>+json (atom, rss, xhtml, ld+json), so a site's feed reads like its pages. Anything else (a PDF,
@@ -133,11 +189,12 @@ function bomEncoding(bytes: Uint8Array): string | undefined {
 
 /** A text page's `bytes` as text, decoded as a browser decodes it: by its byte order mark, else its Content-Type's
  *  `charset`, else (an HTML page) its <meta> charset in the first 1024 bytes, else UTF-8. A label no encoding goes by is
- *  passed over for the next. The mark itself is not kept. Bytes the charset cannot read become U+FFFD. */
-function pageText(bytes: Uint8Array, contentType: string): string {
+ *  passed over for the next. The mark itself is not kept. Bytes the charset cannot read become U+FFFD. Of a body `cut`
+ *  short, a character the cut splits is left out, never decoded as U+FFFD: the decoder is not flushed at the end. */
+function pageText(bytes: Uint8Array, contentType: string, cut = false): string {
   const bom = bomEncoding(bytes);
   const decoder = (bom ? new TextDecoder(bom) : undefined) ?? decoderFor(charsetParam(contentType), false) ?? (HTML_TYPE.test(contentType) ? metaDecoder(bytes) : undefined) ?? new TextDecoder("utf-8");
-  return decoder.decode(bytes);
+  return cut ? decoder.decode(bytes, { stream: true }) : decoder.decode(bytes);
 }
 
 /** The answer that ended the redirects, as `publicDownload` gives it: its URL, status and type, and its bytes when it is a
@@ -173,37 +230,47 @@ async function hopAddresses(target: URL, lookup: Lookup, signal: AbortSignal | u
   return addresses;
 }
 
-/** Whether publicFetch's first hop would be dialled for `url`: http(s), and hopAddresses' checks, with nothing sent.
- *  Resolves when it passes; throws publicFetch's own refusal when it does not. */
+/** One hop's URL checks, before its name is resolved: its scheme matches `scheme`, and it holds no user name or password
+ *  (no credentials go out, and undici's own refusal of such a URL quotes it whole). `redirected` when the hop is a
+ *  redirect's target. The refusal never quotes the URL. */
+function hopUrl(target: URL, [scheme, schemeName]: readonly [RegExp, string], redirected: boolean): void {
+  if (!scheme.test(target.protocol)) throw refusedError(redirected ? `refused: a redirect left ${schemeName}` : `refused: ${target.protocol} is not ${schemeName}`);
+  if (target.username || target.password) throw refusedError(`refused: ${redirected ? "a redirect to a URL holding" : "the URL holds"} a user name or password`);
+}
+
+/** Whether publicFetch's first hop would be dialled for `url`: hopUrl's and hopAddresses' checks, http(s), with nothing
+ *  sent. Resolves when it passes; throws publicFetch's own refusal when it does not. */
 export async function publicCheck(url: string, options: { lookup?: Lookup; signal?: AbortSignal } = {}): Promise<void> {
   const target = new URL(url);
-  if (!/^https?:$/.test(target.protocol)) throw refusedError(`refused: ${target.protocol} is not http(s)`);
+  hopUrl(target, [/^https?:$/, "http(s)"], false);
   await hopAddresses(target, options.lookup ?? systemLookup, options.signal);
 }
 
 /**
- * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop resolved,
- * checked and dialled at the address checked, asking for `accept`. The answer that ends the redirects goes to `answer`,
- * which reads what it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it
- * returns or throws.
+ * The hop loop both answers share: `url` fetched from a public host, following at most 5 redirects, each hop, the first
+ * and every redirect's alike, checked (hopUrl, then hopAddresses) and dialled at the address checked (a redirect's once
+ * `beforeRedirect` lets it), asking for `accept`. The answer that ends the redirects goes to `answer`, which reads what
+ * it needs of it; whatever it leaves unread is cancelled, and the hop's connection closed, once it returns or throws.
  */
 async function publicHops<T>(url: string, options: PublicFetchOptions, accept: string, answer: (res: Response, target: URL) => Promise<T>): Promise<T> {
   const lookup = options.lookup ?? systemLookup;
   const request = options.fetchImpl ?? ((target, init) => undiciFetch(target, init as never) as unknown as Promise<Response>);
-  const [scheme, schemeName] = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
+  const scheme = options.httpsOnly ? ([/^https:$/, "https"] as const) : ([/^https?:$/, "http(s)"] as const);
   const most = options.maxRedirects ?? MAX_REDIRECTS;
   let target = new URL(url);
-  if (!scheme.test(target.protocol)) throw refusedError(`refused: ${target.protocol} is not ${schemeName}`);
   for (let hop = 0; ; hop += 1) {
+    hopUrl(target, scheme, hop > 0);
     const addresses = await hopAddresses(target, lookup, options.signal);
+    // A redirect's target, checked, is the caller's to refuse before it is dialled (beforeRedirect).
+    const ask = options.beforeRedirect;
+    if (hop > 0 && ask) await untilAborted(async () => ask(target.href), options.signal);
     const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses[0]!) } });
     let res: Response | undefined;
     try {
-      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": "pi-browser" } });
+      res = await request(target, { redirect: "manual", signal: options.signal, dispatcher, headers: { accept, "user-agent": options.userAgent ?? "pi-browser" } });
       if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
         if (hop >= most) throw refusedError(most === 0 ? "refused: a redirect, and this download follows none" : "refused: too many redirects");
         target = new URL(res.headers.get("location")!, target);
-        if (!scheme.test(target.protocol)) throw refusedError(`refused: a redirect left ${schemeName}`);
         continue;
       }
       return await answer(res, target);
@@ -230,10 +297,30 @@ async function readCapped(body: ReadableStream<Uint8Array>, maxBytes: number, ov
   for (const reader = body.getReader(); ; ) {
     const { done, value } = await nextChunk(reader, signal);
     if (done) break;
+    // Refused as it passes the cap, before anything read is joined: a refused body is never copied.
     if ((size += value.length) > maxBytes) { await reader.cancel(); throw refusedError(over); }
     chunks.push(value);
   }
   return Buffer.concat(chunks);
+}
+
+/** `body`'s first `maxBytes`, and whether it went on past them (`cut`): read until it ends or passes them, then the rest
+ *  cancelled unread (publicFetch's `cut`; readCapped refuses instead). `signal` as readCapped's. */
+async function readUpTo(body: ReadableStream<Uint8Array>, maxBytes: number, signal?: AbortSignal): Promise<{ bytes: Buffer; cut: boolean }> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (const reader = body.getReader(); ; ) {
+    const { done, value } = await nextChunk(reader, signal);
+    if (done) break;
+    if (size + value.length > maxBytes) {
+      chunks.push(value.subarray(0, maxBytes - size));
+      await reader.cancel();
+      return { bytes: Buffer.concat(chunks), cut: true };
+    }
+    size += value.length;
+    chunks.push(value);
+  }
+  return { bytes: Buffer.concat(chunks), cut: false };
 }
 
 /** `body`, whose host stated it is `length` bytes, read into one buffer of that length, allocated before the first chunk:
@@ -269,11 +356,14 @@ function statedLength(headers: Headers): number | undefined {
  * address checked. A 2xx answer of a text type is read whole, up to `maxBytes`, and
  * decoded by the charset it declares (pageText); another status comes back without its
  * body. Refused (`BrowserFailureError` `refused`), on the first hop or a redirect: a scheme other than http(s) (other
- * than https, with `httpsOnly`); a host that is local by name or resolves to any private address; a port other than 80
- * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text or is over the cap. `signal` ends the fetch at any point, a
+ * than https, with `httpsOnly`); a URL holding a user name or password; a host that is local by name or resolves to any
+ * private address; a port other than 80
+ * or 443; too many redirects (any, with `maxRedirects` 0); a 2xx body that is not text or is over the cap. With `cut`, a
+ * body over the cap is not refused: its first `maxBytes` are read and decoded (a character the cut splits dropped), the
+ * rest is never read, and the answer says `cut`. `signal` ends the fetch at any point, a
  * hop's name lookup included (it rejects with the signal's reason), and an aborted hop is never dialled.
  */
-export async function publicFetch(url: string, options: PublicFetchOptions = {}): Promise<PublicAnswer> {
+export async function publicFetch(url: string, options: PublicFetchOptions & { cut?: boolean } = {}): Promise<PublicAnswer> {
   const maxBytes = capOf(options);
   return publicHops(url, options, "text/html,text/plain;q=0.9,*/*;q=0.1", async (res, target) => {
     const contentType = res.headers.get("content-type") ?? "";
@@ -281,13 +371,18 @@ export async function publicFetch(url: string, options: PublicFetchOptions = {})
     // A 2xx with no body at all (204, 205) is an empty page, whatever type it names.
     if (!res.body) return { url: target.href, status: res.status, contentType, body: "" };
     if (!TEXT_TYPE.test(contentType)) throw refusedError(`refused: ${contentType || "an unknown content type"} is not text`);
+    if (options.cut) {
+      const { bytes, cut } = await readUpTo(res.body, maxBytes);
+      if (!cut) return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType) };
+      return { url: target.href, status: res.status, contentType, body: pageText(bytes, contentType, true), cut: true };
+    }
     const body = await readCapped(res.body, maxBytes, `refused: the page is over ${maxBytes === PUBLIC_MAX_BYTES ? "5 MiB" : `${maxBytes} bytes`}`);
     return { url: target.href, status: res.status, contentType, body: pageText(body, contentType) };
   });
 }
 
 /**
- * Downloads `url` from a public host: publicFetch's hops and refusals (scheme, local or private host, port, redirects,
+ * Downloads `url` from a public host: publicFetch's hops and refusals (scheme, user name or password, local or private host, port, redirects,
  * the signal), with any content type accepted and the body kept as bytes, up to `maxBytes` (default 5 MiB). A 2xx answer
  * is read whole; another status comes back with `bytes` null. A body over the cap is refused (`refused: the file is over
  * <cap>`): before a byte is read when its content-length says so, else as soon as it passes it. A body whose length its

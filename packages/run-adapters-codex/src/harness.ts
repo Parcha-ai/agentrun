@@ -205,7 +205,7 @@ export interface CodexMachine {
   commandTimeoutMs?: number;
 }
 
-export const DEFAULT_MODEL = 'openai/gpt-6-luna';
+export const DEFAULT_MODEL = 'openai/gpt-6.1-terra';
 
 const SANDBOX_MODES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 
@@ -267,10 +267,24 @@ interface TurnOutcome {
   capCut?: CapCut;
 }
 
+/** The end of a turn whose script the code-mode host did not run (CodeModeDeps.hostFailed; after a crash, unrunInLastTurn). */
+/** The outcomes hostFailedEnd made: a session turn keeps one across the Codex turns its carried steers run (`turn`). */
+const hostFailures = new WeakSet<TurnOutcome>();
+const hostFailedEnd = (said: string): TurnOutcome => {
+  const outcome: TurnOutcome = { status: 'failed', error: `codex-code-mode-host did not run the model's script: ${said}`.slice(0, 500) };
+  hostFailures.add(outcome);
+  return outcome;
+};
+
 interface ActiveTurn {
   id?: string;
   /** The provider cut the turn's answer at its output limit (the model proxy read it before Codex had it). */
   cut?: { outputTokens?: number; capCut?: CapCut };
+  /** The code-mode host did not run a script of the turn (CodeModeDeps.hostFailed, what is said of it): the turn fails with it. */
+  hostFailed?: string;
+  /** The harness stopped the turn itself (a command past the invocation's deadline): Codex's answer to an exec it stopped
+   *  ("aborted by user ...") is the stop's, not the host's. */
+  stopped?: true;
   /** Completed agent messages since the last transcript entry. */
   said: string[];
   /** Agent messages still streaming (item id to text so far). */
@@ -441,7 +455,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
     const resume = thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) ? thread : undefined;
     // Settled before Codex starts (below): a host call the rollout left with no output gets one.
     let lines = resume ? restored : [];
-    let rolloutBytes = new TextEncoder().encode(rolloutText(lines));
+    // The restored rollout's length in bytes, where the tail starts. Its bytes are made only for the upload (rolloutFile), never
+    // kept: the drive's frame lives as long as the drive, and a long run's rollout would be held there a second time.
+    let rolloutLength = 0;
+    const rolloutFile = (): Uint8Array => {
+      const bytes = new TextEncoder().encode(rolloutText(lines));
+      rolloutLength = bytes.length;
+      return bytes;
+    };
 
     // Codex's key: the attach's model key, which the relay checks (its hash armed the relay; only the attach's processes may use it). Never a credential: the handler adds that.
     const key = machine.modelKey;
@@ -458,6 +479,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
     let poll: ReturnType<typeof setInterval> | undefined;
     let builtins: BuiltinCalls | undefined;
     const clamps = new Map<string, ReturnType<typeof setTimeout>>();
+    // What the drive hung on the session's signal, taken off when it ends: that signal outlives every drive, and a listener
+    // left on it would keep the drive's whole frame (its model proxy and the request it last sent, the rollout's lines)
+    // alive for the rest of the session, one more for each turn.
+    const unlisten: (() => void)[] = [];
     try {
       if (resume) {
         // Validate before the bridge can approve or dispatch another effect. Earlier versions could retain a synthetic
@@ -474,7 +499,6 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
           await journal.flush();
           lines = settled;
         });
-        rolloutBytes = new TextEncoder().encode(rolloutText(lines));
       }
       // The log wins: the VM's cache dirs are wiped, and CODEX_HOME rebuilt from the log.
       await machine.files.wipe();
@@ -498,7 +522,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       machine.configure?.(config);
       await machine.files.upload('codex-home', [
         { path: 'config.toml', bytes: new TextEncoder().encode(toToml(config)) },
-        ...(resume ? [{ path: resume.path, bytes: rolloutBytes }] : []),
+        ...(resume ? [{ path: resume.path, bytes: rolloutFile() }] : []),
       ]);
       proc = await machine.spawn({
         command: codex.command,
@@ -536,7 +560,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       const stopped = new Promise<never>((_, reject) => {
         const fail = () => reject(ctx.signal.reason ?? new Error('agentrun-harness-codex: the drive stopped'));
         if (ctx.signal.aborted) fail();
-        else ctx.signal.addEventListener('abort', fail, { once: true });
+        else {
+          ctx.signal.addEventListener('abort', fail, { once: true });
+          unlisten.push(() => ctx.signal.removeEventListener('abort', fail));
+        }
       });
       const lost = new Promise<never>((_, reject) => {
         const fail = () => reject(new Error("agentrun-harness-codex: the link to the session's sandbox was lost"));
@@ -602,7 +629,20 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         }
         mirror();
       };
-      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}) });
+      const code = codeMode({ ctx, machine, journal, logged, synced, bridge, log, lines, rpc: () => rpc, guard: (p) => guard(p), threadId: () => threadId, tries: BARRIER_TRIES, declined: LAGGING_RESULT, ...(options.ownCalls ? { ownCalls: options.ownCalls } : {}), ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+        // The code-mode host did not run a script (Codex answered it with no script status, or the host went quiet on it):
+        // Codex would end the turn completed, or wait on the host without end. The turn is stopped here, and fails naming
+        // the host. A turn the harness already stopped (its answer's cut, a command past the deadline) is not: what Codex
+        // writes for the exec it stopped ("aborted by user ...") is the stop's.
+        deadline,
+        hostFailed: (text) => {
+          const t = active;
+          log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });
+          if (!t || t.hostFailed !== undefined || t.cut || t.stopped) return;
+          t.hostFailed = text;
+          if (t.id) void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => log('codex: the turn whose script did not run could not be interrupted', { error: String((err as Error)?.message ?? err).slice(0, 200) }));
+        },
+      });
       /**
        * The hard barrier before a `never` call (§5.6): its `function_call`
        * line in the log, flushed, before its intent. Codex's rollout writer is
@@ -689,6 +729,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
               }
               log('codex: a command ran out of time in this invocation: stopped', { callId: id });
               timedOut.add(id);
+              t.stopped = true;
               void rpc.request('turn/interrupt', { threadId, turnId: t.id }).catch((err) => {
                 timedOut.delete(id);
                 log('codex: the turn could not be interrupted', { callId: id, error: String((err as Error)?.message ?? err).slice(0, 200) });
@@ -910,7 +951,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
       if (resume) {
         await guard(rpc.request('thread/resume', { threadId: resume.threadId, ...threadParams, excludeTurns: true }));
         threadId = resume.threadId;
-        tail = await machine.tail('codex-home', resume.path, { offset: rolloutBytes.length });
+        tail = await machine.tail('codex-home', resume.path, { offset: rolloutLength });
       } else {
         const started = await guard(
           rpc.request('thread/start', {
@@ -977,6 +1018,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         const said = takeSaid(t);
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
+        // A script the code-mode host did not run: the turn was stopped for it, and fails naming the host.
+        if (t.hostFailed !== undefined) return hostFailedEnd(t.hostFailed);
         // Its answer cut at the output limit: the turn was interrupted for it, and ended there, its answer unfinished.
         if (t.cut) return { status: 'completed', stopReason: 'length', ...(t.cut.outputTokens !== undefined ? { outputTokens: t.cut.outputTokens } : {}), ...(t.cut.capCut ? { capCut: t.cut.capCut } : {}) };
         const status = result.status === 'completed' ? 'completed' : result.status === 'interrupted' ? 'interrupted' : 'failed';
@@ -1004,8 +1047,14 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
        */
       const turn = async (text: string, clientId: string) => {
         let outcome = await codexTurn(text, clientId);
-        for (let s = carry.shift(); s; s = carry.shift()) outcome = await codexTurn(s.text ?? '', s.id);
-        await endTurn(outcome);
+        // A script the code-mode host did not run fails the whole session turn: a carried steer's Codex turn that completes
+        // after it does not end the turn completed.
+        let hostFailure = hostFailures.has(outcome) ? outcome : undefined;
+        for (let s = carry.shift(); s; s = carry.shift()) {
+          outcome = await codexTurn(s.text ?? '', s.id);
+          if (!hostFailure && hostFailures.has(outcome)) hostFailure = outcome;
+        }
+        await endTurn(hostFailure ?? outcome);
       };
 
       // Steers that arrive while a turn runs go into it (`turn/steer`).
@@ -1076,7 +1125,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
           const last = summary.lastAgentMessage;
           const said = note.turn.entries.some((e) => e.data.type === 'message' && e.data.role === 'assistant' && e.data.text === last);
           if (last && !said) journal.message({ type: 'message', role: 'assistant', text: last });
-          await endTurn({ status: 'completed' });
+          // A script of the turn the code-mode host did not run: Codex ended it completed before the interrupt reached it, and the
+          // crash took the failed end the live turn was given. It ends failed here as it did there.
+          const unrun = await code.unrunInLastTurn(lines);
+          await endTurn(unrun === undefined ? { status: 'completed' } : hostFailedEnd(unrun));
         } else {
           let text = note.text;
           if (owed.length) {
@@ -1113,6 +1165,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): Harness {
         await live(journal.flush());
       }
     } finally {
+      for (const off of unlisten) off();
       if (poll) clearInterval(poll);
       for (const t of clamps.values()) clearTimeout(t);
       tail?.close();

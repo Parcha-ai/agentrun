@@ -23,7 +23,7 @@ const STORE_KIND = onPostgres ? "Postgres" : "SQLite";
 
 const CODEX_FAKE = fileURLToPath(new URL("../../run-adapters-codex/test/fake-app-server.mjs", import.meta.url));
 const CODEX_STAND_IN = { AGENTRUN_CODEX_STANDIN: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [CODEX_FAKE], env: { FAKE_CODEX_MODEL: "responses" } }) };
-const MODEL_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_API_KEY", "AGENT_MODEL_GATEWAY_IDS", "AGENTRUN_SEAL_KEY", "AGENTRUN_SERVE_DEFAULT_MODEL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", ...MODEL_KEYS.map((row) => row.field)];
+const MODEL_VARS = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_CODEX", "AGENT_MODEL_API_KEY", "AGENT_MODEL_GATEWAY_IDS", "AGENTRUN_SEAL_KEY", "AGENTRUN_SERVE_DEFAULT_MODEL", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", ...MODEL_KEYS.map((row) => row.field)];
 const SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const CALLBACK = "http://127.0.0.1:1455/auth/callback";
 const CLIENT = "fake-client";
@@ -271,10 +271,10 @@ test("a server with no model key runs codex and pi on a person's ChatGPT plan: s
   const signed = await caps();
   assert.equal(signed.models.ready, true, JSON.stringify(signed.models));
   assert.equal(signed.models.source, "chatgpt");
-  assert.equal(signed.models.default, "chatgpt/gpt-6.1-sol");
+  assert.equal(signed.models.default, "chatgpt/gpt-6.1-terra");
   for (const id of ["codex", "pi"]) {
     assert.equal(harness(signed, id).available, true, `${id}: ${JSON.stringify(harness(signed, id))}`);
-    assert.equal(harness(signed, id).default_model, "chatgpt/gpt-6.1-sol", id);
+    assert.equal(harness(signed, id).default_model, "chatgpt/gpt-6.1-terra", id);
     assert.ok(harness(signed, id).models.includes("chatgpt/gpt-6-luna"), `${id} lists the plan's models`);
   }
   const claude = harness(signed, "claude-agent");
@@ -293,20 +293,21 @@ test("a server with no model key runs codex and pi on a person's ChatGPT plan: s
   };
   const turnsOf = (runId) => journalOf(data, runId).filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data);
 
-  // A codex run and a pi run on the plan: the plan's bearer upstream, no output limit sent, booked to the plan at no price.
+  // A codex run and a pi run on the plan, on its default (GPT-6.1 Terra) and on GPT-6.1 Sol named: the plan's bearer
+  // upstream, no output limit sent, booked to the plan at no price.
   const ran = [];
-  for (const id of ["codex", "pi"]) {
+  for (const [id, model] of [["codex"], ["pi"], ["codex", "gpt-6.1-sol"], ["pi", "gpt-6.1-sol"]]) {
     const before = openai.responses.length;
-    const done = await run(id);
+    const done = await run(id, model ? { model: `chatgpt/${model}` } : {});
     assert.equal(done.last?.status, "completed", `${id}: ${JSON.stringify(done.view?.error ?? done.refused?.body)}`);
     ran.push(done.runId);
     const sent = openai.responses.slice(before);
     assert.ok(sent.length > 0, `${id} reached OpenAI's Responses API`);
     for (const request of sent) {
       assert.equal(request.authorization, `Bearer ${openai.issued[0].access}`, `${id} sends the plan's bearer`);
-      assert.equal(request.body.model, "gpt-6.1-sol", id);
+      assert.equal(request.body.model, model ?? "gpt-6.1-terra", id);
       assert.equal("max_output_tokens" in request.body, false, `${id}: no max_output_tokens on the plan`);
-      assert.notEqual(request.body.reasoning?.effort, "none", `${id}: no "none" effort to a model whose catalog takes none (sol's off is null)`);
+      if (model === "gpt-6.1-sol") assert.notEqual(request.body.reasoning?.effort, "none", `${id}: no "none" effort to a model whose catalog takes none (sol's off is null)`);
     }
     const turns = turnsOf(done.runId);
     assert.ok(turns.length > 0, `${id} booked its turns`);
@@ -621,7 +622,7 @@ test("a server with no key says codex and pi run after a ChatGPT sign-in, and Cl
   for (const id of ["codex", "pi"]) {
     const offer = harness(signed, id);
     assert.equal(offer.available, true, `${id}: ${JSON.stringify(offer)}`);
-    assert.equal(offer.default_model, "chatgpt/gpt-6.1-sol", id);
+    assert.equal(offer.default_model, "chatgpt/gpt-6.1-terra", id);
     assert.equal(offer.reason, undefined, `${id}: ${JSON.stringify(offer)}`);
     assert.equal(offer.needs, undefined, `${id}: ${JSON.stringify(offer)}`);
   }
@@ -653,6 +654,29 @@ test("a server whose AGENT_MODEL names a key's model, with no key, offers no Cha
     assert.deepEqual(offer.needs, ["key"], `${id}: ${JSON.stringify(offer)}`);
     assert.doesNotMatch(offer.reason ?? "", /ChatGPT/, `${id}: ${JSON.stringify(offer)}`);
   }
+});
+
+test("a server whose AGENT_MODEL_CODEX names a key's model, with no key, offers codex no ChatGPT sign-in, and pi still the sign-in: the variable is codex's alone", { timeout: 60_000 }, async (t) => {
+  withEnv(t, { ...CODEX_STAND_IN, AGENT_MODEL_CODEX: "openai/gpt-6.1-sol" }, [...MODEL_VARS, ...Object.keys(CODEX_STAND_IN)]);
+  fakeOpenAI(t);
+  const { api } = await serve(t, { faux: undefined });
+  const body = (await api("GET", "/capabilities")).body;
+  const offer = (id) => body.harnesses.find((each) => each.id === id);
+  assert.deepEqual(offer("codex").needs, ["key"], JSON.stringify(offer("codex")));
+  assert.doesNotMatch(offer("codex").reason ?? "", /ChatGPT/, JSON.stringify(offer("codex")));
+  assert.deepEqual(offer("pi").needs, ["key", "chatgpt"], JSON.stringify(offer("pi")));
+});
+
+test("a server whose AGENT_MODEL_CODEX names a ChatGPT model, over an AGENT_MODEL on a key's model with no key, still offers codex the ChatGPT sign-in: codex takes its own default first", { timeout: 60_000 }, async (t) => {
+  withEnv(t, { ...CODEX_STAND_IN, AGENT_MODEL_CODEX: "chatgpt/gpt-6.1-sol", AGENT_MODEL: "openai/gpt-6.1-sol" }, [...MODEL_VARS, ...Object.keys(CODEX_STAND_IN)]);
+  fakeOpenAI(t);
+  const { api } = await serve(t, { faux: undefined });
+  const body = (await api("GET", "/capabilities")).body;
+  const offer = (id) => body.harnesses.find((each) => each.id === id);
+  assert.deepEqual(offer("codex").needs, ["key", "chatgpt"], JSON.stringify(offer("codex")));
+  assert.match(offer("codex").reason ?? "", /sign in with ChatGPT/, JSON.stringify(offer("codex")));
+  // pi takes AGENT_MODEL, a key's model: signed in, it would still run that, so it is offered no sign-in.
+  assert.deepEqual(offer("pi").needs, ["key"], JSON.stringify(offer("pi")));
 });
 
 test("pi is available where a model it offers runs, not its default alone: AGENT_MODEL on OpenAI with no OpenAI key, and an Anthropic key, still runs pi on an Anthropic model", { timeout: 60_000 }, async (t) => {

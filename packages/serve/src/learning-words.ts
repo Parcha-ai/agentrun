@@ -10,6 +10,13 @@
 import { CAPS, CORRECTIONS_FILE, type Problem } from "./learn/index.js";
 import type { LearnedFile, Learning } from "./learning.js";
 
+/** When a correction a run's merge added reaches the answers of a run of its job: `now`, from the next run (the agent
+ *  answers the job, no learned workflow first, and no revise comes); `after_revise`, once the job's learned workflow is
+ *  revised to follow it and that revision passes its check, the agent answering meanwhile; `waits`, not until a new
+ *  revision of that workflow lands by other means. */
+export const CORRECTION_APPLIES = ["now", "after_revise", "waits"] as const;
+export type CorrectionApplies = (typeof CORRECTION_APPLIES)[number];
+
 /** `n` of `one`, said as a person says it: "1 correction", "2 corrections". */
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 /** `parts` as a person lists them: "a", "a and b", "a, b and c". */
@@ -44,6 +51,8 @@ const RULE_WORDS: Record<string, string> = {
   executable_node: "a workflow that runs code or commands",
   front_matter: "a workflow whose header sets more than its name and description",
   kept: "a change to a workflow a person retired or hasn't approved yet",
+  host_refused: "what this server's host does not let an agent learn",
+  host_unjudged: "what this server's host could not check in time",
 };
 const wordOf = (problem: Pick<Problem, "rule">) => RULE_WORDS[problem.rule] ?? problem.rule;
 /** What a person must not see stored at all: a secret, or what hides text. */
@@ -89,7 +98,7 @@ export const said = {
   /** What it learned: its workflow by name and the corrections it added, and how many of corrections.md's oldest lines
    *  they pushed out (`dropped`); then what waits for the owner's OK, by name; then what the checks refused beside it. A
    *  merge that only holds things for the OK says that alone. */
-  merged: (files: readonly Pick<LearnedFile, "name" | "pending">[] = [], corrections = 0, checked: readonly Pick<Problem, "rule" | "path" | "detail">[] = [], dropped = 0) => {
+  merged: (files: readonly Pick<LearnedFile, "name" | "pending">[] = [], corrections = 0, checked: readonly Pick<Problem, "rule" | "path" | "detail">[] = [], dropped = 0, applies?: CorrectionApplies) => {
     const flat = (name: string) => name.replace(/\s+/g, " ").trim();
     const held = files.filter((file) => file.pending).map((file) => `workflow ${flat(file.name)}`);
     const waiting = held.length ? `Waiting for your OK: ${held.join("; ")}.` : "";
@@ -97,13 +106,20 @@ export const said = {
     const added = corrections ? (corrections === 1 ? "your correction" : `${corrections} of your corrections`) : "";
     const room = added && dropped ? `Dropped ${dropped === 1 ? "the oldest line" : `the ${dropped} oldest lines`} of corrections.md to make room` : "";
     const kept = [made.length ? `Learned ${listed(made)}` : "", added ? `Kept ${added}` : "", room].filter(Boolean).join(". ");
+    const when = added && applies ? said.correctionApplies[applies] : "";
     // A correction corrections.md had no room for is said in the cap's words, never as a workflow over its cap.
     const cap = correctionsCapOf(checked);
     const rest = checked.filter((problem) => problem !== cap);
     const refused = [cap ? said.correctionsFull(cap.detail) : "", rest.length ? said.checker(rest) : ""].filter(Boolean).join(" ");
-    const base = [kept ? `${kept}.` : "", waiting].filter(Boolean).join(" ");
+    const base = [kept ? `${kept}.` : "", when, waiting].filter(Boolean).join(" ");
     return [base, refused].filter(Boolean).join(" ");
   },
+  /** When the correction a merge kept reaches the answers of a run of its job (Learning.correction_applies). */
+  correctionApplies: {
+    now: "It applies from the next run of this job.",
+    after_revise: "It applies after a revise: the agent answers this job until the next run whose cap covers the revise rewrites its learned workflow, and the rewrite serves once its check passes.",
+    waits: "It waits: the learned workflow for this job is not rewritten for it until a new revision of it lands (its one revise was asked, or a revision of it is still in its check).",
+  } satisfies Record<CorrectionApplies, string>,
   empty: "Nothing new to keep from this run.",
   /** A run whose only work was its learned workflows, each answering, with nothing said after its first message: nothing
    *  to compile (runner/learning-end.ts onlyLearnedWorkflows). */
@@ -133,15 +149,18 @@ export const said = {
 };
 
 /** A run's learning in words as a read says them, whole: what it learned and what waits for the owner's OK, said again
- *  from its parts (`workflows`, `corrections`, `dropped_lines`, `problems`), each name cut by `cut` first (the host's
- *  secrets as they are now), and the whole line cut again; any other detail, the server's own sentence, cut as well. The
- *  caller cuts the words short after. */
-export function wordsOf(learning: Pick<Learning, "state" | "detail" | "workflows" | "corrections" | "dropped_lines" | "problems">, cut: (text: string) => string): string | null {
+ *  from its parts (`workflows`, `corrections`, `dropped_lines`, `correction_applies`, `problems`), each name cut by `cut`
+ *  first (the host's secrets as they are now), and the whole line cut again; any other detail, the server's own
+ *  sentence, cut as well. The caller cuts the words short after. */
+export function wordsOf(learning: Pick<Learning, "state" | "detail" | "workflows" | "corrections" | "dropped_lines" | "correction_applies" | "problems">, cut: (text: string) => string): string | null {
   if (learning.state === "merged") {
     const files = (Array.isArray(learning.workflows) ? learning.workflows : []).filter((file) => typeof file?.file === "string" && typeof file.name === "string");
     const corrections = typeof learning.corrections === "number" && learning.corrections > 0 ? learning.corrections : 0;
     const dropped = typeof learning.dropped_lines === "number" && learning.dropped_lines > 0 ? learning.dropped_lines : 0;
-    if (files.length || corrections) return cut(said.merged(files.map((file) => ({ name: cut(file.name), ...(file.pending ? { pending: true as const } : {}) })), corrections, Array.isArray(learning.problems) ? learning.problems : [], dropped));
+    if (files.length || corrections) return cut(said.merged(files.map((file) => ({ name: cut(file.name), ...(file.pending ? { pending: true as const } : {}) })), corrections, Array.isArray(learning.problems) ? learning.problems : [], dropped, appliesKept(learning.correction_applies)));
   }
   return learning.detail === null ? null : cut(learning.detail);
 }
+
+/** A kept `correction_applies`, read as untrusted: one of CORRECTION_APPLIES, else none. */
+export const appliesKept = (value: unknown): CorrectionApplies | undefined => (CORRECTION_APPLIES as readonly unknown[]).includes(value) ? value as CorrectionApplies : undefined;

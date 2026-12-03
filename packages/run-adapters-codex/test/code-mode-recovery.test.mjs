@@ -144,9 +144,11 @@ test("a cut-off exec tells a nested host tool's call the host parked the same: i
 
 /** An exec whose script's nested MCP call the host's gate parked (a person's approval: the call never reached its intent),
  *  cut when the run parked, then resumed by the next drive under `gate`: the exec's recovered output, and what ran. */
-async function gateParkedExec(gate, repair = 'note') {
+async function gateParkedExec(gate, repair = 'note', { nests = false, loose = false } = {}) {
   const ran = [];
-  const host = { name: 'mcp__fake__add', description: 'Adds.', inputSchema: { type: 'object' }, replay: 'never', call: async (args) => (ran.push(args), { text: String(args.a + args.b) }) };
+  // `nests`: a tool that nests calls (a learned workflow), which leaves no effect record of its own. `loose`: the call's
+  // script could not be told (its tie names no exec).
+  const host = { name: 'mcp__fake__add', description: 'Adds.', inputSchema: { type: 'object' }, replay: 'never', ...(nests ? { nests: true } : {}), call: async (args) => (ran.push(args), { text: String(args.a + args.b) }) };
   const store = memorySessionStore();
   const first = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
   await first.submit({ id: 's1', kind: 'prompt', text: 'Add them.' });
@@ -158,7 +160,7 @@ async function gateParkedExec(gate, repair = 'note') {
   parked.abort();
   await assert.rejects(held, /was parked/);
   // The tie the request handler wrote as the call came, with the call's tool (Codex's name for it) and arguments.
-  const ties = [{ callId: 'exec-1', exec: EXEC, since, tool: 'mcp_fake__add', args: { a: 2, b: 3 } }];
+  const ties = [{ callId: 'exec-1', exec: loose ? null : EXEC, since, tool: 'mcp_fake__add', args: { a: 2, b: 3 } }];
   const next = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
   // What the session's journal keeps beside the ties (appended, as the harness's does), read back by a later recovery.
   const kept = [];
@@ -213,6 +215,7 @@ test("a nested MCP call the gate parked runs once on the resume after the person
   assert.deepEqual(ran, [{ a: 2, b: 3 }], 'it ran once');
   assert.match(items[0].output, /\n1\. mcp_fake__add waited for a person's approval, then ran: "5"\. Its effect is done; it was not run again\./);
   assert.doesNotMatch(items[0].output, /may have taken effect|did not report a result/);
+  assert.doesNotMatch(items[0].output, /declined/, 'an allowed call is no refusal');
 });
 
 test("a nested call the gate parked and the person denied is never run: the exec's output carries the refusal", async () => {
@@ -220,6 +223,26 @@ test("a nested call the gate parked and the person denied is never run: the exec
   await recovered;
   assert.deepEqual(ran, [], 'never run');
   assert.match(items[0].output, /\n1\. mcp_fake__add waited for a person's approval, then: "Denied: not now\."\. It did not run\./);
+  // Told as the person's answer, never as a crash: a model told its script was cut short retried the declined call.
+  assert.match(items[0].output, /^The exec stopped at a call that waited for a person's approval/);
+  assert.doesNotMatch(items[0].output, /cut short|session stopped/);
+  assert.match(items[0].output, /A refused call \(a person declined it, or a setting on this server denies it\) is an answer, not a failure: don't make it again\./);
+});
+
+test("a nested call of a tool that nests (no effect record of its own) that the person allowed reads as run, never as declined", async () => {
+  const { ran, recovered, items } = await gateParkedExec(async () => 'allow', 'note', { nests: true });
+  await recovered;
+  assert.deepEqual(ran, [{ a: 2, b: 3 }], 'it ran once');
+  assert.match(items[0].output, /\n1\. mcp_fake__add waited for a person's approval, then ran: "5"\. Its effect is done; it was not run again\./);
+  assert.doesNotMatch(items[0].output, /It did not run|A refused call/);
+});
+
+test("a call whose script could not be told that the person declined on the resume carries the reminder not to make it again", async () => {
+  const { recovered, ran, items } = await gateParkedExec(async () => ({ deny: 'Denied: not now.' }), 'note', { loose: true });
+  await recovered;
+  assert.deepEqual(ran, [], 'never run');
+  assert.match(items[0].output, /\n1\. mcp_fake__add waited for a person's approval, then: "Denied: not now\."\. It did not run\./);
+  assert.match(items[0].output, /A refused call \(a person declined it, or a setting on this server denies it\) is an answer, not a failure: don't make it again\./);
 });
 
 test("a nested call the gate parked after its exec yielded runs once on the person's allow, and the model's pending wait on the cell carries its result", async () => {
@@ -237,6 +260,7 @@ test("a nested call the gate parked after its exec yielded and the person denied
   await recovered;
   assert.deepEqual(ran, []);
   assert.match(items[0].output, /\n1\. mcp_fake__add waited for a person's approval, then: "Denied: not now\."\. It did not run\./);
+  assert.match(items[0].output, /A refused call \(a person declined it, or a setting on this server denies it\) is an answer, not a failure: don't make it again\./);
 });
 
 test("a cut-off exec whose recovered output tells a refused call still ends failed when a second crash kept its end off the host's record", async () => {
@@ -277,7 +301,8 @@ async function yieldedExecEnd(gate, resume = true) {
   const ends = [];
   const shown = [];
   const ownCalls = { opened: async () => {}, nestedIn() {}, ended: async (exec, output, failed) => void (ends.push({ exec, failed }), shown.push(output)) };
-  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1 });
+  const hostSaid = [];
+  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, ownCalls, journal, logged: new Set(), synced: async () => {}, bridge, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1, hostFailed: (text) => hostSaid.push(text) });
   const wait = { callId: 'call_wait_1', name: 'wait', type: 'function_call', arguments: JSON.stringify({ cell_id: '1' }) };
   const line = (payload) => JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'response_item', payload });
   const before = [
@@ -290,8 +315,51 @@ async function yieldedExecEnd(gate, resume = true) {
   await mode.recoverItems(items, [wait], before, since, resume);
   listen(line({ type: 'function_call_output', call_id: wait.callId, output: items[0].output }));
   await pause(10);
-  return { ran, ends, shown, output: items[0].output };
+  return { ran, ends, shown, hostSaid, output: items[0].output };
 }
+
+/** A cut-off exec (not yielded) whose recovered output a resume built, read live as it reaches the rollout, and then an exec
+ *  of the same turn that Codex answered with no script status: what the turn is told of the code-mode host. */
+async function cutExecThenHeaderless() {
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
+  await first.submit({ id: 's1', kind: 'prompt', text: 'Add them.' });
+  await placeSubmissions(first, [first.pending()[0]]);
+  const since = openTurn(first.state()).since;
+  const next = await openDrive({ writer: await store.open('code'), signal: new AbortController().signal });
+  const journal = { append() {}, flush: async () => {}, read: async () => [] };
+  let listen;
+  const hostSaid = [];
+  const mode = codeMode({ ctx: next, machine: { onRolloutLine: (fn) => (listen = fn) }, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', tries: 1, hostFailed: (text) => hostSaid.push(text) });
+  const line = (payload) => JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'response_item', payload });
+  const cut = line({ type: 'custom_tool_call', name: 'exec', input: 'await tools.mcp_fake__add({a:2,b:3})', call_id: EXEC });
+  listen(cut);
+  const items = [{ type: 'custom_tool_call_output', call_id: EXEC, output: '' }];
+  await mode.recoverItems(items, [{ callId: EXEC, name: 'exec', type: 'custom_tool_call' }], [cut], since, true);
+  listen(line({ type: 'custom_tool_call_output', call_id: EXEC, output: items[0].output }));
+  const recoveredSaid = [...hostSaid];
+  listen(line({ type: 'custom_tool_call', name: 'exec', input: 'text("hi")', call_id: 'call_exec_2' }));
+  listen(line({ type: 'custom_tool_call_output', call_id: 'call_exec_2', output: 'exec runtime is unavailable' }));
+  await pause(10);
+  return { output: items[0].output, recoveredSaid, hostSaid };
+}
+
+// The output a resume builds for a cut-off exec (recoverItems) has no script status header: it is the adapter's, not the
+// host's, so it must not fail the turn as a host that ran no script does (code-mode.ts answeredHere). Another exec of the same
+// turn that Codex answers with no header still does.
+test("a cut-off exec's recovered output, which carries no script status, does not fail the turn; a later exec answered with none does", async () => {
+  const { output, recoveredSaid, hostSaid } = await cutExecThenHeaderless();
+  assert.doesNotMatch(output, /^Script (completed|failed|terminated)/, 'the recovered output has no header of its own');
+  assert.deepEqual(recoveredSaid, [], 'the recovered output is not a host that ran no script');
+  assert.equal(hostSaid.length, 1, hostSaid.join(' | '));
+  assert.match(hostSaid[0], /no script status: exec runtime is unavailable/);
+});
+
+test("a yielded exec's pending wait that a resume answered does not fail the turn: its recovered output is the adapter's", async () => {
+  const { hostSaid, output } = await yieldedExecEnd(async () => 'allow');
+  assert.doesNotMatch(output, /^Script (completed|failed|terminated)/);
+  assert.deepEqual(hostSaid, []);
+});
 
 test("a yielded exec whose pending wait a resume answered with its parked call refused ends failed on the host's record", async () => {
   const { ran, ends, output } = await yieldedExecEnd(async () => ({ deny: 'Denied: not now.' }));
@@ -311,7 +379,7 @@ test("a yielded exec whose pending wait a resume answered with its parked call a
 test("an exec that ends ok after its parked call was allowed and ran shows its calls' outcomes on the host's record, never opening with the cut-short words", async () => {
   const { recovered, items, restart } = await gateParkedExec(async () => 'allow');
   await recovered;
-  assert.match(items[0].output, /^The exec was cut short after these calls/, 'the model is still told its script was cut');
+  assert.match(items[0].output, /^The exec stopped at a call that waited for a person's approval, and its script did not go on after their answer/, 'the model is still told its script did not go on');
   const [end] = await restart(true);
   assert.equal(end.failed, false);
   assert.doesNotMatch(end.output, /cut short|session stopped/, `an ok exec's row: ${end.output}`);
@@ -402,7 +470,7 @@ async function twoCrashes(at) {
 test("a crash, a resume whose gate refuses the exec's call, then a second crash after the recovery's record and before its output reached the rollout: the exec still ends failed", async () => {
   const { ran, ends, output } = await twoCrashes('flushed');
   assert.deepEqual(ran, [], 'never run');
-  assert.match(output, /^The exec was cut short after these calls/);
+  assert.match(output, /^The exec stopped at a call that waited for a person's approval/);
   assert.match(output, /\n1\. mcp_fake__add waited for a person's approval, then: "Denied: not now\."\. It did not run\./);
   assert.deepEqual(ends, [{ exec: EXEC, failed: true }]);
 });

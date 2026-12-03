@@ -258,6 +258,9 @@ export const sessionRetryMs = (n: number): number => Math.min(1000 * 2 ** n, 30_
 
 /** How often the console reads an import under way, and how many failed reads in a row end its watch. */
 export const IMPORT_POLL_MS = 1000;
+/** How long a setup waits for a read of the import offer already out: past it, the read is cancelled, so a read waiting on a
+ *  server gone away never holds the password page. */
+export const SETUP_READ_WAIT_MS = 2000;
 const IMPORT_READ_TRIES = 30;
 
 /** The import asked for at setup, as a line. */
@@ -381,10 +384,11 @@ export function App() {
   // never hides the offer. A 404 or a 403 is the server offering none: no box, and no more reads. None is sent while the
   // password is being set (`settingUp`): the server could take it after the owner is set, and answers this browser,
   // not signed in yet, 404, which the browser logs as an error. A read already out when the password is sent is let
-  // finish first (`importReading`), so none can reach the server behind the setup.
+  // finish first (`importReading`), so none can reach the server behind the setup; past SETUP_READ_WAIT_MS it is
+  // cancelled, its next tries with it (a cut read is sent again), and a cancelled read leaves the offer as it was.
   const [offer, setOffer] = useState<ImportOffer | null>(null);
   const settingUp = useRef(false);
-  const importReading = useRef<Promise<unknown> | null>(null);
+  const importReading = useRef<{ done: Promise<unknown>; stop: AbortController } | null>(null);
   useEffect(() => {
     if (auth !== "setup") return;
     let live = true;
@@ -392,11 +396,13 @@ export function App() {
     (async () => {
       for (let shown = false; live; ) {
         if (settingUp.current) { await new Promise((done) => setTimeout(done, IMPORT_POLL_MS)); continue; }
-        const reading = v2.setupImport().then((x) => x, () => undefined);
-        importReading.current = reading;
+        const stop = new AbortController();
+        const reading = v2.setupImport(stop.signal).then((x) => x, () => undefined);
+        importReading.current = { done: reading, stop };
         const r = await reading;
-        if (importReading.current === reading) importReading.current = null;
+        if (importReading.current?.stop === stop) importReading.current = null;
         if (!live) return;
+        if (stop.signal.aborted) continue;
         if (r === undefined && shown) return void setOffer({ projects: null, sessions: null });
         if (r !== undefined) {
           if (!r || !("counting" in r || "sessions" in r)) return;
@@ -415,7 +421,13 @@ export function App() {
     return (
       <SignIn key={auth} mode={auth} code={setupCode} codeNeeded={codeNeeded} offer={offer} problem={signedOutElsewhere && auth === "sign_in" ? "You were signed out. Sign in to go on." : null} onSubmit={async (password, code, importProjects) => {
         settingUp.current = auth === "setup";
-        if (settingUp.current) await importReading.current;
+        const reading = settingUp.current ? importReading.current : null;
+        if (reading) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([reading.done, new Promise((done) => { timer = setTimeout(done, SETUP_READ_WAIT_MS); })]);
+          clearTimeout(timer);
+          reading.stop.abort();
+        }
         try { await (auth === "setup" ? v2.setup(password, code, importProjects) : v2.signIn(password)); setSignedOutElsewhere(false); setAuth("signed_in"); return null; }
         catch (e) {
           settingUp.current = false;
@@ -1029,7 +1041,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         : where.newRace ? (caps ? <RaceStart v2={v2} harnesses={editorCaps.harnesses} tools={editorCaps.tools} places={editorCaps.places ?? null} go={go} />
           : capsFailed ? <div className="p-5 md:p-8"><Banner tone="error" actions={<Button size="xs" onClick={() => void readCaps()}>Try again</Button>}>The server's harnesses could not be read, so there is nothing to pick a lane from yet.</Banner></div>
           : <RunSkeleton />)
-        : where.race ? <Race key={where.race} v2={v2} label={where.race} />
+        : where.race ? <Race key={where.race} v2={v2} label={where.race} harnesses={editorCaps.harnesses} />
         : where.compare ? <TraceCompare key={where.compare.join(",")} v2={v2} ids={where.compare} />
         : where.run ? <LiveRun key={where.run} v2={v2} runId={where.run} caps={caps} agentName={agentName} />
         : <RunsList observations={!where.runsOf && !where.archived && !where.status && !runsNarrowed(where) ? observations : undefined} runs={runs} agentName={agentName} agentId={where.runsOf} error={error} onRetry={() => setRunsTry((n) => n + 1)} onOpen={(id) => go(`#/runs/${encodeURIComponent(id)}`)} loadingMore={more}

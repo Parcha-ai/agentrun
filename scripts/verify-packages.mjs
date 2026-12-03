@@ -8,11 +8,13 @@ import { readdirSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { constants, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { auditBlockers } from './audit-exceptions.mjs';
+import { advisoryReport, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
 import { MACHINE_PATH } from './machine-path.mjs';
+import { publishedTextChecker } from './published-text.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
 import { checkPiFamily, developedVersions, laggingWorkspaces, listCopies } from './consumer-pi.mjs';
 import { importsOf } from './package-imports.mjs';
+import { npmTree } from './pnpm-lock.mjs';
 import { RECORD as DAEMON_RECORD, sourceDigest as daemonSourceDigest } from '../packages/computer/scripts/daemon-source.mjs';
 import { runtimeSmokeChecks } from './release-preflight.mjs';
 import { verifyEvePackage } from './verify-eve-package.mjs';
@@ -43,6 +45,8 @@ async function run(command, args, cwd = root, allowFailure = false, commandEnv =
   }
 }
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
+// What published text never says, read once (published-text.mjs).
+const publishedText = publishedTextChecker();
 const forbid = [
   // The one machine-path rule, shared with export-source.mjs (machine-path.mjs says what it takes and what it leaves).
   ['machine-specific path', MACHINE_PATH],
@@ -77,7 +81,7 @@ const allowedExtraFiles = {
   // The ACP adapter reads Goose's and Cursor's recipes from its own folder (src/goose.ts recipeFile) and starts its stdio MCP
   // bridge by path (src/harness.ts STDIO_BRIDGE). Its ./testing export starts the fake ACP agent by path (src/testing.ts
   // FAKE_ACP_AGENT). The recipes it ships by name are files too (src/bundled.ts bundledRecipePath).
-  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
   // The server's bin is its launcher, which hands the server its secrets over a pipe (launcher/agentrun-serve).
   // And the locks the CLI harnesses' first use installs by (src/harness-install.ts): each the package.json it locks and
   // npm's lock, metadata naming the package at its pin and every package of its tree by sha512, never the CLI itself.
@@ -144,6 +148,9 @@ const allowedEndpoints = {
     // Goose's recipe points its proxy variables at a closed loopback port, so a request that skips the model proxy fails.
     ['recipes/goose.json',
       'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // agy's recipe does the same.
+    ['recipes/agy.json',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
   ],
   agentrun: [
     // The CLI's last resort for the server started on this machine: the address agentrun-serve binds by default.
@@ -185,7 +192,7 @@ const allowedEndpoints = {
 const usedEndpoints = new Set();
 
 // Files a package's archive must hold. The computer package's providers start the daemon from its own dist: Docker binds
-// dist/computerd-linux-<arch> into each computer, Daytona and Modal upload it. `npm run build:daemon -w @parcha/agentrun-computer`
+// dist/computerd-linux-<arch> into each computer, Daytona and Modal upload it. `pnpm --filter @parcha/agentrun-computer run build:daemon`
 // (Go, after `npm run build`) writes both, and the check below requires each, executable by everyone (every computer drops
 // every capability, so its root runs the mounted binary only if everyone may), an ELF for its architecture, stamped with the
 // package's version, the one its hello reports, beside dist/computerd.json, the record of the daemon source they were built
@@ -205,7 +212,7 @@ const requiredFiles = {
   // bridge an agent's MCP client starts by path (STDIO_BRIDGE), which no import reaches, so the import smoke alone misses it.
   // And the fake ACP agent a harness module's author tests on, which ./testing starts by path. And each recipe it ships by
   // name, which serve resolves to its file (bundledRecipePath) when an owner passes the name.
-  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
   eve: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.mjs', 'package/dist/index.d.ts', 'package/dist/tools/index.mjs', 'package/dist/tools/index.d.ts', 'package/dist/extension/_manifest.json', 'package/dist/extension/extension.mjs', 'package/dist/extension/hooks/learning.mjs', 'package/dist/extension/instructions.mjs', 'package/dist/extension/tools/learned_workflow.mjs'],
 };
 
@@ -240,7 +247,7 @@ try {
     const extracted = join(temporary, `inspect-${directory}`);
     await mkdir(extracted);
     await run('tar', ['-xzf', tarball, '-C', extracted]);
-    for (const name of requiredFiles[directory] ?? []) assert.ok(names.includes(name), `${manifest.name} must hold ${name.slice('package/'.length)}${name.includes('/computerd') ? ': run npm run build:daemon -w @parcha/agentrun-computer after the build' : ''}`);
+    for (const name of requiredFiles[directory] ?? []) assert.ok(names.includes(name), `${manifest.name} must hold ${name.slice('package/'.length)}${name.includes('/computerd') ? ': run pnpm --filter @parcha/agentrun-computer run build:daemon after the build' : ''}`);
     if (directory === 'computer') {
       for (const [arch, machine] of Object.entries(daemonMachines)) {
         const name = `package/dist/computerd-linux-${arch}`;
@@ -259,6 +266,10 @@ try {
       const scanned = (allowedEndpoints[directory] ?? []).reduce((text, [file, literal]) => (name === `package/${file}` && text.includes(literal) ? (usedEndpoints.add(`${file} ${literal}`), text.replaceAll(literal, '')) : text), content);
       const scannedDecoded = scanned.replace(/(?:%[0-9a-f]{2})+/gi, value => { try { return decodeURIComponent(value); } catch { return value; } });
       for (const [kind, pattern] of forbid) assert.ok(!pattern.test(scanned) && !pattern.test(scannedDecoded), `${kind} found in ${manifest.name}/${name}; content omitted`);
+      // What published text never says (published-text.denylist): a packed file is checked under its repository path, where
+      // its reviewed exceptions (published-text.allowlist) are named; a built file has none.
+      const blocked = publishedText.check(`packages/${directory}/${name.slice('package/'.length)}`, content).blocked;
+      assert.deepEqual(blocked.map(finding => `${finding.rule} at line ${finding.line}`), [], `published-text rule found in ${manifest.name}/${name} (scripts/published-text.denylist); content omitted`);
       if (name.endsWith('.js') || name.endsWith('.mjs') || name.endsWith('.d.ts')) {
         const imports = importsOf(content);
         for (const dependency of imports) {
@@ -299,7 +310,7 @@ try {
   // range float to the newest release, and an upstream package then runs beside siblings it was not released with (a
   // coding agent at one version, its codemode at the next). Each such edge is pinned to the version this repository's
   // lockfile resolves for that parent. Our own packages' peer ranges are not touched: they select what they select.
-  const rootLock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8')).packages ?? {};
+  const rootLock = npmTree(root);
   const npmMajor = Number((await run('npm', ['--version'])).stdout.trim().split('.')[0]);
   // The drift check below fails the run if a future npm resolves either override shape differently.
   const pinned = buildOverrides(rootLock, npmMajor);
@@ -550,11 +561,30 @@ console.log(JSON.stringify({ loaded: loaded.filter(url => !url.startsWith('node:
   const audit = JSON.parse(auditRun.stdout);
   await writeFile(join(receiptDir, 'npm-audit.json'), JSON.stringify(audit, null, 2) + '\n');
   assert.ok(audit.metadata?.vulnerabilities, 'npm audit could not produce a vulnerability report');
-  const { accepted, blocking } = auditBlockers(audit);
-  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, exitCode: auditRun.exitCode };
-  assert.equal(accepted.length + blocking.length, audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical, 'npm audit counts high or critical advisories it does not list; see .release/npm-audit.json');
-  assert.deepEqual(blocking, [], 'Production dependencies have high or critical advisories; see .release/npm-audit.json');
-  receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
+  // The version the consumer installed at each copy the report names: a `requiredBy` exception reads its packages' versions
+  // here, and the release preflight reads them again from the receipt.
+  const auditedVersions = Object.fromEntries(Object.values(audit.vulnerabilities ?? {}).flatMap(entry => entry.nodes ?? [])
+    .map(node => [node, consumerLock.packages[node]?.version]));
+  const { accepted, blocking } = auditBlockers(audit, Date.now(), undefined, auditedVersions);
+  // AGENTRUN_AUDIT=report (the caller's choice: ci.yml for a change that leaves the dependencies alone, the release, the
+  // nightly audit) reports what the audit finds and fails on none of it; anything else blocks on a high or critical
+  // advisory no exception accepts. Either way the advisories are written to .release/audit-advisories.md.
+  const reportOnly = process.env.AGENTRUN_AUDIT === 'report';
+  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed: auditedVersions, exitCode: auditRun.exitCode, mode: reportOnly ? 'report' : 'block' };
+  await writeFile(join(receiptDir, 'audit-advisories.md'), advisoryReport(audit, accepted, blocking));
+  const unlisted = accepted.length + blocking.length !== audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical;
+  const problems = [
+    ...(unlisted ? ['npm audit counts high or critical advisories it does not list; see .release/npm-audit.json'] : []),
+    ...(blocking.length ? ['Production dependencies have high or critical advisories; see .release/npm-audit.json', ...expiredExceptions(audit, Date.now(), undefined, auditedVersions)] : []),
+  ];
+  if (reportOnly) {
+    for (const problem of problems) console.log(`::warning::${problem} (AGENTRUN_AUDIT=report: reported, not blocking)`);
+    receipt.checks.push(problems.length ? `Production dependency audit, report only: ${blocking.length} high or critical package(s) not accepted (${blocking.map(entry => entry.package).join(', ') || 'none'}); see .release/audit-advisories.md.` : 'Production dependency audit, report only: no high or critical advisory beyond the accepted exceptions.');
+  } else {
+    assert.ok(!unlisted, problems[0]);
+    assert.deepEqual(blocking, [], problems.join(' '));
+    receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
+  }
   await writeFile(join(consumer, 'consumer.ts'), `import { runWorkflow, desugarWorkflow, defineWorkflow, runTypedWorkflow, type Workflow, type WorkflowDeps, type Predicate, type CallPredicate } from '@parcha/agentrun-dsl';
 import { z } from 'zod';
 import { createJevRunner, type JevOptions } from '@parcha/agentrun-jev';

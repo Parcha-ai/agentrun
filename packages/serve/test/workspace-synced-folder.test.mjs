@@ -17,6 +17,7 @@ import { after, before, describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DaemonClient, readBackOf, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES } from "@parcha/agentrun-computer";
 import { archilWorkspace, resolveComputer, runKey } from "../dist/workspace/index.js";
+import { recordMeta, recordWords } from "../dist/workspace/synced-folder.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -135,7 +136,9 @@ test("a put the disk refuses fails the call in words: it ran, but the run's fold
   };
   const result = await client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 });
   assert.equal(result.ok, false);
-  assert.match(result.error.message, /^exec\.run ran, but the run's folder could not be made durable: 1 of the folder's changes did not land, and are sent again at the next sync: out\.txt: .*the disk is away/);
+  // Archil's failure in serve's words; its own ("the disk is away") is the runner log's.
+  assert.match(result.error.message, /^exec\.run ran, but the run's folder could not be made durable: 1 of the folder's changes did not land, and are sent again at the next sync: out\.txt: put "out\.txt": Archil couldn't be reached\. Try again, or pick another place in Settings\./);
+  assert.doesNotMatch(result.error.message, /the disk is away/);
   assert.equal(disk.files.has(`${ROOT}/out.txt`), false);
   // The next call that may change the folder sends it again.
   refuse = false;
@@ -188,10 +191,134 @@ test("release: a final delta lands what a background program wrote since the las
   assert.deepEqual(second.side.released, [other.id]);
 });
 
+// An Archil mount's park and release record its modes and links in sync.json (recordMeta). Archil's account limit on
+// that write (402, 429) is a failed save, in serve's words, so the park keeps nothing that claims the folder was saved;
+// only a folder over a synced folder's own cap records nothing and is no failure.
+test("recordMeta: Archil's 402 or 429 on the sync.json write fails the save in serve's words; a folder over a cap records nothing and is no failure", async () => {
+  const QUOTA = "Archil says the account is out of quota or credit. Check the Archil account's plan and billing, then try again.";
+  for (const [status, code] of [[402, "PaymentRequired"], [429, "SlowDown"]]) {
+    const root = scratch();
+    writeFileSync(join(root, "run.sh"), "#!/bin/sh\n");
+    chmodSync(join(root, "run.sh"), 0o755);
+    const disk = new FakeArchilDisk();
+    const lines = [];
+    const workspace = archilWorkspace(disk, ROOT, { tell: { runId: "r1", log: (line) => void lines.push(line) } });
+    const put = disk.putObject.bind(disk);
+    disk.putObject = async (key, body) => {
+      if (key === META) throw new FakeDiskError(status, code, `account acme-0123 is over its plan writing ${META}`);
+      return put(key, body);
+    };
+    const recorded = await recordMeta(workspace.syncStore(), fakeComputer(root).client);
+    assert.equal(recorded.ok, false, `${status}: the save failed, never taken for a folder over a cap`);
+    assert.ok(recorded.error.message.includes(QUOTA), `${status}: ${recorded.error.message}`);
+    assert.doesNotMatch(recorded.error.message, /acme-0123|over its plan/, `${status}: Archil's own words are the log's`);
+    assert.match(recordWords(recorded.error.message), /^the run's folder's modes and links were not recorded in its sync\.json /, `${status}`);
+    assert.equal(lines.filter((line) => line.includes("over its plan")).length, 1, `${status}: one log line: ${JSON.stringify(lines)}`);
+    assert.equal(disk.files.has(META), false, `${status}: nothing was written`);
+  }
+  // A folder over the cap (its listing stands for more bytes than a synced folder holds): nothing written, no failure.
+  const root = scratch();
+  writeFileSync(join(root, "big.bin"), "b");
+  const disk = new FakeArchilDisk();
+  const { client } = fakeComputer(root);
+  const big = {
+    async call(method, params, options) {
+      const got = await client.call(method, params, options);
+      if (method !== "files.list" || !got.ok) return got;
+      return { ok: true, value: { ...got.value, entries: got.value.entries.map((entry) => (entry.type === "file" ? { ...entry, size: SYNC_MAX_BYTES + 1 } : entry)) } };
+    },
+    close() {},
+  };
+  const recorded = await recordMeta(archilWorkspace(disk, ROOT).syncStore(), big);
+  assert.deepEqual(recorded, { ok: true, value: undefined }, JSON.stringify(recorded));
+  assert.equal(disk.files.has(META), false, "a folder over the cap records nothing");
+});
+
+// A claim on an Archil mount empties the folder's sync.json first (emptyMeta). The disk's store already said a failed
+// write in serve's words, and logged Archil's on one line; the claim's failure passes those words on and logs nothing more.
+test("a claim on an Archil mount whose sync.json can't be emptied fails in serve's words, Archil's on exactly one runner log line", async () => {
+  const DOWN = "Archil couldn't be reached. Try again, or pick another place in Settings.";
+  const disk = new FakeArchilDisk();
+  disk.files.set(META, Buffer.from(JSON.stringify({ modes: { "bin/run": 0o755 }, links: {} })));
+  const put = disk.putObject.bind(disk);
+  disk.putObject = async (key, body) => {
+    if (key === META) throw new FakeDiskError(503, "ServiceUnavailable", `the disk behind ${META} is away`);
+    return put(key, body);
+  };
+  const lines = [];
+  const tell = { runId: "r1", log: (line) => void lines.push(line) };
+  const workspace = archilWorkspace(disk, ROOT, { tell });
+  const launched = [];
+  const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-secret" }), launch: async (entry, spec) => { launched.push(spec); throw new Error("never launched"); } };
+  const resolved = await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side);
+  assert.equal(resolved.folder, "archil");
+  const error = await resolved.start({ workspace, check: CHECK, store: workspace.syncStore(), held: {}, tell }).then(() => undefined, (thrown) => thrown);
+  assert.ok(error, "the claim fails");
+  assert.equal(error.code, "computer_unavailable");
+  assert.deepEqual(launched, [], "nothing rented");
+  assert.equal(lines.length, 1, `one runner log line for the one failure: ${JSON.stringify(lines)}`);
+  assert.ok(lines[0].startsWith("run r1 files: down: ") && lines[0].includes("is away"), lines[0]);
+  assert.ok(error.message.startsWith("Modal could not start a sandbox computer: the run's folder's sync.json could not be emptied: "), error.message);
+  assert.ok(error.message.includes(DOWN), error.message);
+  assert.doesNotMatch(error.message, /is away/, "Archil's own words are the log's");
+});
+
+// A kept computer attached again pulls its folder whole from the disk (pullFolder), which lists it first. A listing
+// Archil fails is the disk's: said on the disk's side in Archil's sentence, Archil's own words on one runner log line,
+// and the claim passes those words on, never the computer provider's.
+test("a kept computer whose folder's listing Archil fails (401, 503) fails the claim in Archil's sentence, never its computer provider's; Archil's words on one runner log line, the key cut", async () => {
+  const KEY = ["ghp_", "z".repeat(36)].join("");
+  for (const [status, code, cls, sentence] of [
+    [401, "Unauthorized", "key", "Archil refused its key. Check the Archil key in Settings."],
+    [503, "ServiceUnavailable", "down", "Archil couldn't be reached. Try again, or pick another place in Settings."],
+  ]) {
+    const disk = new FakeArchilDisk();
+    disk.files.set(`${ROOT}/notes.md`, Buffer.from("kept"));
+    disk.listPage = async () => { throw new FakeDiskError(status, code, `listing ${ROOT} refused for this account; auth ${KEY}`); };
+    const lines = [];
+    // The claim's step marks (step-marks.ts: its computer's launch, before the folder fails) are no failure's line.
+    const tell = { runId: "r1", log: (line) => void (/ event=step /.test(line) || lines.push(line)) };
+    const workspace = archilWorkspace(disk, ROOT, { tell });
+    const computer = loopback(scratch());
+    const released = [];
+    const hello = { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups: DAYTONA_SANDBOX.groups };
+    const kept = claim(() => assert.fail("a kept computer is attached, not launched"), async () => ({ id: computer.id, client: computer.client, readBack: computer.readBack, groups: DAYTONA_SANDBOX.groups, hello, release: async () => void released.push(computer.id), epoch: EPOCH }));
+    const resolved = await resolveComputer(DAYTONA, 2, KINDS, kept);
+    const error = await resolved.start({ ...startOf(workspace), tell }).then(() => undefined, (thrown) => thrown);
+    assert.ok(error, `${status}: the claim fails`);
+    assert.equal(error.code, "computer_unavailable", `${status}: ${error.message}`);
+    assert.ok(error.message.startsWith("Daytona could not start a sandbox computer: the run's folder could not be kept on its disk: "), `${status}: the disk's failure, not the computer's: ${error.message}`);
+    assert.ok(error.message.includes(sentence), `${status}: Archil's sentence in ${JSON.stringify(error.message)}`);
+    assert.doesNotMatch(error.message, /Daytona (?:refused|couldn't|says|answered)|Daytona key/, `${status}: never the computer provider's sentence`);
+    for (const leak of [KEY, "for this account", ROOT]) assert.ok(!error.message.includes(leak), `${status}: no ${JSON.stringify(leak)} in ${JSON.stringify(error.message)}`);
+    assert.equal(lines.length, 1, `${status}: one runner log line for the one failure: ${JSON.stringify(lines)}`);
+    assert.ok(lines[0].startsWith(`run r1 files: ${cls}: `) && lines[0].includes("refused for this account"), `${status}: ${lines[0]}`);
+    assert.ok(!lines[0].includes(KEY), `${status}: the key-shaped string is cut from the log line: ${lines[0]}`);
+    assert.deepEqual(released, [computer.id], `${status}: the kept computer is let go`);
+  }
+});
+
+// A key on the disk no synced folder takes (one that is no relative path) is serve's own refusal, naming its fix: at a
+// new computer's claim, where the folder is listed before anything is rented, it is said as it is, never as Archil's.
+test("a key on the disk that no synced folder takes refuses a new computer's claim in serve's own words, naming the fix; nothing is logged as Archil's", async () => {
+  const disk = new FakeArchilDisk();
+  disk.files.set(`${ROOT}/a\\b`, Buffer.from("x"));
+  const lines = [];
+  const tell = { runId: "r1", log: (line) => void lines.push(line) };
+  const side = claim(() => loopback(scratch()));
+  const resolved = await resolveComputer(DAYTONA, 2, KINDS, side);
+  const error = await resolved.start({ ...startOf(archilWorkspace(disk, ROOT, { tell })), tell }).then(() => undefined, (thrown) => thrown);
+  assert.ok(error, "the claim fails");
+  assert.equal(error.code, "computer_unavailable");
+  assert.equal(error.message, `A Daytona sandbox can't hold this run's folder: the run's folder on the disk holds ${JSON.stringify("a\\b")}, which holds a backslash, so it can't be synced: rename or remove it.`);
+  assert.deepEqual(side.launched, [], "nothing rented");
+  assert.deepEqual(lines, [], "nothing logged as a provider's failure");
+});
+
 const ARCH = { x64: "amd64", arm64: "arm64" }[process.arch];
 const DAEMON = fileURLToPath(new URL(`../../computer/dist/computerd-linux-${ARCH}`, import.meta.url));
 const userns = spawnSync("unshare", ["-Ur", "unshare", "-n", "true"]).status === 0;
-const skip = !existsSync(DAEMON) ? `needs ${DAEMON}: npm run build:daemon -w @parcha/agentrun-computer` : !userns ? "needs a user namespace with its capabilities (unshare -Ur), which this host refuses" : false;
+const skip = !existsSync(DAEMON) ? `needs ${DAEMON}: pnpm --filter @parcha/agentrun-computer run build:daemon` : !userns ? "needs a user namespace with its capabilities (unshare -Ur), which this host refuses" : false;
 
 /** `client` (computerd's, on this host) as a computer whose /workspace is host folder `root`: every path in and every
  *  listed path out moved between the two, so the runner's code speaks /workspace as it does to a real computer. */

@@ -6,10 +6,14 @@
 // until the host opens its next turn. While the bound runs, the client of a stream begun is written a keepalive comment
 // each KEEPALIVE_MS with nothing written, between events only: a client's transport that drops a stream silent for 5
 // minutes would otherwise ask again before a bound longer than that ends it. The bound runs on mocked timers: the test
-// moves the clock, never waits on it. No network: the provider is a fetch that answers what the test tells it to.
+// moves the clock, never waits on it. No network: the provider is a fetch that answers what the test tells it to. Neither
+// timer holds a process open: the last test starts a host of its own, on real timers, and sees it exit.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { request } from 'node:http';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import * as host from '@parcha/agentrun-kernel/host';
 
 const { startModelProxy } = host;
@@ -412,4 +416,18 @@ test('the route\'s word that its provider is sending never starts the bound whil
   await until(() => got.ended, 'the answer ended');
   assert.ok(got.body.endsWith('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
   await until(() => booked.length === 1, 'the request was booked');
+});
+
+test('the bound and the keepalive hold no process open: a host that closed its proxy while a provider never ended a stopped answer exits', async (t) => {
+  // fixtures/proxy-closed.mjs closes its proxy with one such answer open and never exits itself. A timer of the proxy's
+  // left holding the process would keep it for the keepalive's minute or the bound's four.
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./fixtures/proxy-closed.mjs', import.meta.url))], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const kill = setTimeout(() => child.kill('SIGKILL'), 30_000);
+  t.after(() => { clearTimeout(kill); child.kill('SIGKILL'); });
+  let out = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk) => { out += chunk; });
+  const [code, signal] = await once(child, 'close');
+  assert.equal(out.trim(), 'closed', 'the host closed its proxy');
+  assert.equal(signal, null, 'the host was still running 30 s after it started, its proxy closed');
+  assert.equal(code, 0);
 });

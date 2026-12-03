@@ -17,7 +17,9 @@ export const PARALLEL_EXTRACT_USD = 0.001;
  *  for a request that can be sent smaller to fit a cap (a Firecrawl scrape, its PDF pages capped): the least it can be
  *  sent at and why; a cap that does not hold `usd` but holds that may hold what it has left, and the request is then
  *  sent at no more than that buys (Pay). */
-export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string } };
+/** `unpriced`: the request has no price here (keyed.ts), so it is handed over at $0; its Pay sends it only when the host
+ *  pays its provider itself, and refuses it unsent otherwise (unpricedRefusal). */
+export type Fee = { name: string; by: string; usd: number; basis: string; least?: { usd: number; basis: string }; unpriced?: true };
 
 /** In whole millionths of a dollar, so a sum of prices is the price. */
 const usd = (dollars: number) => Math.round(dollars * 1e6) / 1e6;
@@ -42,6 +44,36 @@ export function parallelFeeOf(url: string, body: unknown): Fee | undefined {
   if (path === "/v1/search") return isSearchMode(asked.mode) ? parallelSearchFee(typeof asked.advanced_settings?.max_results === "number" ? asked.advanced_settings.max_results : PARALLEL_SEARCH_INCLUDED, asked.mode) : undefined;
   if (path === "/v1/extract") return parallelExtractFee(Array.isArray(asked.urls) ? Math.max(1, asked.urls.length) : 1);
   return undefined;
+}
+
+/** The URLs a 2xx extract's `usage` says Parallel billed: the sum of its extract SKUs' counts (`sku_extract_*`, one a
+ *  URL it read), so an empty `usage` is none. Undefined when it says nothing this server can be sure of: no `usage`
+ *  array, an item that is not a SKU with a whole count, or a SKU other than an extract's. */
+export function parallelExtractBilled(json: unknown): number | undefined {
+  const usage = (json as { usage?: unknown } | null | undefined)?.usage;
+  if (!Array.isArray(usage)) return undefined;
+  let urls = 0;
+  for (const item of usage as unknown[]) {
+    const { name, count } = (item ?? {}) as { name?: unknown; count?: unknown };
+    if (typeof name !== "string" || !name.startsWith("sku_extract_") || typeof count !== "number" || !Number.isInteger(count) || count < 0) return undefined;
+    urls += count;
+  }
+  return urls;
+}
+
+/** What an answer of `status` to Parallel's `path` held at `fee` is charged, and the receipt's line for it. A 2xx extract
+ *  is charged the URLs Parallel's `usage` says it billed (parallelExtractBilled), at its list price: Parallel bills no URL
+ *  it lists in `errors` (its usage is empty for one), so a page it could not read costs nothing. An extract whose usage
+ *  says nothing certain, or none at all, is charged its fee, as is every other answer: an unknown is never free. */
+export function parallelChargeOf(fee: Fee, path: string, json: unknown, status: number): { usd: number; basis: string } {
+  const billed = path === "/v1/extract" && status >= 200 && status < 300 ? parallelExtractBilled(json) : undefined;
+  if (billed === undefined) return { usd: fee.usd, basis: fee.basis };
+  const urls = (n: number) => `${n} URL${n === 1 ? "" : "s"}`;
+  const charged = usd(PARALLEL_EXTRACT_USD * billed);
+  // Usage that bills what was held (one URL read, as asked) leaves the receipt's line as it was.
+  if (charged === fee.usd) return { usd: fee.usd, basis: fee.basis };
+  if (charged > fee.usd) return { usd: fee.usd, basis: `the hold, ${fee.basis}; Parallel's usage said ${urls(billed)}` };
+  return { usd: charged, basis: billed === 0 ? "Parallel's usage billed no URL: it listed each in errors" : `Parallel's usage billed ${urls(billed)}, at its list price` };
 }
 
 /** Exa's search types priced here (https://exa.ai/pricing, read 2026-11-24): per request, 10 results included. A search
@@ -210,8 +242,10 @@ export class PaidRefused extends Error {
  *  settle of an answered request was written (true) or failed, its hold standing (false); a Pay with no cap never
  *  calls it. */
 export type Pay = (fee: Fee, send: (heldUsd?: number) => Promise<Response>, charged?: () => number, settled?: (booked: boolean) => void) => Promise<Response>;
-/** No cap: the request is sent as it is. */
-export const unmetered: Pay = (_fee, send) => send();
+/** What a request with no price here (Fee.unpriced) tells the model when its Pay does not send it. */
+export const unpricedRefusal = (name: string): string => `${name} was not sent: it has no price here`;
+/** No cap: the request is sent as it is; one with no price here (Fee.unpriced) is refused unsent. */
+export const unmetered: Pay = (fee, send) => (fee.unpriced ? Promise.reject(new PaidRefused(unpricedRefusal(fee.name))) : send());
 
 /** What a paid request's send gives its Pay when the request never left this process (keyed.ts paidSend): a 400, which
  *  a cap settles at $0 (a 4xx is booked at nothing), marked with why, so the receipt's line for it says so (unsentOf). */

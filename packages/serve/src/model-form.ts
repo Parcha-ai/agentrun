@@ -3,7 +3,7 @@
 // by the console's Model picker, so the picker, the save's refusal and a run's refusal never name different forms.
 // A leaf of model.ts, provider.ts and harness-table.ts (it reads their tables only when called, never as it loads).
 import { factsOf } from "./harness-table.js";
-import { FAUX_ENV, MODEL_KEYS } from "./model.js";
+import { FAUX_ENV, harnessModelOf, MODEL_KEYS } from "./model.js";
 import { openRouterName } from "./provider.js";
 import { routed, wireOf } from "./wires.js";
 import { PLAN_PROVIDER, planOf, signedIn } from "./chatgpt-plan.js";
@@ -13,12 +13,12 @@ import { PLAN_HARNESSES } from "./harness.js";
 import { CURSOR_DEFAULT_MODEL } from "./harness-cursor.js";
 
 /** The current models a person may pick, by vendor, in the vendor's own ids (Anthropic's dashes; OpenRouter's dotted name
- *  for the same model is derived, provider.ts openRouterName). The everyday model first: it is the example a refusal gives.
+ *  for the same model is derived, provider.ts openRouterName). The first is the example a refusal gives.
  *  A candidate a harness cannot run on this server (one pi-ai's catalog does not list) is dropped before it is served
  *  (harness.ts harnessOffers). */
 export const PICKABLE: readonly { vendor: string; ids: readonly string[] }[] = Object.freeze([
   { vendor: "anthropic", ids: Object.freeze(["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"]) },
-  { vendor: "openai", ids: Object.freeze(["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]) },
+  { vendor: "openai", ids: Object.freeze(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"]) },
   { vendor: "particle", ids: Object.freeze(["particle-1"]) },
 ]);
 
@@ -41,7 +41,8 @@ export function formOf(env: NodeJS.ProcessEnv, vendor: string, id: string): stri
 
 /** The models offered for `harness` on this server, each in the form it takes, before the harness's own catalog is asked
  *  (harness.ts harnessOffers drops those it does not run). Behind serve's gateway every id is the gateway's own string, so
- *  the host's tier models stand for what it runs; with the faux model none is offered. */
+ *  the host's tier models, and the harness's own default (harnessModelOf), stand for what it runs; with the faux model none
+ *  is offered. */
 export function pickerCandidates(env: NodeJS.ProcessEnv, harness: string): string[] {
   // A harness billed to its own plan (Cursor) runs its vendor's models, listed by its vendor for its owner's key alone: its
   // entry's default is offered (harness.ts harnessOffers' default_model), and none of ours.
@@ -49,7 +50,7 @@ export function pickerCandidates(env: NodeJS.ProcessEnv, harness: string): strin
   if (env[FAUX_ENV] || (facts && !wireOf(facts.wire))) return [];
   // The gateway serves the harnesses whose wire goes through it (pi, and the OpenAI Responses wire: providerFor); the
   // Anthropic Messages wire never does, so Claude is offered Anthropic's models on its own key.
-  if (env.AGENT_MODEL_BASE_URL && facts?.wire !== "anthropic-messages") return [...new Set([env.AGENT_MODEL, env.AGENT_MODEL_FAST, env.AGENT_MODEL_STRONG].filter((id): id is string => Boolean(id)))];
+  if (env.AGENT_MODEL_BASE_URL && facts?.wire !== "anthropic-messages") return [...new Set([harnessModelOf(env, harness), env.AGENT_MODEL, env.AGENT_MODEL_FAST, env.AGENT_MODEL_STRONG].filter((id): id is string => Boolean(id)))];
   const vendors = vendorsOf(env, harness);
   // Signed in to a ChatGPT plan, its models first for a harness that runs on it (`chatgpt/<model-id>`).
   const plan = PLAN_HARNESSES.includes(harness) && signedIn(env) ? (planOf(env)?.models ?? []).map((id) => `${PLAN_PROVIDER}/${id}`) : [];

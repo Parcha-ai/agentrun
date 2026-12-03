@@ -29,6 +29,9 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
 import { storeBytes } from "./support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -122,7 +125,8 @@ async function holdingFront(t, origin, held) {
  *  `usage`: what the gateway says each request used. `pollMs`: the runner's poll, when not TIMING's. `lease`: the
  *  runner's lease timings, when not TIMING's. `call`: the gateway's tool call, when not the right submit. `wrap`: the
  *  store the runner is handed, made of its own (a spy, a fault). `restart(clock)` kills the runner (a crash: it writes nothing more, its
- *  claims lapse at their lease) and starts another on the same store, `clock` its learning clock. */
+ *  claims lapse at their lease) and starts another on the same store, `clock` its learning clock; the killed runner's
+ *  loops are stopped at the test's end, as its process's death would have stopped them, and each must have ended. */
 async function world(t, { learning = true, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-keyed-learning-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -135,13 +139,50 @@ async function world(t, { learning = true, prior = 0, promoted = false, hold, le
   const front = hold ? await holdingFront(t, gw.url, hold) : undefined;
   const origin = front?.url ?? gw.url;
   let runner;
+  // The loops of each runner `restart` killed, one list a runner, each loop with whether it was started and has ended.
+  const dead = [];
   t.after(async () => {
-    await runner?.close().catch(() => {});
-    await gw.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await bury();
+    } finally {
+      await runner?.close().catch(() => {});
+      await gw.close();
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
+  /** A killed runner's loops end with the test, as its process's death would have ended them: each one left (a learning
+   *  child's request waiting at its deadline's gate for a cancel a dead runner never hands it) would keep this file's
+   *  process alive until its node's own timeout, minutes past its last test. One bound from the stops' sending covers
+   *  both their answers and the loops' ends, so a stop that is slow or never answers fails the test, never holds it. */
+  const bury = async () => {
+    const left = dead.splice(0).flat();
+    let stopped = false;
+    void Promise.all(left.map((one) => one.loop.stop({ kind: "shutdown" }).catch(() => {}))).then(() => (stopped = true));
+    await until(() => stopped && left.every((one) => !one.started || one.settled), `the killed runner's ${left.length} loops stopped and ended`, 10_000);
+  };
+  /** createAdapterLoop's loops, each kept in `made` with whether it was started and has ended. */
+  const kept = (made) => {
+    const create = createAdapterLoop(specOf);
+    return (deps) => {
+      const one = { started: false, settled: false };
+      one.loop = new Proxy(create(deps), {
+        get(target, prop) {
+          if (prop === "start") return (claim) => {
+            one.started = true;
+            const going = target.start(claim);
+            void going.then(() => (one.settled = true), () => (one.settled = true));
+            return going;
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      made.push(one);
+      return one.loop;
+    };
+  };
   await server.agents.create({ id: "agent-1", name: "Keyed" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: [], learning } });
   const price = (_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6;
   // The route reads the gateway key the claim's model env holds at each request: the run's own (a getter over its sealed
@@ -155,17 +196,20 @@ async function world(t, { learning = true, prior = 0, promoted = false, hold, le
     loops.push(claim.runId);
     return adapterRunSpecFromLaunch(readLaunchBody((await store.runs.launch(claim.runId)).body), run, deps, claim);
   };
-  const startOne = (name, clock) => startRunner({ store: wrap ? wrap(store) : store, name, ...TIMING, ...lease, ...(pollMs ? { pollMs } : {}), ...(clock ? { learningClock: clock } : {}), createLoop: createAdapterLoop(specOf) });
+  let made = [];
+  const startOne = (name, clock) => startRunner({ store: wrap ? wrap(store) : store, name, ...TIMING, ...lease, ...(pollMs ? { pollMs } : {}), ...(clock ? { learningClock: clock } : {}), createLoop: kept(made) });
   runner = startOne("runner-a", learningClock);
   const restart = (clock) => {
     runner.kill();
+    dead.push(made);
+    made = [];
     runner = startOne("runner-b", clock);
   };
   const ended = (id) => until(async () => {
     const row = await server.runs.get(id);
     return FINAL.includes(row?.state) && row.runner === null && row;
   }, `run ${id} ended`);
-  const launchOf = (question, extra = {}) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, ...extra });
+  const launchOf = (question, extra = {}) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...extra });
   for (let i = 0; i < prior; i++) {
     await server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(`Question ${i}`) });
     await ended(`prior-${i}`);
@@ -591,7 +635,7 @@ test("a keyed run its promoted workflow served, whose cap leaves under a run's s
 
 test("an unkeyed run on a keyless server starts no learning work on any key: its check is skipped in words, and it reads none", { timeout: 240_000 }, async (t) => {
   const w = await world(t, { prior: 6 });
-  await w.server.runs.create({ id: "plain-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Plain?", question: "Plain" }, title: "Plain", place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, learning: startAt((await seedOf(w.dir, w.server, "agent-1")).sha) } });
+  await w.server.runs.create({ id: "plain-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Plain?", question: "Plain" }, title: "Plain", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, learning: startAt((await seedOf(w.dir, w.server, "agent-1")).sha) } });
   await w.ended("plain-1");
   assert.ok(w.logs.some((line) => /replay check is skipped: it is tied to no run's model key, and this server holds none of its own/.test(line)), w.logs.join("\n"));
   assert.deepEqual(await w.children("replay"), []);

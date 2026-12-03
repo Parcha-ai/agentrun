@@ -99,20 +99,26 @@ async function logPage(rows: Rows, agentId: string, main: string, page: { limit:
 
 /** For tests: how many times an agent's statuses were read (once per save of its learning). */
 export const pendingTestHooks = { reads: 0 };
-/** By agent: its newest save and each draft's status there. */
-const statusBy = new Map<string, { main: string; status: ReadonlyMap<string, ItemStatus> }>();
+/** By agent: its newest save (none: undefined) and each draft's status there. */
+const statusBy = new Map<string, { main: string | undefined; status: ReadonlyMap<string, ItemStatus> }>();
+/** The statuses of an agent whose learning holds no folder to read: one map, so each read of them is the same answer. */
+const NO_STATUSES: ReadonlyMap<string, ItemStatus> = new Map();
 
 /** Each workflow draft's status at agent `agentId`'s newest save, by its workflow.json (as its README.md says it):
  *  `active`, `pending` or `retired`. Built once per save (a list asks for many runs): the newest save's id (of any kind,
  *  a purge's too) is read first, and the view, its items and their history, only when it moved. An agent with no save
- *  holds none; one whose learning cannot be read is undefined. */
+ *  holds none; one whose learning cannot be read is undefined. Until its newest save moves, each read answers the same
+ *  map (none included): the lister (run-listing.ts) relists an agent's held runs when the answer is another one. */
 export async function statusesOf(rows: { readonly learning: LearningRows & Pick<Store["learning"], "newestSave"> }, agentId: string): Promise<ReadonlyMap<string, ItemStatus> | undefined> {
   try {
     const known = statusBy.get(agentId);
     const newest = await rows.learning.newestSave(agentId);
-    if (newest !== undefined && known?.main === newest) return known.status;
+    if (known && known.main === newest) return known.status;
     const view = await readView(learningOf(rows, agentId));
-    if (!view) return new Map();
+    if (!view) {
+      statusBy.set(agentId, { main: newest, status: NO_STATUSES });
+      return NO_STATUSES;
+    }
     pendingTestHooks.reads += 1;
     const status = new Map<string, ItemStatus>(view.workflows.map((item): [string, ItemStatus] => [`${WORKFLOWS_DIR}/${item.name}/workflow.json`, { status: item.status }]));
     statusBy.set(agentId, { main: view.main, status });
@@ -388,6 +394,8 @@ export function runLearningBody(input: { readonly id: string; readonly learning:
     corrections: learning.corrections ?? 0,
     // How many of corrections.md's oldest lines that correction pushed out to keep the file within its cap.
     dropped_lines: learning.dropped_lines ?? 0,
+    // When that correction reaches the answers of a run of its job (learning-words.ts CORRECTION_APPLIES).
+    correction_applies: learning.correction_applies ?? null,
     seed: input.seed,
     // Why it started with nothing learned (run-launch.ts SeedFailed), and how long its # Learned text was: what a read of a
     // run that seemed to start from nothing tells apart (no seed, an empty section, or one that held its corrections).

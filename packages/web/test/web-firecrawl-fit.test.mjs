@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { publicCheck, publicFetch, readPage } from "@parcha/pi-browser";
 import * as web from "../dist/index.js";
-import { firecrawlClient } from "../dist/providers/firecrawl.js";
+import { FIRECRAWL_PDF_PAGES_IN_TIME, firecrawlClient } from "../dist/providers/firecrawl.js";
 import { network } from "./fixtures/fake-network.mjs";
 
 const CREDIT = 0.00099;
@@ -51,8 +51,8 @@ test("a scrape's fee says its least, one page; a body whose PDF is capped to one
   assert.equal(web.firecrawlFeeOf("/v2/search", { query: "q", limit: 10 }).least, undefined, "a search has no least");
 });
 
-test("held at $1: the PDF pages asked are the 1,010 that buys, charged within it; the receipt line is the hold, then the charge", async () => {
-  const { w, sent, fees, booked } = heldWeb((fee) => (fee.least ? 1 : undefined), (body) => page({ creditsUsed: pdfPagesOf(body), numPages: 3 }));
+test("asked 10,000 pages (pdfMaxPages) and held at $1: the PDF pages asked are the 1,010 that buys, charged within it; the receipt line is the hold, then the charge", async () => {
+  const { w, sent, fees, booked } = heldWeb((fee) => (fee.least ? 1 : undefined), (body) => page({ creditsUsed: pdfPagesOf(body), numPages: 3 }), { pdfMaxPages: 10_000 });
   const { answer, receipt } = await w.fetch(PUBLIC);
   assert.equal(answer.ok, true, JSON.stringify(answer).slice(0, 300));
   assert.equal(sent.length, 1);
@@ -89,10 +89,10 @@ test("a hold that buys not one page sends nothing, booked at $0", async () => {
   assert.equal(booked[0], 0);
 });
 
-test("a hold of the whole fee sends the body as asked: no pages added", async () => {
+test("a hold of the whole fee sends the body as asked: its pages as asked", async () => {
   const { w, sent } = heldWeb(() => undefined, () => page({ creditsUsed: 1 }));
   assert.equal((await w.fetch(PUBLIC)).answer.ok, true);
-  assert.equal(pdfPagesOf(sent[0]), undefined);
+  assert.equal(pdfPagesOf(sent[0]), FIRECRAWL_PDF_PAGES_IN_TIME);
 });
 
 test("a settle that failed leaves the receipt line at what the cap held, never the asked fee", async () => {
@@ -103,7 +103,7 @@ test("a settle that failed leaves the receipt line at what the cap held, never t
     settled?.(false);
     return response;
   };
-  const w = web.createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl"] }, keys: { firecrawl: "fc-key-canary-3e1f" }, send: { firecrawl: async () => page({ creditsUsed: 1 }) }, guard, pay });
+  const w = web.createWeb({ order: { search: ["firecrawl"], fetch: ["firecrawl"] }, keys: { firecrawl: "fc-key-canary-3e1f" }, send: { firecrawl: async () => page({ creditsUsed: 1 }) }, guard, pay, settings: { firecrawl: { pdfMaxPages: 10_000 } } });
   const { receipt } = await w.fetch(PUBLIC);
   assert.equal(receipt.cost.lines[0].usd, 1, "the $1 held stands");
   assert.match(receipt.cost.lines[0].basis, /held at the \$1 the cap had left; its settle failed, so the hold stands/);

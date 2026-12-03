@@ -9,6 +9,8 @@ import { isDeepStrictEqual } from "node:util";
 import { decisionRows } from "../dist/decision-rows.js";
 import { agentHomeFolder } from "../dist/workspace/index.js";
 import { ROUTES } from "../dist/server.js";
+import { CONSOLE_MOVED, PRE_ROUTES, preRouteOf, UNPUBLISHED } from "../dist/pre-routes.js";
+import { MCP_PATH } from "../dist/mcp.js";
 import { DEFINITION_FIELDS } from "../dist/validate.js";
 import { AGENT_FIELDS_SENT, CAPABILITIES_SENT, DEFINITION_INPUT_OPTIONAL, DEFINITION_OPTIONAL, MCP_PREVIEW_SCOPE, NOT_SERVED, REQUEST_EXAMPLES, RUN_FIELDS_SENT, SIGN_IN_FIELDS_SENT, UNSUPPORTED } from "../dist/openapi.js";
 import { schemaProblems } from "./schema-support.mjs";
@@ -108,6 +110,33 @@ test("every route the server serves is in the document, and every operation in i
   assert.match(said, /not_served are left out of this document, and answer 501 unsupported_here naming their capability/);
   assert.doesNotMatch(said, /404/, "no operation of this document is said to answer 404 for being unserved");
   for (const id of ["exportHome", "importHome", "killRun"]) assert.ok(!ops.some(({ op }) => op.operationId === id), `${id} is not in the document`);
+});
+
+// The addresses the listener answers before its route table (pre-routes.ts): each path an operation of the document, or
+// unpublished with its reason, never both; the table takes each of its own paths, and no other operation's but the two
+// that are both (the MCP endpoint, and the owner's session read under the owner's sign-in routes).
+test("every address answered before the route table is an operation of the served document, or in UNPUBLISHED with why; the table takes its own paths and no other operation's", async (t) => {
+  const { doc } = await served(t);
+  const shape = (path) => path.replace(/\{[^}]+\}/g, "{}");
+  const documented = new Set(Object.keys(doc.paths).map((path) => shape(`/v2${path}`)));
+  const paths = PRE_ROUTES.flatMap(({ name, paths }) => paths.map((path) => ({ name, path })));
+  assert.equal(new Set(paths.map(({ path }) => path)).size, paths.length, "each path is one pre-route's");
+  for (const { name, path } of paths) {
+    const inDocument = documented.has(shape(path));
+    const reason = UNPUBLISHED[path];
+    assert.ok(inDocument !== (reason !== undefined), `${name} ${path}: ${inDocument ? "in the document and in UNPUBLISHED" : "neither in the document nor in UNPUBLISHED"}`);
+    if (reason !== undefined) assert.ok(reason.length > 20, `${path}: UNPUBLISHED says why`);
+    const example = path.replace(/\{\.\.\.[^}]+\}/g, "a/b").replace(/\{[^}]+\}/g, "x-1");
+    assert.equal(preRouteOf(example), name, `${example} goes to ${name}`);
+  }
+  for (const path of Object.keys(UNPUBLISHED)) assert.ok(paths.some((entry) => entry.path === path), `UNPUBLISHED ${path} is a pre-route's path`);
+  assert.ok(paths.some(({ name, path }) => name === "mcp" && path === MCP_PATH), "the MCP endpoint's path");
+  for (const path of CONSOLE_MOVED) assert.equal(preRouteOf(path), "page", `${path} is the console's`);
+  const taken = Object.keys(doc.paths).flatMap((path) => {
+    const pre = preRouteOf(`/v2${sample(path)}`);
+    return pre === undefined ? [] : [`${path} ${pre}`];
+  });
+  assert.deepEqual(taken.sort(), ["/auth/session owner", "/mcp mcp"], "no other operation is answered before the route table");
 });
 
 test("the contract's operations are as vendored; this server's own are added and marked x-agentrun-serve", async (t) => {
@@ -271,9 +300,22 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.ok(isDeepStrictEqual(same, vendoredSame), "getAgent is the contract's but for its 200's tools");
       continue;
     }
-    if (op.operationId === "cancelRun" || op.operationId === "createRun" || op.operationId === "stopRun") {
-      // What a cancel's 202 reads here, how long a run create's key replays, and what a stopped run's pending reads: the
-      // contract's description, then this server's own reading of it.
+    if (op.operationId === "createRun") {
+      // How long a run create's key replays (its description, after the contract's), and replayonly/1: the create read as
+      // what its key holds, a header parameter after the contract's own.
+      assert.deepEqual(Object.keys(changes).sort(), ["description", "parameters"]);
+      assert.deepEqual([changes.description, changes.parameters], ["runorigin/1", "replayonly/1"]);
+      assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
+      assert.deepEqual(op.parameters.slice(0, original.parameters.length), original.parameters, "the contract's parameters come first");
+      assert.deepEqual(op.parameters.slice(original.parameters.length).map((one) => [one.name, one.in, one["x-agentrun-serve"]]), [["AgentRun-Replay-Only", "header", "replayonly/1"]]);
+      const { description: _a, parameters: _p, ...same } = rest;
+      const { description: _b, parameters: _q, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "createRun is the contract's but for its description and its added header");
+      continue;
+    }
+    if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
+      // What a cancel's 202 reads here and what a stopped run's pending reads: the contract's description, then this
+      // server's own reading of it.
       assert.deepEqual(Object.keys(changes), ["description"]);
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       const { description: _a, ...same } = rest;
@@ -584,7 +626,7 @@ test("learning is this server's own addition, learning/1: the definition's switc
   assert.equal(schemas.DefinitionInput.properties.learning.default, false, "off unless an agent says so");
   const caps = (await api("GET", "/capabilities")).body;
   assert.equal(caps.features.learning, "on", "the server's switch is on by default");
-  assert.deepEqual(caps.learning, { pending: true, approve: false, approve_needs: "password" }, "a draft that calls an unpriced tool waits; approving needs the owner's password session");
+  assert.deepEqual(caps.learning, { pending: true, approve: false, approve_needs: "password", kept: true, judged_by: null }, "a draft that calls an unpriced tool waits; approving needs the owner's password session");
   assert.deepEqual(caps.features.usage.meters, ["tokens", "tools", "browser_time", "learning"]);
   assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, caps), []);
   // A run with nothing to keep (no correction, its compile not due), one whose learning cannot be read (a row of it is
@@ -772,6 +814,29 @@ test("the not-metered counts are this server's own fields: TimelineUsage.not_met
     assert.ok(doc.info["x-agentrun-serve"].fields.includes(`${schema}.${field}`), `info lists ${schema}.${field}`);
   }
   assert.equal(doc.components.schemas.UsageLine.properties.unpriced_runs?.type, "integer");
+});
+
+test("a run billed in credits is in the document as credits/1, for a host that bills that way: optional on Cost and the run's usage, beside a `credits` reason, and a dollar answer meets it as before", async (t) => {
+  const { baseUrl } = await serve(t);
+  const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
+  const cost = doc.components.schemas.Cost;
+  const usage = doc.paths["/runs/{run_id}/usage"].get.responses["200"].content["application/json"].schema;
+  for (const field of ["credits_charged", "credits_held"]) {
+    for (const [name, schema] of [["Cost", cost], ["usage", usage]]) {
+      assert.deepEqual([schema.properties[field]?.type, schema.properties[field]?.minimum, schema.properties[field]?.["x-agentrun-serve"]], ["integer", 0, "credits/1"], `${name}.${field}`);
+      assert.ok(!schema.required.includes(field), `${name}.${field} is optional`);
+    }
+    assert.ok(doc.info["x-agentrun-serve"].fields.includes(`Cost.${field}`), `info lists Cost.${field}`);
+  }
+  assert.deepEqual(usage.properties.charge_state.enum, ["held", "settled", "released", null]);
+  assert.ok(!usage.required.includes("charge_state"));
+  assert.deepEqual(usage.properties.reason.enum, ["running", "not_booked", "credits", null]);
+  const credit = { usd: null, basis: "charge", charge_state: "held", cap_usd: null, credits_charged: 43, credits_held: 3 };
+  const dollar = { usd: 0.25, basis: "charge", charge_state: "settled", cap_usd: 1 };
+  for (const answer of [credit, dollar]) assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, answer), [], JSON.stringify(answer));
+  assert.notDeepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Cost" }, { ...credit, credits_held: -1 }), [], "a negative figure is refused");
+  const unbooked = { run_id: "01a00000-0000-7000-8000-000000000000", ended_at: "2026-01-01T00:00:00.000Z", currency: "USD", total: null, lines: null, browser_sessions: null, computer_intervals: null, infra_usd: null, reason: "not_booked" };
+  for (const answer of [unbooked, { ...unbooked, reason: "credits", credits_charged: 43, credits_held: 3, charge_state: "held" }]) assert.deepEqual(schemaProblems(doc, usage, answer), [], JSON.stringify(answer));
 });
 
 test("what /usage and an agentic run's pause answer is in the document: the report's unpriced_runs, and 501 on pause and resume", async (t) => {

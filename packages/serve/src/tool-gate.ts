@@ -42,6 +42,7 @@ import { BASH_POLICIES, readOnlyReason, readOnlyText, readOnlyToolReason } from 
 import { formatToolName, isCatalogName, mcpNameOf, mcpToolName, monidNameOf } from "./tool-names.js";
 import { filedFolders } from "./filed-tool.js";
 import { foldName } from "./home-path.js";
+import { INPUTS_DIR } from "./inputs-dir.js";
 import { savePath, WEB_SAVE_TOOL } from "./web-save-path.js";
 import { PDF_PAGES_TOOL, pdfWorkPath } from "./pdf-pages-path.js";
 
@@ -186,6 +187,21 @@ function runFilePaths(key: string, name: string, args: unknown): NamedFiles | un
  *  the port's own portPath. Lexical (posix): no file is read, so a link is not followed. */
 const inRunFolder = (names: readonly string[], given: string): string[] =>
   [...new Set([given, piToolPath(given)])].flatMap((path) => portPath(path, names) ?? []);
+/** The run-file paths a call saves a file a tool makes at, which inputsRefusal holds: computer_screenshot's save_as as the
+ *  kernel saves it and web_save's path as where it saves (runFilePaths), and a browser screenshot's save_as as the write
+ *  tool reads a path; each refused in the tool's own name. Undefined for any other call, the agent's own write and edit
+ *  included. */
+function madeFilePaths(key: string, name: string, args: unknown): NamedFiles | undefined {
+  if (name === SCREENSHOT_TOOL) {
+    const named = runFilePaths("write", name, args);
+    return named && { ...named, tool: name };
+  }
+  if (name === BROWSER_SCREENSHOT) {
+    const saved = savedAs(name, args);
+    return typeof saved?.path === "string" ? { tool: name, paths: [saved.path] } : undefined;
+  }
+  return key === WEB_SAVE_TOOL ? runFilePaths(key, name, args) : undefined;
+}
 /** Whether `rel`, relative to the run's folder, is `folder` or under it, each segment compared as a disk that folds names
  *  takes it (foldName: case, compatibility forms, marks), so Stripe/Pages and a fullwidth spelling are stripe/pages. */
 function inFolder(rel: string, folder: string): boolean {
@@ -467,12 +483,14 @@ export type PendingApproval = {
 // The refusal words (SettingFrom, DenyFrom, NOT_RUN, RAN_UNKNOWN, denyPlace, deniedText, refusedText) live in
 // refusal-words.ts, shared with the runner's loops.
 export { type DenyFrom, deniedText, denyPlace, NOT_RUN, RAN_UNKNOWN, refusedText, type SettingFrom } from "./refusal-words.js";
-/** The refusal of an ask where no one can approve it: a server with accounts off, whose answer route takes no token.
+/** The refusal of an ask where no one can approve it: a server with accounts off (AGENTRUN_ACCOUNTS=0, the API-only
+ *  profile or a share host), whose answer route takes no token. The words name no setting: the caller of a hosted
+ *  server cannot change one, and the fix that is theirs is the tool's setting.
  *  `because`: the tool's own reason (ToolEntry.asks) for a call its setting allows, which no setting lifts. */
 export const noApproverText = (tool: string, ran: "no" | "unknown" = "no", because?: string): string =>
   because === undefined
-    ? `${DENIED_OPENING}${tool} needs the owner's approval, and this server has accounts off (AGENTRUN_ACCOUNTS=0), so no one can give it: set the tool to allow or deny in the agent's Tools. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`
-    : `${DENIED_OPENING}${tool} needs the owner's approval for this call (${because}), and this server has accounts off (AGENTRUN_ACCOUNTS=0), so no one can give it. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
+    ? `${DENIED_OPENING}${tool} needs the owner's approval, and this server has no owner sign-in, so no one can give it: set the tool to allow or deny in the agent's Tools. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`
+    : `${DENIED_OPENING}${tool} needs the owner's approval for this call (${because}), and this server has no owner sign-in, so no one can give it. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
 
 /** The Timeline row of a call that waits for an approval. */
 export const APPROVAL_ROW = "tool_approval_requested" as const;
@@ -585,8 +603,10 @@ export class RunGate {
    *  only after every refusal. Where no one can approve (accounts off: the store's approvers row a runner reads at each
    *  claim, server-approvers.ts), the ask is refused at once in words, never parked, as `enter` refuses it. `replayed`:
    *  the call is run again after an earlier attempt that may have been sent (a replay-safe call rerun after a crash), so a
-   *  refusal says whether it took effect is not known, never that nothing was sent. */
-  async decide(name: string, args: unknown, options: { readonly replayed?: boolean } = {}): Promise<"allow" | "ask" | { deny: string }> {
+   *  refusal says whether it took effect is not known, never that nothing was sent. `keepAsk`: the caller refuses an ask
+   *  no one can approve in words of its own (a tool quota that asks, with its reason), so the ask is answered "ask" here
+   *  even where no one can approve; every refusal before it stands. */
+  async decide(name: string, args: unknown, options: { readonly replayed?: boolean; readonly keepAsk?: boolean } = {}): Promise<"allow" | "ask" | { deny: string }> {
     // tools_search, tools_call and the host's codemode (runner/meta-tools.ts) run: each call they make is asked about here
     // as its own tool, by its own name (a computer's tool by its kind's setting, KIND_TOOLS).
     // Each has a settings key of its own (allow unless an owner sets deny: a denied one is not offered, and a call to it is
@@ -634,6 +654,8 @@ export class RunGate {
     if (policed) return { deny: policed };
     const filed = this.filedRefusal(key, name, args, ran);
     if (filed) return { deny: filed };
+    const given = this.inputsRefusal(key, name, args, ran);
+    if (given) return { deny: given };
     // A screenshot saved into the run's files (save_as) is a file written as write writes one: write's setting holds it
     // too, after the kind's deny, and the stricter decides (write's deny refuses it before the computer is asked, write's
     // ask puts it to a person, as the kind's does). An agent whose tools leave write out is refused it first: no setting
@@ -651,7 +673,7 @@ export class RunGate {
       if (write === "ask") return "ask";
     }
     if (verdict === "allow") return "allow";
-    return this.approvers ? "ask" : { deny: noApproverText(tool, ran) };
+    return this.approvers || options.keepAsk ? "ask" : { deny: noApproverText(tool, ran) };
   }
 
   /** The refusal of a call of the run's computer's own tools (computerOwns) once that computer is off for the rest of the
@@ -795,6 +817,23 @@ export class RunGate {
       const rels = named.opens ? named.opens(given) : inRunFolder(names, given);
       const hit = folders.find(({ folder }) => rels.some((rel) => inFolder(rel, folder)));
       if (hit) return `${named.tool}${CANT_BE_CALLED}${given} is in ${hit.folder}/, the folder this agent's setting for ${hit.key} files that tool's answers in (its file setting), so the agent's own file tools are refused there. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
+    }
+    return undefined;
+  }
+
+  /** Why the call `name` (held to `key`) with `args` is refused for saving a file a tool makes (madeFilePaths: a
+   *  screenshot's save_as, web_save) at or under the run's inputs/, or undefined. inputs/ holds what the caller gave the
+   *  run, its uploads and its message, copied there before it starts (uploads.ts), and the run's manifest lists every file
+   *  there as an input on each turn (run-manifest.ts inputFiles), so a file a tool made there would read as one the
+   *  caller gave. Held as filedRefusal holds a path: by every name of the run's folder, `..` and ./ resolved, each segment
+   *  folded. The agent's own write and edit are not held: editing a file it was given, in place, can be the ask. */
+  private inputsRefusal(key: string, name: string, args: unknown, ran: "no" | "unknown"): string | undefined {
+    const named = madeFilePaths(key, name, args);
+    if (!named?.paths.length) return undefined;
+    const names = [this.where.work, COMPUTER_ROOT, ...(this.where.names ?? [])];
+    for (const given of named.paths) {
+      const rels = named.opens ? named.opens(given) : inRunFolder(names, given);
+      if (rels.some((rel) => inFolder(rel, INPUTS_DIR))) return `${named.tool}${CANT_BE_CALLED}${given} is in ${INPUTS_DIR}/, the folder of the files given to this run (its uploads and its message), so a file a tool makes is not saved there; give a path outside ${INPUTS_DIR}/. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
     }
     return undefined;
   }

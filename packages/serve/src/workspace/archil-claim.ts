@@ -13,7 +13,8 @@
 // and its ttl (the run's lifetime bound) ends it if no remove ever comes.
 //
 // The values live in this step's memory only: never in the environment, the journal, a command row or a log line. Both
-// go in `secrets`, for the redaction set. release(), or the claim's signal aborting, drops them; a call after that is
+// go in `secrets`, for the redaction set. release(), or the claim's signal aborting, drops them (an abort removes the
+// credential too, unless the claim's computer may be left for its runner's next claim: leftAtLoss); a call after that is
 // refused. A row that is missing, or that does not open under the seal key (sealed under another key, or for another
 // row), refuses in words that name the row and never hold a value. Nothing here reads the environment: the settings,
 // the store's sealed keys and the seal key are handed in.
@@ -54,6 +55,12 @@ export interface ArchilClaimOptions {
   readonly sealKey: Buffer | undefined;
   /** The claim's signal: aborted when the claim is lost or the runner stops. */
   readonly signal: AbortSignal;
+  /** Asked at the signal's abort: whether the claim's computer may be left running for its runner's next claim of the run
+   *  (a computer a leave keeps, and the runner's word that it lost the claim while it goes on: LoopDeps.claimLost). Then
+   *  the credential is not removed at the abort: that computer's mount carries it, and the next claim takes it on when it
+   *  takes the computer back (inherit), or its release or the left computer's drop (computer-left.ts) removes it. The
+   *  values are dropped all the same. Absent: removed at the abort. */
+  readonly leftAtLoss?: () => boolean;
   /** Makes the disk (default archilDisk): a test's capture. */
   readonly makeDisk?: (options: ArchilDiskOptions) => ArchilDisk;
   /** The run's mount credential, minted when a mount first asks: the run and this claim's epoch (its token user's
@@ -260,10 +267,12 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
       throw failed.error;
     }
   };
-  // A lost claim (or a stopped runner): the values dropped, and the credential removed at once, not left for the ttl.
+  // A lost claim (or a stopped runner): the values dropped, and the credential removed at once, not left for the ttl; but
+  // where the claim's computer may be left for the runner's next claim (leftAtLoss), its mount keeps it, and whatever
+  // becomes of that computer removes it (its release, its left drop, or the next claim's revoke once it took it on).
   const lost = (): void => {
     release();
-    void revoke().catch(() => undefined);
+    if (options.leftAtLoss?.() !== true) void revoke().catch(() => undefined);
   };
   options.signal.addEventListener("abort", lost, { once: true });
   if (options.signal.aborted) lost();

@@ -97,7 +97,8 @@ export const KINDS = {
    *  name). Written once per claim, on the root; the newest is what the run was given. Neither a call nor a message. */
   learningLaid: "agentrun.learning.laid",
   /** The claim made the run a computer of its own (`computer`: its kind, desktop, sandbox or phone; computer-for-claim.ts
-   *  ClaimComputer.made): written on the root at the claim's first pass. A later claim's computer is a new one, and this
+   *  ComputerForClaimDeps.onMade): written on the root once per claim (adapter-loop.ts AdapterRun.computerMade), at the
+   *  claim, or when a sandbox made at the run's first call of it is made. A later claim's computer is a new one, and this
    *  entry is how that claim knows the run had one when nothing of the earlier claim's is left to let go (a server's
    *  stop, a park): computer-journal.ts hadComputer. Neither a call nor a message, and never on the Timeline. */
   computerMade: "agentrun.computer.made",
@@ -176,10 +177,21 @@ export interface HandoverAnswered {
   readonly reason?: string;
 }
 
-/** A raise taken (KINDS.raise): the cap the run goes on under, and the raise rows taken with it. */
+/** A raise taken (KINDS.raise): the cap the run goes on under, and the raise rows taken with it. `allowances`: a raise of a
+ *  run's budgets that names allowances, those it goes on under (each provider's at its raised figure): absent for a run
+ *  with none. */
 export interface RaiseData {
   readonly capUsd: number;
   readonly takes: readonly number[];
+  readonly allowances?: readonly { readonly provider: string; readonly usd: number }[];
+}
+
+/** The allowances a run goes on under from its journal: its newest raise's (allowancesOf a KINDS.raise entry above 0),
+ *  else none (its launch's hold, from its spec). Read beside capNowOf, from the same raise. */
+export function allowancesNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): RaiseData["allowances"] {
+  const raised = entries.findLast((entry) => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0);
+  const given = (raised?.data as RaiseData | undefined)?.allowances;
+  return Array.isArray(given) && given.length > 0 ? given : undefined;
 }
 
 /** The cap a run is held to now, from its journal: its newest raise's (a KINDS.raise entry above 0), else its launch's;
@@ -256,10 +268,25 @@ export function endedAnswer(tool: string, end: { status: CallStatus; output?: un
 
 export type MessageRole = "person" | "steer" | "model";
 
-/** What a CLI turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. */
+/** Why a CLI turn stopped with no answer of its model's: the host refused the model's request. `kind` is the refusal's
+ *  code (a spend cap's `spend_cap_reached`; `refused` for one with none), with the cap's figures when it gave them:
+ *  fields only, never words. The sentence a person reads is the host's (a pause's, the run's end), and what the harness
+ *  wrote after the refusal (Claude Code's "API Error: 400 …") is no model's, so it is on no row. */
+export interface TurnStop {
+  readonly kind: string;
+  readonly spentUsd?: number;
+  readonly heldUsd?: number;
+  readonly needsUsd?: number;
+  readonly leastCapUsd?: number;
+}
+
+/** What a CLI turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. A turn the
+ *  host stopped by refusing its model's request carries `stop` in place of an error: the harness's error is its own words
+ *  for that refusal. */
 export interface TurnRecordData {
   readonly status: "completed" | "failed" | "interrupted";
   readonly error?: string;
+  readonly stop?: TurnStop;
 }
 
 export interface MessageData {
@@ -327,8 +354,12 @@ export interface AnswerData {
 export type ToolCalls = { readonly ran: ReadonlySet<string>; readonly unnamed: number; readonly ended: ReadonlySet<string>; readonly args: ReadonlyMap<string, unknown> };
 
 /** The calls of `tool` `entries` show: a CLI's (agentrun.call.start and its end) and pi's (a pi.tool-result of it), each
- *  call id once, however many records say it. Run to a good end: a CLI's end done, a pi result that is no error. */
-export function toolCalls(entries: readonly { readonly kind: string; readonly data?: unknown; readonly model?: unknown }[], tool: string): ToolCalls {
+ *  call id once, however many records say it. Run to a good end: a CLI's end done, a pi result that is no error. `tool`
+ *  is a name, or a test of the name a record gives and the call's arguments (a run's tool quota, tool-quotas.ts: every
+ *  call of the tools it covers, counted together, a script's computer op by the tool its arguments hold it to): a CLI's
+ *  start's input, pi's model's tool call's arguments (none for a result whose call is not on the record). */
+export function toolCalls(entries: readonly { readonly kind: string; readonly data?: unknown; readonly model?: unknown }[], tool: string | ((name: string, args: unknown) => boolean)): ToolCalls {
+  const named = typeof tool === "string" ? (name: unknown) => name === tool : (name: unknown, args?: unknown) => typeof name === "string" && tool(name, args);
   const started = new Set<string>();
   const ran = new Set<string>();
   const ended = new Set<string>();
@@ -336,27 +367,31 @@ export function toolCalls(entries: readonly { readonly kind: string; readonly da
   // Each id's latest arguments not yet run: those a good end then fixes as the call's own. A call reusing an id that
   // already ran changes nothing, and one whose id a refused or denied call had reads its own.
   const asked = new Map<string, unknown>();
+  // Each pi tool call's arguments by its id, whatever its tool: what its result is tested with.
+  const piArgs = new Map<string, unknown>();
   const done = (id: string) => {
     ran.add(id);
     if (!args.has(id) && asked.has(id)) args.set(id, asked.get(id));
   };
   let unnamed = 0;
   for (const entry of entries) {
-    if (entry.kind === KINDS.callStart && (entry.data as CallStartData).tool === tool) {
+    if (entry.kind === KINDS.callStart && named((entry.data as CallStartData).tool, (entry.data as CallStartData).input)) {
       started.add((entry.data as CallStartData).callId);
       asked.set((entry.data as CallStartData).callId, (entry.data as CallStartData).input);
     } else if (entry.kind === "pi.assistant") {
       const content = (entry.model as { content?: unknown }[] | undefined)?.[0]?.content;
       for (const block of Array.isArray(content) ? (content as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown }[]) : []) {
-        if (block?.type === "toolCall" && block.name === tool && typeof block.id === "string" && block.id) asked.set(block.id, block.arguments);
+        if (block?.type !== "toolCall" || typeof block.id !== "string" || !block.id) continue;
+        piArgs.set(block.id, block.arguments);
+        if (named(block.name, block.arguments)) asked.set(block.id, block.arguments);
       }
     } else if (entry.kind === KINDS.callEnd && started.has((entry.data as CallEndData).callId)) {
       ended.add((entry.data as CallEndData).callId);
       if ((entry.data as CallEndData).status === "done") done((entry.data as CallEndData).callId);
     } else if (entry.kind === "pi.tool-result") {
       const result = (entry.model as { toolName?: unknown; toolCallId?: unknown; isError?: unknown }[] | undefined)?.[0];
-      if (result?.toolName !== tool) continue;
-      const id = typeof result.toolCallId === "string" && result.toolCallId ? result.toolCallId : undefined;
+      const id = typeof result?.toolCallId === "string" && result.toolCallId ? result.toolCallId : undefined;
+      if (!result || !named(result.toolName, id === undefined ? undefined : piArgs.get(id))) continue;
       if (id) ended.add(id);
       if (result.isError === true) continue;
       if (id) done(id);
@@ -415,6 +450,9 @@ export interface EndData {
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: "ended" | "stopped" | "failed";
   readonly summary?: string;
+  /** Why a failed end failed, when its words alone would have to say it: `output_limit` (loop-contract's OUTPUT_LIMIT),
+   *  the answer it would end on was cut at the model's output limit (loop.ts cutOf). Absent on every other end. */
+  readonly stop?: "output_limit";
   /** How the run ended beside its state (the store's RunOutcome): an escalation's 'escalated'; a stopped end's 'stopped'
    *  (a person's stop: the turn is over, not the run) or 'cancelled' (stopEnd). */
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";

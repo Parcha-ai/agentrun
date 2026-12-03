@@ -20,12 +20,12 @@ When this runs from a pipeline or a periodic QA job, the scope is fixed here and
 
 ## How to run
 
-Node 24.22.3 or later (`.nvmrc` pins 24.22.3); anything older is refused. npm 11
-is the documented toolchain.
+Node 24.22.3 or later (`.nvmrc` pins 24.22.3); anything older is refused. pnpm 12.22.0
+(package.json's `packageManager`) installs the checkout.
 
 ```sh
-npm ci --ignore-scripts
-npm run build   # the console first (apps/console, skipped when its dist is current), then every package
+pnpm install --frozen-lockfile
+pnpm run build   # the console first (apps/console, skipped when its dist is current), then every package
 ```
 
 Start it with the launcher, which hands secrets to the server over a pipe:
@@ -46,7 +46,7 @@ is also in `DIR/.token` (mode 0600). Read it from there and never print it.
 | `XDG_CONFIG_HOME` | Point it at a QA dir so your own config directory is never touched. The seal key is `AGENTRUN_SEAL_KEY`, else `<data>/seal/seal.key`, made at the server's first start; nothing is kept under the config home. |
 | `AGENT_MODEL_BASE_URL`, `AGENT_MODEL_API_KEY`, `AGENT_MODEL` | Gateway for the pi and codex harnesses (OpenAI Responses; pi sends a Claude model on Anthropic's Messages to the same gateway). Point them at your gateway (its `/v1` base URL) and set `AGENT_MODEL` to a small, cheap model for smokes. |
 | `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` | The claude-agent harness only, on Anthropic Messages. Your gateway may serve `/v1/messages` too. |
-| `OPENROUTER_API_KEY` | Runs every harness through OpenRouter, the Codex and pi rows included. With it alone, pi defaults to `openrouter/openai/gpt-6.1-sol`, codex and opencode to `openai/gpt-6.1-sol` and claude-agent to `anthropic/claude-sonnet-5.5`, each on OpenRouter; set `AGENT_MODEL` for another (pi takes `openrouter/<vendor>/<model>`). Set it in the server's environment from your secret store by name; never print or log the value. Cap each live run with `max_cost_usd`. |
+| `OPENROUTER_API_KEY` | Runs every harness through OpenRouter, the Codex and pi rows included. With it alone, pi defaults to `openrouter/openai/gpt-6.1-terra`, codex and opencode to `openai/gpt-6.1-terra` and claude-agent to `anthropic/claude-sonnet-5.5`, each on OpenRouter; set `AGENT_MODEL` for another (pi takes `openrouter/<vendor>/<model>`). Set it in the server's environment from your secret store by name; never print or log the value. Cap each live run with `max_cost_usd`. |
 | `AGENTRUN_MAX_RUNS` | The most runs a runner holds at once (the server's `--max-runs`, a runner process's `--loops`), and the `max_concurrent_runs` capabilities report. It does not refuse a start: a run past it waits `queued` until a runner has a free loop. |
 | `PARALLEL_API_KEY`, `BROWSERBASE_API_KEY` + `BROWSERBASE_PROJECT_ID`, `TYPESAFE_API_KEY` | Optional. They unlock web_fetch via Parallel, the `browser` tool, and Jev decisions. Without a key, only the checks that need it are UNTESTED: web_fetch's direct fetch and its private-host refusal need none and always run. |
 | `AGENTRUN_TELEMETRY=0` | Set it on every server QA starts, so a QA pass sends no usage counts (`--faux` already turns them off). |
@@ -318,7 +318,9 @@ run's claim from the kernel. It gives back:
 - The run's computer at the claim (`computerForClaim` in `workspace/computer-for-claim.ts`): the setting is resolved in the
   server's mode against the computer package's kind registry (`resolve-computer.ts`), started for the run under its
   claim (labels `agentrun.run` and `agentrun.epoch`; the run's folder mounted only where the provider mounts it), and
-  released once at the run's end. A computer that cannot be had is refused in words with `computer_unavailable`; kind
+  released once at the run's end. A sandbox starts at the run's first tool call that uses it, not at the claim, so a
+  run whose model never calls it rents none; a held run, a checkout, `computer.needs`, a persistent setting, a paired
+  computer and one kept at a park start at the claim, as a desktop or a phone does. A computer that cannot be had is refused in words with `computer_unavailable`; kind
   `none` is no computer. Providers are made from `@parcha/agentrun-computer` with the keys the store holds
   (`workspace/computer-providers.ts`). A desktop or phone has a hold on who drives it, the agent or its owner
   (`workspace/computer-hold.ts`).
@@ -348,17 +350,17 @@ a `docker` that exits 1 first on `PATH`, even where Docker is installed, so noth
 ```sh
 mkdir -p "$TMPDIR/qa-bin" && printf '#!/bin/sh\nexit 1\n' > "$TMPDIR/qa-bin/docker" && chmod +x "$TMPDIR/qa-bin/docker"
 export PATH="$TMPDIR/qa-bin:$PATH"
-npm ci --ignore-scripts
-npm run build
+pnpm install --frozen-lockfile
+pnpm run build
 (cd packages/serve && node --test test/workspace-local.test.mjs test/workspace-run-tools.test.mjs \
   test/workspace-resolve-computer.test.mjs test/workspace-computer-for-claim.test.mjs test/computers.test.mjs \
   test/computers-route.test.mjs test/faux-computers.test.mjs test/computer-setting.test.mjs test/place.test.mjs \
   test/files.test.mjs test/run-manifest.test.mjs)
-npm test -w @parcha/agentrun-computer
+pnpm --filter @parcha/agentrun-computer test
 ```
 
 The Docker variant runs only where Docker exists, as CI's `computer-docker` job does: `AGENTRUN_COMPUTER_LIVE_DOCKER=1
-npm run test:docker -w @parcha/agentrun-computer` (without the variable, every Docker test skips). The other providers' suites need that vendor's key; never set one, or a real `docker` on
+pnpm --filter @parcha/agentrun-computer run test:docker` (without the variable, every Docker test skips). The other providers' suites need that vendor's key; never set one, or a real `docker` on
 `PATH`, for a server under test.
 
 **Checks when it changed.**
@@ -441,7 +443,7 @@ node --input-type=module -e '
    ```
 
    Open the console at `/` on the address the banner prints. The imported project is one agent with its three runs.
-2. The console's own suite, on recorded fixtures: `(cd apps/console && npm ci && npm test)`.
+2. The console's own suite, on recorded fixtures: `(cd apps/console && pnpm install --frozen-lockfile && pnpm test)`.
 3. Import alone: `HOME="$QA_HOME" node packages/serve/dist/cli.js import --dry-run --all --data "$QA_DATA"` prints what
    it would import (1 project, 3 sessions) and writes nothing.
 

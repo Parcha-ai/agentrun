@@ -21,14 +21,17 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, defineDoc, type EntryId, Harness, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Tx } from "@earendil-works/pi-durable";
 import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
-import { type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, endedAnswer, type EndData, type JobEndData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type ApprovalPrice, ASK_PERSON_WAITING, type AskData, type BudgetData, type CallEndData, type CallStartData, type CallStatus, capNowOf, endedAnswer, type EndData, type JobEndData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type RaiseData, type ToolCalls, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { turnEndedOnAsk } from "../store-reads/journal.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, endsTurn, HOST_PHASE, MESSAGE_ORIGIN, type MessageOrigin, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED } from "../timeline/index.js";
 import { raiseFollowUpId } from "../run-view.js";
+import { raisedAllowancesOf } from "../run-limits.js";
+import { absorbedProviders } from "../prices.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
 import { genAiTracing, type GenAiTracing, type RunTrace } from "../otel/tracer.js";
-import { tracedAgent, tracedEvent, tracedModel, type AgentOfRun, type RouteTrace } from "../otel/genai.js";
+import { inputSaid } from "../otel/content.js";
+import { requestModel, type SpecTrace, tracedAgent, tracedEvent } from "../otel/genai.js";
 
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made): read past when a claim asks
@@ -54,12 +57,12 @@ const outputRetried = (entries: readonly { readonly kind?: string; readonly data
   const at = entries.findLastIndex((entry) => entry.kind === KINDS.input && (originOf((entry.data as { origin?: unknown } | undefined)?.origin) as { reason?: string } | undefined)?.reason === OUTPUT_RETRY_ORIGIN.reason);
   return at >= 0 && entries.slice(at + 1).some((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
 };
-import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, noteOf, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
-import { type HeldRedact, mustHold } from "./redact.js";
+import { type AlsoRow, type Claim, ClaimRefused, type Command, type CommandOutcome, deniedText, type EndOfRunAnswer, type EndOfRunKept, type EndOfRunTurn, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, noteOf, OUTPUT_LIMIT, RELEASE_MARGIN_MS, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type HeldRedact, mustHold, requestCut } from "./redact.js";
 import { deniedText as setToDenyText, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_PATCH_UNKNOWN, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutLast, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, CUT_STEP_MS, END_PATCH_MS, END_PATCH_UNKNOWN, PARK_SIBLINGS_MS, REAL_TIMER, type BoundTimer, readAgain, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, quiet, restartLimited, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapters/pi.js";
 import { answerOnce, HAND_BACK, handBackOf } from "./hand-back.js";
@@ -73,7 +76,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { COMPUTER_HANDOVER_KIND, COMPUTER_HOLD_KIND } from "../computer-commands.js";
 import { journalSessions } from "./sessions.js";
-import { DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { DECISION_SESSION, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, runCap, SERVER_NOTE_LABEL, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { PORT_PROVIDER, portModels, type PortModels, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -93,6 +96,7 @@ import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type Wra
 import { LEARNED_CARD_FIELDS, LEARNED_CLIP, LEARNED_WORKFLOW_TOOL, learnedApprovedTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
 import { warnHoldShort } from "../print.js";
+import { type StepMarks, stepMarks, stepNow } from "../step-marks.js";
 import { type FeedbackData, feedbackOf, jobEndOpen, pendingFeedbackOf } from "./feedback-round.js";
 import { handbackText, servedAnswerOf, servedAnswerText, WORKFLOW_FIRST, WORKFLOW_FIRST_CALL, type WorkflowFirst, type WorkflowFirstData, type WorkflowRevise } from "./workflow-first.js";
 import { unsentWhile } from "./unsent-models.js";
@@ -134,12 +138,18 @@ function cardOf<A extends Record<string, unknown> | undefined>(tool: string, sho
 /** `ran`: the calls of a tool the run's journal shows (toolCalls: run to a good end, and every one with a result), read
  *  now (a tool's own ask counts by it, with the calls its gate let through that have no result yet). `approved`: whether
  *  a person has approved the call by its id (its answer in the journal an allow, or their approve for it waiting to be
- *  taken), so a call its tool asks about that a person approved is counted with those let through before it runs. */
-export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean; readonly ran?: (tool: string) => Promise<ToolCalls>; readonly approved?: (callId: string) => Promise<boolean> }) => GateAnswer | Promise<GateAnswer>) & {
+ *  taken), so a call its tool asks about that a person approved is counted with those let through before it runs; with
+ *  `reasoned`, the call asks for a reason of its own (`because`: a tool quota's ask, its tool's own), which only its own
+ *  approval answers, never the approved card of a learned_workflow call it is nested in. */
+export type SpecGate = ((call: ToolCall, options?: { readonly replayed?: boolean; readonly ran?: (tool: string | ((name: string, args: unknown) => boolean)) => Promise<ToolCalls>; readonly approved?: (callId: string, reasoned?: boolean) => Promise<boolean> }) => GateAnswer | Promise<GateAnswer>) & {
   readonly askedAs?: (tool: string, args?: unknown) => string;
   /** A tool's setting now, by any name a call reaches the gate by (a harness's own, Codex's `web_search`), read again at
    *  each ask: what the session reads (SessionIO.permission) for a tool no call of which reaches the gate before it runs. */
   readonly permission?: (tool: string) => Promise<"allow" | "ask" | "deny">;
+  /** What the session reads (SessionIO.permission) for a tool no call of which reaches the gate (Codex's live search):
+   *  `permission`, but a deny for a tool a run's tool quota covers, since no such call can be counted or put to a person.
+   *  None: `permission`. */
+  readonly sessionPermission?: (tool: string) => Promise<"allow" | "ask" | "deny">;
   /** The run's learned workflow a learned_workflow call's arguments name (its name and its digest, workflow-first.ts
    *  workflowDigest), or undefined for a name the run has none of: what the record of such a call the gate refuses
    *  names (learnedEntry). */
@@ -312,7 +322,7 @@ export interface AdapterRunSpec {
    *  model is named by, the host its requests go to, its model. Each where the spec knows it; absent, its spans name none.
    *  `routes`: the session's other routes (a subagent's tier), by the name its requests carry (ModelRequest.route).
    *  `agent`: the agent the run is of, its id and its name as its row has them (the loop cuts them: tracedAgent). */
-  readonly trace?: RouteTrace & { readonly routes?: ReadonlyMap<string, RouteTrace>; readonly agent?: AgentOfRun };
+  readonly trace?: SpecTrace;
 }
 
 /** A tool host's lifecycle, as its bindings registered it: run by the adapter loop (AdapterRunSpec.lifecycle). */
@@ -470,6 +480,9 @@ export type AdapterRun = PiRun & {
   /** The runner's fence on the claim (LoopDeps.stillHolds): the spec's holds sweep the run's scratch at its end only
    *  while it says held (spec-holds.ts). Absent where no loop gave one: nothing is swept. */
   readonly stillHolds?: () => boolean | Promise<boolean>;
+  /** LoopDeps.claimLost: the spec's holds leave the run's computer for this runner's next claim of the run when it says
+   *  the claim was lost (spec-holds.ts). Absent where no loop gave one: a lost claim's computer goes as before. */
+  readonly claimLost?: () => boolean;
   /** LoopDeps.handBack: a request the run needs refused because the runner is closing hands the run back to resume
    *  (claim-secrets.ts: the plan's renewal). Absent where no loop gave one. */
   readonly handBack?: () => Promise<void>;
@@ -481,6 +494,12 @@ export type AdapterRun = PiRun & {
    *  said. Said while the spec is built (before the loop makes the run's root), it is written in the root's creating
    *  commit; said after, at once. Absent where no loop gave one (a spec built alone). */
   readonly phase?: (summary: string) => void;
+  /** Records that the claim made the run's own computer, of `kind` (computer-for-claim.ts ComputerForClaimDeps.onMade):
+   *  its kind in the run's journal (KINDS.computerMade), once per claim, so a later claim knows the run had one
+   *  (computer-journal.ts hadComputer) however this one ends. Told while the spec is built, before the run's root exists,
+   *  it is written in the root's creating commit, before any request of the claim; told after (a sandbox made at the
+   *  run's first call of it), at once. Absent where no loop gave one. */
+  readonly computerMade?: (kind: string) => Promise<void>;
 };
 
 /** What the adapter loop hands a run's tool host: the run's decisions, paid calls and proxied models, on its one cap. */
@@ -537,6 +556,8 @@ export interface AdapterLoopOptions {
    *  set. A run in its own process is given its channel's (tracer.ts postedTracing), its runner exporting; a test gives
    *  its own, over an in-memory exporter. */
   readonly tracing?: Promise<GenAiTracing | undefined>;
+  /** The run's log, for its loop's step marks (step-marks.ts); none says none. In a run's own process, its runner's. */
+  readonly log?: (line: string) => void;
 }
 
 /** The most of a harness's own turn error a failed run's summary keeps. */
@@ -597,6 +618,17 @@ const cliErrorAnswer = (harness: string, error: string, at: number) => ({
 });
 
 /** The turns a session's records booked (its runner.turn records), in order. */
+/** `records` less the requests a provider the server absorbs charged (prices.ts absorbedProviders) and their turns: what
+ *  the run's own cap counts, as the kernel cap's `absorbs` leaves them out of its figures. */
+export function withoutAbsorbed(records: readonly SessionRecord[], absorbed: ReadonlySet<string>): readonly SessionRecord[] {
+  const turns = new Set<unknown>();
+  for (const record of records) {
+    const data = (record.data ?? {}) as { turn?: unknown; charged_by?: unknown };
+    if (record.kind === RUNNER_RECORDS.request && typeof data.charged_by === "string" && absorbed.has(data.charged_by)) turns.add(data.turn);
+  }
+  return turns.size === 0 ? records : records.filter((record) => !((record.kind === RUNNER_RECORDS.request || record.kind === RUNNER_RECORDS.turn) && turns.has((record.data as { turn?: unknown } | undefined)?.turn)));
+}
+
 export function turnsOf(records: readonly SessionRecord[]): number[] {
   return records.filter((record) => record.kind === RUNNER_RECORDS.turn).map((record) => (record.data as { turn?: unknown }).turn).filter((turn): turn is number => typeof turn === "number");
 }
@@ -647,6 +679,16 @@ export function bookingOfAnswer(records: readonly SessionRecord[], given: Readon
 
 /** How often a park's wait for the calls beside it (siblingsSettled) reads whether they ended. */
 const SIBLINGS_POLL_MS = 50;
+/** A host's refusal of a model request as the turn's stop (CliRecord.refusedRequest): its code (`kind` when the caller
+ *  knows it better), else `refused`, and the cap's figures as numbers. The step's name and basis are words: left out. */
+function turnStopOf(refusal: Refusal, kind?: string): TurnStop {
+  const figures = refusal.figures;
+  return {
+    kind: kind ?? refusal.code ?? "refused",
+    ...(figures ? { spentUsd: figures.spentUsd, ...(figures.heldUsd === undefined ? {} : { heldUsd: figures.heldUsd }), needsUsd: figures.needsUsd, leastCapUsd: figures.leastCapUsd } : {}),
+  };
+}
+
 /** A host check's refusal as the cap's rule reads it (AdapterRunSpec.cap.park). */
 const refusalOf = (refusal: Refusal) => ({ message: refusal.refuse, forGood: refusal.forGood ?? true, ...(refusal.figures ? { figures: refusal.figures } : {}) });
 
@@ -668,6 +710,10 @@ interface CliRecord {
   input(text: string, origin: MessageOrigin, opens?: boolean): Promise<void>;
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. */
   turnEnded(status: "completed" | "failed" | "interrupted", error?: string): Promise<void>;
+  /** The host refused the model's request (the loop's beforeRequest), before the harness hears of it: what the model said
+   *  before it is written now, and what the harness says from here to the turn's end is no model's
+   *  (Claude Code writes the proxy's 400 as an assistant message), so it is never written. The turn's end carries `stop`. */
+  refusedRequest(stop: TurnStop): Promise<void>;
   /** Whether a turn the record opened has not ended: the run's end closes it in its own commit (writeEnd). */
   openTurn(): boolean;
   /** A message that opened a finished run again (a reopen's follow-up, request id `requestId`): its own person entry, or
@@ -809,6 +855,9 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
     ends.set(callId, { status: "interrupted" });
   }
   let text = "";
+  /** The host refused a request of the model's in this turn (refusedRequest): the turn's stop. A refusal parks the run or
+   *  ends it, so none of the turn's requests is admitted after it. */
+  let stopped: TurnStop | undefined;
   /** A model message was written at a request's start (flushSaid) and no other flush has come since. */
   let flushedAtRequest = false;
   /** The end-of-run turn's answer while that turn runs (answering), else undefined: its last message, as pi's answer is,
@@ -839,7 +888,9 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
   return {
     onEvent(event) {
       if (event.type === "text") {
-        if (answer === undefined) text += event.delta;
+        if (answer === undefined) {
+          if (stopped === undefined) text += event.delta;
+        }
         else {
           if (answerCut) answer = "";
           answerCut = false;
@@ -860,6 +911,12 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
     },
     flushText,
     flushSaid: () => (answer === undefined && text.trim() !== "" ? flushText(undefined, true) : Promise.resolve()),
+    refusedRequest: (stop) => {
+      // What was said is taken now (flushText reads it at once), so the harness's words after this are never in it.
+      const said = flushText();
+      stopped = stop;
+      return said.catch(() => undefined);
+    },
     person: (input, opens = true) =>
       inTurn(async () => {
         if (personWritten) return;
@@ -901,12 +958,17 @@ async function openCliRecord(harness: Harness, journal: Gate["journal"], context
         if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });
         else await startsTurn({ kind: KINDS.message, data: { role: "person", text: input } });
       }),
-    turnEnded: (status, error) =>
-      inTurn(async () => {
+    turnEnded: (status, error) => {
+      // Taken now, as the turn ends: a request admitted after this is the next turn's.
+      const stop = stopped;
+      stopped = undefined;
+      return inTurn(async () => {
         if (turnsOpen === 0) return;
-        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...(error === undefined ? {} : { error }) } as unknown as JsonValue }), context);
+        const why = stop ? { stop } : error === undefined ? {} : { error };
+        await harness.commit((tx) => tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status, ...why } as unknown as JsonValue }), context);
         turnsOpen -= 1;
-      }),
+      });
+    },
     openTurn: () => turnsOpen > 0,
     async sending(commandId) {
       let again = false;
@@ -1112,6 +1174,21 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const unsettledCalls = new Set<() => Promise<boolean>>();
   /** This claim's spec, once known: a raise is checked by its cap's rule, and the end's patch is read from it. */
   let specNow: AdapterRunSpec | undefined;
+  /** This claim's step marks (step-marks.ts) on the run's log, once its claim is known: its spec, its first input, and
+   *  its session's first model request, first token and first answer, each said once (`marked`). */
+  let loopMarks: StepMarks = () => {};
+  const marked = new Set<string>();
+  const markOnce = (step: string, startedAt: number): void => {
+    if (marked.has(step)) return;
+    marked.add(step);
+    loopMarks(step, startedAt);
+  };
+  /** When the session's first model request left (stepNow()), its token's and answer's marks measured from it. */
+  let firstRequestAt: number | undefined;
+  /** The turns of the session's own model requests in flight, as the counted port admits them: never a side call, the
+   *  host's, a paid step or one no answer of the turn's (a title on the session's model): whose first token and answer
+   *  the marks read. */
+  const ownTurns = new Set<number>();
   /** Whether this claim's tool host was let go (its beforeRelease run), once. */
   let hostReleased = false;
   /** While the tool hosts' release runs: sets its cut again by its bound and LoopDeps.releaseBy as they read now (a
@@ -1388,7 +1465,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let writtenAll: (() => void)[] = [];
   /** The raises this claim has: the state the ones before left (the kernel cap's takeRaises, in arrival order), the rows
    *  to take in the raise entry's commit, whether any resumes a paused run, and the budget it answered. */
-  const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; budget?: BudgetData; resuming: boolean } = { takes: [], resumes: false, resuming: false };
+  const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"]; budget?: BudgetData; resuming: boolean } = { takes: [], resumes: false, resuming: false };
   /** The cap the run is held to after a raise: the newest raise entry's (read from the run's root when a claim opens, then
    *  each one this claim's raise commit lands), else none and the spec's figure (its launch's) holds. The spec gives the
    *  launch's cap and nothing more (a raise is a command row, all the server writes), so this is the one place a raise
@@ -1397,6 +1474,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let raisedCapUsd: number | undefined;
   /** The run's cap now: the newest raise's, else the spec's. */
   const capNow = (): number | undefined => raisedCapUsd ?? specNow?.runCap.capUsd();
+  /** The allowances the run is held to after a raise of its budgets that names them (RaiseData.allowances), read and kept
+   *  as raisedCapUsd is, else none and the spec's (its launch's) hold. */
+  let raisedAllowances: RaiseData["allowances"];
   /** The pass's MCP (spec.mcp), until the pass ends; and whether a command row came since its credentials were last made
    *  fresh (a parked token may have expired meanwhile). */
   let mcp: ClaimMcp | undefined;
@@ -1459,6 +1539,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (answer.raised) {
       raising.resumes ||= answer.resumes;
       raising.capUsd = usd as number;
+      // A raise of the run's budgets carries them whole (its `limits`): its allowances, when it names any, hold with its cap.
+      raising.allowances = raisedAllowancesOf(command.body) ?? raising.allowances;
       raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, pause: raising.state.pause } };
     }
     if (!raising.resuming) await takeRaises();
@@ -1610,7 +1692,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   async function takeRaises(): Promise<void> {
     const takes = raising.takes.splice(0);
     if (takes.length === 0) return;
-    const data: RaiseData & { pause?: string } = { capUsd: raising.state?.capUsd ?? raising.capUsd ?? 0, takes, ...(raising.state?.lastRaise?.pause ? { pause: raising.state.lastRaise.pause } : {}) };
+    const data: RaiseData & { pause?: string } = { capUsd: raising.state?.capUsd ?? raising.capUsd ?? 0, takes, ...(raising.allowances ? { allowances: raising.allowances } : {}), ...(raising.state?.lastRaise?.pause ? { pause: raising.state.lastRaise.pause } : {}) };
     // A raise that resumes the pause answers it: the run's row no longer says the cap's words, in the same commit.
     const landed = gate!.expect(writesEntry(KINDS.raise), { take: takes, ...(raising.resumes ? { run: { summary: null } } : {}) });
     // A seal while the commit is in flight (the claim lost) fails it before it is awaited: handled here, read below.
@@ -1624,6 +1706,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     await landed;
     // The raise holds from here, at every admission and park: once its entry is in, never before.
     if (data.capUsd > 0) raisedCapUsd = data.capUsd;
+    if (data.capUsd > 0 && data.allowances) raisedAllowances = data.allowances;
   }
 
   const over = () => (finished ?? new Promise<never>(() => {})).then(() => undefined, () => undefined);
@@ -1958,6 +2041,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (deps.signal.aborted) ledgerAbort.abort(deps.signal.reason);
     deps.signal.addEventListener("abort", signalAbort, { once: true });
     let fault: KernelFault | undefined;
+    /** The run's own computer was recorded in its journal on this claim (AdapterRun.computerMade): once per claim. */
+    let computerTold = false;
     try {
       passes: for (let restarts = 0; ; restarts += 1) {
         fault = undefined;
@@ -1965,14 +2050,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         if (deps.signal.aborted) gate.seal(new Interrupted("its claim's signal aborted"));
         const registry = createRegistry();
         let models: Models = createModels();
-        // The spec's phases said before the run's root exists (AdapterRun.phase), written in the root's creating commit.
-        const phasesBeforeRoot: { summary: string; at: number }[] = [];
+        // The root entries told before the run's root exists (AdapterRun.phase, computerMade), written in the root's
+        // creating commit.
+        const beforeRoot: { kind: string; data: JsonValue }[] = [];
         let rootMade = false;
         // A root made by a phase while the spec was built (below), before the spec's own lifecycle was known: its
         // onConversation writes for the root are owed (RootWritesOwed, on the root), made once the spec is (after specOf).
         let specKnown = false;
         /** The root a phase is making, awaited before the owed writes are read. */
         let rootMaking: Promise<unknown> | undefined;
+        /** The phases still being written: a spec that fails waits for them, so its end lands after them, on the root the
+         *  first made (a computer that could not start says why on a phase the moment before). */
+        const phaseWrites = new Set<Promise<void>>();
         harness = await Harness.open(gate.journal, {
           models: () => unsentWhile(models, leftForNextClaim), registry, settings: () => ({ restartLimit, retry: { ...retry, ...specNow?.retry }, stream }), onReport: () => {},
           // A tool host's onConversation, in each agent conversation's creating commit (the spec's, once it is known: the
@@ -1981,7 +2070,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (!agentConversation(record)) return;
             if (Number(record.id) === Number(ROOT_CONVERSATION_ID)) {
               rootMade = true;
-              for (const data of phasesBeforeRoot.splice(0)) await tx.appendEntry(record.id, { kind: HOST_PHASE, data });
+              for (const entry of beforeRoot.splice(0)) await tx.appendEntry(record.id, entry);
               if (!specKnown) {
                 (await tx.doc(RootWritesOwed, record.id)).owed = true;
                 return;
@@ -2023,7 +2112,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           };
           // A step waiting for room leaves once the run has a pause (pendingPause, below): nothing more is sent until a
           // raise, and it is refused in the pause's words (beforeRequest). It leaves at the run's stop too, unsent.
-          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, judged, capUsd: capNow }));
+          // Its allowances are the run's now too: a raise's (raisedAllowances), else the spec's (its launch's).
+          const launched = config.allowances;
+          const absorbed = absorbedProviders(process.env);
+          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, judged, capUsd: capNow, allowances: () => raisedAllowances ?? launched?.(), absorbs: (provider) => absorbed.has(provider) }));
         };
         const flushed = { flush: () => deps.flush() };
         const earlierDecisions = sessionSpendOf(await sessions.read(DECISION_SESSION)).spentUsd;
@@ -2049,13 +2141,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             admit: async (request) => (await decisionsOf()).admit(request),
             settle: async (id, settled) => (await decisionsOf()).settle(id, settled),
             spentUsd: () => (decisionsReady ? decisionsReady.spentUsd() : earlierDecisions),
-            heldUsd: () => decisionsReady?.heldUsd() ?? 0,
+            heldUsd: (flying) => decisionsReady?.heldUsd(flying) ?? 0,
           },
           paid: {
             admit: async (request) => (await paidOf()).admit(request),
             settle: async (id, usd, options) => (await paidOf()).settle(id, usd, options),
             spentUsd: () => (paidReady ? paidReady.spentUsd() : earlierPaid),
-            heldUsd: () => paidReady?.heldUsd() ?? 0,
+            heldUsd: (flying) => paidReady?.heldUsd(flying) ?? 0,
           },
           // Lazy, as main's process takes them (portModels(() => sessionPort?.(...))): a spec takes them at its build, and
           // each request reads the session's port then, there once the session is open.
@@ -2074,21 +2166,35 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const phasing = harness;
         const phase = (summary: string): void => {
           const data = { summary, at: Date.now() };
-          void (async () => {
+          const write = (async () => {
             if (!rootMade && !(await phasing.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
-              phasesBeforeRoot.push(data);
+              beforeRoot.push({ kind: HOST_PHASE, data });
               rootMaking = phasing.root(context);
               await rootMaking;
               // The root was made by another write meanwhile (its creating commit took none of these): written now.
-              const left = phasesBeforeRoot.splice(0);
+              const left = beforeRoot.splice(0);
               if (left.length === 0) return;
               await phasing.commit(async (tx) => {
-                for (const one of left) await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: one });
+                for (const one of left) await tx.appendEntry(ROOT_CONVERSATION_ID, one);
               }, context);
               return;
             }
             await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data }), context);
           })().catch((error: unknown) => console.warn(`[runner] a phase row was not written: ${said(error)}`));
+          phaseWrites.add(write);
+          void write.finally(() => phaseWrites.delete(write));
+        };
+        // The claim's own computer, recorded once per claim (AdapterRun.computerMade): in the root's creating commit when
+        // there is no root yet (each request's flush makes it durable first), else at once.
+        const computerMade = async (kind: string): Promise<void> => {
+          if (computerTold) return;
+          computerTold = true;
+          const entry = { kind: KINDS.computerMade, data: { computer: kind } };
+          if (!rootMade && !(await phasing.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
+            beforeRoot.push(entry);
+            return;
+          }
+          await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), context);
         };
         phaseNow = phase;
         leftForNextTurn = false;
@@ -2097,13 +2203,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (passGate.sealed) return;
           passGate.expect(writesEntry(kind, test), { run: { summary } }).catch(() => undefined);
         };
-        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, rowSummaryOn, ...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), endCut };
+        const runOf: AdapterRun = { harness, registry, setModels: (given) => (models = given), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
         let spec: AdapterRunSpec;
+        loopMarks = stepMarks(claim.runId, options.log);
+        const specAt = stepNow();
         try {
           spec = await specOf(claim, runOf);
+          // The whole spec (its child.* marks inside it).
+          markOnce("loop.spec", specAt);
         } catch (error) {
           // A paid step that waited on the spec (paidOf) fails with it: nothing was booked.
           specFailed(error);
@@ -2115,7 +2225,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (stopReason?.kind === "command") return await writeEnd(harness, await harness.root(context), gate, stopEnd(stopReason.cancel), [stopReason.commandId]);
           // A spec that failed after a phase made the run's root (its computer's image build failed): the end goes on that
           // root with why (said: cut of every secret the runner holds), as run()'s catch writes it once the session's root
-          // is known, so the timeline keeps the phase row and reads the failure after it.
+          // is known, so the timeline keeps the phase row and reads the failure after it. Every phase said before the
+          // failure is written first, the root it makes with it (each one's own catch keeps a failed write from throwing).
+          await Promise.all([...phaseWrites]);
           await rootMaking?.catch(() => undefined);
           if (rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) {
             const ended = await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: said(error) }, []).catch(() => undefined);
@@ -2125,10 +2237,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }
         // The run's trace, from its claim's start, once its spec says what runs (a restart's spec changes nothing of it).
         // The tracing is made long before (as the loop is): waited for only on the rare claim whose spec beat it.
-        trace ??= (tracing ?? (await tracingMade)).now?.open({ startedAt: claimedAt });
+        // Its content (otel/content.ts, where the runner captures it) goes through the runner's redactor first.
+        const traceOn = (tracing ?? (await tracingMade)).now;
+        trace ??= traceOn?.open({ startedAt: claimedAt, redact: deps.redact });
         // Its agent, as the spec read it from the store, cut by the runner's redactor and of every secret shape (tracedAgent).
         const { agent, ...route } = spec.trace ?? {};
         trace?.known({ runId: claim.runId, ...(agent ? { agent: tracedAgent(agent, deps.redact) } : {}), harness: spec.adapter.id, ...(spec.facts?.wire === "plan" ? { plan: true } : {}), ...route });
+        if (traceOn?.content && spec.session.system.length) trace?.event({ type: "instructions", parts: spec.session.system });
         mcp = spec.mcp;
         specNow = spec;
         specKnown = true;
@@ -2207,30 +2322,32 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await besideNow();
           if (beside === null) return undefined;
           let others = beside;
+          const absorbed = absorbedProviders(process.env);
           for (const key of await sessions.keys()) {
             if (key === spec.session.key) continue;
-            const read = sessionSpendOf(await sessions.read(key));
+            const read = sessionSpendOf(withoutAbsorbed(await sessions.read(key), absorbed));
             const spent = settled ? read.chargedUsd : read.spentUsd;
             if (spent === null) return undefined;
             others += spent;
           }
           if (settled) {
-            const own = sessionSpendOf(await sessions.read(spec.session.key)).chargedUsd;
+            const own = sessionSpendOf(withoutAbsorbed(await sessions.read(spec.session.key), absorbed)).chargedUsd;
             return own === null ? undefined : overCapEnd(others + own, cap);
           }
           // Its model session read as the cap reads it (the kernel's overCapOf: a request cut by a crash at its hold plus its
           // bound, and that bound kept, so a possible cache miss pauses the run, never fails it).
-          return overCapOf(await sessions.read(spec.session.key), others, cap);
+          return overCapOf(withoutAbsorbed(await sessions.read(spec.session.key), absorbed), others, cap);
         };
         /** A paid call's pending pause as it lands, at the model's next request: said again with the run's spend as it is
          *  now (every session's booked spend; the turn's calls have all ended, so nothing else is held), so the budget card
          *  counts what parallel calls settled since the refusal. Undefined when the call would now fit (one of them settled
          *  for less than it held): no pause, and the request goes to the cap as any does. A refusal with no call named on
-         *  it, or a spend unknown, lands as it was. */
+         *  it, one under the run's allowances (its words say what its provider's allowance and the pool left, which the
+         *  run's total spend does not), or a spend unknown, lands as it was. */
         const landing = async (pending: Refusal): Promise<Refusal | undefined> => {
           const step = pending.figures?.step;
           const cap = capNow();
-          if (!step || cap === undefined) return pending;
+          if (!step || cap === undefined || pending.figures?.allowance) return pending;
           const beside = await besideNow();
           if (beside === null) return pending;
           let spent = beside;
@@ -2267,6 +2384,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (answer && "refuse" in answer && reflecting) learningRefused ??= answer;
           else if (answer && "refuse" in answer) {
             refused = answer;
+            // A request of the session's own answers refused: no model answers it, so what its harness writes of the refusal
+            // from here is never the model's message. Marked now, before the harness reads the refusal, and what the model said before
+            // it is on the record before the pause. One over the cap
+            // (overCap) is the cap's too.
+            if (!request.side && !request.unanswered && request.host === undefined) await cliRecord?.refusedRequest(turnStopOf(answer, over ? SPEND_CAP_REACHED : undefined));
             await pauseAt(answer);
           }
           return answer;
@@ -2349,9 +2471,19 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const beside = await besideNow();
           if (beside === null) return null;
           let rest = beside;
+          const absorbed = absorbedProviders(process.env);
           for (const key of await sessions.keys()) {
-            if (key === spec.session.key || key === DECISION_SESSION || key === TOOL_SESSION) continue;
-            const spent = sessionSpendOf(await sessions.read(key)).spentUsd;
+            const records = await sessions.read(key);
+            if (key === DECISION_SESSION || key === TOOL_SESSION) {
+              // Their ledgers' spend is added beside this; what an absorbed provider charged there is not the cap's.
+              const all = sessionSpendOf(records).spentUsd;
+              const own = sessionSpendOf(withoutAbsorbed(records, absorbed)).spentUsd;
+              if (all === null || own === null) return null;
+              rest -= all - own;
+              continue;
+            }
+            if (key === spec.session.key) continue;
+            const spent = sessionSpendOf(withoutAbsorbed(records, absorbed)).spentUsd;
             if (spent === null) return null;
             rest += spent;
           }
@@ -2490,10 +2622,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!config || !capModel) return undefined;
           // What the run keeps back to answer, priced on this request (wrap-up.ts reserveFor).
           const reserveUsd = reserveOf(figuresOf(model, asked));
-          // The model session's requests in flight as the tools' gate counts them (wrap-up.ts inFlightAt, wrapUpTaken): each
-          // at the lesser of its hold and that reserve, plus one reserve for the conversation waiting while any is out, never
-          // more than their holds; unknown gives none.
-          const inFlight = bookingNow?.heldUsd((holdsUsd) => inFlightAt(holdsUsd, reserveUsd));
+          // What is out as the tools' gate counts it (wrap-up.ts inFlightAt, wrapUpTaken): the model session's requests in
+          // flight and the decisions' and paid calls' still out, one pool, each at the lesser of its hold and that reserve,
+          // plus one reserve for the conversation waiting while any is out, never more than their holds; a step that stays
+          // held (hold-only or pending) at its hold. Unknown gives none.
+          const pool: number[] = [];
+          const into = (holdsUsd: readonly number[]): number => (pool.push(...holdsUsd), 0);
+          const stays = bookingNow?.heldUsd(into);
+          const inFlight = stays == null ? stays : stays + ledger.decisions.heldUsd(into) + ledger.paid.heldUsd(into) + inFlightAt(pool, reserveUsd);
           // The free-model limit's wrap-up (free.ts): the same note and offer, one per run and limit, on a request of a free
           // model. The dollar cap's note, when it is due on this request, goes first: one note per request, and it is told
           // once, so the free one waits for the next request (or never comes, the run having answered).
@@ -2508,8 +2644,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (capUsd === undefined || toldAt(capUsd) || sessionSpent == null || decided === null || paidSpent === null || rest === null || inFlight == null) return freeNote();
           const spentUsd = sessionSpent + decided + paidSpent + rest;
           // The note counts what is out as the tools' gate does (wrapUpTaken), so it never comes later than the gate's first
-          // refusal: the decisions' and paid steps' holds at worst case.
-          const heldUsd = inFlight + ledger.decisions.heldUsd() + ledger.paid.heldUsd();
+          // refusal.
+          const heldUsd = inFlight;
           const due = noteFor(pricedOf(model, asked), { capUsd, spentUsd, heldUsd, costs: capNote.costs, told: false });
           // The two wrap-ups read as one story: the note tells the model what is left; once what the run keeps back to
           // answer (wrap-up.ts reserveFor) no longer fits, its tools stop. So the note comes due on that same rule too, if
@@ -2533,6 +2669,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           label: spec.session.label,
           beforeRequest,
           note: takeNote,
+          // Every request the session's proxy forwards, cut of every secret the runner holds before it leaves.
+          cutRequest: requestCut(deps.redact),
           // A request that took it and left before its admission gives it back: the next request may take it at once.
           noteReturned: (note) => {
             if (carried?.turn === undefined && carried?.words === note) carried = undefined;
@@ -2546,6 +2684,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // A request that billed more input than the bound its hold was priced on (the booking's holdShort): one warn
             // line, ids and figures only (print.ts warnHoldShort). Its booking, the hold and the cap are as they were.
             warnHoldShort(claim.runId, spec.adapter.id, event);
+            // The session's first answer the model gave to one of its own requests (ownTurns, as the counted port admits them,
+            // below), never the provider's error inside one (the client drops it and asks again; the answer note's rule):
+            // measured from its first request.
+            if (event.type === "request_end" && ownTurns.delete(event.turn) && firstRequestAt !== undefined && event.ended?.end === "answered" && event.ended.label !== "error") markOnce("loop.model.response", firstRequestAt);
             if (event.type === "request_start") {
               // A new request means the model's last message is over: what it said so far is on the record before the request,
               // so an answer shows while the turn goes on (a CLI that answers, then makes another request).
@@ -2592,11 +2734,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // of this claim, and a replay the gate refuses makes none, so it is opened here for the cut alone, never read as free.
         const toolsAtOpen = sessionSpendOf(await sessions.read(TOOL_SESSION));
         if (spec.runCap && toolsAtOpen.turns.some((turn) => !toolsAtOpen.answered.has(turn))) await paidOf();
+        // A decision an earlier claim admitted and never saw answered is booked the same way, cut at its hold, before the
+        // wrap-up reads it: its session too opens only for a decision of this claim, and a learned workflow the lost claim
+        // was in may hand the run back to the model with none, which would leave it read as a request still in flight.
+        const decisionsAtOpen = sessionSpendOf(await sessions.read(DECISION_SESSION));
+        if (spec.runCap && decisionsAtOpen.turns.some((turn) => !decisionsAtOpen.answered.has(turn))) await decisionsOf();
         // The cap's wrap-up (wrap-up.ts wrappingUp): what every session of the run has taken (wrapUpTaken), read from the
-        // run's records at each call: its spend, each of the model session's requests in flight at the lesser of its hold
-        // and the reserve, every other hold at worst case (a hold-only step still open, a browser session's reserve, is no
-        // spend in its records, but the cap holds it). One a lost claim left open was given back at this claim's open
-        // (bookCut). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
+        // run's records at each call: its spend, each request in flight in any of its sessions at the lesser of its hold and
+        // the reserve, a step that stays held at its hold (a hold-only step still open, a browser session's reserve, is no
+        // spend in its records, but the cap holds it; a pending paid step). One a lost claim left open was given back or
+        // booked cut at this claim's open (bookCut, the paid and decision cuts above). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
         // judged under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's),
         // undefined while it does not.
         const wrapUpAt = async (): Promise<{ words: string; capUsd: number } | undefined> => {
@@ -2610,7 +2757,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // What was spent beside the run on its behalf counts as taken, as its sessions' spend does.
           const beside = await besideNow();
           const reads: WrapUpRead[] = [];
-          for (const key of await sessions.keys()) reads.push({ read: sessionSpendOf(await sessions.read(key)), own: key === spec.session.key });
+          for (const key of await sessions.keys()) reads.push({ read: sessionSpendOf(await sessions.read(key)) });
           if (!wrappingUp(capUsd, wrapUpTaken(reads, beside, reserveUsd), reserveUsd)) return undefined;
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
           return { words: wrapUpText(capUsd, capNote.lastModel, stepAndAnswerFor(capNote.lastFigures, (step0Usd) => typicalCost(capNote.costs, step0Usd)), capNote.lastEffort), capUsd };
@@ -2818,12 +2965,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             unbooked += 1;
             // Its chat span names the model asked only when the run knows it (a route's model, or one its price table names by
             // that same id: a CLI's table prices every id as the session's model, so a priced id alone proves nothing, and a
-            // body's model is the client's words), else its route's model; whichever, cut (genai.ts tracedModel).
+            // body's model is the client's words), else its route's model; whichever, cut (genai.ts requestModel).
             if (ticket && trace && request.paid === undefined) {
-              const traced = specNow?.trace;
-              const routed = request.route === undefined ? traced?.model : traced?.routes?.get(request.route)?.model;
-              const known = (asked: string) => asked === traced?.model || [...(traced?.routes?.values() ?? [])].some((via) => via.model === asked) || specNow?.runCap.modelOf(asked)?.id === asked;
-              const model = tracedModel(request.model, { known, ...(routed ? { routed } : {}), redact: deps.redact });
+              const model = requestModel(request.model, request.route, { ...(specNow?.trace ? { trace: specNow.trace } : {}), priced: (asked) => specNow?.runCap.modelOf(asked)?.id, redact: deps.redact });
               chats.set(ticket.turn, trace.request(model, request.route));
             }
             // The conversation that asked, as its client named it (pi's, one of several asking at once): whose answer reads
@@ -2832,6 +2976,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (ticket && conversation !== undefined) askedIn.set(ticket.turn, conversation);
             // The harness's own side call (a title request on its smaller model): never a typical cost of its main requests.
             if (ticket && (request as { side?: boolean }).side) notOwn.add(ticket.turn);
+            // The session's own requests, read off the request as it is admitted, where a side call or the host's is known
+            // (never off the booking's start event, which comes before notOwn has a side one); its first is a point, as its
+            // booking lets it leave.
+            if (ticket && !request.side && request.host === undefined && request.paid === undefined && !request.unanswered) {
+              ownTurns.add(ticket.turn);
+              if (firstRequestAt === undefined) {
+                firstRequestAt = stepNow();
+                markOnce("loop.model.request", firstRequestAt);
+              }
+            }
             // The main model's request as the cap prices it: what the run keeps back to answer is priced on it (wrapUp).
             if (!(request as { side?: boolean }).side && (request as { host?: string }).host === undefined) {
               const figures = figuresOf(request.model, request);
@@ -2874,8 +3028,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
           },
           ...(port.responded ? { responded: port.responded.bind(port) } : {}),
+          // The session's first streamed output (a step mark, measured from its first request), never a side call's.
+          began: (ticket) => {
+            if (firstRequestAt === undefined || !ticket || !ownTurns.has(ticket.turn)) return;
+            markOnce("loop.model.first_token", firstRequestAt);
+          },
           ...(port.note ? { note: port.note.bind(port) } : {}),
           ...(port.noteReturned ? { noteReturned: port.noteReturned.bind(port) } : {}),
+          ...(port.cutRequest ? { cutRequest: port.cutRequest.bind(port) } : {}),
         };
         // What the request that just answered cost, once the session's requests are booked (bookingOfAnswer): its own
         // booking's figure, null when unknown; a side request's is given and never read. A refused request's record is its $0.
@@ -2980,8 +3140,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           return answer;
         };
         // A tool no call of which reaches the gate before it runs (Codex's live search, inside its model requests): its
-        // setting now, read again at each request, so a deny or ask set mid-run reaches the next one.
-        const permission = spec.gate?.permission;
+        // setting now, read again at each request, so a deny or ask set mid-run reaches the next one; a deny where a tool
+        // quota covers it (sessionPermission), since none of its calls can be counted.
+        const permission = spec.gate?.sessionPermission ?? spec.gate?.permission;
         // After a CLI's question to the person (TurnCut armed): what its model says is not on the record, as pi's turn says
         // nothing after the question; a call of another tool lets the turn go on.
         const onEvent = (theRecord: CliRecord) => (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
@@ -3006,10 +3167,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // Every harness's events reach its trace first (its tool calls, a plan harness's turns), with a record or without.
         const recorded = record ? onEvent(record) : undefined;
         const traceAnd = (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
-          trace?.event(tracedEvent(event, { mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined, redact: deps.redact }));
+          trace?.event(tracedEvent(event, { mcp: (name) => mcp?.catalogOf(specNow?.facts?.hostName?.(name) ?? name) !== undefined, redact: deps.redact, ...(tracing?.now?.content ? { content: true } : {}) }));
           recorded?.(event);
         };
-        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent: traceAnd, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }) };
+        const io: PiSessionIO = { writer, models: counted, signal: deps.signal, onEvent: traceAnd, gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? {} : { nestedEnded }), ...(tracing?.now?.content ? { content: true as const } : {}) };
         // The end-of-run turn an earlier claim asked and never saw end (its runner lost mid look-back or mid compile): the
         // root's newest input still in flight is that turn's (end-of-run.ts REFLECT_PREFIX), which pi picks up again as its
         // session opens. The job's turn ended before it, answered: this pass runs no job turn (no recovery as the job's, no
@@ -3028,7 +3189,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The MCP tools are host tools like any other (mcp.tools, wrapped above): every harness gets them on its own channel
         // for host tools, each call through the gate before its intent.
         // A harness's own search defers only where the host offers none (its facts' ownToolSearch).
-        session = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
+        // Where the runner captures content, each message the model is given (its input, a follow-up, a steer) is its trace's.
+        const sessionOpened = await spec.adapter.open({ ...spec.session, tools, deferCatalog: deferred && !offered }, io);
+        session = tracing?.now?.content ? inputSaid(sessionOpened, (text) => trace?.event({ type: "input", text })) : sessionOpened;
         root = await harness.root(context);
         // The root as the claim found it, before this pass writes anything of its own there (the computer's show-up, a
         // takeover's note): what the reopen check below reads, so a fresh reopen is told by the run's own last entry.
@@ -3043,13 +3206,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           channelNow = { computer: spec.computer, commit: (entries) => journalOf.commit(async (tx) => {
             for (const entry of entries) await tx.appendEntry(rootOf.id, { kind: entry.kind, data: entry.data as unknown as JsonValue });
           }, context) };
-        }
-        // The run's own computer, made by this claim: its kind recorded once per claim, before any request of the claim
-        // (each request's flush makes it durable first), so a later claim knows the run had one (computer-journal.ts
-        // hadComputer) however this one ends.
-        if (restarts === 0 && spec.computer?.own) {
-          const [rootOf, kind] = [root, spec.computer.kind];
-          await harness.commit((tx) => tx.appendEntry(rootOf.id, { kind: KINDS.computerMade, data: { computer: kind } }), context);
         }
         if (spec.computer?.hold && spec.computer.kind !== "sandbox") {
           const [journalOf, rootOf] = [harness, root];
@@ -3078,7 +3234,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The cap a raise left the run at, before any request of this claim, through the one reader the run view and its
         // budget card read too (capNowOf: the newest raise entry, else the launch's cap): a claim that takes over a raised
         // run (a resume, another runner's, a restarted server's) holds it to the raise, never the launch's cap.
-        if (spec.cap) raisedCapUsd = capNowOf(spec.cap.capUsd, await entriesOf(gate.journal, root.id, context)) ?? raisedCapUsd;
+        // Its allowances the same way (allowancesNowOf: the same raise's, else the launch's from the spec).
+        if (spec.cap) {
+          const entries = await entriesOf(gate.journal, root.id, context);
+          raisedCapUsd = capNowOf(spec.cap.capUsd, entries) ?? raisedCapUsd;
+          raisedAllowances = allowancesNowOf(entries) ?? raisedAllowances;
+        }
         // A paid call an earlier claim refused for room whose pause never landed (the claim lost between the call's stored
         // result and the model's next request): its pending pause, restored, so that request is refused in its words and
         // the run parks for the raise the call needs.
@@ -3265,20 +3426,35 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
          *  a person approved for `outer` named the tool, and any other is refused, since a workflow served first never parks
          *  part way), then run as this loop wraps the tool (its record, its flush and booking, the stop's abort). The call
          *  is never run again, so a value is its first run's as it is. */
-        const servedNested = (outer: string): NestedCalls => ({
+        const servedNested = (outer: string, onRecord?: CliRecord): NestedCalls => ({
           async call(name, args, key, own) {
             const tool = tools.find((one) => one.name === name);
             if (!tool) return { text: `${name} is no tool of this run.`, isError: true, refused: true, fresh: true };
             const callId = `${outer}/${key}`;
             const catalog = mcp?.catalogOf(name) ?? name;
             const asked = spec.gate?.askedAs?.(catalog) ?? catalog;
-            const given = (await spec.gate?.({ callId, tool: catalog as never, args })) ?? "allow";
+            // Counted as any call of the run is (ranOf, approvedOf): a tool quota's `most` holds a served workflow's calls
+            // too, one the approved card named among those that run now (cardedOf), so it keeps its slot.
+            const given = (await spec.gate?.({ callId, tool: catalog as never, args }, { ran: ranOf, approved: cardedOf(spec, catalog) })) ?? "allow";
             if (given === "deny") return { text: setToDenyText(asked, undefined, "server", "no"), isError: true, refused: true, fresh: true };
             if (typeof given === "object" && "deny" in given) return { text: given.deny, isError: true, refused: true, fresh: true };
-            if (given !== "allow" && !learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(catalog)) {
-              return { text: `This ${asked} call needs a person's approval, which a learned workflow run first cannot wait for; it was not run.`, isError: true, refused: true, fresh: true };
+            // An ask with a reason of its own (a tool quota's) is the call's alone: the card never answers it.
+            const because = typeof given === "object" && "ask" in given ? given.because : undefined;
+            if (given !== "allow" && (because !== undefined || !learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(catalog))) {
+              return { text: `This ${asked} call needs a person's approval${because !== undefined ? ` (${because})` : ""}, which a learned workflow run first cannot wait for; it was not run.`, isError: true, refused: true, fresh: true };
             }
-            const got = await tool.call(args, { callId, signal: own ? AbortSignal.any([stopAbort.signal, own]) : stopAbort.signal });
+            // pi keeps no record of the loop's, whose wrapper writes a CLI's: each call's start and end go on the step's
+            // record (`onRecord`), as pi's own nested calls go on one (nestedRecord), so the run's counts of its calls (a
+            // tool quota's, email_send's cap) read them on this claim and every later one.
+            if (onRecord) await onRecord.start(callId, name, (args ?? {}) as Record<string, unknown>, false).catch(unlessSealed);
+            let got: Awaited<ReturnType<typeof tool.call>>;
+            try {
+              got = await tool.call(args, { callId, signal: own ? AbortSignal.any([stopAbort.signal, own]) : stopAbort.signal });
+            } catch (error) {
+              if (onRecord && !gate?.sealed) await onRecord.end(callId, "interrupted").catch(() => undefined);
+              throw error;
+            }
+            if (onRecord) await onRecord.end(callId, stopAbort.signal.aborted ? "interrupted" : got.refused && got.isError ? "refused" : got.isError ? "failed" : "done", got.text).catch(unlessSealed);
             return { text: got.text, ...(got.isError ? { isError: true } : {}), ...(got.images?.length ? { images: got.images } : {}), ...(got.structured !== undefined ? { structured: got.structured } : {}), fresh: true };
           },
           memo: async (_key, value) => (typeof value === "function" ? value() : value),
@@ -3337,7 +3513,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             } else {
               // A CLI's record takes the call's start and end inside the wrapper; pi's step record here.
               if (!record) await rec.start(WORKFLOW_FIRST_CALL, LEARNED_WORKFLOW_TOOL, args, false);
-              const got = await learned.call(args, { callId: WORKFLOW_FIRST_CALL, signal: stopAbort.signal, nested: servedNested(WORKFLOW_FIRST_CALL) } as never);
+              const got = await learned.call(args, { callId: WORKFLOW_FIRST_CALL, signal: stopAbort.signal, nested: servedNested(WORKFLOW_FIRST_CALL, record ? undefined : rec) } as never);
               answer = { text: got.text, isError: got.isError === true };
               if (!record) await rec.end(WORKFLOW_FIRST_CALL, stopAbort.signal.aborted ? "interrupted" : answer.isError ? "failed" : "done", answer.text);
             }
@@ -3421,8 +3597,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // or there is none.
         } else if (session!.state === "new") {
           // A trigger's first input is its origin's (the launch's), never written as the person's.
+          const inputAt = stepNow();
           if (spec.inputOrigin) await record?.input(spec.input, spec.inputOrigin);
           else await record?.person(spec.input);
+          // The run's first message written, before its session is handed it (its first request leaves inside the send).
+          markOnce("loop.user_message", inputAt);
           await session!.send(spec.input, spec.inputOrigin ? { origin: spec.inputOrigin } : undefined);
         }
         else if (session!.state === "open_turn") await session!.recover();
@@ -3577,9 +3756,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             parkOn = callId;
           }
           else {
-            // An answer cut at the model's output limit is unfinished: the run fails, saying so, never ended (loop.ts cutLast,
-            // the direct loop's rule: the words are loop-contract's cutAtLimit).
-            const cut = cutLast(settledEntries);
+            // An answer cut at the model's output limit is unfinished: the run fails, saying so, never ended (loop.ts cutOf,
+            // the direct loop's rule: the words are loop-contract's cutAtLimit). A cut at the model's own limit keeps that on
+            // its end (EndData.stop), so the run's read names it by the answer's stop, never by its words.
+            const answerCut = cutOf(settledEntries);
+            const cut = answerCut && cutWords(answerCut);
             // The rows the runner has not handed on yet (its next poll may be half a second away): handed on now, so a
             // message sent while the turn worked is one of the run's turns below, never refused by its end. Bounded: a
             // command that waits on this loop cannot hold its end.
@@ -3615,7 +3796,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               turn = sendOutputRetry(miss);
               continue;
             }
-            data = cut ? { state: "failed", summary: cut } : { state: "ended" };
+            data = cut ? { state: "failed", summary: cut, ...(answerCut?.by === "limit" ? { stop: OUTPUT_LIMIT } : {}) } : { state: "ended" };
           }
           break;
         }
@@ -3714,15 +3895,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (wrapUpDeny !== undefined) return { deny: wrapUpDeny };
       // A CLI bridge's call run again after an attempt that may have been sent: its refusals say so (RAN_UNKNOWN).
       const replayed = call.replayed === true;
-      const given = (await spec.gate?.(kernelCall, { ...(replayed ? { replayed } : {}), ran: ranOf, approved: approvedOf })) ?? "allow";
+      // A nested call the approved card over it named runs on that approval (below): the gate counts it among those that
+      // run now (cardedOf), so a tool quota keeps its slot before it runs.
+      const given = (await spec.gate?.(kernelCall, { ...(replayed ? { replayed } : {}), ran: ranOf, approved: call.nested === true ? cardedOf(spec, tool) : approvedOf })) ?? "allow";
       // An ask with its card's own fields (a learned workflow's MCP actions set to ask, each with its arguments' shape), or
       // with the reason a call its setting allows asks anyway (`because`).
       const shown = typeof given === "object" && "ask" in given ? given.ask : undefined;
       const because = typeof given === "object" && "ask" in given ? given.because : undefined;
       let decision = shown ? ("ask" as const) : (given as Exclude<GateAnswer, { readonly ask: unknown }>);
       // A call nested in a learned_workflow call a person approved, of an MCP tool that call's card named: its ask is
-      // answered by that approval, as the card they saw named it (never one built again now). Any other asks for itself.
-      if (call.nested === true && decision === "ask" && learnedApprovedTools(await approvedCardOver(call.callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool)) decision = "allow";
+      // answered by that approval, as the card they saw named it (never one built again now). An ask with a reason the
+      // card never showed (`because`: a tool quota's ask, its tool's own) asks for itself, and so does any other.
+      if (call.nested === true && decision === "ask" && because === undefined && learnedApprovedTools(await approvedCardOver(call.callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool)) decision = "allow";
       // Asked about by the name the gate gives (its settings key, as main's pending approval is named), else the call's own;
       // an MCP call by its catalog name (tool) either way, never pi's wire name, and so are its call and its price.
       // A script's computer op is asked about by the tool it is held to (RunGate.askedAs with its arguments: bash for its
@@ -3778,6 +3962,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const ask = findData<AskData>(entries, KINDS.ask, (data) => data.callId === outer);
     const answer = ask && findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === outer);
     return ask?.tool === learnedAs && answer?.approved === true ? ask.args : undefined;
+  }
+
+  /** Whether the call `callId` of `tool` runs on a person's approval: its own (approvedOf), or that of the
+   *  learned_workflow call it is nested in, whose approved card named `tool` (approvedCardOver), which lets it run
+   *  (preIntentGate, servedNested). A call that asks for a reason of its own (`reasoned`) runs on its own approval
+   *  alone. */
+  function cardedOf(spec: AdapterRunSpec, tool: string): (callId: string, reasoned?: boolean) => Promise<boolean> {
+    return async (callId, reasoned) => (await approvedOf(callId)) || (reasoned !== true && learnedApprovedTools(await approvedCardOver(callId, spec.gate?.askedAs?.(LEARNED_WORKFLOW_TOOL) ?? LEARNED_WORKFLOW_TOOL)).has(tool));
   }
 
   /** An ask's answer: one in the journal stands; else the approve or deny the runner hands over on a resume; else ask and
@@ -3889,7 +4081,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The calls of `tool` the run's journal shows now (toolCalls): run to a good end, and every one with a result. Read
    *  over every agent conversation of the run (agentEntriesOf): the root's and each subagent's, so a child's calls count
    *  on the claim after a pause as on the one they ran in. */
-  async function ranOf(tool: string): Promise<ToolCalls> {
+  async function ranOf(tool: string | ((name: string, args: unknown) => boolean)): Promise<ToolCalls> {
     return toolCalls(await agentEntriesOf(gate!.journal, context), tool);
   }
 

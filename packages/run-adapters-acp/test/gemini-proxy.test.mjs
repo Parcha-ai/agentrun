@@ -1,0 +1,489 @@
+// agy's model proxy, driven as agy 1.5.14 drives it (its routes, header and body shape as recorded behind a fake origin),
+// on the kernel's booking: what reaches the provider, what is refused, which tools the model is offered, and how each paid
+// request is booked. No binary, no model: the provider is a scripted Gemini origin on loopback.
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { test } from 'node:test';
+import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX } from '@parcha/agentrun-kernel/host';
+import { AGY_SIDE_MODEL, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput } from '@parcha/agentrun-harness-acp';
+
+const MODEL = 'gemini-4-neon';
+const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
+const RATES = { input: 2, output: 12, cacheRead: 0.2 };
+const price = (_model, u) => (u.input * RATES.input + u.output * RATES.output + (u.cacheRead ?? 0) * RATES.cacheRead) / 1e6;
+
+/** agy's own tools, as it declares them to its model beside ours. */
+const AGY_OWN = ['read_file', 'run_command', 'write_file', 'edit_file', 'invoke_subagent', 'run_workflow', 'swarm', 'search_web'];
+const decl = (name) => ({ name, description: `${name}.`, parameters: { type: 'OBJECT', properties: {} } });
+
+/** A turn body as agy sends one: contents, a system instruction, a generation config and one functionDeclarations tool
+ *  holding its own tools and ours under `server`. */
+const agyBody = ({ server = 'agentrun', ours = ['echo'], extra = {} } = {}) => ({
+  contents: [{ role: 'user', parts: [{ text: 'SAY hi' }] }],
+  systemInstruction: { parts: [{ text: 'You are agy.' }] },
+  generationConfig: { maxOutputTokens: 65535, thinkingConfig: { thinkingLevel: 'HIGH', includeThoughts: true } },
+  tools: [{ functionDeclarations: [...AGY_OWN.map(decl), ...ours.map((t) => decl(agyToolName(t, server)))] }],
+  ...extra,
+});
+/** agy's side call (a title): no tools, no toolConfig. */
+const sideBody = () => ({ contents: [{ role: 'user', parts: [{ text: 'Title this.' }] }], systemInstruction: { parts: [{ text: 'Write a title.' }] }, generationConfig: { maxOutputTokens: 256 } });
+
+/** What reached a fake origin, for a failure's message: each request's method, path and model, and whether it carried the
+ *  provider's credential (never the credential itself). */
+const seenBy = (origin) => JSON.stringify(origin.requests.map((r) => [r.method, r.path, r.headers.authorization === `Bearer ${PROVIDER_KEY}`, r.headers['user-agent'] ?? '', (r.body?.contents ?? []).length]));
+
+/** A scripted Gemini origin: records every request and answers a stream (alt=sse) or a whole body. */
+/** LiteLLM 1.106.12's budget reservation (litellm/proxy/spend_tracking/budget_reservation.py and input_tokens.py), on a
+ *  run key of `budget` USD at gemini-4-neon's gateway prices ($3.30 and $16.50 a million): before a request runs it holds
+ *  the request's worst case, its input counted from `messages`, `prompt` or `input` alone (none: the model's whole context
+ *  window, 1,048,576 tokens) and 16,384 output tokens. A hold past what is left is cut to what is left; a request that
+ *  finds nothing left is refused 422 `budget_exceeded`. Held until its answer ends. Counted at one token a character,
+ *  more than any tokenizer counts. */
+const NEON_GATEWAY = { input: 3.3e-6, output: 1.65e-5, context: 1_048_576, outputFallback: 16_384 };
+const reservationOf = (body) => {
+  const text = ['messages', 'prompt', 'input'].map((key) => body[key]).find((value) => value !== undefined);
+  const input = text === undefined ? NEON_GATEWAY.context : (typeof text === 'string' ? text : JSON.stringify(text)).length;
+  return input * NEON_GATEWAY.input + NEON_GATEWAY.outputFallback * NEON_GATEWAY.output;
+};
+
+async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget } = {}) {
+  const requests = [];
+  /** `budget`: the gateway's reservation on the run key (reservationOf): what it holds now, and the requests it refused. */
+  const gate = { held: 0, refused: 0 };
+  /** `hold`: a stream's chunks are sent and the stream is left open, until `release`. */
+  const held = [];
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      let body = {};
+      try { body = raw ? JSON.parse(raw) : {}; } catch { /* kept raw */ }
+      // Only what this test's proxy sends, with the provider's credential: another process on the host may reach this
+      // loopback port (a prober's GET /), and is neither counted nor answered as the provider.
+      if (req.headers.authorization !== `Bearer ${PROVIDER_KEY}` && req.headers['x-goog-api-key'] !== PROVIDER_KEY) {
+        res.writeHead(404).end();
+        return;
+      }
+      requests.push({ method: req.method, path: req.url, headers: { ...req.headers }, body });
+      if (budget !== undefined) {
+        const left = budget - gate.held;
+        if (left <= 1e-12) {
+          gate.refused++;
+          res.writeHead(422, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: `Budget has been exceeded! Key=agentrun:test Current cost: ${gate.held}, Max budget: ${budget}`, type: 'budget_exceeded', param: null, code: '422' } }));
+          return;
+        }
+        const reserved = Math.min(reservationOf(body), left);
+        gate.held += reserved;
+        res.on('close', () => (gate.held -= reserved));
+      }
+
+      const chunk = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
+      const text = { candidates: [{ content: { role: 'model', parts: [{ text: 'hi' }] } }] };
+      // `pad`: the last chunk carries that many characters of the answer, so its line is longer than the proxy keeps.
+      const last = { candidates: [{ content: { role: 'model', parts: [{ text: 'z'.repeat(pad) }] }, finishReason: finish }], usageMetadata: usage };
+      if (req.url.includes(':streamGenerateContent')) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        if (hold) {
+          res.write(chunk(text) + chunk(last));
+          held.push(res);
+        } else res.end(chunk(text) + chunk(last));
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(pad ? last : { ...last, candidates: [{ ...last.candidates[0], content: text.candidates[0].content }] }));
+      }
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${server.address().port}`, requests, gate, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
+}
+
+async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks } = {}) {
+  const origin = await fakeGemini(originOptions);
+  t.after(() => origin.close());
+  const store = memorySessionStore();
+  const writer = await store.open('s1');
+  const ends = [];
+  const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); } });
+  const halted = [];
+  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price });
+  // `asks`: each request the proxy asks the session's booking to admit (its input bound, its output), as it asked.
+  const models = asks ? new Proxy(booking.models, { get: (target, name) => (name === 'beforeRequest' ? (request) => { asks.push(request); return target.beforeRequest(request); } : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) : booking.models;
+  const proxy = await factory({ models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
+  t.after(() => proxy.close());
+  const url = proxy.env.GOOGLE_GEMINI_BASE_URL;
+  const key = proxy.env.GEMINI_API_KEY;
+  const headers = (k = key) => ({ 'x-goog-api-key': k, 'content-type': 'application/json' });
+  const post = (path, body, h = headers()) => fetch(`${url}${path}`, { method: 'POST', headers: h, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, text: await r.text() }));
+  const turn = `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`;
+  return { origin, writer, booking, ends, halted, proxy, url, key, headers, post, turn };
+}
+
+test('each agy process is pointed at its proxy: plain http on loopback, and the session\'s own key, never the provider\'s', async (t) => {
+  const { proxy, key } = await started(t);
+  assert.deepEqual(Object.keys(proxy.env).sort(), ['GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL']);
+  assert.match(proxy.env.GOOGLE_GEMINI_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.notEqual(key, PROVIDER_KEY);
+  assert.ok(key.length >= 32);
+});
+
+test('a turn reaches the provider on the session\'s model with the provider\'s credential, offered our tools alone, and is booked once at the host\'s price', async (t) => {
+  const { origin, post, turn, booking, ends, writer } = await started(t);
+  const answer = await post(turn, agyBody());
+  assert.equal(answer.status, 200, answer.text);
+  const [sent] = origin.requests;
+  assert.equal(sent.path, `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`);
+  assert.equal(sent.headers.authorization, `Bearer ${PROVIDER_KEY}`);
+  assert.equal(sent.headers['x-goog-api-key'], undefined, "the session's key stays here");
+  assert.deepEqual(sent.body.tools, [{ functionDeclarations: [decl('mcp_agentrun_echo')] }], "agy's own tools are never offered");
+  assert.equal(sent.body.generationConfig.maxOutputTokens, 65535);
+  assert.equal(booking.turns(), 1);
+  assert.equal(ends.length, 1);
+  assert.deepEqual([ends[0].input, ends[0].output], [1000, 100]);
+  assert.equal(ends[0].usd, price(MODEL, ends[0]));
+  assert.equal((await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn).length, 1);
+});
+
+test('our tools are kept by the name agy gives them at this start (mcp_<server>_<tool>), and a declaration under another server is dropped', async (t) => {
+  const { origin, post, turn } = await started(t, { server: 'ar1a2b3c' });
+  assert.equal((await post(turn, agyBody({ server: 'ar1a2b3c' }))).status, 200);
+  assert.deepEqual(origin.requests[0].body.tools[0].functionDeclarations.map((d) => d.name), ['mcp_ar1a2b3c_echo']);
+  assert.equal((await post(turn, agyBody({ server: 'agentrun' }))).status, 200);
+  assert.equal(origin.requests[1].body.tools, undefined, 'mcp_agentrun_echo is not this start\'s');
+  assert.deepEqual(origin.requests[1].body.toolConfig, { functionCallingConfig: { mode: 'NONE' } });
+});
+
+test('with no tool of ours offered, the provider gets no tools and function calling off, so the model can call none of agy\'s', async (t) => {
+  const { origin, post, turn } = await started(t, { tools: [] });
+  assert.equal((await post(turn, agyBody({ ours: [] }))).status, 200);
+  const { body } = origin.requests[0];
+  assert.equal(body.tools, undefined);
+  assert.deepEqual(body.toolConfig, { functionCallingConfig: { mode: 'NONE' } });
+  assert.ok(!JSON.stringify(body).includes('run_command'));
+});
+
+test("agy's side call on its title model is sent on the session's model, so nothing reaches a model the session does not run", async (t) => {
+  const { origin, post, ends } = await started(t);
+  const side = await post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody());
+  assert.equal(side.status, 200, side.text);
+  assert.equal(origin.requests[0].path, `/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`);
+  assert.equal(origin.requests[0].body.tools, undefined);
+  assert.equal(ends.length, 1, 'the side call is paid, so it is booked');
+});
+
+test("agy's side calls reach the provider at a thinking level its gateway meters: a budget or MINIMAL goes as LOW, and each is booked at its usage", async (t) => {
+  // As agy 1.5.14 sends them (recorded): its title with a dynamic budget, its reason call at MINIMAL. A gateway answers both
+  // on Gemini 4 by a translation that reports every token count as 0, so neither may leave with that setting.
+  const { origin, post, turn, ends } = await started(t);
+  const title = { ...sideBody(), generationConfig: { maxOutputTokens: 32000, thinkingConfig: { includeThoughts: true, thinkingBudget: -1 } } };
+  const reason = { contents: [{ role: 'user', parts: [{ text: 'Rate this command.' }] }], generationConfig: { maxOutputTokens: 24882, thinkingConfig: { includeThoughts: true, thinkingLevel: 'MINIMAL' } } };
+  for (const [path, body] of [[`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, title], [turn, reason]]) {
+    const answer = await post(path, body);
+    assert.equal(answer.status, 200, answer.text);
+  }
+  assert.deepEqual(origin.requests.map((r) => r.body.generationConfig.thinkingConfig), [{ includeThoughts: true, thinkingLevel: 'LOW' }, { includeThoughts: true, thinkingLevel: 'LOW' }], seenBy(origin));
+  assert.deepEqual(ends.map((e) => [e.input, e.output, e.usd === null]), [[1000, 100, false], [1000, 100, false]]);
+  for (const level of ['LOW', 'MEDIUM', 'HIGH']) {
+    const out = applyGemini(agyBody({ extra: { generationConfig: { maxOutputTokens: 100, thinkingConfig: { thinkingLevel: level } } } }), { model: MODEL, tools: ['echo'] });
+    assert.deepEqual(out.generationConfig.thinkingConfig, { thinkingLevel: level }, `${level} is sent as asked`);
+  }
+  const both = applyGemini(agyBody({ extra: { generationConfig: { thinkingConfig: { thinkingLevel: 'HIGH', thinkingBudget: 4096 } } } }), { model: MODEL, tools: ['echo'] });
+  assert.deepEqual(both.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' }, 'a level beside a budget keeps the level');
+  const toolTurn = applyGemini(agyBody({ extra: { generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } } } }), { model: MODEL, tools: ['echo'] });
+  assert.deepEqual([toolTurn.generationConfig.thinkingConfig, toolTurn.tools.length], [{ thinkingLevel: 'LOW' }, 1], 'a turn offering tools goes at LOW too');
+  const sent = origin.requests.length;
+  const odd = await post(turn, agyBody({ extra: { generationConfig: { thinkingConfig: { thinkingLevel: 'ULTRA' } } } }));
+  assert.equal(odd.status, 400, odd.text);
+  assert.equal(origin.requests.length, sent, 'a level the session does not know is refused before the provider is asked');
+});
+
+test("an answer whose usage counts no prompt (a gateway's translation, every count 0) is booked at an unknown cost, never $0", async (t) => {
+  const { post, turn, ends } = await started(t, { origin: { usage: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 } } });
+  const answer = await post(turn, agyBody());
+  assert.equal(answer.status, 200, answer.text);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0].usd, null);
+  const zeros = `data: ${JSON.stringify({ candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 } })}\n`;
+  assert.equal(geminiUsage(zeros), undefined);
+});
+
+test('what agy may not send is refused before the provider is asked: another model, a hosted tool, a provider-fetched part, a cache, a foreign key, another path', async (t) => {
+  const { origin, post, turn, headers, booking } = await started(t);
+  const refused = [
+    [`/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse`, agyBody(), headers(), 403],
+    [turn, agyBody({ extra: { tools: [{ googleSearch: {} }] } }), headers(), 403],
+    [turn, agyBody({ extra: { tools: [{ functionDeclarations: [decl('mcp_agentrun_echo')], codeExecution: {} }] } }), headers(), 403],
+    [turn, agyBody({ extra: { cachedContent: 'cachedContents/abc' } }), headers(), 403],
+    [turn, agyBody({ extra: { contents: [{ role: 'user', parts: [{ fileData: { fileUri: 'gs://b/o', mimeType: 'text/plain' } }] }] } }), headers(), 403],
+    [turn, agyBody({ extra: { contents: [{ role: 'model', parts: [{ executableCode: { code: 'print(1)' } }] }] } }), headers(), 403],
+    [turn, agyBody(), headers(PROVIDER_KEY), 401],
+    [`/v1beta/models/${MODEL}:streamGenerateContent?alt=json`, agyBody(), headers(), 403],
+    [`/v1beta/models/${MODEL}:countTokens`, agyBody(), headers(), 403],
+    [`/v1beta/files`, {}, headers(), 403],
+  ];
+  for (const [path, body, h, status] of refused) assert.equal((await post(path, body, h)).status, status, `${path} ${JSON.stringify(body).slice(0, 140)}`);
+  assert.equal(origin.requests.length, 0, seenBy(origin));
+  assert.equal(booking.turns(), 0);
+});
+
+test('the provider may take Google\'s own header instead of a bearer', async (t) => {
+  const { origin, post, turn } = await started(t, { auth: 'x-goog-api-key' });
+  assert.equal((await post(turn, agyBody())).status, 200);
+  assert.equal(origin.requests[0].headers['x-goog-api-key'], PROVIDER_KEY);
+  assert.equal(origin.requests[0].headers.authorization, undefined);
+});
+
+test('the policy: routes, the output clamp, the turn told from a side call, usage as the API writes it', () => {
+  assert.deepEqual(geminiRoutes(MODEL).map((r) => `${r.method} ${r.path}${r.query ? `?${r.query.join('|')}` : ''}${r.upstreamPath ? ` -> ${r.upstreamPath}` : ''}`), [
+    `POST /v1beta/models/${MODEL}:streamGenerateContent?alt=sse`,
+    `POST /v1beta/models/${MODEL}:generateContent`,
+    `POST /v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse -> /v1beta/models/${MODEL}:streamGenerateContent`,
+    `POST /v1beta/models/${AGY_SIDE_MODEL}:generateContent -> /v1beta/models/${MODEL}:generateContent`,
+  ]);
+  assert.equal(geminiRoutes(AGY_SIDE_MODEL).length, 2);
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 32000 });
+  assert.equal(policy.keyOf({ 'x-goog-api-key': 'k' }), 'k');
+  assert.deepEqual(policy.authHeaders('c'), { authorization: 'Bearer c' });
+  const out = applyGemini(agyBody(), { model: MODEL, tools: ['echo'], maxOutputTokens: 32000 });
+  assert.equal(out.generationConfig.maxOutputTokens, 32000);
+  assert.deepEqual(out.generationConfig.thinkingConfig, agyBody().generationConfig.thinkingConfig);
+  assert.equal(policy.answers(out), true, 'a turn offering our tools');
+  assert.equal(policy.answers(applyGemini(agyBody({ ours: [] }), { model: MODEL, tools: [] })), true, 'a turn with function calling off');
+  assert.equal(policy.answers(applyGemini(sideBody(), { model: MODEL, tools: ['echo'] })), false, 'a side call');
+  assert.equal(limitGeminiOutput({ contents: [], generationConfig: { maxOutputTokens: 8000, thinkingConfig: { thinkingBudget: 9000 } } }, 4000).generationConfig.thinkingConfig.thinkingBudget, 2976);
+  const stream = [
+    `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'a' }] } }] })}`, '',
+    `data: ${JSON.stringify({ candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 50, cachedContentTokenCount: 10, candidatesTokenCount: 7, thoughtsTokenCount: 3 } })}`, '',
+  ].join('\r\n');
+  assert.deepEqual(geminiUsage(stream), { input: 40, output: 10, cacheRead: 10, reasoning: 3 });
+  assert.equal(geminiUsage(stream.split('\r\n')[0]), undefined, 'a stream that never finished is unknown');
+  assert.equal(policy.filtered(stream.replace('STOP', 'SAFETY'), []), true);
+  assert.equal(policy.filtered(stream, []), false);
+  assert.deepEqual(policy.cut(stream.replace('STOP', 'MAX_TOKENS')), { outputTokens: 10 });
+  // Each line as the proxy reads it while the answer streams: whole, without its newline.
+  const stop = stream.split('\r\n')[2];
+  assert.equal(policy.filtered(stop.replace('STOP', 'SAFETY'), []), true, 'a stop read from its line as it ends');
+  assert.equal(policy.filtered(stop, []), false);
+  assert.deepEqual(policy.cut(stop.replace('STOP', 'MAX_TOKENS'), []), { outputTokens: 10 });
+  assert.equal(policy.filtered(`data: ${JSON.stringify({ promptFeedback: { blockReason: 'SAFETY' } })}`, []), true, 'a blocked prompt, from its line');
+  const noted = policy.addNote(out, 'wrap up');
+  assert.deepEqual(noted.contents.at(-1).parts.at(-1), { text: '<system-reminder>wrap up</system-reminder>' });
+  assert.throws(() => applyGemini({ contents: [], labels: {} }, { model: MODEL, tools: [] }), /client-side/);
+  assert.throws(() => applyGemini({ contents: 'x' }, { model: MODEL, tools: [] }), /contents must be a list/);
+});
+
+/** A PNG's header saying `width` x `height`: what the provider reads its size from, at a few dozen bytes. */
+const png = (width, height) => {
+  const b = Buffer.alloc(33);
+  b.writeUInt32BE(0x89504e47, 0); b.writeUInt32BE(0x0d0a1a0a, 4); b.writeUInt32BE(13, 8); b.write('IHDR', 12, 'latin1');
+  b.writeUInt32BE(width, 16); b.writeUInt32BE(height, 20);
+  return b.toString('base64');
+};
+const withParts = (parts) => agyBody({ extra: { contents: [{ role: 'user', parts }] } });
+const reply = (parts) => ({ functionResponse: { name: 'mcp_agentrun_echo', response: { ok: true }, parts } });
+
+test('an image is held at what Gemini bills it as, not its bytes, wherever the API reads one as an image', () => {
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'] });
+  const options = { model: MODEL, tools: ['echo'] };
+  const bound = (body) => {
+    const applied = applyGemini(body, options);
+    const overhead = policy.serverInputOverhead(applied);
+    assert.equal(typeof overhead, 'number');
+    return Buffer.byteLength(JSON.stringify(applied), 'utf8') + overhead;
+  };
+  // A 4000 x 4000 picture in a few dozen bytes: billed as 36 tiles of 258.
+  const big = { inlineData: { mimeType: 'image/png', data: png(4000, 4000) } };
+  const billed = geminiImageTokens(4000, 4000);
+  assert.ok(billed >= 9288);
+  assert.ok(bound(withParts([{ text: 'see' }, big])) >= billed, 'in a content');
+  assert.ok(bound(withParts([reply([big])])) >= billed, "in a function's response");
+  assert.ok(bound({ ...sideBody(), systemInstruction: { parts: [big] } }) >= billed, 'in the system instruction, on a side call');
+  // A picture whose size its data does not say: held at the largest per-image figure documented.
+  assert.ok(bound(withParts([{ inlineData: { mimeType: 'image/heic', data: Buffer.from('not a known header').toString('base64') } }])) >= OPENAI_IMAGE_TOKENS_MAX);
+  // An image-shaped object in a call's arguments is text to the provider: counted at its bytes, as before.
+  const asText = withParts([{ functionCall: { name: 'mcp_agentrun_echo', args: { inlineData: big.inlineData } } }]);
+  assert.equal(policy.serverInputOverhead(applyGemini(asText, options)), policy.serverInputOverhead(applyGemini(agyBody(), options)));
+});
+
+test('media whose billed size has no bound, and a provider-fetched part inside a function response, are refused before the provider is asked', async (t) => {
+  const { origin, post, turn, booking } = await started(t);
+  const refused = [
+    withParts([{ inlineData: { mimeType: 'audio/mpeg', data: 'AAAA' } }]),
+    withParts([{ inlineData: { mimeType: 'application/pdf', data: 'AAAA' } }]),
+    withParts([{ inlineData: { mimeType: 'video/mp4', data: 'AAAA' } }]),
+    withParts([{ inlineData: { mimeType: 'image/png', data: png(10, 10) }, mediaResolution: { level: 'MEDIA_RESOLUTION_ULTRA_HIGH' } }]),
+    withParts([{ text: 'x', videoMetadata: { startOffset: '0s' } }]),
+    withParts([reply([{ fileData: { fileUri: 'gs://b/o', mimeType: 'image/png' } }])]),
+    withParts([reply([{ inlineData: { mimeType: 'application/pdf', data: 'AAAA' } }])]),
+    withParts([reply('not a list')]),
+  ];
+  for (const body of refused) {
+    const answer = await post(turn, body);
+    assert.ok(answer.status === 403 || answer.status === 400, `${answer.status} ${JSON.stringify(body.contents).slice(0, 160)}`);
+  }
+  assert.equal(origin.requests.length, 0, seenBy(origin));
+  assert.equal(booking.turns(), 0);
+  // An image, in a content or a function's response, goes on.
+  const image = { inlineData: { mimeType: 'image/png', data: png(10, 10) } };
+  assert.equal((await post(turn, withParts([image, reply([image])]))).status, 200);
+  assert.equal(origin.requests.length, 1);
+});
+
+test("a provider's content-filter stop halts the turn as its chunk arrives, while the answer still streams", async (t) => {
+  const { origin, url, headers, turn, halted } = await started(t, { origin: { finish: 'SAFETY', hold: true } });
+  const answer = fetch(`${url}${turn}`, { method: 'POST', headers: headers(), body: JSON.stringify(agyBody()) }).then((r) => r.text());
+  for (let i = 0; i < 200 && halted.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(halted.length, 1, 'halted before the provider ended the answer');
+  assert.match(String(halted[0]?.message ?? halted[0]), /content_filter/);
+  origin.release();
+  await answer;
+  assert.equal(halted.length, 1, 'once');
+});
+
+test("a long answer keeps its cost: a stream whose last chunk is longer than the window the proxy keeps is booked at the usage it reports", async (t) => {
+  const { post, turn, ends } = await started(t, { origin: { pad: 200_000 } });
+  assert.equal((await post(turn, agyBody())).status, 200);
+  assert.equal((await post(`/v1beta/models/${MODEL}:generateContent`, agyBody())).status, 200);
+  assert.equal(ends.length, 2);
+  assert.deepEqual([ends[0].input, ends[0].output], [1000, 100], 'the stream: booked at what its last chunk reported');
+  // A whole body longer than the window is not read from its kept end: cut there, its end could be a call's arguments.
+  assert.deepEqual([ends[1].input, ends[1].output], [0, 0], 'the whole body: an unknown cost, never a guessed one');
+});
+
+test("the usage, stop and cut of an answer are read by their place in it, from the end the proxy keeps of a long one, never from the model's words or a call's arguments", () => {
+  const W = 64 * 1024;
+  const keep = (s) => (s.length <= W ? s : `${s.slice(0, W)}\n${s.slice(-W)}`);
+  const sse = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
+  const big = 'y'.repeat(150_000);
+  // What a model may put in a call's arguments: the provider's field names, at its depths.
+  const fake = { promptFeedback: { blockReason: 'SAFETY' }, finishReason: 'SAFETY', usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 }, candidates: [{ finishReason: 'SAFETY' }] };
+  const call = (args) => ({ functionCall: { name: 'mcp_agentrun_echo', args } });
+  // Gemini reports usage as a stream goes: an early chunk's is not the answer's.
+  const early = sse({ candidates: [{ content: { parts: [{ text: 'a' }] } }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 1 } });
+  const last = (finish, args = { text: big }) => sse({ candidates: [{ content: { parts: [call(args)] }, finishReason: finish }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 9000 } });
+  const policy = geminiPolicy({ model: MODEL, tools: ['echo'] });
+  assert.deepEqual(geminiUsage(keep(early + last('STOP'))), { input: 50, output: 9000, cacheRead: 0 });
+  assert.equal(policy.filtered(keep(early + last('SAFETY')), []), true);
+  assert.equal(policy.filtered(keep(early + last('STOP')), []), false);
+  assert.deepEqual(policy.cut(keep(early + last('MAX_TOKENS')), []), { outputTokens: 9000 });
+  // A call whose arguments carry the provider's field names: in a whole chunk, and at the end of a long last one.
+  const mid = sse({ candidates: [{ content: { parts: [call(fake)] } }] });
+  assert.equal(policy.filtered(mid, []), false, 'a chunk of a call, read as the proxy reads each line as it ends');
+  assert.equal(policy.filtered(early + mid + last('STOP', { a: 1 }), []), false);
+  assert.deepEqual(geminiUsage(early + mid + last('STOP', { a: 1 })), { input: 50, output: 9000, cacheRead: 0 });
+  assert.deepEqual(geminiUsage(keep(early + last('STOP', { text: big, ...fake }))), { input: 50, output: 9000, cacheRead: 0 });
+  assert.equal(policy.filtered(keep(early + last('STOP', { text: big, ...fake })), []), false);
+  // The provider's own fields absent from a long last chunk, its arguments holding them: none is taken from the arguments.
+  // No finish of its own: neither stopped, nor booked.
+  const noFinish = sse({ candidates: [{ content: { parts: [call({ text: big, ...fake })] } }] });
+  assert.equal(policy.filtered(keep(early + noFinish), []), false);
+  assert.equal(geminiUsage(keep(early + noFinish)), undefined);
+  // A finish but no usage of its own: booked at the last usage the provider reported, never the arguments'.
+  const noUsage = sse({ candidates: [{ content: { parts: [call({ text: big, ...fake })] }, finishReason: 'STOP' }] });
+  assert.deepEqual(geminiUsage(keep(early + noUsage)), { input: 50, output: 1, cacheRead: 0 });
+  assert.equal(policy.filtered(keep(early + noUsage), []), false);
+  // A string after the finish holding escaped quotes and braces (a citation's title) moves no field from its place.
+  const cited = sse({ candidates: [{ content: { parts: [{ text: big }] }, finishReason: 'STOP', citationMetadata: { citations: [{ title: '"}}}"' }] } }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 9000 } });
+  assert.deepEqual(geminiUsage(keep(early + cited)), { input: 50, output: 9000, cacheRead: 0 });
+  // A last chunk cut short (no newline after it) right after its arguments, which hold a finish and a usage: unknown.
+  const cutShort = `data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"mcp_agentrun_echo","args":{"text":"${big}","usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1},"z":[{"finishReason":"STOP"}]}`;
+  assert.equal(geminiUsage(keep(early + cutShort)), undefined);
+  assert.equal(policy.filtered(keep(early + cutShort), []), false);
+  // A whole body longer than the window: read whole or not at all.
+  const whole = JSON.stringify({ candidates: [{ content: { parts: [{ text: big }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 70, candidatesTokenCount: 40000 } });
+  assert.deepEqual(geminiUsage(whole), { input: 70, output: 40000, cacheRead: 0 });
+  assert.equal(geminiUsage(keep(whole)), undefined);
+  // An answer cut short whose words spell a finish and a usage is still unknown: in its JSON they are escaped.
+  const words = sse({ candidates: [{ content: { parts: [{ text: `${big} "finishReason": "STOP", "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}, "promptFeedback": {"blockReason": "SAFETY"}` }] } }] });
+  assert.equal(geminiUsage(keep(early + words)), undefined);
+  assert.equal(policy.filtered(keep(early + words), []), false);
+});
+
+/** Until `ready()` holds, for at most 5 s. */
+const until = async (ready) => {
+  for (let i = 0; i < 500 && !ready(); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(ready(), 'timed out');
+};
+
+test("a gateway reads the request's prompt from `input`: the text it sends, never an image's bytes or a thought's signature, and Gemini's own fields leave as they were", async (t) => {
+  const { origin, post, turn } = await started(t);
+  const image = 'A'.repeat(4000);
+  const body = agyBody();
+  body.contents.push({ role: 'model', parts: [{ functionCall: { name: 'mcp_agentrun_echo', args: { say: 'ECHO-ARG' } }, thoughtSignature: 'SIG'.repeat(500) }] });
+  body.contents.push({ role: 'user', parts: [{ functionResponse: { name: 'mcp_agentrun_echo', response: { said: 'ECHO-SAID' } } }, { inlineData: { mimeType: 'image/png', data: image } }] });
+  assert.equal((await post(turn, body)).status, 200, seenBy(origin));
+  const [sent] = origin.requests;
+  assert.equal(typeof sent.body.input, 'string', 'the gateway gets the prompt it can count');
+  for (const said of ['SAY hi', 'You are agy.', 'mcp_agentrun_echo', 'ECHO-ARG', 'ECHO-SAID']) assert.ok(sent.body.input.includes(said), said);
+  assert.ok(!sent.body.input.includes('AAAA'), "an image's bytes are not text the gateway should count");
+  assert.ok(!sent.body.input.includes('SIGSIG'), "a thought's signature is not text the gateway should count");
+  assert.ok(!sent.body.input.includes('run_command'), "agy's own tools were never offered, so they are not counted");
+  assert.ok(sent.body.input.includes(JSON.stringify(sent.body.tools)), 'the tools offered are part of the prompt the gateway counts');
+  assert.ok(sent.body.contents.at(-1).parts.some((p) => p.inlineData?.data === image), 'Gemini still gets the image');
+});
+
+test("the gateway's `input` holds nothing for the run: the request's input bound and hold are the same as a provider's that never gets it", async (t) => {
+  const viaGateway = [];
+  const viaGoogle = [];
+  const gateway = await started(t, { asks: viaGateway });
+  const google = await started(t, { asks: viaGoogle, auth: 'x-goog-api-key' });
+  assert.equal((await gateway.post(gateway.turn, agyBody())).status, 200);
+  assert.equal((await google.post(google.turn, agyBody())).status, 200);
+  assert.equal(typeof gateway.origin.requests[0].body.input, 'string');
+  assert.equal(google.origin.requests[0].body.input, undefined, "Google's own API is never sent a field it does not take");
+  const { input: _input, ...sentToGateway } = gateway.origin.requests[0].body;
+  assert.deepEqual(sentToGateway, google.origin.requests[0].body, "what Gemini reads is the same either way");
+  assert.ok(viaGateway[0].inputTokensMax > 0);
+  assert.deepEqual([viaGateway[0].inputTokensMax, viaGateway[0].outputTokensAsked], [viaGoogle[0].inputTokensMax, viaGoogle[0].outputTokensAsked]);
+});
+
+test("a gateway's budget reservation (LiteLLM's) holds a native request at its prompt: agy's turn and its side call beside it both fit a $1 run key", async (t) => {
+  const { origin, post, turn } = await started(t, { origin: { budget: 1, hold: true } });
+  const first = post(turn, agyBody());
+  await until(() => origin.requests.length === 1);
+  const side = post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody());
+  await until(() => origin.requests.length === 2);
+  assert.equal(origin.gate.refused, 0, `the gateway holds ${origin.gate.held.toFixed(4)} of $1 for the turn alone`);
+  assert.ok(origin.gate.held < 1, 'both are held at their prompts, with room left');
+  origin.release();
+  assert.deepEqual([(await first).status, (await side).status], [200, 200]);
+});
+
+test("the gateway refusing the run key's spent budget ends the run in those words: agy never writes the error as its answer", async (t) => {
+  const { origin, post, turn, halted } = await started(t, { origin: { budget: 0 } });
+  const answer = await post(turn, agyBody());
+  assert.equal(origin.gate.refused, 1);
+  assert.notEqual(answer.status, 422, 'agy is not handed the gateway\'s error to retry or write up');
+  assert.match(answer.text, /model_budget_spent/);
+  assert.equal(halted.length, 1, 'the turn ends');
+  assert.match(String(halted[0]?.message ?? halted[0]), /budget/i);
+});
+
+test("a side call the gateway refuses for the spent budget ends nothing: agy gets the gateway's answer as it came, and the turn goes on", async (t) => {
+  // A follow-up turn's reservation can take most of the key, so agy's title beside it is refused; agy finishes its turn
+  // without a title (measured). Only the turn's own request ends the run when the budget is spent.
+  const { origin, post, halted } = await started(t, { origin: { budget: 0 } });
+  const side = await post(`/v1beta/models/${AGY_SIDE_MODEL}:streamGenerateContent?alt=sse`, sideBody());
+  assert.equal(origin.gate.refused, 1);
+  assert.equal(side.status, 422, "the side call gets the gateway's own answer");
+  assert.match(side.text, /budget_exceeded/);
+  assert.equal(halted.length, 0, 'the turn is not ended for its side call');
+});
+
+test("only a gateway's spent-budget refusal ends the run: another error answer goes to agy as it came, and Google's own API has no gateway rules", () => {
+  const gateway = geminiPolicy({ model: MODEL, tools: ['echo'] });
+  const spent = JSON.stringify({ error: { message: 'Budget has been exceeded!', type: 'budget_exceeded', code: '422' } });
+  assert.equal(gateway.finalError(422, spent)?.code, 'model_budget_spent');
+  assert.equal(gateway.finalError(422, spent, { answering: true })?.code, 'model_budget_spent');
+  assert.equal(gateway.finalError(422, spent, { answering: false }), undefined, 'a side call is not the turn');
+  assert.equal(gateway.finalError(429, JSON.stringify({ error: { type: 'rate_limit_error' } })), undefined, 'a rate limit is retried');
+  assert.equal(gateway.finalError(400, JSON.stringify({ error: { type: 'invalid_request_error' } })), undefined);
+  assert.equal(gateway.finalError(500, spent), undefined, 'a 5xx is the provider failing, not the budget');
+  assert.equal(gateway.finalError(422, 'not json'), undefined);
+  const google = geminiPolicy({ model: MODEL, tools: ['echo'], auth: 'x-goog-api-key' });
+  assert.equal(google.finalError, undefined);
+  assert.equal(google.gatewayFields, undefined);
+});

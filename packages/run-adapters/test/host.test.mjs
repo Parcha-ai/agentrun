@@ -141,6 +141,10 @@ test("only the policy's routes, by their exact text: an absolute URL, a foreign 
   assert.ok(refusals.some((l) => l.path === '/v1/files' && l.method === 'POST'));
   assert.ok(!JSON.stringify(hooks.logged).includes(KEY), 'a report never carries the session key');
   assert.throws(() => matchRoute(policy.routes, 'POST', 'v1/test'), /not one the table can match/);
+  // A colon in a route's path (Gemini's `models/<m>:generateContent`) matches by its exact text; a scheme never does.
+  const colon = [{ method: 'POST', path: '/v1beta/models/m:generateContent' }];
+  assert.equal(matchRoute(colon, 'POST', '/v1beta/models/m:generateContent').route, colon[0]);
+  for (const path of ['/v1beta/models/m:countTokens', '/v1beta/models/m:generateContent:x', 'http:/v1beta/models/m:generateContent', 'http://h/v1beta/models/m:generateContent']) assert.throws(() => matchRoute(colon, 'POST', path), /not in the table|not one the table can match/, path);
   // A query the route lists exactly passes, and is forwarded as the table has it; any other is refused.
   for (const path of ['/v1/test?beta=false', '/v1/test?beta=true&x=1', '/v1/test?beta=true?', '/v1/count?beta=true']) assert.equal((await send(p.url, { path })).status, 403, path);
   assert.equal(forwarded.length, 0);
@@ -1088,4 +1092,31 @@ test("a response's ids refused while the next request's record is written, then 
   const turns = await of(RUNNER_RECORDS.turn);
   assert.deepEqual(turns.filter((d) => d.turn === 2), [{ turn: 2, usd: 0, unsent: true }], 'request 2 withdrawn at $0');
   assert.deepEqual(turns.filter((d) => d.turn === 1), [{ usd: null, cut: true, turn: 1, providerIds: carriedIds(1) }], 'the cut keeps the ids');
+});
+
+// The deployment a gateway says served a request: LiteLLM's x-litellm-model-api-base, kept as its host alone (servedHost),
+// so the host can say whose money the request drew; never the rest of the address, and nothing that is no host.
+const AZURE_BASE = { 'x-litellm-model-api-base': 'https://acme-east.openai.azure.com/openai/deployments/gpt-5-mini?api-version=2025-01-01' };
+const OPENAI_BASE = { 'x-litellm-model-api-base': 'https://api.openai.com/v1' };
+
+test("a response's served host: the host of its gateway's api_base, lowercased, else none", async () => {
+  const { servedHostOf } = await import('@parcha/agentrun-kernel/host');
+  const host = (headers) => servedHostOf(new Headers(headers));
+  assert.equal(host(AZURE_BASE), 'acme-east.openai.azure.com');
+  assert.equal(host(OPENAI_BASE), 'api.openai.com');
+  assert.equal(host({ 'x-litellm-model-api-base': 'API.Anthropic.COM' }), 'api.anthropic.com', 'a bare host');
+  for (const bad of ['', 'not a host', 'https://user@api.openai.com', 'javascript:alert(1)', 'https://', `https://${'a'.repeat(300)}.com`]) assert.equal(host({ 'x-litellm-model-api-base': bad }), undefined, JSON.stringify(bad));
+  assert.equal(host({}), undefined);
+});
+
+test("a response its gateway says an azure deployment served is booked with that host; the same model served by openai with openai's; one that names none with none", async (t) => {
+  for (const [headers, served] of [[AZURE_BASE, 'acme-east.openai.azure.com'], [OPENAI_BASE, 'api.openai.com'], [{}, undefined]]) {
+    const streamed = await proxy(t, { fetch: answering({ ...LITELLM_STREAMED, ...headers }), price: () => 0.00375 });
+    assert.equal((await send(streamed.p.url, { path: '/v1/test?beta=true' })).status, 200);
+    assert.equal(streamed.hooks.after.length, 1);
+    assert.equal(streamed.hooks.after[0].servedHost, served, `streamed: ${served}`);
+    const plain = await proxy(t, { fetch: async () => new Response(JSON.stringify({ usage: { in: 7, out: 2 } }), { status: 200, headers: { 'content-type': 'application/json', ...LITELLM_PLAIN, ...headers } }), price: () => 0.00375 });
+    assert.equal((await send(plain.p.url, { path: '/v1/test?beta=true' })).status, 200);
+    assert.equal(plain.hooks.after[0].servedHost, served, `unstreamed: ${served}`);
+  }
 });

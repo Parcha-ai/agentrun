@@ -200,6 +200,9 @@ export function operationsOf(doc) {
         // It works only from the owner's browser (the document marks it x-agentrun-browser-only, with why): an MCP
         // sign-in's start, whose callback needs the cookie its answer sets there. No command and no client method.
         browserOnly: typeof op['x-agentrun-browser-only'] === 'string',
+        // It shipped taking (path parameters, options) before it had any query or header parameter (the document marks it
+        // x-agentrun-options-second, with why): the TypeScript client keeps that call, options second, beside the new one.
+        optionsSecond: typeof op['x-agentrun-options-second'] === 'string',
         body: body === undefined ? null : {
           required: body.required === true, types: Object.keys(body.content ?? {}),
           properties: bodyProperties(doc, schema),

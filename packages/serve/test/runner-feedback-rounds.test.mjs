@@ -16,6 +16,9 @@ import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 
+/** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
+const CALLER = "token:default";
+
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -82,8 +85,9 @@ const until = async (done, what, ms = 60_000) => {
  *  itself first on the questions in `calls`, or its `read` tool first on the questions in `reads` (a job by hand that
  *  costs more than a served one). A claim of a run in `refuse` is refused as its MCP step refuses one (nothing sent, the
  *  run ends failed). `learned`: false for an agent that learned nothing yet (no workflow, no promotion record);
+ *  `promoted`: false for one whose `answer` the test promotes itself (`promote`), after corrections it merges first;
  *  `learning`: its definition's learning (its compile_after). */
-async function world(t, { wrong = new Set(), calls = new Set(), reads = new Set(), outputSchema, refuse = new Set(), learned = true, learning = true } = {}) {
+async function world(t, { wrong = new Set(), calls = new Set(), reads = new Set(), outputSchema, refuse = new Set(), learned = true, promoted = true, learning = true } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-feedback-rounds-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -109,7 +113,8 @@ async function world(t, { wrong = new Set(), calls = new Set(), reads = new Set(
   const seed = await landWorkflows(dir, "agent-1", learned ? FLOWS : []);
   // `answer` passed its check when it landed (runner/promotion.ts): the stream reads its grades, never a check of its own.
   const digest = workflowDigest({ workflow: JSON.stringify(answerFlow) });
-  if (learned) await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", reason: "checked before the stream", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5 } }, () => true);
+  const promote = () => recordPromotion(server.learning, "agent-1", { workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", reason: "checked before the stream", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5 } }, () => true);
+  if (learned && promoted) await promote();
   const price =(_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6;
   const route = { model: MODEL, provider: { api: "anthropic-messages", origin: gw.url, credential: () => `not-a-secret-${"pi"}` }, cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, outputCeiling: 8_192, price, fetch: globalThis.fetch };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }), log: () => {} };
@@ -127,7 +132,7 @@ async function world(t, { wrong = new Set(), calls = new Set(), reads = new Set(
   // `offered`: the launch names the learned workflows its learned_workflow tool offers, as the server's does
   // (chooseWorkflows): a run whose agent calls the tool itself is classified by its timeline only then.
   const start = async (id, n, { byHand = false, offered = false } = {}) => {
-    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: `Question ${n}: what is six times seven?`, question: `Question ${n}: what is six times seven?` }, title: `q${n}`, place: { mode: "runner" }, model: { provider: "anthropic", modelId: MODEL }, learning: { ...startAt(seed), ...(offered ? { workflows: ["answer"] } : {}) }, ...(byHand ? { workflow_first: false } : {}) } });
+    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: `Question ${n}: what is six times seven?`, question: `Question ${n}: what is six times seven?` }, title: `q${n}`, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, learning: { ...startAt(seed), ...(offered ? { workflows: ["answer"] } : {}) }, ...(byHand ? { workflow_first: false } : {}) } });
     return ended(id);
   };
   /** The grade route's work (server.ts gradeRun, keepGrade): the grade with the path its record says, kept with the
@@ -139,14 +144,16 @@ async function world(t, { wrong = new Set(), calls = new Set(), reads = new Set(
     const kept = await keepGrade(store, "agent-1", graded, label);
     return { round: kept.feedback, kept, row: kept.feedback ? await ended(row.id, 0, row.epoch) : await server.runs.get(row.id) };
   };
-  return { server, gw, start, ended, grade };
+  return { server, gw, start, ended, grade, promote };
 }
 
 test("a 20-run labelled stream: served runs, right or wrong, cost $0 learning and stay workflow; the wrong one's grade is kept and asks nothing; every correction round's turn is counted", { timeout: 300_000 }, async (t) => {
   const WRONG = 9;
   // The runs by hand read a file before they answer: their job costs more than a served run's, so the workflow stays
   // under the money rule's line (workflow-first.ts costLineOf) for the whole stream.
-  const { server, gw, start, grade } = await world(t, { wrong: new Set([WRONG]), reads: new Set([1, 2, 3]) });
+  // `answer` is promoted once the runs by hand merged their labels' corrections: a correction merged after its promotion
+  // holds it (runner/promotion.ts holdCorrected), and this stream reads served runs' grades.
+  const { server, gw, start, grade, promote } = await world(t, { wrong: new Set([WRONG]), reads: new Set([1, 2, 3]), promoted: false });
   const agentRequests = () => gw.requests.filter((request) => !isNode(request));
   const rows = new Map();
   for (let n = 1; n <= 20; n++) {
@@ -157,6 +164,7 @@ test("a 20-run labelled stream: served runs, right or wrong, cost $0 learning an
     const result = n === WRONG ? (await viewOverStore(server, id, VIEW_DEPS)).result : undefined;
     const { round, row } = await grade(first, n !== WRONG, LABEL(n));
     rows.set(id, { n, first, row, round, result, asked: agentRequests().slice(before) });
+    if (n === 3) await promote();
     if (n <= 3) {
       assert.equal(first.metrics?.path, "agent", `run ${n} by hand: ${JSON.stringify(first.metrics)}`);
       assert.equal(round, "correction", "a labelled run the agent finished opens a correction round on the label");

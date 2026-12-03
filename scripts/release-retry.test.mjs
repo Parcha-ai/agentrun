@@ -129,7 +129,7 @@ const stuck = (minutes = 20) => job('pypi', 'queued', null, { created_at: ago(mi
 const npmJob = (status, conclusion = null, startedMinutesAgo = 19) => job('publish', status, conclusion, { created_at: ago(20), started_at: ago(startedMinutesAgo) });
 const published = (startedMinutesAgo = 19) => npmJob('completed', 'success', startedMinutesAgo);
 const IMAGE_ARM = 'image (linux/arm64, arm64, ubuntu-24.04-arm)';
-const rest = () => ['gate', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
+const rest = () => ['gate', 'verify', 'fresh-install', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
   .map(name => job(name, 'completed', 'success'));
 const writesNpm = () => Object.entries(release.jobs).filter(([, j]) => (j.steps ?? []).some(step => /\bnpm (publish|dist-tag|deprecate|unpublish)\b/.test(step.run ?? ''))).map(([name]) => name);
 
@@ -265,17 +265,18 @@ test('a cancelled release is re-run only when the watchdog cancelled it; a faile
 
 test('a failed PyPI upload is tried once more, a minute later, with the same inputs, after the on-PyPI skip', () => {
   const steps = release.jobs.pypi.steps;
-  const probe = steps.findIndex(step => /python-release\.mjs --on-pypi/.test(step.run ?? ''));
+  const probe = steps.findLastIndex(step => /python-release\.mjs .*--on-pypi/.test(step.run ?? ''));
   const uploads = steps.map((step, at) => [step, at]).filter(([step]) => /^pypa\/gh-action-pypi-publish@[0-9a-f]{40}$/.test(step.uses ?? ''));
   assert.equal(uploads.length, 2, 'two upload steps, both pinned by commit');
   const [[first, at1], [second, at2]] = uploads;
   assert.ok(probe < at1 && at1 < at2, 'the probe first, then the upload, then its retry');
   assert.equal(first.id, 'upload');
   assert.equal(first['continue-on-error'], true, 'a failed first upload does not fail the job by itself');
-  assert.equal(first.if, "steps.pypi.outputs.publish == 'true'");
+  assert.equal(first.if, "steps.stage.outputs.publish == 'true'");
   assert.equal(second['continue-on-error'], undefined, 'the retry\'s failure fails the job');
-  assert.equal(second.if, "steps.pypi.outputs.publish == 'true' && steps.upload.outcome == 'failure'");
-  assert.deepEqual(second.with, first.with, 'the same archives');
+  assert.equal(second.if, "steps.stage.outputs.publish == 'true' && steps.upload.outcome == 'failure'");
+  assert.deepEqual(second.with, { ...first.with, 'skip-existing': true }, 'the same archives; a file the first try uploaded before one was refused is not a failure');
+  assert.equal(first.with['skip-existing'], undefined, 'the first try uploads every archive or fails');
   const between = steps.slice(at1 + 1, at2);
   assert.equal(between.length, 1, 'one step between the two uploads');
   assert.equal(between[0].if, second.if, 'it runs only when the retry runs');
@@ -289,9 +290,9 @@ test('the second PyPI upload starts from a directory with no attestation from th
   const between = steps[at + 1];
   const dir = mkdtempSync(join(tmpdir(), 'pypi-retry-'));
   try {
-    const dist = join(dir, 'python-dist');
+    const dist = join(dir, 'pypi-upload');
     mkdirSync(dist);
-    const archives = ['parcha_agentrun-0.4.0-py3-none-any.whl', 'parcha_agentrun-0.4.0.tar.gz'];
+    const archives = ['parcha_agentrun-0.4.0-py3-none-any.whl', 'parcha_agentrun-0.4.0.tar.gz', 'parcha_agentrun_connector-0.1.11-py3-none-any.whl', 'parcha_agentrun_connector-0.1.11.tar.gz'];
     for (const archive of archives) {
       writeFileSync(join(dist, archive), 'archive');
       writeFileSync(join(dist, `${archive}.publish.attestation`), '{}');

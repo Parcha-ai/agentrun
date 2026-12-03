@@ -7,8 +7,8 @@ import type { BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
 import { inputBound, pricingOf } from "./price.js";
 import { capRule, isFigure } from "./rule.js";
-import { raiseFigure, SPEND_CAP_REACHED, unmeasured } from "./words.js";
-import type { CapModel, ModelCapRequest } from "./types.js";
+import { raiseFigure, roomLeftUsd, SPEND_CAP_REACHED, unmeasured } from "./words.js";
+import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 
 /** The cap's refusal as the runner takes it: its words, its code, and what the run's end is decided from (parkOf): for
  *  good, or for room with its figures. */
@@ -30,6 +30,41 @@ export interface BeforeRequestOptions {
   /** What the host keeps back beside model request `request` (priced as `asked`) for the steps it may still ask for while
    *  it streams (the rule's JudgeState.keepUsd): serve's wrap-up reserve for the session's own requests. Undefined: none. */
   keepBackUsd?(request: Parameters<BeforeRequest>[0], asked: ModelCapRequest): number | undefined;
+  /** The run's allowances now (a raise's, else its launch's), read before every request: what only one provider's charges
+   *  draw, each first, then the pool (the cap less all of them). None or empty: the cap alone, as ever (roomOf). */
+  allowances?(): readonly Allowance[] | undefined;
+  /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
+   *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
+   *  allowance. It is booked as ever, under its provider. Undefined: none. */
+  absorbs?(provider: string): boolean;
+}
+
+/** One provider's allowance on a run: the dollars only the charges that provider names draw. */
+export type Allowance = { readonly provider: string; readonly usd: number };
+
+/** What a step charged by `provider` (undefined: one that names none) may draw on a run with `allowances`, under `capUsd`:
+ *  its provider's allowance less what that provider spent and holds, then the pool (the cap less every allowance) less
+ *  what drew it: every provider's spend and holds past its own allowance, and every charge naming no provider with an
+ *  allowance (a provider with none, a charge naming none, what the run spent beside its sessions). `spentBy` is the run's
+ *  spend by provider (BeforeRequest's spentByUsd: none, all of it names none), `inFlight` its steps in flight, each at
+ *  `figureOf` and named by its chargedBy; `spentUsd` and `heldUsd` the run's totals, which they are parts of. */
+export function allowanceRoomOf(allowances: readonly Allowance[], capUsd: number, provider: string | undefined, spentUsd: number, heldUsd: number, spentBy: Readonly<Record<string, number>> | undefined, inFlight: readonly { chargedBy?: string; figure: number }[]): AllowanceRoom {
+  const own = new Map<string, number>();
+  for (const one of allowances) own.set(one.provider, (own.get(one.provider) ?? 0) + one.usd);
+  // What each provider with an allowance drew: its spend and its steps in flight. Everything else drew the pool.
+  const drawn = new Map<string, number>();
+  for (const [name, usd] of Object.entries(spentBy ?? {})) if (own.has(name)) drawn.set(name, (drawn.get(name) ?? 0) + usd);
+  for (const flight of inFlight) if (flight.chargedBy !== undefined && own.has(flight.chargedBy)) drawn.set(flight.chargedBy, (drawn.get(flight.chargedBy) ?? 0) + flight.figure);
+  let allowed = 0;
+  let pooled = spentUsd + heldUsd;
+  for (const [name, usd] of own) {
+    allowed += usd;
+    const took = drawn.get(name) ?? 0;
+    // What it drew within its allowance is not the pool's; past it, it spilled into the pool.
+    pooled -= Math.min(took, usd);
+  }
+  const mine = provider === undefined ? undefined : own.get(provider);
+  return { provider: provider ?? null, allowanceLeftUsd: mine === undefined ? null : Math.max(0, mine - (drawn.get(provider!) ?? 0)), poolLeftUsd: capUsd - allowed - pooled };
 }
 
 /** A model the host has no price for: refused under a cap, by the rule. */
@@ -66,27 +101,42 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // any paid step, so every refusable step after it sees it. Only a figure is money: one that is not goes to the rule.
     if (request.paid?.owed && isFigure(request.feeUsd ?? 0)) return { holdUsd: request.feeUsd ?? 0 };
     const asked = capRequestOf(`turn-${request.turn}`, request, options);
+    const absorbed = (by: string | undefined): boolean => by !== undefined && options.absorbs?.(by) === true;
+    // A step the host absorbs is never asked of the rule: held at its fee when it has one, else at nothing.
+    const provider = request.paid ? request.paid.charged_by : asked.model.chargedBy;
+    if (absorbed(provider)) return isFigure(request.feeUsd ?? 0) ? { holdUsd: request.feeUsd ?? 0 } : undefined;
     // Each request in flight at what the host held for it, else its worst case at the limit it was admitted with; one with
     // neither (no hold, no price or no measure) cannot be kept within the cap: refused for good, as an unmeasured input.
     let inFlight = 0;
+    const flights: { chargedBy?: string; figure: number }[] = [];
     for (const flight of request.inFlight) {
+      if (absorbed(flight.chargedBy)) continue;
       const figure = isFigure(flight.holdUsd) ? flight.holdUsd : worstOf(options.modelOf(flight.model, flight.route), flight.inputTokensMax, flight.outputTokensMax);
       if (figure === undefined) return { refuse: unmeasured(capUsd), code: SPEND_CAP_REACHED };
       inFlight += figure;
+      flights.push({ ...(flight.chargedBy === undefined ? {} : { chargedBy: flight.chargedBy }), figure });
     }
     // The run's spend and holds: the runner's (its model requests) and the host's (its priced tools).
     // $0 only with no hook: a figure that is not one (null, undefined, NaN, Infinity, below 0), the runner's or a hook's,
     // makes the run's spend or holds unknown, refused by the rule, never free and never room. Each part is checked before
     // it is summed: a positive part would hide a negative one in the sum ($1 and -$0.50 read as a valid $0.50).
     const toolSpent = options.spentUsd ? options.spentUsd() : 0;
-    const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd + toolSpent : null;
+    // What the providers the host absorbs spent is not the run's to cap.
+    const absorbedUsd = Object.entries(request.spentByUsd ?? {}).reduce((sum, [by, usd]) => (absorbed(by) ? sum + usd : sum), 0);
+    const ownSpentBy = request.spentByUsd && Object.fromEntries(Object.entries(request.spentByUsd).filter(([by]) => !absorbed(by)));
+    const spentUsd = isFigure(request.spentUsd) && isFigure(toolSpent) ? request.spentUsd - absorbedUsd + toolSpent : null;
     const toolHeld = options.heldUsd ? options.heldUsd() : 0;
     const heldUsd = isFigure(toolHeld) ? inFlight + toolHeld : null;
+    // On a run with allowances, what the step may draw: its provider's allowance (the one its charge names: a paid call's
+    // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
+    const allowances = options.allowances?.();
+    const room: AllowanceRoom | undefined = allowances?.length && spentUsd !== null && heldUsd !== null ? allowanceRoomOf(allowances, capUsd, provider, spentUsd, heldUsd, ownSpentBy, flights) : undefined;
+    const within = room ? { room } : {};
     // A paid tool call (a web search's request, a monid call): held at its price, by the rule's tool judgement (main's
     // paidCall), its words naming it, beside the run's spend and holds.
     if (request.paid) {
       try {
-        const judged = capRule.judge({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: request.feeUsd ?? 0, basis: request.paid.basis, ...(request.paid.least ? { least: request.paid.least } : {}) }, { capUsd, spentUsd, heldUsd });
+        const judged = capRule.judge({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: request.feeUsd ?? 0, basis: request.paid.basis, ...(request.paid.least ? { least: request.paid.least } : {}) }, { capUsd, spentUsd, heldUsd, ...within });
         return { holdUsd: judged.heldUsd };
       } catch (error) {
         if (error instanceof CapRefused) return refusalOf(error);
@@ -97,10 +147,12 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
       try {
         const sized: ModelCapRequest = { ...asked, inputTokens: input };
         const keepUsd = options.keepBackUsd?.(request, sized);
-        const judged = capRule.judge(sized, { capUsd, spentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }) });
+        const judged = capRule.judge(sized, { capUsd, spentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }), ...within });
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
-        // sends it whole (beside what the run had spent and held as it was admitted).
-        const capCut = judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && spentUsd !== null && heldUsd !== null ? { capUsd, raiseToUsd: raiseFigure(capUsd, spentUsd + heldUsd + judged.uncutUsd) } : undefined;
+        // sends it whole (beside what the run had spent and held as it was admitted; on a run with allowances, beside all
+        // of the cap but what its allowance and the pool left it).
+        const taken = room ? capUsd - roomLeftUsd(room) : spentUsd !== null && heldUsd !== null ? spentUsd + heldUsd : undefined;
+        const capCut = judged.outputTokensMax !== undefined && judged.uncutUsd !== undefined && taken !== undefined ? { capUsd, raiseToUsd: raiseFigure(capUsd, taken + judged.uncutUsd) } : undefined;
         return { holdUsd: judged.heldUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: judged.stoppedUsd, ...(capCut ? { capCut } : {}) };
       } catch (error) {
         // Its words, and what the run's end is decided from (parkOf): for good, or for room with its figures.

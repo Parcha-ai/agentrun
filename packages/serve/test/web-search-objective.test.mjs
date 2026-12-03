@@ -15,6 +15,7 @@ import { webSearchTool } from "../dist/web-search.js";
 import { inputPreview, labelOf } from "../dist/timeline/index.js";
 import { CANARY } from "./fixtures/faux-parallel.mjs";
 import { FAUX, toolLedger } from "./support.mjs";
+import { TOOL_VALUE } from "../dist/result.js";
 
 const BODIES = new URL("./fixtures/faux-parallel-bodies.mjs", import.meta.url).pathname;
 const FAUX_WEB = new URL("./fixtures/faux-web.mjs", import.meta.url).pathname;
@@ -31,7 +32,7 @@ const searches = () => {
 async function asked(env, args) {
   const { tools: [tool] } = await TOOLS.web_search.bind({ env, install() {} });
   const result = await bookedIn({ call: "call-1", paid: await toolLedger() }, () => tool.execute(args, { callId: "call-1" }, {}));
-  return result.details;
+  return result.details[TOOL_VALUE];
 }
 
 test("web_search's schema asks an objective and 1 to 5 short keyword queries; query is optional and deprecated; the description teaches both", () => {
@@ -85,7 +86,7 @@ test("one run's Web tells Parallel one random session_id, 32 hex characters, on 
   await asked(other, { objective: OBJECTIVE });
   const sent = (globalThis.fauxParallelBodies ?? []).map(({ path, body }) => [path, body.session_id]);
   globalThis.fauxParallelBodies = [];
-  assert.equal(page.details.via, "parallel", "the run's fetch is Parallel's read");
+  assert.equal(page.details[TOOL_VALUE].via, "parallel", "the run's fetch is Parallel's read");
   assert.deepEqual(sent.map(([path]) => path), ["/v1/search", "/v1/extract", "/v1/search"], "the run's search and extract, then the other run's search");
   const [search, extract, another] = sent.map(([, session]) => session);
   assert.match(String(search), /^[0-9a-f]{32}$/, "a run's session_id is 32 hex characters");

@@ -794,6 +794,26 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "capabilities",
+      "get-live"
+    ],
+    "operationId": "getLive",
+    "method": "GET",
+    "path": "/live",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Whether this server's process is up and its event loop turns"
+  },
+  {
+    "command": [
       "cli-learning",
       "complete"
     ],
@@ -3094,6 +3114,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      },
+      {
+        "name": "AgentRun-Replay-Only",
+        "type": "string",
+        "enum": [
+          "true"
+        ],
+        "required": false,
+        "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
       }
     ],
     "bodyFlags": [
@@ -3164,6 +3193,12 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+      },
+      {
+        "name": "run_id",
+        "type": "string",
+        "required": false,
+        "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
       }
     ],
     "hasBody": true,
@@ -3174,8 +3209,8 @@ export const COMMANDS = [
     "secretBody": false,
     "example": {
       "external": {
-        "source": "grep",
-        "kind": "expert",
+        "source": "acme",
+        "kind": "agent",
         "id": "due-diligence",
         "version": 3
       },
@@ -3674,8 +3709,8 @@ export const COMMANDS = [
       {
         "name": "max_cost_usd",
         "type": "number",
-        "required": true,
-        "description": "The new cap, above the run's current cap."
+        "required": false,
+        "description": "The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`)."
       }
     ],
     "hasBody": true,
@@ -3776,6 +3811,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      },
+      {
+        "name": "AgentRun-Replay-Only",
+        "type": "string",
+        "enum": [
+          "true"
+        ],
+        "required": false,
+        "description": "`true`: read the answer this route's `Idempotency-Key` holds, and start nothing. The body is not read (send `{}`) and nothing is checked, saved, held or started: no agent, revision, run, computer or folder. The answer is the one a retry under the key with the first body would get, as the key holds it now: its kept answer, or the run the store started under the key as it reads now, `202` with `Idempotent-Replayed: true` and `input` null; with no run in the store under the key, `409 idempotency_in_progress` (retryable) while a create under the key is at work on any server on the store, from before its body is read until it answers, else `404 not_found`. The body is the run's read (`GET /runs/{run_id}`): it holds none of the launch secrets the create was handed (`mcp_auth`, `model_key`, `keys`). The key is the route's and the workspace's (`AgentRun-Workspace`), as the create's: a key sent to the other create route, or in another workspace, holds nothing here. A create that reaches the server after the read is not seen by it. `Idempotency-Key` is required with it (400 without), and any value but `true` is 400. A server without `capabilities.features.replay_only` ignores the header and creates."
       }
     ],
     "bodyFlags": [
@@ -3840,6 +3884,12 @@ export const COMMANDS = [
         "type": "integer",
         "required": false,
         "description": "With `hold: true`: how long the held computer waits with no call from its owner, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422."
+      },
+      {
+        "name": "run_id",
+        "type": "string",
+        "required": false,
+        "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
       }
     ],
     "hasBody": true,
@@ -4544,7 +4594,14 @@ export const COMMANDS = [
       "template"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "sha",
+        "type": "string",
+        "required": false,
+        "description": "The sha256 of the package to remove (its import's `template.sha`): any other under the id is 412 and kept."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,

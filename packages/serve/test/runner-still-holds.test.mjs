@@ -94,3 +94,22 @@ test("a claim lost after the shutdown's abort: the signal keeps the shutdown's r
   assert.equal(loop.deps.signal.reason?.message, "the runner is closing", "an abort is once: the reason is still the shutdown's");
   assert.equal(await loop.deps.stillHolds(), false, "lost");
 });
+
+// LoopDeps.claimLost: whether the claim was lost while the runner goes on, so its next poll may claim the run again. The
+// run's spec then leaves its computer for that claim (computer-left.ts), never at a shutdown, whose runner claims no more.
+test("claimLost says no while the runner holds the claim, yes once it is lost with the runner going on", async (t) => {
+  const { server, clock, events, loop } = await holding(t);
+  assert.equal(loop.deps.claimLost?.(), false, "held");
+  await takenOver(server, clock);
+  await until(() => events.some((event) => event.type === "claim-lost" && event.why === "fenced"), "the claim is lost on the Fenced renew", WAIT_MS);
+  assert.equal(loop.deps.claimLost?.(), true, "lost, the runner going on");
+});
+
+test("claimLost says no for a claim lost during the runner's shutdown", async (t) => {
+  const { server, clock, events, loop, close } = await holding(t);
+  void close();
+  await until(() => loop.deps.signal.aborted, "the shutdown aborts the loop's signal", WAIT_MS);
+  await takenOver(server, clock);
+  await until(() => events.some((event) => event.type === "claim-lost" && event.why === "fenced"), "the claim is lost on a Fenced renew during the stop", WAIT_MS);
+  assert.equal(loop.deps.claimLost?.(), false, "the runner claims no more: nothing is left for it");
+});

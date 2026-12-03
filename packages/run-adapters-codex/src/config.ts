@@ -19,7 +19,10 @@ export type TomlValue = string | number | boolean | TomlValue[] | { [key: string
  * call chatgpt.com or start a daemon.
  */
 export const BUILTINS_OFF: Record<string, boolean> = {
+  // The shell's gate: with it off no shell tool is offered, unified exec's included.
   shell_tool: false,
+  // Not a gate in the pinned Codex, which turns unified exec back on whatever config.toml says (codex-rs
+  // managed_features.rs, normalize_candidate); kept off here in case a later release honours it.
   unified_exec: false,
   view_image: false,
   image_generation: false,

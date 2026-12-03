@@ -164,7 +164,7 @@ test("a run whose booked spend passes its cap shows by how much on its timeline,
   assert.deepEqual(over.map((row) => [row.kind, row.summary]), [["phase", "Spent $0.50, $0.20 over the run's cap of $0.30"]]);
   assert.equal(usageOf(rows).usd, 0.5, "the usage row it reads: the refused request cost nothing");
   const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
-  assert.deepEqual([view.error.code, view.error.message], ["spend_cap_reached", "The run cost $0.50, $0.20 over its cap of $0.30."]);
+  assert.deepEqual([view.error.code, view.error.message, view.error.limit], ["spend_cap_reached", "The run cost $0.50, $0.20 over its cap of $0.30.", "usd"]);
 });
 
 test("a request admitted and cut by a crash is booked once, unknown: on resume the cost is unknown and every admitted request counts once", { timeout: 90_000 }, async (t) => {
@@ -367,11 +367,11 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
   });
 }
 
-test("capabilities say which harnesses run each tool: the file tools, bash and the background tools (in a box), ask_person, the web tools, the email tools, calendar_events, the browser and the three host tools over a run's own tools on every harness, the rest on pi", async (t) => {
+test("capabilities say which harnesses run each tool: the file tools, bash and the background tools (in a box), ask_person, the web tools, the email tools, calendar_events, the browser, fal and the three host tools over a run's own tools on every harness, the rest on pi", async (t) => {
   const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
   const tools = Object.fromEntries((await api("GET", "/capabilities")).body.tools.map((tool) => [tool.name, tool.harnesses]));
   const every = ["pi", "claude-agent", "codex", "opencode"];
-  const hosted = ["read", "write", "edit", "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list", "ask_person", "web_fetch", "web_search", "web_save", "email_search", "email_read", "email_draft", "email_send", "email_file", "calendar_events", "browser", "tools_search", "tools_call", "codemode"];
+  const hosted = ["read", "write", "edit", "bash", "bash_background", "bash_output", "bash_input", "bash_signal", "bash_list", "ask_person", "web_fetch", "web_search", "web_save", "fal", "email_search", "email_read", "email_draft", "email_send", "email_file", "calendar_events", "browser", "tools_search", "tools_call", "codemode"];
   for (const name of hosted) assert.deepEqual(tools[name], every, name);
   for (const [name, harnesses] of Object.entries(tools)) if (!hosted.includes(name)) assert.deepEqual(harnesses, ["pi"], name);
 });

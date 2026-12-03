@@ -1,0 +1,75 @@
+{
+  "v": 2,
+  "name": "answer-judge",
+  "schemas": {
+    "Input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task", "answers"],
+      "properties": {
+        "task": { "type": "string", "minLength": 1 },
+        "answers": {
+          "type": "array", "minItems": 2, "maxItems": 8,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "answer"],
+            "properties": { "id": { "type": "string", "minLength": 1 }, "answer": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "Rubric": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "correct": {
+          "type": "integer", "minimum": 0, "maximum": 2,
+          "description": "How correct is this answer to the task?",
+          "criteria": [
+            "Wrong, or it does not answer the task",
+            "Partly right: it answers the task with an error or a gap that matters",
+            "Right: it answers the task with no error that matters"
+          ]
+        },
+        "grounded": {
+          "type": "integer", "minimum": 0, "maximum": 2,
+          "description": "How well does this answer tie its key claims to a source it names?",
+          "criteria": [
+            "It names no source, or says a key claim came from memory",
+            "It names a source, but a key claim is not tied to it",
+            "Every key claim is tied to a source it names"
+          ]
+        },
+        "complete": {
+          "type": "integer", "minimum": 0, "maximum": 2,
+          "description": "How much of what the task asks for does this answer cover?",
+          "criteria": [
+            "It misses most of what the task asks for",
+            "It covers the main ask but misses a part of it",
+            "It covers everything the task asks for"
+          ]
+        }
+      }
+    },
+    "Verdict": {
+      "type": "object",
+      "required": ["scores", "winner"],
+      "properties": { "scores": { "type": "object" }, "winner": { "type": "object" } }
+    }
+  },
+  "input": { "schemaId": "Input" },
+  "output": { "schemaId": "Verdict" },
+  "root": {
+    "node": "chain",
+    "steps": [
+      {
+        "node": "sift", "label": "score", "itemsPath": "answers", "describe": "Answer {item.id}",
+        "state": { "task": "{task}" }, "out": "Rubric", "as": "scores"
+      },
+      {
+        "node": "pick", "label": "winner", "itemsPath": "answers", "describe": "Answer {item.id}: {item.answer}",
+        "instructions": "Which answer does the task best? Weigh correctness first, then whether its claims are tied to a source it names, then completeness.",
+        "state": { "task": "{task}" }, "as": "winner"
+      }
+    ]
+  }
+}

@@ -13,9 +13,11 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { folderFiles, memoryFiles, readPackage } from "../dist/templates.js";
 import { schemaProblems } from "./schema-support.mjs";
+import { KEY as FAUX_MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const enc = encodeURIComponent;
+const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
 
 /** A check of an answer against the served document's schema for it. */
 async function documented(api) {
@@ -92,6 +94,25 @@ test("an upload is checked and stored as an import is, under upload:<name> with 
   const restarted = await serve(t, { data: server.data, runner: false });
   assert.deepEqual((await restarted.api("GET", "/templates")).body.templates.filter((one) => !one.bundled).map((one) => [one.id, one.version, one.sha]), [["upload:pr-alert", "0.2.0", sha256Of(second)]]);
   assert.equal((await restarted.api("DELETE", `/templates/${enc("upload:pr-alert")}`)).status, 204);
+});
+
+test("DELETE /templates/{id}?sha= removes the package of that sha256 alone: another stored under the id is 412, named, and stays listed", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { runner: false });
+  const first = pkg();
+  const second = pkg(agentMd({ version: "0.2.0", extra: DAILY }));
+  assert.equal((await api("POST", "/templates/import", { files: filesOf(first) })).status, 201);
+  assert.equal((await api("POST", "/templates/import", { files: filesOf(second) })).status, 201, "a later upload of the name replaces the first");
+  const listed = async () => (await api("GET", "/templates")).body.templates.filter((one) => !one.bundled).map((one) => [one.id, one.sha]);
+
+  const stale = await api("DELETE", `/templates/${enc("upload:pr-alert")}?sha=${sha256Of(first)}`);
+  assert.equal(stale.status, 412, JSON.stringify(stale.body));
+  assert.equal(stale.body.error.code, "precondition_failed");
+  assert.match(stale.body.error.message, new RegExp(`not the package of sha ${sha256Of(first)} \\(another was stored since, sha ${sha256Of(second)}\\): nothing was removed`));
+  assert.deepEqual(await listed(), [["upload:pr-alert", sha256Of(second)]], "the later upload stays");
+
+  assert.equal((await api("DELETE", `/templates/${enc("upload:pr-alert")}?sha=${sha256Of(second)}`)).status, 204);
+  assert.deepEqual(await listed(), [], "its own sha removes it");
+  assert.equal((await api("DELETE", `/templates/${enc("upload:pr-alert")}?sha=${sha256Of(second)}`)).status, 404, "gone, it is 404 as before");
 });
 
 test("a package holds no hidden file: one inside skills/, rules/ or evals/ (an upload sent before the CLI left it out, a GitHub import, a folder) is never part of the agent", async () => {
@@ -178,7 +199,7 @@ test("an apply's dry run answers its plan and writes nothing: create or revise, 
   const before = await counts();
   const plan = await api("POST", keyed, { dry_run: true, parameters: {} });
   assert.equal(plan.status, 200, JSON.stringify(plan.body));
-  assert.deepEqual(plan.body, { plan: { action: "create", agent_id: null, current_revision_id: null, twins: [], missing_secrets: ["PARALLEL_API_KEY"], unmatched_mcp: [], triggers: [{ name: "daily", kind: "schedule", action: "create" }], computer: null } });
+  assert.deepEqual(plan.body, { plan: { action: "create", agent_id: null, current_revision_id: null, twins: [], missing_secrets: ["PARALLEL_API_KEY"], unmatched_mcp: [], mcp_tools: [], triggers: [{ name: "daily", kind: "schedule", action: "create" }], computer: null, warnings: [] } });
   assert.deepEqual(await counts(), before, "a plan writes nothing");
   const refused = await api("POST", keyed, { parameters: {} });
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
@@ -191,6 +212,9 @@ test("an apply's dry run answers its plan and writes nothing: create or revise, 
   assert.equal(needs.status, 200, JSON.stringify(needs.body));
   assert.deepEqual(needs.body.plan.unmatched_mcp, [{ source: "composio", toolkit: "slack", required: false }, { source: "composio", toolkit: "gmail", required: true }]);
   assert.deepEqual(needs.body.plan.missing_secrets, []);
+  // Their tools are listed all the same, none granted: a need with no server here grants nothing, and is unmatched_mcp's to say.
+  assert.deepEqual(needs.body.plan.mcp_tools, [{ tool: "mcp:slack/SLACK_SEND_MESSAGE", toolkit: "slack", required: false, granted: false }, { tool: "mcp:gmail/GMAIL_SEND_EMAIL", toolkit: "gmail", required: true, granted: false }]);
+  assert.deepEqual(needs.body.plan.warnings, []);
 
   // A revise: the agent's current revision, the trigger the package keeps (update), one it adds, one it drops.
   const path = await upload(pkg());
@@ -201,7 +225,7 @@ test("an apply's dry run answers its plan and writes nothing: create or revise, 
   await upload(pkg(agentMd({ version: "0.2.0", extra: [...DAILY, ...HOURLY] })));
   const grown = await api("POST", path, { dry_run: true, agent_id: agentId, parameters: {} });
   assert.equal(grown.status, 200, JSON.stringify(grown.body));
-  assert.deepEqual(grown.body.plan, { action: "revise", agent_id: agentId, current_revision_id: current, twins: [], missing_secrets: [], unmatched_mcp: [], triggers: [{ name: "daily", kind: "schedule", action: "update" }, { name: "hourly", kind: "schedule", action: "create" }], computer: null });
+  assert.deepEqual(grown.body.plan, { action: "revise", agent_id: agentId, current_revision_id: current, twins: [], missing_secrets: [], unmatched_mcp: [], mcp_tools: [], triggers: [{ name: "daily", kind: "schedule", action: "update" }, { name: "hourly", kind: "schedule", action: "create" }], computer: null, warnings: [] });
   const check = await documented(api);
   for (const answer of [plan, needs, grown]) check("/templates/{template}/apply", "post", "200", answer.body);
   await upload(pkg(agentMd({ version: "0.3.0", extra: ["triggers:", ...HOURLY] })));
@@ -286,8 +310,9 @@ test("a plan lists the monid key as missing where a monid grant is pinned when t
   assert.match(JSON.stringify(applied.body), /no monid key here/);
   assert.equal((await api("GET", "/agents")).body.agents.length, 0, "nothing made");
 
-  withEnv(t, { MONID_API_KEY: "fake-test-key" });
-  const keyed = await serve(t, { runner: false });
+  // With the key here the plan pins the grant as the apply's save does (saveRefusals), through faux Monid's listing.
+  withEnv(t, { MONID_API_KEY: FAUX_MONID_KEY });
+  const keyed = await serve(t, { runner: false, fauxMonid: FAUX_MONID });
   assert.deepEqual((await planOf(keyed.api)).plan.missing_secrets, []);
 });
 

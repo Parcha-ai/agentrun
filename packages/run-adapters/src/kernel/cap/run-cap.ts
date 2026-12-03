@@ -13,7 +13,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { beforeRequestOf, capRequestOf, type PricedRequest } from "./port.js";
+import { type Allowance, beforeRequestOf, capRequestOf, type PricedRequest } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -54,6 +54,18 @@ export interface RunCapOptions {
   waitStallMs?: number;
   /** The run's stop: a step waiting for room (a paid call's or a decision's as a model request's) leaves at it, unsent. */
   stopped?: AbortSignal;
+  /** The run's per-provider allowances now (a raise's, else its launch's), read before every check
+   *  (BeforeRequestOptions.allowances): a step draws its own provider's first, then the pool, and never another's. Each
+   *  model request is then booked with its model's provider (`charged_by` on its runner.request). None or empty: the
+   *  cap alone, every refusal and record as without this option. */
+  allowances?(): readonly Allowance[] | undefined;
+  /** On a run with allowances, the provider of the deployment a model response's gateway said served it, by that
+   *  deployment's host (RunBookingOptions.servedBy): the request is booked to it, though its admission held it against
+   *  the model's own provider, since which deployment serves a request is known only once it answered. */
+  servedBy?(host: string): string | undefined;
+  /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
+   *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
+  absorbs?(provider: string): boolean;
 }
 
 /** A run's decisions on its one cap: each admitted before it is sent and settled once it answered. */
@@ -64,8 +76,9 @@ export interface RunDecisions {
   settle(id: string, settled: Settled): Promise<number | null>;
   /** What the run's decisions cost, this claim's and every earlier claim's (null: unknown). */
   spentUsd(): number | null;
-  /** What its decisions under way hold. */
-  heldUsd(): number;
+  /** What its decisions under way hold. `flying`: the figure they count at together, given their holds (default: their
+   *  sum), as ModelBooking.heldUsd takes it. */
+  heldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
 }
 
 export interface RunCap {
@@ -96,15 +109,19 @@ export interface RunTools {
    *  booked (on the run's records, or on this claim) books nothing again, and the answer says `booked`. `under`: the key
    *  of the model session whose tool call it runs in (ModelRequest.paid.under): it is judged beside that session's
    *  requests in flight and never waits on them, since one of them may be the request that asked for it. `reported`: it is
-   *  settled at the provider's own figure for the call (ModelRequest.paid.reported). `least`: the least it may be sent at
+   *  settled at the provider's own figure for the call (ModelRequest.paid.reported). `onModelKey`: it was sent on the run's
+   *  own model key, whose gateway bills it (ModelRequest.paid.on_model_key). `least`: the least it may be sent at
    *  and why (ModelRequest.paid.least): a price the cap does not hold is held at what is left when that holds the least;
    *  the admission's `fitUsd` says what was held, and the caller sends no more than that buys. */
-  admit(request: { readonly id: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly pending?: true; readonly ref?: string; readonly under?: string; readonly reported?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
+  admit(request: { readonly id: string; readonly name: string; readonly holdUsd: number; readonly basis: string; readonly call?: string; readonly chargedBy?: string; readonly tool?: string; readonly tag?: string; readonly owed?: true; readonly hold?: true; readonly pending?: true; readonly ref?: string; readonly under?: string; readonly reported?: true; readonly onModelKey?: true; readonly least?: { readonly usd: number; readonly basis: string } }): Promise<Admission & { readonly booked?: true }>;
   /** Settles it at what it charged (null: at its hold; 0: nothing was billed). `givenBack`: its hold let go unused,
    *  nothing sent (at 0), its record marked so (ModelUsage.givenBack): never read as a $0 charge or an unpriced one. */
   settle(id: string, usd: number | null, options?: { readonly givenBack?: true }): Promise<number | null>;
   spentUsd(): number | null;
-  heldUsd(): number;
+  /** What its steps under way hold. `flying`: the figure the requests still in flight count at together, given their
+   *  holds (default: their sum), as ModelBooking.heldUsd takes it; a step that stays held (a hold-only or pending step)
+   *  counts at its hold whatever `flying` says. */
+  heldUsd(flying?: (holdsUsd: readonly number[]) => number): number;
 }
 
 /** The session a run's paid tool calls book under. */
@@ -133,7 +150,11 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.spentUsd ? { spentUsd: options.spentUsd } : {}),
     ...(options.heldUsd ? { heldUsd: options.heldUsd } : {}),
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
+    ...(options.allowances ? { allowances: options.allowances } : {}),
+    ...(options.absorbs ? { absorbs: options.absorbs } : {}),
   });
+  /** Whether the run's charges are told apart by provider: on a run with allowances, or with providers the host absorbs. */
+  const charges = () => options.absorbs !== undefined || (options.allowances?.()?.length ?? 0) > 0;
   // A request on a free model (freeRequest), under a cap or none. The dollar cap cannot stop such requests, so a model
   // request of the run's own sessions past the run's limit of them (`freeRequests`) is refused for good, before the
   // dollar rule; one within it goes to the rule, and its admission says it counts (`freeRequest`, written on its
@@ -143,6 +164,8 @@ export function runCap(options: RunCapOptions): RunCap {
   // (CapModel.plan) is admitted `plan`: $0 to the run however it ends, cut by a crash included. A request is never both:
   // freeModel refuses a plan model (its listing's price is no price), so `free` is false for every plan request, and the
   // plan mark is returned before the free one is looked at. One the rule refused stays refused.
+  // With only absorbed providers told apart (no allowances), a model request names its provider only when absorbed.
+  const chargerOf = (by: string | undefined) => (by === undefined || (options.allowances?.()?.length ?? 0) > 0 || options.absorbs?.(by) ? by : undefined);
   const limit = options.freeRequests;
   const own = options.maxRequests;
   const judge: BeforeRequest = async (request) => {
@@ -157,8 +180,12 @@ export function runCap(options: RunCapOptions): RunCap {
     const answer = await rule(request);
     if (answer && "refuse" in answer) return await roomOf(request, answer);
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
-    if (!free) return answer;
-    return { ...(answer ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };
+    // On a run with allowances, a model request is booked with who charges for it (its model's provider), so every later
+    // check counts it against that provider's allowance.
+    const by = !request.paid && charges() ? chargerOf(pricing.modelOf(request.model, request.route)?.chargedBy) : undefined;
+    const charged = by === undefined ? answer : { ...(answer ?? {}), chargedBy: by };
+    if (!free) return charged;
+    return { ...(charged ?? {}), ...(counted ? { freeRequest: true as const } : {}), ...(local ? { localRequest: true as const } : {}), free: true as const };
   };
   // A step (a model request, a decision, a paid tool call) refused for room while steps in flight hold some of it: judged
   // again by the same rule as if none of the steps that settle on their own were out (a hold-only step, one the booking
@@ -175,6 +202,9 @@ export function runCap(options: RunCapOptions): RunCap {
     const capUsd = options.capUsd();
     if (alone.forGood !== false || !alone.figures || capUsd === undefined) return alone;
     const figures = { ...alone.figures, heldUsd: refused.figures.heldUsd ?? 0 };
+    // Refused under the run's allowances: in their words, which say what its provider's allowance and the pool leave it
+    // once the steps still running settle.
+    if (figures.allowance) return { ...alone, figures };
     return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
   };
   const before = runBooking(options.sessions, options.judged ? async (request) => {
@@ -182,7 +212,7 @@ export function runCap(options: RunCapOptions): RunCap {
     // An observer sees each verdict the run goes by: a refusal that waits is asked again, its verdict told then.
     if (!(answer && "refuse" in answer && answer.waits)) options.judged!(request, answer);
     return answer;
-  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}) });
+  } : judge, { ...(options.parked ? { parked: options.parked } : {}), ...(options.waitStallMs === undefined ? {} : { stallMs: options.waitStallMs }), ...(options.stopped ? { stopped: options.stopped } : {}), ...(options.allowances || options.absorbs ? { charges } : {}), ...(options.allowances && options.servedBy ? { servedBy: options.servedBy } : {}) });
 
   const forget = (key: string) => void deciding.delete(key);
   return {
@@ -220,7 +250,7 @@ export async function paidCalls(writer: SessionWriter, before: BeforeRequest, op
   const refsOf = () => (refs ??= writer.read().then((records) => new Set(records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => (r.data as { ref?: unknown } | undefined)?.ref).filter((ref): ref is string => typeof ref === "string"))));
   const book = (request: Parameters<RunTools["admit"]>[0]) =>
     // A hold that is no figure (an unpriced browser provider's) goes to the rule as given, which refuses it for good.
-    steps.book(request.id, { model: `paid:${request.name}`, inputTokensMax: 0, ...(request.holdUsd !== 0 ? { feeUsd: request.holdUsd } : {}), paid: { name: request.name, basis: request.basis, ...(request.call === undefined ? {} : { call: request.call }), ...(request.chargedBy === undefined ? {} : { charged_by: request.chargedBy }), ...(request.tool === undefined ? {} : { tool: request.tool }), ...(request.tag === undefined ? {} : { tag: request.tag }), ...(request.owed ? { owed: true as const } : {}), ...(request.hold ? { hold: true as const } : {}), ...(request.pending ? { pending: true as const } : {}), ...(request.ref === undefined ? {} : { ref: request.ref }), ...(request.under === undefined ? {} : { under: request.under }), ...(request.reported ? { reported: true as const } : {}), ...(request.least ? { least: { usd: request.least.usd, basis: request.least.basis } } : {}) } });
+    steps.book(request.id, { model: `paid:${request.name}`, inputTokensMax: 0, ...(request.holdUsd !== 0 ? { feeUsd: request.holdUsd } : {}), paid: { name: request.name, basis: request.basis, ...(request.call === undefined ? {} : { call: request.call }), ...(request.chargedBy === undefined ? {} : { charged_by: request.chargedBy }), ...(request.tool === undefined ? {} : { tool: request.tool }), ...(request.tag === undefined ? {} : { tag: request.tag }), ...(request.owed ? { owed: true as const } : {}), ...(request.hold ? { hold: true as const } : {}), ...(request.pending ? { pending: true as const } : {}), ...(request.ref === undefined ? {} : { ref: request.ref }), ...(request.under === undefined ? {} : { under: request.under }), ...(request.reported ? { reported: true as const } : {}), ...(request.onModelKey ? { on_model_key: true as const } : {}), ...(request.least ? { least: { usd: request.least.usd, basis: request.least.basis } } : {}) } });
   return {
     admit: async (request) => {
       if (request.ref === undefined) return book(request);
@@ -270,7 +300,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
     // Each step admitted on this claim and not yet booked. One whose settle is asked counts in the booking's spend from
     // then on (afterRequest counts it before it writes), so it holds nothing (`settled`). It leaves only once its
     // runner.turn is written: one whose write failed stays, settled again on the same ticket (afterRequest books it once).
-    const open = new Map<string, { ticket: ModelTicket; key: string; heldUsd: number; settled?: true; settling?: Promise<number | null> }>();
+    const open = new Map<string, { ticket: ModelTicket; key: string; heldUsd: number; stays?: true; settled?: true; settling?: Promise<number | null> }>();
     return {
       /** Books step `id`, asked as `asked` (its model key a decision's priced model, or a paid call's name). */
       async book(id: string, asked: ModelRequest): Promise<Admission> {
@@ -287,7 +317,7 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         if (!ticket) throw new Error(`${what} ${id}: its booking gave it no ticket`);
         const admitted = takeVerdict();
         const held = typeof admitted?.holdUsd === "number" ? admitted.holdUsd : 0;
-        open.set(id, { ticket, key, heldUsd: held });
+        open.set(id, { ticket, key, heldUsd: held, ...(asked.paid?.hold || asked.paid?.pending ? { stays: true as const } : {}) });
         // Held below its price (a paid call's least, what the cap had left): said, so its sender sends no more than that.
         // A run with no cap holds nothing (no verdict): never a fit.
         const fit = admitted !== undefined && typeof asked.feeUsd === "number" && held < asked.feeUsd;
@@ -309,7 +339,12 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         return settling.finally(() => (step.settling = undefined));
       },
       spentUsd: () => booking.spentUsd(),
-      heldUsd: () => [...open.values()].reduce((sum, step) => sum + (step.settled ? 0 : step.heldUsd), 0),
+      heldUsd: (flying?: (holdsUsd: readonly number[]) => number) => {
+        const under = [...open.values()].filter((step) => !step.settled);
+        const stays = under.filter((step) => step.stays).reduce((sum, step) => sum + step.heldUsd, 0);
+        const holds = under.filter((step) => !step.stays).map((step) => step.heldUsd);
+        return stays + (flying ? flying(holds) : holds.reduce((sum, hold) => sum + hold, 0));
+      },
     };
   }
 }

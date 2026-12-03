@@ -37,8 +37,18 @@ async function censusEvents(t, census, extra = {}) {
   return said;
 }
 
-/** The fields of a metric line (print.ts logLine: `at=<ISO> event=<name> key=value ...`), its time left out. */
-const fields = (line) => Object.fromEntries(line.split(" ").slice(1).map((pair) => pair.split("=")));
+/** The fields of a metric line (print.ts logLine: `at=<ISO> event=<name> key=value ...`), its time left out, and its
+ *  `ms` (how long the end waited) checked as a whole number and named "N". A census given no watch reads nothing, so its
+ *  files and bytes are 0. */
+const fields = (line) => {
+  const out = Object.fromEntries(line.split(" ").slice(1).map((pair) => pair.split("=")));
+  if (out.ms !== undefined) {
+    assert.match(out.ms, /^\d+$/);
+    out.ms = "N";
+  }
+  return out;
+};
+const READ = { ms: "N", files: "0", bytes: "0" };
 
 test("a census that fails is said once with the run's id and the error's code, never its message", async (t) => {
   const failure = Object.assign(new Error("EACCES: open 'notes/not-a-secret-census-path-7c1e.txt'"), { code: "EACCES" });
@@ -50,7 +60,7 @@ test("a census that fails is said once with the run's id and the error's code, n
   assert.match(said[0].message, /^it failed \(EACCES\): the end writes "unscanned"/);
   assert.equal(said[0].message.includes("not-a-secret-census-path"), false, "the error's message, which names a file, is never said");
   assert.equal(said.metrics.length, 1);
-  assert.deepEqual(fields(said.metrics[0]), { event: "runner_census_failed", runner: "runner-a", run: "run-1", cause: "EACCES" });
+  assert.deepEqual(fields(said.metrics[0]), { event: "runner_census_failed", runner: "runner-a", run: "run-1", cause: "EACCES", ...READ });
   assert.equal(said.metrics[0].includes("not-a-secret-census-path"), false);
 });
 
@@ -61,7 +71,7 @@ test("a census that throws a value with no code is said by its name", async (t) 
   assert.equal(said.length, 1, JSON.stringify(said));
   assert.match(said[0].message, /^it failed \(TypeError\)/);
   assert.equal(said[0].message.includes("not-a-secret-census-detail"), false);
-  assert.deepEqual(fields(said.metrics[0]), { event: "runner_census_failed", runner: "runner-a", run: "run-1", cause: "TypeError" });
+  assert.deepEqual(fields(said.metrics[0]), { event: "runner_census_failed", runner: "runner-a", run: "run-1", cause: "TypeError", ...READ });
 });
 
 test("a census past censusMs is said once with the run's id and the wait", async (t) => {
@@ -69,7 +79,7 @@ test("a census past censusMs is said once with the run's id and the wait", async
   assert.equal(said.length, 1, JSON.stringify(said));
   assert.equal(said[0].runId, "run-1");
   assert.match(said[0].message, /^none within 50 ms: the end writes "unscanned"/);
-  assert.deepEqual(fields(said.metrics[0]), { event: "runner_census_failed", runner: "runner-a", run: "run-1", cause: "timeout" });
+  assert.deepEqual(fields(said.metrics[0]), { event: "runner_census_failed", runner: "runner-a", run: "run-1", cause: "timeout", ...READ });
 });
 
 test("a run with nothing to count (a census of undefined) says nothing", async (t) => {

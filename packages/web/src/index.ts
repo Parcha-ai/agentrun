@@ -74,10 +74,12 @@ export {
   PARALLEL_SEARCH_RESULT_USD,
   PARALLEL_SEARCH_USD,
   PaidRefused,
+  parallelChargeOf,
   parallelExtractFee,
   parallelFeeOf,
   parallelSearchFee,
   unmetered,
+  unpricedRefusal,
 } from "./fees.js";
 export {
   type Backend,
@@ -109,6 +111,7 @@ export {
   snippetOf,
 } from "./search.js";
 export {
+  type Admit,
   type FetchTry,
   type Pages,
   type Readers,
@@ -118,7 +121,9 @@ export {
   type WebPage,
   type WebRead,
   type WebUnread,
+  ADMIT_MS,
   FETCH_ORDER,
+  hostOf,
   PAGES_HELD,
   webFetch,
   webFetchText,

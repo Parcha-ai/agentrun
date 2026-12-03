@@ -24,11 +24,16 @@ import type { Models } from "@earendil-works/pi-ai";
 import type { Workflow } from "@parcha/agentrun-dsl";
 import { createWorkflowExtension, type WorkflowTaskHost } from "../workflow/task.js";
 import { readWorkflowRun, startWorkflowRevision, workflowCarry } from "../workflow-run.js";
+import { raisedAllowancesOf } from "../run-limits.js";
 import { type BudgetData, type EndData, type EndReview, KINDS, type RaiseData } from "./journal-kinds.js";
 import { type Claim, type Command, type CommandOutcome, type Journal, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, stopEnd, type StopReason } from "./loop-contract.js";
 import { type HeldRedact, mustHold } from "./redact.js";
 import type { RunOutcome, RunPatch } from "../store/store.js";
 import { END_PATCH_MS, END_PATCH_UNKNOWN, readAgain } from "./loop.js";
+import { type CodeNodeEndCode, codeNodeEnd } from "./code-nodes-off.js";
+import { type SpecTrace, tracedAgent } from "../otel/genai.js";
+import type { RunTrace } from "../otel/tracer.js";
+import { claimTrace, endingTrace, type LoopTracing } from "./loop-trace.js";
 
 
 /** A cap refusal, as the kernel cap hands one to parkOf/checkRaise (the loop never imports the cap; its rule is handed in
@@ -94,7 +99,13 @@ export interface WorkflowRunSpec {
    *  the Harness the bookings are written through. Not on a park or a lost claim: the next claim books a request left
    *  open there as cut. Absent: nothing to wait for. */
   readonly settle?: () => Promise<void>;
+  /** What the run's GenAI trace names (otel/genai.ts SpecTrace): its default tier's route, each tier's route by the name
+   *  its requests carry, and the agent it is a run of. Absent, its spans name none of them. */
+  readonly trace?: SpecTrace;
 }
+
+/** The harness a workflow run's trace names (agentrun.harness), as analytics files a workflow revision's run. */
+export const WORKFLOW_HARNESS = "workflow";
 
 /** What the interpreter's host may ask of the loop while it runs. */
 export interface WorkflowHostHooks {
@@ -110,6 +121,13 @@ export interface WorkflowHostHooks {
   /** Parks the run for its pause where it stands, as park does for a refusal: the loop writes the pause entry and lets the
    *  claim go, and the resume's claim goes on from the journal. The caller must let the node's signal end the step's wait. */
   pause(): void;
+  /** A code node that stopped short of an outcome in its engine (`code_node_failed`: past its time or its memory, too
+   *  large a state or result), in its words. Once the workflow fails, the run ends with the first one's code, in its
+   *  words (codeNodeEnd). */
+  codeNodeFailed(code: CodeNodeEndCode, words: string): void;
+  /** The claim's GenAI trace (loop-trace.ts), none when tracing is off: the host's model requests are its chat spans,
+   *  and its call nodes and its model nodes' tool calls its execute_tool spans. */
+  readonly trace?: RunTrace;
 }
 
 /** A paused run's words, its row's summary while it waits for a resume. */
@@ -132,13 +150,16 @@ export interface WorkflowSpecRun {
   readonly handBack?: () => Promise<void>;
 }
 
-/** Loops for workflow runs: `spec(claim)` gives each claim's run what it runs (its workflow, input, models and host). */
-export function createWorkflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRunSpec | Promise<WorkflowRunSpec>): LoopFactory {
-  return (deps) => workflowLoop(specOf, deps);
+/** Loops for workflow runs: `spec(claim)` gives each claim's run what it runs (its workflow, input, models and host).
+ *  `options.tracing`: the runs' GenAI tracing (loop-trace.ts), each claim's trace of its run ended with the claim. */
+export function createWorkflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRunSpec | Promise<WorkflowRunSpec>, options: LoopTracing = {}): LoopFactory {
+  return (deps) => workflowLoop(specOf, deps, options);
 }
 
-function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRunSpec | Promise<WorkflowRunSpec>, deps: LoopDeps): Loop {
+function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRunSpec | Promise<WorkflowRunSpec>, deps: LoopDeps, options: LoopTracing): Loop {
   mustHold(deps.redact, "A workflow loop");
+  /** This claim's trace of its run, open once its spec is read; ended with the claim (start). */
+  let trace: RunTrace | undefined;
   let harness: Harness | undefined;
   let workflows: ReturnType<typeof createWorkflowExtension> | undefined;
   let runId: string | undefined;
@@ -150,7 +171,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   /** The raises this claim has: the rows to take in the raise entry's commit, whether any resumes the paused run, and the
    *  state the ones before it left (the kernel cap's reading, checked in arrival order). Recorded by command() as the
    *  runner delivers each row (returning at once, never blocking the delivery), then committed before the workflow runs. */
-  const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number } = { takes: [], resumes: false };
+  const raising: { state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"] } = { takes: [], resumes: false };
   let takingDone = false;
   /** The pause and resume rows this claim has, in the order the runner handed them over: the newest says whether a pause
    *  is in force (with none, the journal says: `journalPaused`); each is taken in the commit that applies it (the pause
@@ -237,7 +258,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // The pause the raises answered: the one the newest raise was checked against (lastRaise), as the agentic loop records
     // it. A retry of a raise taken before changes nothing, so it names that raise's pause, never a pause the run stands at
     // since, which would read as answered and let the held step run into the same cap again.
-    const data: RaiseData & { pause?: string } = { capUsd: raising.capUsd ?? raising.state?.capUsd ?? 0, takes: raising.takes, ...(raising.state?.lastRaise?.pause ? { pause: raising.state.lastRaise.pause } : {}) };
+    const data: RaiseData & { pause?: string } = { capUsd: raising.capUsd ?? raising.state?.capUsd ?? 0, takes: raising.takes, ...(raising.allowances ? { allowances: raising.allowances } : {}), ...(raising.state?.lastRaise?.pause ? { pause: raising.state.lastRaise.pause } : {}) };
     await append(journal, context, KINDS.raise, data, { ...(raising.resumes ? { run: { summary: null } } : {}), take: raising.takes });
   };
 
@@ -313,16 +334,22 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
 
   async function run(claim: Claim): Promise<LoopEnd> {
     runId = claim.runId;
+    const claimedAt = Date.now();
     try {
     // A step the cap holds parks the run: `park` keeps the refusal and aborts this controller, which ends the held step's
     // wait (its node's signal) and the workflow's invocation, leaving the task pending for a later claim; the loop then
     // writes the run parked instead of interrupted. The claim's own signal (a lost claim, a shutdown) aborts it too.
     const parkController = new AbortController();
     let heldRefusal: CapRefusal | undefined;
+    let codeFailed: { readonly code: CodeNodeEndCode; readonly words: string } | undefined;
     const context = withAbortSignal(AbortSignal.any([deps.signal, parkController.signal]), BACKGROUND_CONTEXT);
     spec = await specOf(claim, { redact: deps.redact, journal: () => deps.journal(claim), signal: deps.signal, ...(deps.handBack ? { handBack: deps.handBack } : {}) });
     claimNow = claim;
     specReady();
+    // The run's trace, from its claim's start, once its spec says what the run is of and the routes its requests take.
+    trace = await claimTrace(options, claimedAt);
+    const { agent, ...route } = spec.trace ?? {};
+    trace?.known({ runId: claim.runId, ...(agent ? { agent: tracedAgent(agent, deps.redact) } : {}), harness: WORKFLOW_HARNESS, ...route });
     const revision = { id: spec.revisionId, kind: "workflow" as const, body: { workflow: spec.workflow, tools: [...spec.tools] } };
 
     // The claim's first delivery hands over any raises that woke a parked run: take them before the workflow runs, so the
@@ -347,6 +374,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       park: (refusal) => { heldRefusal ??= refusal; parkController.abort(); },
       paused: pauseInForce,
       pause: () => { heldPause = true; parkController.abort(); },
+      codeNodeFailed: (code, words) => { codeFailed ??= { code, words }; },
+      ...(trace ? { trace } : {}),
     };
     const { extensions, host } = spec.build(hooks);
     workflows = createWorkflowExtension(host);
@@ -391,6 +420,9 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     // which (stopEnd), with the stop row taken in the end commit. A workflow run is never reopened, either way.
     if (stopReason?.kind === "command") return await writeEnd(endJournal, context, stopEnd(stopReason.cancel));
     const carry = await workflowCarry({ runId: claim.runId, storage: endJournal, revision }, outcome, { context });
+    // A run failed where a code node stopped short of an outcome ends in that node's words: which step, and which limit
+    // stopped it. A run that went on past one (a map that collects its items' failures) ends as its workflow did.
+    if (carry.state === "failed" && codeFailed !== undefined) return await writeEnd(endJournal, context, { state: "failed", summary: codeNodeEnd(codeFailed.code, codeFailed.words) });
     // A completed run's output, read as main's server read it once the workflow completed (runs.ts workflowEnd:
     // readWorkflowRun's `output`, null when it has none), kept on its end for result.output.
     if (carry.state === "completed") {
@@ -455,7 +487,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
 
   return {
     start(claim) {
-      finished = run(claim);
+      // The claim's trace ends with it: every span still open ends, and the claim's failure is its run's span's.
+      finished = endingTrace(() => trace, run(claim)).finally(() => (trace = undefined));
       return finished;
     },
     async command(command: Command): Promise<CommandOutcome> {
@@ -482,6 +515,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
       if ("raised" in answer && answer.raised) {
         raising.resumes ||= answer.resumes;
         raising.capUsd = usd as number;
+        // A raise of the run's budgets carries them whole: its allowances, when it names any, hold with its cap.
+        raising.allowances = raisedAllowancesOf(command.body) ?? raising.allowances;
         raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, ...(raising.state.pause ? { pause: raising.state.pause } : {}) } };
       }
       return { taken: true };

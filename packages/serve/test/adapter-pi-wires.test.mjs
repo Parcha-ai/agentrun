@@ -19,7 +19,6 @@ const { routeOf } = await import("../dist/runner/model-route.js");
 const { capModelOf, PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
 const { MODEL_KEYS } = await import("../dist/model.js");
-const { WIRES } = await import("../dist/wires.js");
 after(closeOpenSessions);
 
 const KEY = `not-a-secret-${"z"}`;
@@ -78,7 +77,7 @@ const callOnce = (request) => (JSON.stringify(request.body ?? {}).includes("note
 
 test("the table names every source main's pi takes a model from and every wire: a new one cannot be left out", () => {
   assert.deepEqual(Object.keys(SOURCES).sort(), [...MODEL_KEYS.map((row) => row.id), "gateway"].sort());
-  assert.deepEqual([...new Set(Object.values(SOURCES).map((source) => source.wire))].sort(), Object.keys(WIRES).sort());
+  assert.deepEqual([...new Set(Object.values(SOURCES).map((source) => source.wire))].sort(), [...PI_WIRES].sort(), "every wire pi speaks");
 });
 
 test("acceptance: an openai-responses pi run through serve's gateway, end to end on the real loop, completes, books each request on the run's ledger, and a request past the cap is refused before it is sent", async (t) => {
@@ -135,7 +134,7 @@ const IMAGE_WIRES = {
 };
 
 test("a host tool's image reaches the model on either wire, as that wire carries an image", async (t) => {
-  assert.deepEqual(Object.keys(IMAGE_WIRES).sort(), Object.keys(WIRES).sort(), "every wire");
+  assert.deepEqual(Object.keys(IMAGE_WIRES).sort(), [...PI_WIRES].sort(), "every wire pi speaks");
   for (const [wire, { source, carries }] of Object.entries(IMAGE_WIRES)) {
     await t.test(wire, async (t) => {
       const gateway = await startFauxGateway({ call: (request) => (JSON.stringify(request.body ?? {}).includes("the page as it looks") ? undefined : { name: "shot", input: {} }) });

@@ -11,6 +11,7 @@ import { extname, join, sep } from "node:path";
 import type { Owner } from "./owner.js";
 import { fileURLToPath } from "node:url";
 import { ApiError } from "./errors.js";
+import { CONSOLE_MOVED, preRouteOf } from "./pre-routes.js";
 import { hostPort, hostRefusedPage, movedPage } from "./host-check.js";
 
 // img-src names Google's favicon service and the four hosts it redirects to: the console's Keys page shows a provider's
@@ -40,7 +41,7 @@ const CONSOLE_TYPES: Record<string, string> = { ".html": HTML, ".js": "text/java
 const CONSOLE_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 /** Addresses the console had before it took "/", and the old page's setup and sign-in, which the printed setup link
  *  still names: each sends the browser to "/", which keeps the link's #code. */
-const MOVED = new Set(["/console", "/console/", "/setup", "/sign-in"]);
+const MOVED = new Set(CONSOLE_MOVED);
 /** The share preview's addresses (the console's second entry, share.html): the page at /share/<run>, and the console's
  *  assets under /share/assets/, where the page's relative URLs land. */
 const SHARE = "/share/";
@@ -155,7 +156,7 @@ async function file(req: IncomingMessage, res: ServerResponse, raw: string, dir:
   const [root, real] = await Promise.all([realpath(dir).catch(() => null), realpath(join(dir, rel)).catch(() => null)]);
   if (!root || !real) {
     // A refusal (a wrong link token) stays a refusal on a server without its console: only a plain miss is a 404.
-    return rel === "index.html" ? send(req, res, status === 200 ? 404 : status, "text/plain; charset=utf-8", "This server was built without its console: run npm ci && npm run build at the repository's root, which builds the console first, then start the server again.\n") : missing();
+    return rel === "index.html" ? send(req, res, status === 200 ? 404 : status, "text/plain; charset=utf-8", "This server was built without its console: run pnpm install --frozen-lockfile && pnpm run build at the repository's root, which builds the console first, then start the server again.\n") : missing();
   }
   if (!real.startsWith(root + sep) || !(await stat(real)).isFile()) return missing();
   const bytes = await readFile(real);
@@ -261,7 +262,7 @@ export function answerPage(req: IncomingMessage, res: ServerResponse, raw: strin
     }
     return false;
   }
-  if (raw !== "/" && !raw.startsWith("/assets/") && !MOVED.has(raw) && !raw.startsWith(SHARE)) return false;
+  if (preRouteOf(raw) !== "page") return false;
   // Every page answer (the console, its assets, its redirects) at an https public address: HSTS.
   for (const [name, value] of Object.entries(hstsHeaders(server.publicUrl))) res.setHeader(name, value);
   answer(req, res, raw, server, held).catch(() => {

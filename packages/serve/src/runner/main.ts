@@ -32,6 +32,8 @@ import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
 import { DEFAULT_PORT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
+import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { captureCrash } from "../sentry.js";
 import { durationMs, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
 import { handedSecret, SECRET_NAMES, secret, withSecrets } from "../secrets.js";
@@ -41,7 +43,7 @@ import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
 import { LAUNCH_HOOK_SECRET_ENV } from "../trigger-launch-hook.js";
 import { FAUX_BROWSER_ENV } from "../tools.js";
 import { claimViewOpener } from "../computer-live.js";
-import { LOOPBACK as LIVE_LOOPBACK, runnerLiveOf } from "../live-reach.js";
+import { LOOPBACK as LIVE_LOOPBACK, RELAY_SIGNING_KEY_ENV, runnerLiveOf } from "../live-reach.js";
 import { LOOPBACK } from "../mcp-oauth.js";
 import { serverOwn } from "../mcp-private-hosts.js";
 import { MCP_ALLOW_LOOPBACK_ENV } from "../mcp-servers-store.js";
@@ -58,17 +60,30 @@ import { createDispatchLoop } from "./dispatch.js";
 import { resolveRunnerLoop } from "./harness-loops.js";
 import type { LoopFactory } from "./loop-contract.js";
 import { routeOf } from "./model-route.js";
+import { keyRefusalsWriter } from "../key-refusals.js";
 import { RUN_PROCESS_MIB, runnerMemory } from "./memory-claim.js";
 import { childLoops, isolationLoops, type RunIsolation, RunIsolationRefused, runIsolationOf } from "./run-child-host.js";
 import { sweepEndedScratch } from "./scratch-sweep.js";
 import { runCensus } from "../run-census.js";
 import type { ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
 import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runner, type RunnerEvent, type RunnerMemory } from "./runner.js";
+import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
-import { checkLines, checkRunnerEnv, type CheckRow } from "./runner-check.js";
+import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
+import type { ServesOthersFacts } from "../serves-others.js";
+import { listedHarnesses } from "../harness-allow.js";
+
+/** The role a supervisor starts this process in: `runner` for its runners (serves-others.ts). */
+const SUPERVISOR_ROLE_ENV = "AGENTRUN_SUPERVISOR_ROLE";
+
+/** Whom a runner in its own process counts its server as serving (serves-others.ts), for the harnesses its claims take
+ *  (harness-allow.ts) and claude-agent's Skill arguments (claude-skill-args.ts): `env`'s own words (API-only, a public
+ *  URL), and its position: apart from the server, with no answer from it, the store URL it holds (this process's secret)
+ *  and its supervisor role. Told nothing of whom its server serves, it counts as serving others whatever `env` says. */
+export const runnerFacts = (env: NodeJS.ProcessEnv): ServesOthersFacts => ({ env, storeUrl: secret(STORE_URL_ENV), supervisorRole: env[SUPERVISOR_ROLE_ENV], runner: { placement: "separate" } });
 
 export { RUNNER_RENEW_EVERY_MS } from "./runner.js";
 
@@ -162,8 +177,10 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
  *  runner's claim alone reads (composio-made.ts composioEnvKey) and sends only as a granted Composio server's MCP header.
  *  And every OpenTelemetry setting (OTEL_*: OTEL_EXPORTER_OTLP_HEADERS holds a backend's key): a run's process is never
  *  handed them, in an environment or on its pipe. It posts its trace over its channel and the runner exports it
- *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. */
-const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_");
+ *  (otel/tracer.ts postedTracing, tracePosts), so no harness, tool or computer of a run has them. And every Sentry
+ *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
+ *  operator's project. */
+const RUNNER_ONLY = (name: string): boolean => name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name
@@ -226,12 +243,19 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps,
     // A run's log lines (a sweep that failed) on the runner's stderr, as its
     // warnings are.
-    log: (line: string) => void process.stderr.write(`agentrun-serve runner: ${line}\n`),
+    log: (line: string) => errLine(`agentrun-serve runner: ${line}`),
+    // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
+    keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, (line) => errLine(`agentrun-serve runner: ${line}`)),
     // An MCP server on loopback: reached only when this process's own operator set AGENTRUN_MCP_ALLOW_LOOPBACK=1
     // (runnerLoopback), never at a server's own port on it.
     // The server's own addresses, as it kept them in the store at its last start, are read at each claim beside these.
     ...(loopback ? { mcpLoopback: true, mcpOwn: loopback.own, mcpOwnOf: () => serverOwn(store) } : {}),
+    // Whom its server serves (runnerFacts), for the harnesses its claims take and claude-agent's skills: told nothing of
+    // whom its server serves, it counts as serving others whatever its environment says.
+    serverFacts: () => runnerFacts(env),
   };
+  // A list of the harnesses it offers that names none refuses the runner's start, as it refuses its server's.
+  listedHarnesses(env);
   // `isolation`: each run a process of its own (run-child-host.ts), as the runner subcommand runs them; none, in this one
   // (a test's runner).
   const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : createDispatchLoop({ launchOf: reseededLaunchOf({ store, data: deps.data, shown: runnerShown(deps), log: deps.log, waitMs: roundWaitMsOf(deps.env) }), resolve: resolveRunnerLoop(deps) });
@@ -627,10 +651,17 @@ export async function runUntilSignalled(process: Pick<RunnerProcess, "close"> & 
  *  next epoch, and the fence refuses the dead loop's late writes. The line is written to stderr synchronously
  *  (writeSync), so a pipe's slow reader still gets the whole stack before the exit. Exported for its test. */
 export function lastResort(name: string, write: (line: string) => void = (line) => void writeSync(2, line), exit: (code: number) => void = (code) => process.exit(code)): (reason: unknown) => void {
+  // With SENTRY_DSN set, the error is a fatal issue first (sentry.ts captureCrash), and the exit waits for it at most
+  // SENTRY_FLUSH_MS; a second error in that wait is said, and waits for the same exit. With none, the exit is at once.
+  let reporting = false;
   return (reason) => {
     const said = reason instanceof Error ? (reason.stack ?? `${reason.name}: ${reason.message}`) : String(reason);
     write(`agentrun-serve runner: Runner ${name}: an error nothing handled, so the runner exits (its claims lapse, and are taken back): ${said}\n`);
-    exit(1);
+    if (reporting) return;
+    const reported = captureCrash(reason, { runner: name });
+    if (!reported) return exit(1);
+    reporting = true;
+    void reported.finally(() => exit(1));
   };
 }
 
@@ -725,7 +756,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   // the login's folder (claude-login-token.ts sayLoginRunner), for a runner whose runs are users of their own to read.
   sayLoginRunner(args.dataDir, runnerOf, isolation.kind === "uid" ? "uid" : "process");
   // The last resort, in this process only (never the library, the server's CLI or the runner beside a server): an error
-  // nothing handled is said with its stack, and the process exits 1 at once (lastResort: crashing is the safe failure).
+  // nothing handled is said with its stack, and the process exits 1 (lastResort: crashing is the safe failure), at once,
+  // or with SENTRY_DSN set once its issue is sent, within SENTRY_FLUSH_MS. The server's CLI adds its own only with a DSN.
   const fatal = lastResort(runnerOf);
   process.on("unhandledRejection", fatal);
   process.on("uncaughtException", fatal);
@@ -754,12 +786,16 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).
       janitor: true,
       onEvent: (event) => {
-        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void console.error(troubleLine(runnerOf, event));
+        // Off the event loop when stdout or stderr is a file (line-out.ts): a disk that stalls never holds its renews.
+        // Each a log record too (line-out.ts): an error at `error`, a refusal and a lost claim at `warn`.
+        // A line of a run (beside.ts eventRun) is in the run's trace, its run named, whether or not its words have a field.
+        const run = eventRun(event);
+        if (event.type === "error" || (event.type === "refusing" && event.reason !== null)) return void errLine(troubleLine(runnerOf, event) ?? "", event.type === "error" ? "error" : "warn", run);
         const line = said(runnerOf, event);
-        if (line) console.log(line);
+        if (line) outLine(line, event.type === "claim-lost" ? "warn" : "info", run);
         // Its metric line beside it (runner-metrics.ts): claims, hand-backs by cause, the drain.
         const metric = metricLine(runnerOf, event);
-        if (metric) console.log(metric);
+        if (metric) outLine(metric, "info", run);
       },
     });
   } catch (error) {
@@ -779,7 +815,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return 0;
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => console.log(line) });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null) });
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.
@@ -792,6 +828,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return outdated === undefined ? 0 : 3;
   } finally {
     gauge.stop();
+    // Its last lines out before the process exits, within LINES_FLUSH_MS; the rest are written as it exits (line-out.ts).
+    await flushLines(LINES_FLUSH_MS);
   }
 }
 
@@ -809,7 +847,7 @@ async function runnerCheck(args: ReturnType<typeof runnerArgs>, env: NodeJS.Proc
   const flagged = "harnessModules" in args && args.harnessModules?.length ? args.harnessModules.join(",") : undefined;
   const recipesFlagged = "harnessRecipes" in args && args.harnessRecipes?.length ? args.harnessRecipes.join(",") : undefined;
   const read = (one: string) => (one === HARNESS_MODULES_SETTING && flagged !== undefined ? flagged : one === HARNESS_RECIPES_SETTING && recipesFlagged !== undefined ? recipesFlagged : (secret(one) ?? env[one]));
-  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read });
+  const rows: CheckRow[] = args.heartbeatOnly ? [] : await checkRunnerEnv({ ...(args.dataDir ? { dataDir: args.dataDir } : {}), env, read, waitForServer: args.envOnly === true, say: (line) => console.error(`agentrun-serve runner: ${line}`) });
   // What the runner's start refuses before it claims (runnerMain): its run slots, drain and free-model requests, the
   // Archil settings it is given, and its runs' isolation (the user each run runs as, and the image's helper that switches
   // to it), checked the same way, so a runner whose start would stop or claim nothing never passes this check.

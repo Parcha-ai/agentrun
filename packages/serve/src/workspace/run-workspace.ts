@@ -1,20 +1,42 @@
-// A run's Workspace as the runner's claim opens it, and what its end does. The runner calls openRunWorkspace when a
-// claim's run starts (before its tools are built over the Workspace) and end() when the claim's loop ends, after the
-// tools' own end.
+// A run's Workspace as the runner's claim opens it, and what its end does. A claim opens it once, at its first use
+// (openedAtUse; a runner's is its inputs, before the run's process starts), and every user of the claim holds that one
+// Workspace; end() when the claim's loop ends, after the tools' own end.
 //
 // Mode 2: the run's folder on the claim's Archil disk (archil-claim.ts), at runKey, in the image the server's Archil
 // settings name. The folder is made at the claim when it is not there yet; a folder that can't be made fails the claim
 // in Archil's words, as everything the run does is in it. Its exec spill folder is swept when the run starts (what a
-// killed exec, a crash or a failed cleanup left) and again at its end. A cleanup that leaves spill files
-// (onCleanupFailed), or a sweep that fails, goes to the run's log in words and never fails the run: the spill folder is
-// beside the run's folder, each exec's files are its own, and the next sweep takes what is left.
+// killed exec, a crash, a failed cleanup or a lost earlier claim left) and again at its end. A cleanup that leaves spill
+// files (onCleanupFailed), or a sweep that fails, goes to the run's log in words and never fails the run: the spill
+// folder is beside the run's folder, each exec's files are its own, and the next sweep takes what is left.
 // Mode 1: the run's local folder (runFolder). Its end does nothing here; the tools' end clears what they keep in it.
 import { mkdir } from "node:fs/promises";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
+import type { AttachableComputer, MountCheck } from "./attach.js";
 import { localWorkspace } from "./local.js";
 import { runFolder, runKey } from "./paths.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
+
+const noMountCredential = async (): Promise<never> => {
+  throw new WorkspaceError("REFUSED", "a run's own process never holds its disk's mount credential: its runner mints it for the computer that mounts the run's folder");
+};
+
+/** `workspace` as a runner hands it to a run's own process (held.ts archil): with no mount credential. Archil's mount
+ *  tokens reach the whole disk (a token user names no folder, and a mount names its folder on the client's side), so a
+ *  token in the run's hands would mount every other run's folder on that disk. The runner mints it for the computer that
+ *  mounts the run's folder, whose root helper alone takes it; this Workspace's mountSpec, and that of any Workspace its
+ *  attach answers, is refused, and nothing is minted. Every other call is the Workspace's own, on its own receiver: its
+ *  file calls, execs and attach need no token. */
+export function mountRefused(workspace: Workspace): Workspace {
+  return new Proxy(workspace, {
+    get: (target, key) => {
+      if (key === "mountSpec") return noMountCredential;
+      if (key === "attach") return async (computer: AttachableComputer, check: MountCheck) => mountRefused(await target.attach(computer, check));
+      const member: unknown = Reflect.get(target, key, target);
+      return typeof member === "function" ? member.bind(target) : member;
+    },
+  });
+}
 
 export type RunWorkspaceOptions = {
   readonly agentId: string;
@@ -25,16 +47,9 @@ export type RunWorkspaceOptions = {
   | { readonly mode: 1; /** The data directory. */ readonly data: string }
   | {
     readonly mode: 2;
-    /** The claim's Archil step. */
+    /** The claim's Archil step. Its token() is the run's mount credential, minted per run from the account key when a
+     *  computer's mount asks for it (once, and removed by its revoke()). No disk token is kept. */
     readonly archil?: ArchilClaim;
-    /** The run's mount credential, minted per run from the account key when a computer's mount asks for it: by default
-     *  the claim's own (its token(), minted once and removed by its revoke()). No disk token is kept. */
-    readonly mountToken?: () => Promise<string>;
-    /** Whether the open and the end sweep the run's exec spill folder (default true). False for a Workspace that only
-     *  writes files, opened beside the run's own: it runs no command, so it has no spill of its own, and a sweep would
-     *  delete the spill files of a command another Workspace of the run is still running (its output then reads back as
-     *  empty). */
-    readonly sweep?: boolean;
   }
 );
 
@@ -73,7 +88,7 @@ export function openedAtUse(open: () => Promise<RunWorkspace>): { workspace(): P
   };
 }
 
-/** The Workspace of run `runId` of agent `agentId` for this claim: Mode 2's spill folder swept first, unless `sweep` is false. */
+/** The Workspace of run `runId` of agent `agentId` for this claim: Mode 2's spill folder swept first. */
 export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<RunWorkspace> {
   const { agentId, runId, log } = options;
   if (options.mode === 1) {
@@ -95,10 +110,12 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   const workspace = archilWorkspace(claim.disk, runKey(agentId, runId), {
     ...(claim.image === undefined ? {} : { image: claim.image }),
     onCleanupFailed: say,
+    // Archil's own words, when a call on the run's folder fails, to the runner's log under the run; the run reads serve's.
+    tell: { runId, log: say },
     // A computer's mount of the run's folder: the disk's region, and the run's minted mount credential when a mount asks.
     region: claim.region,
-    // The claim's own mint (archil-claim.ts token(), revoked by its revoke()) unless the caller hands another.
-    ...(options.mountToken ? { mountToken: options.mountToken } : typeof claim.token === "function" ? { mountToken: () => claim.token() } : {}),
+    // The claim's own mint (archil-claim.ts token(), revoked by its revoke()).
+    ...(typeof claim.token === "function" ? { mountToken: () => claim.token() } : {}),
   });
   const sweep = async (when: "start" | "end"): Promise<void> => {
     try {
@@ -112,7 +129,6 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   await workspace.ensureRoot().catch((error: WorkspaceError) => {
     throw new WorkspaceError(error.code, `the run's folder on its Archil disk could not be made: ${error.message}`, { cause: error, words: error.words });
   });
-  if (options.sweep === false) return { workspace, end: async () => {} };
   await sweep("start");
   let ended: Promise<void> | undefined;
   return { workspace, end: () => (ended ??= sweep("end")) };

@@ -119,6 +119,14 @@ export const ERROR_STATUS = {
   api_keys_full: 409,
   // POST /settings/local-model/pull while a pull is under way here (local-model.ts): one at a time.
   local_model_pulling: 409,
+  // A run create whose `run_id` names a run already made (runs-over-store.ts runExists), under another Idempotency-Key or
+  // none: the twin of agent_exists for a caller's run id. Nothing is made.
+  run_exists: 409,
+  // A harness this server does not offer (harness-allow.ts: AGENTRUN_SERVE_HARNESSES, else the ones off on a server that
+  // serves others), named by a create, a save, a template's apply or plan, a revision made current, or a start, a message
+  // or a firing of a run on it: nothing is made or queued. Not retryable. A run whose runner refused its claim for it fails
+  // with the same code.
+  harness_not_allowed: 409,
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_STATUS;

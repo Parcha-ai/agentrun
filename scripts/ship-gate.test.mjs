@@ -17,9 +17,10 @@ function snapshot() {
       queueRequired: true, queueMethod: 'SQUASH', currentHeadGreen: true,
       staleApprovalsDismissed: true, approvalCount: 1, threadsRequired: true,
       nativeQueueAction: { supported: true, action: 'merge_queue', source: 'source:native-api' } },
-    maintainers: [{ login: 'miguelrios', eligible: true, source: 'api:permission+codeowners' }],
-    identities: [{ login: 'miguelrios', existing: true, canReview: true, source: 'api:owner/user' }],
-    prs: [10, 11].map((number, index) => ({ number, state: 'OPEN', author: 'app/claudio-michel',
+    owners: [{ bot: 'example-bot[bot]', owner: 'example-owner', source: 'local:ship-pr' }],
+    maintainers: [{ login: 'example-owner', eligible: true, source: 'api:permission+codeowners' }],
+    identities: [{ login: 'example-owner', existing: true, canReview: true, source: 'api:owner/user' }],
+    prs: [10, 11].map((number, index) => ({ number, state: 'OPEN', author: 'app/example-bot',
       parent: index ? 10 : null, head: hex(10 + index), headRef: `branch-${number}`,
       baseRef: index ? 'branch-10' : 'main', baseSha: hex(index ? 10 : 1),
       mergeBase: hex(index ? 10 : 1), parentIsAncestor: true, isDraft: false,
@@ -29,7 +30,7 @@ function snapshot() {
         name, head: hex(10 + index), status: 'completed', conclusion: 'success',
         appId: 15368, source: `api:checks/${number}/${name}`,
       })) },
-      reviews: [{ author: 'miguelrios', state: 'APPROVED', head: hex(10 + index),
+      reviews: [{ author: 'example-owner', state: 'APPROVED', head: hex(10 + index),
         counts: true, source: 'api:reviews/7' }],
     })),
   };
@@ -38,7 +39,7 @@ function snapshot() {
     for (const gate of ['local', 'proof', 'description', 'review', 'threads', 'stackTrial', 'handoff'])
       pr.gate[gate] = { status: 'pass', source: `receipt:${pr.number}/${gate}` };
   }
-  facts.consents = facts.prs.map(pr => ({ pr: pr.number, kind: 'task', actor: 'miguelrios',
+  facts.consents = facts.prs.map(pr => ({ pr: pr.number, kind: 'task', actor: 'example-owner',
     actorVerified: true, repository: facts.repository, actions: ['approve', 'queue'],
     source: 'session:owner-auto-approve-stack-91', binding: bindingFor(facts, pr.number) }));
   return facts;
@@ -127,12 +128,27 @@ test('owner probe allowed only after whole closure gates and consent, approval s
 test('unknown bot, non-owner identity, human self-approval and unverified maintainer are rejected', () => {
   let facts = snapshot(); facts.prs[1].author = 'app/new-bot';
   rejects(facts, 'No delegated bot-owner mapping');
-  facts = snapshot(); facts.identities[0].login = 'claudio-michel[bot]';
+  facts = snapshot(); facts.identities[0].login = 'example-bot[bot]';
   rejects(facts, 'Approving identity unverified');
-  facts = snapshot(); facts.prs[1].author = 'miguelrios';
+  facts = snapshot(); facts.prs[1].author = 'example-owner';
   rejects(facts, 'No delegated bot-owner mapping');
   facts = snapshot(); facts.maintainers[0].eligible = false;
   assert.equal(rejects(facts, 'not a verified eligible maintainer').ownerProbeAllowed, false);
+});
+
+test('bot-owner mappings come only from sourced, unambiguous local configuration', () => {
+  let facts = snapshot(); delete facts.owners;
+  assert.equal(rejects(facts, 'No delegated bot-owner mapping', { phase: 'approve' }).ownerProbeAllowed, false);
+  facts = snapshot(); delete facts.owners[0].source;
+  rejects(facts, 'No delegated bot-owner mapping', { phase: 'approve' });
+  facts = snapshot();
+  facts.owners.push({ bot: 'app/example-bot', owner: 'someone-else', source: 'local:ship-pr' });
+  rejects(facts, 'No delegated bot-owner mapping', { phase: 'approve' });
+  facts = snapshot(); facts.owners[0].bot = 'example-owner'; facts.prs[1].author = 'example-owner';
+  rejects(facts, 'No delegated bot-owner mapping', { phase: 'approve' });
+  assert.equal(planShip(snapshot(), { phase: 'prepare' }).action, 'handoff');
+  facts = snapshot(); delete facts.owners;
+  assert.equal(planShip(facts, { phase: 'prepare' }).action, 'handoff');
 });
 
 test('neither standing nor generic task consent waives a hard block; informed task consent records it', () => {
@@ -251,7 +267,7 @@ test('approval receipt must count, match owner and current head; extra required 
   for (const mutate of [
     facts => { facts.prs[0].reviews[0].head = hex(88); },
     facts => { facts.prs[0].reviews[0].counts = false; },
-    facts => { facts.prs[0].reviews[0].author = 'claudio-michel[bot]'; },
+    facts => { facts.prs[0].reviews[0].author = 'example-bot[bot]'; },
     facts => { facts.rules.approvalCount = 2; },
   ]) {
     const facts = snapshot(); mutate(facts);

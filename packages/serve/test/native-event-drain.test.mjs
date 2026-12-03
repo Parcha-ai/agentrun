@@ -13,7 +13,7 @@ import {createNativeLoop} from '../dist/runner/native-loop.js';
 import {startRunner} from '../dist/runner/runner.js';
 import {journalRecords} from '../dist/runner/journal-reader.js';
 import {KINDS} from '../dist/runner/journal-kinds.js';
-import {serve,follow,withEnv} from "./support.mjs";
+import {serve,follow,withEnv,SELF_HOST_FACTS} from "./support.mjs";
 
 const id='22222222-2222-4222-8222-222222222222';
 const transcript=runtime=>runtime==='codex'?[
@@ -71,7 +71,7 @@ for(const runtime of ['claude-code','codex'])for(const late of [false,true])test
  assert.equal((await api('PUT',`/agents/${agent}/definition`,{definition:{instructions:'',learning:false}})).status,200);
  store=await openSqliteStore({dataDir:data,role:'runner'});
  const dispatch=createDispatchLoop({launchOf:run=>store.runs.launch(run),resolve:(_name,launch)=>deps=>{
-  const loop=createNativeLoop(launch,{store,data,sealKey:Buffer.alloc(32)})({...deps,journal:claim=>{
+  const loop=createNativeLoop(launch,{store,data,sealKey:Buffer.alloc(32),serverFacts:SELF_HOST_FACTS})({...deps,journal:claim=>{
    const journal=deps.journal(claim);return new Proxy(journal,{get(target,property){const value=Reflect.get(target,property,target);
     if(property==='commit')return async(...args)=>{
      if(!held&&args[0].flat().some(w=>w.type==='entry'&&w.value.kind===KINDS.callStart)){held=true;started.resolve();await release.promise;held=false;}

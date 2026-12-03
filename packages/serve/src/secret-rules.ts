@@ -1490,7 +1490,7 @@ const SECRETLINT = rule("secretlint", "format", async (text, ctx) => (await ctx.
 /** Every place a held value stands in `text`: each form, hex and folded identifier redact/match.ts cuts in place
  *  (cutSpans over learn/secrets.ts heldNeedles), and each form split by one run of blanks (blankSplitPlaces). A form found
  *  nowhere as it stands (partly encoded, split twice) is still seen by valueMatcher over what is left. */
-function heldSpans(text: string, values: readonly string[]): Span[] {
+export function heldSpans(text: string, values: readonly string[]): Span[] {
   const needles = heldNeedles(values);
   return [...cutSpans(text, needles, []), ...blankSplitPlaces(text, needles.forms)];
 }
@@ -1904,6 +1904,38 @@ const emptyByContext = (text: string, at: number, end: number, lines: LineBounds
   const from = lines.start(at);
   return (at - from <= 320 && ASSIGNMENT_BEFORE.test(text.slice(from, at))) || commandEnv(text, at, end, lines) !== undefined;
 };
+/** Sentence punctuation a colon's bare value may end with in prose (`password: v. Then`), never cut with it. */
+const SENTENCE_MARKS = /[.,:!?]{1,3}$/;
+/** A prose value's shape: this long at least, and a digit or a symbol in it. Letters a `-` or a `/` joins are words
+ *  (`well-known`, `read/write`), no value. */
+const PROSE_VALUE_MIN = 8;
+const PROSE_WORDS = /^[A-Za-z]{1,64}(?:[-/][A-Za-z]{1,64}){0,8}$/;
+/** Letters alone, a capital first and a hump in them, a lower-case letter right before a capital (`CopperLumen`): no
+ *  dictionary word's casing (`required`, `Expired`, `FORGOTTEN` have none), nor a variable's (`apiToken` starts
+ *  lower-case). With one sentence mark and prose after it (`password: CopperLumen! then`) the letters are read as the
+ *  colon's value, not a word or a code name. The trade, both ways: a password like `Copperlumen!` or `copperLumen!`
+ *  reads as `required!` or `apiToken.` does, and is kept; a product's name in that slot (`api_key: OpenRouter, then`)
+ *  reads as `CopperLumen!` does, and is cut. With no mark after it (`api_key: OpenRouter gives you one`) it stays. */
+const HUMPED_LETTERS = /^[A-Z][A-Za-z]{0,62}[a-z][A-Z][A-Za-z]{0,63}$/;
+/** The one sentence mark a humped value may end with. */
+const ONE_MARK = /^[!?.,]$/;
+/** What follows a prose value on its line: its sentence's punctuation (`;` among it) or none, then the line's end or
+ *  blanks before a word, never before an `=` or a `:` (`token: Optional[str] = None`: code goes on there). */
+const PROSE_AFTER = /^[.,;:!?]{0,3}(?:$|[ \t\r]{1,8}(?![ \t\r=:]))/;
+/** The end of a colon's bare value that prose follows on its line, `value` ending at `end` (`password: v Hold on`, `My
+ *  Password: v for the staging box`), or undefined. Only a name labelsSecret calls a secret's reaches it. The value ends
+ *  at a blank or at sentence punctuation (left out of the cut), and has a value's shape: PROSE_VALUE_MIN characters or
+ *  more, a digit or a symbol in it (PROSE_WORDS), and no code name (codeName: a member chain, or letters and `_` alone);
+ *  or letters alone with a hump that one sentence mark ends (HUMPED_LETTERS: `password: CopperLumen! then`). Words are
+ *  no value: `password: required for login` and `password: required! Please` stay. Every other bare slot keeps the
+ *  line-end rule. */
+const colonProseEnd = (text: string, value: string, end: number, lines: LineBounds): number | undefined => {
+  const shown = value.replace(SENTENCE_MARKS, "");
+  const at = end - (value.length - shown.length);
+  const marked = ONE_MARK.test(value.slice(shown.length)) && HUMPED_LETTERS.test(shown);
+  if (shown.length < PROSE_VALUE_MIN || (!marked && (PROSE_WORDS.test(shown) || codeName(shown)))) return undefined;
+  return PROSE_AFTER.test(text.slice(at, Math.min(lines.end(at), at + 16))) ? at : undefined;
+};
 const configAssign = (text: string, nameGroup: number, lines: LineBounds, source?: string) => (m: RegExpExecArray): Hit | undefined => {
   const name = m[nameGroup]!;
   const value = escapeQuoted(source, m, nameGroup + 4) ? undefined : m[nameGroup + 4];
@@ -1916,8 +1948,11 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   if (!labelsSecret(name, value)) return undefined;
   const hit = valueHit(m, nameGroup + 1, 3, name);
   if (!hit || value === undefined) return hit;
-  // A bare value is its line's whole value (a flow map, `{password: x}`, is beta 2's backlog: it reads as code's).
-  if (!lineEndAt(text, hit.end, lines)) return undefined;
+  // A bare value is its line's whole value (a flow map, `{password: x}`, is beta 2's backlog: it reads as code's), or a
+  // colon's value-shaped one that prose follows on its line (colonProseEnd), cut up to its sentence's punctuation.
+  const whole = lineEndAt(text, hit.end, lines);
+  const prose = !whole && nameGroup === 2 ? colonProseEnd(text, value, hit.end, lines) : undefined;
+  if (!whole && prose === undefined) return undefined;
   if (nameGroup === 1 && (codeName(value) || referenceStart(text, value, hit.end)) && memberWrite(text, m.indices![1]![0], hit.end, lines)) return undefined; // rulings LIII, LIX, LX
   // The slot is config's unless code's evidence stands (ruling XXVII: what can't be decided is config's, cut); a
   // section's lines are config's whatever their value's shape (ruling XXX). A YAML key's slot (the name unquoted)
@@ -1927,6 +1962,8 @@ const configAssign = (text: string, nameGroup: number, lines: LineBounds, source
   const before = nameStart - from <= 320 ? text.slice(from, nameStart) : "";
   const spaced = nameGroup === 1;
   const lineFrom = text.lastIndexOf("\n", nameStart - 1) + 1;
+  // Prose's value is a config slot's or none: code's evidence (an open `{` or `(`, a declaration, an entry's `,`) leaves it.
+  if (prose !== undefined) return codeEvidence(before, name, value.slice(0, value.length - (hit.end - prose)), spaced) ? undefined : { ...hit, end: prose, code: false, ...(m[1] === "" ? { typed: true } : {}) };
   if (codeEvidence(before, name, value, spaced) && !(spaced && lineStartAt(text, nameStart, lines) && !CODE_KEYWORD.test(before) && iniSection(text, lineFrom))) return hit;
   return { ...hit, code: false, ...(nameGroup === 2 && m[1] === "" ? { typed: true } : {}) };
 };
@@ -3003,5 +3040,5 @@ export const RULE_PATTERNS: Readonly<Record<string, RegExp>> = Object.freeze({
   TRAILING_SLASHES, HOME_USER, CLAUDE_SLUG, CLAUDE_PROJECTS_BEFORE, SLUG_OFF_CHARS, SLUG_USER, BOT_TRAILER, DUMP_MARKER_LINE, EMAIL, EXAMPLE_DOMAIN, NO_REPLY_LOCAL, NO_REPLY_DOMAIN, FORGE_NO_REPLY, USER_ONLY_BEFORE, PORT_PASSWORD, HOST_SHAPED, IPV4, VERSION_BEFORE, PRE_RELEASE_AFTER,
   BUILD_AFTER, RANGE_AFTER, IPV6, IPV6_GROUPS, ENV_PREFIX_BEFORE, ENV_PREFIX_AFTER, ENV_PREFIX_CHAIN, ENV_PREFIX_STATEMENT, ENV_FLAG, HELM_LIST_FLAG, HELM_SET, HELM_NAME, RESOURCE_NAME, SECRET_OBJECT_NAME, CONNECTION_PASSWORD, ADO_PAIR, CONNECTION_KEY_PAIR, BLANKS, LIBPQ_PAIR_AFTER, FORMAT_FIELD, PWD_PATH, QUERY_VALUE_STOP, QUERY_PASSWORD, ARGUMENT_TAIL, NEXT_ASSIGNMENT, ASSIGNMENT_BEFORE,
   BASE64_PEM, BASE64_STD_BEFORE, BASE64_STD_AFTER, BASE64_WRAP_BREAK, BASE64_WRAP_INDENT, BASE64_WRAP_RUN, BASE64_PEM_SPAN, BASE64_BREAK_BEFORE, K8S_SECRET_KIND, YAML_DOC_START, K8S_DATA, K8S_ENTRY, BLOCK_SCALAR, QUOTED_WHOLE, K8S_SECRET_JSON, K8S_DATA_JSON, K8S_ENTRY_JSON, DIFF_EVIDENCE, DIFF_MARKER, DIFF_FILE_HEADER,
-  KUBE_KEY_DATA, DOCKER_AUTH, DOCKER_CONFIG, COMMAND_WORD_SPLIT, OPTION_NAME, WORD_QUOTES,
+  KUBE_KEY_DATA, DOCKER_AUTH, DOCKER_CONFIG, COMMAND_WORD_SPLIT, OPTION_NAME, WORD_QUOTES, SENTENCE_MARKS, PROSE_WORDS, HUMPED_LETTERS, ONE_MARK, PROSE_AFTER,
 });

@@ -179,3 +179,21 @@ test("an ask answered at no known price reads unknown, never $0: the answer's do
   assert.equal(answer.usd, null, "unknown, never $0");
   assert.equal(bookedSpend(await runEntries(store, "run-1", ctx), "model").usd, null, "the run's model spend reads unknown");
 });
+
+test("an ask's request is cut of every value the run's redactor holds before it leaves (raw and base64), the rest of its prompt as it was", async (t) => {
+  const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
+  const CANARY = "not-a-secret-canary-scrub-1";
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const sent = [];
+  const raws = [];
+  const recorded = origin(sent);
+  const route = { provider: { api: "anthropic-messages", origin: "https://model.invalid", credential: () => `not-a-secret-${"x"}` }, model: MODEL, price, fetch: (url, init) => (raws.push(String(init?.body ?? "")), recorded(url, init)) };
+  const prompt = `Evidence: the key ${CANARY}, its base64 ${Buffer.from(CANARY).toString("base64")}. Write the job as a workflow.`;
+  await bookedAsk(route, UNCAPPED)({ prompt, maxTokens: 16_000 }, new AbortController().signal, { journal: () => store.journal(claim), flush: () => store.flush(), redact: heldRedactor(secretRedactor([CANARY])) });
+  assert.equal(raws.length, 1);
+  assert.ok(!raws[0].includes(CANARY) && !raws[0].includes(Buffer.from(CANARY).toString("base64")), `the provider was sent a held value: ${raws[0]}`);
+  assert.ok(raws[0].includes("Evidence: the key [redacted], its base64 [redacted]. Write the job as a workflow."), raws[0]);
+});

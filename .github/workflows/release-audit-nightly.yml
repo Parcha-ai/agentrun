@@ -1,8 +1,9 @@
 name: Release audit nightly
 
 # The release's package verification (scripts/verify-packages.mjs: the packed packages in a clean consumer, and the
-# consumer's production audit) on main's tip every night. npm audit reads the live advisory database, so a new high or
-# critical advisory turns this run red the morning after it is published, not in the middle of a release.
+# consumer's production audit) on main's tip every night. npm audit reads the live advisory database; the audit is report
+# only here (AGENTRUN_AUDIT=report), and a high or critical advisory no exception accepts is filed in one issue
+# (scripts/audit-issue.mjs), opened or rewritten each night and closed when none is left, instead of a red run.
 on:
   schedule:
     - cron: '41 4 * * *'
@@ -10,6 +11,14 @@ on:
 
 permissions:
   contents: read
+  issues: write
+
+# One run at a time, the scheduled one and a manual one alike: each reads the open issue before it writes, so two at once
+# could both open it. The running audit is never cancelled; a run started meanwhile waits, and a newer one replaces a
+# waiting one (GitHub keeps one pending run per group), which loses nothing: each run audits the packages anew.
+concurrency:
+  group: release-audit-nightly
+  cancel-in-progress: false
 
 jobs:
   verify-packages:
@@ -17,21 +26,28 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v4
         with:
           node-version: '24.22.3'
-          cache: npm
+          cache: pnpm
       - run: npm install --global npm@11.21.0 --ignore-scripts
-      - run: npm ci --ignore-scripts
-      - run: npm run build
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build
       # @parcha/agentrun-computer publishes the daemon, dist/computerd-linux-amd64 and -arm64, which Go builds;
       # verify-packages stops without them, before the audit.
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: packages/computer/daemon/go.mod
           cache: false
-      - run: npm run build:daemon -w @parcha/agentrun-computer
+      - run: pnpm --filter @parcha/agentrun-computer run build:daemon
       - run: node scripts/verify-packages.mjs
+        env:
+          AGENTRUN_AUDIT: report
+      - name: File the advisories in the one issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/audit-issue.mjs --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
       - name: Keep the audit report
         if: always()
         uses: actions/upload-artifact@v4

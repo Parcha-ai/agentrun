@@ -2,7 +2,8 @@
 # workspace's manifests, its packages, the console the server serves and the build scripts.
 *
 !package.json
-!package-lock.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
 !tsconfig.base.json
 !packages/
 !apps/console/
@@ -14,3 +15,12 @@
 **/node_modules
 **/dist
 **/*.tsbuildinfo
+# The test files in the packages' test folders and among the scripts, and the console's e2e folder: the image runs none,
+# and nothing the image ships is made from one, so a change to them alone leaves every layer of the build cached. Those
+# places only: a file named like a test anywhere else (a template, a skill, a source folder) stays, as the published
+# package holds it. The rest of a test folder stays, since build code may import a fixture (the console imports serve's
+# run-export golden). The console's own test files stay: its build type-checks them and Tailwind reads class names from
+# them, so its stylesheet is made from them; a change to one rebuilds the console's stage alone.
+packages/*/test/**/*.test.mjs
+scripts/**/*.test.mjs
+apps/console/e2e

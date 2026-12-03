@@ -15,10 +15,10 @@ Conformance comes first: each step ends on a command that tells you whether it's
    on one machine until it prints `exec PASS`. Make that machine the way your vendor makes them: by hand in its console;
    through the relay you ship, once it is deployed to your own account; or, on a cloud, in the cluster, group or project
    you made first. `--machine` takes whatever your `exec` takes, the id `create` answers and `get` reads (a name is fine):
-   `npm run conformance -w @parcha/agentrun-computer -- --provider ./packages/computer/dist/<vendor>.js --exec-stream --machine <machine id>`
+   `pnpm --filter @parcha/agentrun-computer run conformance --provider ./packages/computer/dist/<vendor>.js --exec-stream --machine <machine id>`
 3. Copy `e2b.ts` into [the four files](#what-you-write) and fill in [the eleven members](#the-eleven-members).
 4. Run the [whole suite between two sweeps](#prove-it) until its last line reads `core PASS`:
-   `npm run conformance -w @parcha/agentrun-computer -- --provider <vendor>`
+   `pnpm --filter @parcha/agentrun-computer run conformance --provider <vendor>`
 5. [Open the pull request](#send-it) with the report and the sweep's last line.
 
 To see a pass before you write anything, point the pre-check at a stub. It takes seconds and needs no key. Make a module
@@ -154,9 +154,9 @@ with `conformance`, as `e2b.ts` does. E2B's `createHost` in `src/conformance/e2b
 (in your console, through your relay, or in your cloud project), then run, from the repository root:
 
 ```sh
-npm ci --ignore-scripts && npm run build
+pnpm install --frozen-lockfile && pnpm run build
 export COMPUTER_<VENDOR>_API_KEY=<your key>
-npm run conformance -w @parcha/agentrun-computer -- --provider ./packages/computer/dist/<vendor>.js --exec-stream --machine <machine id>
+pnpm --filter @parcha/agentrun-computer run conformance --provider ./packages/computer/dist/<vendor>.js --exec-stream --machine <machine id>
 ```
 
 It calls `exec` and nothing else, and checks the five rules: text of every kind of code point with `\r`, `\r\n` and a
@@ -458,7 +458,7 @@ new HostedProvider(host, { daemonPath, dial: { url: process.env.AGENTRUN_PUBLIC_
   the tool user. Where the host's facts say `windowManager`, computerd starts xfwm4 itself (init `--window-manager`;
   see `daemon/internal/windowmanager`); hello's `windowManager` says how it went, and create waits on it. A machine
   minted a desktop may say `linux` (same os and arch) until its display answers; a `connect` while it says `linux`
-  fails as drift, as on exec. Every dial provider but Render (linux alone, for now) takes one, from the box image, whose
+  fails as drift, as on exec. Every dial provider but Render and Freestyle (linux alone, for now) takes one, from the box image, whose
   `desktop` step (`box/install.sh`) installs Xvfb, xfwm4, xfce4-terminal, mousepad, firefox-esr and thunar. A desktop gets the
   sandbox's size, 2 CPUs and 4 GiB by default, which holds Xvfb at 1280x800, xfwm4 and a browser:
   - **E2B**: its default on either connect, from the box template (the template's own size).
@@ -518,6 +518,52 @@ labels: a sandbox's name gives the computer's own two, and `get` and `list` read
 `dialExit` and `redial` read and rerun the same files. The image is the box image as a sandbox build of the workspace
 (`agentrun-box-<tag>`), which `prepareImage()` imports once.
 
+Freestyle ([`src/freestyle.ts`](src/freestyle.ts)) dials alone too. Its exec (`exec-await`) answers once the command
+ends, with its stdin given whole, and its SSH gateway takes a token in the username and publishes no host key to pin,
+so nothing reaches into a VM. Its API names no env and no command a VM runs at boot, so create posts the VM from the box
+image's snapshot, waits for it to read `running`, and starts `agentrun-dial` under `setsid` in one `exec-await` as
+root, with the boot env as that command's own env: the launch script on disk holds no token, and the env stays in the
+creating process for `redial`, which another process can't do. The labels are packed into the VM's metadata, and
+`list` filters by them. `dialLog`, `dialExit` and `redial` read and rerun the same files as Render's. Once the POST has
+made the VM, a later step's failure deletes it by its id, and is never a refusal, which would tell the adapter nothing
+was made. Output that echoes the token is shown as `<AGENTRUN_ATTACH_TOKEN>` in an error.
+
+The image is the box image's snapshot in the key's account, slug `agentrun-box-<recipe hash>`. `prepareImage()` finds
+it, or builds it once the way Morph's is built:
+- boot `freestyle/ubuntu`;
+- upload the recipe's files;
+- start `install.sh` detached as root, then read its exit file through `exec-await` until it's there (an install runs
+  past exec-await's 300 s);
+- snapshot the VM under that slug (`POST /v5/vms/{id}/snapshot`).
+
+The build VM is deleted on every path, and has a two-hour `ttlSeconds` besides. A slug another build took first is the
+snapshot every caller answers. `install.sh` builds on Freestyle's Ubuntu 24.04 base: Ubuntu has no `firefox-esr`, so
+the `desktop` step takes it from Mozilla's APT repository.
+
+Maritime ([`src/maritime.ts`](src/maritime.ts)) dials alone too: a command's stdin is one string given at its start.
+Once the VM reads `running`, create runs `sudo -n /usr/local/sbin/agentrun-maritime-dial` in a background command on
+the VM's own data plane, the boot env as that command's env, and keeps the command's id; `dialLog` reads its stdout and
+stderr, `dialExit` its exit code (a killed one 128 and its signal), and `redial` starts the same command again.
+Maritime boots no OCI image, so the image is the box snapshot (`agentrun-box-<recipe hash>-<build hash>`), which
+`prepareImage()` finds in the account's snapshots or builds once on `base`.
+
+Why sudo, on Maritime alone: every data-plane command runs as the VM's `user` (uid 1000) and a command has no user
+field (maritime-sdk 0.13.0 `RunParams`, `dist/index.d.ts:338-348`; its body, `dist/index.js:2877-2886`, sends `cmd`,
+`cwd`, `env`, `stdin`, `background` and `timeoutSeconds` alone), so agentrun-dial gets root through sudo. `install.sh`
+purges sudo and every sudoers file and checks they are gone; that stays as it is for every other image. The Maritime
+build alone, in the same root shell and only once `install.sh` exited 0, puts sudo back narrowed to one command: `user`
+leaves the groups `sudo` and `admin` (the build fails if either keeps a member), the launcher
+`/usr/local/sbin/agentrun-maritime-dial` (root:root 0755, `#!/bin/sh` and the `dialLaunch()` line) is written, and
+`/etc/sudoers.d/agentrun-maritime-dial` (root:root 0440, checked by `visudo -cqf` before it moves into place) holds
+`env_keep` of the six `AGENTRUN_*` boot names and `user ALL=(root) NOPASSWD: /usr/local/sbin/agentrun-maritime-dial ""`,
+nothing else. The tool user (agentrun-tool, uid 2510) has no line and is in no group of one, and init runs it with
+no_new_privs. On `base`, uid 1000 already holds sudo for every command; the build narrows it to that one.
+
+Gap, docs only: a host whose vendor keeps a started process by an id the host was answered (Maritime's command id) holds
+that id in memory, so `dialLog`, `dialExit` and `redial` answer nothing for a machine made by an earlier process of the
+server. The adapter reads them during a create, in the process that made the machine, so nothing is lost today; the
+machine is still listed and ended by any process.
+
 #### Worked example: Fly Machines
 
 [`src/fly.ts`](src/fly.ts) is a dial host on the [Machines API](https://fly.io/docs/machines/api/machines-resource/).
@@ -548,7 +594,9 @@ COMPUTER_FLY_API_TOKEN=… COMPUTER_FLY_APP=agentrun-computers-<org slug> AGENTR
 
 Render's is `COMPUTER_RENDER_API_KEY=… COMPUTER_RENDER_WORKSPACE_ID=tea-… AGENTRUN_PUBLIC_URL=https://… PORT=8080 node
 packages/serve/scripts/dial-conformance.mjs --provider render`, with `COMPUTER_RENDER_IMAGE` naming a build of your own
-in place of the box build.
+in place of the box build. Freestyle's is `AGENTRUN_COMPUTER_LIVE_FREESTYLE=1 COMPUTER_FREESTYLE_API_KEY=… AGENTRUN_PUBLIC_URL=https://… PORT=8080 node
+packages/serve/scripts/dial-conformance.mjs --provider freestyle`. It finds or builds the box snapshot first, unless
+`COMPUTER_FREESTYLE_IMAGE` names a snapshot of your own.
 
 `COMPUTER_FLY_KIND=desktop` runs the desktop suite (unset, linux); Cloudflare, Modal and Daytona's modules read `COMPUTER_CLOUDFLARE_KIND`, `COMPUTER_MODAL_KIND` and `COMPUTER_DAYTONA_KIND` the same way.
 
@@ -746,12 +794,12 @@ needs Go on your PATH, because it compiles a second copy of the daemon that repo
 the suite with your own key between two sweeps, from the repository root:
 
 ```sh
-npm ci --ignore-scripts && npm run build
-npm run build:daemon -w @parcha/agentrun-computer
+pnpm install --frozen-lockfile && pnpm run build
+pnpm --filter @parcha/agentrun-computer run build:daemon
 export AGENTRUN_COMPUTER_LIVE_<VENDOR>=1 COMPUTER_<VENDOR>_API_KEY=<your key>
 before="$(mktemp -d)/before.json"
 node packages/computer/dist/conformance/sweep.js --provider <vendor> --before "$before"
-npm run conformance -w @parcha/agentrun-computer -- --provider <vendor> --run "$(node -p 'require(process.argv[1]).run' "$before")"
+pnpm --filter @parcha/agentrun-computer run conformance --provider <vendor> --run "$(node -p 'require(process.argv[1]).run' "$before")"
 node packages/computer/dist/conformance/sweep.js --provider <vendor> --after "$before"
 ```
 

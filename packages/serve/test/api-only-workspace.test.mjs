@@ -159,6 +159,12 @@ const TABLE = {
   archiveAgent: { method: "POST", path: "/v2/agents/{agent}/archive", row: "agent" },
   unarchiveAgent: { method: "POST", path: "/v2/agents/{agent}/unarchive", row: "agent" },
   deleteAgent: { method: "DELETE", path: "/v2/agents/{agent}", row: "agent" },
+  // An agent's learning reads and a run's: what they serve, after a reset or a purge, and a file's name kept inside its
+  // agent, in learn-workspace-reads.test.mjs.
+  getAgentLearning: { method: "GET", path: "/v2/agents/{agent}/learning", row: "agent" },
+  listLearningLog: { method: "GET", path: "/v2/agents/{agent}/learning/log", row: "agent" },
+  readLearningFile: { method: "GET", path: "/v2/agents/{agent}/learning/files/workflows%2Fanswer%2FREADME.md", row: "agent" },
+  getRunLearning: { method: "GET", path: "/v2/runs/{run}/learning", row: "run" },
   getTemplate: { method: "GET", path: "/v2/templates/{template}", row: "template" },
   applyTemplate: { method: "POST", path: "/v2/templates/{template}/apply", row: "template", body: { parameters: {} } },
   deleteTemplate: { method: "DELETE", path: "/v2/templates/{template}", row: "template" },
@@ -190,7 +196,9 @@ const TABLE = {
   fireTrigger: { triggers: true },
   rotateTriggerSecret: { triggers: true },
   getCapabilities: { method: "GET", path: "/v2/capabilities", served: true },
+  getCaller: { method: "GET", path: "/v2/caller", served: true },
   getHealth: { method: "GET", path: "/v2/health", served: true },
+  getLive: { method: "GET", path: "/v2/live", served: true },
   getOpenapi: { method: "GET", path: "/v2/openapi.json", served: true },
   validateWorkflow: { method: "POST", path: "/v2/workflows/validate", served: true, body: { workflow: { v: 2, name: "nothing" } } },
   listMarketplaceTemplates: { method: "GET", path: "/v2/marketplace/templates", served: true },
@@ -540,6 +548,23 @@ test("a workspace's second delete of a package it already deleted is 404 and rem
   await assert.rejects(inWorkspace(W1, () => deleteTemplate(deps, "upload:notes")), (error) => error.code === "not_found");
   assert.deepEqual(await store.importedTemplates.keys(), [{ id: "upload:notes", workspace: W2 }], "W2's row stands");
   assert.equal(inWorkspace(W2, () => registry.get("upload:notes")).origin.sha, theirs.pkg.origin.sha, "and is the one served");
+});
+
+test("a workspace's delete at a sha whose row another process replaced on the shared store, between its read and its delete, is 412 and removes nothing", { timeout: 60_000 }, async (t) => {
+  const { store } = await storeOn(t);
+  const registry = new TemplateRegistry([]);
+  const deps = { registry, store: { importedTemplates: store.importedTemplates, settings: store.settings }, reach: async () => { throw new Error("no GitHub read here"); }, apiOnly: true };
+  const upload = (content) => ({ files: [{ path: "agent.md", encoding: "utf8", content }] });
+  const ours = await inWorkspace(W1, () => importTemplate(deps, upload(UPLOADED), AbortSignal.timeout(30_000)));
+  assert.equal(ours.status, 201);
+  const theirs = "b".repeat(64);
+  const racing = { ...deps, store: { importedTemplates: { ...store.importedTemplates, remove: async (id, workspace, read) => {
+    // Another server on the same store stores its upload of the name over this one's row first.
+    await store.importedTemplates.put({ id, source: id, sha: theirs, publisher: "", files: {} }, workspace);
+    return store.importedTemplates.remove(id, workspace, read);
+  } }, settings: store.settings } };
+  await assert.rejects(inWorkspace(W1, () => deleteTemplate(racing, "upload:notes", ours.pkg.origin.sha)), (error) => error.code === "precondition_failed" && error.message.includes(`sha ${theirs}`));
+  assert.equal((await store.importedTemplates.stamp("upload:notes", W1))?.sha, theirs, "the other server's row stands");
 });
 
 test("the operator's import of a name sent between a workspace's template delete's store delete and its registry's is its own: it waits for no name the delete holds, and stands kept and served", { timeout: 60_000 }, async (t) => {
@@ -987,21 +1012,93 @@ test("capabilities say whether this server keeps workspaces apart: features.work
   const check = (body) => assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/Capabilities" }, body), [], JSON.stringify(body.features.workspaces));
   for (const answer of [await unscoped(scoped, "GET", "/v2/capabilities"), await inW1(scoped, "GET", "/v2/capabilities")]) {
     assert.equal(answer.status, 200, answer.text);
-    assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, routes });
+    assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: true, routes });
     check(answer.body);
   }
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: "yes", required_for_tokens: true, routes }), [], "the positive control: a wrong value is seen");
-  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, routes }), [], "required_for_tokens is required");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: "yes", required_for_tokens: true, echoed: true, routes }), [], "the positive control: a wrong value is seen");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, echoed: true, routes }), [], "required_for_tokens is required");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, routes }), [], "echoed is required");
+  assert.notDeepEqual(schemaProblems(doc, described, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: true, echoed: "yes", routes }), [], "echoed is a boolean");
   // API-only with no token that must send it: a request without the header is served unscoped.
   const open = await scopedServer(t, { workspaceTokens: [] });
   const openAnswer = await unscoped(open, "GET", "/v2/capabilities");
-  assert.deepEqual(openAnswer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: false, routes });
+  assert.deepEqual(openAnswer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: true, required_for_tokens: false, echoed: true, routes });
   check(openAnswer.body);
   const whole = await serve(t, { runner: false });
   const answer = await whole.api("GET", "/capabilities");
   assert.equal(answer.status, 200);
-  assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: false, required_for_tokens: false, routes }, "a server that is not API-only refuses the header");
+  assert.deepEqual(answer.body.features.workspaces, { header: "AgentRun-Workspace", enforced: false, required_for_tokens: false, echoed: false, routes }, "a server that is not API-only refuses the header, and so echoes none");
   check(answer.body);
+});
+
+test("every answer to a request served in a workspace names that workspace in the AgentRun-Workspace header (JSON, an event stream, a file's bytes, HEAD, 201, 202, 204, an idempotent replay, a 404); no answer to an unscoped or refused request does", { timeout: 180_000 }, async (t) => {
+  const server = await scopedServer(t);
+  const w1 = { ...(await seedW1(server)), file: await reserved(inW1, server, "notes.md") };
+  const echoed = (answer) => answer.headers.get("agentrun-workspace");
+  const bodyOf = (op) => (op.body === undefined ? {} : { body: op.body });
+  const pathOf = (op) => (op.row ? op.path.replace(`{${op.row}}`, encodeURIComponent(w1[op.row])) : op.path);
+  // Every operation of the table that names a path, sent in W2: W1's row reads as missing (404), a list or a served
+  // operation answers 200. Each answer names W2, whatever its status. A GET of W1's own rows names W1, and the operator's
+  // unscoped GET names none.
+  let swept = 0;
+  for (const [name, op] of Object.entries(TABLE)) {
+    if (!op.method) continue;
+    const theirs = await inW2(server, op.method, pathOf(op), bodyOf(op));
+    assert.equal(echoed(theirs), W2, `${name} in W2 (${theirs.status}): ${theirs.text.slice(0, 200)}`);
+    swept += 1;
+    if (op.method !== "GET") continue;
+    const own = await inW1(server, op.method, pathOf(op));
+    assert.equal(echoed(own), W1, `${name} in W1 (${own.status})`);
+    const operator = await unscoped(server, op.method, pathOf(op));
+    assert.equal(echoed(operator), null, `${name} unscoped (${operator.status}) names no workspace`);
+  }
+  assert.ok(swept >= 50, `the sweep covered ${swept} operations`);
+  // A workspace's MCP server names (mcp-workspace.ts), outside the table's paths.
+  assert.equal(echoed(await inW1(server, "GET", "/v2/settings/mcp-server-names")), W1);
+
+  // JSON.
+  const run = await inW1(server, "GET", `/v2/runs/${w1.run}`);
+  assert.deepEqual([run.status, run.headers.get("content-type"), echoed(run)], [200, "application/json", W1], run.text);
+  // HEAD.
+  const head = await inW1(server, "HEAD", `/v2/agents/${w1.agent}`);
+  assert.deepEqual([head.status, echoed(head)], [200, W1]);
+  // The timeline's event stream: its head names the workspace before any event is written.
+  const stream = new AbortController();
+  t.after(() => stream.abort());
+  const live = await fetch(`${server.url}/v2/runs/${w1.run}/timeline`, { headers: { authorization: `Bearer ${SCOPED}`, "agentrun-workspace": W1, accept: "text/event-stream" }, signal: stream.signal });
+  assert.deepEqual([live.status, live.headers.get("content-type"), echoed(live)], [200, "text/event-stream", W1]);
+  stream.abort();
+  // A file's bytes (an agent's home file), and the 204 of its delete.
+  const home = agentHomeFolder(server.data, w1.agent);
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "notes.md"), "kept");
+  const read = await inW1(server, "GET", `${homeFiles(w1.agent)}/notes.md`);
+  assert.deepEqual([read.status, read.text, echoed(read)], [200, "kept", W1]);
+  const removed = await inW1(server, "DELETE", `${homeFiles(w1.agent)}/notes.md`);
+  assert.deepEqual([removed.status, echoed(removed)], [204, W1]);
+  // A 201 (an agent made), a 202 with its Location (a run started), and that start's idempotent replay.
+  const made = await inW1(server, "POST", "/v2/agents", { body: { definition: { version: 1, name: "W1 second", instructions: "Answer.", skills: [], tools: [] } } });
+  assert.deepEqual([made.status, echoed(made)], [201, W1], made.text);
+  const key = { "idempotency-key": `echo-${randomBytes(4).toString("hex")}` };
+  const started = await inW1(server, "POST", `/v2/agents/${w1.agent}/runs`, { body: { input: { content: "Again." } }, headers: key });
+  assert.deepEqual([started.status, Boolean(started.headers.get("location")), echoed(started)], [202, true, W1], started.text);
+  const replayed = await inW1(server, "POST", `/v2/agents/${w1.agent}/runs`, { body: { input: { content: "Again." } }, headers: key });
+  assert.deepEqual([replayed.status, replayed.headers.get("idempotent-replayed"), echoed(replayed)], [202, "true", W1], replayed.text);
+  // The same name in two workspaces is never mixed up: each answer names its own request's.
+  const [one, two] = await Promise.all([inW1(server, "GET", "/v2/agents"), inW2(server, "GET", "/v2/agents")]);
+  assert.deepEqual([echoed(one), echoed(two)], [W1, W2]);
+
+  // Refused before it is served in a workspace: none of these answers names one.
+  assert.equal(echoed(await send(server, "GET", "/v2/runs")), null, "a listed token without the header (403)");
+  assert.equal(echoed(await send(server, "GET", "/v2/runs", { workspace: "has space" })), null, "a malformed name (400)");
+  assert.equal(echoed(await send(server, "GET", "/v2/runs", { workspace: W1, token: null })), null, "no server token (400)");
+  assert.equal(echoed(await inW1(server, "GET", "/v2/usage")), null, "an operation outside WORKSPACE_ROUTES (403 not_scoped)");
+  assert.equal(echoed(await inW1(server, "GET", "/v2/nothing-here")), null, "no route (404)");
+  const whole = await serve(t, { runner: false });
+  const refused = await fetch(`${whole.url}/v2/runs`, { headers: { authorization: `Bearer ${whole.token}`, "agentrun-workspace": W1 } });
+  assert.deepEqual([refused.status, echoed(refused)], [400, null], "a server that is not API-only refuses the header and echoes none");
+  const plain = await fetch(`${whole.url}/v2/runs`, { headers: { authorization: `Bearer ${whole.token}` } });
+  assert.deepEqual([plain.status, echoed(plain)], [200, null]);
 });
 
 test("a scoped request's files are its workspace's: made in it, read, sent and deleted in it alone, listed in it page by page, and its own runs take them", { timeout: 120_000 }, async (t) => {

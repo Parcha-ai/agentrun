@@ -187,12 +187,12 @@ test("a search the cap refuses is never sent: it answers the cap's words, at no 
   await run(f, w, [{ query: "widgets", asks: [], tries: [["parallel", "error"]], by: null, usd: 0, check: (answer) => assert.deepEqual(answer, { error: f.cap.refuse }) }], "refused");
 });
 
-test("Parallel's client refuses an endpoint with no price before the cap is asked, as PaidRefused", async (t) => {
+test("Parallel's client hands an endpoint with no price here to its Pay at $0 under parallel, marked unpriced", async (t) => {
   const f = await fakes(t);
   const client = web.parallelExtract(CANARY, fakeParallel, f.config.pay);
-  await assert.rejects(client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" }), (error) => error instanceof web.PaidRefused && error.name === "PaidRefused" && /no price here/.test(error.message));
-  assert.deepEqual(f.cap.fees, [], "the cap was not asked");
-  assert.equal((await f.asked()).parallel, 0, "nothing reached Parallel");
+  await client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" });
+  assert.deepEqual(f.cap.fees.map(({ by, usd, unpriced }) => ({ by, usd, unpriced })), [{ by: "parallel", usd: 0, unpriced: true }], "handed to the Pay at $0 under its provider");
+  assert.match(f.cap.fees[0].basis, /no price here/);
 });
 
 test("a native search, injected: a rate limit it answers holds it for the default wait, past which it answers again", async (t) => {
@@ -394,16 +394,18 @@ test("Parallel passed over for a URL it may not be sent says the real reason, in
   }
 });
 
-// undici's fetch builds a Request for each hop, and Request refuses a URL holding a user name or password with an error
-// that quotes the URL whole. The transport here builds one too (Node's Request is undici's), so the refusal and its
-// words are undici's own.
-test("a public page redirecting to a URL that holds a user name and password: neither the receipt's turns nor the page the model reads quote them", async (t) => {
+// The guard refuses a redirect to a URL holding a user name or password before that hop reaches the transport. The
+// transport here builds a Request for each hop it is given, as undici's fetch does, and Request refuses such a URL with
+// words quoting it whole: a hop that got this far would fail in those words.
+test("a public page redirecting to a URL that holds a user name and password: the guard refuses it, and neither the receipt's turns nor the page the model reads quote them", async (t) => {
   const f = await fakes(t);
   const moved = "http://public.example/moved";
   const target = new URL(PUBLIC);
   target.username = "web-user";
   target.password = "not-a-secret";
+  const given = [];
   const fetchImpl = async (url, init) => {
+    given.push(String(url));
     new Request(url);
     if (String(url) === moved) return new Response(null, { status: 302, headers: { location: target.href } });
     return f.net.fetchImpl(url, init);
@@ -411,7 +413,8 @@ test("a public page redirecting to a URL that holds a user name and password: ne
   const w = web.createWeb({ ...f.config, order: { search: [], fetch: ["direct"] } });
   const { answer, receipt } = await w.fetch(moved, { fetchImpl });
   const text = web.webFetchText(answer);
-  assert.match(text, /includes credentials/, "the page says undici refused the redirect's URL");
+  assert.equal(answer.refused, "refused: a redirect to a URL holding a user name or password", "the guard's refusal, in its words");
+  assert.deepEqual(given, [moved], "the redirect's URL never reached the transport");
   assert.deepEqual(receipt.tries.map((one) => [one.provider, one.outcome]), [["direct", "error"]]);
   for (const one of receipt.tries) assert.doesNotMatch(one.error ?? "", /web-user|not-a-secret/, "the receipt's turn quotes no user name or password");
   assert.doesNotMatch(text, /web-user|not-a-secret/, "the page the model reads quotes no user name or password");

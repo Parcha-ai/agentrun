@@ -1,7 +1,7 @@
 // The guarded direct fetch: one page through the injected public-host guard. A refusal or a failure is a Page with ok
 // false, never a throw. With no guard nothing is fetched.
 import { type Guard, type GuardOptions, isRefused } from "../guard.js";
-import { askedUrl, clip, linksWithin, type Page, type Part, partOfRead, type Read, TIMEOUT_MS, TITLE_CAP, textOf, type Unread, URL_MAX, withoutCredentials, withoutUserinfo } from "../page.js";
+import { askedUrl, clip, linksWithin, PAGE_MAX_BYTES, type Page, type Part, partOfRead, type Read, TIMEOUT_MS, TITLE_CAP, textOf, type Unread, URL_MAX, withoutCredentials, withoutUserinfo } from "../page.js";
 import { defineProvider, type ProviderRun } from "../provider.js";
 import { bare, type Failure, type FailureClass } from "../search.js";
 import { linksOf } from "../text-urls.js";
@@ -33,23 +33,31 @@ async function readTyped(url: unknown, guard: Guard | undefined, options: GuardO
   if (!guard) return failed("refused", "NO_GUARD", { error: "no public-host guard was given, so nothing is fetched directly" });
   try {
     const signal = AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), ...(options.signal ? [options.signal] : [])]);
-    const answer = await guard.fetch(url, { ...options, signal });
+    // A body past the guard's cap is read to the cap and answered as the page's start (cut_bytes), never refused whole.
+    const answer = await guard.fetch(url, { ...options, signal, cut: true });
     if (answer.body === null) return failed(answer.status >= 500 ? "infra" : "error", `PAGE_${answer.status}`, { url: clip(withoutCredentials(answer.url), URL_MAX), status: answer.status, error: `the page answered ${answer.status}` });
     // The caller's stop reaches the read too; the timeout is the network's, and the reader keeps its own deadline.
     const read = guard.html && /html/i.test(answer.contentType) ? await guard.html(answer.body, answer.url, options.signal ? { signal: options.signal } : {}) : null;
     const page = read ?? { title: "", text: answer.body, links: linksOf(answer.body) };
+    // The guard's cap, which the direct fetch never lowers: pi-browser's PUBLIC_MAX_BYTES, PAGE_MAX_BYTES here.
+    const cut = answer.cut ? { cut_bytes: PAGE_MAX_BYTES } : {};
     return {
       ok: true,
       url: clip(withoutCredentials(answer.url), URL_MAX),
       status: answer.status,
       title: clip(page.title, TITLE_CAP),
-      ...textOf(page.text, !read?.truncated),
-      ...(read?.truncated ? { html_chars: read.html_chars! } : {}),
+      // A body cut at the cap: its text is the page's start, its length not the page's, and readPage's html_chars, the
+      // length of what it was handed, not the page's either.
+      ...textOf(page.text, !read?.truncated && !answer.cut),
+      ...(read?.truncated && !answer.cut ? { html_chars: read.html_chars! } : {}),
+      ...cut,
       ...(read?.converted === "text" ? { converted: "text" as const } : {}),
       ...linksWithin(page.links),
+      // The reader resolved only the page's first links (pi-browser's readPage caps): links_omitted counts within those.
+      ...(read?.links_truncated ? { links_truncated: true as const } : {}),
     };
   } catch (error) {
-    // Never a URL's user name or password: undici's refusal of a redirect to a URL holding them quotes it whole.
+    // Never a URL's user name or password: an error may quote a URL whole (undici's refusal of one does).
     const message = withoutUserinfo((error as Error)?.message ?? String(error));
     if (isRefused(error)) return failed("refused", "GUARD", { refused: message });
     // Typed as every provider types a thrown failure (thrownFailure); the page says what the error said, whole.
