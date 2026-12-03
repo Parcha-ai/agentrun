@@ -11,7 +11,8 @@ import type { App, Image, ModalClient, Sandbox, SandboxCreateParams } from "moda
 import { boxImageRef } from "./box-image.js";
 import { MODAL } from "./descriptors/modal.js";
 import { DEFAULT_CPUS, DEFAULT_MEMORY_MB, WORK } from "./drift.js";
-import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { createHash } from "node:crypto";
+import { type HostCall, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { AGENTRUN_DIAL, PID_WRAPPER, pidKill, pidStderr } from "./hosted/scripts.js";
@@ -147,6 +148,8 @@ const MAX_TAGS = 10;
 const MAX_TAG_BYTES = 512;
 /** "a timeout of up to 24 hours" (guide/sandboxes#timeouts). */
 const MAX_LIFETIME_MS = 24 * 60 * 60 * 1000;
+/** How long Modal keeps a baked image (snapshotFilesystem's ttlMs): a day, then it is baked again. */
+const BAKE_TTL_MS = 24 * 60 * 60 * 1000;
 /** Modal's own default request (guide/sandbox-resources, "Pay for what you use"): a spec's sizes are limits, as in Docker. */
 const CPU_REQUEST = 0.125;
 const MEMORY_REQUEST_MIB = 128;
@@ -225,6 +228,30 @@ class ModalHost implements MachineHost {
 			labels: { count: MAX_TAGS, bytes: MAX_TAG_BYTES, packed: { unpacked: true } },
 		};
 		if (connect === "exec") this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
+		// The account is the client's token id (public, never the secret) with its server and the app: no token id in the
+		// client's profile, no account to scope an image to, and no bake.
+		const { serverUrl, tokenId } = (sdk as { profile?: { serverUrl?: unknown; tokenId?: unknown } }).profile ?? {};
+		if (connect === "exec" && typeof tokenId === "string" && tokenId !== "") {
+			this.bake = {
+				scope: createHash("sha256").update(`modal\n${String(serverUrl)}\n${tokenId}\n${app}`).digest("hex"),
+				snapshot: (id, _name, ctx) => this.#snapshot(id, ctx),
+				forget: async (image) => {
+					await this.#sdk.images.delete(image);
+				},
+			};
+		}
+	}
+
+	readonly bake?: MachineBake;
+
+	/**
+	 * The seed's filesystem as an image (Sandbox.snapshotFilesystem), which creates open by its id (images.fromId), kept by
+	 * Modal for BAKE_TTL_MS: one whose process ended without forgetting it is dropped by Modal then.
+	 */
+	async #snapshot(id: string, ctx: HostCall): Promise<{ image: string; expiresAt: Date }> {
+		const sandbox = await this.#sandbox(id);
+		const made = await sandbox.snapshotFilesystem({ timeoutMs: ctx.timeoutMs, ttlMs: BAKE_TTL_MS });
+		return { image: made.imageId, expiresAt: new Date(Date.now() + BAKE_TTL_MS) };
 	}
 
 	errorCode(error: unknown): ComputerErrorCode {

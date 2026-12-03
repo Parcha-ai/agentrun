@@ -957,7 +957,8 @@ async function carrySetup(t, key, { fetch, hold, refuse, holdRequest, stopped })
   const logged = [];
   const p = await startModelProxy({ policy, model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks: booking.models, price: () => 0.001, fetch, log: (message, detail) => logged.push({ message, ...detail }) }, KEY);
   const read = () => store.read(key);
-  const of = async (kind) => (await read()).filter((r) => r.kind === kind).map((r) => r.data);
+  // An answered turn's record says when it was booked (`at`); the rest is compared whole.
+  const of = async (kind) => (await read()).filter((r) => r.kind === kind).map(({ data: { at: _at, ...data } }) => data);
   const reopen = async () => (await modelPortFor(await store.open(key), { key })).bookCut();
   return { p, logged, read, of, reopen, RUNNER_RECORDS };
 }

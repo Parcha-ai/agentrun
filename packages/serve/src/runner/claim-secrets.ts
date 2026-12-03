@@ -13,7 +13,7 @@ import { readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { BROWSER_FIELDS, keysFor, needsOf, RUN_SECRETS, type RunNeeds } from "../run-secrets.js";
 import { BUILTIN_OWN_KEYS } from "../harness-table.js";
 import { DECISION_KEYS, withoutSecrets } from "../secrets.js";
-import { getSealedKey } from "../server-keys.js";
+import { getSealedKey, getSealedKeys } from "../server-keys.js";
 import { handingBack, PLAN_PROVIDER, planOf, type PlanReader, planReaderOf, withPlan } from "../chatgpt-plan.js";
 import type { SealedKeys } from "../store/store.js";
 import { handsJevWeb, handsParallel } from "../tool-plane.js";
@@ -29,11 +29,6 @@ import { type Claim, StoreLaunchMissing } from "../store/store.js";
 import { withRequestMetadata } from "../request-metadata.js";
 import { withFetchRun } from "../fetch-budget.js";
 
-/** Whether key `name` goes to a run of `plane`: Firecrawl's only where a web tool picks keyed Firecrawl (a web token
- *  for its owner's connection, or a key); any other key as before. */
-const webKeyForPlane = (name: string, plane: RunLaunch["plane"] | undefined): boolean =>
-  name !== "FIRECRAWL_API_KEY" || (plane !== undefined && (plane.web_search === "firecrawl" || plane.web_fetch === "firecrawl"));
-
 /** Every server secret a run might be handed (runs.ts RUN_SECRETS is the tool and model keys; the decision keys go beside
  *  them). Read from the store into a working environment, then scoped to the run below. */
 const CANDIDATES: readonly string[] = [...new Set([...RUN_SECRETS, ...DECISION_KEYS])];
@@ -44,7 +39,7 @@ export interface ClaimSecretsDeps {
   /** `put`, `replaceIf`, `removeIf` and `clock` for the ChatGPT sign-in alone, which a run renews and seals again under a
    *  lease on the store's clock (chatgpt-plan.ts). `runs.launch` for a claim given its run's id: its launch's sealed
    *  column, which holds the run's own tool keys. */
-  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get" | "put" | "replaceIf" | "removeIf" | "clock">; readonly runs?: RunLaunchReader };
+  readonly store: { readonly sealedKeys: Pick<SealedKeys, "get" | "getMany" | "put" | "replaceIf" | "removeIf" | "clock">; readonly runs?: RunLaunchReader };
   /** The runner's seal key: with none, no saved key is opened, and only the environment's values are read. */
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv;
@@ -117,7 +112,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   const savedGateway = savedGatewayIn(deps.env ?? {});
   // A model key is never enumerable, as withModelKeys lays a route's, but unlike a route's it stays writable and deletable
   // (withoutModelKeys drops it); a tool key is a plain value, which its tools read and hand on.
-  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && webKeyForPlane(name, launch.plane) && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
+  for (const name of keysFor(scoped, working)) if (working[name] !== undefined && !(savedGateway && name === GATEWAY_KEY_ENV) && !(keyless && MODEL_KEY_NAMES.includes(name)) && !(modelRefused && BUILTIN_OWN_KEYS.includes(name))) Object.defineProperty(env, name, { value: working[name], enumerable: !MODEL_KEY_NAMES.includes(name), writable: true, configurable: true });
   // TypeSafe's key is a model key: a run whose model sends none (keyless) is not handed it for Jev's web ranking either,
   // and its web tools answer unranked.
   const decision = decisionKeysFor(working, { providers: needs.decisionProviders, parallelWeb: launch.plane ? handsParallel(launch.plane) : false, jevWeb: launch.plane && !keyless ? handsJevWeb(launch.plane, working, needs.harness) : false });
@@ -128,7 +123,7 @@ export async function claimSecrets(deps: ClaimSecretsDeps & PlanHandBack & { rea
   if (runId !== undefined && deps.sealKey && deps.store.runs) {
     const carried = await openRunKeys({ runs: deps.store.runs, sealKey: deps.sealKey }, runId);
     const declared = carried ? declaredFrom(needs, revision) : [];
-    const laid = Object.entries(carried ?? {}).filter(([name]) => declared.includes(name) && webKeyForPlane(name, launch.plane));
+    const laid = Object.entries(carried ?? {}).filter(([name]) => declared.includes(name));
     if (laid.length) {
       if (!deps.redact) throw new Error(`Run ${runId} carries its own tool keys (${laid.map(([name]) => name).join(", ")}), and this claim has no redactor to cut them from what the run writes: none is laid.`);
       deps.redact.carry(runId, laid.map(([, value]) => value));
@@ -173,13 +168,16 @@ function reachesPlan(env: NodeJS.ProcessEnv, needs: RunNeeds, revision: Revision
  *  a key the run does not need is never put on the environment its tools run under. The server process's own environment
  *  value wins over the store's by the same name (the secrets rule 4: env always overrides a pasted value), so a key set
  *  where the server starts is not shadowed by a stale one saved in the store. `unread`: names the claim never lays, read
- *  from neither. */
+ *  from neither. The store's are one read of the rows of every name the environment does not hold (getSealedKeys), never a
+ *  read a row: each is a round trip on the way to the run's first model request. */
 async function workingEnv(deps: ClaimSecretsDeps, unread: readonly string[] = []): Promise<NodeJS.ProcessEnv> {
   const working: NodeJS.ProcessEnv = { ...withoutSecrets(deps.env ?? {}) };
+  const wanted = CANDIDATES.filter((name) => !unread.includes(name));
   // A name present with no value (`-e NAME`, an empty optional secret) is not a key: the store's saved one stands.
-  for (const name of CANDIDATES) {
-    if (unread.includes(name)) continue;
-    const value = await savedKey(deps, name);
+  const fromStore = wanted.filter((name) => !deps.env?.[name]);
+  const saved = deps.sealKey ? await getSealedKeys(deps.store, deps.sealKey, fromStore) : new Map<string, string>();
+  for (const name of wanted) {
+    const value = deps.env?.[name] || saved.get(name);
     if (value !== undefined) working[name] = value;
   }
   return working;
@@ -449,6 +447,14 @@ export function layGatewayRunKey(env: NodeJS.ProcessEnv, runKey: HeldModelKey | 
 /** Whether the claim opened a key of the run's own at its start: its routes then carry that key alone, its tools hold no
  *  model key, and no saved key is read for it. */
 export const keyedAtClaim = (runKey: ClaimModelKey | undefined): boolean => runKey?.key() !== undefined;
+
+/** Whether the run still holds the key it held at its claim, asked at each request: a key minted with the run's launch,
+ *  whose budget its limits say (run-limits.ts modelKeyUsdOf). A key a message hands it later is that turn's, budgeted
+ *  by its caller apart from the launch and with none of the run's earlier spend on it, so it reads false. */
+export const onClaimKey = (runKey: ClaimModelKey | undefined): (() => boolean) => {
+  const first = runKey?.key();
+  return () => first !== undefined && runKey?.key() === first;
+};
 
 /** Whether the server has a gateway (AGENT_MODEL_BASE_URL) and holds no key for it, in the runner's environment or saved:
  *  claimSpendOff's spend with no key to pay it. The gateway's key alone is read, never another saved model key. */

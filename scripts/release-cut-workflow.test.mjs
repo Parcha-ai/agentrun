@@ -78,8 +78,8 @@ test('release.yml locks pypi and box, one group each, and nothing else; publish 
   const [packagesAt, launcherAt] = [names.indexOf(PUBLISH_STEPS.packages), names.indexOf(PUBLISH_STEPS.launcher)];
   assert.ok(packagesAt > 0 && launcherAt === packagesAt + 1, 'the steps the verify job and the launcher wait read, by those names, in that order');
   const launcher = publish.steps[launcherAt];
-  const order = ['verify-published.mjs --package "$1" --pins', 'release-cut.mjs --wait-for-older-launchers --tag "$(cat "$dir/tag")"', 'npm publish'].map(part => launcher.run.indexOf(part));
-  assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], 'the launcher waits for its pins, then for the older launchers, then uploads');
+  const order = ['verify-published.mjs --package "$1" --pins --self', 'release-cut.mjs --wait-for-older-launchers --tag "$(cat "$dir/tag")"', 'npm dist-tag add "$spec" "$tag"'].map(part => launcher.run.indexOf(part));
+  assert.ok(order[0] > 0 && order[0] < order[1] && order[1] < order[2], 'the launcher waits for its pins and itself, then for the older launchers, then its tag moves');
   assert.equal(launcher.env.GH_TOKEN, '${{ github.token }}', 'it reads the release runs');
   assert.equal(publish.permissions.actions, 'read', 'and their jobs');
   assert.match(publish.steps[launcherAt + 1].run, /publish-dist-tag\.mjs --package "\$package" --tag latest --read-back/, 'then reads latest back');

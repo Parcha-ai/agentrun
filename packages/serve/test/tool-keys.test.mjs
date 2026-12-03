@@ -20,8 +20,8 @@ import { agent, call, client, cookieOf, FAUX, follow, harnessData, printed, scra
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
-
-const KEYS = ["PARALLEL_API_KEY", "FIRECRAWL_API_KEY", "MONID_API_KEY", "BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PARTICLE_API_KEY", "AGENTRUN_SEAL_KEY"];
+const KEYS = ["FIRECRAWL_API_KEY", "PARALLEL_API_KEY", "MONID_API_KEY", "BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY", "TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "PARTICLE_API_KEY", "AGENTRUN_SEAL_KEY"];
+const PARALLEL_ROW = TOOL_KEYS.find((row) => row.id === "parallel");
 const sealKey = () => randomBytes(32).toString("base64");
 /** A throwaway value: none is a real key. */
 const made = () => `not-a-secret-${randomBytes(12).toString("hex")}`;
@@ -96,15 +96,16 @@ test("a key saved by name is kept sealed over the store: GET says which fields a
   assert.equal((await api("PUT", "/settings/tool-keys/browserbase", { values: { BROWSERBASE_PROJECT_ID: values.BROWSERBASE_PROJECT_ID } })).status, 204, "one field of two, the other kept");
   const listed = await api("GET", "/settings/tool-keys");
   assert.equal(listed.status, 200);
-  assert.deepEqual(fieldsOf(listed.body), { PARALLEL_API_KEY: STORED, FIRECRAWL_API_KEY: UNSET, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: STORED, BROWSERBASE_PROJECT_ID: STORED, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET });
+  assert.deepEqual(fieldsOf(listed.body), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: STORED, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: STORED, BROWSERBASE_PROJECT_ID: STORED, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET });
   // A model key's harnesses: pi and its provider's own, every one installed and with room here, none saved yet.
   assert.deepEqual(listed.body.keys.map((k) => [k.id, k.kind, k.unlocks, k.harnesses]), [
+    ["firecrawl", "tool", ["web_search", "web_fetch"], ["pi", "claude-agent", "codex", "opencode"]],
     ["parallel", "tool", ["web_fetch", "web_search", "decisions.parallel"], ["pi", "claude-agent", "codex", "opencode"]],
-    ["firecrawl", "tool", ["web_fetch", "web_search"], ["pi", "claude-agent", "codex", "opencode"]],
     ["monid", "tool", ["monid:*"], ["pi", "claude-agent", "codex", "opencode"]],
     ["browserbase", "tool", ["browser"], ["pi", "claude-agent", "codex", "opencode"]],
     ["kernel", "tool", ["browser"], ["pi", "claude-agent", "codex", "opencode"]],
     ["typesafe", "tool", ["decisions.jev"], []],
+    ["fal", "tool", ["fal"], ["pi", "claude-agent", "codex", "opencode"]],
     ["anthropic", "model", [], ["pi", "claude-agent"]],
     ["openai", "model", [], ["pi", "codex", "opencode"]],
     ["particle", "model", [], ["pi"]],
@@ -120,7 +121,7 @@ test("a key saved by name is kept sealed over the store: GET says which fields a
   }
   holdsNone(storeBytes(data), keyForms(key), "the store");
   assert.equal((await api("DELETE", "/settings/tool-keys/browserbase")).status, 204);
-  assert.deepEqual(fieldsOf((await api("GET", "/settings/tool-keys")).body), { PARALLEL_API_KEY: STORED, FIRECRAWL_API_KEY: UNSET, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: UNSET, BROWSERBASE_PROJECT_ID: UNSET, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET });
+  assert.deepEqual(fieldsOf((await api("GET", "/settings/tool-keys")).body), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: STORED, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: UNSET, BROWSERBASE_PROJECT_ID: UNSET, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET });
 });
 
 test("each key unlocks only what capabilities bind, a tool or a decision provider, and runs on the union of those tools' harnesses; a name bound later shows with no edit to the key table", async (t) => {
@@ -149,7 +150,7 @@ test("each key unlocks only what capabilities bind, a tool or a decision provide
   }
   // Bound later: once capabilities list web_search, the key table's own name shows it.
   const later = [{ name: "web_fetch", harnesses: ["pi", "claude-agent", "codex"] }, { name: "web_search", harnesses: ["pi"] }];
-  assert.deepEqual(unlockedBy(TOOL_KEYS[0].unlocks, later, [{ id: "jev" }]), { unlocks: ["web_fetch", "web_search"], harnesses: ["pi", "claude-agent", "codex"] }, "no parallel provider, no decisions.parallel");
+  assert.deepEqual(unlockedBy(PARALLEL_ROW.unlocks, later, [{ id: "jev" }]), { unlocks: ["web_fetch", "web_search"], harnesses: ["pi", "claude-agent", "codex"] }, "no parallel provider, no decisions.parallel");
   // A harness the server lists beyond the built-in ones (Goose, once installed) is named where its tools run on it, after
   // them; a catalog source's row, whose tools run on every harness, names it too.
   const withGoose = [{ name: "web_fetch", harnesses: ["goose", "pi", "claude-agent"] }, { name: "web_search", harnesses: ["pi"] }];
@@ -159,7 +160,7 @@ test("each key unlocks only what capabilities bind, a tool or a decision provide
   // A key of another kind (a model's; none yet) unlocks no tool, and is for the harnesses this server offers.
   const offers = [{ id: "pi", available: true }, { id: "claude-agent", available: true }, { id: "codex", available: false }];
   assert.deepEqual(rowUnlocks({ kind: "model", unlocks: [] }, later, [], offers), { unlocks: [], harnesses: ["pi", "claude-agent"] });
-  assert.deepEqual(rowUnlocks(TOOL_KEYS[0], later, [{ id: "jev" }], offers), unlockedBy(TOOL_KEYS[0].unlocks, later, [{ id: "jev" }]), "a tool row, as before");
+  assert.deepEqual(rowUnlocks(PARALLEL_ROW, later, [{ id: "jev" }], offers), unlockedBy(PARALLEL_ROW.unlocks, later, [{ id: "jev" }]), "a tool row, as before");
   // A harness unavailable only for want of a model key (its offer's `keys`) is the row's when its key is among them.
   const keyless = [{ id: "pi", available: true }, { id: "claude-agent", available: false, keys: ["ANTHROPIC_API_KEY"] }, { id: "codex", available: false, keys: ["OPENAI_API_KEY", "OPENROUTER_API_KEY"] }];
   const model = (id) => TOOL_KEYS.find((row) => row.id === id);
@@ -266,7 +267,7 @@ test("a field the server is started with is the server's: GET says so, PUT and D
   assert.equal((await api("PUT", "/settings/tool-keys/browserbase", { values: { BROWSERBASE_API_KEY: made() } })).status, 409);
   assert.equal((await api("PUT", "/settings/tool-keys/browserbase", { values: { BROWSERBASE_PROJECT_ID: made() } })).status, 204);
   const view = (await api("GET", "/settings/tool-keys")).body;
-  assert.deepEqual(fieldsOf(view), { PARALLEL_API_KEY: { set: true, source: "server" }, FIRECRAWL_API_KEY: UNSET, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: { set: true, source: "server" }, BROWSERBASE_PROJECT_ID: STORED, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET });
+  assert.deepEqual(fieldsOf(view), { FIRECRAWL_API_KEY: UNSET, PARALLEL_API_KEY: { set: true, source: "server" }, MONID_API_KEY: UNSET, BROWSERBASE_API_KEY: { set: true, source: "server" }, BROWSERBASE_PROJECT_ID: STORED, KERNEL_API_KEY: UNSET, TYPESAFE_API_KEY: UNSET, FAL_KEY: UNSET, ANTHROPIC_API_KEY: UNSET, OPENAI_API_KEY: UNSET, OPENROUTER_API_KEY: UNSET, PARTICLE_API_KEY: UNSET });
   for (const value of Object.values(server)) holdsNone(JSON.stringify(view) + JSON.stringify(refused.body), formsOf(value), "an answer");
   assert.equal((await api("DELETE", "/settings/tool-keys/browserbase")).status, 204, "its stored field goes; the server's stays");
   assert.deepEqual(fieldsOf((await api("GET", "/settings/tool-keys")).body).BROWSERBASE_PROJECT_ID, UNSET);
@@ -417,7 +418,7 @@ test("a key saved is read by name with no restart: capabilities lose the tool's 
   const reason = "it needs a Browserbase key: save one in Settings → API Keys (or set BROWSERBASE_API_KEY and BROWSERBASE_PROJECT_ID where the server starts), or a Kernel key: save one in Settings → API Keys (or set KERNEL_API_KEY where the server starts)";
   const unset = { name: "browser", nodes: false, calls: false, runner_only: true, available: false, reason, harnesses: ["pi", "claude-agent", "codex", "opencode"], provider: "auto", default_provider: "auto", permission: "allow", default_permission: "allow", permissions: ["allow", "deny"], resolves: STORED_NO_BROWSER_KEY, key: "browserbase" };
   assert.deepEqual(await browser(), unset);
-  assert.deepEqual((await api("GET", "/capabilities")).body.tools.filter((tool) => tool.key).map((tool) => [tool.name, tool.key]), [["web_fetch", "parallel"], ["web_search", "parallel"], ["browser", "browserbase"]], "only a tool a key unlocks names one");
+  assert.deepEqual((await api("GET", "/capabilities")).body.tools.filter((tool) => tool.key).map((tool) => [tool.name, tool.key]), [["web_fetch", "firecrawl"], ["web_search", "firecrawl"], ["fal", "fal"], ["browser", "browserbase"]], "only a tool a key unlocks names one; the web tools name Firecrawl's, the first key their auto asks");
   assert.equal((await api("POST", "/agents", { definition: { id: "browse", name: "browse", instructions: "Browse.", tools: ["browser"] } })).status, 201);
   assert.deepEqual(await refused(), [409, "agent_not_runnable", {}]);
 

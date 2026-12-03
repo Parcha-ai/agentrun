@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { auditBlockers } from './audit-exceptions.mjs';
 import { changelogPaths, fold, hasVersionSection, loadFragments, ownVersionPackages, previousRelease, sectionDate, unreleasedSection } from './changes.mjs';
 import { isMain } from './is-main.mjs';
+import { packDirectory } from './pack-packages.mjs';
 import { npmTree } from './pnpm-lock.mjs';
 
 const exec = promisify(execFile);
@@ -282,7 +283,7 @@ export async function releasePreflight(root, tag, { checkGit = true, npmView: vi
       // package's packed NOTICE is the root NOTICE exactly.
       if (notice !== undefined) checkNotice(directory, await command('tar', ['-xOf', archive, 'package/NOTICE'], root), notice);
       // Bind the checked source/build to the already verified bytes. Publish these exact archives, never a fresh pack.
-      const [repacked] = JSON.parse(await command('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], join(root, 'packages', directory)));
+      const repacked = await packDirectory(join(root, 'packages', directory), temporary);
       assert.equal(digest(await readFile(join(temporary, repacked.filename))), verified.sha256, 'Current package contents differ from the verified archive');
       packages.push({ name: manifest.name, version: manifest.version, directory, filename, sha256: verified.sha256, integrity: `sha512-${digest(bytes, 'sha512')}` });
     }

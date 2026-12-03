@@ -10,7 +10,6 @@ import { test } from "node:test";
 // Dummy key values, built so the source scan reads no literal credential.
 const MONID_DUMMY = `not-a-secret-${"monid-secret"}`;
 const PARALLEL_DUMMY = `not-a-secret-${"parallel-secret"}`;
-const FIRECRAWL_DUMMY = `not-a-secret-${"firecrawl-secret"}`;
 const STORE_DUMMY = `not-a-secret-${"from-store"}`;
 const PARALLEL_STORE_DUMMY = `not-a-secret-${"parallel-store"}`;
 const ENV_DUMMY = `not-a-secret-${"from-env"}`;
@@ -40,23 +39,6 @@ test("a run gets the keys its tools unlock, read from the store", async (t) => {
   const env = await claimSecrets({ store, sealKey: KEY, env: {} }, rev(["monid:faux/person/enrich", "web_search"]), WEB_ON_PARALLEL);
   assert.equal(env.MONID_API_KEY, MONID_DUMMY, "a monid run gets the monid key");
   assert.equal(env.PARALLEL_API_KEY, PARALLEL_DUMMY, "a web run whose plane resolves to Parallel gets the Parallel key");
-});
-
-test("each web run receives only its resolved provider's credential", async (t) => {
-  const store = await storeWith(t, { PARALLEL_API_KEY: PARALLEL_DUMMY, FIRECRAWL_API_KEY: FIRECRAWL_DUMMY });
-  const claim = (plane) => claimSecrets({ store, sealKey: KEY, env: {} }, rev(["web_search", "web_fetch"]), { plane });
-  const parallel = await claim({ web_search: "parallel", web_fetch: "parallel" });
-  assert.equal(parallel.PARALLEL_API_KEY, PARALLEL_DUMMY);
-  assert.equal(parallel.FIRECRAWL_API_KEY, undefined);
-  const firecrawl = await claim({ web_search: "firecrawl", web_fetch: "firecrawl" });
-  assert.equal(firecrawl.PARALLEL_API_KEY, undefined);
-  assert.equal(firecrawl.FIRECRAWL_API_KEY, FIRECRAWL_DUMMY);
-  const keyless = await claim({ web_search: "firecrawl-keyless", web_fetch: "kernel" });
-  assert.equal(keyless.PARALLEL_API_KEY, undefined);
-  assert.equal(keyless.FIRECRAWL_API_KEY, undefined);
-  const split = await claim({ web_search: "parallel", web_fetch: "firecrawl" });
-  assert.equal(split.PARALLEL_API_KEY, PARALLEL_DUMMY);
-  assert.equal(split.FIRECRAWL_API_KEY, FIRECRAWL_DUMMY);
 });
 
 test("two runs on one runner get their own keys and never each other's", async (t) => {
@@ -228,11 +210,12 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) gran
 
 const { claimModelKey, serverKeyless } = await import("../dist/runner/claim-secrets.js");
 
-/** `store` as a claim reads it, each saved key's row it asks for (store.sealedKeys.get, the one read a saved key is
- *  opened from) put on `reads` by name. */
+/** `store` as a claim reads it, each saved key's row it asks for (store.sealedKeys.get, or getMany's names: the reads a
+ *  saved key is opened from) put on `reads` by name. */
 function counted(store, reads) {
   const sealedKeys = Object.create(store.sealedKeys);
   sealedKeys.get = (name) => (reads.push(name), store.sealedKeys.get(name));
+  sealedKeys.getMany = (names) => (reads.push(...names), store.sealedKeys.getMany(names));
   return { sealedKeys, runs: store.runs };
 }
 

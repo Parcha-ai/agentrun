@@ -56,6 +56,7 @@ On a box with a local key broker that holds the model key, point the gateway row
 out of every process: `AGENT_MODEL_BASE_URL=<broker>/v1` and `AGENT_MODEL_API_KEY=<dummy>` for pi and codex (the
 gateway form, with `AGENT_MODEL=<model>`), and `ANTHROPIC_BASE_URL=<broker>` and `ANTHROPIC_API_KEY=<dummy>` for
 claude-agent. `<dummy>` is a random string, never a word (see [Model and key caveats](#model-and-key-caveats): a word as a key stops learning).
+How the broker takes model ids is `AGENT_MODEL_GATEWAY_IDS`: unset, a revision's `agent-model/<id>` (the advertised `default_model` among them) goes to the broker as `<id>` and a namespaced id (`fireworks/kimi-k3`) goes whole; `AGENT_MODEL_GATEWAY_IDS=bare` also sends `<provider>/<id>` as `<id>`. QA states which it ran.
 Through a broker, the OpenRouter-native forms (codex managed through OpenRouter, pi's `openrouter/<vendor>/<model>`)
 are not covered; QA reports them as a gap.
 
@@ -296,8 +297,8 @@ land (native and picked web search and tool settings, monid on every harness, th
    crash comes back interrupted, never re-run.
 5. A monid endpoint's call (`monid:<provider>/<endpoint>`) is sent once and never retried; a wallet refusal (402) or a workspace control (`BLOCKED`) comes back
    by name; an answer over 60,000 characters is filed under `work/evidence/monid/`.
-6. On pi with no native search, `web_search` searches through Parallel where the server holds a Parallel key (its fee a
-   `Tool cost` line), else Firecrawl's keyless endpoint with no key and no header of ours (only `{query, limit}` leaves
+6. On pi with no native search, `web_search` searches through Firecrawl where the server holds a Firecrawl key, else
+   Parallel where it holds a Parallel key (either fee a `Tool cost` line), else Firecrawl's keyless endpoint with no key and no header of ours (only `{query, limit}` leaves
    the server), with Exa's keyless endpoint behind it (only `{query, numResults}`, over IPv4). Firecrawl's free limit
    spent turns it off for the run and Exa answers the same call; both off, `web_search` answers `search is unavailable
    for the rest of this run`. A rate limit is a tool error in our words (`Free web search is rate-limited right now…`), never Firecrawl's

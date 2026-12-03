@@ -31,6 +31,7 @@ import { openAccount } from "../email/account.js";
 import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
+import { runnerHarnessLook, warmHarnessLooks } from "./harness-look.js";
 import { loadArchilSettings, noExecRegionOf } from "../archil-settings.js";
 import { handingBack, type PlanReader, planOf } from "../chatgpt-plan.js";
 import { forgottenSignIns, handedSignInReadsBack, peekSignIn, runSignIn, signInReads, verifyRunSignIn } from "../sign-ins-store.js";
@@ -114,6 +115,7 @@ import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.
 import { heardOf, keyRefusalsWriter, runnerWords } from "../key-refusals.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import { serveFile } from "../serve-file.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -800,6 +802,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
    *  anything writes there; its end sweeps it again at the claim's release, after the computer's release and before the
    *  Archil claim's (registered after archilOf's). Each claim opens its own: a handle is never another claim's. */
   let opened: ReturnType<typeof openedAtUse> | undefined;
+  /** The open made the run's folder (RunWorkspace.rootMade): the inputs look for nothing in it. */
+  let rootMade = false;
   const runWorkspace = async (): Promise<Workspace> => {
     const made = await archilOf();
     if (!opened) {
@@ -809,6 +813,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
           : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
+        rootMade = ws.rootMade === true;
         return ws;
       });
       releases.push(() => at.end());
@@ -1103,6 +1108,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // install from before installs were shared too.
       await shareInstall(installDirOf(deps.data, harness));
     },
+    // The claim's own harness, whatever the process names: its image's install checked against its seal here, for this
+    // claim, with what the process walks again by stat (harness-look.ts).
+    harnessLook: async () => {
+      const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
+      return runnerHarnessLook(harness === undefined ? undefined : harnessOf(deps.env, harness), claim);
+    },
     computer: (ask: HeldComputerAsk) => projectCall(async () => {
       const made = await archilOf();
       const mode: 1 | 2 = made === undefined ? 1 : 2;
@@ -1251,7 +1262,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // The run's uploads and its opening message (uploads.ts placeRunInputs), placed by this runner before the run's
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
-      await placeRunInputs(deps.data, claim.runId, await runWorkspace(), filesToCopy(launch), messageText(launch.input));
+      const workspace = await runWorkspace();
+      await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
@@ -1287,7 +1299,7 @@ export interface ChildLoopsOptions {
 }
 
 /** The node and module a run's process starts with. */
-export const childArgv = (): string[] => [process.execPath, "--import", new URL("../secrets.js", import.meta.url).pathname, new URL("./run-child.js", import.meta.url).pathname];
+export const childArgv = (): string[] => [process.execPath, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,
@@ -1364,6 +1376,9 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
   const slots = options.isolation.kind === "uid" ? new Slots(options.isolation.first, options.isolation.slots, slotLocks(options.deps.data)) : undefined;
   const here = resolveRunnerLoop(options.deps);
   const reseeded = reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) });
+  // The image's installs checked against their seals now, off the claim path, so a first claim's look (held.ts
+  // harnessLook) reads only what changed since.
+  warmHarnessLooks(options.deps.env ?? process.env);
   return createDispatchLoop({
     // A run started while its agent's learning round was open reads its seed again first, here in its runner, before
     // its process reads its launch (learning-reseed.ts).
@@ -1515,24 +1530,35 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // The claim's step marks (step-marks.ts), each said as its step ends, on the runner's log.
         const mark = stepMarks(claim.runId, log);
         let at = stepNow();
-        const runRow = await deps.store.runs.get(claim.runId);
-        if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
-        // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
-        const read = readLaunchBody((await deps.store.runs.launch(claim.runId)).body);
-        const launch = read && launchOnItsDisk(read);
-        if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
+        // The claim's first reads need nothing of each other, so they are made at once, each a round trip to the store: its
+        // run's row (its revision's read as soon as the row is in), its launch, the server's sealed secrets its redactor
+        // holds and the saved gateway. They are read in this order below, so a read that fails is said as before; none
+        // left behind by an earlier throw is an unhandled rejection.
+        const rowRead = deps.store.runs.get(claim.runId);
+        const launchRead = deps.store.runs.launch(claim.runId);
         // Every secret the server keeps sealed held by the runner's one redactor before the run's process starts, as a claim
         // run in the runner holds them (adapter-run-spec.ts, workflow-spec.ts): the process holds none of them, so the words
         // it tells this runner for the server to show (a key's refusal, its log lines) are cut here.
-        await holdStored(cut, deps.store, deps.sealKey, deps.data);
-        const revisionRow = await deps.store.agents.revision(runRow.revisionId);
+        const storedHeld = holdStored(cut, deps.store, deps.sealKey, deps.data);
+        const revisionRead = rowRead.then((row) => (row ? deps.store.agents.revision(row.revisionId) : undefined));
+        // The model gateway saved in the console, read from the store now and laid over this claim's environment, as a run
+        // in this process has it laid (harness-loops.ts): the run's process reads no store row of it and holds no seal key.
+        const gatewayRead = withSavedGatewayDeps(deps);
+        for (const pending of [launchRead, storedHeld, revisionRead, gatewayRead]) pending.catch(() => undefined);
+        const runRow = await rowRead;
+        if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
+        // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
+        const read = readLaunchBody((await launchRead).body);
+        const launch = read && launchOnItsDisk(read);
+        if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
+        await storedHeld;
+        const revisionRow = await revisionRead;
         if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
         const revision = { kind: revisionRow.kind, body: (revisionRow.body ?? {}) as Record<string, unknown> };
         mark("runner.reads", at);
+        // The gateway's read, begun with the others: its mark is its wait past them.
         at = stepNow();
-        // The model gateway saved in the console, read from the store now and laid over this claim's environment, as a run
-        // in this process has it laid (harness-loops.ts): the run's process reads no store row of it and holds no seal key.
-        const claimDeps = await withSavedGatewayDeps(deps);
+        const claimDeps = await gatewayRead;
         const claimEnv = claimDeps.env ?? {};
         mark("runner.gateway", at);
         // Refuse before taking a slot: even a slot's final reap normalizes modes in its run folders.
@@ -1552,13 +1578,16 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // Its keys are its capped plane's (harness-loops.ts underServerCeilings), as the run's own loop reads that plane: a
         // run kept on Parallel and claimed after the server set kernel or native is handed no Parallel key.
         at = stepNow();
-        const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
-        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
         // A run that holds a model key of its own (model_key, its launch's) spends that key alone: its process is handed
         // none of the server's model keys, as its spec drops them from its tools' (claim-secrets.ts withoutModelKeys). Read
-        // over the claim's environment, so a run on a --faux runner, or held, never has that key read for it.
+        // over the claim's environment, so a run on a --faux runner, or held, never has that key read for it. Read beside
+        // the ceilings and the claim's keys, which need nothing of it.
         // Copies: the runner's own reads (heldFor's `claimed`: what the run's learning must never keep) stay whole.
-        const keyed = (await openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId)) !== undefined;
+        const keyedRead = openRunModelKey({ store: deps.store, sealKey: deps.sealKey, env: claimEnv }, claim.runId);
+        keyedRead.catch(() => undefined);
+        const capped = await underServerCeilings(claimDeps, launch, revisionRow as never);
+        const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: claimEnv, redact: loopDeps.redact, handBack: loopDeps.handBack, signal: loopDeps.signal }, revisionRow as never, capped, claim.runId);
+        const keyed = (await keyedRead) !== undefined;
         // The monid key stays here too: the runner makes the run's monid calls for it (held.monidCall), so no code the run
         // runs can spend the server's monid account outside the run's grants and cap.
         const toProcess = withoutRunnerHeld(keyed ? withoutModelKeys({ ...claimed }) : claimed);

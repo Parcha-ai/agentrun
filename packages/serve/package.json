@@ -50,7 +50,6 @@
     "skills",
     "templates",
     "README.md",
-    "CHANGELOG.md",
     "LICENSE",
     "NOTICE"
   ],
@@ -130,6 +129,7 @@
     "@types/pg": "8.23.1",
     "@types/proxy-addr": "2.0.3",
     "@types/ws": "8.18.2",
+    "esbuild": "0.28.2",
     "opencode-ai": "1.19.5"
   },
   "repository": {

@@ -97,9 +97,9 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
   assert.deepEqual(needs('fresh-install'), ['publish']);
 });
 
-// A launcher held off `latest` for hosted is still published, by the publish step, at the `next` dist-tag
-// (release-publish-step.test.mjs runs the step). No later job publishes it and no second approval is asked: the workflow can't
-// move `latest` afterwards anyway, since a trusted publisher can't run `npm dist-tag`.
+// A launcher held off `latest` for hosted is still published, by the publish job, at the `next` dist-tag
+// (release-publish-step.test.mjs runs the steps). No later job publishes it and no second approval is asked. The launcher goes up
+// beside the other packages under a holding tag nobody installs from, and the next step moves its own tag to it.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
   assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
@@ -114,12 +114,26 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.match(run, /\n\s*tag=next\n/, 'a held launcher goes out at next');
   assert.match(run, /\n\s*tag=latest\n/, 'any other package as latest');
   const launcher = step('Publish the launcher once npm lists its pins').run;
-  // One publish command in each publish step: the release packages at once, then the launcher; the same flags either way.
-  for (const each of [run, launcher]) {
-    assert.equal((each.match(/\bnpm publish\b/g) ?? []).length, 1, 'one publish command in each step');
-    assert.match(each, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
-  }
-  for (const { run: each = '' } of publish.steps) assert.doesNotMatch(each, /^\s*(if !\s*)?npm dist-tag\b/m, 'and never a dist-tag command');
+  // One publish command in the release packages step, every package but the launcher under the tag its check picked; one in the
+  // launcher step, the launcher under the holding tag once npm serves what it pins (beta.151: an exact pin of the launcher, listed
+  // under the holding tag before serve, failed with ETARGET). The launcher step alone moves tags: its own tag to the version
+  // uploaded once npm serves it too, then the holding tag off it.
+  assert.equal((run.match(/\bnpm publish\b/g) ?? []).length, 1, 'one publish command');
+  assert.match(run, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
+  assert.match(run, /^ *tag="\$\(cat "\.release\/check\/\$1\/tag"\)"$/m, 'each under the tag its check picked');
+  assert.match(run, /\[\[ "\$first" != \*" \$package "\* && "\$after_pins" != \*" \$package "\* \]\] \|\| continue\n\s*upload "\$package" &/, 'the launcher is not among the uploads at once');
+  assert.doesNotMatch(run, /\$hold\b/, 'nothing goes up under the holding tag here');
+  assert.doesNotMatch(run, /^\s*[^#\s].*\bnpm dist-tag\b/m, 'it runs no dist-tag command');
+  assert.equal((launcher.match(/^\s*npm publish\b.*$/gm) ?? []).length, 1, 'the launcher step uploads the launcher, once');
+  assert.match(launcher, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$hold" --provenance --registry=https:\/\/registry\.npmjs\.org\/ \|\| return/);
+  const deps = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins || return');
+  const upload = launcher.indexOf('npm publish ".release/packages/$archive"');
+  const self = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins --self || return');
+  assert.ok(deps >= 0 && deps < upload && upload < self && self < launcher.indexOf('npm dist-tag add'), 'npm serves the pins, then the launcher goes up, then npm serves it, then its tag moves');
+  assert.deepEqual(launcher.match(/^\s*npm dist-tag .*$/gm)?.map(line => line.trim().split(' --registry')[0]), ['npm dist-tag add "$spec" "$tag"', 'npm dist-tag rm "${spec%@*}" "$hold"']);
+  // The holding tag is the run's own, and never a version or a range, which npm would not take as a tag.
+  assert.match(launcher, /^ *hold="release-\$\{GITHUB_RUN_ID:-local\}"$/m);
+  for (const { name, run: each = '' } of publish.steps) if (name !== 'Publish the launcher once npm lists its pins') assert.doesNotMatch(each, /^\s*(if !\s*)?npm dist-tag\b/m, `no other step moves a tag: ${name}`);
   // serve goes up alone first: npm listed it last in each release measured, and the launcher waits for it.
   const { firstUploads, releasePackages, ownVersionPackages } = await import('./release-preflight.mjs');
   assert.deepEqual(firstUploads, ['serve']);
@@ -139,7 +153,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {
   const { image, 'image-release': release, publish } = jobs;
-  assert.deepEqual(needs('image'), ['gate'], 'it builds from the checkout, never from npm, so it does not wait for publish');
+  assert.deepEqual(needs('image').sort(), ['gate', 'verify'], 'it lays the archives verify checked, never reads npm, so it does not wait for publish');
   assert.equal(image.environment, undefined);
   assert.equal(image.if, publish.if);
   assert.deepEqual(image.permissions, { contents: 'read', packages: 'write' });
@@ -152,6 +166,15 @@ test('the server image is built natively per architecture from the start, pushed
   assert.ok(image.steps.some(step => step.run === 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'), 'the checkout is the provenance commit');
   const build = image.steps.find(step => /^docker\/build-push-action@/.test(step.uses ?? ''));
   assert.equal(build.with.file, 'packages/serve/docker/Dockerfile');
+  // The image runs the bytes npm serves: the Dockerfile's stage `packed` is replaced by the archives the verify job checked
+  // and handed to publish, downloaded outside the checkout (the build's context).
+  const verified = jobs.verify.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? '') && step.with.name === 'release-verified');
+  assert.equal(verified.with.path, '.release/', 'verify keeps .release/, its archives under packages/');
+  const taken = image.steps.find(step => /^actions\/download-artifact@/.test(step.uses ?? ''));
+  assert.deepEqual(taken.with, { name: 'release-verified', path: '${{ runner.temp }}/release-verified' }, 'the image job takes the verified archives');
+  assert.ok(image.steps.indexOf(taken) < image.steps.indexOf(build), 'before it builds');
+  assert.equal(build.with['build-contexts'], 'packed=${{ runner.temp }}/release-verified/packages', 'and the build lays its packages from them');
+  assert.equal(build.with.context, '.');
   assert.equal(build.with.platforms, '${{ matrix.platform }}');
   assert.equal(build.with.provenance, 'mode=max');
   assert.equal(build.with.sbom, true);

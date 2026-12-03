@@ -124,6 +124,17 @@ test('the build loop builds each package once in order, skips one with no build,
   assert.match(written.join(''), /build-workspaces: c: Error: the cache is not writable/, 'with its cause');
 });
 
+test('packages that can never start, each waiting on the other through after, fail the build and name what each waits on', async () => {
+  const mod = await ordering();
+  const packages = [{ name: 'a', deps: [], build: true }, { name: 'b', deps: ['a'], build: true }, { name: 'c', deps: [], build: true }];
+  const calls = [];
+  const result = await mod.buildAll(packages, ['a', 'b', 'c'], (name) => (calls.push(name), 0), { jobs: 4, after: { a: ['c'], c: ['b'] } });
+  assert.deepEqual(result, { built: [], stuck: { a: ['c'], b: ['a'], c: ['b'] } });
+  assert.deepEqual(calls, [], 'none of them started');
+  const free = [...packages, { name: 'd', deps: [], build: true }];
+  assert.deepEqual(await mod.buildAll(free, ['d', 'a', 'b', 'c'], () => 0, { after: { a: ['b'], b: ['a'] } }), { built: ['d', 'c'], stuck: { a: ['b'], b: ['a'] } }, 'what can build does, and the rest is the failure');
+});
+
 /** A build whose builds end when the test says: `start` records each start, `finish(name, status)` ends one. */
 function heldBuilds() {
   const started = [];

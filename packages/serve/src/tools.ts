@@ -43,10 +43,10 @@ import { searchFor, type SearchOn, WEB_SEARCH_TOOL, webSearchTool } from "./web-
 import { fakeFetch, fakeSaveOptions, fakeSearch, type WebFake } from "./web-fake.js";
 import { LENGTH_TYPES, SAVE_MAX_BYTES, type SaveSlots, WEB_SAVE_TOOL, webSaveTool } from "./web-save.js";
 import { FAL_TOOL } from "./fal-gateway-models.js";
-import { browserNeeds, DEFAULT_BROWSER_VENDOR, explainsView, isUnavailable, NO_PARALLEL_KEY, type Pickable, PICKABLE, planeOf, type Plane, PROVIDERS, type Resolution, serverGate, type Tooling, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
+import { browserNeeds, DEFAULT_BROWSER_VENDOR, explainsView, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, PICKABLE, planeOf, type Plane, PROVIDERS, type Resolution, serverGate, type Tooling, type ToolSettingsMap, whyUnavailable, withDefaults } from "./tool-plane.js";
 import type { DenyFrom, SettingFrom } from "./tool-gate.js";
 import { fauxFetch, PARALLEL_KEY_ENV } from "./decisions.js";
-import { keyNeeded } from "./key-words.js";
+import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import { unattachable } from "./attach-images.js";
 import { handedSignIn } from "./secrets.js";
 import { redactedAnswer, withheldWhole } from "./key-refusal.js";
@@ -156,7 +156,7 @@ export type ToolHost = {
    *  there, never on this process's own spend; `flush`, the runner's store flush, puts a session's open record on disk
    *  before the vendor is asked. The runner installs the browser only with `paid` and the grant, on pi's native route
    *  (adapter-run-spec.ts browserListed). */
-  ledger?: { paid: PaidBooking; pause?: (refusal: Refusal) => Promise<void>; flush: () => Promise<void> };
+  ledger?: { paid: PaidBooking; pause?: (refusal: Refusal) => Promise<void>; flush: () => Promise<void>; /** "never": no raise will come to the run (RunLaunch.raises), so a browser call refused for room answers the agent and pauses nothing (paid-calls.ts Ledger.raises). */ raises?: "never" };
   /** The run's one redactor (the runner's: every secret value the runner and the claim hold, in every form): what the
    *  browser's answers pass through before pi stores them or the model reads them. */
   redact: (text: string) => string;
@@ -226,6 +226,8 @@ export type ToolEntry = {
   summary: string;
   /** The environment variables it needs, by name. */
   needs: readonly string[];
+  /** Variables of which it needs any one, by name: all missing, each is named, and the words say "or". */
+  needsOneOf?: readonly string[];
   /** Whether a workflow's model node may name it. */
   nodes: boolean;
   /** What the name stands for, bound in the run's process once. */
@@ -675,7 +677,7 @@ const browserTool: ToolEntry = {
     const price = browserPrice(providerName, host.env);
     // On the runner, the run's ledger (host.ledger): each call held and settled on its booking, and a session's release one
     // more request there. With none, every browser call is refused unsent (browserSpend).
-    const spend = browserSpend(providerName, price, DEFAULT_BROWSER_POLICY.idleReleaseS, (conversation, at) => browser.release(conversation as never, "close", at), undefined, { paid: host.ledger?.paid, pause: host.ledger?.pause, flush: host.ledger?.flush });
+    const spend = browserSpend(providerName, price, DEFAULT_BROWSER_POLICY.idleReleaseS, (conversation, at) => browser.release(conversation as never, "close", at), undefined, { paid: host.ledger?.paid, pause: host.ledger?.pause, flush: host.ledger?.flush, ...(host.ledger?.raises ? { raises: host.ledger.raises } : {}) });
     // The run's own Workspace, the one its read opens (on the runner: Mode 1's local folder, Mode 2's folder on the run's
     // disk): the browser files its evidence there, and browser_upload chooses from it.
     const work = host.workspace ?? localWorkspace(host.where.work);
@@ -905,13 +907,15 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
       return installTool(host, "web-save", webSaveTool(() => host.workspace ?? localWorkspace(host.where.work), async () => (web ? fakeSaveOptions(web) : fetchOptions(host.env, FAUX_ENV)), host.saveSlots, robotsOf(host.env)) as unknown as ToolRegistration);
     },
   },
-  // fal on the model gateway (fal-gateway.ts): one fal job through the gateway at AGENT_MODEL_BASE_URL on the run's own
-  // model key (the claim lays its reader, claim-secrets.ts layGatewayRunKey), at the agent's own price for the model (its
-  // tool settings' fal.models), its outputs saved as web_save saves. Its paid step books itself on the call's ledger
-  // (booking), marked as sent on the run's model key. No node names it: a workflow's effect has no run Workspace.
+  // fal (fal-gateway.ts): one fal job through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key (the
+  // claim lays its reader, claim-secrets.ts layGatewayRunKey), or, on a server that names no gateway, straight to fal on
+  // the server's own FAL_KEY; at the agent's own price for the model (its tool settings' fal.models), its outputs saved as
+  // web_save saves. Its paid step books itself on the call's ledger (booking), marked as sent on the run's model key on
+  // the gateway alone. No node names it: a workflow's effect has no run Workspace.
   [FAL_TOOL]: {
-    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, at the agent's price for the model (its tool settings' fal.models): { model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }. A run with no model key of its own makes none: no key of the server's pays.`,
-    needs: ["AGENT_MODEL_BASE_URL"],
+    summary: `Make one fal job (image, video, audio) through the model gateway at AGENT_MODEL_BASE_URL on the run's own model key, or, where the server names no gateway, on fal with its own FAL_KEY, at the agent's price for the model (its tool settings' fal.models): { model, input } or { model, request_id } -> { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (its outputs saved under media/), { ok: false, pending: true, request_id } past its deadline, or { ok: false, refused | error }. On the gateway, a run with no model key of its own makes none, and the server's FAL_KEY is never read.`,
+    needs: [],
+    needsOneOf: ["AGENT_MODEL_BASE_URL", "FAL_KEY"],
     nodes: false,
     bind: async (host) => {
       const web = host.web;
@@ -1037,7 +1041,12 @@ export async function toolingOf(revision: Revision): Promise<Tooling> {
 }
 
 /** The variables `entry` needs that `env` does not set, by name. */
-export const missingEnv = (entry: ToolEntry, env: NodeJS.ProcessEnv): string[] => entry.needs.filter((name) => !env[name]);
+export const missingEnv = (entry: ToolEntry, env: NodeJS.ProcessEnv): string[] => [...entry.needs.filter((name) => !env[name]), ...(entry.needsOneOf && !entry.needsOneOf.some((name) => env[name]) ? entry.needsOneOf : [])];
+
+/** The words for what `entry` needs of the `missing` variables (missingEnv): the key each names, or, for a tool that needs
+ *  any one of a set and has none of it, each of them in its own words (keyNeeded), joined by "or". */
+export const needsWords = (entry: ToolEntry | undefined, missing: readonly string[]): string =>
+  entry?.needsOneOf && entry.needsOneOf.length > 1 && entry.needsOneOf.every((name) => missing.includes(name)) && missing.length === entry.needsOneOf.length ? entry.needsOneOf.map((name) => keyNeeded([name])).join("; or ") : keyNeeded(missing);
 
 /** Every tool as capabilities show it, the server's one tool catalog: available here, or the variables it is missing
  *  (names only), and the harnesses that run it (one on an adapter runs only the host tools, host-tools.ts). A tool
@@ -1061,16 +1070,19 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
   const table = Object.entries(TOOLS).map(([name, entry]) => {
     const view = (PICKABLE as readonly string[]).includes(name) ? views[name as Pickable] : undefined;
     const plane = view?.resolves;
-    const missing = plane && Object.values(plane).includes(NO_PARALLEL_KEY) ? [PARALLEL_KEY_ENV] : missingEnv(entry, env);
+    const missing = plane && Object.values(plane).includes(NO_FIRECRAWL_KEY) ? [FIRECRAWL_KEY_ENV] : plane && Object.values(plane).includes(NO_PARALLEL_KEY) ? [PARALLEL_KEY_ENV] : missingEnv(entry, env);
     const boxless = entry.sandboxOnly && !runnerShell.has(name) ? noBox : undefined;
     // The browser needs the keys of the vendor it resolves to: one refused at the start leaves it unavailable, never on the
     // other vendor, as a refused Parallel key never moves web_search elsewhere.
     const needs = name === "browser" ? [...new Set(Object.values(plane ?? {}).flatMap(browserNeeds))] : entry.needs;
-    const refusal = needs.map((name) => (Object.hasOwn(refused, name) ? refused[name] : undefined)).find((why) => why !== undefined);
+    // A tool that runs on any one of a set (fal: a gateway, or its own key) is refused only when each of the set that is
+    // here was refused at the start.
+    const oneOf = (entry.needsOneOf ?? []).filter((name) => env[name]);
+    const refusal = needs.map((name) => (Object.hasOwn(refused, name) ? refused[name] : undefined)).find((why) => why !== undefined) ?? (oneOf.length && oneOf.every((name) => Object.hasOwn(refused, name)) ? refused[oneOf[0]!] : undefined);
     const available = (plane ? Object.values(plane).some((resolution) => !isUnavailable(resolution)) : missing.length === 0) && boxless === undefined && refusal === undefined;
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
-    const reason = available ? undefined : refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${keyNeeded(missing)}`);
+    const reason = available ? undefined : refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
     return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed

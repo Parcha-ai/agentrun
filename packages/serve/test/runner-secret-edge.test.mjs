@@ -181,7 +181,7 @@ test("a pi run through the runner whose agent runs `env` in its sandbox's bash: 
 test("a pi run carrying its own tool key, whose model says it back: the spec's claim carries the key into the runner's own redactor, so the journal holds it cut", { timeout: 120_000 }, async (t) => {
   const carried = `planttoolrunkey${"r8".repeat(12)}`;
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => PLANT.ANTHROPIC_API_KEY }, fetch: scriptedOrigin([{ say: `The key is ${carried}.` }]) };
-  const launch = { input: { content: "Say the key." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" }, plane: { web_search: "parallel" } };
+  const launch = { input: { content: "Say the key." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   const opened = await storeWith(t, { tools: ["web_search"] }, launch, sealRunLaunch(SEAL_KEY, RUN, { keys: { PARALLEL_API_KEY: carried } }));
   const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: noComputer };
   const { row, journal } = await runThrough(t, opened, "pi", (given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)));

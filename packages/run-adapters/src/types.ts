@@ -180,6 +180,12 @@ export interface SessionSpec {
 }
 
 /** A paid model request, as the session is about to send it. */
+/** A harness's output share (a model proxy's ProviderPolicy.outputShare): how many of a turn's requests on its session's
+ *  model it may have in flight at once (`inFlight`), the least output each is sent with so a turn can still finish
+ *  (`least`), and the most (`most`: its own clamp, which stands for its model's ceiling where the host lists a lower
+ *  one). The cap asks each such request for its share of what the run has left (kernel/cap port.ts sharedOutput). */
+export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number };
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
@@ -190,6 +196,8 @@ export interface ModelRequest {
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its
    *  provider takes when it thinks (the proxy's policy says). Absent: 1,024. */
   outputTokensLeast?: number;
+  /** Its harness's output share (OutputShare), on a request on the session's own model. Absent: none. */
+  outputShare?: OutputShare;
   /** What it charges beside its tokens (a decision's per-request and per-image prices), in USD: held with them. */
   feeUsd?: number;
   /** A paid tool call, no model request (a web search's request, a monid call): held at `feeUsd` alone by the cap's tool

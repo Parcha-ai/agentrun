@@ -145,3 +145,27 @@ test("a lost claim's spill is swept at the next claim's start, and each claim op
   assert.notEqual(first.workspace, second.workspace, "the run's process of each claim holds its own claim's handle");
   assert.notEqual(runner.given[0], runner.given[1], "and so does each claim's computer");
 });
+
+test("a fresh run's inputs, on a disk that makes no parent for a put: the folder its open made is not looked in, and a later claim looks before it writes", async (t) => {
+  const runner = await runnerOn(t);
+  runner.disk.parentless = true;
+  runner.disk.pageSize = 1_000;
+  const WORK = runKey(AGENT, RUN);
+  for (let cut = WORK.indexOf("/"); cut !== -1; cut = WORK.indexOf("/", cut + 1)) if (WORK.slice(0, cut).split("/").length <= 3) runner.disk.dirs.add(WORK.slice(0, cut));
+  const message = `${WORK}/inputs/message.md`;
+  const first = runner.claimOf(1);
+  t.after(() => first.release());
+  await first.inputs();
+  const ops = (calls) => calls.map(({ op, key, prefix }) => `${op} ${key ?? prefix}`);
+  const fresh = ops(runner.disk.calls);
+  assert.equal(Buffer.from(runner.disk.files.get(message)).toString(), "Hello.");
+  assert.deepEqual(fresh.filter((call) => call.includes("/inputs")), [`putObject ${WORK}/inputs/`, `putObject ${message}`], fresh.join("\n"));
+  assert.equal(fresh.length, 6, fresh.join("\n"));
+  runner.disk.files.set(message, Buffer.from("the first claim's"));
+  runner.disk.calls.length = 0;
+  const next = runner.claimOf(2);
+  t.after(() => next.release());
+  await next.inputs();
+  assert.ok(ops(runner.disk.calls).includes(`listPage ${WORK}/inputs/`), "the later claim looks for the message");
+  assert.equal(Buffer.from(runner.disk.files.get(message)).toString(), "the first claim's", "and leaves it as it is");
+});
