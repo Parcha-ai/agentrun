@@ -11,7 +11,7 @@
     "node": ">=24.22.3"
   },
   "scripts": {
-    "build": "node scripts/check-node.mjs && node scripts/build-console.mjs && node scripts/build-workspaces.mjs",
+    "build": "node scripts/check-node.mjs && node scripts/build-workspaces.mjs --console",
     "test": "node scripts/test-workspaces.mjs",
     "test:changed": "node scripts/test-workspaces.mjs --changed",
     "test:affected": "node scripts/test-affected.mjs --run",

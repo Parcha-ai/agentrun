@@ -149,8 +149,8 @@ RUN cd apps/console && pnpm run build
 
 # The workspace's build, from the checkout without the console (the three entries below, with the manifests the deps stage
 # holds, are the context's allowlist less apps/console), so an edit to the console leaves the first RUN cached. It runs the
-# root build script's commands but the console's (package.json's `build`: check-node, build-console, build-workspaces);
-# the console's own stage builds that. packages/ comes whole, the Go and Java sources with it, since the image ships
+# root build script without the console (package.json's `build`: check-node, then build-workspaces --console, which builds
+# the console beside the workspaces); the console's own stage builds that. packages/ comes whole, the Go and Java sources with it, since the image ships
 # them: an edit to those rebuilds the workspace too, besides its own stage.
 # The coding-agent CLIs the adapters develop against (dev dependencies, so pnpm installs them) are removed after the
 # workspace build, which type-checks against them: the Claude Agent SDK with its platform packages (they hold the Claude
