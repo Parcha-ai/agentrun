@@ -24,13 +24,16 @@ export interface CodeJob {
   readonly timeoutMs: number;
   readonly memoryBytes: number;
   readonly stackBytes: number;
+  /** The most bytes the node's outcome may hold: one over it is refused here, before it is posted to the runner. */
+  readonly maxBytes: number;
 }
 
 /** What the engine made of one node: the outcome's JSON text, or why it stopped short of one. `vmMs` is the engine's
  *  start, `runMs` the node's run in it. */
 export type CodeJobAnswer =
   | { readonly id: number; readonly ok: true; readonly out: string; readonly vmMs: number; readonly runMs: number }
-  | { readonly id: number; readonly ok: false; readonly stop: "time" | "memory" | "engine"; readonly words: string; readonly vmMs: number; readonly runMs: number };
+  | { readonly id: number; readonly ok: false; readonly stop: "time" | "memory" | "engine"; readonly words: string; readonly vmMs: number; readonly runMs: number }
+  | { readonly id: number; readonly ok: false; readonly stop: "size"; readonly outBytes: number; readonly vmMs: number; readonly runMs: number };
 
 /** The engine's WebAssembly module, compiled once for this thread. */
 let compiled: Promise<WebAssembly.Module> | undefined;
@@ -108,6 +111,8 @@ export async function runJob(job: CodeJob): Promise<CodeJobAnswer> {
     const text = vm.typeof(out) === "string" ? vm.dump(out) : undefined;
     for (const handle of [out, input, fn]) handle.dispose();
     if (typeof text !== "string") return { id: job.id, ok: false, stop: "engine", words: "the code node's script answered no outcome", vmMs, runMs: performance.now() - made };
+    const outBytes = Buffer.byteLength(text, "utf8");
+    if (outBytes > job.maxBytes) return { id: job.id, ok: false, stop: "size", outBytes, vmMs, runMs: performance.now() - made };
     return { id: job.id, ok: true, out: text, vmMs, runMs: performance.now() - made };
   } catch (error) {
     const words = wordsOf(error);

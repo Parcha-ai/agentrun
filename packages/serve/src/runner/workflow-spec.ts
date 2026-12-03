@@ -466,7 +466,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           // Code nodes run each in an engine of its own (code-wasm.ts), on every server alike: its randomness seeded from the
           // run, its run and what it cost on the node log as a `code` effect, and one that did not run to an outcome ends
           // the run in its words (code_node_failed).
-          runCode: codeRunner({ seed: claim.runId, log: (line) => void nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]), failed: (error) => loopHooks.codeNodeFailed(error.code, error.message) }),
+          runCode: codeRunner({ seed: claim.runId, log: async (line) => { await nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]); }, failed: (error) => loopHooks.codeNodeFailed(error.code, error.message) }),
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
           // parks the run through the loop's hook, the same as a model node's. The cap is wired at harnessReady, so the

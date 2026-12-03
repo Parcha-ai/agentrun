@@ -22,6 +22,8 @@ function runner(options = {}) {
 }
 /** The real global object, reached as code can reach it whatever names the transform shadows. */
 const GLOBAL = "(() => {}).constructor('return this')()";
+/** One job for the engine's thread, run directly (runJob): the caps of a node, smaller. */
+const JOB = { id: 1, input: "{}", seed: 1, timeoutMs: 5_000, memoryBytes: 64 * 1024 * 1024, stackBytes: 512 * 1024, maxBytes: 8 * 1024 * 1024 };
 
 // The globals a code node's engine holds: the language's own, and nothing of a host. A new one here is a decision.
 const LANGUAGE = [
@@ -117,15 +119,14 @@ test("escape: the value crosses as JSON text only: toJSON, getters and proxies r
 });
 
 test("escape: the code cannot reach the script's own bridge: a script that answers anything but a string is never read", async () => {
-  const job = { id: 1, input: "{}", seed: 1, timeoutMs: 5_000, memoryBytes: 64 * 1024 * 1024, stackBytes: 512 * 1024 };
   for (const script of ["(function () { return {}; })", "(function () { return 42; })", "(function () { return function () {}; })", "(function () { return new Proxy({}, {}); })", "(function () { return Symbol('s'); })"]) {
-    const answer = await runJob({ ...job, script });
+    const answer = await runJob({ ...JOB, script });
     assert.equal(answer.ok, false, script);
     assert.equal(answer.stop, "engine", script);
     assert.match(answer.words, /answered no outcome/, script);
   }
   // The script the runner hands the engine is a function of one string, built from the code as data.
-  const answer = await runJob({ ...job, script: transformScript("(s) => s.n + 1"), input: JSON.stringify({ state: { n: 1 }, ctx: {} }) });
+  const answer = await runJob({ ...JOB, script: transformScript("(s) => s.n + 1"), input: JSON.stringify({ state: { n: 1 }, ctx: {} }) });
   assert.deepEqual(answer.ok && JSON.parse(answer.out), { ok: true, value: 2 });
 });
 
@@ -197,9 +198,29 @@ test("limits: a state over the bytes a code node is given is refused before any 
   assert.equal(lines.length, 0, "no engine ran");
 });
 
-test("limits: a result over the bytes a code node may give fails the node", async () => {
-  const { run } = runner({ maxBytes: 1024 });
-  await assert.rejects(run("() => 'y'.repeat(4096)"), (error) => error.code === "code_node_failed" && /returned \d+ bytes, over the 1024/.test(error.message));
+test("limits: a result over the bytes a code node may give fails the node, measured in the engine's thread and never copied back", async () => {
+  const { run, lines } = runner({ maxBytes: 1024 });
+  await assert.rejects(run("() => 'y'.repeat(4096)"), (error) => error.code === "code_node_failed" && /returned 4\d{3} bytes, over the 1024/.test(error.message));
+  assert.equal(lines.at(-1).output.out_bytes, Buffer.byteLength(JSON.stringify({ ok: true, value: "y".repeat(4096) })));
+  const answer = await runJob({ ...JOB, script: transformScript("() => 'y'.repeat(4096)"), input: JSON.stringify({ state: {}, ctx: {} }), maxBytes: 1024 });
+  assert.deepEqual([answer.ok, answer.stop, "out" in answer], [false, "size", false], "the worker answers the size, not the text");
+});
+
+test("receipt: a receipt the node log refuses fails the node with the log's error, and a stopped node still throws its abort", async () => {
+  const refused = new Error("the claim lost its right to write");
+  for (const at of ["effect.start", "effect.end"]) {
+    const { run } = runner({ log: async (line) => { if (line.t === at) throw refused; } });
+    await assert.rejects(run("(s) => s"), (error) => error === refused, at);
+  }
+  // A stopped node's end receipt is refused too: its abort is still what it throws.
+  const { run } = runner({ log: async (line) => { if (line.t === "effect.end") throw refused; } });
+  const stop = new AbortController();
+  const ran = run("() => { for (;;) {} }", {}, { ...CTX, signal: stop.signal }).catch((error) => error);
+  const why = new Error("stopped by the run");
+  setTimeout(() => stop.abort(why), 50);
+  const thrown = await ran;
+  assert.notEqual(thrown, refused, "the receipt's refusal never hides the abort");
+  assert.ok(thrown === why || thrown?.name === "AbortError" || /stop/i.test(String(thrown?.message)), String(thrown));
 });
 
 test("limits: the default caps are the contract's", () => {

@@ -53,8 +53,9 @@ export type CodeLine =
 export interface CodeRunnerOptions {
   /** What seeds each node's randomness, with its execution path and map item: the run's id. */
   readonly seed: string;
-  /** Told each node's start and end (its receipt), for the node log. */
-  readonly log?: (line: CodeLine) => void;
+  /** Told each node's start and end (its receipt), for the node log. Each write is awaited: one that fails (the claim
+   *  lost its right to write, the store failed) fails the node, and the run stops as for any failed write. */
+  readonly log?: (line: CodeLine) => void | Promise<void>;
   /** Told each node that did not run to an outcome, before it throws: the run ends in its words (code_node_failed). */
   readonly failed?: (error: CodeNodeFailed) => void;
   readonly timeoutMs?: number;
@@ -94,21 +95,28 @@ export function codeRunner(options: CodeRunnerOptions): RunCode {
     const input = JSON.stringify({ state, ctx: { ...(ctx.sop === undefined ? {} : { sop: ctx.sop }) } });
     const inBytes = Buffer.byteLength(input, "utf8");
     if (inBytes > maxBytes) throw fail(`code node "${label}" did not run: its state is ${inBytes} bytes, over the ${maxBytes} a code node is given.`);
-    options.log?.({ t: "effect.start", path: ctx.executionPath, item, tool: "code", label, input: { engine: CODE_NODE_ENGINE, in_bytes: inBytes }, at: at() });
-    const ended = (status: "done" | "failed", answer: { vmMs: number; runMs: number } | undefined, outBytes: number, error?: string) =>
-      options.log?.({ t: "effect.end", path: ctx.executionPath, item, tool: "code", label, status, output: { engine: CODE_NODE_ENGINE, vm_ms: round(answer?.vmMs ?? 0), run_ms: round(answer?.runMs ?? 0), in_bytes: inBytes, out_bytes: outBytes }, ...(error ? { error } : {}), at: at() });
+    await options.log?.({ t: "effect.start", path: ctx.executionPath, item, tool: "code", label, input: { engine: CODE_NODE_ENGINE, in_bytes: inBytes }, at: at() });
+    const ended = async (status: "done" | "failed", answer: { vmMs: number; runMs: number } | undefined, outBytes: number, error?: string): Promise<void> =>
+      await options.log?.({ t: "effect.end", path: ctx.executionPath, item, tool: "code", label, status, output: { engine: CODE_NODE_ENGINE, vm_ms: round(answer?.vmMs ?? 0), run_ms: round(answer?.runMs ?? 0), in_bytes: inBytes, out_bytes: outBytes }, ...(error ? { error } : {}), at: at() });
     let answer: CodeJobAnswer;
     try {
-      answer = await engines.run({ script, input, seed: codeSeed(options.seed, ctx.executionPath, item), timeoutMs, memoryBytes, stackBytes: CODE_NODE_STACK_BYTES }, timeoutMs + KILL_GRACE_MS, ctx.signal);
+      answer = await engines.run({ script, input, seed: codeSeed(options.seed, ctx.executionPath, item), timeoutMs, memoryBytes, stackBytes: CODE_NODE_STACK_BYTES, maxBytes }, timeoutMs + KILL_GRACE_MS, ctx.signal);
     } catch (error) {
       if (ctx.signal?.aborted) {
-        ended("failed", undefined, 0, "stopped");
+        // Stopped: the abort is what the run sees, even if its receipt can no longer be written.
+        await ended("failed", undefined, 0, "stopped").catch(() => {});
         throw error;
       }
       const words = error instanceof EngineLost && error.late
         ? `code node "${label}" ran past ${timeOf(timeoutMs)} and was stopped.`
         : `code node "${label}" did not run to an outcome: ${(error as Error).message}.`;
-      ended("failed", undefined, 0, words);
+      await ended("failed", undefined, 0, words);
+      throw fail(words);
+    }
+    if (!answer.ok && answer.stop === "size") {
+      // Measured in the engine's thread, so a result over the bytes is never copied to the runner.
+      const words = `code node "${label}" returned ${answer.outBytes} bytes, over the ${maxBytes} a code node is given.`;
+      await ended("failed", answer, answer.outBytes, words);
       throw fail(words);
     }
     if (!answer.ok) {
@@ -117,33 +125,33 @@ export function codeRunner(options: CodeRunnerOptions): RunCode {
         : answer.stop === "memory"
           ? `code node "${label}" ran out of memory: a code node is given ${mib(memoryBytes)}.`
           : `code node "${label}" did not run to an outcome: ${answer.words}`;
-      ended("failed", answer, 0, words);
+      await ended("failed", answer, 0, words);
       throw fail(words);
     }
     const outBytes = Buffer.byteLength(answer.out, "utf8");
     if (outBytes > maxBytes) {
       const words = `code node "${label}" returned ${outBytes} bytes, over the ${maxBytes} a code node is given.`;
-      ended("failed", answer, outBytes, words);
+      await ended("failed", answer, outBytes, words);
       throw fail(words);
     }
     const outcome = outcomeOf(answer.out);
     if (!outcome) {
       const words = `code node "${label}" gave no result the runner could read.`;
-      ended("failed", answer, outBytes, words);
+      await ended("failed", answer, outBytes, words);
       throw fail(words);
     }
     if (!outcome.ok) {
       // Out of memory the code caught and turned into its error is still the engine's limit, said as one.
       if (outcome.error === "out of memory") {
         const words = `code node "${label}" ran out of memory: a code node is given ${mib(memoryBytes)}.`;
-        ended("failed", answer, outBytes, words);
+        await ended("failed", answer, outBytes, words);
         throw fail(words);
       }
-      ended("failed", answer, outBytes, outcome.error);
+      await ended("failed", answer, outBytes, outcome.error);
       // The code's own failure, in the words and class the DSL gives it when it runs one in process.
       throw new WorkflowCodeError(label, new Error(outcome.error));
     }
-    ended("done", answer, outBytes);
+    await ended("done", answer, outBytes);
     return outcome.undefined ? undefined : outcome.value;
   };
 }
