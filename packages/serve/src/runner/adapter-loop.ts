@@ -196,6 +196,10 @@ export interface AdapterRunSpec {
     checkRaise?(state: RaiseState, raiseUsd: number): RaiseCheck;
     /** The kernel cap's follow-up (followUpOf): the server's words a raised run goes on with. */
     followUpOf?(capUsd: number): { readonly text: string };
+    /** "never": the run's host never raises it (RunLaunch.raises), so a paid step of a tool call the cap refuses for room
+     *  answers the call and pauses nothing (paid-calls.ts Ledger.raises); a refused model request still parks the run.
+     *  Absent: the step pauses the run, which parks at its next request. */
+    readonly raises?: "never";
   };
   /** How long a person's stop waits for the turn to settle before the run is failed in words (a tool call that ignores
    *  its abort). Default STOP_SETTLE_MS. */
@@ -2852,10 +2856,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 replaySafe: tool.replay === "safe",
                 flush: () => deps.flush(),
                 // Its paid requests booked under this call, on the run's one ledger (paid-calls.ts bookedIn, Ledger.paid); one
-                // refused for room pauses the run (Ledger.pause, the run's pause), as main's paidCall does.
+                // refused for room pauses the run (Ledger.pause, the run's pause), as main's paidCall does, or on a run no raise
+                // will come to answers the call (Ledger.raises, the cap's `raises`).
                 // The computer protocol calls it makes, kept beside it on the run's root (COMPUTER_CALLS) for its result
                 // row's computer_calls, before its result is written.
-                route: () => bookedIn({ call: toolContext.callId, paid: paidUnder, pause: ledger.pause }, () => recordingCalls(
+                route: () => bookedIn({ call: toolContext.callId, paid: paidUnder, pause: ledger.pause, ...(spec.cap?.raises ? { raises: spec.cap.raises } : {}) }, () => recordingCalls(
                   () => projectCall(() => tool.call(args, { ...toolContext, signal: toolContext.signal ? AbortSignal.any([toolContext.signal, stopAbort.signal]) : stopAbort.signal }), !!spec.projectCheckpoint),
                   (calls, dropped) => keepCalls(toolContext.callId, calls, dropped),
                 )),

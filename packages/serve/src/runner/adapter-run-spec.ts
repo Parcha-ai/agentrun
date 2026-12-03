@@ -1071,6 +1071,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         park: (refusal: { message: string; forGood: boolean; figures?: CapRefused["figures"] }, capNow: number) => parkOf(refusal as CapRefused, capNow),
         checkRaise,
         followUpOf: (raised: number) => followUpOf(raised),
+        // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
+        ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };
 
   // And every secret the server keeps sealed (store-secrets.ts): a run's text may quote one it was never handed.
@@ -1594,8 +1596,9 @@ export function buildToolHost(opts: {
   readonly sealKey: Buffer | undefined;
   readonly life: ReturnType<typeof hostLifecycle>;
   readonly redact: HeldRedact;
-  /** The run's launch (its trigger and origin) and its agent's own tool settings, as the email tools read them. */
-  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin">;
+  /** The run's launch (its trigger and origin, as the email tools read them, and whether a raise will come to it, as the
+   *  browser reads it: RunLaunch.raises) and its agent's own tool settings. */
+  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises">;
   readonly toolSettings?: unknown;
   /** The run's template eval fakes, where the eval's own runner gives them (AdapterSpecDeps.evalFakes). */
   readonly fakes?: EvalFakes;
@@ -1634,8 +1637,9 @@ export function buildToolHost(opts: {
     ...(opts.sealKey ? { sealKey: opts.sealKey } : {}),
     // The run's one ledger, as the adapter loop made it over the run's sessions and handed it on the AdapterRun: the
     // browser holds and settles its calls here (host.ledger.paid), never on this process's own spend, and a refusal at the
-    // cap parks the run (pause). browserListed reads it to fail closed.
-    ledger: run.ledger,
+    // cap parks the run (pause), or on a run no raise will come to (RunLaunch.raises) answers the call. browserListed reads it
+    // to fail closed.
+    ledger: opts.launch?.raises === "never" ? { ...run.ledger, raises: "never" as const } : run.ledger,
     // A native web_search's models: the session's port under a side key labelled web_search, so the search request goes
     // through the run's one route (its proxy, policy, key, price and cap), this run's alone (#2458).
     search: () => run.ledger.models(WEB_SEARCH_TOOL),

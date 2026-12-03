@@ -131,7 +131,7 @@ export function unheldWords(swept: UnheldSessions): string {
 /** One run's browser bookings, for its one provider at `price` with pi-browser's idle window `idleS`. `release` lets go of
  *  a conversation's session (pi-browser's release, "close"). `log` takes the line that says a charge went uncounted
  *  (default: the server's stderr). */
-export function browserSpend(provider: string, price: { usdPerHour: number | null; minimumS: number }, idleS: number, release: (conversation: Pick<Conversation, "id" | "commit">, context: Context) => Promise<void>, log: (line: string) => void = (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ledger: { paid?: PaidBooking; pause?: (refusal: LedgerRefusal) => Promise<void>; flush?: () => Promise<void> } = {}) {
+export function browserSpend(provider: string, price: { usdPerHour: number | null; minimumS: number }, idleS: number, release: (conversation: Pick<Conversation, "id" | "commit">, context: Context) => Promise<void>, log: (line: string) => void = (line) => void process.stderr.write(`agentrun-serve: ${line}\n`), ledger: { paid?: PaidBooking; pause?: (refusal: LedgerRefusal) => Promise<void>; flush?: () => Promise<void>; raises?: "never" } = {}) {
   /** The runner's one ledger (the kernel cap's paidCalls); with none, every call and person's time is refused. Its holds
    *  are hold-only steps (`hold`:
    *  money reserved, never spent, given back when let go or when a claim is lost): each browser call's, held at the hold
@@ -464,7 +464,8 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
           // A provider whose time has no price is held at no figure: the cap's rule refuses it for good, as main does.
           // One refused for room pauses the run (ledger.pause, the run's own: a native tool task runs in no host tool
           // call's ledger), in the cap's words and figures, as an ask's person time does: its next request is refused
-          // and the run parks for a raise.
+          // and the run parks for a raise. On a run no raise will come to (`raises`), it answers the agent instead and pauses
+          // nothing (paid-calls.ts Ledger.raises).
           // paidStep returns once the call's hold is given back on the ledger (its settle): the reserves of the sessions
           // the call opened are asked then, and the call returns once they are held, so nothing the run does next is judged
           // while the session is held nowhere.
@@ -475,7 +476,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
               // Its hold is given back next, and its sessions' reserves asked after it: personTime waits for them.
               entry.returning = true;
             }
-          }, () => 0, ledger.pause).finally(async () => {
+          }, () => 0, ledger.pause, ledger.raises).finally(async () => {
             landed();
             await Promise.all(entry.reserves);
           });

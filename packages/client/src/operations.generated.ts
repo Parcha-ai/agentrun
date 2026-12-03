@@ -831,6 +831,7 @@ export type Run = {
     reason?: string;
     used: number;
   }>;
+  raises?: "never";
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -994,6 +995,7 @@ export type RunCreateInline = {
       usd: number;
     }>;
   };
+  raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1080,6 +1082,7 @@ export type RunCreate = {
       usd: number;
     }>;
   };
+  raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1258,6 +1261,7 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    raises?: boolean;
     tool_providers?: Array<string>;
     allowances: boolean;
   };

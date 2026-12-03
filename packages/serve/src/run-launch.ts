@@ -52,6 +52,10 @@ export interface RunLaunch {
   /** The run's budgets as its start named them (run-limits.ts), which add up to `maxCostUsd`; absent for a run started
    *  without them. A raise's are on its command row (limitsNowOf). */
   readonly limits?: RunLimits;
+  /** "never": the start said its host never raises the run's budget while it is paused at its cap (RunCreate `raises`),
+   *  so a paid tool call its cap refuses for room answers the agent and the run goes on, never parked for a raise
+   *  (paid-calls.ts Ledger.raises). Absent: such a call pauses the run for a raise, as ever. */
+  readonly raises?: "never";
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
   /** Whether a person can answer a tool call's approval for this run. */
@@ -248,6 +252,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
     ...(launch.maxCostUsd !== undefined ? { max_cost_usd: launch.maxCostUsd } : {}),
     ...(launch.limits ? { limits: limitsBody(launch.limits) } : {}),
+    ...(launch.raises ? { raises: launch.raises } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.approvers !== undefined ? { approvers: launch.approvers } : {}),
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
@@ -331,6 +336,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(typeof stored.effort === "string" ? { effort: stored.effort } : {}),
     ...(typeof stored.max_cost_usd === "number" ? { maxCostUsd: stored.max_cost_usd } : {}),
     ...(limits ? { limits } : {}),
+    ...(stored.raises === "never" ? { raises: "never" as const } : {}),
     ...(isObject(stored.plane) ? { plane: stored.plane as Plane } : {}),
     ...(typeof stored.approvers === "boolean" ? { approvers: stored.approvers } : {}),
     ...(typeof stored.documents === "string" ? { documents: stored.documents } : {}),

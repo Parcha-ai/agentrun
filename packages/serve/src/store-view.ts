@@ -1007,6 +1007,9 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     labels: runRow.labels,
     // Its tool quotas, as its start gave them, each with how many covered calls have run (toolQuotasRead); absent for none.
     ...(launch?.toolQuotas?.length ? { tool_quotas: await toolQuotasRead(store, runId, launch, runRow.revisionId) } : {}),
+    // Whether its start said no raise will come (RunCreate `raises`), so a paid tool call refused for room answers the agent;
+    // absent when it did not.
+    ...(launch?.raises ? { raises: launch.raises } : {}),
     // Cut by the run's one cut (the pointers it was handed among them), and none for a withheld run, as its words.
     learning: unshown ? null : learningViewOf(run.learningEnd, secretsShown(values)),
     // Its screen recordings (computer.record), from the files on this machine, where its read asks for them; none for a
