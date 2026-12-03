@@ -64,7 +64,7 @@ import { freeCeilingMessage, overCapMessage, SPEND_CAP_REACHED } from "@parcha/a
 import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
 import { booksDecisions, decisionsOverStore, parallelChargedDecisions } from "./store-reads/decisions.js";
 import { type BookedSpend, bookedDecisionsOf, bookedSpend, cliModelWorked, type CostBasis, costBasisOf, costWordsOf, endCostOf, type RunCost, runCostOf, storedBasisOf } from "./runner/metrics.js";
-import { journalRecords, recordOf, sessionLogOf } from "./runner/journal-reader.js";
+import { journalRecords, recordOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -521,9 +521,6 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   };
   const turns = new Turns();
   turns.note(recordOf(records.entries), records.submissions ?? [], skip, liveRow?.updatedAt ?? deps.now?.() ?? Date.now());
-  // A CLI run's work is in its session's log, not its record: without it, its progress holds at its turn's start (or its
-  // last takeover) for as long as the turn runs.
-  turns.noteWritten(sessionLogOf(records.entries), skip);
   const working = !lookingBack && live && turns.open > 0;
   const progress = terminal || row.kind === "workflow" ? undefined : turns.progressAt();
   const lastProgressAt = progress === undefined ? null : iso(progress);

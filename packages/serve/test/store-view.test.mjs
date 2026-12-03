@@ -179,37 +179,37 @@ test("a working run reads working/working and live, its updated_at and last_prog
   assert.equal(moment.terminal, false);
 });
 
-test("a working CLI run's last_progress_at moves with its session log, not only its turn's start", async (t) => {
+test("a working CLI run's last_progress_at holds at its newest call, not its tick, after an entry that says no time", async (t) => {
   const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const { COMPUTER_CALLS } = await import("../dist/computer-calls.js");
   const { store, clock } = await storeOn(t);
   await agent(store);
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Do it." }, title: "CLI run", place: { mode: "runner" } } });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 3_600_000 });
   const journal = store.journal(claim);
-  const SESSION = await journal.mintId();
-  const entry = async (conversationId, kind, fields) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, ...fields } });
-  // The run's own record: the person's message, the session's key and the turn's start, then nothing until the turn ends.
+  const entry = async (kind, fields) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, ...fields } });
+  // The loop's record of a CLI run (record: "loop"): the message and its turn's start, in one commit.
   await commitWrites(journal, [
     { type: "conversation", value: { id: ROOT } },
-    await entry(ROOT, "pi.user", { model: [{ role: "user", content: "Do it.", timestamp: T0 }] }),
-    await entry(ROOT, KINDS.sessionKey, { data: { key: "claude:session-1", conversation: SESSION } }),
-    await entry(ROOT, KINDS.turnStart, { data: { at: T0 + 1_000 } }),
+    await entry(KINDS.input, { data: { origin: { kind: "api" } }, model: [{ role: "user", content: "Do it.", timestamp: T0 }] }),
+    await entry(KINDS.turnStart, { data: { at: T0 + 1_000 } }),
   ], context);
-  // The harness's work, in its session's log: a model message asking for a tool, the tool's result, a host-stamped step.
-  await commitWrites(journal, [
-    { type: "conversation", value: { id: SESSION } },
-    await entry(SESSION, "pi.assistant", { model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "t1", name: "web_fetch", arguments: {} }], timestamp: T0 + 600_000 }] }),
-    await entry(SESSION, "pi.tool-result", { model: [{ role: "tool", toolCallId: "t1", content: [{ type: "text", text: "ok" }], timestamp: T0 + 1_200_000 }] }),
-    await entry(SESSION, "agentrun.phase", { data: { at: T0 + 1_500_000, summary: "Working" } }),
-  ], context);
-  // The runner keeps the run's live row fresh; a tick is no entry of the run's, so it moves no progress on its own.
-  clock.now = T0 + 1_800_000;
+  // The runner's live tick, taken as it claimed: a CLI run's moves only with the tool it holds, not with each entry.
+  clock.now = T0 + 1_000;
   await store.live.put([{ claim, state: {} }]);
+  // A tool call on the run's computer: its start and end on the record, each with when it was written, then its
+  // computer calls kept beside it, which say no time of their own.
+  const call = { callId: "toolu_1", tool: "codemode", input: {}, replaySafe: false };
+  await commitWrites(journal, [await entry(KINDS.callStart, { data: { ...call, at: T0 + 600_000 } })], context);
+  await commitWrites(journal, [await entry(KINDS.callEnd, { data: { callId: "toolu_1", status: "completed", output: "ok", at: T0 + 1_200_000 } })], context);
+  const ran = { method: "exec", started_at: iso(T0 + 1_100_000), ok: true, ms: 40 };
+  await commitWrites(journal, [await entry(COMPUTER_CALLS, { data: { call: "toolu_1", calls: [ran] } })], context);
+  clock.now = T0 + 1_800_000;
   const liveDeps = { ...deps, now: () => clock.now };
 
   const view = await viewOverStore(store, "run-1", liveDeps);
   assert.equal(view.status, "working");
-  assert.equal(view.last_progress_at, iso(T0 + 1_500_000), "the newest time its session log says it wrote");
+  assert.equal(view.last_progress_at, iso(T0 + 1_200_000), "its newest call's end, not the tick it claimed at");
   assert.equal((await summaryOverStore(store, "run-1", liveDeps)).status, "working");
 });
 
