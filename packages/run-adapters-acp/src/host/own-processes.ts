@@ -4,13 +4,34 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 
 /** One process the agent started (a child, or a child's child): its pid, its parent's, the file it runs
- *  (/proc/<pid>/exe) and its arguments. A process that ended while it was read is left out. */
+ *  (/proc/<pid>/exe), its arguments, and whether it is still a copy of its parent (`forked`). A process that ended
+ *  while it was read is left out. */
 export interface OwnProcess {
   readonly pid: number;
   readonly parent: number;
   readonly exe: string | undefined;
   readonly argv: readonly string[];
+  /** Forked and not yet run a program of its own (the kernel's PF_FORKNOEXEC): its exe and arguments are still its
+   *  parent's, so they say nothing about what it will run. Optional: a process read without it is taken as run. */
+  readonly forked?: boolean;
 }
+
+/** The kernel's per-task flag for a process forked that has not yet exec'd (include/linux/sched.h): set by fork, cleared
+ *  by exec. Field 9 of /proc/<pid>/stat. */
+const PF_FORKNOEXEC = 0x40;
+
+/** Whether `pid` is forked and not yet exec'd, from its /proc stat flags; false when they cannot be read. */
+const forkedOf = (proc: string, pid: number): boolean => {
+  let stat: string;
+  try {
+    stat = readFileSync(join(proc, String(pid), "stat"), "utf8");
+  } catch {
+    return false;
+  }
+  // The name (field 2) is in parentheses and may hold spaces or parentheses: the fields after the last ")" are 3 on.
+  const flags = Number(stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[6]);
+  return Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0;
+};
 
 /** Whether this host's /proc lists a process's children (Linux with CONFIG_PROC_CHILDREN): only then are an agent's
  *  processes read. */
@@ -64,7 +85,7 @@ export function ownProcesses(pid: number, { proc = "/proc", cap = 256 }: { proc?
     } catch {
       continue;
     }
-    out.push({ pid: child, parent, exe, argv });
+    out.push({ pid: child, parent, exe, argv, forked: forkedOf(proc, child) });
     queue.push(...childrenOf(proc, child).map((grandchild): [number, number] => [grandchild, child]));
   }
   return out;
@@ -111,7 +132,10 @@ export function agentWay(root: number, rootArgv: readonly string[], below: reado
 
 /** The first process below the launch that is neither on the way down to the agent (agentWay: the launch's own layers
  *  and the agent) nor `allowed` (our MCP bridge, for a recipe on MCP over stdio): one the agent started. A layer of the
- *  launch that forks is on the way, and never a stray; anything else below is, whatever it runs. */
+ *  launch that forks is on the way, and never a stray; anything else below is, whatever it runs.
+ *  A process forked that has not yet exec'd is judged once it has: until then it shows its parent's file and arguments,
+ *  so our bridge, read between its fork and its exec, would show the agent's. It runs only its parent's code meanwhile,
+ *  and whatever it execs, or starts, is read on a later look. */
 export function strayOf(below: readonly OwnProcess[], way: ReadonlySet<number>, allowed: (p: OwnProcess) => boolean): OwnProcess | undefined {
-  return below.find((p) => !way.has(p.pid) && !allowed(p));
+  return below.find((p) => !way.has(p.pid) && !p.forked && !allowed(p));
 }

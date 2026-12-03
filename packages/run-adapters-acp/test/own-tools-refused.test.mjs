@@ -5,6 +5,7 @@
 // whose `work` is "fresh" starts the agent in its session's own work directory, emptied at each start, so nothing a
 // host lends or an earlier start left there is read; and only in a session directory no one else can write.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -191,10 +192,13 @@ function scripted(dir, recipe) {
   writeFileSync(path, `#!${process.execPath}\nawait import(${JSON.stringify(pathToFileURL(FAKE).href)});\n`, { mode: 0o700 });
   return { ...recipe, command: path, args: [recipe.args[1]] };
 }
-/** `recipe` behind a launcher that runs another program: a shell script that execs node on the fake agent. */
-function launched(dir, recipe) {
+/** `recipe` behind a launcher that runs another program: a shell script that execs node on the fake agent. `slow`: the
+ *  shell first counts to that number with its own builtins (no process started), so the watch's looks read the launcher
+ *  as `/bin/sh launch.sh`, the shape of a script run by its #! line, before it execs node. */
+function launched(dir, recipe, slow = 0) {
   const path = join(dir, 'launch.sh');
-  writeFileSync(path, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE)} "$@"\n`, { mode: 0o700 });
+  const count = slow ? `i=0; while [ $i -lt ${slow} ]; do i=$((i+1)); done\n` : '';
+  writeFileSync(path, `#!/bin/sh\n${count}exec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE)} "$@"\n`, { mode: 0o700 });
   return { ...recipe, command: path, args: [recipe.args[1]] };
 }
 
@@ -227,6 +231,18 @@ for (const how of ['shim', 'pdeathsig']) {
   test(`(ownTools refused, under ${under}) an agent behind a launcher that runs another program is refused at its start: what it starts could not be told from it`, { skip }, async (t) => {
     const dir = scratch();
     const recipe = launched(dir, fakeRecipe(dir, { script: [{ say: 'hi' }], style: 'antigravity' }, REFUSED));
+    const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')], options: { parentWatch: how } });
+    await session.send('go').catch(() => {});
+    const end = await ended(session);
+    assert.equal(end.status, 'failed');
+    assert.match(String(end.error), new RegExp(`${ACP_CODES.ownToolRan}.*not one its launch can name`), String(end.error));
+    assert.deepEqual(fakeEvents(recipe).filter((e) => e.type === 'new' || e.type === 'load'), [], 'no session was opened');
+  });
+
+  test(`(ownTools refused, under ${under}) a launcher read by the watch before it runs its program is refused all the same: a look taken while the launch started never names the agent`, { skip }, async (t) => {
+    const dir = scratch();
+    // About 0.4 s of the shell's own counting before its exec: several of the watch's looks (OWN_WATCH_MS) see it.
+    const recipe = launched(dir, fakeRecipe(dir, { script: [{ say: 'hi' }], style: 'antigravity' }, REFUSED), 100_000);
     const { session } = await openSession(t, recipe, { tools: [tool('lookup', () => 'found')], options: { parentWatch: how } });
     await session.send('go').catch(() => {});
     const end = await ended(session);
@@ -444,6 +460,31 @@ test('recipeProblems takes quirks.mcpHttp "unadvertised" on MCP over http alone,
   assert.deepEqual(recipeProblems({ ...base, quirks: { mcpHttp: 'unadvertised' } }), []);
   assert.ok(recipeProblems({ ...base, quirks: { mcpHttp: 'yes' } }).some((p) => /mcpHttp/.test(p)));
   assert.ok(recipeProblems({ ...base, declares: { load: true, mcp: 'stdio' }, quirks: { mcpHttp: 'unadvertised' } }).some((p) => /mcpHttp.*http/.test(p)));
+});
+
+test('ownProcesses and strayOf: a child forked that has not yet exec\'d is read as forked, with its parent\'s file and arguments, and is no stray; once it execs, it is read as what it runs, and is one', { skip: (!LINUX && 'reads /proc (Linux)') || (!existsSync('/usr/bin/python3') && 'needs python3, which forks without exec') }, async (t) => {
+  const { ownProcesses, strayOf } = await import('../dist/host/own-processes.js');
+  // The child forks and waits on its stdin, the parent's copy still, until the test writes a line: then it execs sleep.
+  const py = spawn('/usr/bin/python3', ['-c', 'import os, sys\nif os.fork() == 0:\n    sys.stdin.readline()\n    os.execv("/bin/sleep", ["sleep", "30"])\nos.wait()'], { stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => {
+    for (const p of ownProcesses(py.pid)) {
+      try {
+        process.kill(p.pid, 'SIGKILL');
+      } catch {}
+    }
+    py.kill('SIGKILL');
+  });
+  const way = new Set([py.pid]);
+  await until(() => ownProcesses(py.pid).length === 1, 'the fork');
+  const [copy] = ownProcesses(py.pid);
+  assert.equal(copy.forked, true);
+  assert.deepEqual(copy.argv, readFileSync(`/proc/${py.pid}/cmdline`, 'utf8').split('\0').slice(0, -1), 'its parent\'s arguments');
+  assert.equal(strayOf([copy], way, () => false), undefined, 'not judged before its exec');
+  py.stdin.write('\n');
+  await until(() => ownProcesses(py.pid)[0]?.argv[0] === 'sleep', 'the exec');
+  const [ran] = ownProcesses(py.pid);
+  assert.equal(ran.forked, false);
+  assert.equal(strayOf([ran], way, () => false)?.pid, ran.pid, 'judged by what it runs');
 });
 
 test('strayOf: a layer of the launch that forks, on the way down to the agent, is never a stray; every other process below is, but the one allowed', async () => {
