@@ -279,58 +279,62 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     const cutListeners: ((stop: { outputTokens?: number; capCut?: CapCut }) => void)[] = [];
     const search = options.webSearch === "live";
     const price = options.proxy.price && search ? withWebSearches(options.proxy.price) : options.proxy.price;
-    const proxy = await startModelProxy({
-      policy: codexPolicy({
+    // Its options built inside the try too: a throw while they are (a route with no models) still waits for the read.
+    let proxy: Awaited<ReturnType<typeof startModelProxy>>;
+    try {
+      proxy = await startModelProxy({
+        policy: codexPolicy({
+          model: route.models.model,
+          tools: options.proxy.tools,
+          ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
+          ...(options.proxy.plan ? { plan: true } : {}),
+          ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
+          announce: {
+            // The cost is liveness, not safety: after an overlap a never call is declined until the next single answer, which the model's
+            // next wait or exec gives.
+            // A second answer that starts while one is open (a background call beside the turn) makes every tie ambiguous until both have
+            // ended: which of them carried which exec cannot be told. A failed watch, likewise, stands for an exec not seen.
+            response: () => {
+              open += 1;
+              announced = open > 1 ? UNWATCHED : undefined;
+            },
+            exec: (callId, input) => {
+              script = { callId, input: input ?? "" };
+              announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
+            },
+            failed: () => void (announced = UNWATCHED),
+            end: () => void (open = Math.max(0, open - 1)),
+          },
+        }),
+        hooks: options.proxy.hooks,
+        ...(options.proxy.turn ? { turn: options.proxy.turn } : {}),
         model: route.models.model,
-        tools: options.proxy.tools,
-        ...(options.proxy.maxOutputTokens ? { maxOutputTokens: options.proxy.maxOutputTokens } : {}),
-        ...(options.proxy.plan ? { plan: true } : {}),
-        ...(search ? { webSearch: "live" as const, ...(options.searchAllowed ? { searchAllowed: options.searchAllowed } : {}) } : {}),
-        announce: {
-          // The cost is liveness, not safety: after an overlap a never call is declined until the next single answer, which the model's
-          // next wait or exec gives.
-          // A second answer that starts while one is open (a background call beside the turn) makes every tie ambiguous until both have
-          // ended: which of them carried which exec cannot be told. A failed watch, likewise, stands for an exec not seen.
-          response: () => {
-            open += 1;
-            announced = open > 1 ? UNWATCHED : undefined;
-          },
-          exec: (callId, input) => {
-            script = { callId, input: input ?? "" };
-            announced = open > 1 || announced === UNWATCHED ? UNWATCHED : callId;
-          },
-          failed: () => void (announced = UNWATCHED),
-          end: () => void (open = Math.max(0, open - 1)),
+        origin: route.target,
+        credential: async () => (await route.credential()) ?? "",
+        ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
+        ...(price ? { price } : {}),
+        ...(options.proxy.log ? { log: options.proxy.log } : {}),
+        ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
+        ...(options.proxy.stallMs !== undefined ? { stallMs: options.proxy.stallMs } : {}),
+        // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
+        onFiltered: (message) => ctx.halt?.(new Error(message)),
+        // The provider's error answer ends the run (a ChatGPT plan's limit reached), or the proxy stopped a request the
+        // provider sent nothing on for its stall bound: no retry or other key can pass it.
+        onFinal: (message) => ctx.halt?.(new Error(message)),
+        // The provider cut the turn's answer at its output limit: Codex would ask for it again (it retries an incomplete
+        // stream), so the harness ends the turn there, its answer cut.
+        onCut: (stop) => {
+          for (const listener of cutListeners) listener(stop);
         },
-      }),
-      hooks: options.proxy.hooks,
-      ...(options.proxy.turn ? { turn: options.proxy.turn } : {}),
-      model: route.models.model,
-      origin: route.target,
-      credential: async () => (await route.credential()) ?? "",
-      ...(options.proxy.credentialRefused ? { credentialRefused: options.proxy.credentialRefused } : {}),
-      ...(price ? { price } : {}),
-      ...(options.proxy.log ? { log: options.proxy.log } : {}),
-      ...(options.proxy.fetch ? { fetch: options.proxy.fetch } : {}),
-      ...(options.proxy.stallMs !== undefined ? { stallMs: options.proxy.stallMs } : {}),
-      // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
-      onFiltered: (message) => ctx.halt?.(new Error(message)),
-      // The provider's error answer ends the run (a ChatGPT plan's limit reached), or the proxy stopped a request the
-      // provider sent nothing on for its stall bound: no retry or other key can pass it.
-      onFinal: (message) => ctx.halt?.(new Error(message)),
-      // The provider cut the turn's answer at its output limit: Codex would ask for it again (it retries an incomplete
-      // stream), so the harness ends the turn there, its answer cut.
-      onCut: (stop) => {
-        for (const listener of cutListeners) listener(stop);
-      },
-      // The key is in app-server's environment, which every process of its user can read: the proxy checks that it comes
-      // from a process this machine spawned (app-server), never from that process's children (its code-mode host, a
-      // tool). Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV).
-      peers: { mode: peerModeOf(from), session: ctx.runId },
-    }, key).catch(async (err: unknown) => {
+        // The key is in app-server's environment, which every process of its user can read: the proxy checks that it comes
+        // from a process this machine spawned (app-server), never from that process's children (its code-mode host, a
+        // tool). Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV).
+        peers: { mode: peerModeOf(from), session: ctx.runId },
+      }, key);
+    } catch (err) {
       await settled();
       throw err;
-    });
+    }
     // The read and the catalog's write, after the proxy started: either failing closes the proxy.
     let read: Awaited<NonNullable<typeof reading>> | undefined;
     try {
