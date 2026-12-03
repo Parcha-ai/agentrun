@@ -2810,6 +2810,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (called at request time, after they are assigned) rather than reading them before their declaration.
     told: (error) => told(error),
     runnable,
+    // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
+    // once (cap-short.ts shareShortOf: agy's): refused at its start, at the place it would run.
+    shareShort: async (revision, capUsd, limits, input) => {
+      if (revision.kind !== "agentic") return undefined;
+      const shape = shapeOf(revision) as Extract<RevisionShape, { kind: "agentic" }>;
+      const [{ shareShortOf }, { modelKeyUsdOf }, { timeProviders }] = await Promise.all([import("./cap-short.js"), import("./run-limits.js"), import("./prices.js")]);
+      const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, timeProviders(env))) : capUsd;
+      return shareShortOf(env, shape.harness ?? DEFAULT_HARNESS, shape, modelUsd, typeof input === "string" ? input : JSON.stringify(input ?? ""));
+    },
     pinFirst: (revision, agent) => pinFirst(revision, agent),
     readyFiles: async (ids) => (await uploadsHere()).readyFiles(ids as string[]),
     files: { hold: (runId, ids) => uploads.hold(runId, ids), release: (runId) => uploads.release(runId), place: (runId, agentId, launch) => archilFiles.place(runId, agentId, launch) },
@@ -5023,7 +5032,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   /** The start option naming the tool keys `handed` carries, by name (runs-over-store StartOptions.keys). */
-  const carriedOf = (handed: Handed): { keys?: readonly string[] } => (handed.keys ? { keys: Object.keys(handed.keys) } : {});
+  const carriedOf = (handed: Handed): { keys?: readonly string[]; ownModelKey?: true } => ({ ...(handed.keys ? { keys: Object.keys(handed.keys) } : {}), ...(handed.model !== undefined ? { ownModelKey: true as const } : {}) });
 
   /** The 422 for a model key where the run's model never takes it (run-model-key.ts modelKeyMisfit), at `model_key`. */
   const misfit = (why: string) => invalid([{ field: "model_key", reason: "not_an_option", message: why }]);

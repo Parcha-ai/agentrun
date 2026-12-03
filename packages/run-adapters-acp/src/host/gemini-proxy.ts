@@ -57,6 +57,11 @@ const FILTERED: ReadonlySet<string> = new Set(["SAFETY", "PROHIBITED_CONTENT", "
 const THINKING_LEVELS: ReadonlySet<string> = new Set(["LOW", "MEDIUM", "HIGH"]);
 /** The tokens a request keeps for its answer when its output is limited. */
 const ANSWER_TOKENS_LEAST = 1024;
+/** How agy's turn requests share what the run has left (ProviderPolicy.outputShare). agy sends up to two of a turn's
+ *  requests at once; each asks for what half the run has left buys at its model's output price, at most 65,535 tokens
+ *  (one under the 65,536 Gemini 4 takes) and at least 32,768, so a turn's answer always fits. A gateway holds a request's
+ *  output priced in full before it is sent, so asking past that share is what it refuses mid-run. */
+export const AGY_OUTPUT_SHARE = { inFlight: 2, least: 32_768, most: 65_535 } as const;
 
 /** The path of a streamed and of a whole generateContent request on `model`. */
 const streamPath = (model: string): string => `/v1beta/models/${model}:streamGenerateContent`;
@@ -457,6 +462,7 @@ export function geminiPolicy(options: GeminiPolicyOptions): ProviderPolicy {
     serverInputOverhead: (body) => providerInputOverhead("gemini-generate", { tools: Array.isArray(body.tools) && body.tools.length > 0, images: geminiImages(body), model: options.model }),
     outputAsked,
     outputLeast: () => ANSWER_TOKENS_LEAST,
+    outputShare: AGY_OUTPUT_SHARE,
     limitOutput: limitGeminiOutput,
     addNote,
     usageOf: geminiUsage,

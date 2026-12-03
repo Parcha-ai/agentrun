@@ -17,7 +17,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { CONTENT_FILTERED, type CapCut, type NoteRequest } from "../types.js";
+import { CONTENT_FILTERED, type CapCut, type NoteRequest, type OutputShare } from "../types.js";
 import { type Ended, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import type { BilledRequest } from "./overhead.js";
@@ -162,6 +162,11 @@ export interface ProviderPolicy {
    *  its provider takes when it thinks. Absent: 1,024. `seen`: what the session's model has reasoned in this run, given for
    *  a request on it (ReasoningSeen.most). */
   outputLeast?(body: Record<string, unknown>, seen?: ReasoningSeen): number;
+  /** How its harness sends a turn's requests on the session's model: up to `inFlight` at once, each asked for its share of
+   *  what the run has left (OutputShare), never less than `least` output tokens. A gateway that holds each request's
+   *  output asked against the run's key before sending it then has room for all of them. Absent: each request asks what
+   *  its body asks, cut only to what the run has left. */
+  outputShare?: OutputShare;
   /** The reasoning effort the body asks its model at, as its provider names it (Responses' `reasoning.effort`,
    *  Messages' `output_config.effort`): what `outputLeast` read it at, handed to the host beside it (ProxyRequest.effort).
    *  Absent, or undefined for a body: it names none. */
@@ -611,6 +616,8 @@ export interface ProxyRequest {
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer (the policy's `outputLeast`). */
   outputTokensLeast?: number;
+  /** Its harness's output share (the policy's `outputShare`), on a request on the session's own model. */
+  outputShare?: OutputShare;
   /** The reasoning effort its body names (the policy's `effortOf`), when it names one. */
   effort?: string;
   /** What it may charge beside its tokens at most (the policy's `feeMaxUsd`), in USD: held with them. */
@@ -1863,6 +1870,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(noted ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(outputTokensAsked === undefined ? {} : { outputTokensAsked }),
         ...(outputTokensLeast === undefined ? {} : { outputTokensLeast }),
+        ...(policy.outputShare && asked === model && host === undefined ? { outputShare: policy.outputShare } : {}),
         ...(effort === undefined ? {} : { effort }),
         ...(feeUsd > 0 ? { feeUsd } : {}),
         ...(host === undefined ? {} : { host }),

@@ -13,7 +13,7 @@ import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
-import { type Allowance, beforeRequestOf, capRequestOf, type PricedRequest } from "./port.js";
+import { type Allowance, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest } from "./port.js";
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
@@ -21,8 +21,6 @@ type Verdict = { refuse?: string; forGood?: boolean; figures?: RefusalFigures; h
 
 /** The session a run's workflow decisions book under. */
 export const DECISION_SESSION = "decisions";
-/** The prefix of the model key a decision books under (`decision:<id>`). */
-const DECISION_KEY = "decision:";
 
 export interface RunCapOptions {
   /** The run's sessions: every key it has and each one's records (the journal's). */
@@ -63,6 +61,9 @@ export interface RunCapOptions {
    *  deployment's host (RunBookingOptions.servedBy): the request is booked to it, though its admission held it against
    *  the model's own provider, since which deployment serves a request is known only once it answered. */
   servedBy?(host: string): string | undefined;
+  /** What the run's model key holds, where it is below the cap (BeforeRequestOptions.modelKeyUsd), read before every
+   *  check. Undefined: the cap alone. */
+  modelKeyUsd?(): number | undefined;
   /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
    *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
   absorbs?(provider: string): boolean;
@@ -152,6 +153,7 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.keepBackUsd ? { keepBackUsd: options.keepBackUsd } : {}),
     ...(options.allowances ? { allowances: options.allowances } : {}),
     ...(options.absorbs ? { absorbs: options.absorbs } : {}),
+    ...(options.modelKeyUsd ? { modelKeyUsd: options.modelKeyUsd } : {}),
   });
   /** Whether the run's charges are told apart by provider: on a run with allowances, or with providers the host absorbs. */
   const charges = () => options.absorbs !== undefined || (options.allowances?.()?.length ?? 0) > 0;

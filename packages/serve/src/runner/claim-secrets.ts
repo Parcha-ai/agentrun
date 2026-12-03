@@ -445,6 +445,14 @@ export function layGatewayRunKey(env: NodeJS.ProcessEnv, runKey: HeldModelKey | 
  *  model key, and no saved key is read for it. */
 export const keyedAtClaim = (runKey: ClaimModelKey | undefined): boolean => runKey?.key() !== undefined;
 
+/** Whether the run still holds the key it held at its claim, asked at each request: a key minted with the run's launch,
+ *  whose budget its limits say (run-limits.ts modelKeyUsdOf). A key a message hands it later is that turn's, budgeted
+ *  by its caller apart from the launch and with none of the run's earlier spend on it, so it reads false. */
+export const onClaimKey = (runKey: ClaimModelKey | undefined): (() => boolean) => {
+  const first = runKey?.key();
+  return () => first !== undefined && runKey?.key() === first;
+};
+
 /** Whether the server has a gateway (AGENT_MODEL_BASE_URL) and holds no key for it, in the runner's environment or saved:
  *  claimSpendOff's spend with no key to pay it. The gateway's key alone is read, never another saved model key. */
 export async function serverKeyless(deps: ClaimSecretsDeps): Promise<boolean> {
