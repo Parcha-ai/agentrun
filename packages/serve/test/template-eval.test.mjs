@@ -342,7 +342,8 @@ test("a $pattern test waits for its own job's answer: a notify that comes late, 
   // a package whose dist/pattern-worker.js is the late-notify stand-in runs the real caller against a worker that wakes it
   // early on every job after its first.
   const dir = await scratch(t);
-  writeFileSync(join(dir, "package.json"), '{"type": "module"}\n');
+  // Named as this package: serveFile finds its root as the nearest package.json that is @parcha/agentrun-serve's.
+  writeFileSync(join(dir, "package.json"), '{"name": "@parcha/agentrun-serve", "type": "module"}\n');
   for (const file of ["pattern-bound.js", "serve-file.js"]) cpSync(new URL(`../dist/${file}`, import.meta.url), join(dir, "dist", file));
   cpSync(new URL("./fixtures/pattern-worker-late-notify.mjs", import.meta.url), join(dir, "dist", "pattern-worker.js"));
   const { testPattern } = await import(pathToFileURL(join(dir, "dist", "pattern-bound.js")).href);

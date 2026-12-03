@@ -1,0 +1,98 @@
+// scripts/pack-stage.mjs lays what npm packs for this package: tsc's dist with its JavaScript bundled by esbuild. The
+// tests elsewhere run tsc's dist; these run the bundle, laid under the package's node_modules so it resolves its dependencies as an
+// install does, and hold it to what reaches it by path: each entry, each file the server names through serveFile, and a
+// server that starts from it and runs an agent to the end.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { ENTRIES, stage } from "../scripts/pack-stage.mjs";
+import { agent, client, FAUX, follow, printed, scratch } from "./support.mjs";
+
+const PACKAGE = fileURLToPath(new URL("../", import.meta.url));
+const TOKEN = `ar_test_${"b".repeat(40)}`;
+
+/** The bundle, laid once in a folder under the package's node_modules: its imports resolve from there up, as an installed
+ *  package's do, and no scan of the workspace's packages meets it. */
+let laid;
+async function bundled() {
+  laid ??= (async () => {
+    const out = join(PACKAGE, "node_modules", `.serve-pack-stage-${process.pid}`);
+    process.once("exit", () => rmSync(out, { recursive: true, force: true }));
+    return { out, ...(await stage(PACKAGE, out)) };
+  })();
+  return laid;
+}
+
+const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? walk(join(dir, entry.name)) : [join(dir, entry.name)]));
+
+test("each entry keeps its path under dist/, tsc's other JavaScript is left only as shared chunks, and every other file of dist/ is as the build left it", async () => {
+  const { out, written } = await bundled();
+  for (const entry of Object.keys(ENTRIES)) assert.ok(written.includes(`dist/${entry}.js`), `dist/${entry}.js stays a file of its own (${ENTRIES[entry]})`);
+  const isScript = (file) => /\.m?js$/.test(file);
+  const compiled = (file) => [".ts", ".tsx", ".mts", ".js", ".mjs"].some((extension) => existsSync(join(PACKAGE, "src", `${file.slice("dist/".length).replace(/\.m?js$/, "")}${extension}`)));
+  const built = walk(join(PACKAGE, "dist")).map((file) => relative(PACKAGE, file));
+  const kept = built.filter((file) => !(isScript(file) && compiled(file)));
+  assert.ok(kept.some((file) => /^dist\/console\/assets\/index-.+\.js$/.test(file)), "the console's scripts are among the files kept");
+  for (const file of kept) assert.ok(readFileSync(join(out, file)).equals(readFileSync(join(PACKAGE, file))), `${file} is in the stage as the build left it`);
+  const scripts = walk(join(out, "dist")).map((file) => relative(out, file)).filter(isScript).sort();
+  assert.deepEqual(scripts, [...written.filter(isScript), ...kept.filter(isScript)].sort(), "the JavaScript under dist/ is the bundle's and the scripts no module of src/ built");
+  assert.ok(written.filter(isScript).every((file) => file.startsWith("dist/chunks/") || Object.keys(ENTRIES).includes(file.slice("dist/".length, -".js".length))), "each of the bundle's files is an entry or a shared chunk");
+});
+
+test("every file the server names through serveFile, and every file the package's manifest points at, is in the bundle", async () => {
+  const { out } = await bundled();
+  const named = new Set();
+  // Any quote: "…", '…' or `…`. A template names the folder before its first ${…}, which must be there.
+  for (const file of walk(join(PACKAGE, "src")).filter((path) => path.endsWith(".ts"))) {
+    for (const [, , path] of readFileSync(file, "utf8").matchAll(/serve(?:File|Path)\((["'`])(.*?)\1\)/g)) named.add(path.includes("${") ? path.slice(0, path.indexOf("${")) : path);
+  }
+  assert.ok(named.size > 15, `serveFile names ${named.size} paths`);
+  for (const path of named) assert.ok(existsSync(join(out, path)), `${path}, which src/ names through serveFile`);
+  const manifest = JSON.parse(readFileSync(join(out, "package.json"), "utf8"));
+  const targets = [manifest.main, ...Object.values(manifest.exports).flatMap((value) => (typeof value === "string" ? [value] : Object.values(value))), ...Object.values(manifest.bin)];
+  for (const target of targets) assert.ok(existsSync(join(out, target)), `${target}, which package.json points at`);
+});
+
+test("no file of the bundle imports a relative path outside the package, or one that is not there", async () => {
+  const { out } = await bundled();
+  for (const file of walk(join(out, "dist")).filter((path) => /\.(?:m?js)$/.test(path))) {
+    for (const [, spec] of readFileSync(file, "utf8").matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g)) {
+      const target = resolve(dirname(file), spec);
+      assert.ok(target.startsWith(`${out}/`), `${relative(out, file)} imports ${spec}, outside the package`);
+      assert.ok(existsSync(target), `${relative(out, file)} imports ${spec}, which the bundle does not hold`);
+    }
+  }
+});
+
+test("serveFile in the bundle names the bundle's own root, whichever file of dist/ its code landed in", async () => {
+  const { out } = await bundled();
+  const { readPackages } = await import(pathToFileURL(join(out, "dist", "templates.js")).href);
+  assert.ok(readPackages().length > 0, "a derived image's templates step reads the packaged templates through the bundle");
+  const { HARNESS_INSTALLS, bakedDirOf } = await import(pathToFileURL(join(out, "dist", "harness-install.js")).href);
+  assert.equal(typeof bakedDirOf, "function");
+  assert.ok(Object.keys(HARNESS_INSTALLS).length > 0);
+});
+
+test("a server started from the bundle's cli.js runs an agent on the faux model to the end", { timeout: 120_000 }, async (t) => {
+  const { out } = await bundled();
+  const data = join(await scratch(t), "agents");
+  const child = spawn(process.execPath, [join(out, "dist", "cli.js"), "--data", data, "--port", "0", "--faux", FAUX], { env: { ...process.env, AGENTRUN_ACCOUNTS: "0", AGENTRUN_TOKEN: TOKEN }, stdio: ["ignore", "pipe", "pipe"] });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  t.after(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill("SIGTERM");
+    await exited;
+  });
+  const printedOut = await printed(child, /^Open /m);
+  const port = Number(/^agentrun-serve on http:\/\/127\.0\.0\.1:(\d+)\/v2 /m.exec(printedOut)[1]);
+  const api = client(`http://127.0.0.1:${port}/v2`, TOKEN);
+  assert.equal((await api("POST", "/agents", agent("plain"))).status, 201);
+  const run = await api("POST", "/agents/plain/runs", { input: { content: "Say hello." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const { last, rows } = await follow(api, run.body.run_id, ["completed", "failed", "cancelled"], { deadlineMs: 60_000 });
+  assert.equal(last.status, "completed", JSON.stringify((await api("GET", `/runs/${run.body.run_id}`)).body));
+  assert.ok(JSON.stringify(rows).includes("On Say hello.: done."), "the faux model's answer");
+});
