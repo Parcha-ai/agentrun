@@ -372,7 +372,7 @@ test('a check that ends without saying what it found stops the release, though a
 // The launcher (c) calls hosted routes that a serve older than its floor answers 404. While hosted runs such a serve, or its
 // version can't be read, the publish step still publishes the launcher, from the same archive with the same flags, but at the
 // `next` dist-tag: `latest` never names a CLI hosted can't serve, and staging can install the exact version. The workflow publishes
-// as a trusted publisher, which can't run `npm dist-tag`, so an npm owner moves `latest` once hosted serves the floor; the line
+// as a trusted publisher and never moves `latest` itself, so an npm owner moves `latest` once hosted serves the floor; the line
 // says how.
 const warnings = stdout => stdout.split('\n').filter(line => line.startsWith('::warning::')).map(line => line.slice('::warning::'.length));
 const DIST_TAG = 'npm dist-tag add @scope/launcher@0.4.38 latest';
