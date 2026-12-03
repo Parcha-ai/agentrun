@@ -41,9 +41,13 @@ export function report({
 	capDrop = ["ALL"], securityOpt = ["no-new-privileges"], pids = 1024, memory = 4096 * 1024 * 1024, swap = memory, period = 100_000, quota = 200_000,
 	tmpfs, ipc = "private", cgroupns = "private", daemonPath = "@daemon", daemonVolume, apparmor = false, masked, readonly, binds = [], volumes = [],
 }) {
-	// A named volume's mount, as Docker 29 records it: volume-nocopy and volume-subpath under VolumeOptions in
-	// HostConfig.Mounts, and in Mounts the volume by name, its source the volume's own directory.
-	const volumeOptions = (v) => (v.subpath !== undefined || v.nocopy ? { VolumeOptions: { ...(v.nocopy ? { NoCopy: true } : {}), ...(v.subpath !== undefined ? { Subpath: v.subpath } : {}) } } : {});
+	// A named volume's mount, as Docker 29 records it: volume-nocopy, volume-subpath and volume-label (with an empty
+	// DriverConfig beside the labels) under VolumeOptions in HostConfig.Mounts, and in Mounts the volume by name, its
+	// source the volume's own directory.
+	const volumeOptions = (v) =>
+		v.subpath !== undefined || v.nocopy || v.labels !== undefined
+			? { VolumeOptions: { ...(v.nocopy ? { NoCopy: true } : {}), ...(v.labels === undefined ? {} : { Labels: v.labels, DriverConfig: {} }), ...(v.subpath !== undefined ? { Subpath: v.subpath } : {}) } }
+			: {};
 	const volumeHost = (v) => ({ Type: "volume", Source: v.src, Target: v.dst, ...(v.readonly ? { ReadOnly: true } : {}), ...volumeOptions(v) });
 	const volumePoint = (v) => ({ Type: "volume", Name: v.src, Source: `/var/lib/docker/volumes/${v.src}/_data`, Destination: v.dst, Driver: "local", Mode: "z", RW: !v.readonly, Propagation: "" });
 	// Each further --mount, after the daemon's, as Docker 29 reports it: a bind, or a named volume; ReadOnly only when it is.
@@ -356,7 +360,27 @@ switch (args[0]) {
 			process.exit(125);
 		}
 		const labels = Object.fromEntries(flags["--label"].map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
-		const parsed = flags["--mount"].map((m) => Object.fromEntries(m.split(",").map((p) => (p.includes("=") ? [p.slice(0, p.indexOf("=")), p.slice(p.indexOf("=") + 1)] : [p, ""]))));
+		// Docker reads a --mount as one CSV record (a quoted field may hold a comma, a doubled quote is one), and each
+		// volume-label=k=v as a label Docker puts on the volume when the run makes it.
+		const fields = (line) => {
+			const out = [];
+			let field = "";
+			let quoted = false;
+			for (let at = 0; at < line.length; at++) {
+				const ch = line[at];
+				if (quoted && ch === '"' && line[at + 1] === '"') { field += '"'; at++; }
+				else if (ch === '"') quoted = !quoted;
+				else if (ch === "," && !quoted) { out.push(field); field = ""; }
+				else field += ch;
+			}
+			return [...out, field];
+		};
+		const pair = (p) => (p.includes("=") ? [p.slice(0, p.indexOf("=")), p.slice(p.indexOf("=") + 1)] : [p, ""]);
+		const parsed = flags["--mount"].map((m) => {
+			const pairs = fields(m).map(pair);
+			const labels = pairs.filter(([k]) => k === "volume-label").map(([, v]) => pair(v));
+			return { ...Object.fromEntries(pairs.filter(([k]) => k !== "volume-label")), ...(labels.length > 0 ? { labels: Object.fromEntries(labels) } : {}) };
+		});
 		// An image not on the host: --pull never fails as Docker does; any other run pulls it first.
 		const present = loadImages();
 		if (present !== null && !present.includes(args[i])) {
@@ -398,7 +422,7 @@ switch (args[0]) {
 		// config.binds is merged over each further bind as Docker made it, or "drop" leaves them out: a Docker that does
 		// not bind what it was asked to.
 		const binds = config.binds === "drop" ? [] : more.filter((m) => m.type === "bind").map((m) => ({ src: m.src, dst: m.dst, readonly: "readonly" in m, ...config.binds }));
-		const volumes = more.filter((m) => m.type === "volume").map((m) => ({ src: m.src, dst: m.dst, readonly: "readonly" in m, subpath: m["volume-subpath"], nocopy: "volume-nocopy" in m }));
+		const volumes = more.filter((m) => m.type === "volume").map((m) => ({ src: m.src, dst: m.dst, readonly: "readonly" in m, subpath: m["volume-subpath"], nocopy: "volume-nocopy" in m, ...(m.labels === undefined ? {} : { labels: m.labels }) }));
 		const daemonVolume = mount.type === "volume" ? { src: mount.src, subpath: mount["volume-subpath"], dst: mount.dst } : undefined;
 		const network = flags["--network"][0];
 		const memory = flags["--memory"] ? Number.parseInt(flags["--memory"][0], 10) * 1024 * 1024 : 0;
@@ -437,10 +461,11 @@ switch (args[0]) {
 			process.stderr.write("docker: Error response from daemon: failed to create task for container: OCI runtime create failed: the fake runtime refuses it\\n");
 			process.exit(125);
 		}
-		// A named volume the run mounts that is not there is made for it, with no label, as Docker 29 makes one.
+		// A named volume the run mounts that is not there is made for it, as Docker 29 makes one: with the mount's
+		// volume-labels, or none. A volume that is there keeps its own.
 		const there = loadVolumes();
 		const absent = volumes.filter((v) => !there.some((one) => one.Name === v.src));
-		if (absent.length > 0) saveVolumes([...there, ...absent.map((v) => ({ Name: v.src, Labels: null, CreatedAt: new Date().toISOString().replace(/\\.\\d+Z$/, "Z"), Driver: "local" }))]);
+		if (absent.length > 0) saveVolumes([...there, ...absent.map((v) => ({ Name: v.src, Labels: v.labels ?? null, CreatedAt: new Date().toISOString().replace(/\\.\\d+Z$/, "Z"), Driver: "local" }))]);
 		commit(merge(made, config.patch), "computer");
 		break;
 	}

@@ -4,6 +4,7 @@
 // run's (a create of its own under way) and a proxy whose computer is there all stay. A sweep that fails leaves the
 // release incomplete, in words. Against the fake docker in test/fake-docker.mjs; no Docker is needed.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -127,6 +128,38 @@ test("a computer whose egress mount could not be read is not removed, so a later
 	const done = await releaseOlder(provider, "run-a", 3);
 	assert.equal(done.ok, true, JSON.stringify(done));
 	assert.deepEqual([fake.names(), fake.volumeNames()], [[], []], "the next delete removed the computer and its volume");
+});
+
+test("a computer whose docker run landed after its parts were swept: a volume rm that fails once leaves the release incomplete, and the next one removes the volume", async (t) => {
+	const fake = fakeDocker();
+	// A docker in front of the fake one whose volume rm fails once while the flag file is there, as a daemon that errs
+	// after the computer is gone.
+	const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "release-older-leftovers-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const flag = join(dir, "failing");
+	const program = join(dir, "docker");
+	writeFileSync(program, ["#!/bin/sh", `if [ -e '${flag}' ] && [ "$1" = volume ] && [ "$2" = rm ]; then rm -f '${flag}'; echo "Error response from daemon: the rm failed" >&2; exit 1; fi`, `exec '${fake.program}' "$@"`, ""].join("\n"));
+	chmodSync(program, 0o755);
+	const provider = new DockerProvider({ ...fake.options, docker: program });
+	const made = await provider.create({ image: "debian:bookworm-slim", lifetimeMs: 600_000, network: { allow: ALLOW }, labels: labelsOf("run-a", 1) }, { requestId: "landed-late-rm-fails" });
+	assert.equal(made.ok, true, JSON.stringify(made));
+	const { name } = made.value;
+	// The create's docker run of the computer, landing after its create was cut off and its proxy and volume swept: it is
+	// run again, as the provider asked for it, once the computer, the proxy and the volume are gone, so Docker makes the
+	// volume for its mount.
+	const run = fake.calls().find((args) => args[0] === "run" && args.some((arg) => arg.startsWith(`type=volume,src=${proxyOf(name)},dst=/opt/agentrun/egress,`)));
+	execFileSync(fake.program, ["rm", "--force", name, proxyOf(name)]);
+	execFileSync(fake.program, ["volume", "rm", "--force", proxyOf(name)]);
+	execFileSync(fake.program, run);
+	assert.deepEqual([fake.names(), fake.volumeNames()], [[name], [proxyOf(name)]], "the computer runs with no proxy, its volume Docker's");
+	writeFileSync(flag, "");
+	const failed = await releaseOlder(provider, "run-a", 3);
+	assert.equal(failed.ok, false, `the volume is still there, so the release is not complete: ${JSON.stringify(failed)}`);
+	assert.match(failed.error.message, /the rm failed/);
+	assert.deepEqual([fake.names(), fake.volumeNames()], [[], [proxyOf(name)]], "the computer went; its volume stayed");
+	const done = await releaseOlder(provider, "run-a", 3);
+	assert.equal(done.ok, true, JSON.stringify(done));
+	assert.deepEqual([fake.names(), fake.volumeNames()], [[], []], "the next release removed the volume");
 });
 
 test("a sweep that fails leaves releaseOlder incomplete, naming what it released and what it could not remove", async (t) => {
