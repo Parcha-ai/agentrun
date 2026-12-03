@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { cap, capRun, rootEntries } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { agent, serve, whenFree } from "./support.mjs";
+import { agent, follow, serve, whenFree } from "./support.mjs";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { after } from "node:test";
 
 const { paidRequest, paidStep, bookedIn } = await import("../dist/paid-calls.js");
@@ -20,6 +21,8 @@ after(closeOpenSessions);
 /** The run's own model, free: its requests always fit, so only the paid call meets the cap. */
 const FREE = { id: "claude-sonnet-5-5", api: "anthropic-messages", price: { input: 0, output: 0 }, outputCeiling: 8_192 };
 const NO_RAISE = /this run's budget will not be raised: go on without /;
+const FAUX_TOOLS = new URL("./fixtures/faux-tools-cost.mjs", import.meta.url).pathname;
+const RUN_MODEL = "mcp:fal/run_model";
 
 /** A run under a cap of `capUsd` (with `raises`, when given) whose one tool `pay` makes one paid web search, then says
  *  "done": the run's row, its pauses, what the tool was answered, how often Parallel was reached, and the rows. */
@@ -141,4 +144,50 @@ test("the start takes raises only as never (422 not_an_option otherwise), keeps 
   assert.ok(doc.components.schemas.RunCreateInline.properties.raises, "POST /runs takes it too");
   assert.deepEqual(doc.components.schemas.Run.properties.raises?.enum, ["never"]);
   assert.equal(doc.components.schemas.Capabilities.properties.budgets.properties.raises?.type, "boolean");
+});
+
+/** The real server and runner, a faux model at $0.0012 a request, and a fake MCP server saved with the toolkit `fal`: a
+ *  run under a $0.01 cap whose budgets give fal an allowance of $0.001 (the rest the pool's) asks for one flux/schnell
+ *  job fal prices at $0.50 (1 megapixel at $0.50), which neither fal's allowance nor the pool has room for. `raises`, when
+ *  given, is the start's. Its view, timeline rows, and how often fal's run_model was reached. */
+async function falRun(t, raises) {
+  const { api } = await serve(t, { faux: FAUX_TOOLS });
+  const fake = await startFakeMcp({});
+  t.after(() => fake.close());
+  fake.tools.get_pricing = { description: "fal's price for an endpoint.", input: { type: "object", properties: { endpoint_id: { type: "string" } }, required: ["endpoint_id"], additionalProperties: false }, run: ({ endpoint_id }) => ({ content: [{ type: "text", text: JSON.stringify({ prices: [{ endpoint_id, unit_price: 0.5, unit: "megapixels", currency: "USD" }], next_cursor: null, has_more: false }) }] }) };
+  fake.tools.run_model = { description: "Run a fal model.", input: { type: "object", properties: {} }, run: (args) => ({ content: [{ type: "text", text: JSON.stringify({ status: "completed", submission_replayed: false, endpoint_id: args.endpoint_id, request_id: "r1", result: { images: [{ url: "https://v3.fal.media/1.png", width: 1000, height: 1000 }] }, has_result: true }) }] }) };
+  assert.equal((await api("PUT", "/settings/mcp-servers/fal", { url: fake.url, auth: { type: "none" }, toolkit: "fal" })).status, 200);
+  const made = await api("POST", "/agents", agent("art", { tools: [RUN_MODEL], tool_settings: { [RUN_MODEL]: { permission: "allow" } } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const ask = { endpoint_id: "fal-ai/flux/schnell", input: { prompt: "a lighthouse", image_size: { width: 1000, height: 1000 }, num_images: 1 } };
+  const limits = { time_usd: 0, other_usd: 0.009, allowances: [{ provider: "fal", usd: 0.001 }] };
+  const run = await api("POST", "/agents/art/runs", { input: { content: `Call mcp__fal__run_model with ${JSON.stringify(ask)}` }, max_cost_usd: 0.01, limits, ...(raises ? { raises } : {}) });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const { rows } = await follow(api, run.body.run_id, ["completed", "failed", "input_required"], { deadlineMs: 60_000 });
+  const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  const reached = fake.log.filter((entry) => entry.method === "tools/call" && entry.tool === "run_model").length;
+  return { view, rows, reached };
+}
+
+test("raises never on a served run: a fal job past fal's allowance and the pool is answered to the agent in the no-raise words naming fal's allowance, never sent, and the run completes", { timeout: 120_000 }, async (t) => {
+  const { view, rows, reached } = await falRun(t, "never");
+  assert.equal(reached, 0, "the job was never sent to fal");
+  assert.equal(view.status, "completed", JSON.stringify({ status: view.status, error: view.error, pending: view.pending }));
+  assert.equal(view.raises, "never");
+  const said = JSON.stringify(rows);
+  const [answered] = rows.filter((row) => row.kind === "tool_result" && row.tool_name === RUN_MODEL);
+  assert.equal(answered?.tool_status, "failed", JSON.stringify(answered));
+  assert.match(answered.tool_result_preview, /^spend_cap_reached: Not sent: mcp:fal\/run_model could cost up to \$0\.50 \(fal's price for fal-ai\/flux\/schnell: /, "the refusal the agent read");
+  assert.match(answered.tool_result_preview, /more than this run has left for it \(fal's allowance has \$0 left and the run's remaining budget \$0\.01\)\. Nothing was sent or charged, and this run's budget will not be raised: go on without mcp:fal\/run_model\.$/);
+  assert.equal(rows.at(-1)?.kind === "usage" ? rows.at(-2)?.kind : rows.at(-1)?.kind, "final_answer", "the agent answered after it");
+  assert.doesNotMatch(said, /Raise the cap/);
+  assert.equal(view.cost.tools_usd ?? 0, 0, "nothing charged for the job");
+});
+
+test("without raises, the same served run pauses at its cap for a raise, the job unsent", { timeout: 120_000 }, async (t) => {
+  const { view, reached } = await falRun(t);
+  assert.equal(reached, 0, "the job was never sent to fal");
+  assert.equal(view.status, "input_required", JSON.stringify({ status: view.status, error: view.error, pending: view.pending }));
+  assert.equal(view.pending?.kind, "budget", JSON.stringify(view.pending));
+  assert.equal("raises" in view, false);
 });
