@@ -21,16 +21,17 @@ export interface SystemParts {
 }
 
 /** The # Web section for a run with the built-in `web` tools on: they are the platform's own, and the ones to use for every
- *  search and page read, so a third party's search or page read granted beside them (an MCP server's, say) is not picked
- *  in their place. Names only the tools on; undefined when neither is. */
+ *  search and public page read, so a third party's search or page read granted beside them (an MCP server's, say) is not
+ *  picked in their place; a page behind a sign-in stays the browser's. Names only the tools on; undefined when neither is. */
 export function webSection(web: readonly string[]): string | undefined {
   const search = web.includes("web_search");
   const fetch = web.includes("web_fetch");
   if (!search && !fetch) return undefined;
   const what = search && fetch ? "web_search and web_fetch are this platform's own web tools" : search ? "web_search is this platform's own web search" : "web_fetch is this platform's own web page reader";
-  const use = [search && "web_search for every web search", fetch && "web_fetch for every web page you read"].filter(Boolean).join(" and ");
-  const other = search && fetch ? "searches the web or reads a page" : search ? "searches the web" : "reads a web page";
-  return `# Web\n${what}, built for agents. Use ${use}, not another tool that ${other}.`;
+  const use = [search && "web_search for every web search", fetch && "web_fetch to read a public page"].filter(Boolean).join(" and ");
+  const other = search && fetch ? "searches the web or reads a public page" : search ? "searches the web" : "reads a public page";
+  const session = fetch ? " web_fetch keeps no session: a page behind a sign-in, or one that needs an earlier page, goes through the browser where you have one." : "";
+  return `# Web\n${what}, built for agents. Use ${use}, not another tool that ${other}.${session}`;
 }
 
 /** The run's system prompt, one entry per section, in order (see the file's head). */

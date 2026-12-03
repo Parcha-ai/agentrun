@@ -44,10 +44,11 @@ const UNREACHABLE: typeof fetch = async () => {
 };
 
 /** The built-in web tools on for a run: each of web_search and web_fetch `granted` that the run's resolved plane does not
- *  leave unavailable (tool-plane.ts Resolution: turned off in settings, no key for the provider picked). A run whose
- *  web_search is the harness's own search still has one. */
-export function builtInWebOn(granted: readonly string[], plane: Readonly<Record<string, string | undefined>> | undefined): ("web_search" | "web_fetch")[] {
-  return (["web_search", "web_fetch"] as const).filter((tool) => granted.includes(tool) && !(plane?.[tool] ?? "").startsWith("unavailable"));
+ *  leave unavailable (tool-plane.ts Resolution: turned off in settings, no key for the provider picked) and its permission
+ *  does not deny (`policy`, the run gate's: the plane resolves a denied tool as an ask, but the gate refuses each call). A
+ *  run whose web_search is the harness's own search still has one. */
+export function builtInWebOn(granted: readonly string[], plane: Readonly<Record<string, string | undefined>> | undefined, policy?: (tool: string) => string): ("web_search" | "web_fetch")[] {
+  return (["web_search", "web_fetch"] as const).filter((tool) => granted.includes(tool) && !(plane?.[tool] ?? "").startsWith("unavailable") && policy?.(tool) !== "deny");
 }
 
 /** The run's pin without the monid endpoints a built-in web tool that is `on` does the work of (MONID_WEB_TOOLS: Exa's

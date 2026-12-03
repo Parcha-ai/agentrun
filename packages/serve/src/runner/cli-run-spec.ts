@@ -977,7 +977,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // its MCP tools in the loop's one catalog seam; their answers pass the redactors as the web tools' do.
   // Less the endpoints the run's own web_search and web_fetch do the work of, where they are on (besideBuiltInWeb): a
   // harness's own search counts, as it searches in web_search's place.
-  const webOn = builtInWebOn(granted, launch.plane);
+  const webOn = builtInWebOn(granted, launch.plane, (tool) => gate.permissions.policy(tool));
   const monid = monidWhereHeld(besideBuiltInWeb(revisionRow.monidPin ?? undefined, webOn), { ...claimed }, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, held)) });
   // A run whose web_search is the harness's own search (ownSearchRuns: native on its plane, Claude's WebSearch, Codex's
