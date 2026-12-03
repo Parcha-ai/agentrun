@@ -103,10 +103,10 @@ test("a trigger's target takes limits: its runs start with them, capped at their
   await follow(api, first.run_id, ["completed"]);
 });
 
-test("capabilities say this server enforces a run's per-provider allowances, and not its time/other split, and which paid tools' providers an allowance may name", async (t) => {
+test("capabilities say this server enforces a run's per-provider allowances, and not its time/other split, which paid tools' providers an allowance may name, and that a run may be started never to be raised", async (t) => {
   const { api } = await serve(t, { runner: false });
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.budgets, { limits: false, allowances: true, tool_providers: ["fal"] });
+  assert.deepEqual(caps.budgets, { limits: false, allowances: true, tool_providers: ["fal"], raises: true });
 });
 
 test("an inline run takes an allowance for fal, the paid tool its capabilities list, and keeps it as given", { timeout: 120_000 }, async (t) => {
