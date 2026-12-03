@@ -7,6 +7,7 @@ import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
 import type { AlsoRow, Claim, Command, Journal } from "../store/store.js";
 import type { HeldRedact } from "./redact.js";
+import type { ProcRow } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
@@ -113,6 +114,13 @@ export class ClaimRefused extends Error {
   override name = "ClaimRefused";
 }
 
+/** A run its runner ended itself for a cause of the machine's, not the run's (its container near its memory limit:
+ *  memory-pressure.ts memoryEnder): its loop throws this once its processes are gone, and the run ends failed in these
+ *  words, for good (never a parked run's resume to try again). Its message is the run's timeline's words. */
+export class PlatformEnded extends Error {
+  override name = "PlatformEnded";
+}
+
 /** The end a person's stop or cancel writes: stopped, in words that say which. A cancel's are main's ("cancelled"). */
 export function endedBy(cancel: boolean | undefined): string {
   return cancel ? "cancelled" : "stopped by a person";
@@ -155,6 +163,13 @@ export interface Loop {
    *  computer-held.ts): the runner then goes on handing it rows (the owner's calls and release) until it ends. Absent:
    *  never. */
   keepsComputer?(reason: StopReason): boolean;
+  /** Whether `proc` is one of this run's own processes, the ones its kill ends (run-child-host.ts: its process group, or
+   *  every process of its slot's uid): what its runner sums for the run's memory (memory-pressure.ts memoryEnder). Absent
+   *  from a loop that runs in the runner's own process, whose memory is not the run's alone. */
+  owns?(proc: ProcRow): boolean;
+  /** Ends the run for a cause of the machine's (`cause`, its timeline's words): its processes killed, and its start()
+   *  throws PlatformEnded in those words. Resolves once the kill is sent. Absent where `owns` is. */
+  endFor?(cause: string): Promise<void>;
   /** The runner's close set LoopDeps.releaseBy while this loop was already stopping (a person's stop, which stays its
    *  stop and its end): a tool hosts' release under way is cut by it from now, as a shutdown's stop would cut it. Absent:
    *  the loop reads releaseBy only when its release begins. */

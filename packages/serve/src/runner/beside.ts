@@ -159,7 +159,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const runEnded = projectRunEnded(store, runEndComputers({ store, computers: computers.computerDeps, log: runnerLog, env: runs, sealKey: seal.key }));
   // Its container's memory (memory-pressure.ts), as the runner subcommand reads it: from 85% of its limit it pauses its
   // claims until it is below 80%, and the runs queued wait; on its gauge line. `readMemory`: a test's.
-  const { containerMemory, memoryGate } = await import("./memory-pressure.js");
+  const { containerMemory, memoryGate, startMemoryEnder } = await import("./memory-pressure.js");
   const memoryOf = readMemory ?? (() => containerMemory());
   const runner = startRunner({ store, name, ...(beside ? { incarnation: beside.incarnation } : {}), claimPause: memoryGate(memoryOf), createLoop, census: runCensus(store, { data: dataDir, sealKey: seal.key, env: runs }), memory: runnerMemory(store, undefined, runs, isolation ? RUN_PROCESS_MIB : 0), onEvent: said, runEnded, ...(held !== undefined ? { loops: held } : {}), ...(drainMs !== undefined ? { drainMs } : {}) });
   // The computer janitor over the same computers, when the start asks for it: never under --faux. Its lines are the
@@ -174,7 +174,9 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // The janitor's sweep is cut and waited for on a bound of its own, beside the runner's close, never before it.
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and the process's memory (the server's with it), every
   // minute until its close.
-  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf });
+  // At 92% of that limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts memoryEnder).
+  const ender = startMemoryEnder({ read: memoryOf, runs: () => runner.endable(), write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), runner: name });
+  const gauge = startRunnerGauge({ runner: name, held: () => runner.held().length, slots: held ?? RUNNER_LOOPS, write: (line) => (onLine ? onLine(line, null) : outLine(line, null)), memory: memoryOf, memoryEnds: ender.ends });
   // Its close stops the ChatGPT renewals its claims' readers make on its store once the close tells it
   // (RUNNER_RENEWALS_SERVED_MS in, or the drain's end if sooner: a run the drain lets finish may need one), and drains
   // the ones out, within the window the close hands, before the store closes: a refresh token OpenAI spent leaves its
@@ -183,6 +185,7 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   return {
     runner,
     close: async () => {
+      ender.stop();
       gauge.stop();
       let renewalsStopped: Promise<void> | undefined;
       const stopRenewing = (by?: number) => (renewalsStopped ??= stopRenewals(store, renewalDrainFor(by)));

@@ -6,7 +6,8 @@
 // the runner claims nothing until it is below MEMORY_RECLAIM_PCT: the runs it holds keep running, and the runs waiting wait
 // for a runner with room. It is a pause, not a refusal (runner.ts claimPause): nothing goes on the runner's presence row,
 // so the server never fails the runs queued or refuses a launch for it.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { logLine } from "../print.js";
 
 /** A container's memory as its OOM kill reads it: what it holds (usage less inactive page cache) and its limit, bytes. */
 export interface ContainerMemory {
@@ -140,4 +141,128 @@ export function memoryGate(read: () => ContainerMemory | undefined = containerMe
     refusing = refusing ? pct >= MEMORY_RECLAIM_PCT : pct >= MEMORY_REFUSE_PCT;
     return refusing ? MEMORY_HIGH : undefined;
   };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The end at MEMORY_END_PCT. The claim pause keeps new runs off a full runner, but the runs it holds still grow, and at its
+// limit the container's OOM kill ends every one of them at once. From MEMORY_END_PCT the runner ends one run itself, the
+// one whose harness holds the most memory, so the rest go on: at most one each MEMORY_END_PACE_MS, never while the last
+// one ended is still going (its processes exiting, their memory being freed), and only on a fresh read of the container's
+// memory after it.
+
+/** From this share of its limit, in percent, a runner ends the run using the most memory (memoryEnder). */
+export const MEMORY_END_PCT = 92;
+
+/** At most one run ended for memory in this long, ms: the memory a run's end frees takes time to show in the cgroup. */
+export const MEMORY_END_PACE_MS = 60_000;
+
+/** How often a runner reads its container's memory for the end, ms. */
+export const MEMORY_END_EVERY_MS = 5_000;
+
+/** A process on this machine as its runner reads it for a run's memory (procRows): its pid, its process group, its uid,
+ *  and what it holds resident, bytes. */
+export interface ProcRow {
+  readonly pid: number;
+  readonly pgid: number;
+  readonly uid: number;
+  readonly rssBytes: number;
+}
+
+/** Every process under `root` (procfs) the runner can read: /proc/<pid>/stat's process group (the field after the ppid,
+ *  past the command's closing parenthesis, which may hold spaces) and /proc/<pid>/status's real uid and VmRSS (kB). A
+ *  process gone while it is read, or one with no resident memory (a kernel thread), is left out. */
+export function procRows(root: string = "/proc", read: (path: string) => string = (path) => readFileSync(path, "utf8"), list: () => readonly string[] = () => readdirSync(root)): ProcRow[] {
+  const rows: ProcRow[] = [];
+  for (const name of list()) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = read(`${root}/${name}/stat`);
+      const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const pgid = Number(after[2]);
+      const status = read(`${root}/${name}/status`);
+      const uid = Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]);
+      const rssKb = Number(/^VmRSS:\s+(\d+)\s*kB/m.exec(status)?.[1]);
+      if (!Number.isInteger(pgid) || !Number.isInteger(uid) || !Number.isFinite(rssKb)) continue;
+      rows.push({ pid: Number(name), pgid, uid, rssBytes: rssKb * 1024 });
+    } catch {
+      // Gone while read, or not readable: not one of a run's.
+    }
+  }
+  return rows;
+}
+
+/** A run its runner may end for memory (Runner.endable): `owns`, whether a process is one of its harness's (the processes
+ *  its loop's kill ends), and `end`, which ends the run in `cause`'s words and resolves once it is gone. */
+export interface EndableRun {
+  readonly runId: string;
+  owns(proc: ProcRow): boolean;
+  end(cause: string): Promise<void>;
+}
+
+const MIB = 1024 * 1024;
+
+/** The words a run ended for memory ends in, on its timeline: by whom, why, and the figures that chose it. */
+export const memoryEndCause = (memPct: number, rssBytes: number): string =>
+  `ended by the platform: this run's machine reached ${memPct}% of its memory limit, and this run was using the most of it (${Math.round(rssBytes / MIB)} MiB), so it was ended before the machine ran out of memory and every run on it ended with it.`;
+
+/** The runner's end at MEMORY_END_PCT: `check` reads the container's memory (`read`) and, from MEMORY_END_PCT, ends the
+ *  run among `runs` whose processes (`procs`) hold the most, writing a `runner_memory_end` line for it; `ends`, how many
+ *  it ended. It ends none while the last one is still ending (its memory not yet freed), none within `paceMs` of the
+ *  last one's end, and none when no run's memory can be read. A read that throws ends nothing. */
+export function memoryEnder({ read, runs, procs = () => procRows(), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number } {
+  let ending: Promise<void> | undefined;
+  let lastAt: number | undefined;
+  let ended = 0;
+  const pick = (): { run: EndableRun; rss: number; memory: ContainerMemory } | undefined => {
+    const memory = read();
+    if (memory === undefined || memoryPct(memory) < MEMORY_END_PCT) return undefined;
+    const held = runs();
+    if (held.length === 0) return undefined;
+    const rows = procs();
+    let most: { run: EndableRun; rss: number; memory: ContainerMemory } | undefined;
+    for (const run of held) {
+      const rss = rows.filter((row) => run.owns(row)).reduce((sum, row) => sum + row.rssBytes, 0);
+      if (rss > 0 && (most === undefined || rss > most.rss)) most = { run, rss, memory };
+    }
+    return most;
+  };
+  return {
+    ends: () => ended,
+    check() {
+      if (ending) return Promise.resolve();
+      if (lastAt !== undefined && now() - lastAt < paceMs) return Promise.resolve();
+      let most: ReturnType<typeof pick>;
+      try {
+        most = pick();
+      } catch {
+        most = undefined;
+      }
+      if (!most) return Promise.resolve();
+      const { run, rss, memory } = most;
+      const pct = Math.round(memoryPct(memory));
+      lastAt = now();
+      ended += 1;
+      try {
+        write(logLine("runner_memory_end", { runner, run: run.runId, rss_mib: Math.round(rss / MIB), mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: pct }));
+      } catch {
+        // A line it could not write never holds the end back.
+      }
+      // The pace runs from the end's close, once its processes are gone: the next check reads the memory that freed.
+      ending = (async () => run.end(memoryEndCause(pct, rss)))()
+        .catch(() => undefined)
+        .finally(() => {
+          lastAt = now();
+          ending = undefined;
+        });
+      return ending;
+    },
+  };
+}
+
+/** memoryEnder, checked every `everyMs` until stopped. */
+export function startMemoryEnder(options: Parameters<typeof memoryEnder>[0] & { everyMs?: number }): { stop(): void; ends(): number } {
+  const ender = memoryEnder(options);
+  const timer = setInterval(() => void ender.check().catch(() => undefined), options.everyMs ?? MEMORY_END_EVERY_MS);
+  timer.unref?.();
+  return { stop: () => clearInterval(timer), ends: ender.ends };
 }

@@ -90,7 +90,8 @@ import { logLine } from "../print.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
-import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused } from "./loop-contract.js";
+import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
+import type { ProcRow } from "./memory-pressure.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -1490,6 +1491,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   const up = new Promise<void>((resolve) => (ready = resolve));
   /** This run's hold on its slot (uid isolation), bound at its spawn and settled before the slot goes back. */
   let hold: SlotHold | undefined;
+  /** The machine's cause this run was ended for (endFor), its timeline's words: its start() throws PlatformEnded in them. */
+  let endedFor: string | undefined;
   /** Kills the run's process and every process it started: its group (process isolation; a program that left the group
    *  with setsid escapes it, a local install's limit), or every process of its own slot's uid while it holds the slot
    *  (uid isolation: never a slot it gave back, which another run may hold). */
@@ -1780,6 +1783,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             return (await Promise.race([ended, died])) as LoopEnd;
           } catch (error) {
             if (stopping?.kind === "claim-lost" || stopping?.kind === "shutdown") return { state: "interrupted" };
+            // Ended by its runner for the machine's memory (endFor): the run fails in those words, for good.
+            if (endedFor !== undefined) throw new PlatformEnded(endedFor);
             // The run's process is gone with no end of its own written: thrown, so the runner writes the run's end, failed
             // with why (runner.ts: a loop that threw), as for a loop of its own that threw.
             if (error instanceof ChannelClosed || (error as { died?: boolean }).died) throw new Error(cut(`the run's process ended with its run: ${broke && !(error as { died?: boolean }).died ? `it broke its channel: ${broke.message}` : (error as Error).message}`));
@@ -1834,6 +1839,17 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     },
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
+    },
+    // The run's processes are the ones its kill ends: its group (process isolation), or every process of its slot's uid
+    // while it holds the slot (uid isolation). None before its process starts or once it has exited.
+    owns(proc: ProcRow): boolean {
+      if (isolation.kind === "uid") return hold !== undefined && proc.uid === slotId(hold.slot);
+      return child?.pid !== undefined && child.exitCode === null && child.signalCode === null && proc.pgid === child.pid;
+    },
+    async endFor(cause: string): Promise<void> {
+      if (endedFor !== undefined || !started) return;
+      endedFor = cause;
+      await kill();
     },
     closing(): void {
       // The close's cut of the release, to the run's process: a loop a person's stop already stops gets no shutdown stop.
