@@ -17,7 +17,7 @@ import { mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
-import { readOwnNetwork, TOOL_USER } from "../isolation.js";
+import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL } from "../labels.js";
@@ -1293,10 +1293,10 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * Inside the computer: for a desktop just made, the X server started through the daemon and hello declaring the
-	 * display; then the daemon's own report (hello, credentials, home, binary) and, for network none, the probe: on a
-	 * computer just started (starting), network none's gate, read from inside with no outside address tried (its tripwire
-	 * tries them, #start); on one attached, the outside addresses, refused on an answer, a silent accept recorded in the
-	 * notes it returns; and, for an Archil computer or a synced
+	 * display; then the daemon's own report (hello, credentials, home, binary) and the probe: on a computer just started
+	 * (starting), the network gate whatever its network, read from inside with no outside address tried, then under open
+	 * or a list the outside addresses and the relay (under none its tripwire tries them, #start); on one attached, the
+	 * outside addresses, refused on an answer, a silent accept recorded in the notes it returns; and, for an Archil computer or a synced
 	 * folder, the mount read back from inside, held to the one expected. want.user is the uid:gid the daemon runs as (undefined: read back,
 	 * never root), want.runtime the kernel the probe must report. Its value says what was read back of the mount (mount)
 	 * and, through the probe, the user the computer's programs run as (user).
@@ -1318,24 +1318,32 @@ export class HostedProvider implements ComputerProvider {
 			if (!hello.ok) return hello.error.code === "aborted" && !signal?.aborted ? this.#fail("timeout", `the daemon in ${name} did not answer hello within ${seconds(this.#timeouts.helloMs)}`) : hello;
 			current = { ...connection, hello: hello.value };
 		}
-		// A computer with network none just started: the daemon's own probe is network none's gate too (no route out, no
-		// resolver it can reach), and the outside addresses are left to its tripwire (#start), after create's read-back.
-		const gate = starting && network === "none";
+		// A computer just started, whatever its network: the daemon's own probe is the network gate too (no route out, no
+		// resolver it can reach), and a gate that fails refuses it before any outside address is tried. Under none the
+		// outside addresses are left to its tripwire (#start), after create's read-back; under open or a list they and the
+		// relay are tried here, after the gate (#networkDrift).
+		const asked = typeof network === "string" || !("other" in network) ? network : undefined;
+		const gate = starting ? asked : undefined;
 		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal, gate);
 		if (!found.ok) return found;
 		const drift = [...found.value];
 		const notes: string[] = [];
 		let user: string | undefined;
-		if (gate) {
-			if (found.probe === undefined) return this.#fail("refused", `network none's gate in ${name} read no probe report`);
+		if (gate !== undefined) {
+			if (found.probe === undefined) return this.#fail("refused", `network ${declaredNetwork(gate)}'s gate in ${name} read no probe report`);
 			user = `${found.probe.uid}:${found.probe.gid}`;
 			drift.push(...runtimeDrift(want, found.probe.kernel));
-		} else if (typeof network === "string" || !("other" in network)) {
-			const read = await this.#networkDrift(current, name, network, signal);
+			if (drift.length > 0) return this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
+		}
+		if (asked !== undefined && gate !== "none") {
+			const read = await this.#networkDrift(current, name, asked, signal);
 			if (!read.ok) return read;
-			user = `${read.value.probe.uid}:${read.value.probe.gid}`;
-			drift.push(...read.value.drift, ...runtimeDrift(want, read.value.probe.kernel));
-			notes.push(...probeNotes(read.value.probe, network));
+			drift.push(...read.value.drift);
+			notes.push(...probeNotes(read.value.probe, asked));
+			if (gate === undefined) {
+				user = `${read.value.probe.uid}:${read.value.probe.gid}`;
+				drift.push(...runtimeDrift(want, read.value.probe.kernel));
+			}
 		}
 		// Which way init fenced its programs, as hello read it back: said once a way other than the plain one was taken.
 		if (starting && current.hello.fence === "userns-netns") {

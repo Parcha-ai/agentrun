@@ -1145,3 +1145,38 @@ test("Docker stopped since the server's start is no shell: a [shell, none] packa
   assert.equal(refused.status, 409, JSON.stringify(refused.body));
   assert.deepEqual(refused.body.error.fields.map((f) => f.field), ["computer"]);
 });
+
+/** A package whose agent makes images on fal: its tools and its tool_policy lines as given. */
+function falPackage(dir, { tools = "[read, fal]", policy = '{ fal: { models: { "fal-ai/flux/schnell": 0.003 } } }' } = {}) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "agent.md"), `---\nname: fal-images\nversion: 1.0.0\ndescription: Makes an image on fal.\ntools: ${tools}\n${policy === undefined ? "" : `tool_policy: ${policy}\n`}---\nMake it.\n`);
+  return dir;
+}
+
+test("a package names its fal models in tool_policy.fal: apply writes them as fal's models in the agent's tool settings, the only models its fal tool makes jobs on", async (t) => {
+  const dir = falPackage(join(await scratch(t), "fal-images"), { policy: '{ bash: read-only, fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } } }', tools: "[read, bash, fal]" });
+  const p = readPackage(dir);
+  assert.deepEqual(p.toolPolicy, { bash: "read-only", fal: { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } } });
+  const made = compiled(p, {}, { mcp: [], defaultTools: [], grants: [] }).agent.definition;
+  assert.deepEqual(made.tool_settings.fal, { models: { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 } });
+  assert.equal(made.tool_settings.bash.policy, "read-only", "bash's policy beside it, as before");
+});
+
+test("a package's fal models are refused where they could not hold: no fal in its tools, a model id that could reach another route, a price that is not one, or another key", async (t) => {
+  const problems = async (options) => {
+    try {
+      readPackage(falPackage(join(await scratch(t), "fal-images"), options));
+    } catch (error) {
+      assert.ok(error instanceof PackageError, error.stack);
+      return error.problems.join("\n");
+    }
+    return "";
+  };
+  assert.match(await problems({ tools: "[read]" }), /tool_policy\.fal: the package's tools grant no fal/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/../schnell": 0.003 } } }' }), /fal-ai\/flux\/\.\.\/schnell/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": "cheap" } } }' }), /the price of one fal-ai\/flux\/schnell job is a number/);
+  assert.match(await problems({ policy: "{ fal: { models: {} } }" }), /lists at least one model/);
+  assert.match(await problems({ policy: '{ fal: { models: { "fal-ai/flux/schnell": 0.003 }, key: x } }' }), /tool_policy\.fal is \{models/);
+  assert.match(await problems({ policy: "{ web_search: off }" }), /tool_policy is \{bash\?/);
+  assert.equal(await problems({}), "", "a well-formed one reads");
+});

@@ -24,6 +24,7 @@ import { DAEMON_IN_COMPUTER, helloDrift, type ProbeReport, probeNetworkDrift, pr
 import { EPOCH_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, RUN_HASH_LABEL, RUN_LABEL, runHash } from "./labels.js";
 import { CreateRequests, endedWords, labelsDiffer, otherSpecWords, readBackDiffer } from "./create-requests.js";
 import { checkMount } from "./mount.js";
+import type { ProviderNote } from "./mount-archil.js";
 import { type OrgoChannel, type OrgoRest, type OrgoStart, type OrgoWebSocketFactory, ORGO_API_URL, orgoRest, orgoTerminalChannel, START_LOG } from "./orgo-channel.js";
 import { OrgoDesktopProvider, type OrgoDesktopOptions } from "./orgo-desktop.js";
 import { type WorkspaceHolder, workspaceChoices, workspaceHolder } from "./orgo-workspaces.js";
@@ -149,6 +150,11 @@ export interface OrgoProviderOptions {
 	timeouts?: Partial<OrgoTimeouts>;
 	/** The addresses the probe tries, host:port over TCP or host:port/udp, to show none of them answers. */
 	probeTargets?: string[];
+	/**
+	 * What does not fail a computer is said here: the outside addresses a create's tripwire found accepting with nothing
+	 * sent back, once it passed (a firewall that accepts first and decides after looks so from inside).
+	 */
+	onNote?: ProviderNote;
 	/**
 	 * Where agents' own computers' labels are kept (the server's computer ledger, as its descriptor declares): a detached
 	 * one is never woken to read its labels file. Default one in this process's memory.
@@ -345,6 +351,7 @@ export class OrgoProvider implements ComputerProvider {
 	readonly #display: string;
 	readonly #timeouts: OrgoTimeouts;
 	readonly #probeTargets: string[];
+	readonly #onNote: ProviderNote | undefined;
 	readonly #ledger: OrgoLedger;
 	/** Each computer's extend in flight, by id: the next waits for it, so two never read the same old deadline. */
 	readonly #extending = new Map<string, Promise<unknown>>();
@@ -353,7 +360,7 @@ export class OrgoProvider implements ComputerProvider {
 	/** Idempotent create's in-process half: one computer per request id (provider.md). */
 	readonly #requests = new CreateRequests();
 
-	constructor({ apiKey, workspaceId, apiUrl = ORGO_API_URL, fetch, webSocket, channel, daemonPath = DEFAULT_DAEMON_PATH, maxLifetimeMs = MAX_LIFETIME_MS, user = "2510:2510", start = "bash", display = ":99", timeouts = {}, probeTargets = DEFAULT_PROBE_TARGETS, ledger = orgoMemoryLedger() }: OrgoProviderOptions) {
+	constructor({ apiKey, workspaceId, apiUrl = ORGO_API_URL, fetch, webSocket, channel, daemonPath = DEFAULT_DAEMON_PATH, maxLifetimeMs = MAX_LIFETIME_MS, user = "2510:2510", start = "bash", display = ":99", timeouts = {}, probeTargets = DEFAULT_PROBE_TARGETS, onNote, ledger = orgoMemoryLedger() }: OrgoProviderOptions) {
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, an Orgo API key, is required");
 		if (workspaceId !== undefined && (typeof workspaceId !== "string" || !WORKSPACE_ID.test(workspaceId))) throw new Error("options.workspaceId, the Orgo workspace this deployment's computers live in, is an Orgo workspace id when given");
 		const base = httpsBase(apiUrl, "the Orgo API URL");
@@ -380,6 +387,7 @@ export class OrgoProvider implements ComputerProvider {
 		this.#display = display;
 		this.#timeouts = merged;
 		this.#probeTargets = [...probeTargets];
+		this.#onNote = onNote;
 		this.#ledger = ledger;
 	}
 
@@ -530,7 +538,8 @@ export class OrgoProvider implements ComputerProvider {
 			if (!kept.ok) return this.#abandon(ref, kept.error);
 		}
 		const file: LabelsFile = { name, labels, deadline: owner === undefined ? deadline : NO_DEADLINE, maxDeadline: owner === undefined ? maxDeadline : NO_DEADLINE, image: spec.image, cpus: cpu, memoryMb: ram * 1024 };
-		const prepared = await this.#prepare(ref, made.value.status, file, daemon, signal, init, mark);
+		// A create that fails from here deletes the computer: its tripwire's probe ends with it, its answer read by nobody.
+		const prepared = await this.#prepare(ref, made.value.status, file, daemon, signal, init, mark, true);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" });
 		if (!prepared.ok) return this.#abandon(ref, prepared.error);
 		// The last read of the workspace, once this computer is up: an older one listed only now is answered here.
@@ -538,7 +547,22 @@ export class OrgoProvider implements ComputerProvider {
 		const last = await this.#converge(spec, request, labels, made.value, signal);
 		marked(mark, "converge.last", at);
 		if (last !== undefined) return last;
-		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...orgoSize(made.value, { cpus: cpu, memoryMb: ram * 1024 }) });
+		const tripwire = prepared.wire === undefined ? undefined : this.#tripwire(ref, prepared.wire);
+		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...orgoSize(made.value, { cpus: cpu, memoryMb: ram * 1024 }), ...(tripwire === undefined ? {} : { tripwire }) });
+	}
+
+	/**
+	 * Network none's tripwire on a computer create made (CreatedComputer.tripwire), as the hosted providers': the probe of
+	 * the outside addresses and Orgo's agent's ports on both loopbacks, started once the gate passed (#prepare), read once
+	 * it ends. An answer from any of them, or a probe that ended in no report (it failed, exited non-zero, wrote no report
+	 * or did not end within its bound), deletes the computer and gives up its request, and fails in words. An address that
+	 * accepted and sent nothing back is said on onNote: a firewall that accepts first and decides after looks so.
+	 */
+	async #tripwire(ref: ComputerRef, wire: Promise<Result<ProbeReport>>): Promise<Result<void>> {
+		const read = await wire;
+		const words = !read.ok ? `network none's tripwire could not try the outside addresses, so it proves nothing: ${read.error.message}` : probeNetworkDrift(read.value).join("; ");
+		if (read.ok) for (const note of probeNotes(read.value, "none")) this.#onNote?.({ computer: ref.name, note });
+		return words === "" ? ok(undefined) : this.#abandon(ref, { code: "refused", message: words });
 	}
 
 	/**
@@ -631,9 +655,21 @@ export class OrgoProvider implements ComputerProvider {
 	/**
 	 * Everything between Orgo's answer and a computer that passed the drift check: running, computerd uploaded and
 	 * installed (its sha256 read back), Orgo's X server's path socket there, the labels file, init started, its first
-	 * connection, then the daemon's report and the probe. Its value is the probe's notes.
+	 * connection, then the daemon's report, whose probe is network none's gate (no route out, no resolver it can reach),
+	 * and the probe of the outside addresses and Orgo's agent's ports once it passed. Its value is the notes. `tripwire`
+	 * (a create): that probe is started on the first connection, which closes once it ends, and handed back as `wire`
+	 * for create's tripwire, never awaited here; else (a daemon replaced by an attach) it is read before this answers.
 	 */
-	async #prepare(ref: ComputerRef, status: string, file: LabelsFile, daemon: Buffer, signal?: AbortSignal, init: { deadline: string; maxDeadline: string } = file, mark?: CreateMark): Promise<Result<string[]>> {
+	async #prepare(
+		ref: ComputerRef,
+		status: string,
+		file: LabelsFile,
+		daemon: Buffer,
+		signal?: AbortSignal,
+		init: { deadline: string; maxDeadline: string } = file,
+		mark?: CreateMark,
+		tripwire = false,
+	): Promise<Result<string[]> & { wire?: Promise<Result<ProbeReport>> }> {
 		const { uploadMs, execMs } = this.#timeouts;
 		let at = performance.now();
 		const running = status === "running" ? ok(undefined) : await this.#untilRunning(ref, signal);
@@ -687,19 +723,31 @@ export class OrgoProvider implements ComputerProvider {
 			if (opened.error.code === "aborted") return opened;
 			return fail(opened.error.code, `the daemon did not answer: ${opened.error.message}; in the computer: ${await this.#status(ref, signal)}`);
 		}
+		let wire: Promise<Result<ProbeReport>> | undefined;
 		try {
 			at = performance.now();
-			const inside = await this.#checkInside(opened.value, ref.name, ports.value, signal);
+			const inside = await this.#checkInside(opened.value, ref.name, ports.value, signal, tripwire ? "tripwire" : "now");
 			marked(mark, "inside", at);
 			if (!inside.ok) return inside;
-			return ok([
+			// The gate passed: the outside addresses and Orgo's agent's ports are tried now, on this connection, beside the
+			// caller's first call, never under create's signal; the connection closes once they end.
+			if (tripwire) {
+				const connection = opened.value;
+				wire = this.#probe(connection, ref.name, ports.value).then(async (read) => {
+					await connection.close().catch(() => undefined);
+					return read;
+				});
+			}
+			const tried = tripwire ? "its tripwire tries each and" : "the tools' probe was refused at each and at";
+			const notes = [
 				...inside.value,
-				`Orgo's own network listens on ${ports.value.join(", ") || "no TCP port"} (TCP, as root reads it); the tools' probe was refused at each and at ${ORGO_AGENT_PORTS.join(", ")}, on both loopbacks`,
+				`Orgo's own network listens on ${ports.value.join(", ") || "no TCP port"} (TCP, as root reads it); ${tried} ${ORGO_AGENT_PORTS.join(", ")}, on both loopbacks`,
 				`Orgo's desktop sockets made root's alone: ${locked.value.join(", ") || "none"} (the display's own, ${socket}, left to the tools)`,
 				primary.value,
-			]);
+			];
+			return wire === undefined ? ok(notes) : { ...ok(notes), wire };
 		} finally {
-			await opened.value.close();
+			if (wire === undefined) await opened.value.close();
 		}
 	}
 
@@ -791,11 +839,15 @@ export class OrgoProvider implements ComputerProvider {
 
 	/**
 	 * The daemon's report (hello with the desktop groups, its credentials, home and binary) and the probe, which refuses
-	 * on an answer from any target and records a silent accept in the notes it returns.
+	 * on an answer from any target and records a silent accept in the notes it returns. `gate`, on an init just started:
+	 * the daemon's own probe is network none's gate too (isolation.ts readNetworkGate), and a gate that fails refuses
+	 * before any target is tried; "tripwire" leaves the targets to create's tripwire (#prepare), "now" tries them here.
 	 */
-	async #checkInside(connection: ComputerConnection, name: string, ports: readonly number[], signal?: AbortSignal): Promise<Result<string[]>> {
-		const found = await daemonDrift(connection, this.#daemonExpected(), this.#timeouts.helloMs, signal);
+	async #checkInside(connection: ComputerConnection, name: string, ports: readonly number[], signal?: AbortSignal, gate?: "tripwire" | "now"): Promise<Result<string[]>> {
+		const found = await daemonDrift(connection, this.#daemonExpected(), this.#timeouts.helloMs, signal, gate === undefined ? undefined : "none");
 		if (!found.ok) return found;
+		if (gate !== undefined && found.value.length > 0) return fail("refused", `it did not match its spec: ${found.value.join("; ")}`);
+		if (gate === "tripwire") return ok([]);
 		const probe = await this.#probe(connection, name, ports, signal);
 		if (!probe.ok) return probe;
 		const drift = [...found.value, ...probeNetworkDrift(probe.value)];
