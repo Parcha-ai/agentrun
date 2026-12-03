@@ -19,7 +19,7 @@ const CREDIT = "Your credit balance is too low to access the Anthropic API. Plea
 
 /** Anthropic on loopback: its key check (GET /v1/models) always 200; a message answers as `mode.now` says: `credit` (the
  *  400 Anthropic gives an organization out of credit), `revoked` (a 401 that echoes the key back), `bare` (a 401 with
- *  no body), `echo` (a 401 whose words echo `mode.echo`, another secret the server keeps, after `mode.pad`), `held` (the credit 400 once `mode.held.released` settles, each key it was sent kept in `mode.held.sent`,
+ *  no body), `echo` (a 401 whose words echo `mode.echo`, another secret the server keeps, after `mode.pad`, split by a blank after `mode.split` characters), `held` (the credit 400 once `mode.held.released` settles, each key it was sent kept in `mode.held.sent`,
  *  `mode.held.arrived` called as each comes), or `ok` (a text). */
 async function anthropic(t) {
   const mode = { now: "ok" };
@@ -39,7 +39,7 @@ async function anthropic(t) {
       }
       if (mode.now === "credit") return credit();
       if (mode.now === "revoked") return json(401, { type: "error", error: { type: "authentication_error", message: `invalid x-api-key ${req.headers["x-api-key"]}` } });
-      if (mode.now === "echo") return json(401, { type: "error", error: { type: "authentication_error", message: `invalid x-api-key; this organization also uses ${mode.pad ?? ""}${mode.echo}` } });
+      if (mode.now === "echo") return json(401, { type: "error", error: { type: "authentication_error", message: `invalid x-api-key; this organization also uses ${mode.pad ?? ""}${mode.split ? `${mode.echo.slice(0, mode.split)} ${mode.echo.slice(mode.split)}` : mode.echo}` } });
       if (mode.now === "bare") { res.writeHead(401); return void res.end(); }
       let body = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"); } catch {}
@@ -171,9 +171,10 @@ test("a provider's refusal that echoes another secret the server keeps reads in 
   // A secret the server keeps sealed that is neither the route's key nor a header the proxy adds: the runner's redactor
   // holds it, so the words kept for Settings carry it no more than a run's journal would.
   const other = `not-a-secret-openai-${process.pid}-${Date.now()}`;
-  const echoing = async (t, options, pad) => {
+  const echoing = async (t, options, pad, split) => {
     const server = await onSavedKey(t, options);
     server.standIn.mode.pad = pad;
+    server.standIn.mode.split = split;
     // OpenAI's key is saved unchecked (key-check.ts NOT_CHECKED), so the save reaches no network.
     await answered(server.api("PUT", "/settings/tool-keys/openai", { values: { OPENAI_API_KEY: other } }), 204);
     server.standIn.mode.now = "echo";
@@ -202,9 +203,10 @@ test("a provider's refusal that echoes another secret the server keeps reads in 
   // The words are kept to 300 characters. A secret that crosses the 300th is cut whole, never kept in part: a run's
   // process cuts its words to 300 before its runner, which holds the secret, sees them.
   const across = "and also ".repeat(25); // the secret then starts at character 273
-  for (const [name, options] of [["a workflow's model node", undefined], ["a pi run in its own process", { childRuns: {} }]]) {
-    await t.test(`${name}, the secret crossing the 300th character`, async (t) => {
-      const { api } = await echoing(t, options, across);
+  // Split by a blank, which the redactor still reads as the secret, the limit falls in its second part.
+  for (const [name, options, split] of [["a workflow's model node", undefined], ["a pi run in its own process", { childRuns: {} }], ["a pi run in its own process", { childRuns: {} }, 20]]) {
+    await t.test(`${name}, the secret crossing the 300th character${split ? ", split by a blank" : ""}`, async (t) => {
+      const { api } = await echoing(t, options, across, split);
       if (!options) await answered(api("POST", "/agents", flowAgent("flow-on-key", answerFlow())), 201);
       const refused = options ? await ran(api, "on-key", { content: "Report." }) : await ran(api, "flow-on-key", { question: "What is six times seven?" });
       assert.notEqual(refused.status, "completed");
