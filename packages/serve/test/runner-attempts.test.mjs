@@ -381,6 +381,29 @@ test("a turn the guard ends whose census outlasts its lease still ends failed: i
   assert.equal(loops.claims.length, 3);
 });
 
+test("a turn the guard ends holds one of its runner's loops until the end lands: a runner with one loop claims no other run meanwhile", async (t) => {
+  // runner-d's end of the turn waits on its census until the test lets it go: the end's reads and scans take a slot.
+  let letGo;
+  const gate = new Promise((resolve) => (letGo = resolve));
+  const census = async (runId) => {
+    if (runId === RUN) await gate;
+    return undefined;
+  };
+  const { server, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, { loops: 1, census, censusMs: 60_000 });
+  await until(() => events.some((event) => event.type === "lost-too-often"), "the guard ended the turn");
+  try {
+    await queue(server, "run-2");
+    // Many polls (pollMs 25) while the end is still writing: none claims run-2.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal((await server.runs.get("run-2")).runner, null, "run-2 waits for the slot the end holds");
+  } finally {
+    letGo();
+  }
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  await until(async () => (await server.runs.get("run-2")).runner === "runner-d" || events.some((event) => event.runId === "run-2"), "run-2 claimed once the end landed");
+});
+
 /** `store` whose reads of runs' claims (runAttempts.forRuns) go through `read(target, runIds, calls)`: every other call as is. */
 const lostReadsBy = (read) => (store) => {
   const bound = (target, key) => {

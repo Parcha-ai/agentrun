@@ -540,7 +540,8 @@ export function startRunner(options: RunnerOptions): Runner {
   /** A lost claim's loop that had not settled when its run was claimed again (its place in `runs` taken by the new one):
    *  still counted against `loops` until it settles, so a loop that ignores its stop never lets the runner hold more. */
   const replaced = new Set<Held>();
-  /** The refused stopped ends this runner is trying again (endRetried): close() waits for them. */
+  /** The ends this runner writes with no loop (endRetried, endLost): close() waits for them, and each holds one of `loops`
+   *  until it settles, as its reads and scans (what the run spent, its files) are work a claimed run would also do. */
   const endings = new Set<Promise<void>>();
   /** The claims those ends hold, renewed (renewAll) until each end lands. */
   const endOnly = new Set<EndOnly>();
@@ -1556,7 +1557,7 @@ export function startRunner(options: RunnerOptions): Runner {
     // claim's lease run out before it starts.
     const waiting = new Map<Claim, EndOnly>();
     try {
-      const free = loops - runs.size - replaced.size;
+      const free = loops - runs.size - replaced.size - endings.size;
       if (free <= 0) return;
       if (!(await gateOpen(false))) return;
       // By count alone, one store call claims the batch, each run at its own epoch + 1 (store.runs.claimMany): filling 300
