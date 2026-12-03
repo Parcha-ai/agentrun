@@ -1,4 +1,4 @@
-// Network none on a hosted computer just started (src/hosted/provider.ts, src/isolation.ts networkNoneGate): proven
+// Network none on a hosted computer just started (src/hosted/provider.ts, src/isolation.ts networkGate): proven
 // from the computer's own state before create answers (the gate: no interface up but lo, no route out, no resolver it can
 // reach), in the probe the read-back already runs, with no outside address tried; then the outside addresses tried beside
 // the first call (the tripwire, CreatedComputer.tripwire), which deletes the computer and fails in words on any answer,
@@ -8,7 +8,9 @@ import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { DROPPING_ROUTES, networkNoneGate } from "../dist/isolation.js";
+import { DROPPING_ROUTES, networkGate } from "../dist/isolation.js";
+
+const networkNoneGate = (report) => networkGate(report, "none");
 import { fakeHost, LOOPBACK_ROUTES } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");

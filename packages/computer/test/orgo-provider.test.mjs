@@ -241,7 +241,7 @@ test("Orgo create: a computer Orgo answers creating is waited for until it runs;
 	assert.equal(channel.calls.find((call) => call.op === "start").how, "session");
 });
 
-test("Orgo create: each refusal deletes the computer and says why, never with the key: an install that fails, a sha256 that differs, no X path socket, a daemon that drifts, a probe that reaches out", async () => {
+test("Orgo create: each refusal deletes the computer and says why, never with the key: an install that fails, a sha256 that differs, no X path socket, a daemon that drifts, a gate that fails (a probe that reaches out is its tripwire's: orgo-network-gate.test.mjs)", async () => {
 	for (const [channelOptions, words] of [
 		[{ install: 5 }, /installing the daemon/],
 		[{ sha: "lie" }, /sha256/],
@@ -251,9 +251,7 @@ test("Orgo create: each refusal deletes the computer and says why, never with th
 		[{ box: { status: { Seccomp: "0" } } }, /daemon seccomp: declared 2/],
 		[{ box: { interfaces: ["lo", "eth0"] } }, /daemon network: declared its own \(lo alone\), read back lo, eth0/],
 		[{ box: { raised: ["tunl0"] } }, /brought up tunl0/],
-		[{ box: { reached: ["1.1.1.1:443"] } }, /1\.1\.1\.1:443/],
-		[{ box: { reached: ["127.0.0.1:8231"] } }, /127\.0\.0\.1:8231/],
-		[{ box: { interfaces: ["lo", "eth0"] } }, /daemon network: declared its own \(lo alone\), read back lo, eth0/],
+		[{ box: { routes: null } }, /network: declared none, and the routes could not be read/],
 	]) {
 		const { provider, api } = setup({}, { channel: channelOptions });
 		const created = await provider.create(SPEC, newRequest());

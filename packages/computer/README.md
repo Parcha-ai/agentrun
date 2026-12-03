@@ -245,20 +245,29 @@ Where a vendor reads no network policy back, `computerd probe` stands for one, a
 **nothing answers within 10 s**: a target counts as reached only when bytes come back from it. One rule for every
 provider.
 
-- **The gate, before the first call.** A hosted provider (Modal, E2B and the others built on `HostedProvider`)
-  starting a computer with network none proves it from the sandbox's own state before `create` answers, in the
-  targetless probe it already runs for its uid, gid and kernel (no exec of its own): no interface up but `lo`, no route
-  out (no default route, IPv4 or IPv6, and none on another interface; an `unreachable`, `blackhole` or `prohibit`
-  route drops what it matches and is no way out), and no resolver the namespace can reach (`nameservers` read, and no
-  port-53 listener in the namespace). Routes, nameservers or listeners it could not read prove nothing and refuse
-  alike. On any refusal the computer is deleted and `create` fails `refused` in words, such as `network: declared
-  none, read back a route out: inet unicast 0.0.0.0/0 dev eth0`; the run's first call never goes out. It costs one
-  route dump (about 1 ms) and the port-53 listing's reads, which run beside the rest of the probe. Open and allow are
-  not gated; attach and `network(ref)` read as before. A unix socket that reaches out of the sandbox is not a route and
-  is not read here.
-- **The tripwire, beside the first call.** The outside-address probe (the targets below) no longer runs before
-  `create` answers: it starts once the gate passed and runs beside the run's first calls, as
-  `CreatedComputer.tripwire`. The claim sends each call at once and holds its answer until the tripwire settles. On
+- **The gate, before the first call, on every network.** A hosted provider (Modal, E2B and the others built on
+  `HostedProvider`) starting a computer proves from the sandbox's own state before `create` answers, in the targetless
+  probe it already runs for its uid, gid and kernel (no exec of its own), that its programs have no way out of their
+  namespace: no interface up but `lo`, no route out (no default route, IPv4 or IPv6, and none on another interface; an
+  `unreachable`, `blackhole` or `prohibit` route drops what it matches and is no way out), and no resolver the
+  namespace can reach (`nameservers` read, and no port-53 listener in the namespace). The rule is the same under none,
+  open and a list: under open or a list the programs' namespace is network none's, and they reach out only through
+  init's relay on their own loopback (`127.0.0.1:3128`), which carries each connection over a Unix socket to the
+  egress proxy outside, where names resolve; so no resolver is needed inside. Routes, nameservers or listeners it could
+  not read prove nothing and refuse alike. On any refusal the computer is deleted and `create` fails `refused` in
+  words naming the network declared, such as `network: declared none, read back a route out: inet unicast 0.0.0.0/0
+  dev eth0`, `network: declared open, …` or, for a list, by its count, `network: declared allow (3 hosts), …`; the
+  run's first call never goes out. It costs one route dump (about 1 ms) and the port-53 listing's reads, which run
+  beside the rest of the probe. Orgo's Linux desktop (network none alone) runs the same gate at create, and on an
+  agent's computer whose daemon an attach installs again. Attach and `network(ref)` read as before. A unix socket that
+  reaches out of the sandbox is not a route and is not read here.
+- **Open and a list: the outside addresses before the answer.** After the gate, a computer under open or a list tries
+  the outside addresses and init's relay before `create` answers, as before: a direct answer from any outside address
+  refuses it, the relay must answer, and the proxy's policy file must serve the form asked. The outside is reachable
+  through the proxy there, so this is its tripwire, run before the answer; it gets no `CreatedComputer.tripwire`.
+- **The tripwire, beside the first call (network none).** The outside-address probe (the targets below) no longer runs
+  before `create` answers: it starts once the gate passed and runs beside the run's first calls, as
+  `CreatedComputer.tripwire`. On Orgo it tries Orgo's agent's ports on both loopbacks beside the outside addresses. The claim sends each call at once and holds its answer until the tripwire settles. On
   any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
   deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
   is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
