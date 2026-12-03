@@ -551,6 +551,33 @@ test("a failed run serves the provider's refusal text from its journal, cut of s
   assert.doesNotMatch(view.error.message, /sk-SECRET/, "the held key is cut");
 });
 
+test("a failed workflow run is marked workflow_failed only when its error is its own summary's words, never a model's error row", async (t) => {
+  for (const providerFailed of [false, true]) {
+    const { store } = await storeOn(t);
+    await agent(store, { kind: "workflow" });
+    await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "Flow", place: { mode: "runner" } } });
+    const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+    if (providerFailed) {
+      // A node's model request failed with the provider's words (a pi.assistant error entry): those are served, unmarked.
+      const journal = store.journal(claim);
+      const u = { id: await journal.mintId(), conversationId: ROOT, kind: "pi.user", model: [{ role: "user", content: "go", timestamp: T0 }] };
+      const err = { id: await journal.mintId(), conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "error", errorMessage: "The model provider refused: 529 Overloaded.", content: [], timestamp: T0 + 1_000 }] };
+      await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, { type: "entry", value: u }, { type: "entry", value: err }], context);
+    }
+    await store.runs.update(claim, { state: "failed", summary: "failed at complete: complete did not submit", endedAt: T0 + 2_000 });
+
+    const view = await viewOverStore(store, "run-1", deps);
+    assert.equal(view.error.code, "run_failed");
+    if (providerFailed) {
+      assert.match(view.error.message, /The model provider refused: 529 Overloaded/, "the provider's words are what is served");
+      assert.equal(view.error.details, undefined, "and they are never marked as the workflow's own");
+    } else {
+      assert.equal(view.error.message, "failed at complete: complete did not submit");
+      assert.deepEqual(view.error.details, { reason: "workflow_failed" }, "the workflow's own summary is marked");
+    }
+  }
+});
+
 test("an escalated run reads completed with a review, and keeps its answer", async (t) => {
   const { store } = await storeOn(t);
   await agent(store);
