@@ -418,6 +418,16 @@ test("enforced, a verdict that refuses is awaited before the provider's credenti
   assert.ok(seen.applied[0] < peerAt[0], `applied (${seen.applied[0]}) before the verdict (${peerAt[0]})`);
 });
 
+test("enforced, a body the policy refuses is refused to the session's own process in the policy's words, and to another process only as not the session's", { skip: skipPy }, async (t) => {
+  const { p, port, sent } = await proxyFor(t, { policy: { ...policy, apply: () => { throw new Error('not this body'); } } });
+  const harness = await connected(t, port);
+  p.admitProcess(harness.pid);
+  const outsider = await connected(t, port);
+  assert.equal(await status(outsider), '403', 'another process learns nothing of the body');
+  assert.equal(await status(harness), '400', "the session's own is told its body was refused");
+  assert.equal(sent.length, 0);
+});
+
 test("enforced, a verdict that admits after its waits: the body is applied while the check still waits, the credential is laid only once it admitted, and the count and the request carry it", { skip: skipPy }, async (t) => {
   let child;
   let parent;
@@ -675,7 +685,7 @@ test("log-only (the default) admits every connection enforce refuses, and logs e
   const seen = {};
   for (const mode of ['enforce', 'log']) {
     // The provider answers as a real one does, not at once: log-only, each check runs while its client still waits.
-    const { p, port, sent, logs, peerLines } = await proxyFor(t, { mode, answerMs: 500 });
+    const { p, port, sent, logs, peerLines } = await proxyFor(t, { mode, answerMs: 1_000 });
     const harness = proc(t);
     p.admitProcess(harness.pid);
     const outsider = await connected(t, port);
