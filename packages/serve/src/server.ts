@@ -5032,7 +5032,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   }
 
   /** The start option naming the tool keys `handed` carries, by name (runs-over-store StartOptions.keys). */
-  const carriedOf = (handed: Handed): { keys?: readonly string[] } => (handed.keys ? { keys: Object.keys(handed.keys) } : {});
+  const carriedOf = (handed: Handed): { keys?: readonly string[]; ownModelKey?: true } => ({ ...(handed.keys ? { keys: Object.keys(handed.keys) } : {}), ...(handed.model !== undefined ? { ownModelKey: true as const } : {}) });
 
   /** The 422 for a model key where the run's model never takes it (run-model-key.ts modelKeyMisfit), at `model_key`. */
   const misfit = (why: string) => invalid([{ field: "model_key", reason: "not_an_option", message: why }]);

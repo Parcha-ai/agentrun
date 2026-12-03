@@ -65,17 +65,22 @@ test("a run of agy whose cap cannot pay for one request is refused at its start,
   assert.equal((await store.runs.list({})).length, 0, "no run is made");
 });
 
-test("a run whose limits keep most of its cap for computer time is sized and refused on what its model key holds", async (t) => {
+test("a run on its own model key whose limits keep most of its cap for computer time is refused on what the key holds", async (t) => {
   const env = await envOf(t);
   const store = await storeWithAgy(t);
   const asked = [];
-  // $2.50 in all, $2 of it for time: its model requests have $0.50, too little for one.
-  await assert.rejects(startRun(store, startDeps(env, asked), entryOf(), { input: { content: "hi" }, limits: { time_usd: 2, other_usd: 0.5, allowances: [] } }), (error) => {
+  // $2.50 in all, $2 of it for time, on a key of its own: the key holds $0.50, too little for one request.
+  const limited = { input: { content: "hi" }, limits: { time_usd: 2, other_usd: 0.5, allowances: [] } };
+  await assert.rejects(startRun(store, startDeps(env, asked), entryOf(), limited, { ownModelKey: true }), (error) => {
     assert.equal(error.code, "input_invalid", error.message);
     assert.ok(JSON.stringify(error.details ?? error).includes("\"limits\""), JSON.stringify(error.details));
     return true;
   });
   assert.deepEqual(asked, [0.5]);
+  // The same limits on the server's own keys: no key budget, the cap is the measure, and the run starts.
+  const run = await startRun(store, startDeps(env, asked), entryOf(), limited);
+  assert.equal(run.state, "queued");
+  assert.deepEqual(asked, [0.5, 2.5]);
 });
 
 test("a run of agy whose cap pays for one request starts", async (t) => {

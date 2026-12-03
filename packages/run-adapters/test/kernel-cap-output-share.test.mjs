@@ -90,6 +90,16 @@ test("two requests in flight under a key are held together within it", async () 
   assert.ok(first.holdUsd + second.holdUsd <= 1.5 + 1e-9, `both within the key: ${first.holdUsd + second.holdUsd}`);
 });
 
+test("a request of any harness is judged against the key: a plain request is cut to what the key holds", async () => {
+  // No output share (pi, Codex, Claude Agents ask their own output): a $3 cap with $0.50 left on a $1.50 key, asking
+  // 32,000 tokens ($0.53 held at the gateway). The cap alone sends it whole; under the key it goes with less output.
+  const plain = await judge(3, { spentUsd: 1, outputShare: undefined });
+  const keyed = await judge(3, { spentUsd: 1, outputShare: undefined }, { modelKeyUsd: () => 1.5 });
+  assert.equal(plain.outputTokensMax ?? 32_000, 32_000, JSON.stringify(plain));
+  assert.ok("holdUsd" in keyed && keyed.holdUsd <= 0.5 + 1e-9, JSON.stringify(keyed));
+  assert.ok(keyed.outputTokensMax < 32_000, JSON.stringify(keyed));
+});
+
 test("with spend, the share is of what is left", async () => {
   const verdict = await judge(3, { spentUsd: 1.5 });
   assert.equal(verdict.outputTokensMax, (await judge(1.5)).outputTokensMax);

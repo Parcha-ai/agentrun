@@ -36,8 +36,9 @@ export interface BeforeRequestOptions {
   allowances?(): readonly Allowance[] | undefined;
   /** What the run's model key holds in all, where its gateway enforces a budget of its own below the cap (a run whose
    *  limits keep part of its cap for computer and browser time, which no model request spends). The key's spend is the
-   *  run's model requests' (the runner's), and a request of a harness with an output share (OutputShare) is sized to it
-   *  and judged against it beside the cap, so the gateway never holds more than the key has. Undefined: the cap alone. */
+   *  run's model requests' (the runner's). Every model request is judged against it beside the cap, and one of a harness
+   *  with an output share (OutputShare) is sized to it too, so the gateway never holds more than the key has, whatever
+   *  the harness. Undefined: the cap alone. */
   modelKeyUsd?(): number | undefined;
   /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
    *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
@@ -153,8 +154,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // run has left, as the rule then judges it: what a gateway holds for each, the output it asks priced in full, fits
     // beside the others.
     // What it sizes from is what the run has not spent (its requests in flight are its share's other parts), and no more
-    // than its model key has left (modelKeyUsd: the key's spend is the runner's, its model requests').
-    const keyUsd = request.outputShare ? options.modelKeyUsd?.() : undefined;
+    // than its model key has left (modelKeyUsd: the key's spend is the runner's, its model requests'). Any model request
+    // is judged against that key as well as the cap.
+    const keyUsd = options.modelKeyUsd?.();
     const keySpent = isFigure(request.spentUsd) ? request.spentUsd - absorbedUsd : null;
     const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: keySpent, heldUsd: inFlight } : undefined;
     const unspent = Math.min(room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0), key ? key.capUsd - key.spentUsd : Infinity);
