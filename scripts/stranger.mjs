@@ -84,10 +84,12 @@ export function runCommand(command, args, { cwd, env, timeoutMs }) {
   });
 }
 
-async function pack(directories, destination) {
+/** Packs each of `directories` (under `from`/packages) into `destination` as the release packs it (pack-packages.mjs: a
+ *  package with a pack stage from the folder its stage lays): the tarballs' paths. */
+export async function pack(directories, destination, from = root) {
   const tarballs = [];
   for (const directory of directories) {
-    const packed = await packPackage(root, directory, destination);
+    const packed = await packPackage(from, directory, destination);
     tarballs.push(join(destination, packed.filename));
   }
   return tarballs;
