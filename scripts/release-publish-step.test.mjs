@@ -6,13 +6,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const exec = promisify(execFile);
 const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
@@ -129,6 +130,11 @@ console.log('| tag move |');
 `;
 const MOVE_LINE = '| tag move |\n';
 const FLOOR = '0.1.0-beta.68';
+// The real archive check (scripts/release-prebuilt.mjs --check-archive), run from the scratch directory as its root.
+const archiveCheck = `import { execFileSync } from 'node:child_process';
+try { execFileSync(process.execPath, [${JSON.stringify(fileURLToPath(new URL('./release-prebuilt.mjs', import.meta.url)))}, ...process.argv.slice(2)], { stdio: 'inherit' }); }
+catch (error) { process.exitCode = error.status ?? 1; }
+`;
 const manifests = { a: { name: '@scope/a', version: '0.1.0-beta.99' }, b: { name: '@scope/b', version: '0.1.0-beta.99' }, c: { name: '@scope/launcher', version: '0.4.38', agentrun: { hostedServeFloor: FLOOR } } };
 // npm's dist-tags for each package unless a run names its own: older than every version this release publishes.
 const DIST_TAGS = { '@scope/a': { latest: '0.1.0-beta.98' }, '@scope/b': { latest: '0.1.0-beta.98' }, '@scope/launcher': { latest: '0.4.37', next: '0.4.37' } };
@@ -205,7 +211,17 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/release-cut.mjs'), cut);
     await writeFile(join(dir, 'scripts/release-listing-lag.mjs'), lag);
     await writeFile(join(dir, 'scripts/release-tag-move.mjs'), move);
-    await writeFile(join(dir, '.release/release-plan.json'), JSON.stringify({ packages: ['a', 'b', 'c'].map(directory => ({ directory, filename: `${directory}.tgz` })) }));
+    await writeFile(join(dir, 'scripts/release-prebuilt.mjs'), archiveCheck);
+    // The archives, and the receipt and the plan that name each one's sha256, as the verify job leaves them.
+    await mkdir(join(dir, '.release/packages'));
+    const archives = [];
+    for (const directory of ['a', 'b', 'c']) {
+      const bytes = `the verified archive of ${directory}\n`;
+      await writeFile(join(dir, '.release/packages', `${directory}.tgz`), bytes);
+      archives.push({ directory, name: manifests[directory].name, version: manifests[directory].version, filename: `${directory}.tgz`, sha256: createHash('sha256').update(bytes).digest('hex') });
+    }
+    await writeFile(join(dir, '.release/verification.json'), JSON.stringify({ status: 'passed', packages: archives.map(({ directory, ...entry }) => entry) }));
+    await writeFile(join(dir, '.release/release-plan.json'), JSON.stringify({ packages: archives }));
     // Stub npm: records every command line, and each publish as it starts and, a moment later, as it ends, so publishes that
     // overlap can be seen to; a package named in PUBLISH_FAILS is refused, as npm refuses a publish it cannot complete. A dist-tag
     // add or rm is logged as `tagged <directory> <tag>` or `untagged <directory> <tag>` (the fake registry's dist-tags follow
@@ -222,7 +238,8 @@ async function publishRuns(runs) {
       current = run;
       asked.length = 0;
       registryAsked.length = 0;
-      const { hosted, floor = FLOOR, distTags, landed, ...env } = run;
+      const { hosted, floor = FLOOR, distTags, landed, tampered, ...env } = run;
+      if (tampered) await writeFile(join(dir, '.release/packages', `${tampered}.tgz`), 'other bytes\n');
       await writeFile(join(dir, 'packages/c/package.json'), JSON.stringify({ ...manifests.c, agentrun: { hostedServeFloor: floor } }));
       const output = join(dir, 'github-output');
       const summary = join(dir, 'step-summary');
@@ -384,6 +401,13 @@ test('a resumed release skips a version already published with the same bytes, a
   assert.ok(events.includes('publish b') && events.includes('verified b') && events.includes('publish c') && events.includes('verified c'));
 });
 
+test('an archive that is not the one the release verified stops the release: nothing is published, and the step fails naming it', async () => {
+  const { status, stderr, events, npm } = await publish({ tampered: 'b' });
+  assert.notEqual(status, 0);
+  assert.deepEqual(publishes(events), []);
+  assert.deepEqual(npm, [], 'npm is never asked');
+  assert.match(stderr, /the archive check of b stopped the release: The archive of @scope\/b, b\.tgz, is not the one the release verified: sha256 [0-9a-f]{64}, verified [0-9a-f]{64}, planned [0-9a-f]{64}; nothing was published/);
+});
 test('a version already published with other bytes is never published over, and nothing is published', async () => {
   const { status, stderr, events, npm, receipts } = await publish({ MISMATCH: 'b' });
   assert.equal(status, 1);
