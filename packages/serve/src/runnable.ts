@@ -210,10 +210,12 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     const offered: [string, Record<string, unknown>][] = isMonid
       ? Object.entries(monid ?? {}).filter(([endpoint]) => permissionKeys(endpoint).includes(tool)).map(([endpoint, { input }]) => [endpoint, input])
       : listedTool?.inputSchema ? [[tool, listedTool.inputSchema]] : [];
-    for (const [name, schema] of offered) {
-      const dropped = schemaProblems?.(wireName(name), schema)[0];
-      if (dropped) return refused(droppedWords(name, harness, dropped));
-    }
+    // Every offered endpoint the harness refuses, each with every shape it drops: one save shows all of them.
+    const dropped = offered.flatMap(([name, schema]) => {
+      const problems = schemaProblems?.(wireName(name), schema) ?? [];
+      return problems.length ? [droppedWords(name, harness, problems)] : [];
+    });
+    if (dropped.length) return refused([...dropped.slice(0, 5), ...(dropped.length > 5 ? [`${dropped.length - 5} more of its endpoints are refused too.`] : [])].join(" "));
     // After the harness's check: a pin carried with the key gone is still held to the harness it would run on.
     if (isMonid && !env[MONID_KEY_ENV]?.trim()) return { field, reason: NOT_SET_UP, message: `The tool ${tool} needs ${keyNeeded([MONID_KEY_ENV])}.`, host: true, missing: { tool, vars: [MONID_KEY_ENV] } };
     if (!named) return undefined;
