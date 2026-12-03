@@ -669,9 +669,11 @@ switch (args[0]) {
 }
 
 /** The docker calls that delete computer `name` with nothing else of its own: look for its egress proxy by its label and
- *  find none, rm it, then look for its volume by its label and find none. */
+ *  find none, read its mounts (for a volume Docker made at its run, which carries no label), rm it, then look for its
+ *  volume by its label and find none. */
 export const removal = (name) => [
 	["ps", "-a", "--no-trunc", "--filter", `label=agentrun.computer.egress=${name}`, "--format", "{{.ID}}"],
+	["inspect", "--type", "container", "--format", "{{json .}}", name],
 	["rm", "--force", "--volumes", name],
 	["volume", "ls", "--filter", `label=agentrun.computer.egress=${name}`, "--format", "{{.Name}}"],
 ];

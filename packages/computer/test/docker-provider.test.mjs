@@ -391,8 +391,8 @@ test("create() deletes a computer whose own report drifts from its spec, and say
 	assert.match(result.error.message, /PidsLimit/);
 	assert.match(result.error.message, /CapDrop/);
 	assert.match(result.error.message, /version 0\.0\.1/);
-	assert.deepEqual(calls().map((args) => args[0]), ["info", "run", "inspect", "exec", "ps", "rm", "volume"]);
-	assert.deepEqual(calls().slice(-3), removal(name));
+	assert.deepEqual(calls().map((args) => args[0]), ["info", "run", "inspect", "exec", "ps", "inspect", "rm", "volume"]);
+	assert.deepEqual(calls().slice(-4), removal(name));
 	assert.deepEqual(names(), []);
 });
 
@@ -409,7 +409,7 @@ test("create() deletes a computer whose /work or socket tmpfs drifts on size", a
 		assert.equal(result.error.code, "refused");
 		const [path] = Object.keys(Tmpfs);
 		assert.match(result.error.message, new RegExp(`deleted: .*tmpfs ${path}: declared "[^"]*size=${path === "/work" ? 2048 : 1}m"`));
-		assert.deepEqual(calls().slice(-3), removal(valuesOf(runOf(calls()), "--name")[0]));
+		assert.deepEqual(calls().slice(-4), removal(valuesOf(runOf(calls()), "--name")[0]));
 		assert.deepEqual(names(), []);
 	}
 });
@@ -424,7 +424,7 @@ test("create() deletes a computer that runs as another user, without its tmpfs m
 	for (const words of [`User: declared "${DEFAULT_USER}", read back "0:0"`, "tmpfs /work", "tmpfs /run/agentrun", "CpuQuota: declared 200000, read back 0", "Cmd: declared"]) {
 		assert.ok(result.error.message.includes(words), `${words} in ${result.error.message}`);
 	}
-	assert.deepEqual(calls().slice(-3), removal(valuesOf(runOf(calls()), "--name")[0]));
+	assert.deepEqual(calls().slice(-4), removal(valuesOf(runOf(calls()), "--name")[0]));
 	assert.deepEqual(names(), []);
 });
 
@@ -434,7 +434,7 @@ test("create() deletes a computer whose daemon reports another architecture than
 	assert.equal(result.ok, false);
 	assert.equal(result.error.code, "refused");
 	assert.match(result.error.message, /arch amd64.*arm64/);
-	assert.deepEqual(calls().slice(-3), removal(valuesOf(runOf(calls()), "--name")[0]));
+	assert.deepEqual(calls().slice(-4), removal(valuesOf(runOf(calls()), "--name")[0]));
 	assert.deepEqual(names(), []);
 });
 
@@ -452,7 +452,7 @@ test("create() deletes a computer whose daemon does not answer hello", async () 
 	const result = await provider.create(SPEC, req());
 	assert.equal(result.ok, false);
 	assert.match(result.error.message, /OCI runtime exec failed/);
-	assert.deepEqual(calls().map((args) => args[0]), ["info", "run", "inspect", "exec", "ps", "rm", "volume"]);
+	assert.deepEqual(calls().map((args) => args[0]), ["info", "run", "inspect", "exec", "ps", "inspect", "rm", "volume"]);
 	assert.deepEqual(names(), []);
 });
 
@@ -478,7 +478,7 @@ for (const [step, call] of [["inspect", "inspect"], ["hello", "exec"]]) {
 		assert.equal(result.ok, false, JSON.stringify(result));
 		assert.equal(result.error.code, "aborted");
 		assert.match(result.error.message, /computer-[0-9a-f]{12} was deleted/);
-		assert.deepEqual(calls().slice(-3), removal(valuesOf(runOf(calls()), "--name")[0]));
+		assert.deepEqual(calls().slice(-4), removal(valuesOf(runOf(calls()), "--name")[0]));
 		assert.deepEqual(names(), [], "nothing is left running");
 	});
 }
