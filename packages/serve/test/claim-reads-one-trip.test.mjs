@@ -85,7 +85,7 @@ test("a learned node's tiers read their model keys in one call too", async (t) =
  *  `together` the methods of that moment. */
 function heldStore(store) {
   const line = [];
-  const seen = { most: 0, together: [] };
+  const seen = { most: 0, together: [], moments: [] };
   let timer;
   const next = () => {
     timer = undefined;
@@ -95,6 +95,7 @@ function heldStore(store) {
   };
   const gate = (name) => new Promise((go) => {
     line.push({ name, go });
+    seen.moments.push(line.map((one) => one.name));
     if (line.length > seen.most) {
       seen.most = line.length;
       seen.together = line.map((one) => one.name);
@@ -129,5 +130,7 @@ test("a claim's first reads in its runner (its run's row, its launch, the server
     signal: new AbortController().signal, journal: (c) => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   await loop.start(claim).catch(() => undefined);
-  for (const read of ["store.runs.get", "store.runs.launch", "store.sealedSecrets.all"]) assert.ok(held.seen.together.includes(read), `${read} is in flight with the others: ${JSON.stringify(held.seen)}`);
+  for (const read of ["store.runs.get", "store.runs.launch", "store.sealedSecrets.all"]) assert.ok(held.seen.together.includes(read), `${read} is in flight with the others: ${JSON.stringify(held.seen.together)}`);
+  // The run's own model key (its launch's sealed column) is read beside the claim's keys, never after them.
+  assert.ok(held.seen.moments.some((moment) => moment.includes("store.runs.launch") && moment.includes("store.sealedKeys.getMany")), `the run's own key's read is in flight with the claim's keys' read: ${JSON.stringify(held.seen.moments)}`);
 });
