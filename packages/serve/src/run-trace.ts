@@ -377,11 +377,26 @@ function bookedRequests(entries: readonly EntryLike[]): BookedRequest[] {
     if (!request) continue;
     sent.delete(key);
     if (d.givenBack === true || d.unsent === true) continue;
+    const status = statusOf(d);
+    if (status === null) continue;
     const end = typeof d.at === "string" ? Date.parse(d.at) : Number.NaN;
     const cut = d.cut === true;
-    const status = cut || d.stopped === true ? "interrupted" : typeof d.providerError === "string" || typeof d.refusal === "string" ? "failed" : "ok";
     const usd = finite(d.bookedUsd) ?? finite(d.usd);
     booked.push({ ...request, ...(Number.isFinite(end) && end >= request.at ? { end } : {}), status, cut, usage: d.usage, ...(usd === undefined ? {} : { usd }) });
   }
   return booked.sort((a, b) => a.at - b.at);
+}
+
+/** A booked request's status, by how its path saw it end: its booking's rule (run-adapters booking.ts, `<end>[:<label>]`,
+ *  an `:over_hold` after an answer's), else its flags (a host from before rules). Null: it never left (`nothing:never_left`,
+ *  its client gone or its connection refused before a byte went), so it is no request. Interrupted: stopped by our side
+ *  (`stopped`, with no hold to say `stopped: true`), cut (`lost:cut`, a crash's `cut`) or still out at a crash (`pending`,
+ *  `owed`). Failed: no answer (`nothing:status`, an HTTP error; `nothing:refused`), one lost (`lost:error_before`,
+ *  `lost:error_after` a broken stream, `lost:gateway_timeout`, `lost:retried`) or an error answer (`answered:error`). */
+function statusOf(d: Readonly<Record<string, unknown>>): "ok" | "failed" | "interrupted" | null {
+  const [end, label] = typeof d.rule === "string" ? d.rule.split(":") : [];
+  if (end === "nothing" && label === "never_left") return null;
+  if (d.cut === true || d.stopped === true || end === "stopped" || end === "cut" || end === "pending" || end === "owed" || (end === "lost" && label === "cut")) return "interrupted";
+  if (end === "nothing" || end === "lost" || (end === "answered" && label === "error")) return "failed";
+  return typeof d.providerError === "string" || typeof d.refusal === "string" ? "failed" : "ok";
 }

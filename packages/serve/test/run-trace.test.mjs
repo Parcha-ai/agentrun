@@ -269,6 +269,41 @@ test("a CLI harness's requests are its booking's: each answered one is a model s
   ]);
 });
 
+test("a CLI request's status is how its path saw it end (its booking's rule): an HTTP error, a broken stream and an error answer failed; a stop with no hold and one out at a crash interrupted; one that never left is no span", () => {
+  const booking = (id, kind, data) => ({ id, conversationId: 5, kind, data });
+  const request = (id, turn, ms) => booking(id, "runner.request", { turn, model: "gpt-6.1-terra", at: at(ms) });
+  const entries = [
+    { id: 0, conversationId: 0, kind: "agentrun.message", data: { role: "person", text: "List the files.", at: T0 } },
+    request(1, 1, 100),
+    booking(2, "runner.turn", { turn: 1, usd: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0, rule: "nothing:status", at: at(150) }),
+    request(3, 2, 200),
+    booking(4, "runner.turn", { turn: 2, usd: null, usage: { input: 300, output: 4, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.003, rule: "lost:error_after", at: at(400) }),
+    request(5, 3, 500),
+    booking(6, "runner.turn", { turn: 3, usd: 0.001, usage: { input: 300, output: 2, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.001, rule: "answered:error", at: at(600) }),
+    request(7, 4, 700),
+    // Our stop with no hold: no `stopped: true`, the rule says it.
+    booking(8, "runner.turn", { turn: 4, usd: null, usage: { input: 300, output: 6, cacheRead: 0, cacheWrite: 0 }, rule: "stopped", at: at(800) }),
+    request(9, 5, 900),
+    booking(10, "runner.turn", { turn: 5, usd: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0, rule: "nothing:never_left", at: at(905) }),
+    request(11, 6, 1000),
+    // Still out when its process died: booked at its hold on recovery, with no end of its own.
+    booking(12, "runner.turn", { turn: 6, usd: 0.004, bookedUsd: 0.004, rule: "pending" }),
+    request(13, 7, 1100),
+    booking(14, "runner.turn", { turn: 7, usd: 0.002, usage: { input: 500, output: 20, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.002, rule: "answered:over_hold", at: at(1300) }),
+    { id: 15, conversationId: 0, kind: "agentrun.message", data: { role: "model", text: "One file.", at: T0 + 3000 } },
+  ];
+  const trace = traceSpans(rowsOf(entries), entries);
+  assert.equal(trace.model_requests, "priced");
+  assert.deepEqual(trace.spans.map((s) => [s.started_at, s.ended_at, s.status, s.stop_reason]), [
+    [at(100), at(150), "failed", "error"],
+    [at(200), at(400), "failed", "error"],
+    [at(500), at(600), "failed", "error"],
+    [at(700), at(800), "interrupted", "aborted"],
+    [at(1000), null, "interrupted", "aborted"],
+    [at(1100), at(1300), "ok", null],
+  ]);
+});
+
 test("a trace serves the run's first spans and counts the rest; a model's name goes through the run's cut", () => {
   const entries = Array.from({ length: TRACE_SPANS_MAX + 3 }, (_, i) => answer(i + 1, i * 10, 5, [{ type: "text", text: "." }], usage(1, 1, 0, 0, 0)));
   const trace = traceSpans(rowsOf(entries), entries, { redact: (text) => text.replace("sonnet", "[redacted]") });
