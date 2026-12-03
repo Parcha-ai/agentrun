@@ -243,9 +243,13 @@ test("on a gateway server, a package's model is never one the gateway has not sa
   // A tier-only package: the tier's model is the gateway's own id, which a definition can't name ("provider/model-id").
   const tierOnly = await packageModel(gateway, { tier: "balanced" }, "pi");
   assert.equal(tierOnly.model, undefined, "left out: the agent runs on the server's default, the gateway's model");
-  const fast = await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast" }, "pi");
+  // A harness with a default of its own (AGENT_MODEL_PI) runs an agent that names no model on that default: where the
+  // tier's model is that same id, the agent runs on the model the package asked for, and nothing warns otherwise.
+  const piOwn = await packageModel({ ...gateway, AGENT_MODEL_PI: "particle-1" }, { tier: "balanced" }, "pi");
+  assert.deepEqual(piOwn, {}, "the balanced tier's model on pi is pi's own default: no model named, and no warning");
+  const fast =await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast" }, "pi");
   assert.equal(fast.model, undefined);
-  assert.match(fast.warning ?? "", /fast tier's model gpt-6-mini .* server's default/);
+  assert.equal(fast.warning, "The template's fast model, gpt-6-mini, can't be set on an agent here, so the agent runs on gpt-6-luna.", "names the model it runs on, in words an owner reads");
   // A preferred model the gateway never confirmed is not used, even where a key for its provider is also here.
   const preferred = await packageModel({ ...gateway, OPENROUTER_API_KEY: "fake-test-key" }, { tier: "fast", prefer: "openrouter/particle-ai/particle-1" }, "pi");
   assert.notEqual(preferred.model, "openrouter/particle-ai/particle-1");
@@ -254,7 +258,7 @@ test("on a gateway server, a package's model is never one the gateway has not sa
   // default, never the tier's model it can't name.
   const both = await packageModel({ ...gateway, AGENT_MODEL_FAST: "gpt-6-mini" }, { tier: "fast", prefer: "openrouter/particle-ai/particle-1" }, "pi");
   assert.equal(both.model, undefined);
-  assert.match(both.warning ?? "", /is not used: .* The fast tier's model gpt-6-mini is this gateway's own id, .* runs on this server's default model\. overrides\.model/);
+  assert.match(both.warning ?? "", /is not used: .* The template's fast model, gpt-6-mini, can't be set on an agent here, so the agent runs on gpt-6-luna\. overrides\.model/);
   assert.doesNotMatch(both.warning ?? "", /model for the fast tier/);
 });
 
