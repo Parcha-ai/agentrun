@@ -5,9 +5,10 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX } from '@parcha/agentrun-kernel/host';
-import { AGY_SIDE_MODEL, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput } from '@parcha/agentrun-harness-acp';
+import { AGY_OUTPUT_SHARE, AGY_SIDE_MODEL, agyToolName, applyGemini, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, limitGeminiOutput } from '@parcha/agentrun-harness-acp';
 
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
@@ -101,13 +102,14 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
   return { url: `http://127.0.0.1:${server.address().port}`, requests, gate, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks } = {}) {
+async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before } = {}) {
   const origin = await fakeGemini(originOptions);
   t.after(() => origin.close());
   const store = memorySessionStore();
   const writer = await store.open('s1');
   const ends = [];
-  const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); } });
+  // `before`: the host's admission of each request (a run cap's beforeRequestOf), else none.
+  const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); }, ...(before ? { beforeRequest: before } : {}) });
   const halted = [];
   const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price });
   // `asks`: each request the proxy asks the session's booking to admit (its input bound, its output), as it asked.
@@ -487,3 +489,27 @@ test("only a gateway's spent-budget refusal ends the run: another error answer g
   assert.equal(google.finalError, undefined);
   assert.equal(google.gatewayFields, undefined);
 });
+
+// agy sends up to two of a turn's requests at once, and a gateway holds each one's output priced in full before it sends
+// it: each asks the run's cap for its share of what is left (AGY_OUTPUT_SHARE), at most 65,535 output tokens and at least
+// 32,768, past the 32,000 a gateway host lists for Gemini 4 Neon.
+const NEON_CAP = Object.freeze({ id: MODEL, api: 'gemini-generate', price: { input: 3.3, output: 16.5, cacheRead: 0.165, cacheWrite: 0 }, outputCeiling: 32_000 });
+const capped = (capUsd) => beforeRequestOf({ capUsd: () => capUsd, modelOf: () => NEON_CAP });
+
+test("a turn's request asks the cap for agy's output share, and leaves with the output it was sized to", async (t) => {
+  const sizes = [];
+  for (const capUsd of [10, 1.5, 1]) {
+    const asks = [];
+    const { origin, post, turn } = await started(t, { asks, before: capped(capUsd) });
+    const answer = await post(turn, agyBody());
+    assert.equal(answer.status, 200, answer.text);
+    assert.deepEqual(asks[0].outputShare, { inFlight: 2, least: 32_768, most: 65_535 });
+    sizes.push(origin.requests[0].body.generationConfig.maxOutputTokens);
+  }
+  const [roomy, half, floor] = sizes;
+  assert.equal(roomy, 65_535, 'with room: the share\'s ceiling, past the 32,000 the host lists');
+  assert.ok(half > 32_768 && half < 65_535, `$1.50: what half of it buys, ${half}`);
+  assert.equal(floor, 32_768, '$1: never below the floor');
+  assert.deepEqual(AGY_OUTPUT_SHARE, { inFlight: 2, least: 32_768, most: 65_535 });
+});
+

@@ -91,6 +91,13 @@ export { absorbedProviders } from "./absorbed.js";
  *  gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS: azure), and `fal`, whose jobs the built-in fal
  *  tool makes (fal-gateway.ts: each a paid step charged by `fal`), as their charges name them. A plan's sign-in
  *  (chatgpt, claude-login) bills its owner's plan, never a run, so none names it. */
+/** The providers that charge a run for computer and browser time: what a run's time budget and their allowances pay,
+ *  never its model key (run-limits.ts modelKeyUsdOf). */
+export const timeProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => {
+  const prices = pricesInForce(env);
+  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider)]);
+};
+
 export const budgetProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => {
   const prices = pricesInForce(env);
   return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider), ...MODEL_KEYS.map((key) => key.id), ...SERVED_PROVIDERS, FAL_TOOL]);
