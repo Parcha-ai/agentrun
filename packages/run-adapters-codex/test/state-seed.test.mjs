@@ -1,0 +1,276 @@
+// Codex's state databases, made once per binary by the runner and copied into each session's CODEX_HOME (state-seed.ts).
+// A fresh CODEX_HOME costs app-server's start the creation and migration of five SQLite files on every drive: the seed is
+// those five files as the pinned binary itself makes them in an empty home, schema only, and every session starts from
+// its own copy of them. These tests hold what may be in a seed, how a session reads one, and that a session's copy is its
+// own: a seed is shared by every run of the runner that made it, so nothing of any run may reach it.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { after, test } from 'node:test';
+import { codexTarget, findCodex } from '../dist/binary.js';
+import { localMachine } from '../dist/host/machine.js';
+import { CODEX_ROUTES, gatewayHandler } from '../dist/host/process.js';
+import { compactInto, makeStateSeed, readStateSeed, STATE_SEED_FILES, STATE_SEED_STAMP, stateSeedEnv } from '../dist/state-seed.js';
+import { CODEX_BINARY_SHA256, CODEX_VERSION } from '../dist/versions.js';
+
+const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-seed-'));
+after(() => {
+  // A seed is read-only: made writable again so the test's folder goes.
+  for (const dir of [ROOT]) try { chmodTree(dir); } catch {}
+  rmSync(ROOT, { recursive: true, force: true });
+});
+let n = 0;
+const scratch = () => mkdtempSync(join(ROOT, `t${n++}-`));
+const chmodTree = (dir) => {
+  chmodSync(dir, 0o755);
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (e.isSymbolicLink()) continue;
+    if (e.isDirectory()) chmodTree(join(dir, e.name));
+    else chmodSync(join(dir, e.name), 0o644);
+  }
+};
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const ME = process.getuid();
+
+const found = findCodex();
+const target = codexTarget()?.target;
+const PINNED = target ? CODEX_BINARY_SHA256[target] : undefined;
+const real = found && PINNED ? { command: found.path, version: CODEX_VERSION, sha256: PINNED } : undefined;
+const noBinary = real ? false : 'no pinned Codex binary for this platform';
+
+/** The rows the pinned binary writes itself when it makes its databases, by file and table: its migrations' own
+ *  bookkeeping (`_sqlx_migrations`, `sqlite_sequence` at 0) and the fixed rows of an empty home (a finished backfill of
+ *  nothing, the "Pinned" section every home has, the memories' consolidation singleton). Every other table is empty. */
+const FIXED_ROWS = {
+  'goals_1.sqlite': ['_sqlx_migrations'],
+  'logs_2.sqlite': ['_sqlx_migrations', 'sqlite_sequence'],
+  'memories_1.sqlite': ['_sqlx_migrations', 'consolidation_progress'],
+  'queue_1.sqlite': ['_sqlx_migrations', 'sqlite_sequence'],
+  'state_5.sqlite': ['_sqlx_migrations', 'backfill_state', 'thread_sections'],
+};
+
+let made;
+/** One seed made by the pinned binary, shared by the tests that read it (they copy it before they change anything). */
+async function seedOnce() {
+  if (!made) {
+    const root = join(scratch(), 'seed');
+    const out = await makeStateSeed({ ...real, root });
+    assert.ok('dir' in out, `the seed was not made: ${out.why}`);
+    made = { root, dir: out.dir };
+  }
+  return made;
+}
+
+/** A copy of the shared seed under a root of its own, to change. */
+function copySeed(from) {
+  const root = join(scratch(), 'seed');
+  const dir = join(root, CODEX_VERSION);
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  for (const name of readdirSync(from)) copyFileSync(join(from, name), join(dir, name));
+  for (const name of readdirSync(dir)) chmodSync(join(dir, name), 0o444);
+  chmodSync(dir, 0o755);
+  chmodSync(root, 0o755);
+  return { root, dir };
+}
+
+const expect = (over = {}) => ({ version: CODEX_VERSION, sha256: PINNED ?? 'x', owner: ME, ...over });
+
+test('the seed is schema only: the five databases and its stamp, every table empty but the rows the binary itself writes, no key, config, id or history', { skip: noBinary }, async () => {
+  const { dir } = await seedOnce();
+  assert.deepEqual(readdirSync(dir).sort(), [...STATE_SEED_FILES, STATE_SEED_STAMP].sort());
+  for (const name of ['auth.json', 'config.toml', 'history.jsonl', 'installation_id', 'sessions', 'thread_history_1.sqlite']) assert.equal(existsSync(join(dir, name)), false, name);
+  for (const name of STATE_SEED_FILES) {
+    const db = new DatabaseSync(join(dir, name), { readOnly: true });
+    try {
+      assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok', name);
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map((r) => r.name);
+      assert.ok(tables.length > 1, `${name} has its schema`);
+      const filled = tables.filter((t) => db.prepare(`SELECT count(*) AS n FROM "${t}"`).get().n > 0);
+      assert.deepEqual(filled, FIXED_ROWS[name], `${name}: only the binary's own rows`);
+      if (filled.includes('sqlite_sequence')) assert.deepEqual(db.prepare('SELECT seq FROM sqlite_sequence').all().map((r) => r.seq), [0], `${name}: no row was ever inserted`);
+    } finally {
+      db.close();
+    }
+  }
+  // One file each: no write-ahead log or shared memory beside a database.
+  assert.equal(readdirSync(dir).some((f) => /-(wal|shm|journal)$/.test(f)), false);
+  const stamp = JSON.parse(readFileSync(join(dir, STATE_SEED_STAMP), 'utf8'));
+  assert.deepEqual(stamp, { codex: CODEX_VERSION, sha256: PINNED, files: Object.fromEntries(STATE_SEED_FILES.map((f) => [f, sha(readFileSync(join(dir, f)))])) });
+});
+
+test("the seed's maker runs Codex with nothing of the host's environment but PATH: no key, token or proxy setting", () => {
+  const key = `not-a-secret-${'gateway'}`;
+  const proxy = new URL('http://proxy.invalid'); proxy.username = 'u'; proxy.password = key;
+  const host = { PATH: '/usr/bin:/bin', OPENAI_API_KEY: key, CODEX_API_KEY: key, CODEX_HOME: '/h/codex', HTTPS_PROXY: proxy.href, AGENT_MODEL_API_KEY: key, HOME: '/h', LANG: 'C.UTF-8' };
+  const env = stateSeedEnv({ home: '/s/h', codexHome: '/s/c', tmp: '/s/t' }, host);
+  assert.deepEqual(env, { PATH: '/usr/bin:/bin', HOME: '/s/h', CODEX_HOME: '/s/c', TMPDIR: '/s/t', XDG_CONFIG_HOME: '/s/h/.config', XDG_DATA_HOME: '/s/h/.local/share', XDG_STATE_HOME: '/s/h/.local/state', XDG_CACHE_HOME: '/s/h/.cache', NO_COLOR: '1' });
+});
+
+test('the seed is read-only and made once: a second make finds it and changes nothing', { skip: noBinary }, async () => {
+  const { root, dir } = await seedOnce();
+  assert.equal(statSync(dir).mode & 0o777, 0o755);
+  for (const name of readdirSync(dir)) assert.equal(statSync(join(dir, name)).mode & 0o777, 0o444, name);
+  const before = Object.fromEntries(readdirSync(dir).map((f) => [f, [statSync(join(dir, f)).ino, sha(readFileSync(join(dir, f)))]]));
+  const again = await makeStateSeed({ ...real, root });
+  assert.equal(again.made, false);
+  assert.deepEqual(Object.fromEntries(readdirSync(dir).map((f) => [f, [statSync(join(dir, f)).ino, sha(readFileSync(join(dir, f)))]])), before);
+  // Nothing of the make is left beside it.
+  assert.deepEqual(readdirSync(root), [CODEX_VERSION]);
+  // Its owner removes it as any folder of theirs: the data folder a seed is in goes with an rm -rf.
+  const own = join(scratch(), 'seed');
+  assert.ok('dir' in (await makeStateSeed({ ...real, root: own })));
+  rmSync(own, { recursive: true });
+  assert.equal(existsSync(own), false);
+});
+
+test('a database left with its schema in the write-ahead log is copied whole: checked, then vacuumed into one file', () => {
+  const from = scratch();
+  const into = scratch();
+  // A database whose tables are only in its WAL: never checkpointed, its files taken as a killed process leaves them.
+  const live = new DatabaseSync(join(from, 'live.sqlite'));
+  live.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX t_v ON t (v);');
+  const left = scratch();
+  for (const f of ['live.sqlite', 'live.sqlite-wal', 'live.sqlite-shm']) copyFileSync(join(from, f), join(left, f.replace('live', 'state_5')));
+  live.close();
+  // The main file alone has no table: the schema is in the WAL.
+  const bare = scratch();
+  copyFileSync(join(left, 'state_5.sqlite'), join(bare, 'state_5.sqlite'));
+  const alone = new DatabaseSync(join(bare, 'state_5.sqlite'));
+  assert.equal(alone.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 't'").get().n, 0);
+  alone.close();
+
+  compactInto(left, into, ['state_5.sqlite']);
+  assert.deepEqual(readdirSync(into), ['state_5.sqlite']);
+  const out = new DatabaseSync(join(into, 'state_5.sqlite'), { readOnly: true });
+  assert.equal(out.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+  assert.deepEqual(out.prepare("SELECT name FROM sqlite_master WHERE name IN ('t', 't_v') ORDER BY name").all().map((r) => r.name), ['t', 't_v']);
+  assert.equal(out.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
+  out.close();
+
+  // A database that fails its check is never copied.
+  const broken = scratch();
+  writeFileSync(join(broken, 'state_5.sqlite'), Buffer.concat([readFileSync(join(into, 'state_5.sqlite')).subarray(0, 100), Buffer.alloc(4096, 7)]));
+  assert.throws(() => compactInto(broken, scratch(), ['state_5.sqlite']), /state_5\.sqlite/);
+});
+
+test('a session reads the seed only when its folder and files are the runner\'s, written by no one else, hold no link and no other file, and match their stamp and this binary', { skip: noBinary }, async () => {
+  const { dir: shared } = await seedOnce();
+  const ok = copySeed(shared);
+  const read = readStateSeed(ok.root, expect());
+  assert.ok('files' in read, read.why);
+  assert.deepEqual(read.files.map((f) => f.path).sort(), [...STATE_SEED_FILES].sort());
+
+  const refused = (why, change, over) => {
+    const s = copySeed(shared);
+    change(s);
+    const out = readStateSeed(s.root, expect(over));
+    assert.ok('why' in out, `read though ${why}`);
+    return out.why;
+  };
+  // Another owner: the runner's uid is not this one.
+  assert.match(refused('another owner', () => {}, { owner: ME + 1 }), /owned by/);
+  // Writable by group or other: the folder, a file, the root.
+  assert.match(refused('a group-writable folder', (s) => chmodSync(s.dir, 0o575)), /writable/);
+  assert.match(refused('an other-writable file', (s) => chmodSync(join(s.dir, 'state_5.sqlite'), 0o446)), /writable/);
+  assert.match(refused('an other-writable root', (s) => chmodSync(s.root, 0o757)), /writable/);
+  // A link in place of a file, or of the folder.
+  assert.match(refused('a link for a file', (s) => {
+    chmodSync(s.dir, 0o755);
+    rmSync(join(s.dir, 'logs_2.sqlite'));
+    symlinkSync(join(shared, 'logs_2.sqlite'), join(s.dir, 'logs_2.sqlite'));
+    chmodSync(s.dir, 0o755);
+  }), /link/);
+  assert.match(refused('a link for the folder', (s) => {
+    chmodSync(s.dir, 0o755);
+    rmSync(s.dir, { recursive: true, force: true });
+    symlinkSync(shared, s.dir);
+  }), /link/);
+  // A file the seed doesn't hold, or one it lacks.
+  assert.match(refused('another file', (s) => {
+    chmodSync(s.dir, 0o755);
+    writeFileSync(join(s.dir, 'auth.json'), '{}', { mode: 0o444 });
+    chmodSync(s.dir, 0o755);
+  }), /auth\.json/);
+  assert.match(refused('a file missing', (s) => {
+    chmodSync(s.dir, 0o755);
+    rmSync(join(s.dir, 'goals_1.sqlite'));
+    chmodSync(s.dir, 0o755);
+  }), /goals_1\.sqlite/);
+  // Bytes that are not the ones its stamp names.
+  assert.match(refused('changed bytes', (s) => {
+    chmodSync(join(s.dir, 'queue_1.sqlite'), 0o644);
+    writeFileSync(join(s.dir, 'queue_1.sqlite'), 'not the seed');
+    chmodSync(join(s.dir, 'queue_1.sqlite'), 0o444);
+  }), /queue_1\.sqlite/);
+  // Another binary's seed: another version, or another build of this one.
+  assert.match(refused('another version', (s) => {
+    const p = join(s.dir, STATE_SEED_STAMP);
+    const stamp = JSON.parse(readFileSync(p, 'utf8'));
+    chmodSync(p, 0o644);
+    writeFileSync(p, JSON.stringify({ ...stamp, codex: '0.163.0' }));
+    chmodSync(p, 0o444);
+  }), /0\.163\.0/);
+  assert.match(refused("another binary's build", () => {}, { sha256: '0'.repeat(64) }), /binary/);
+  // None made yet.
+  assert.match(readStateSeed(join(scratch(), 'none'), expect()).why, /no seed/);
+});
+
+const route = { routes: CODEX_ROUTES, models: { model: 'luna-test' }, credential: () => 'provider-secret', target: 'https://provider.invalid' };
+const hooks = { beforeRequest: async () => {}, afterRequest: async () => {} };
+
+test("each drive starts from its own copy of the seed: the same bytes, its own files (0600, another inode), and nothing it writes reaches the seed", { skip: noBinary }, async () => {
+  const { dir: shared } = await seedOnce();
+  const s = copySeed(shared);
+  const seedBytes = Object.fromEntries(STATE_SEED_FILES.map((f) => [f, sha(readFileSync(join(s.dir, f)))]));
+  const homes = [];
+  for (const run of ['r1', 'r2']) {
+    const acquire = localMachine({ dir: scratch(), stateSeed: { root: s.root, ...expect() }, proxy: { hooks, tools: [] } });
+    const machine = await acquire({ ctx: { runId: run }, model: gatewayHandler(route) });
+    try {
+      const home = machine.dirs['codex-home'];
+      homes.push(home);
+      for (const f of STATE_SEED_FILES) {
+        const copy = join(home, f);
+        assert.equal(sha(readFileSync(copy)), seedBytes[f], `${run} ${f}: the seed's bytes`);
+        const st = statSync(copy);
+        assert.notEqual(st.ino, statSync(join(s.dir, f)).ino, `${run} ${f}: a file of its own`);
+        assert.equal(st.nlink, 1, `${run} ${f}: no other name`);
+        assert.equal(st.mode & 0o777, 0o600, `${run} ${f}`);
+        assert.equal(st.uid, ME);
+      }
+      // The session writes its databases: the seed is as it was.
+      const db = new DatabaseSync(join(home, 'state_5.sqlite'));
+      db.exec("CREATE TABLE run_wrote (v TEXT); INSERT INTO run_wrote VALUES ('" + run + "');");
+      db.close();
+      writeFileSync(join(home, 'memories_1.sqlite'), 'overwritten by the run');
+      for (const f of STATE_SEED_FILES) assert.equal(sha(readFileSync(join(s.dir, f))), seedBytes[f], `${run} ${f}: the seed unchanged`);
+      // Each wipe lays it again, from the seed, not from what the drive left.
+      await machine.files.wipe();
+      for (const f of STATE_SEED_FILES) assert.equal(sha(readFileSync(join(home, f))), seedBytes[f], `${run} ${f}: laid again after the wipe`);
+    } finally {
+      await machine.close();
+    }
+  }
+  // Two sessions share no file.
+  for (const f of STATE_SEED_FILES) assert.notEqual(statSync(join(homes[0], f)).ino, statSync(join(homes[1], f)).ino, f);
+});
+
+test('a seed the session may not read is not used: Codex makes its own databases, as without one, and the host is told why', { skip: noBinary }, async () => {
+  const { dir: shared } = await seedOnce();
+  const s = copySeed(shared);
+  const lines = [];
+  const acquire = localMachine({ dir: scratch(), stateSeed: { root: s.root, ...expect({ version: '0.165.0' }), log: (message, fields) => lines.push({ message, fields }) }, proxy: { hooks, tools: [] } });
+  const machine = await acquire({ ctx: { runId: 'r1' }, model: gatewayHandler(route) });
+  try {
+    assert.deepEqual(readdirSync(machine.dirs['codex-home']), []);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0].message, /^codex: no state seed/);
+    // The model hears nothing of it.
+    assert.deepEqual(machine.notes, []);
+  } finally {
+    await machine.close();
+  }
+});

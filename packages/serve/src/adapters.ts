@@ -12,7 +12,7 @@ import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parc
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { CLAUDE_SDK, codexBinaryIn, type HarnessPins, HarnessNotInstalled, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
+import { CLAUDE_SDK, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
@@ -495,32 +495,72 @@ export const thinkingFor = (facts: AdapterFacts, level: string): SessionSpec["th
 /** codex's adapter, from `load` (the package; a test gives its own), on the Codex binary installed on first use into the
  *  data's harnesses directory, and from nowhere else (harness-install.ts): not installed there, or not its pinned build,
  *  it says the command that installs it by hand. A test's stand-in runs no Codex. */
+/** The Codex binary installed for the data `env` names, checked against its pins (off the event loop): the one codexOf
+ *  runs. Throws HarnessUnavailable, saying the command that installs it, when it is not installed there or not whole, or
+ *  is not its pinned build. */
+async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parcha/agentrun-harness-codex")) {
+  const entry = harnessOf(env, codexFacts.id)!.installs!;
+  const dir = installDirOf(dataOf(env), codexFacts.id);
+  const pins = await codexPins();
+  // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
+  // data's link, so what was checked is what runs.
+  const root = await installRoot(entry, dir, pins).catch((error: Error) => {
+    throw new HarnessUnavailable(error.message, "install");
+  });
+  const missing = entry.lacking(root, pins);
+  if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
+  const binary = codexBinaryIn(root, pins);
+  try {
+    // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
+    // check then answers from what this kept.
+    await codex.verifyCodexAsync(binary);
+  } catch (error) {
+    const line = installLine(dir, entry.lock);
+    const message = (error as Error).message.split(codex.CODEX_INSTALL).join(line);
+    throw new HarnessUnavailable(message.includes(line) ? message : `${message.replace(/\.$/, "")}. Install ${entry.package}@${pins.version} again with: ${line}`, fixOf(codexFacts, error));
+  }
+  return binary;
+}
+
+/** Where a runner keeps the seed of Codex's state databases for the data `data` (state-seed.ts): beside the installs. */
+export const codexStateSeedRoot = (data: string): string => join(harnessesOf(data), "codex-state-seed");
+
+/**
+ * The seed of Codex's state databases, made once by a runner at its start for the binary its runs load (codexOf), in
+ * codexStateSeedRoot: the binary run once in an empty home of its own, with nothing of this process's environment but
+ * PATH, before any run (the adapter's makeStateSeed). Each Codex session then starts on a copy of it. Said in one line:
+ * made, found, or why there is none (a Codex not installed here says nothing: no run of it starts). Throws nothing.
+ */
+export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<void> {
+  // The data its runs are given (DATA_ENV), so the binary and the seed's folder are the ones they look at.
+  const env: NodeJS.ProcessEnv = { ...given, [DATA_ENV]: data };
+  try {
+    if (env[CODEX_STANDIN_ENV] || !harnessOf(env, codexFacts.id)?.installs) return;
+    const codex = await load();
+    let binary: { path: string } | undefined;
+    try {
+      binary = await checkedCodex(env, codex);
+    } catch {
+      // Not installed here, or not its build: its runs say so at their claims.
+      return;
+    }
+    if (!binary) return;
+    const sha256 = codex.CODEX_BINARY_SHA256[codex.codexTarget()?.target ?? ""];
+    if (!sha256) return;
+    const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)) });
+    log("dir" in out ? `Codex ${codex.CODEX_VERSION}'s state seed ${out.made ? `made in ${out.ms} ms` : "is in place"}: each Codex run starts on a copy of it` : `no state seed for Codex ${codex.CODEX_VERSION} (${out.why}): each Codex run makes its own databases`);
+  } catch (error) {
+    log(`no state seed for Codex (${String((error as Error)?.message ?? error).slice(0, 200)}): each Codex run makes its own databases`);
+  }
+}
+
 export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<AgentAdapter> {
   const codex = await load();
   const standIn = env[CODEX_STANDIN_ENV] ? (JSON.parse(env[CODEX_STANDIN_ENV]) as { command: string; args?: string[]; env?: Record<string, string> }) : undefined;
-  let binary: { path: string; packageVersion: string } | undefined;
-  if (!standIn) {
-    const entry = harnessOf(env, codexFacts.id)!.installs!;
-    const dir = installDirOf(dataOf(env), codexFacts.id);
-    const pins = await codexPins();
-    // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
-    // data's link, so what was checked is what runs.
-    const root = await installRoot(entry, dir, pins).catch((error: Error) => {
-      throw new HarnessUnavailable(error.message, "install");
-    });
-    const missing = entry.lacking(root, pins);
-    if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
-    binary = codexBinaryIn(root, pins);
-    try {
-      // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
-      // check then answers from what this kept.
-      await codex.verifyCodexAsync(binary);
-    } catch (error) {
-      const line = installLine(dir, entry.lock);
-      const message = (error as Error).message.split(codex.CODEX_INSTALL).join(line);
-      throw new HarnessUnavailable(message.includes(line) ? message : `${message.replace(/\.$/, "")}. Install ${entry.package}@${pins.version} again with: ${line}`, fixOf(codexFacts, error));
-    }
-  }
+  const binary = standIn ? undefined : await checkedCodex(env, codex);
+  // The runner's seed of Codex's state databases, used only when it is the data's owner's alone (the runner's uid: a
+  // run's process, a slot's user, reads it and can't write it).
+  const stateSeed = binary ? { root: codexStateSeedRoot(dataOf(env)), owner: statSync(dataOf(env)).uid } : undefined;
   // The id as the provider's endpoint names it (providerFor): a gateway's own name for the model as model.ts chose it,
   // whole (AGENT_MODEL_GATEWAY_IDS says whether it is provider-qualified), OpenAI's model id, which chooseModel has
   // already taken out of "openai/<id>", or OpenRouter's whole slug.
@@ -530,7 +570,7 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   // A model the route translates onto the wire (an Ollama model): both of its proxies forward with the route's own fetch,
   // Codex's live web search, which the translation cannot run, is not offered, and its window and output ceiling are the route's (routedLimits).
   // One on this machine says nothing while it loads or reads a long prompt, so Codex waits it out (claudeOf's streamIdleMs).
-  return codex.codexAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn } : binary ? { binary } : {}) });
+  return codex.codexAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn } : binary ? { binary } : {}), ...(stateSeed ? { stateSeed } : {}) });
 }
 
 /** Why an API-only server runs no OpenCode: each session's OpenCode installs its plugin package from npm when it starts,

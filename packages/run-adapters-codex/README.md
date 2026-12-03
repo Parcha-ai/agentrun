@@ -57,6 +57,16 @@ const runNode = createHarnessRunner(
   directory of the session's. Codex keeps nothing there, and takes no instructions from an `AGENTS.md` in it
   (`test/developer-messages.test.mjs`). Codex's environment is an allowlist (`PATH`, `LANG`, `TZ`, its own homes and the proxy key); nothing else of the host's
   reaches it, and its process group ends with the session.
+- **A state seed, copied in.** Codex creates and migrates five SQLite databases in an empty `CODEX_HOME` before it answers
+  `initialize`. `makeStateSeed({ command, version, sha256, root })` makes them once: the pinned binary answers
+  `initialize` in an empty home, with an environment that holds no key, no auth and no proxy setting. Each database
+  passes `PRAGMA integrity_check` and is compacted with `VACUUM INTO`, so no `-wal` or `-shm` file is kept. The files
+  and a stamp (Codex's version, the binary's sha256, each file's sha256) are left read-only under `<root>/<version>`.
+  `codexAdapter({ stateSeed: { root, owner } })` gives each session a copy: new files of its own, mode 0600, written
+  into its `CODEX_HOME`, never linked. The session uses the seed only if `readStateSeed` finds the folder and files
+  owned by `owner`, nothing writable by group or others, no link, exactly the five files and the stamp, the stamp
+  naming this binary, and every file's hash matching. Anything else gives a session today's start, where Codex makes
+  its own databases, with one log line. The server's runner makes the seed at its start.
 - **The host's skills, and no others.** `codexAdapter({ skills: [{ name, files }] })`: Codex lists each skill to the model
   by its name and description, and the model reads its `SKILL.md` and the files it names with `read_skill_file` (it has
   no shell). The skills are written into the session's `CODEX_HOME` at the start of every drive, where Codex lists a

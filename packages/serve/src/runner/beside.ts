@@ -130,6 +130,8 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts).
   const { sweepEndedScratch } = await import("./scratch-sweep.js");
   await sweepEndedScratch(store, dataDir, { log: runnerLog });
+  // Before it claims: the seed of Codex's state databases, made once for the binary its Codex runs load (adapters.ts).
+  await (await import("../adapters.js")).makeCodexStateSeed(dataDir, runs, runnerLog);
   // Its run start and end lines go where the server's lines do (print.ts runLine), the one stdout; `onLine` is where a
   // launcher in this process (a test) reads them instead. A claim it lost and an error (a renew or a stop that failed)
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on
