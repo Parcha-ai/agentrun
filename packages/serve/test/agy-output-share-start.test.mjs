@@ -1,14 +1,15 @@
 // agy sends each of a turn's requests with room for at least 32,768 output tokens (its policy's outputShare), so a run
 // whose model budget cannot pay for one such request would be refused at its first step. It is refused at its start
-// instead, in plain words naming what it needs (cap-short.ts shareShortOf): its model budget is its cap less its time
-// budget (limits.time_usd), which no model request spends. A harness with no output share is never refused so.
+// instead, in plain words naming what it needs (cap-short.ts shareShortOf). Its model budget is its cap, and under limits
+// no more than its model key holds (other_usd and the allowances of providers that charge no time); its first request
+// is priced with the agent's prompt and the run's input (by their bytes on Gemini, the cap's own bound for it).
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { scratch } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
-const [{ shareShortOf }, { startRun }, { DATA_ENV }] = await Promise.all([import("../dist/cap-short.js"), import("../dist/runs-over-store.js"), import("../dist/files.js")]);
+const [{ shareShortOf }, { startRun }, { DATA_ENV }, { modelKeyUsdOf }] = await Promise.all([import("../dist/cap-short.js"), import("../dist/runs-over-store.js"), import("../dist/files.js"), import("../dist/run-limits.js")]);
 
 const GATEWAY = "https://gateway.invalid";
 const AGY = { model: "gemini-4-neon", instructions: "Answer." };
@@ -30,7 +31,11 @@ const startDeps = (env, asked) => ({
   explainRun: async (issues) => issues,
   told: (error) => error,
   runnable: async () => {},
-  shareShort: async (revision, modelUsd) => (asked.push(modelUsd), shareShortOf(env, revision.body.harness, revision.body, modelUsd)),
+  shareShort: async (revision, capUsd, limits, input) => {
+    const modelUsd = limits ? Math.min(capUsd, modelKeyUsdOf(limits, new Set())) : capUsd;
+    asked.push(modelUsd);
+    return shareShortOf(env, revision.body.harness, revision.body, modelUsd, JSON.stringify(input));
+  },
   readyFiles: async () => [],
   fallbackPlace: () => ({ mode: "runner" }),
   workflowTitle: (name) => `Workflow of ${name}`,
@@ -81,4 +86,16 @@ test("a run of agy whose cap pays for one request starts", async (t) => {
   assert.ok(run.id, JSON.stringify(run));
   assert.deepEqual(asked, [1]);
   assert.equal((await store.runs.list({})).length, 1);
+});
+
+test("the run's input counts toward its first request: a long one tips a run the floor alone would let start", async (t) => {
+  const env = await envOf(t);
+  // 32,768 output tokens on Neon cost $0.54; with a 20,000-byte input the first request needs some $0.61.
+  assert.equal(await shareShortOf(env, "agy", AGY, 0.6, "hi"), undefined);
+  assert.match((await shareShortOf(env, "agy", AGY, 0.6, "x".repeat(20_000))) ?? "", /costs up to \$0\.6\d there/);
+});
+
+test("under limits, the time budget is no model budget, but a model allowance is", async () => {
+  // A key of other_usd $0.50 and a $1 Google allowance: $1.50 for model requests.
+  assert.equal(modelKeyUsdOf({ timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "google", usd: 1 }, { provider: "daytona", usd: 3 }] }, new Set(["daytona"])), 1.5);
 });

@@ -7,7 +7,7 @@ import type { BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
 import { inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
-import { raiseFigure, roomLeftUsd, SPEND_CAP_REACHED, unmeasured } from "./words.js";
+import { money, raiseFigure, roomLeftUsd, SPEND_CAP_REACHED, unmeasured } from "./words.js";
 import type { OutputShare } from "../../types.js";
 import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 
@@ -34,10 +34,11 @@ export interface BeforeRequestOptions {
   /** The run's allowances now (a raise's, else its launch's), read before every request: what only one provider's charges
    *  draw, each first, then the pool (the cap less all of them). None or empty: the cap alone, as ever (roomOf). */
   allowances?(): readonly Allowance[] | undefined;
-  /** The part of the cap no model request may spend: the run's budget for computer and browser time (its limits'
-   *  `time_usd`), which its model key does not hold. A request's output share (OutputShare) is sized without it, so it
-   *  never asks for more than the key can hold. Undefined: none. */
-  timeBudgetUsd?(): number | undefined;
+  /** What the run's model key holds in all, where its gateway enforces a budget of its own below the cap (a run whose
+   *  limits keep part of its cap for computer and browser time, which no model request spends). The key's spend is the
+   *  run's model requests' (the runner's), and a request of a harness with an output share (OutputShare) is sized to it
+   *  and judged against it beside the cap, so the gateway never holds more than the key has. Undefined: the cap alone. */
+  modelKeyUsd?(): number | undefined;
   /** Whether the host pays `provider`'s charges itself, apart from the run's cap (a platform's own decision or web
    *  provider): a step it charges is never refused, and what it spent or holds counts against neither the cap nor an
    *  allowance. It is booked as ever, under its provider. Undefined: none. */
@@ -151,16 +152,21 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // A request of a harness that sends a turn's requests together (request.outputShare) asks for its share of what the
     // run has left, as the rule then judges it: what a gateway holds for each, the output it asks priced in full, fits
     // beside the others.
-    // What it sizes from is what the run has not spent (its requests in flight are its share's other parts), less what only
-    // computer and browser time may spend (timeBudgetUsd), which no model key holds.
-    const timeUsd = options.timeBudgetUsd?.();
-    const unspent = (room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0)) - (isFigure(timeUsd) ? timeUsd : 0);
+    // What it sizes from is what the run has not spent (its requests in flight are its share's other parts), and no more
+    // than its model key has left (modelKeyUsd: the key's spend is the runner's, its model requests').
+    const keyUsd = request.outputShare ? options.modelKeyUsd?.() : undefined;
+    const keySpent = isFigure(request.spentUsd) ? request.spentUsd - absorbedUsd : null;
+    const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: keySpent, heldUsd: inFlight } : undefined;
+    const unspent = Math.min(room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0), key ? key.capUsd - key.spentUsd : Infinity);
     const share = request.outputShare && spentUsd !== null ? sharedOutput(asked, request.outputShare, unspent) : undefined;
     const judge = (input: number | undefined) => {
       try {
         const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input };
         const keepUsd = options.keepBackUsd?.(request, sized);
-        const judged = capRule.judge(sized, { capUsd, spentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }), ...within });
+        const capped = capRule.judge(sized, { capUsd, spentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }), ...within });
+        // Under a model key's own budget, judged against it too (its spend, its requests in flight): the less output of
+        // the two, and one the key cannot hold at its least is refused for room, in the key's words, never at the gateway.
+        const judged = key ? keyJudged(sized, capped, key) : capped;
         // Sent with less output than it asks: a cut at that limit is the cap's, said with the cap and the least cap that
         // sends it whole (beside what the run had spent and held as it was admitted; on a run with allowances, beside all
         // of the cap but what its allowance and the pool left it).
@@ -184,6 +190,21 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     }
     return judge(request.inputTokensMax);
   };
+}
+
+/** `sized`, admitted by the cap as `capped`, judged against the run's model key (`key`: what it holds, what its model
+ *  requests spent and hold): the cap's verdict when the key holds it, else the key's lower output and its hold. Refused
+ *  for room, in words that name the key's budget, when the key cannot hold its least. */
+function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.judge>, key: { capUsd: number; spentUsd: number; heldUsd: number }): ReturnType<typeof capRule.judge> {
+  let keyed: ReturnType<typeof capRule.judge>;
+  try {
+    keyed = capRule.judge(capped.outputTokensMax === undefined ? sized : { ...sized, outputAsked: capped.outputTokensMax }, key);
+  } catch (error) {
+    if (!(error instanceof CapRefused)) throw error;
+    const left = Math.max(0, key.capUsd - key.spentUsd - key.heldUsd);
+    throw new CapRefused(`The run's budget for model requests (${money(key.capUsd)}) has ${money(left)} left, less than one more request on ${sized.model.id} needs. Raise the run's budget for model requests to continue.`, { forGood: false, spentUsd: key.spentUsd });
+  }
+  return keyed.outputTokensMax !== undefined && (capped.outputTokensMax === undefined || keyed.outputTokensMax < capped.outputTokensMax) ? { ...capped, outputTokensMax: keyed.outputTokensMax, heldUsd: keyed.heldUsd } : capped;
 }
 
 /** What `asked` asks under its harness's output share (OutputShare): `inFlight` of its turn's requests may be out at once,

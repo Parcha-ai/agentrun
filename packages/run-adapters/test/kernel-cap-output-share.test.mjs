@@ -2,8 +2,9 @@
 // of what the run has left, priced at its model's output rate: a gateway holds each request's output priced in full before
 // it sends it, so two requests that each ask for all the run has left are refused there mid-run. Each is sent with at most
 // the share's own ceiling (past a lower one the host lists for its model), at least its floor so a turn's answer fits, and
-// what the run cannot pay for at the floor is the cap's to refuse, as ever. The part of the cap only computer and browser
-// time may spend (timeBudgetUsd: the run's limits' time_usd) is no model key's, so a share is sized without it.
+// what the run cannot pay for at the floor is the cap's to refuse, as ever. Where the run's model key holds less than the
+// cap (modelKeyUsd: limits that keep part of the cap for computer and browser time), a request is sized to what the key
+// has left after the run's model requests and judged against it too, so the gateway never holds more than the key has.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { beforeRequestOf, pricingOf } from "../dist/kernel/cap/index.js";
@@ -56,14 +57,37 @@ test("a run that cannot pay for one request at the floor is refused by the cap",
   assert.ok("refuse" in verdict, JSON.stringify(verdict));
 });
 
-test("a run's time budget is no model key's: a share is sized from the cap without it", async () => {
-  // A $3 cap whose $1.50 is for computer time: its model key holds $1.50, so each of two requests asks what $0.75 buys,
-  // as on a $1.50 cap, never the 65,535 the whole $3 would buy.
-  const timed = await judge(3, {}, { timeBudgetUsd: () => 1.5 });
+test("under a model key that holds less than the cap, a share is sized on the key", async () => {
+  // A $3 cap whose model key holds $1.50 (the rest is for computer time): each of two requests asks what $0.75 buys, as
+  // on a $1.50 cap, never the 65,535 the whole $3 would buy.
+  const keyed = await judge(3, {}, { modelKeyUsd: () => 1.5 });
   const plain = await judge(1.5);
-  assert.equal(timed.outputTokensMax, plain.outputTokensMax);
-  assert.ok(timed.outputTokensMax < 65_535);
+  assert.equal(keyed.outputTokensMax, plain.outputTokensMax);
+  assert.ok(keyed.outputTokensMax < 65_535);
   assert.equal((await judge(3)).outputTokensMax, 65_535, "the whole $3 for model requests buys the ceiling");
+});
+
+test("a key with less left than the floor costs refuses the request for room, though the cap has room", async () => {
+  // $3 cap, its key $1.50, $1 already spent on model requests: the key has $0.50, the cap $2. 32,768 tokens cost $0.54
+  // at the gateway, so the request is refused here, never sent to be refused there.
+  const verdict = await judge(3, { spentUsd: 1 }, { modelKeyUsd: () => 1.5 });
+  assert.ok("refuse" in verdict, JSON.stringify(verdict));
+  assert.match(verdict.refuse, /budget for model requests \(\$1\.50\) has \$0\.50 left/);
+  assert.notEqual(verdict.forGood, true, "for room: a raise lets it go on");
+});
+
+test("what the run spent on its own tools and time is no key spend: it shrinks no share sized on the key", async () => {
+  // $3 cap, its key $1.50, $1 spent beside the model requests (a host's priced call, never on the key): the key still
+  // has all $1.50, so the share is what $0.75 buys, as with nothing spent.
+  const verdict = await judge(3, {}, { modelKeyUsd: () => 1.5, spentUsd: () => 1 });
+  assert.equal(verdict.outputTokensMax, (await judge(1.5)).outputTokensMax);
+});
+
+test("two requests in flight under a key are held together within it", async () => {
+  const first = await judge(3, {}, { modelKeyUsd: () => 1.5 });
+  const second = await judge(3, { inFlight: [{ model: NEON.id, holdUsd: first.holdUsd, inputTokensMax: INPUT, outputTokensMax: first.outputTokensMax }] }, { modelKeyUsd: () => 1.5 });
+  assert.ok("holdUsd" in second, JSON.stringify(second));
+  assert.ok(first.holdUsd + second.holdUsd <= 1.5 + 1e-9, `both within the key: ${first.holdUsd + second.holdUsd}`);
 });
 
 test("with spend, the share is of what is left", async () => {

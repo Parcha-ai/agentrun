@@ -5,7 +5,7 @@
 // adapter), the agent's prompt counted with o200k_base where its model's tokenizer is that (no count otherwise: 0, a
 // floor), and the least output its harness's policy reads of that request's reasoning settings at the agent's effort.
 
-import { o200kModel, o200kTokens, type ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import { o200kModel, o200kTokens, providerInputOverhead, type ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, centsMoney, requestFigures } from "@parcha/agentrun-kernel/kernel/cap";
 import { harnessOf } from "./harness-table.js";
 import { hostModel, thinkingLevel } from "./model.js";
@@ -70,15 +70,20 @@ export async function capShortOf(env: NodeJS.ProcessEnv, harness: string, revisi
  * The refusal a run started with `modelUsd` for its model requests reads when its harness shares a turn's output
  * (ProviderPolicy.outputShare: agy's) and that budget cannot pay for one first request at the share's least output: the
  * cap would refuse that request at its first step, so the run is refused at its start, in these words. Else undefined.
+ * The first request's input is what is known of it: its harness's own base (AdapterFacts.baseInputTokens, where it has
+ * one measured), the agent's prompt and the run's `input`, counted with o200k_base where its model's tokenizer is that
+ * and otherwise by their UTF-8 bytes (the cap's own bound for such a model, port.ts inputBound), and the tool prompt its
+ * provider adds. It is a floor of what the cap measures, so a run refused here is one the cap would refuse.
  * Never throws: a model or route that cannot be priced here says nothing (the run's other checks name it).
  */
-export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number): Promise<string | undefined> {
+export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = ""): Promise<string | undefined> {
   try {
     const first = await firstRequestOf(env, harness, revision);
     const share = first?.policy.outputShare;
     if (!first || !share || first.capModel.plan || first.capModel.price === null) return undefined;
     const { capModel } = first;
-    const prompt = o200kModel(capModel.id) ? await o200kTokens(revision.instructions) : 0;
+    const text = `${revision.instructions}\n${input}`;
+    const prompt = (o200kModel(capModel.id) ? await o200kTokens(text) : Buffer.byteLength(text, "utf8")) + providerInputOverhead(capModel.api, { tools: true, images: [], model: capModel.id });
     // Its model at the share's own ceiling (kernel/cap port.ts sharedOutput), so the least is never clamped below it.
     const model = capModel.outputCeiling !== null && capModel.outputCeiling < share.most ? { ...capModel, outputCeiling: share.most } : capModel;
     const needUsd = requestFigures({ kind: "model", id: "start", model, inputTokens: first.baseTokens + prompt, outputAsked: share.least, outputTokensLeast: share.least })?.leastUsd;

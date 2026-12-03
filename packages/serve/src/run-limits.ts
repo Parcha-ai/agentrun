@@ -180,15 +180,18 @@ export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly Rais
  *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf).
  *  With them, `servedBy`: on a run with allowances, a model request is booked to the provider of the deployment its
  *  gateway's answer named (model-charger.ts servedProviderOfHost), though it was held against its model's primary. */
-export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; timeBudgetUsd?: () => number } => {
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, timeProviders?: ReadonlySet<string>): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; modelKeyUsd?: () => number } => {
   const allowances = launch.limits?.allowances;
-  const timeUsd = launch.limits?.timeUsd;
-  return { servedBy: servedProviderOfHost, ...(allowances?.length ? { allowances: () => allowances } : {}), ...(timeUsd ? { timeBudgetUsd: () => timeUsd } : {}) };
+  const keyUsd = timeProviders && launch.limits ? modelKeyUsdOf(launch.limits, timeProviders) : undefined;
+  return { servedBy: servedProviderOfHost, ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => keyUsd }) };
 };
 
-/** The time budget a raise row's body carries (its `limits`' time_usd), when it carries limits: what a raise entry keeps
- *  (RaiseData.timeUsd), so a model request's output share is sized without it from then on. */
-export const raisedTimeOf = (body: unknown): number | undefined => runLimitsOf((body as { limits?: unknown } | null)?.limits)?.timeUsd;
+/** What a run launched with `limits` may spend on model requests: everything but its time budget and the allowances of
+ *  the providers that charge for computer and browser time (`timeProviders`, prices.ts timeProviders). A model gateway
+ *  that keys a run with its own budget keys it with this (other_usd and the model allowances), so the run's cap sizes
+ *  and judges a request that shares its output (the kernel's modelKeyUsd) against it beside the cap. A raise moves the
+ *  cap, never the key, so the launch's figure holds for the run. */
+export const modelKeyUsdOf = (limits: RunLimits, timeProviders: ReadonlySet<string>): number => limits.allowances.reduce((sum, one) => (timeProviders.has(one.provider) ? sum : sum + one.usd), limits.otherUsd);
 
 /** The allowances a raise row's body carries (its `limits`, limitsBody), when it names any: what a raise entry keeps
  *  (RaiseData.allowances), so the run's cap draws them at their new figures. */
