@@ -17,7 +17,7 @@ import { mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
-import { readOwnNetwork, TOOL_USER } from "../isolation.js";
+import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL } from "../labels.js";
@@ -77,7 +77,7 @@ import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootO
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
-import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
+import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, INSTALL_LINE, INSTALL_REFUSED, installerOf, START_REFUSED } from "./scripts.js";
 import { BakeFailed, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS } from "./bake.js";
 
 /** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
@@ -1105,7 +1105,9 @@ export class HostedProvider implements ComputerProvider {
 			if (!running.ok) throw new BakeFailed(running.error);
 			// Atomic on every host: the daemon is moved into place only once it reads sha256, so an image never holds another.
 			const commands = hostedCommands({ staging: `${STAGING}${randomBytes(8).toString("hex")}`, atomic: true, sha256, rootOnly: this.host.facts.rootOnly ?? [] });
-			const installed = await this.#install(ref, commands, daemon, sha256);
+			const uploaded = await this.#upload(ref, commands, daemon);
+			if (!uploaded.ok) throw new BakeFailed(uploaded.error);
+			const installed = await this.#install(ref, commands, sha256);
 			if (!installed.ok) throw new BakeFailed(installed.error);
 			const left = ends - Date.now() - SEED_MARGIN_MS;
 			if (left <= 0) throw new BakeFailed({ code: "timeout", message: `the seed ${name} had no time left for its snapshot` });
@@ -1261,7 +1263,11 @@ export class HostedProvider implements ComputerProvider {
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
 		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
 		if (baked !== undefined) return this.#fromBaked(spec, ref, commands, sha256, baked, want, signal, mark);
-		const installed = await this.#install(ref, commands, daemon, sha256, signal, mark);
+		const uploaded = await this.#upload(ref, commands, daemon, signal, mark);
+		if (!uploaded.ok) return uploaded;
+		// A child with no Archil folder to mount between them installs the daemon and starts init in one command (boot).
+		if (this.host.facts.daemon === "child" && spec.mount?.kind !== "archil") return this.#start(spec, ref, commands, want, signal, mark, sha256);
+		const installed = await this.#install(ref, commands, sha256, signal, mark);
 		if (!installed.ok) return installed;
 		const installer = installed.value;
 		// The run's folder, after the daemon is in place (serve runs it) and before init starts: no tool program runs before
@@ -1290,14 +1296,13 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * The daemon put in a machine made from the spec's image, as root: the host's root-only paths made root's alone, the
-	 * upload, then the install, read back to sha256. Its value is who installed it (installerOf), for the create's notes.
+	 * The daemon's bytes put in a machine made from the spec's image, as root: the host's root-only paths made root's
+	 * alone first (before anything of this create's is in the machine: what root runs is root's alone; the Archil helper's
+	 * sha256, read at the mount's preflight, is read after this), then the upload to install's staging path.
 	 */
-	async #install(ref: ComputerRef, commands: HostedCommands, daemon: Buffer, sha256: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string | undefined>> {
+	async #upload(ref: ComputerRef, commands: HostedCommands, daemon: Buffer, signal?: AbortSignal, mark?: CreateMark): Promise<Result<void>> {
 		const { uploadMs, execMs } = this.#timeouts;
 		let at = performance.now();
-		// Before anything of this create's is in the machine: what root runs is root's alone (the Archil helper's sha256,
-		// read at the mount's preflight, is read after this).
 		if ((this.host.facts.rootOnly ?? []).length > 0) {
 			const closed = await runToExit(this.host, ref.id, commands.rootOnly, { ms: execMs, ...(signal ? { signal } : {}), what: `making system paths root's alone in ${ref.name}` });
 			marked(mark, "root_only", at);
@@ -1313,16 +1318,16 @@ export class HostedProvider implements ComputerProvider {
 			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
 		marked(mark, "upload", at);
 		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
-		at = performance.now();
-		const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
+		return ok(undefined);
+	}
+
+	/** The uploaded daemon's install, read back to sha256: its value is who installed it (#installed), for the notes. */
+	async #install(ref: ComputerRef, commands: HostedCommands, sha256: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string | undefined>> {
+		const at = performance.now();
+		const install = await runToExit(this.host, ref.id, commands.install, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
 		marked(mark, "install", at);
 		if (!install.ok) return install;
-		const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
-		if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
-		const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.stdout)?.[1];
-		if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
-		// Who installed it: root, or the image's user through passwordless sudo.
-		return ok(installerOf(install.value.stdout));
+		return this.#installed(install.value, sha256, install.value.exitCode !== 0, `${install.value.stdout} ${install.value.stderr}`.trim());
 	}
 
 	/**
@@ -1351,29 +1356,77 @@ export class HostedProvider implements ComputerProvider {
 			const why = read === undefined ? `reads back no sha256 (exit ${ran.value.exitCode}: ${printed.slice(0, 300)})` : `reads sha256 ${read}, not ${sha256}`;
 			return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);
 		}
-		if (ran.value.exitCode !== 0) return this.#fail("refused", `${pid1 ? "readying" : "starting"} the daemon from the baked image ${baked.image} failed (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}`);
-		const found = pid1 ? [] : closedSocketsOf(ran.value.stdout);
-		const started = await this.#start(spec, ref, commands, want, signal, mark, true);
-		return started.ok && found.length > 0 ? ok([`session buses in /tmp closed to the computer's user: ${found.join(", ")}`, ...started.value]) : started;
+		if (pid1) {
+			if (ran.value.exitCode !== 0) return this.#fail("refused", `readying the daemon from the baked image ${baked.image} failed (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}`);
+			return this.#start(spec, ref, commands, want, signal, mark);
+		}
+		// ready's words past verify's are start's: the session buses it closed, or why init was not started.
+		const said = this.#startSaid(ran.value);
+		if (!said.ok) return said;
+		const started = await this.#start(spec, ref, commands, want, signal, mark, undefined, true);
+		return started.ok ? ok([...said.value, ...started.value]) : started;
 	}
 
 	/**
-	 * The rest of #prepare from the daemon's install on: init started, its first connection checked, the listing waited
-	 * for. started: init was started already (a child's ready, #fromBaked).
+	 * What start printed (a child's start, boot or ready), read: the session buses it closed, for the create's notes; or a
+	 * refusal in its words: a bus that would not close (START_REFUSED), or another failure. Install's lines (who
+	 * installed it, what it reads) are not its words.
 	 */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, started = false): Promise<Result<string[]>> {
-		const closed: string[] = [];
+	#startSaid({ exitCode, stdout, stderr }: { exitCode: number; stdout: string; stderr: string }): Result<string[]> {
+		const lines = stdout.split("\n").filter((line) => !INSTALL_LINE.test(line));
+		if (exitCode !== 0 && lines.includes(START_REFUSED)) {
+			const said = `${lines.filter((line) => line !== START_REFUSED).join("\n")} ${stderr}`.trim();
+			return this.#fail("refused", `closing the session buses in /tmp to the computer's user failed (exit ${exitCode}): ${said.slice(0, 300)}`);
+		}
+		if (exitCode !== 0) {
+			const said = `${lines.filter((line) => !line.startsWith("closed ")).join("\n")} ${stderr}`.trim();
+			return this.#fail("refused", `starting the daemon failed (exit ${exitCode}): ${said.slice(0, 500)}`);
+		}
+		const found = closedSocketsOf(stdout);
+		return ok(found.length > 0 ? [`session buses in /tmp closed to the computer's user: ${found.join(", ")}`] : []);
+	}
+
+	/**
+	 * What an install printed, read: who installed the daemon (installerOf), for the create's notes; or a refusal, in the
+	 * checksum's words when the binary it wrote reads back another sha256 than the upload's, else in its own when it
+	 * failed (said, its output).
+	 */
+	#installed({ exitCode, stdout }: { exitCode: number; stdout: string }, sha256: string, failed: boolean, said: string): Result<string | undefined> {
+		const read = /^sha256 ([0-9a-f]{64})$/m.exec(stdout)?.[1];
+		// An atomic install that reads another sha256 says it and fails before the move (exit 7): nothing is in place.
+		if (read !== undefined && read !== sha256 && exitCode !== 0) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the binary written reads back ${read}, so it was not moved into place`);
+		if (failed) return this.#fail("refused", `installing the daemon failed (exit ${exitCode}): ${said.slice(0, 500)}`);
+		if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
+		return ok(installerOf(stdout));
+	}
+
+	/**
+	 * The rest of #prepare from the daemon's upload on (sha256 given: boot installs it) or its install on: init started,
+	 * its first connection checked, the listing waited for. ready: init was started already (a child's ready, #fromBaked).
+	 */
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, sha256?: string, ready = false): Promise<Result<string[]>> {
+		/** What the start said, for the create's notes: who installed the daemon (boot), the session buses closed. */
+		const started: string[] = [];
 		let at = performance.now();
-		if (this.host.facts.daemon === "child" && !this.#dialing && !started) {
-			// The session buses in /tmp, closed to the computer's user before any program of its runs.
-			const shut = await runToExit(this.host, ref.id, commands.sockets, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `closing the session buses in /tmp in ${ref.name}` });
-			if (!shut.ok) return shut;
-			if (shut.value.exitCode !== 0) return this.#fail("refused", `closing the session buses in /tmp to the computer's user failed (exit ${shut.value.exitCode}): ${`${shut.value.stdout} ${shut.value.stderr}`.trim().slice(0, 300)}`);
-			const found = closedSocketsOf(shut.value.stdout);
-			if (found.length > 0) closed.push(`session buses in /tmp closed to the computer's user: ${found.join(", ")}`);
-			const init = await runToExit(this.host, ref.id, commands.start, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `starting the daemon in ${ref.name}` });
+		if (this.host.facts.daemon === "child" && !this.#dialing && !ready) {
+			// One command: the session buses in /tmp closed to the computer's user, then init started, so no program of its
+			// runs before they are closed; a bus that will not close starts nothing (START_REFUSED). With sha256, the daemon's
+			// install first, in the same command (boot); an install that fails starts nothing (INSTALL_REFUSED).
+			const folded = sha256 !== undefined;
+			const what = folded ? `installing the daemon, closing the session buses in /tmp and starting it in ${ref.name}` : `closing the session buses in /tmp and starting the daemon in ${ref.name}`;
+			const init = await runToExit(this.host, ref.id, folded ? commands.boot : commands.start, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what });
 			if (!init.ok) return init;
-			if (init.value.exitCode !== 0) return this.#fail("refused", `starting the daemon failed (exit ${init.value.exitCode}): ${`${init.value.stdout} ${init.value.stderr}`.trim().slice(0, 500)}`);
+			const { exitCode, stdout, stderr } = init.value;
+			if (folded) {
+				const all = stdout.split("\n");
+				const installed = this.#installed(init.value, sha256, exitCode !== 0 && all.includes(INSTALL_REFUSED), `${all.filter((line) => line !== INSTALL_REFUSED).join("\n")} ${stderr}`.trim());
+				if (!installed.ok) return installed;
+				// Who installed it, first in the create's notes.
+				if (installed.value !== undefined) started.push(installed.value);
+			}
+			const said = this.#startSaid(init.value);
+			if (!said.ok) return said;
+			started.push(...said.value);
 			marked(mark, "init", at);
 			at = performance.now();
 		}
@@ -1413,7 +1466,7 @@ export class HostedProvider implements ComputerProvider {
 		at = performance.now();
 		const listed = await this.#waitListed(ref, signal, nameAsk(this.host, spec));
 		marked(mark, "listed", at);
-		return listed.ok ? ok([...closed, ...dialNotes, ...notes, ...listed.value]) : listed;
+		return listed.ok ? ok([...started, ...dialNotes, ...notes, ...listed.value]) : listed;
 	}
 
 	/** What init wrote to its log (child) or the vendor's words of the machine (pid1): the end of it, or nothing. */
@@ -1430,10 +1483,10 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * Inside the computer: for a desktop just made, the X server started through the daemon and hello declaring the
-	 * display; then the daemon's own report (hello, credentials, home, binary) and, for network none, the probe: on a
-	 * computer just started (starting), network none's gate, read from inside with no outside address tried (its tripwire
-	 * tries them, #start); on one attached, the outside addresses, refused on an answer, a silent accept recorded in the
-	 * notes it returns; and, for an Archil computer or a synced
+	 * display; then the daemon's own report (hello, credentials, home, binary) and the probe: on a computer just started
+	 * (starting), the network gate whatever its network, read from inside with no outside address tried, then under open
+	 * or a list the outside addresses and the relay (under none its tripwire tries them, #start); on one attached, the
+	 * outside addresses, refused on an answer, a silent accept recorded in the notes it returns; and, for an Archil computer or a synced
 	 * folder, the mount read back from inside, held to the one expected. want.user is the uid:gid the daemon runs as (undefined: read back,
 	 * never root), want.runtime the kernel the probe must report. Its value says what was read back of the mount (mount)
 	 * and, through the probe, the user the computer's programs run as (user).
@@ -1455,24 +1508,32 @@ export class HostedProvider implements ComputerProvider {
 			if (!hello.ok) return hello.error.code === "aborted" && !signal?.aborted ? this.#fail("timeout", `the daemon in ${name} did not answer hello within ${seconds(this.#timeouts.helloMs)}`) : hello;
 			current = { ...connection, hello: hello.value };
 		}
-		// A computer with network none just started: the daemon's own probe is network none's gate too (no route out, no
-		// resolver it can reach), and the outside addresses are left to its tripwire (#start), after create's read-back.
-		const gate = starting && network === "none";
+		// A computer just started, whatever its network: the daemon's own probe is the network gate too (no route out, no
+		// resolver it can reach), and a gate that fails refuses it before any outside address is tried. Under none the
+		// outside addresses are left to its tripwire (#start), after create's read-back; under open or a list they and the
+		// relay are tried here, after the gate (#networkDrift).
+		const asked = typeof network === "string" || !("other" in network) ? network : undefined;
+		const gate = starting ? asked : undefined;
 		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal, gate);
 		if (!found.ok) return found;
 		const drift = [...found.value];
 		const notes: string[] = [];
 		let user: string | undefined;
-		if (gate) {
-			if (found.probe === undefined) return this.#fail("refused", `network none's gate in ${name} read no probe report`);
+		if (gate !== undefined) {
+			if (found.probe === undefined) return this.#fail("refused", `network ${declaredNetwork(gate)}'s gate in ${name} read no probe report`);
 			user = `${found.probe.uid}:${found.probe.gid}`;
 			drift.push(...runtimeDrift(want, found.probe.kernel));
-		} else if (typeof network === "string" || !("other" in network)) {
-			const read = await this.#networkDrift(current, name, network, signal);
+			if (drift.length > 0) return this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
+		}
+		if (asked !== undefined && gate !== "none") {
+			const read = await this.#networkDrift(current, name, asked, signal);
 			if (!read.ok) return read;
-			user = `${read.value.probe.uid}:${read.value.probe.gid}`;
-			drift.push(...read.value.drift, ...runtimeDrift(want, read.value.probe.kernel));
-			notes.push(...probeNotes(read.value.probe, network));
+			drift.push(...read.value.drift);
+			notes.push(...probeNotes(read.value.probe, asked));
+			if (gate === undefined) {
+				user = `${read.value.probe.uid}:${read.value.probe.gid}`;
+				drift.push(...runtimeDrift(want, read.value.probe.kernel));
+			}
 		}
 		// Which way init fenced its programs, as hello read it back: said once a way other than the plain one was taken.
 		if (starting && current.hello.fence === "userns-netns") {

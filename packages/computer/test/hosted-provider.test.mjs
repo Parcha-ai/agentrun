@@ -180,12 +180,15 @@ test("create names the computer from its request id, makes the machine with the 
 	assert.equal(request.labels["agentrun.computer.image"], "img");
 	assert.ok(Date.parse(request.labels[DEADLINE]) > Date.now());
 	assert.deepEqual(m.daemon.bytes, DAEMON_BYTES);
-	assert.equal(m.daemon.atomic, false, "a child daemon is installed in place");
+	assert.equal(m.daemon.atomic, true, "a child daemon is moved into place only once it reads the upload's sha256");
+	assert.equal(m.daemon.sha256, createHash("sha256").update(DAEMON_BYTES).digest("hex"));
+	assert.equal(m.daemon.marker, undefined, "no marker: a child has no entrypoint waiting on one");
 	assert.equal(m.init.user, "2510:2510");
 	assert.equal(m.init.display, ":0");
 	assert.equal(m.init.max, request.labels[MAX]);
 	const runs = runsOf(fake, m.id);
-	assert.deepEqual(runs.slice(0, 4), ["run install", "run sockets", "run start", "run stdio"], "the daemon installed, /tmp's session buses closed, init started detached, then the bridge");
+	assert.deepEqual(runs.slice(0, 2), ["run boot", "run stdio"], "after the upload, one command that installs the daemon, closes /tmp's session buses and starts init detached; then the bridge");
+	assert.ok(!runs.includes("run install") && !runs.includes("run start"), "no install or start of its own");
 	assert.ok(runs.includes("daemon process.start"), "the X server started through the daemon");
 	assert.ok(runs.includes("daemon exec.run"), "the probe ran");
 	assert.deepEqual(fake.uploads.map(({ through }) => through), ["upload"], "the daemon went in through the host's file API");
@@ -198,20 +201,69 @@ test("every child host's session buses in /tmp (D-Bus, /tmp/dbus-*) are closed t
 	const ref = made(await create(provider));
 	assert.deepEqual(ref.notes, [INSTALLER_NOTE, "session buses in /tmp closed to the computer's user: /tmp/dbus-AAAAAAAAAA, /tmp/dbus-Y8OW6E3FDx"]);
 	const runs = runsOf(fake, only(fake).id);
-	assert.deepEqual(runs.slice(0, 4), ["run install", "run sockets", "run start", "run stdio"], "closed after the install, before init starts");
+	assert.deepEqual(runs.slice(0, 2), ["run boot", "run stdio"], "closed after the install, in the one command that installs the daemon and starts init: no command of their own");
+	assert.ok(!runs.includes("run sockets"), "no sockets command of its own");
 	assert.deepEqual(hostedCommands().sockets?.slice(4), ["/tmp/dbus-*"], "each pattern one argument");
+	assert.deepEqual(hostedCommands().start.slice(4, 7), ["1", "/tmp/dbus-*", hostedCommands().log[4]], "start: the patterns' count, each pattern one argument, then init's log");
+	assert.deepEqual(hostedCommands().boot?.slice(13, 16), ["1", "/tmp/dbus-*", hostedCommands().log[4]], "boot: install's nine arguments, then start's");
 	const none = setup();
 	assert.deepEqual(made(await create(none.provider)).notes, [INSTALLER_NOTE], "none found: nothing said");
-	assert.ok(runsOf(none.fake, only(none.fake).id).includes("run sockets"), "run all the same");
 	const failing = setup({}, { sockets, socketsFail: "/tmp/dbus-Y8OW6E3FDx" });
 	const refused = await create(failing.provider);
 	assert.equal(refused.error?.code, "refused");
-	assert.match(refused.error.message, /closing the session buses in \/tmp to the computer's user failed \(exit 1\): closed \/tmp\/dbus-AAAAAAAAAA\nfailed \/tmp\/dbus-Y8OW6E3FDx/);
-	assert.ok(!failing.fake.events.some(({ what }) => what === "run start"), "init never started");
+	assert.match(refused.error.message, /closing the session buses in \/tmp to the computer's user failed \(exit 1\): closed \/tmp\/dbus-AAAAAAAAAA\nfailed \/tmp\/dbus-Y8OW6E3FDx$/);
+	assert.doesNotMatch(refused.error.message, /init was not started|starting the daemon|installer|sha256/, "the buses' words alone");
+	assert.equal(only(failing.fake).init, undefined, "init never started");
 	await nothingLeft(failing.fake, "a computer whose session buses would not close");
 	const pid1 = setup({}, { facts: USER_FACTS, sockets });
 	made(await create(pid1.provider));
-	assert.ok(!runsOf(pid1.fake, only(pid1.fake).id).includes("run sockets"), "a pid1 host's init is its main process: no sockets script");
+	const pid1Runs = runsOf(pid1.fake, only(pid1.fake).id);
+	assert.ok(!pid1Runs.includes("run sockets") && !pid1Runs.includes("run start") && !pid1Runs.includes("run boot"), "a pid1 host's init is its main process: no sockets script, no start");
+});
+
+test("a child's one command after the upload fails in each step's own words: the checksum, the install, the session buses, init's start; a command that never ends, a machine gone under it; init never starts and nothing is left", async () => {
+	const BOOT = /installing the daemon, closing the session buses in \/tmp and starting it in computer-[0-9a-f]{12}/;
+	const words = async (fakeOptions, what) => {
+		const { provider, fake } = setup({}, fakeOptions);
+		const failed = await create(provider);
+		assert.equal(failed.error?.code, "refused", `${what}: ${failed.error?.message}`);
+		assert.deepEqual(runsOf(fake, only(fake).id).filter((run) => run.startsWith("run ")), ["run boot"], `${what}: one command, and nothing after it`);
+		assert.equal(only(fake).init, undefined, `${what}: init never started`);
+		assert.doesNotMatch(failed.error.message, /the daemon was not installed, so init was not started|init was not started: a session bus/, `${what}: the command's marker line is not in the words`);
+		await nothingLeft(fake, what);
+		return failed.error.message;
+	};
+
+	const sum = createHash("sha256").update(DAEMON_BYTES).digest("hex");
+	const checksum = await words({ sha: "lie" }, "a daemon that reads another sha256");
+	assert.match(checksum, new RegExp(`it did not match its spec: daemon: uploaded sha256 ${sum}, the binary written reads back ${"0".repeat(64)}, so it was not moved into place`));
+	assert.doesNotMatch(checksum, /installing the daemon failed|session buses|starting the daemon/, "the checksum's words alone");
+
+	const install = await words({ install: 5 }, "an install that fails");
+	assert.match(install, /installing the daemon failed \(exit 5\): installing the daemon at \/\S+ failed$/);
+	assert.doesNotMatch(install, /uploaded sha256|session buses|starting the daemon/, "the install's words alone");
+
+	const buses = await words({ sockets: ["/tmp/dbus-Y8OW6E3FDx"], socketsFail: "/tmp/dbus-Y8OW6E3FDx" }, "a bus that will not close");
+	assert.match(buses, /closing the session buses in \/tmp to the computer's user failed \(exit 1\): failed \/tmp\/dbus-Y8OW6E3FDx$/);
+	assert.doesNotMatch(buses, /installer|sha256|installing|starting the daemon/, "the buses' words alone");
+
+	const start = await words({ startFails: "sudo: a password is required\n" }, "a start that fails");
+	assert.match(start, /starting the daemon failed \(exit 1\): sudo: a password is required$/);
+	assert.doesNotMatch(start, /session buses|installer|sha256|installing/, "the start's words alone");
+
+	const hung = setup({ timeouts: { ...TIMEOUTS, execMs: 200 } }, { hang: "boot" });
+	const late = await create(hung.provider);
+	assert.equal(late.error?.code, "timeout", late.error?.message);
+	assert.match(late.error.message, new RegExp(`${BOOT.source} did not end within 0\\.2 s`));
+	await nothingLeft(hung.fake, "a command that never ended");
+
+	let lost;
+	const vanished = setup({}, { onStep: (name, m) => (name === "exec boot" && m ? ((m.deleted = true), (lost = m.id)) : undefined) });
+	const gone = await create(vanished.provider);
+	assert.ok(lost, "the machine went under the command");
+	assert.equal(gone.ok, false);
+	assert.match(gone.error.message, new RegExp(`${BOOT.source} failed: NotFound: machine ${lost} not found`));
+	await nothingLeft(vanished.fake, "a machine gone under the command");
 });
 
 test("the sockets script, run by sh: each socket a pattern names loses others' access (owner and group keep theirs), a link or a file is left alone, and it says each", () => {
@@ -248,7 +300,7 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	const paths = ["/usr/local", "/usr/bin/envd"];
 	const { provider, fake } = setup({}, { facts: { rootOnly: paths } });
 	const ref = made(await create(provider));
-	assert.deepEqual(runsOf(fake, only(fake).id).slice(0, 5), ["run root-only", "run install", "run sockets", "run start", "run stdio"], "first, before the install and init");
+	assert.deepEqual(runsOf(fake, only(fake).id).slice(0, 3), ["run root-only", "run boot", "run stdio"], "first, before the install and init");
 	assert.deepEqual(fake.uploads.map(({ rootOnly }) => rootOnly), [paths], "made root's alone before the daemon's upload");
 	assert.deepEqual(ref.notes, [INSTALLER_NOTE], "nothing said");
 	assert.deepEqual(hostedCommands({ rootOnly: paths }).rootOnly.slice(4), paths, "each path one argument");
@@ -264,7 +316,7 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	assert.equal(refused.error?.code, "refused");
 	assert.match(refused.error.message, /making system paths root's alone failed \(exit 5\): \/usr\/local\/x is not root's alone/);
 	assert.deepEqual(failing.fake.uploads, [], "no daemon went in");
-	assert.ok(!failing.fake.events.some(({ what }) => what === "run install" || what === "run start"), "nothing installed or started");
+	assert.ok(!failing.fake.events.some(({ what }) => what === "run install" || what === "run start" || what === "run boot"), "nothing installed or started");
 	await nothingLeft(failing.fake, "a computer whose system paths would not close");
 });
 
@@ -320,9 +372,140 @@ test("start, run by sh under umask 022: init's log is root's alone, 0600", () =>
 		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
 		const log = join(root, "init.log");
 		const [, , script, name] = hostedCommands().start;
-		const ran = spawnSync("sh", ["-c", 'umask 022; exec sh -c "$@"', "sh", script, name, log, "true"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+		const ran = spawnSync("sh", ["-c", 'umask 022; exec sh -c "$@"', "sh", script, name, "1", `${root}/absent-*`, log, "true"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
 		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
 		assert.equal(statSync(log).mode & 0o777, 0o600);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("start, run by sh: one command closes the session buses its patterns name, then starts init detached; a bus that will not close starts nothing, and says so", () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-start-buses-"));
+	try {
+		// Not root here: start reaches root through sudo -n, which this stand-in runs as it is.
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+		const bus = join(root, "dbus-Y8OW6E3FDx");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", bus]);
+		const other = join(root, "agentrun.sock");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", other]);
+		// init stands in as a program that writes its words to the log start gives it, then a file once it ran.
+		const started = join(root, "init-ran");
+		const init = join(root, "init");
+		writeFileSync(init, `#!/bin/sh\necho "init $*"\n: > ${quote(started)}\n`, { mode: 0o755 });
+		const log = join(root, "init.log");
+		const [, , script, name] = hostedCommands().start;
+		const run = (path) => {
+			for (const open of [bus, other]) chmodSync(open, 0o777);
+			rmSync(started, { force: true });
+			rmSync(log, { force: true });
+			return spawnSync("sh", ["-c", script, name, "2", `${root}/dbus-*`, `${root}/absent-*`, log, init, "--deadline", "t"], { env: { PATH: `${path}:${process.env.PATH}` }, encoding: "utf8" });
+		};
+		const ran = run(bin);
+		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+		assert.equal(ran.stdout, `closed ${bus}\n`, "the bus closed, said once; start writes nothing else of its own");
+		assert.equal(statSync(bus).mode & 0o777, 0o770, "others lose read, write and search");
+		assert.equal(statSync(other).mode & 0o777, 0o777, "a socket no pattern names is left alone");
+		for (let i = 0; i < 200 && !existsSync(started); i++) execFileSync("sleep", ["0.01"]);
+		assert.ok(existsSync(started), "init ran, detached");
+		assert.equal(readFileSync(log, "utf8"), "init --deadline t\n", "its words to the log");
+
+		// A chmod that fails: the bus is said failed, then why init was not started, and it never runs.
+		const failing = join(root, "failing");
+		mkdirSync(failing);
+		writeFileSync(join(failing, "chmod"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		const shut = run(`${failing}:${bin}`);
+		assert.equal(shut.status, 1, shut.stdout + shut.stderr);
+		assert.equal(shut.stdout, `failed ${bus}\ninit was not started: a session bus in /tmp was not closed\n`);
+		execFileSync("sleep", ["0.1"]);
+		assert.ok(!existsSync(started), "init never ran");
+		assert.ok(!existsSync(log), "no log: start never ran");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a child's boot, run by sh: one command installs the daemon (moved into place once it reads the upload's sha256), closes the session buses, then starts init; a checksum, an install or a bus that fails starts nothing, and each says so in its own words", () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-boot-"));
+	try {
+		// Stand-ins for what needs root here, as the pid1 install's test has them: id says root, ls says root's alone,
+		// install copies. chmod is the system's, but for a bus's o-rwx when the bus is to fail.
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		const stub = (name, body) => {
+			writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+			chmodSync(join(bin, name), 0o755);
+		};
+		const chmod = execFileSync("sh", ["-c", "command -v chmod"], { encoding: "utf8" }).trim();
+		stub("id", 'case "$1" in -u) echo 0 ;; -un) echo root ;; *) echo "uid=0(root)" ;; esac');
+		stub("ls", 'for x; do :; done; echo "drwxr-xr-x 2 0 0 4096 Jan 1 00:00 $x"');
+		stub("chown", "exit 0");
+		stub("install", '[ -e "$BOOT_INSTALL_FAILS" ] && exit 1; for x; do s=$t; t=$x; done; cp "$s" "$t"');
+		stub("chmod", `[ "$1" = o-rwx ] && [ -e "$BOOT_BUS_FAILS" ] && exit 1; exec ${quote(chmod)} "$@"`);
+		const bus = join(root, "dbus-Y8OW6E3FDx");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", bus]);
+		const started = join(root, "init-ran");
+		const init = join(root, "init");
+		writeFileSync(init, `#!/bin/sh\necho "init $*"\n: > ${quote(started)}\n`, { mode: 0o755 });
+		const daemon = join(root, "opt", "agentrun", "computerd");
+		const log = join(root, "init.log");
+		const right = createHash("sha256").update(DAEMON_BYTES).digest("hex");
+		const installFails = join(root, "install-fails");
+		const busFails = join(root, "bus-fails");
+		const run = (sha256, { install = true, chmodBus = true } = {}) => {
+			const staging = join(root, "staged");
+			writeFileSync(staging, DAEMON_BYTES);
+			chmodSync(bus, 0o777);
+			for (const path of [started, log, daemon, installFails, busFails]) rmSync(path, { force: true });
+			if (!install) writeFileSync(installFails, "");
+			if (!chmodBus) writeFileSync(busFails, "");
+			const words = [...hostedCommands({ staging, sha256, sockets: [`${root}/dbus-*`] }).boot];
+			// The daemon's path, its home and socket directory, here; then start's: one pattern, the log, init.
+			words[5] = daemon;
+			words[6] = join(root, "work");
+			words[7] = join(root, "run");
+			assert.deepEqual(words.slice(8, 13), ["1", sha256, "", "", ""], "atomic, the sha256 to read, no marker, no synced folder");
+			const argv = [...words.slice(0, 13), "1", `${root}/dbus-*`, log, init, "--deadline", "t"];
+			const ran = spawnSync(argv[0], argv.slice(1), { env: { PATH: `${bin}:${process.env.PATH}`, BOOT_INSTALL_FAILS: installFails, BOOT_BUS_FAILS: busFails }, encoding: "utf8" });
+			return { code: ran.status, out: ran.stdout };
+		};
+		const waitFor = (path) => {
+			for (let i = 0; i < 200 && !existsSync(path); i++) execFileSync("sleep", ["0.01"]);
+		};
+
+		const good = run(right);
+		assert.equal(good.code, 0, good.out);
+		assert.equal(good.out, `installer 0 root\nsha256 ${right}\nclosed ${bus}\n`, "who installed it and what it reads, then the bus closed");
+		assert.deepEqual(readFileSync(daemon), DAEMON_BYTES, "the daemon in place");
+		assert.throws(() => readFileSync(`${daemon}.part`), /ENOENT/);
+		assert.equal(statSync(bus).mode & 0o777, 0o770, "the bus closed to others");
+		waitFor(started);
+		assert.ok(existsSync(started), "init ran, detached");
+		assert.equal(readFileSync(log, "utf8"), "init --deadline t\n");
+
+		const never = (what) => {
+			execFileSync("sleep", ["0.1"]);
+			assert.ok(!existsSync(started), `${what}: init never ran`);
+			assert.ok(!existsSync(log), `${what}: no log`);
+		};
+		const wrong = run("0".repeat(64));
+		assert.equal(wrong.code, 7, wrong.out);
+		assert.equal(wrong.out, `sha256 ${right}\nthe daemon written to ${daemon}.part reads sha256 ${right}, not ${"0".repeat(64)}, so it is not moved into place\nthe daemon was not installed, so init was not started\n`);
+		assert.throws(() => readFileSync(daemon), /ENOENT/, "nothing at the daemon's path");
+		assert.equal(statSync(bus).mode & 0o777, 0o777, "the buses not reached");
+		never("a checksum that does not match");
+
+		const failed = run(right, { install: false });
+		assert.equal(failed.code, 5, failed.out);
+		assert.equal(failed.out, `installing the daemon at ${daemon} failed\nthe daemon was not installed, so init was not started\n`);
+		never("an install that fails");
+
+		const shut = run(right, { chmodBus: false });
+		assert.equal(shut.code, 1, shut.out);
+		assert.equal(shut.out, `installer 0 root\nsha256 ${right}\nfailed ${bus}\ninit was not started: a session bus in /tmp was not closed\n`);
+		never("a bus that will not close");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -842,7 +1025,7 @@ test("nothing left behind: a failure or an abort at any step after the machine e
 		assert.match(failed.error.message, /was deleted/, what);
 		await nothingLeft(fake, what);
 	}
-	for (const step of ["get", "upload", "exec install", "exec start", "exec stdio", "hello", "exec.run", "list"]) {
+	for (const step of ["get", "upload", "exec boot", "exec stdio", "hello", "exec.run", "list"]) {
 		const controller = new AbortController();
 		let seen = 0;
 		const { provider, fake } = setup({}, { onStep: (name) => (name === step && ++seen === (step === "list" ? 2 : 1) ? controller.abort() : undefined) });
@@ -856,14 +1039,14 @@ test("a process whose kill never settles holds up nothing: an aborted install st
 	const controller = new AbortController();
 	const { provider, fake } = setup(
 		{ timeouts: { ...TIMEOUTS, execMs: 200 } },
-		// The install never ends, and its kill never answers (a vendor's remote kill that stalls); the abort comes once
-		// the install is running.
-		{ hang: "install", killHangs: true, onStep: (name) => (name === "exec install" ? setImmediate(() => controller.abort()) : undefined) },
+		// The command that installs the daemon never ends, and its kill never answers (a vendor's remote kill that
+		// stalls); the abort comes once it is running.
+		{ hang: "boot", killHangs: true, onStep: (name) => (name === "exec boot" ? setImmediate(() => controller.abort()) : undefined) },
 	);
 	const aborted = await create(provider, SPEC, { signal: controller.signal });
 	assert.equal(aborted.error?.code, "aborted", aborted.error?.message);
 	const m = only(fake);
-	assert.ok(runsOf(fake, m.id).includes("kill install"), "the install was killed");
+	assert.ok(runsOf(fake, m.id).includes("kill boot"), "the install was killed");
 	assert.equal(m.deleted, true, "and the machine deleted all the same");
 });
 
@@ -1672,7 +1855,7 @@ test("create under open: the machine is asked for egress, carries the form in a 
 	assert.equal(m.request.egress, true, "the machine gets the vendor's egress, for the proxy");
 	assert.equal(m.request.labels[NETWORK_LABEL], "open");
 	assert.equal(m.init.network, "open", "init starts the proxy for open");
-	const start = fake.events.find(({ machine, what }) => machine === m.id && what === "run start");
+	const start = fake.events.find(({ machine, what }) => machine === m.id && what === "run boot");
 	assert.ok(start, "a child host's start");
 	assert.ok(policyReads(fake) >= 1, "the policy beside the proxy's socket is read back");
 	const probe = fake.requests.find(({ method, params }) => method === "exec.run" && params.argv[1] === "probe" && params.argv.includes("--connect"));
@@ -1911,14 +2094,19 @@ const MOUNT = { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-ea
 const ARCHIL_SPEC = { image: "agentrun-archil", lifetimeMs: 600_000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "3" }, mount: MOUNT };
 const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
 
-test("Archil: install, then preflight, mount with the token on stdin alone, and serve, as root, before init starts; the mount read back; list reports it", async () => {
+test("Archil: install, then preflight, mount with the token on stdin alone, and serve, as root, before init starts; the mount read back; list reports it; the install marked on its own", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] } });
-	const ref = made(await create(provider, ARCHIL_SPEC));
+	const marks = [];
+	const ref = made(await create(provider, ARCHIL_SPEC, { mark: (step) => marks.push(step) }));
 	const m = only(fake);
 	assert.equal(m.request.egress, true, "egress: the vendor's network is root's, to reach Archil");
 	const runs = runsOf(fake, m.id);
 	const at = (what) => runs.indexOf(what);
+	for (const what of ["run install", "run preflight", "run mount", "run serve", "run start"]) assert.ok(runs.includes(what), `${what}: ${runs.join(", ")}`);
+	assert.ok(!runs.includes("run boot"), "the install stays a command of its own: the folder is mounted between it and init's start");
 	assert.ok(at("run install") < at("run preflight") && at("run preflight") < at("run mount") && at("run mount") < at("run serve") && at("run serve") < at("run start"), runs.join(", "));
+	const step = (name) => marks.indexOf(name);
+	assert.ok(step("upload") >= 0 && step("upload") < step("install") && step("install") < step("mount") && step("mount") < step("init"), `computer.vendor.install, then the mount, then init: ${marks.join(", ")}`);
 	const mount = fake.rootRuns.find(({ verb }) => verb === "mount");
 	assert.equal(mount.stdin.trim(), TOKEN, "the token on stdin");
 	noToken(mount.argv, "the mount's argv");
@@ -2598,8 +2786,7 @@ test("exec takes no stdin flag: the adapter ends a process's stdin at once where
 	};
 	made(await create(provider));
 	assert.ok(ended.some(([kind, wrote]) => kind === "run upload" && wrote), "the upload's stdin ends after its bytes");
-	assert.ok(ended.some(([kind, wrote]) => kind === "run install" && !wrote), "the install, given no stdin, has it ended at once");
-	assert.ok(ended.some(([kind, wrote]) => kind === "run start" && !wrote), "so has init's start");
+	assert.ok(ended.some(([kind, wrote]) => kind === "run boot" && !wrote), "the install and init's start, given no stdin, have it ended at once");
 });
 
 test("a command given no input never waits on its stdin's close: a vendor whose close never answers still creates", async () => {

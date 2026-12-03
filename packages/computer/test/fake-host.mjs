@@ -28,6 +28,10 @@ export const LOOPBACK_ROUTES = [
 	{ family: "inet6", dst: "::1/128", type: "local", table: 255, iface: "lo" },
 ];
 const STDIN_VERBS = new Set(["mount", "revoke"]);
+/** What start says, as its script does, when a session bus would not close: init is then never started. */
+const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
+/** What boot says, after install's own words, when install failed: nothing else ran. */
+const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -134,7 +138,8 @@ const START = Date.now();
  *  - box: what the daemon reports (hello patch, uid, gid, status, interfaces, reached, accepted, quiet, raised, and
  *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's); what
  *    network none's gate reads of the probe: routes (default the loopback's alone; null reads routesError back),
- *    nameservers (default 127.0.0.53) and dns (port 53's listeners, default none), and probe "no-gate" for a probe that
+ *    nameservers (default 127.0.0.53; null reads none back) and dns (port 53's listeners, default none; null reads
+ *    no table back), and probe "no-gate" for a probe that
  *    reports none of the three; tripwire, how a probe with targets ends: "hang" (never answers), "exit 1", "garbage"
  *    (stdout not its report) or "error" (exec.run answers an error);
  *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager computerd starts
@@ -156,8 +161,9 @@ const START = Date.now();
  *  - onStep(step, machine): at the start of every host call and daemon request, so a test can abort a signal there;
  *  - hang: a script's kind ("install", ...) whose process never ends; killHangs: a process's kill that never settles;
  *  - archil: root verbs' answers, as fake-archil.mjs's;
- *  - sockets: the path sockets every machine holds, which the sockets script closes where a pattern names them;
- *    socketsFail: a path among them whose chmod fails;
+ *  - sockets: the path sockets every machine holds, which the sockets script, and start before init, close where a
+ *    pattern names them; socketsFail: a path among them whose chmod fails (start then says so and starts nothing);
+ *    startFails: words start writes as it exits 1 with every bus closed, init never started;
  *  - stale: the listing reads each machine as its create made it, running, forever: it keeps a deleted machine, and
  *    shows create's end and labels after a timer moved (E2B's Sandbox.list, read live 11-14). get stays current.
  *  - clock ({ now() }) with the vendor's own timers on it: idle, the ms after which it ends a machine no exec reached;
@@ -199,6 +205,7 @@ export function fakeHost({
 	killHangs = false,
 	sockets = [],
 	socketsFail,
+	startFails,
 	rootOnlyFail,
 	stale = false,
 	descriptor = FAKE_DESCRIPTOR,
@@ -371,8 +378,8 @@ export function fakeHost({
 					raised: m.box.raised ?? [],
 					routes,
 					...(routes === null ? { routesError: m.box.routesError ?? "cannot dump the inet routes over rtnetlink: operation not supported" } : {}),
-					nameservers: m.box.nameservers ?? ["127.0.0.53"],
-					dns: m.box.dns ?? { listeners: [], incomplete: [] },
+					nameservers: m.box.nameservers === undefined ? ["127.0.0.53"] : m.box.nameservers,
+					dns: m.box.dns === undefined ? { listeners: [], incomplete: [] } : m.box.dns,
 					reached: [...(m.box.reached ?? []), ...relayed.filter((t) => targets.includes(t))],
 					accepted: m.box.accepted ?? targets.filter((t) => !t.endsWith("/udp") && !t.startsWith("[") && t !== RELAY),
 				};
@@ -469,25 +476,6 @@ export function fakeHost({
 		m.init = { deadline, user, display: shown, max, network, windowManager, publicEgress };
 	}
 
-	/** start's arguments, [log, "sh", "-c", INIT, "sh", d, t, w, h, r, v?, m?, n?, g?, e?]: init started from them. */
-	function started(m, args) {
-		const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = args;
-		startInit(m, { deadline, user, display: shown, max, network, windowManager: manager !== "", publicEgress });
-	}
-
-	/** The sockets script's patterns, matched as a shell's (* any characters but "/", the rest as written), over the
-	 *  machine's sockets: its words, and whether one failed to close (socketsFail). */
-	function closed(patterns) {
-		const named = (path) => patterns.some((pattern) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*")}$`).test(path));
-		let out = "";
-		let failed = 0;
-		for (const path of sockets.filter(named).sort()) {
-			if (path === socketsFail) failed = 1;
-			out += `${path === socketsFail ? "failed" : "closed"} ${path}\n`;
-		}
-		return { out, failed };
-	}
-
 	/** verify's arguments, [d, e, n, k, u], on m: the daemon there read back (another sha256 for one fake.tamper reached),
 	 *  held to e; then the synced folder and the marker. Its words and exit code, as the script's. */
 	function verified(m, [daemon, expected, nonce, workspace, owner]) {
@@ -514,6 +502,63 @@ export function fakeHost({
 		if (display === "manager missing") return { state: "ended", why: `${words} ended with exit code 127 within 1 s of starting on ${m.init.display}: sh: 1: exec: dbus-run-session: not found` };
 		if (display === "manager dies") return { state: "ended", why: `${words} ended with exit code 1 within 1 s of starting on ${m.init.display}: Xfconf could not be initialized` };
 		return { state: "running" };
+	}
+
+	/**
+	 * The session buses the patterns name closed, as the sockets script closes them (a pattern matched as a shell's: *
+	 * any characters but "/", the rest as written), each said on proc's stdout: true where one failed (socketsFail).
+	 */
+	function closeSockets(proc, patterns) {
+		const named = (path) => patterns.some((pattern) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*")}$`).test(path));
+		let failed = false;
+		for (const path of sockets.filter(named).sort()) {
+			if (path === socketsFail) failed = true;
+			proc.out.push(`${path === socketsFail ? "failed" : "closed"} ${path}\n`);
+		}
+		return failed;
+	}
+
+	/**
+	 * The install script's work on m, its words on proc's stdout: [exit code, stderr]. install: [s, d, h, r, a?, e?, n?, k?,
+	 * u?]. With a and e, the daemon is moved into place only once it reads e (sha "lie": it reads 64 zeros), as the script
+	 * checks it (exit 7, nothing moved).
+	 */
+	function installOn(m, proc, [staging, daemon, , , atomic, sha256, nonce, workspace, owner]) {
+		const bytes = m.files.get(staging);
+		if (install !== 0 || bytes === undefined) {
+			proc.out.push(`installing the daemon at ${daemon} failed\n`);
+			return [install || 5, ""];
+		}
+		const read = sha === "lie" ? "0".repeat(64) : createHash("sha256").update(bytes).digest("hex");
+		if (atomic === "1" && sha256 && read !== sha256) {
+			proc.out.push(`sha256 ${read}\nthe daemon written to ${daemon}.part reads sha256 ${read}, not ${sha256}, so it is not moved into place\n`);
+			return [7, ""];
+		}
+		m.files.delete(staging);
+		// A synced folder's directory, made the computer user's before init (box.workspace stands for another).
+		if (workspace) m.box.workspace ??= { path: workspace, type: "dir", owner, mode: 0o700 };
+		m.daemon = { path: daemon, bytes, atomic: atomic === "1", sha256, ...(nonce ? { marker: nonce } : {}) };
+		proc.out.push(`installer 0 root\nsha256 ${read}\n`);
+		if (m.pid1) maybeEntry(m);
+		return [0, ""];
+	}
+
+	/**
+	 * start's work on m, its words on proc's stdout: [exit code, stderr]. start: [k, k patterns, log, "sh", "-c", INIT, "sh",
+	 * d, t, w, h, r, v?, m?, n?, g?, e?]: the session buses the patterns name closed, as the sockets script closes them, then
+	 * init started, only once every one closed.
+	 */
+	function startOn(m, proc, args) {
+		const count = Number(args[0]);
+		const patterns = args.slice(1, 1 + count);
+		const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = args.slice(1 + count);
+		if (closeSockets(proc, patterns)) {
+			proc.out.push(`${START_REFUSED}\n`);
+			return [1, ""];
+		}
+		if (startFails !== undefined) return [1, startFails];
+		startInit(m, { deadline, user, display: shown, max, network, windowManager: manager !== "", publicEgress });
+		return [0, ""];
 	}
 
 	/** Runs one argv as the machine's root shell would. */
@@ -571,36 +616,34 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "install") {
-			const [staging, daemon, , , atomic, sha256, nonce, workspace, owner] = script.args;
 			queueMicrotask(() => {
-				const bytes = m.files.get(staging);
-				if (install !== 0 || bytes === undefined) {
-					proc.out.push(`installing the daemon at ${daemon} failed\n`);
-					return proc.exit(install || 5);
-				}
-				m.files.delete(staging);
-				// A synced folder's directory, made the computer user's before init (box.workspace stands for another).
-				if (workspace) m.box.workspace ??= { path: workspace, type: "dir", owner, mode: 0o700 };
-				m.daemon = { path: daemon, bytes, atomic: atomic === "1", sha256, ...(nonce ? { marker: nonce } : {}) };
-				proc.out.push(`installer 0 root\nsha256 ${sha === "lie" ? "0".repeat(64) : createHash("sha256").update(bytes).digest("hex")}\n`);
-				if (m.pid1) maybeEntry(m);
-				proc.exit(0);
+				const [code, stderr] = installOn(m, proc, script.args);
+				proc.exit(code, stderr);
 			});
 			return proc;
 		}
 		if (kind === "start") {
 			queueMicrotask(() => {
-				started(m, script.args);
-				proc.exit(0);
+				const [code, stderr] = startOn(m, proc, script.args);
+				proc.exit(code, stderr);
+			});
+			return proc;
+		}
+		if (kind === "boot") {
+			// boot: [install's nine arguments, then start's]: start only once install exited 0, which says so when it did not.
+			queueMicrotask(() => {
+				const [installed] = installOn(m, proc, script.args.slice(0, 9));
+				if (installed !== 0) {
+					proc.out.push(`${INSTALL_REFUSED}\n`);
+					return proc.exit(installed);
+				}
+				const [code, stderr] = startOn(m, proc, script.args.slice(9));
+				proc.exit(code, stderr);
 			});
 			return proc;
 		}
 		if (kind === "sockets") {
-			queueMicrotask(() => {
-				const { out, failed } = closed(script.args);
-				proc.out.push(out);
-				proc.exit(failed);
-			});
+			queueMicrotask(() => proc.exit(closeSockets(proc, script.args) ? 1 : 0));
 			return proc;
 		}
 		if (kind === "root-only") {
@@ -626,11 +669,10 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "ready") {
-			// ready: [r, r root-only paths, verify's five, k, k patterns, then start's]: each step only once the one before passed.
+			// ready: [r, r root-only paths, verify's five, then start's]: each step only once the one before passed.
 			const args = [...script.args];
 			const rootOnly = args.splice(0, 1 + Number(args[0])).slice(1);
 			const verify = args.splice(0, 5);
-			const patterns = args.splice(0, 1 + Number(args[0])).slice(1);
 			queueMicrotask(() => {
 				if (rootOnly.length > 0) {
 					if (rootOnlyFail !== undefined) {
@@ -642,14 +684,8 @@ export function fakeHost({
 				const said = verified(m, verify);
 				proc.out.push(said.out);
 				if (said.code !== 0) return proc.exit(said.code);
-				const buses = closed(patterns);
-				proc.out.push(buses.out);
-				if (buses.failed) {
-					proc.out.push("init was not started: a session bus in /tmp was not closed\n");
-					return proc.exit(1);
-				}
-				started(m, args);
-				proc.exit(0);
+				const [code, stderr] = startOn(m, proc, args);
+				proc.exit(code, stderr);
 			});
 			return proc;
 		}

@@ -20,6 +20,7 @@ import { runtimeSmokeChecks } from './release-preflight.mjs';
 import { verifyEvePackage } from './verify-eve-package.mjs';
 import { npmExecutableMode } from './npm-executable-mode.mjs';
 import { ALLOWED_MARKS, attributionProblems, boundaryProblems, carriesUpstream } from './upstream-attribution.mjs';
+import { PACKED_DIRECTORIES, packPackage } from './pack-packages.mjs';
 
 const exec = promisify(execFile);
 // `--console`: the server's packed dist must carry the console it answers at "/" (apps/console, built before the server's
@@ -223,13 +224,13 @@ try {
     assert.equal(text, JSON.stringify(JSON.parse(text), null, 2) + '\n', `packages/${entry.name}/package.json is not canonical two-space JSON: a key appears twice, or the layout differs`);
   }
   receipt.checks.push('Every packages/*/package.json is canonical two-space JSON, so no key appears twice.');
-  const packageDirectories = ['dsl', 'jev', 'pi-browser', 'import', 'web', 'serve', 'decisions', 'computer', 'client', 'eve', 'run-adapters', 'run-adapters-claude-agent', 'run-adapters-codex', 'run-adapters-acp', 'agentrun'];
+  const packageDirectories = PACKED_DIRECTORIES;
   const tarballs = [];
   const attributed = [];
   for (const directory of packageDirectories) {
     const cwd = join(root, 'packages', directory);
     const manifest = await json(join(cwd, 'package.json'));
-    const [packed] = JSON.parse((await run('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], cwd)).stdout);
+    const packed = await packPackage(root, directory, temporary, env);
     assert.equal(packed.name, manifest.name);
     assert.equal(packed.version, manifest.version);
     const tarball = join(temporary, packed.filename);
