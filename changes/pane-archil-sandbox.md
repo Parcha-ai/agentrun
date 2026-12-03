@@ -15,6 +15,8 @@ When the pane is idle, the sandbox is suspended (paused) instead of let go. Code
 
 A pane start is no longer refused for the place or computer the agent names, since the pane runs on neither: its agent loop is on the runner and its commands in the agent's sandbox. Before, an agent `agentrun codex` made with its default E2B sandbox could not start a pane on a server without an E2B key ("E2B needs its key E2B_API_KEY saved"). Every other run of the agent is still checked against its own computer.
 
+A pane's start fetches the runner's pinned Codex while the agent's repository is cloned, not after it. The fetch goes into the server's data directory instead of the machine's home, so a hosted server, whose home is new at each deploy, fetches it once. Measured on a hosted server: the fetch took 11 s, and the clone 17 s on an agent's first start.
+
 Before a sandbox is made or started, every delegation on the agent's disk held by a client that is no longer connected is revoked. Archil never lets one go on its own, and a mount it blocks fails at boot (for example, a disk left held by a sandbox that was killed). A resume never revokes anything. A new sandbox's mount waits up to 60 s for a live holder, such as a server command on the disk.
 
 The `disk` SDK moves from 1.12.0 to 1.17.0, the first version with sandboxes that clears the release-age gate. Its client is given `maxThrottleWait` (the SDK's own default, 10 s).

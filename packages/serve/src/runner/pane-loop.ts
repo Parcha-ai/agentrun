@@ -80,7 +80,7 @@ const SESSIONS = "sessions";
 /** For tests: the pane's bounds. */
 export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number };
 
-export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string } }): LoopFactory {
+export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string> } }): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
     let stopped: StopReason | undefined;
@@ -154,6 +154,12 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             await rm(home, { recursive: true, force: true });
             const codexHome = join(home, "codex-home");
             const sizes = await restoreThreads(codexHome, previous);
+            // The runner's Codex, fetched now, while the workspace is mounted and the repository cloned (it needs neither), into
+            // the server's data directory, which outlives the machine's home (a hosted server's is new at each deploy).
+            const runnerBinary = host.paneCodex?.binary !== undefined
+              ? Promise.resolve(host.paneCodex.binary)
+              : (host.paneCodex?.fetch ?? (async (cache: string) => (await import("./codex-attach.js")).runnerCodex(cache)))(join(host.data, "cache", "codex"));
+            runnerBinary.catch(() => undefined);
 
             // The run's model route, as any claim of the run reads it (adapter-run-spec.ts).
             const toolEnv = await claimSecrets({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, revision as never, launch, claim.runId);
@@ -326,7 +332,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               touch,
               ...(host.paneTimes?.boxIdleMs !== undefined ? { boxIdleMs: host.paneTimes.boxIdleMs } : {}),
               ...(process.env.PATH ? { path: process.env.PATH } : {}),
-              ...(host.paneCodex?.binary ? { binary: host.paneCodex.binary } : {}),
+              binary: await runnerBinary,
               ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
               redact,
               log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),

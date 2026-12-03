@@ -399,6 +399,28 @@ test("a pane of an agent with a repository: cloned into the agent's workspace at
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
+test("the runner's Codex is fetched into the server's data directory while the agent's repository is cloned, not after", { timeout: 120_000 }, async (t) => {
+  const { existsSync } = await import("node:fs");
+  const { gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const gh = join(scratch(t, "pane-gh"), "gh");
+  pullRepo(gh, "acme/widgets");
+  const site = await gitHttp(t, gh);
+  const fetched = [];
+  let workspace;
+  const fetch = async (cache) => {
+    fetched.push({ cache, cloned: existsSync(join(workspace, ".git")) });
+    return APP_SERVER;
+  };
+  const { server, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url, paneCodex: { fetch, boxBinary: "/fake/codex" } } });
+  workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
+  const said = () => logged.join("\n");
+  assert.ok(await until(() => readAgentAttach(server, SEAL_KEY, RUN, "codex"), `the session handed over: ${said()}`));
+  assert.ok(existsSync(join(workspace, ".git")), "the repository was cloned");
+  assert.deepEqual(fetched, [{ cache: join(dir, "cache", "codex"), cloned: false }], "fetched once, into the data directory, before the clone was done");
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+});
+
 test("a stop to a parked pane ends it with no session started and no sandbox made", { timeout: 120_000 }, async (t) => {
   const { server, sandbox, logged } = await paneRun(t, { idleMs: 1_500 });
   const said = () => logged.join("\n");
