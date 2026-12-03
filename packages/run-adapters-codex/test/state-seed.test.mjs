@@ -145,6 +145,13 @@ test('a stop kills a make under way: no seed, nothing of the make left; a make a
   utimesSync(left, old, old);
   assert.ok('dir' in (await makeStateSeed({ ...real, root })));
   assert.deepEqual(readdirSync(root).sort(), ['.make-live', CODEX_VERSION]);
+  // With the seed in place a make makes nothing, and still sweeps what an old make left beside it.
+  const again = join(root, '.make-again');
+  mkdirSync(join(again, 'codex-home'), { recursive: true });
+  utimesSync(again, old, old);
+  const kept = await makeStateSeed({ ...real, root });
+  assert.equal(kept.made, false);
+  assert.deepEqual(readdirSync(root).sort(), ['.make-live', CODEX_VERSION]);
 });
 
 test('a database left with its schema in the write-ahead log is copied whole: checked, then vacuumed into one file', () => {

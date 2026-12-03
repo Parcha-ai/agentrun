@@ -140,13 +140,14 @@ export async function makeStateSeed(options: StateSeedBinary & { root: string; s
   const { root, command, version, sha256: binarySha, signal } = options;
   const dir = join(root, version);
   const owner = process.getuid?.() ?? -1;
+  // What an earlier make left (its process killed mid-make), swept first: a seed in place keeps nothing beside it.
+  await sweepLeft(root);
   if ('files' in readStateSeed(root, { version, sha256: binarySha, owner })) return { dir, made: false, ms: ms() };
   let work: string | undefined;
   try {
     await mkdir(root, { recursive: true, mode: 0o755 });
     // Read by every user (a run's process is a user of its own), written by this one alone.
     await chmod(root, 0o755);
-    await sweepLeft(root);
     work = await mkdtemp(join(root, '.make-'));
     const dirs = { home: join(work, 'home'), codexHome: join(work, 'codex-home'), tmp: join(work, 'tmp') };
     const out = join(work, 'seed');

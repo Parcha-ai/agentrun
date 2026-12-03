@@ -4,7 +4,7 @@
 // Claude Agent SDK and codex's Codex are installed on first use into the data's harnesses directory and loaded from there
 // alone (harness-install.ts); opencode's pinned CLI that is missing says so with the one line that installs it: an npm
 // install beside serve, or, when serve runs from npx, the npx line that runs it with the missing package.
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { calculateCost, type Model, type ModelCost, type Usage } from "@earendil-works/pi-ai";
@@ -542,6 +542,16 @@ async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parch
 /** Where a runner keeps the seed of Codex's state databases for the data `data` (state-seed.ts): beside the installs. */
 export const codexStateSeedRoot = (data: string): string => join(harnessesOf(data), "codex-state-seed");
 
+/** `<data>/harnesses`, which a run's process (a slot's user) crosses to reach the seed under it: traverse for every user
+ *  where it is not yet (writeChecked makes it 0700), and never more: no user but its owner lists it or writes in it. What
+ *  it holds beside the seed is its own: each install shared read-only (shareInstall), each check's note 0600. A folder
+ *  of another user's is left as it is; the runs' reads then find no seed and start as before. */
+export function reachableBySlots(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = statSync(dir);
+  if (st.uid === process.getuid?.() && (st.mode & 0o011) !== 0o011) chmodSync(dir, (st.mode & 0o7777) | 0o011);
+}
+
 /** What makeCodexStateSeed is given beside its data: the adapter's module (tests hand their own) and a stop. */
 export interface CodexStateSeedOptions {
   load?: () => Promise<typeof import("@parcha/agentrun-harness-codex")>;
@@ -570,6 +580,7 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
     if (!binary) return;
     const sha256 = codex.CODEX_BINARY_SHA256[codex.codexTarget()?.target ?? ""];
     if (!sha256) return;
+    reachableBySlots(harnessesOf(dataOf(env)));
     const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)), ...(signal ? { signal } : {}) });
     if (signal?.aborted) return;
     log("dir" in out ? `Codex ${codex.CODEX_VERSION}'s state seed ${out.made ? `made in ${out.ms} ms` : "is in place"}: each Codex run starts on a copy of it` : `no state seed for Codex ${codex.CODEX_VERSION} (${out.why}): each Codex run makes its own databases`);
