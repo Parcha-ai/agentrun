@@ -423,8 +423,11 @@ interface Held {
   overdue?: boolean;
 }
 
-/** A claim that only ends its run, with no loop (endRetried): renewed with the held claims until its end lands. */
-type EndOnly = { claim: Claim; landed: boolean; renewing: boolean };
+/** A claim that only ends its run, with no loop (endRetried), or one a batch claimed and its loop has not taken up yet
+ *  (claimMore's `waiting`): renewed with the held claims until its end lands, or until it is taken up. A renew's answer
+ *  is kept for the one taken up: `renewedAt`, when that renew was asked, and `claim`, the renewed lease; `fenced`, the
+ *  claim was lost meanwhile. */
+type EndOnly = { claim: Claim; landed: boolean; renewing: boolean; renewedAt?: number; fenced?: boolean };
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 /** The run states a run patch makes final: a commit that lands one is the run's end, and its release. */
@@ -833,6 +836,15 @@ export function startRunner(options: RunnerOptions): Runner {
         else {
           held.claim = result as Claim;
           armDeadline(held, deadlineOf(held.claim, sentAt));
+        }
+      });
+      // An end-only claim is never lost here (see above); its answer is kept for a batch claim its loop takes up later.
+      results.slice(due.length).forEach((result, i) => {
+        const only = ends[i]!;
+        if (isFenced(result)) only.fenced = true;
+        else {
+          only.claim = result as Claim;
+          only.renewedAt = sentAt;
         }
       });
     } catch (error) {
@@ -1585,12 +1597,20 @@ export function startRunner(options: RunnerOptions): Runner {
       // spends past the bound its run's caller was promised (learning_work.deadline_at).
       const deadlines = await learningDeadlinesOf(claims);
       const lostRunners = await lostRunnersOf(claims);
-      for (const claim of claims) {
-        // Taken up here: from now on its hold, its ending or its release renews it, or nothing does.
-        const only = waiting.get(claim);
+      for (const claimed of claims) {
+        // Taken up here: from now on its hold, its ending or its release renews it, or nothing does. A renew while the
+        // batch was read moved its lease on: the claim is that renewed one, its deadline reckoned from that renew.
+        const only = waiting.get(claimed);
         if (only) {
           endOnly.delete(only);
-          waiting.delete(claim);
+          waiting.delete(claimed);
+        }
+        const claim = only?.claim ?? claimed;
+        const leaseFrom = only?.renewedAt ?? sentAt;
+        if (only?.fenced) {
+          // Lost while the batch was read: another runner holds the run now, so nothing of it starts or is released here.
+          emit({ type: "error", runId: claim.runId, step: "claim", message: "claim lost before its loop started" });
+          continue;
         }
         if (!(deadlines instanceof Map)) {
           emit({ type: "error", runId: claim.runId, step: "learning deadline", message: deadlines.unread });
@@ -1669,7 +1689,7 @@ export function startRunner(options: RunnerOptions): Runner {
             replaced.add(before);
             void before.done.finally(() => replaced.delete(before));
           }
-          hold(claim, sentAt, weights.get(claim.runId) ?? 0, deadline, before?.done);
+          hold(claim, leaseFrom, weights.get(claim.runId) ?? 0, deadline, before?.done);
         } catch (error) {
           // The loop could not be made: the run fails here, so it is not claimed again and again.
           emit({ type: "error", runId: claim.runId, step: "create loop", message: message(error) });
