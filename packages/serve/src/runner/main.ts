@@ -72,6 +72,7 @@ import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
+import { containerMemory, firstRefusal, memoryGate } from "./memory-pressure.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { listedHarnesses } from "../harness-allow.js";
@@ -384,9 +385,11 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       memory,
       ...(options.onEvent ? { onEvent: options.onEvent } : {}),
       runEnded,
-      // A runner on a disk of its own claims nothing while the server keeps runs' folders on the server's disk (Mode 1),
-      // and says why on its presence row (disk-free.ts): those runs wait for a runner on the server's disk.
-      claimGate: diskFreeGate(store, options.dataDir, env, kind),
+      // A runner whose container holds 85% of its memory limit claims nothing until it is below 80% (memory-pressure.ts),
+      // so a claim never takes it to its OOM kill. A runner on a disk of its own claims nothing while the server keeps
+      // runs' folders on the server's disk (Mode 1), and says why on its presence row (disk-free.ts): those runs wait for
+      // a runner on the server's disk.
+      claimGate: firstRefusal(memoryGate(), diskFreeGate(store, options.dataDir, env, kind)),
       onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
     });
   } catch (error) {
@@ -815,7 +818,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     return 0;
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null) });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory() });
   // Ready is said once SIGTERM and SIGINT are handled, so a stop sent on reading it always closes the runner.
   // Then its memory budget, a line of its own (the ready line's shape is read by deploy checks): what a container's limit
   // gave it is seen where it runs.
