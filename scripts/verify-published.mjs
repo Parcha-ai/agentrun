@@ -98,7 +98,8 @@ export async function waitForRegistryVersions(registry, packages, { fetchImpl = 
  *  not list yet, and an install of it then fails with ETARGET, at any depth (the launcher pins serve, which pins dsl, the kernel and
  *  the rest). It is one wait for all of them at once. A package that pins no release package asks the registry nothing. With `self`,
  *  `selected` is waited for too, in the same wait: the launcher, uploaded under a holding tag beside the others, becomes latest only
- *  once npm lists it as well as what it pins. Returns the packages it waited for, in the plan's order. */
+ *  once npm lists it as well as what it pins. Then it waits until npm serves each one's tarball, the bytes the plan verified
+ *  (waitForTarballs): listed is not yet installable. Returns the packages it waited for, in the plan's order. */
 export async function waitForPins(root, selected, { self = false, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
   assert.ok(releasePackages.includes(selected), `--pins selects one release package, not ${selected}`);
   const plan = JSON.parse(await readFile(join(root, '.release/release-plan.json'), 'utf8'));
@@ -115,8 +116,49 @@ export async function waitForPins(root, selected, { self = false, fetchImpl = fe
   }
   if (self) needed.add(plan.packages.find(pkg => pkg.directory === selected));
   const pins = plan.packages.filter(pkg => needed.has(pkg));
+  const started = now();
   if (pins.length) await waitForRegistryVersions(plan.registry, pins, { fetchImpl, wait, now, budgetMs });
+  if (pins.length) await waitForTarballs(plan.registry, pins, { fetchImpl, wait, now, budgetMs: Math.max(0, budgetMs - (now() - started)) });
   return pins.map(pkg => `${pkg.name}@${pkg.version}`);
+}
+
+/** Waits until npm serves each package's tarball, and checks that it is the archive the plan verified. A version both packuments
+ *  list can still answer 404 for its tarball: beta.151's launcher moved to latest at 13:33:12Z, once npm listed every pin, and an
+ *  install of it at 13:33:18Z failed with E404 on pi-browser's tarball, 26 s after npm listed pi-browser. Each package's version
+ *  document names its tarball; a 404 for either is npm still processing, asked again every LISTING_POLL_MS, and a registry in trouble
+ *  is asked with the backoff (a body that breaks off included), all within one wall budget. The packages are asked one after another: npm serves them in its own
+ *  time, so a tarball served while an earlier one was waited for answers at once. */
+export async function waitForTarballs(registry, packages, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
+  const started = now();
+  const left = () => Math.max(0, budgetMs - (now() - started));
+  for (const pkg of packages) {
+    const spec = `${pkg.name}@${pkg.version}`;
+    const document = await servedBody(`${registry}${encodeURIComponent(pkg.name)}/${pkg.version}`, `the version document of ${spec}`, response => response.json(), { fetchImpl, wait, now, timeoutMs: 10_000, budgetMs: left() });
+    assert.ok(document.response.ok, `Registry never served the version document of ${spec}: HTTP ${document.response.status}`);
+    const url = new URL(document.body.dist.tarball);
+    assert.equal(url.origin, new URL(registry).origin, `${spec}'s tarball is not on the registry: ${url}`);
+    const tarball = await servedBody(url, `the tarball of ${spec}`, async response => Buffer.from(await response.arrayBuffer()), { fetchImpl, wait, now, timeoutMs: 30_000, budgetMs: left() });
+    assert.ok(tarball.response.ok, `Registry never served the tarball of ${spec}: HTTP ${tarball.response.status}`);
+    assert.equal(createHash('sha256').update(tarball.body).digest('hex'), pkg.sha256, `The tarball npm serves for ${spec} differs from the verified archive`);
+  }
+}
+
+// A 200 whose body breaks off (the connection dropped, or the request's timeout ran out mid-download) is a registry in trouble like a
+// 5xx: asked again with the backoff, within the same budget. What the body says is the caller's to check, and a wrong one fails at once.
+async function servedBody(url, what, read, { fetchImpl, wait, now, timeoutMs, budgetMs }) {
+  const started = now();
+  let waited = 0;
+  const left = () => budgetMs - Math.max(waited, now() - started);
+  for (let troubled = 0; ; troubled++) {
+    const response = await registryResponse(url, { fetchImpl, wait, now, retryNotFound: true, timeoutMs, budgetMs: Math.max(0, left()) });
+    if (!response.ok) return { response };
+    try { return { response, body: await read(response) }; }
+    catch (error) {
+      const delay = registryBackoffMs(troubled);
+      if (delay > left()) throw new Error(`Registry's body of ${what} broke off: ${error.message}`, { cause: error });
+      await wait(delay); waited += delay;
+    }
+  }
 }
 
 // The consumer has no lockfile of its own, so an @earendil-works package that another one depends on by range floats to the newest release
@@ -236,7 +278,7 @@ if (isMain(import.meta)) {
   if (pins) {
     try {
       const listed = await waitForPins(root, selected, { self });
-      console.log(listed.length ? `Registry lists every release package ${selected} ${self ? 'needs, itself included' : 'pins'}: ${listed.join(', ')}.` : `${selected} pins no release package.`);
+      console.log(listed.length ? `Registry lists, and serves the verified tarball of, every release package ${selected} ${self ? 'needs, itself included' : 'pins'}: ${listed.join(', ')}.` : `${selected} pins no release package.`);
     } catch (error) {
       console.error(error instanceof Error ? error.message : 'Registry wait for pins failed');
       process.exitCode = 1;

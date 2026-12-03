@@ -227,11 +227,10 @@ jobs:
           packages="$(node --input-type=module -e "import { releasePackages } from './scripts/release-preflight.mjs'; console.log(releasePackages.join(' '))")"
           [ -n "$packages" ] || { echo 'empty publish set' >&2; exit 1; }
           after_pins=" $(node --input-type=module -e "import { ownVersionPackages } from './scripts/release-preflight.mjs'; console.log(ownVersionPackages.join(' '))") "
-          # Every package is checked at once, then every package the checks clear is uploaded at once, the launcher
-          # (`ownVersionPackages`) among them under a holding tag nobody installs from: npm lists it while it lists serve, instead of
-          # after. The next step moves the launcher's own tag to it once npm lists it and what it pins, and every package published
-          # is verified in the step after. npm does not check dependencies at publish, so no other package waits for the packages it pins: beta.81 spent 18
-          # of its 20 minutes in those waits, one dependency layer after another.
+          # Every package is checked at once, then every package the checks clear but the launcher (`ownVersionPackages`) is uploaded
+          # at once. The next step uploads the launcher once npm serves what it pins, and moves its own tag to it once npm serves it
+          # too; every package published is verified in the step after. npm does not check dependencies at publish, so no other
+          # package waits for the packages it pins: beta.81 spent 18 of its 20 minutes in those waits, one dependency layer after another.
           # The release is complete only once the next step's fresh installation, which waits for npm to list every package, passes.
           # A check that stops (a registry probe that is not an authoritative 404, published bytes that differ, a hosted or dist-tag
           # check that can't run) stops the release before anything is published. A publish npm refuses does not recall the others:
@@ -341,31 +340,21 @@ jobs:
           : > .release/publish/published
           : > .release/publish/refused
           : > .release/publish/held
-          # Each launcher uploaded under the holding tag, for the next step to move its tag to.
-          : > .release/publish/staged
           # When npm accepted each upload, for the lag before npm listed it (scripts/release-listing-lag.mjs, in the verification).
           : > .release/publish/uploaded
           # Published as latest: npm's package page shows the README of the publish that carried the latest tag. A held launcher goes
           # out at next, and a package whose tag npm already holds at a newer version under superseded (above). Each publish's output
           # is kept in .release/ and printed once it ends.
-          # The launcher goes up under `release-<run id>`, a tag nobody installs from (never a version or a range, so npm takes it as a
-          # tag), and the next step moves its own tag to it with `npm dist-tag add`: npm shows a moved tag in about 6 s
-          # (scripts/release-tag-move.mjs, beta.136 and beta.137), where listing the launcher took 2.5 to 4 minutes after serve. A tag
-          # moved later carries no README, so npm's page keeps the README of the last launcher uploaded as latest.
-          hold="release-${GITHUB_RUN_ID:-local}"
           upload() {
             local archive tag
             archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$1")"
-            if [[ "$after_pins" == *" $1 "* ]]; then tag="$hold"; else tag="$(cat ".release/check/$1/tag")"; fi
+            tag="$(cat ".release/check/$1/tag")"
             npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$1.log" 2>&1 || return
             echo "$1 $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >> .release/publish/uploaded
           }
-          # What one upload did (the package, the upload's exit status), and its output. A launcher's upload is staged, not published:
-          # the next step publishes it by moving its tag.
+          # What one upload did (the package, the upload's exit status), and its output.
           record() {
-            if [ "$2" -eq 0 ] && [[ "$after_pins" == *" $1 "* ]]; then
-              echo "$1" >> .release/publish/staged
-            elif [ "$2" -eq 0 ]; then
+            if [ "$2" -eq 0 ]; then
               echo "$1" >> .release/publish/published
               [ "$(cat ".release/check/$1/tag")" = latest ] || { cat ".release/check/$1/note"; echo; } >> .release/publish/held
             else
@@ -385,7 +374,7 @@ jobs:
           pids=()
           started=()
           for package in "${queued[@]}"; do
-            [[ "$first" != *" $package "* ]] || continue
+            [[ "$first" != *" $package "* && "$after_pins" != *" $package "* ]] || continue
             upload "$package" &
             pids+=("$!")
             started+=("$package")
@@ -397,14 +386,21 @@ jobs:
           done
       # The launcher (`ownVersionPackages`) pins serve exactly, `npx @parcha/agentrun` runs whatever its latest names, and npm lists
       # serve last (about 7 minutes after the upload): published at once as latest, the launcher's latest named a serve npm did not
-      # list yet, and every `npx @parcha/agentrun` failed with ETARGET until it did (beta.67, beta.68, beta.84). So the step above
-      # uploads it under the holding tag, and this one moves its own tag (latest, next or superseded, as its check picked) to it only
-      # once npm lists, in both packuments, the launcher and every release package its install needs: serve, what serve pins, and so
-      # on (scripts/verify-published.mjs --pins --self), in one wait. Pins npm never lists hold it back, as a refused publish, and it
-      # stays under the holding tag; a package npm refused above that it does not pin does not. Then it waits until every older
-      # release's launcher step has ended (release-cut.mjs --wait-for-older-launchers): npm lists an upload minutes after accepting
-      # it, so only GitHub's steps can say that an older launcher's tag is still to move, and an older launcher's move after this one
-      # would move latest back. The holding tag goes once the move is made: nothing installs from it.
+      # list yet, and every `npx @parcha/agentrun` failed with ETARGET until it did (beta.67, beta.68, beta.84). Listed is not
+      # installable either: beta.151's latest moved at 13:33:12Z, once npm listed every pin, and an install at 13:33:18Z failed with
+      # E404 on pi-browser's tarball. And an upload under any tag is installed by its exact version from the moment npm lists it:
+      # `npx @parcha/agentrun@0.4.119` failed with ETARGET at 13:31:15Z, the launcher listed under the holding tag before serve was.
+      # So this step uploads the launcher only once npm lists, in both packuments, every release package its install needs (serve,
+      # what serve pins, and so on) and serves each one's tarball, the bytes the release verified (scripts/verify-published.mjs
+      # --pins). It goes up under `release-<run id>`, a tag nobody installs from (never a version or a range, so npm takes it as a
+      # tag), and its own tag (latest, next or superseded, as its check picked) moves to it once npm lists and serves the launcher
+      # too (--pins --self): npm shows a moved tag in about 6 s (scripts/release-tag-move.mjs, beta.136 and beta.137), where
+      # listing the launcher took 2.5 to 4 minutes. A tag moved later carries no README, so npm's page keeps the README of the
+      # last launcher uploaded as latest. Pins npm never serves hold it back, as a refused publish, and it is never uploaded; a
+      # package npm refused above that it does not pin does not. Then it waits until every older release's launcher step has ended
+      # (release-cut.mjs --wait-for-older-launchers): npm lists an upload minutes after accepting it, so only GitHub's steps can say
+      # that an older launcher's tag is still to move, and an older launcher's move after this one would move latest back. The
+      # holding tag goes once the move is made: nothing installs from it.
       - name: Publish the launcher once npm lists its pins
         shell: bash
         env:
@@ -416,9 +412,16 @@ jobs:
           # The wait prints the tag to move: the check's, or superseded in place of latest when a newer release's launcher went out
           # already (a re-run of an older release's publish job, which the wait does not order), then the line saying why, which becomes
           # the launcher's note. Each command that fails stops the move, as a refused publish.
+          # `$2` is the check's action: publish uploads the launcher once its pins are served; move finds it uploaded by an earlier attempt.
           launch() {
-            local dir=".release/check/$1" out tag spec
+            local dir=".release/check/$1" out tag spec archive
             spec="$(node -p 'const { name, version } = JSON.parse(require("node:fs").readFileSync(`packages/${process.argv[1]}/package.json`, "utf8")); `${name}@${version}`' "$1")"
+            if [ "$2" = publish ]; then
+              node scripts/verify-published.mjs --package "$1" --pins || return
+              archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$1")"
+              npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$hold" --provenance --registry=https://registry.npmjs.org/ || return
+              echo "$1 $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >> .release/publish/uploaded
+            fi
             node scripts/verify-published.mjs --package "$1" --pins --self || return
             out="$(node scripts/release-cut.mjs --wait-for-older-launchers --tag "$(cat "$dir/tag")")" || return
             tag="${out%%$'\n'*}"
@@ -435,13 +438,12 @@ jobs:
             echo "The launcher $1 went out under $tag."
           }
           for package in $launchers; do
-            case "$(cat ".release/check/$package/action" 2> /dev/null || true)" in
-              # Uploaded under the holding tag above; one npm refused is recorded there.
-              publish) grep -qx "$package" .release/publish/staged || continue ;;
-              move) ;;
+            action="$(cat ".release/check/$package/action" 2> /dev/null || true)"
+            case "$action" in
+              publish | move) ;;
               *) continue ;;
             esac
-            if launch "$package" > ".release/publish-$package.log" 2>&1; then
+            if launch "$package" "$action" > ".release/publish-$package.log" 2>&1; then
               echo "$package" >> .release/publish/published
               [ "$(cat ".release/check/$package/tag")" = latest ] || { cat ".release/check/$package/note"; echo; } >> .release/publish/held
             else
