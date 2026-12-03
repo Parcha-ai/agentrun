@@ -8198,13 +8198,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const endOf = (row: RunRow) => ({ id: row.id, state: final(row) ? row.state : "running", ...(final(row) && row.endedAt !== null ? { endedAt: new Date(row.endedAt).toISOString() } : {}), ...(stopRow(row) ? { stop: true } : {}) });
   /** Agent `agentId`'s name as the store holds it now, for a webhook notice: its id when it has none, or is gone. */
   const agentNameOf = async (agentId: string): Promise<string> => (await store.agents.get(agentId))?.name || agentId;
-  /** The run as the store holds it now, with its notice (the run list's own view of it); null when there is no such run. */
-  const endNotice = async (id: string) => {
+  /** The run as the store holds it now, with its notice (the run list's own view of it); null when there is no such run.
+   *  Work `notice <run>` while it builds, for every caller (a change the feed read, a start's catch-up), so a stall during
+   *  its view's build names it (loop-doing.ts). */
+  const endNotice = (id: string) => loopDoing.around(`notice ${id}`, async () => {
     const row = await store.runs.get(id);
     const summary = row && (await summaryOverStore(store, id, viewDepsFor(ownOriginOf())));
     if (!row || !summary) return null;
     return { ...endOf(row), notice: { run_id: id, agent_id: row.agentId, agent_name: await agentNameOf(row.agentId), status: String(summary.status), title: typeof summary.title === "string" ? summary.title : "" } };
-  };
+  });
   /** The run-end read's look at a run: its end from its row alone when it has none, or one told already; else its
    *  endNotice. The run's view redacts the run's words (its title, its output) on every build, and the newest runs are
    *  read every RUN_ENDS_POLL_MS, so only an end still to tell builds one. */
@@ -8279,7 +8281,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // An audit's shadow run is no host's run (learn/audit.ts): it sends no notice of any kind; its cost reaches a host as
     // the audited run's cost.learning_usd alone.
     if (isShadowRun(id)) return true;
-    const now = await loopDoing.around(`notice ${id}`, () => endNotice(id)).catch((error: Error) => (sayUnread(id, error.message), undefined));
+    const now = await endNotice(id).catch((error: Error) => (sayUnread(id, error.message), undefined));
     if (now === undefined) return false;
     // A person's stop of an agentic run ends its row but not the run: it reads input_required (pending kind stopped), so
     // it is told as that wait, run.needs_input, never as an end.

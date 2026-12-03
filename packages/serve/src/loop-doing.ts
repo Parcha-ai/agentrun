@@ -1,8 +1,8 @@
 // What this process was doing while its event loop was held: each request it serves and each background build it makes
 // (a run's listing, a webhook's notice) is begun here and ended when it ends, so a stall the loop watch sees
-// (liveness.ts LoopWatch.onStall) can name the work that overlapped it. One of those held the loop; the line names them
-// all, longest first, so the next stall says what it was instead of leaving it to inference. Only node's own modules load
-// here.
+// (liveness.ts LoopWatch.onStall) can name the work that overlapped it. One of those held the loop; the line names them,
+// background builds first and then requests, newest first, so the next stall says what it was instead of leaving it to
+// inference. Only node's own modules load here.
 import { performance } from "node:perf_hooks";
 
 /** One piece of work: its label (a request's method and path, never its query; a build's kind and run id), when it began,
@@ -55,18 +55,23 @@ export class LoopDoing {
     return this.#open.size;
   }
 
-  /** The work that overlapped the last `heldMs` up to now (a stall just seen): under way now, or ended within it. Longest
-   *  first, at most DOING_NAMED, each with how long it has run (ms). */
+  /** The work that overlapped the last `heldMs` up to now (a stall just seen): under way now, or ended within it, each with
+   *  how long it has run (ms), at most DOING_NAMED. Background builds first, then requests, each newest first: a stream a
+   *  console holds open (GET /v2/live, a followed timeline) waits through every hold and began long before it, while the
+   *  work that held the loop began just before it, so open streams never crowd it out of the line. */
   during(heldMs: number): { label: string; ms: number }[] {
     const to = this.#now();
     const from = to - heldMs;
     const overlapped = [...this.#open, ...this.#ended.filter((work) => work.to! >= from)].filter((work) => work.from <= to);
     return overlapped
-      .map((work) => ({ label: work.label, ms: Math.round((work.to ?? to) - work.from) }))
-      .sort((a, b) => b.ms - a.ms)
-      .slice(0, DOING_NAMED);
+      .sort((a, b) => Number(isRequest(a.label)) - Number(isRequest(b.label)) || b.from - a.from)
+      .slice(0, DOING_NAMED)
+      .map((work) => ({ label: work.label, ms: Math.round((work.to ?? to) - work.from) }));
   }
 }
+
+/** Whether work `label` is a request served (its method and path), not a background build. */
+const isRequest = (label: string): boolean => /^[A-Z]+ \//.test(label);
 
 /** This process's own: its server's requests and its background builds are begun on it. */
 export const loopDoing = new LoopDoing();

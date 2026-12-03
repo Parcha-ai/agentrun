@@ -1,7 +1,7 @@
 // A server whose event loop is held says so, and says what held it. Its loop watch (liveness.ts) tells each hold past its
 // stall bound once it is over (onStall), and the server writes a `server_loop_stall` line naming the work that overlapped
 // it (loop-doing.ts): the requests it was serving, the listings it was building, the webhook notices it was reading, each
-// with how long it ran, longest first. Every minute a `server_gauge` line says the loop's delay (median, 99th percentile,
+// with how long it ran, background builds first and then requests, newest first. Every minute a `server_gauge` line says the loop's delay (median, 99th percentile,
 // longest), its heap and resident memory, and the work under way. A stall that once left only 500s and connections ended
 // as idle names its own work.
 import assert from "node:assert/strict";
@@ -38,7 +38,7 @@ test("the loop watch tells each hold of its stall bound or more, once it is over
   assert.deepEqual(told, [2_000, 27_000]);
 });
 
-test("the work during a hold: under way now, or ended within it, longest first; work that ended before it, or a second end, counts for nothing", () => {
+test("the work during a hold: under way now, or ended within it, background builds first and then requests, newest first; work that ended before it, or a second end, counts for nothing", () => {
   let now = 0;
   const doing = new LoopDoing(() => now);
   const listing = doing.begin("listing run-1");
@@ -58,13 +58,27 @@ test("the work during a hold: under way now, or ended within it, longest first; 
   // The last 50 ms: 70 to 120.
   assert.deepEqual(doing.during(50), [
     { label: "listing run-1", ms: 120 },
-    { label: "GET /v2/runs/run-2", ms: 20 },
     { label: "GET /v2/live", ms: 2 },
+    { label: "GET /v2/runs/run-2", ms: 20 },
   ]);
   listing();
   read();
   assert.equal(doing.inFlight(), 0);
   assert.deepEqual(doing.during(1).map((work) => work.label), ["listing run-1", "GET /v2/runs/run-2"], "ended at the hold's end: still in it");
+});
+
+test("streams held open long before a hold never crowd out the work that held it: a newer build or request is named", () => {
+  let now = 0;
+  const doing = new LoopDoing(() => now);
+  for (let i = 0; i < DOING_NAMED; i++) doing.begin(`GET /v2/runs/run-${i}/timeline`), (now += 1_000);
+  now = 60_000;
+  doing.begin("GET /v2/runs/run-big");
+  doing.begin("listing run-big");
+  now = 90_000;
+  const named = doing.during(30_000).map((work) => work.label);
+  assert.equal(named.length, DOING_NAMED);
+  assert.deepEqual(named.slice(0, 2), ["listing run-big", "GET /v2/runs/run-big"], JSON.stringify(named));
+  assert.ok(!named.includes("GET /v2/runs/run-0/timeline"), "the oldest stream is the one left out");
 });
 
 test("the work during a hold names at most DOING_NAMED, and keeps only the last DOING_KEPT that ended", () => {
@@ -154,4 +168,19 @@ test("a listing's build is work under way while it builds: a stall during it nam
   t.after(() => void (runs.get = get));
   await lister.build("run-listed", (await store.runs.listMark("run-listed")) ?? 0, deps);
   assert.ok(during?.includes("listing run-listed"), JSON.stringify(during));
+});
+
+test("a start's catch-up builds each end's notice as work under way: a stall during it names the run", { timeout: 60_000 }, async (t) => {
+  const { askerStore, endedInStore, hadWebhook, ofType, receiver, startWithRunner } = await import("./webhook-support.mjs");
+  const { scratch } = await import("./support.mjs");
+  const { join } = await import("node:path");
+  const hook = await receiver(t);
+  const data = join(await scratch(t), "agents");
+  await hadWebhook(t, data, hook);
+  // The run ends with no server up: the next server's start reads its end and builds its notice (webhooks.ts catchUp).
+  await endedInStore(await askerStore(t, data), "asker", "run-caught-up");
+  const next = await startWithRunner(t, { data, runner: false });
+  t.after(() => next.close());
+  await hook.when((got) => ofType(got, "run.ended").length === 1, "the catch-up's run.ended", data);
+  assert.ok(loopDoing.during(Number.MAX_SAFE_INTEGER).some((work) => work.label === "notice run-caught-up"), "the catch-up's notice build is named");
 });
