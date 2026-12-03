@@ -108,6 +108,27 @@ test("a computer's delete never removes a volume of its proxy's name that carrie
 	assert.deepEqual(volumeNames().sort(), [proxyOf(A1), proxyOf(A2)]);
 });
 
+test("a computer whose egress mount could not be read is not removed, so a later delete still finds the volume Docker made for it", async (t) => {
+	const fake = fakeDocker(seeded(landedLate(A1, labelsOf("run-a", 1))));
+	// A docker in front of the fake one whose reads of A1 fail while the flag file is there, as a daemon that errs.
+	const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "release-older-leftovers-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const flag = join(dir, "failing");
+	writeFileSync(flag, "");
+	const program = join(dir, "docker");
+	writeFileSync(program, ["#!/bin/sh", `if [ -e '${flag}' ] && [ "$1" = inspect ]; then for arg in "$@"; do last=$arg; done; if [ "$last" = ${A1} ]; then echo "Error response from daemon: the read failed" >&2; exit 1; fi; fi`, `exec '${fake.program}' "$@"`, ""].join("\n"));
+	chmodSync(program, 0o755);
+	const provider = new DockerProvider({ ...fake.options, docker: program });
+	const failed = await releaseOlder(provider, "run-a", 3);
+	assert.equal(failed.ok, false, JSON.stringify(failed));
+	assert.match(failed.error.message, /could not release computer-0000000000a1 .*was not removed: its egress mount could not be read, .*the read failed/);
+	assert.deepEqual([fake.names(), fake.volumeNames()], [[A1], [proxyOf(A1)]], "nothing was removed");
+	rmSync(flag);
+	const done = await releaseOlder(provider, "run-a", 3);
+	assert.equal(done.ok, true, JSON.stringify(done));
+	assert.deepEqual([fake.names(), fake.volumeNames()], [[], []], "the next delete removed the computer and its volume");
+});
+
 test("a sweep that fails leaves releaseOlder incomplete, naming what it released and what it could not remove", async (t) => {
 	const fake = fakeDocker(seeded(young(A1, labelsOf("run-a", 1)), cutOff(A2, labelsOf("run-a", 2))));
 	// A docker in front of the fake one that fails the sweep's lists (by the egress label alone), as a daemon that errs.

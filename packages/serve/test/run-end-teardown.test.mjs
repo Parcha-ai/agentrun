@@ -472,7 +472,10 @@ for (const { name: hostName, make, skip } of HOSTS) {
     const end = await run.theEnd();
     assert.equal(end.status, "ended", `its summary: ${end.summary}`);
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
-    assert.equal(await run.host.volume(`${computer}-egress`), false, "no volume of the computer's proxy's name is left, labelled or not");
+    // The computer's delete removes that volume, whichever delete it is: the run's end's, or (here, where runner-a's create
+    // goes on in this process past its kill) that create's own, which finds the computer's proxy gone. The end can see the
+    // computer gone while the create's delete is still at the volume, so the volume is looked for until that delete is done.
+    await until(async () => !(await run.host.volume(`${computer}-egress`)), "no volume of the computer's proxy's name is left, labelled or not", 15_000);
     await run.teardown("killed mid-create, its docker run landing late");
   });
 
