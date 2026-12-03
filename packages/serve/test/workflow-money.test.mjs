@@ -72,6 +72,8 @@ function gpt6Provider(fetch) {
     policy: anthropicPolicy({ model, tools: [] }),
     price: (_m, u) => bookOf(u.input ?? 0, u.output ?? 0),
     capModel: { id: model, api: "anthropic-messages", price: GPT6.cost, outputCeiling: GPT6.maxTokens },
+    // Its catalog window, as a real route carries it: an input past the tier is past the 200k a model with none takes.
+    like: { contextWindow: GPT6.contextWindow },
     fetch,
   });
 }

@@ -24,6 +24,7 @@ after(closeOpenSessions);
 const CAP = 1.5;
 /** GPT-6.1 Sol as OpenRouter names it, the model a run on an OpenRouter key gets on pi. */
 const SOL = "openai/gpt-6.1-sol";
+const SOL_WINDOW = 1_050_000;
 /** Sol as the cap prices it, from pi-ai's openrouter table: its rates, its long-context tier and its 128,000-token
  *  output ceiling. */
 const SOL_CAP = Object.freeze({ id: SOL, api: "anthropic-messages", price: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5, tiers: [{ inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }] }, outputCeiling: 128_000, reasoning: true });
@@ -143,7 +144,9 @@ test("a code review's merge step on sol: a pi parent at $2 with $0.62 spent, who
   };
   const review = { name: "review", replaySafe: true, ask: false, run: async (args) => FINDING(args.reviewer ?? 0) };
   const spec = (_claim, run) => ({
-    adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: SOL, provider: { api: "anthropic-messages", origin: "https://model-route.invalid", credential: () => "model-route" }, fetch, price }),
+    // The route's catalog window for sol through a router (1.05M), as a real route carries it (model-route.ts `like`): the
+    // merge body is past pi's estimate of the 200k a model with none takes, which leaves no room to answer.
+    adapter: piAdapter({ redact: heldRedactor((text) => text), run, model: SOL, like: { contextWindow: SOL_WINDOW }, provider: { api: "anthropic-messages", origin: "https://model-route.invalid", credential: () => "model-route" }, fetch, price }),
     session: { key: "root", label: "root", system: ["Review the pasted diff: start eight reviewers, then merge their findings."], tools: hostTools({ review }), context: "fresh" },
     input: `Review this change.\n\n${DIFF}`,
     hooks: quiet,
