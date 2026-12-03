@@ -23,8 +23,8 @@ test.after(() => rmSync(dir, { recursive: true, force: true }));
 
 /** The steps a hosted create on a host whose daemon the adapter installs and starts says, in order: the request's list,
  *  the vendor's create, the list that converges on it, then the machine made ready (its daemon uploaded, installed and
- *  started, its hello, the probe inside, its listing) and the last converge. */
-const STEPS = ["list", "daemon_read", "create", "converge", "running", "upload", "install", "init", "hello", "inside", "listed", "converge.last"];
+ *  started, its hello, the probe inside) and the last converge. The listing's check runs after create answers: no step. */
+const STEPS = ["list", "daemon_read", "create", "converge", "running", "upload", "install", "init", "hello", "inside", "converge.last"];
 
 test("a hosted create tells its mark hook each awaited step, in order, each with a length", async () => {
   const fake = fakeHost();
