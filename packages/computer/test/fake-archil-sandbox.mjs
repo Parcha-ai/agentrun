@@ -1,24 +1,27 @@
 // A fake of the slice of Archil's `disk` SDK the archil provider calls (src/archil.ts): `new Archil({ apiKey, region })`
 // and its `sandboxes` (create, get, list), each Sandbox's run, refresh, stop, start, pause, resume and delete, and each
-// process's output, sendInput, closeStdin, kill and wait. It plays the vendor's sandboxes over the adapter's one fake
-// host (fake-host.mjs): a sandbox is a fake machine, whose root shell runs the adapter's scripts and whose computerd
-// answers the bridge, so the provider's create, files and delete go through computerd as they would in Archil. Any other
-// command (a test's own `sh -c ...`, `cat`) runs as a real process on this machine, so exit codes, stderr, binary
-// stdin and kill are real. Nothing reaches the network, and no SDK is loaded.
+// process's output, sendInput, closeStdin, kill, disconnect and wait. It plays the vendor's sandboxes over the adapter's
+// one fake host (fake-host.mjs): a sandbox is a fake machine, whose root shell runs the adapter's scripts (the Archil
+// helper's verbs among them) and whose computerd answers the bridge, so the provider's create, files and delete go
+// through computerd as they would in Archil. Any other command (a test's own `sh -c ...`, `cat`) runs as a real process
+// on this machine, so exit codes, stderr, binary stdin and kill are real. Nothing reaches the network, and no SDK is
+// loaded.
 //
-// What it holds to, as the SDK's docs say (FACTS: the vendor facts, from disk 1.15.1): a process runs only in a running
-// sandbox; pause keeps every process and closes the attached connections; stop ends every process and keeps the files;
-// start boots a stopped one with its mounts unless given others; a missing sandbox is ArchilApiError 404.
+// What it holds to, as the SDK's docs and the live run say (disk 1.15.1; aws-us-east-1, 12-03): a process runs only in a
+// running sandbox; pause keeps every process and closes the attached connections; stop ends every process and keeps the
+// files; start boots a stopped one with its mounts unless given others; a missing sandbox is ArchilApiError 404; create
+// refuses (400) a label value outside 1 to 63 of letters, digits and ._-, and more than 32 labels.
 //
-// Its disks are maps of key to bytes, read and written from outside by diskFolder(), as the disk's file API does. A
-// sandbox made with a disk's subdirectory at /workspace starts with that subdirectory's files there; what it writes there
-// (by files.write, or by a program run with its cwd in /workspace, which runs for real on a copy of the folder) reaches
-// the disk when the sandbox stops or is deleted, unless the fake is made to lose it (`loses`).
-import { spawn, spawnSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+// The exec command: run() takes the provider's one command alone (argvOf), its argv and the exit mark's nonce in env.
+// Each process plays that command's shell: once what it ran has ended and said all it had, the shell writes the mark
+// (a NUL, the nonce, a space, the code and a newline) on stdout, then on stderr, and stays graceMs more before it exits.
+// A shell that exits while its connection is attached ends what its command started, as live Archil does: init
+// (computerd), the Archil client's mount and sync-serve. disconnect() detaches: the shell still exits, and what it
+// started keeps running. A killed process writes no mark. `calls` records ["disconnect", sandbox, process] and
+// ["exit", sandbox, process, { attached }] in the order they happen.
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { PassThrough } from "node:stream";
 import { fakeHost } from "./fake-host.mjs";
 import { rootVerb } from "./fake-archil.mjs";
 import { scriptOfWords } from "./fake-shell.mjs";
@@ -26,8 +29,12 @@ import { scriptOfWords } from "./fake-shell.mjs";
 export const REGION = "aws-us-east-1";
 export const DISK = "dsk-00000000000baf76";
 export const KEY = "fake-test-key";
-/** Where Archil mounts the run's folder in a sandbox. */
-const WORKSPACE = "/workspace";
+/** Archil's label rules on create (its 400, live 12-03): a value of 1 to 63 of these, at most 32 labels. */
+export const ARCHIL_LABEL_VALUE = /^[A-Za-z0-9._-]{1,63}$/;
+const ARCHIL_LABEL_COUNT = 32;
+/** The env name of an exec's exit mark nonce, and the nonce's shape. */
+export const EXIT_MARK = "AGENTRUN_EXIT_MARK";
+const NONCE = /^agentrun-exit-[0-9a-f]{32}$/;
 
 /** The SDK's error for an API answer that is not ok: its HTTP status and Archil's code. */
 export class ArchilApiError extends Error {
@@ -40,9 +47,20 @@ export class ArchilApiError extends Error {
 }
 
 /**
- * The argv a command the provider gives run() carries in its env: AGENTRUN_ARGV_0..n, read back as a shell would run the
- * one command this fake takes, `set -- "$AGENTRUN_ARGV_0" ...; unset AGENTRUN_ARGV_0 ...; exec "$@"`. Any other command
- * throws, so a provider that quotes argv into the command itself never runs here.
+ * The one command this fake runs, for argv of `count` words, written out here on its own (not imported from the
+ * provider), so a change to what the shell does shows as a refused command: the nonce and argv from env, all unset,
+ * argv run as a child, its exit marked on stdout and then stderr, the shell kept 3 s, then its exit the command's.
+ */
+export function expectedCommand(count) {
+	const names = Array.from({ length: count }, (_, i) => `AGENTRUN_ARGV_${i}`);
+	return `m=$AGENTRUN_EXIT_MARK; set -- ${names.map((name) => `"$${name}"`).join(" ")}; unset AGENTRUN_EXIT_MARK ${names.join(" ")}; "$@"; r=$?; printf '\\000%s %d\\n' "$m" "$r"; printf '\\000%s %d\\n' "$m" "$r" >&2; sleep 3; exit "$r"`;
+}
+
+/**
+ * The argv and exit mark nonce a command the provider gives run() carries in its env: AGENTRUN_ARGV_0..n and
+ * AGENTRUN_EXIT_MARK, read back as a shell would run the one command this fake takes (expectedCommand). Any other
+ * command, or a missing or malformed nonce, throws, so a provider that quotes argv into the command itself, or runs one
+ * that marks no exit, never runs here.
  */
 export function argvOf(command, env = {}) {
 	const names = Object.keys(env)
@@ -51,13 +69,14 @@ export function argvOf(command, env = {}) {
 	names.forEach((name, i) => {
 		if (name !== `AGENTRUN_ARGV_${i}`) throw new Error(`run's env skips AGENTRUN_ARGV_${i}`);
 	});
-	const want = `set -- ${names.map((name) => `"$${name}"`).join(" ")}; unset ${names.join(" ")}; exec "$@"`;
-	if (names.length === 0 || command !== want) throw new Error(`the fake runs only the provider's argv-by-env command, not ${JSON.stringify(command)}`);
-	return names.map((name) => env[name]);
+	if (names.length === 0 || command !== expectedCommand(names.length)) throw new Error(`the fake runs only the provider's argv-by-env command, not ${JSON.stringify(command)}`);
+	const mark = env[EXIT_MARK];
+	if (typeof mark !== "string" || !NONCE.test(mark)) throw new Error(`run's env gives no exit mark nonce (${EXIT_MARK}): ${JSON.stringify(mark)}`);
+	return { argv: names.map((name) => env[name]), mark };
 }
 
-/** Whether argv is one of the adapter's own commands, which the fake host's root shell runs. */
-const adapterCommand = (argv) => scriptOfWords(argv) !== undefined || rootVerb(argv) !== undefined || argv[2]?.includes("base64 -d") || argv[2]?.includes("touch");
+/** The adapter's own command argv is, by its kind (a root verb or a script's), or undefined for any other. */
+const adapterKind = (argv) => rootVerb(argv) ?? scriptOfWords(argv)?.kind ?? (argv[2]?.includes("base64 -d") ? "upload" : argv[2]?.includes("touch") ? "touch" : undefined);
 
 /** Two tagged streams merged into one, in the order their chunks come, as SandboxProcess.output gives them. */
 function merged(stdout, stderr) {
@@ -89,61 +108,43 @@ function merged(stdout, stderr) {
 	};
 }
 
+/** Ends a real process and every process of its group, the group it leads; one that has exited is left alone. */
+function killGroup(child) {
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	try {
+		process.kill(-child.pid, "SIGKILL");
+	} catch {
+		child.kill("SIGKILL");
+	}
+}
+
+/** A deferred: a promise and the hand that settles it. */
+function deferred() {
+	let resolve;
+	const promise = new Promise((done) => (resolve = done));
+	return { promise, resolve };
+}
+
 /**
  * The fake SDK. Options: region, the one the account's key is for (a client made for another is refused at its first
  * call, as Archil's per-region keys are); host, the fake host's options (fake-host.mjs); others, sandboxes of the
- * account this provider never made ({ name, labels, status }), which the listing shows; loses, true for a vendor whose
- * sandboxes' writes at /workspace never reach the disk: its stop and delete drop them.
+ * account this provider never made ({ name, labels, status }), which the listing shows; graceMs, how long a shell stays
+ * after its exit marks (the command's 3 s, shorter here; only a host that never detaches waits on it); marks, how the
+ * marks come: "split" (default: each mark in two chunks, stdout's and stderr's interleaved), "glued" (stdout's mark in
+ * one chunk with the output's last stdout bytes) or "whole".
  * The answer: Archil (the client class), calls (every client made and every call, in order: ["new", options],
- * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["stop", id],
- * ["start", id, options], ["pause", id], ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake
- * host), spawned (the real processes it started), machineOf(id), and diskFolder(), a fresh run folder on a disk.
+ * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
+ * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["start", id, options], ["pause", id],
+ * ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake host), spawned (the real processes it
+ * started), machineOf(id), exits() (a promise of every shell exit pending now).
  */
-export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], loses = false } = {}) {
-	const disks = new Map();
-	/** Disk `id`'s files, by key. */
-	const diskOf = (id) => disks.get(id) ?? disks.set(id, new Map()).get(id);
+export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
 	const calls = [];
 	const records = new Map();
 	const spawned = new Set();
-	/** The disk mount of the sandbox whose machine is m, or undefined. */
-	const mountIn = (m) => [...records.values()].find((rec) => rec.machine === m.id)?.disk;
-	/**
-	 * A program run with its cwd in /workspace, on a machine that mounts a disk there: run for real in a copy of the
-	 * machine's /workspace, whose files then replace the machine's (a file it removed is removed). Any other exec.run is
-	 * the fake host's.
-	 */
-	const runInWorkspace = (m, { argv, cwd }) => {
-		if (typeof cwd !== "string" || (cwd !== WORKSPACE && !cwd.startsWith(`${WORKSPACE}/`)) || mountIn(m) === undefined) return undefined;
-		const dir = mkdtempSync(join(tmpdir(), "fake-archil-workspace-"));
-		try {
-			for (const [path, bytes] of m.files) {
-				if (!path.startsWith(`${WORKSPACE}/`)) continue;
-				const to = join(dir, path.slice(WORKSPACE.length + 1));
-				// A key ending in / is a folder made from outside.
-				mkdirSync(path.endsWith("/") ? to : dirname(to), { recursive: true });
-				if (!path.endsWith("/")) writeFileSync(to, bytes);
-			}
-			const ran = spawnSync(argv[0], argv.slice(1), { cwd: join(dir, cwd.slice(WORKSPACE.length)), timeout: 10_000 });
-			for (const path of [...m.files.keys()]) if (path.startsWith(`${WORKSPACE}/`)) m.files.delete(path);
-			for (const name of readdirSync(dir, { recursive: true })) {
-				const at = join(dir, name);
-				if (statSync(at).isFile()) m.files.set(`${WORKSPACE}/${name}`, readFileSync(at));
-			}
-			const b64 = (bytes) => Buffer.from(bytes ?? []).toString("base64");
-			return { exitCode: ran.status ?? 1, stdout: b64(ran.stdout), stderr: b64(ran.error ? ran.error.message : ran.stderr), timedOut: false, truncated: false };
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	};
-	const fake = fakeHost({ execRun: runInWorkspace, ...hostOptions });
-	/** What the sandbox wrote at /workspace, put on its disk's subdirectory (none where the fake loses it). */
-	const flush = (rec) => {
-		const m = fake.machines.get(rec.machine);
-		if (rec.disk === undefined || m === undefined || loses) return;
-		const disk = diskOf(rec.disk.disk);
-		for (const [path, bytes] of m.files) if (path.startsWith(`${WORKSPACE}/`)) disk.set(`${rec.disk.folder}/${path.slice(WORKSPACE.length + 1)}`, bytes);
-	};
+	const timers = new Set();
+	const pending = new Set();
+	const fake = fakeHost(hostOptions);
 	const now = () => new Date();
 	const missing = (id) => new ArchilApiError(404, "sandbox_not_found", `Sandbox ${id} not found`);
 	const record = (id) => {
@@ -163,8 +164,15 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			m.init = undefined;
 			m.processes = [];
 		}
-		for (const child of rec.children) child.kill("SIGKILL");
+		for (const child of rec.children) killGroup(child);
 		rec.children.clear();
+	};
+	/** What an adapter command of this kind started, ended: the shell that ran it exited attached. */
+	const endStarted = (m, kind) => {
+		if (m === undefined) return;
+		if (kind === "start") m.init = undefined;
+		if (kind === "serve") m.box.served = false;
+		if (kind === "mount") m.box.mounted = undefined;
 	};
 
 	for (const other of others) {
@@ -172,67 +180,134 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		records.set(id, { id, name: other.name, labels: { ...(other.labels ?? {}) }, status: other.status ?? "running", vcpuCount: 1, memSizeMiB: 2048, mounts: [], createdAt: now(), children: new Set(), machine: undefined, network: undefined });
 	}
 
-	/** One process: the fake host's (an adapter command) or a real one (anything else), as a SandboxProcess. */
-	async function processOf(rec, argv) {
+	/**
+	 * The command's shell around one inner process ({ output, code, kill, sendInput, closeStdin }, code a promise of its
+	 * exit code, or undefined when it was killed): its output as it comes; then, unless killed, the exit marks; then the
+	 * grace, after which the shell exits, ending what it started (`kind`) if still attached.
+	 */
+	function shell(rec, inner, mark, kind) {
 		const id = randomUUID();
-		if (adapterCommand(argv)) {
+		const detach = deferred();
+		const exit = deferred();
+		let killed = false;
+		let attached = true;
+		const markOf = (code, stream) => ({ stream, offset: 0, data: new Uint8Array(Buffer.from(`\0${mark} ${code}\n`, "latin1")) });
+		const settled = inner.code.then((code) => {
+			if (killed || code === undefined) {
+				exit.resolve(undefined);
+				return undefined;
+			}
+			// The marks are written: the shell stays graceMs, then exits.
+			const timer = setTimeout(() => {
+				timers.delete(timer);
+				calls.push(["exit", rec.id, id, { attached }]);
+				if (attached) endStarted(fake.machines.get(rec.machine), kind);
+				exit.resolve(code);
+			}, graceMs);
+			timers.add(timer);
+			return code;
+		});
+		pending.add(exit.promise);
+		void exit.promise.then(() => pending.delete(exit.promise));
+		const output = {
+			async *[Symbol.asyncIterator]() {
+				let held;
+				for await (const chunk of inner.output) {
+					if (killed) return;
+					if (marks === "glued" && chunk.stream === "stdout") {
+						if (held) yield held;
+						held = chunk;
+						continue;
+					}
+					yield chunk;
+				}
+				const code = await settled;
+				if (killed || code === undefined) {
+					if (held) yield held;
+					return;
+				}
+				const [out, err] = [markOf(code, "stdout"), markOf(code, "stderr")];
+				const pieces =
+					marks === "split"
+						? [
+								{ ...out, data: out.data.subarray(0, 9) },
+								{ ...err, data: err.data.subarray(0, 4) },
+								{ ...out, data: out.data.subarray(9) },
+								{ ...err, data: err.data.subarray(4) },
+							]
+						: marks === "glued"
+							? [{ ...out, data: new Uint8Array(Buffer.concat([Buffer.from(held?.data ?? []), Buffer.from(out.data)])) }, err]
+							: [out, err];
+				for (const piece of pieces) {
+					if (!attached) return;
+					yield piece;
+				}
+				// The shell's grace: the stream stays open until it exits, or the host detaches.
+				await Promise.race([exit.promise, detach.promise]);
+			},
+		};
+		return {
+			id,
+			output,
+			sendInput: (data) => inner.sendInput(typeof data === "string" ? Buffer.from(data) : data),
+			closeStdin: () => inner.closeStdin(),
+			kill: async () => {
+				killed = true;
+				calls.push(["kill", rec.id, id]);
+				await inner.kill();
+				exit.resolve(undefined);
+			},
+			disconnect: async () => {
+				calls.push(["disconnect", rec.id, id]);
+				attached = false;
+				detach.resolve();
+			},
+			wait: async () => {
+				const code = await exit.promise;
+				return killed || code === undefined ? { status: "cancelled", stdout: "", stderr: "" } : { status: code === 0 ? "completed" : "failed", exitCode: code, stdout: "", stderr: "" };
+			},
+		};
+	}
+
+	/** One process, under the command's shell: the fake host's (an adapter command) or a real one (anything else). */
+	async function processOf(rec, argv, mark) {
+		const kind = adapterKind(argv);
+		if (kind !== undefined) {
 			const proc = await fake.host.exec(rec.machine, argv, { timeoutMs: 2_000 });
-			return {
-				id,
-				output: merged(proc.stdout, proc.stderr),
-				sendInput: (data) => proc.write(typeof data === "string" ? Buffer.from(data) : data),
-				closeStdin: () => proc.end(),
-				kill: () => proc.kill(),
-				disconnect: async () => {},
-				wait: async () => {
-					const code = await proc.wait();
-					return { status: code === 0 ? "completed" : "failed", exitCode: code, stdout: "", stderr: "" };
-				},
-			};
+			return shell(rec, { output: merged(proc.stdout, proc.stderr), code: proc.wait(), sendInput: (data) => proc.write(data), closeStdin: () => proc.end(), kill: () => proc.kill() }, mark, kind);
 		}
 		if (argv[0] === "cat" && argv.length === 2 && argv[1].startsWith("/")) {
 			// One file of the sandbox's own, read from its machine, never this host's.
 			const bytes = fake.machines.get(rec.machine)?.files.get(argv[1]);
-			const { PassThrough } = await import("node:stream");
 			const [out, err] = [new PassThrough(), new PassThrough()];
 			if (bytes === undefined) err.end(`cat: ${argv[1]}: No such file or directory\n`);
 			else err.end();
 			out.end(bytes ?? Buffer.alloc(0));
-			const code = bytes === undefined ? 1 : 0;
-			return {
-				id,
-				output: merged(out, err),
-				sendInput: async () => {},
-				closeStdin: async () => {},
-				kill: async () => {},
-				disconnect: async () => {},
-				wait: async () => ({ status: code === 0 ? "completed" : "failed", exitCode: code, stdout: "", stderr: "" }),
-			};
+			return shell(rec, { output: merged(out, err), code: Promise.resolve(bytes === undefined ? 1 : 0), sendInput: async () => {}, closeStdin: async () => {}, kill: async () => {} }, mark, undefined);
 		}
-		const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+		// A process group of its own, so a kill ends what it started too (a shell's sleep), as the sandbox's kill does.
+		const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"], detached: true });
 		spawned.add(child);
 		rec.children.add(child);
-		let killed = false;
-		const ended = new Promise((done) => child.on("close", (code, signal) => done({ code, signal })));
 		child.stdin.on("error", () => {});
-		return {
-			id,
-			pid: child.pid,
-			output: merged(child.stdout, child.stderr),
-			sendInput: (data) => new Promise((done, fail) => child.stdin.write(typeof data === "string" ? Buffer.from(data) : Buffer.from(data), (error) => (error ? fail(error) : done()))),
-			closeStdin: async () => void child.stdin.end(),
-			kill: async () => {
-				killed = true;
-				calls.push(["kill", rec.id, id]);
-				child.kill("SIGKILL");
-			},
-			disconnect: async () => {},
-			wait: async () => {
-				const { code } = await ended;
+		const code = new Promise((done) =>
+			child.on("close", (exitCode) => {
 				rec.children.delete(child);
-				return killed || code === null ? { status: "cancelled", stdout: "", stderr: "" } : { status: code === 0 ? "completed" : "failed", exitCode: code, stdout: "", stderr: "" };
+				done(exitCode === null ? undefined : exitCode);
+			}),
+		);
+		return shell(
+			rec,
+			{
+				output: merged(child.stdout, child.stderr),
+				code,
+				sendInput: (data) => new Promise((done, fail) => child.stdin.write(Buffer.from(data), (error) => (error ? fail(error) : done()))),
+				closeStdin: async () => void child.stdin.end(),
+				kill: async () => killGroup(child),
 			},
-		};
+			mark,
+			undefined,
+		);
 	}
 
 	/** A Sandbox as the SDK gives one: its fields as last read, its calls reading the record live. */
@@ -257,13 +332,13 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const now = record(rec.id);
 				if (now.status !== "running") throw new ArchilApiError(409, "sandbox_not_running", `Sandbox ${rec.id} is ${now.status}, not running`);
 				if (options.terminal) throw new Error("the fake runs no PTY: the provider asks for none");
-				return processOf(now, argvOf(command, options.env));
+				const { argv, mark } = argvOf(command, options.env);
+				return processOf(now, argv, mark);
 			},
 			async stop() {
 				calls.push(["stop", rec.id]);
 				const now = record(rec.id);
 				if (now.status === "pausing") throw new ArchilApiError(409, "sandbox_pausing", "a pause is in progress");
-				flush(now);
 				endProcesses(now);
 				now.status = "stopped";
 				return sandboxOf(now);
@@ -298,7 +373,6 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			async delete() {
 				calls.push(["delete", rec.id]);
 				const now = record(rec.id);
-				flush(now);
 				endProcesses(now);
 				now.status = "deleted";
 				const m = fake.machines.get(now.machine);
@@ -311,16 +385,15 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	const sandboxes = {
 		async create(request = {}, options = {}) {
 			calls.push(["create", structuredClone(request), structuredClone(options)]);
+			const labels = Object.entries(request.labels ?? {});
+			if (labels.length > ARCHIL_LABEL_COUNT) throw new ArchilApiError(400, "invalid_request", `at most ${ARCHIL_LABEL_COUNT} labels`);
+			for (const [key, value] of labels) {
+				if (typeof value !== "string" || !ARCHIL_LABEL_VALUE.test(value)) throw new ArchilApiError(400, "invalid_request", `label ${key}: value must be 1-63 characters of letters, digits, '.', '_' or '-'`);
+			}
 			const id = randomUUID();
 			const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
 			const mounts = (request.mounts ?? []).map((mount) => ({ diskId: mount.disk, path: mount.path ?? "/mnt/archil", ...(mount.subdirectory === undefined ? {} : { subdirectory: mount.subdirectory }), readOnly: Boolean(mount.readOnly), conditional: Boolean(mount.conditional) }));
-			// Archil mounts the disk's subdirectory at its path: the machine's mount table shows it there.
-			const at = mounts.find((mount) => mount.path === WORKSPACE);
-			if (at) m.box.mounted = { disk: at.diskId, region, folder: at.subdirectory ?? "" };
-			// The disk's subdirectory, as the sandbox finds it at /workspace from its first boot.
-			const disk = at === undefined ? undefined : { disk: at.diskId, folder: at.subdirectory ?? "" };
-			for (const [key, bytes] of disk === undefined ? [] : diskOf(disk.disk)) if (key.startsWith(`${disk.folder}/`)) m.files.set(`${WORKSPACE}/${key.slice(disk.folder.length + 1)}`, bytes);
-			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, mounts, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, baseImage: request.baseImage, disk };
+			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, mounts, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, baseImage: request.baseImage };
 			records.set(id, rec);
 			return sandboxOf(rec);
 		},
@@ -349,29 +422,15 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		fake,
 		spawned,
 		machineOf,
-		/**
-		 * A fresh run folder, agents/conformance/runs/<run>/work on disk `disk` (DISK by default), and the disk mount that
-		 * reaches it: read and written from outside through the disk, as the disk's file API does (conformance RunFolder).
-		 */
-		diskFolder({ disk = DISK } = {}) {
-			const run = `c${randomBytes(6).toString("hex")}`;
-			const folder = `agents/conformance/runs/${run}/work`;
-			const files = diskOf(disk);
-			return {
-				mount: { kind: "disk", disk, region, folder },
-				run,
-				read: async (path) => files.get(`${folder}/${path}`),
-				write: async (path, data) => void files.set(`${folder}/${path}`, data),
-				close: async () => {
-					for (const key of [...files.keys()]) if (key.startsWith(`${folder}/`)) files.delete(key);
-				},
-			};
-		},
 		/** Every call of a name, as recorded. */
 		named: (name) => calls.filter(([what]) => what === name),
-		/** Every real process this fake started, ended. */
+		/** Every shell exit pending now, settled: each process's grace run out. */
+		exits: () => Promise.all([...pending]),
+		/** Every real process this fake started, ended, and every shell's grace timer cleared. */
 		cleanup: () => {
-			for (const child of spawned) child.kill("SIGKILL");
+			for (const child of spawned) killGroup(child);
+			for (const timer of timers) clearTimeout(timer);
+			timers.clear();
 		},
 	};
 }

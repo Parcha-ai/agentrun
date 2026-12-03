@@ -16,8 +16,9 @@ import { type ArchilOptions, type ArchilProvider, create } from "../archil.js";
 import { boxImageRef } from "../box-image.js";
 import { COMPUTER_LABEL } from "../drift.js";
 import type { HostCall, Machine, MachineHost } from "../host.js";
+import { unpackLabels } from "../hosted/values.js";
 import { WORKSPACE } from "../mount.js";
-import { type ArchilMountOptions, archilMountFor } from "./archil.js";
+import { ARCHIL_ENV, type ArchilMountOptions, archilMountFor } from "./archil.js";
 import { type Env, type HostedModuleOptions, hostedModule, keyPrint, lifetimeFromEnv, requiredSecret, setOptions } from "./module-kit.js";
 import type { Case, CaseContext, RunFolder } from "./types.js";
 
@@ -72,17 +73,31 @@ export async function conformanceImage(): Promise<string> {
 }
 
 /** A fresh run folder for an Archil mount (./archil.ts archilMountFor), behind this module's live switch. */
-export const mountFor = archilMountFor(archilSandbox.live);
+const archilMount = archilMountFor(archilSandbox.live);
+/** The names only a mount sets: this module's own key and region (the other two of ARCHIL_ENV) are always set. */
+const MOUNT_ONLY = [ARCHIL_ENV.archilDisk, ARCHIL_ENV.archilToken, ARCHIL_ENV.archilS3Url];
+/** The mount cases' run folder (./archil.ts archilMountFor), skipped when none of the names only a mount sets is set; one
+ *  of them set without the rest is still the mistake archilSettings says. */
+export const mountFor: typeof archilMount = async (kind, options = {}) => {
+	const env = options.env ?? process.env;
+	return MOUNT_ONLY.some((name) => env[name]) ? archilMount(kind, options) : undefined;
+};
 
 /** The host's calls beside MachineHost's that these cases make: an Archil host's stop. */
 type ParkingHost = MachineHost & { stop?(id: string, ctx: HostCall): Promise<void> };
 
 /**
- * The machines of the account listed with the computers' label and these labels: those a sweep of them would delete.
- * The host keeps the computers' name prefix and every label itself (ArchilHost.list).
+ * The machines of the account with the computers' label and these labels: those a sweep of them would delete. The host
+ * keeps the computers' name prefix (ArchilHost.list), and stores the labels packed (facts.labels.packed): each machine's
+ * are unpacked (hosted/values.ts unpackLabels) before they are matched, as the adapter's own listing reads them.
  */
-export function leftovers(host: MachineHost, labels: Record<string, string>, ctx: HostCall): Promise<Machine[]> {
-	return host.list({ ...labels, [COMPUTER_LABEL]: "1" }, ctx);
+export async function leftovers(host: MachineHost, labels: Record<string, string>, ctx: HostCall): Promise<Machine[]> {
+	const asked = Object.entries({ ...labels, [COMPUTER_LABEL]: "1" });
+	const listed = await host.list({}, ctx);
+	return listed.filter((machine) => {
+		const read = unpackLabels(machine.labels) ?? machine.labels;
+		return asked.every(([name, value]) => read[name] === value);
+	});
 }
 
 /** Deletes every leftover of these labels, each by stop then delete (ArchilHost.delete); answers their ids. */
