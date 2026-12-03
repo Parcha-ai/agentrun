@@ -102,6 +102,16 @@ console.error('No release before this one has a launcher to upload.');
 if (process.env.OLDER_LAUNCHERS_FAIL) { console.error('the release runs could not be read'); process.exit(1); }
 console.log(tag === 'latest' && process.env.NEWER_LAUNCHER ? 'superseded\\nA newer release uploaded its launcher before this one: ' + process.env.NEWER_LAUNCHER + '. This launcher goes out under the superseded tag, so latest never moves back to it.' : tag);
 `;
+// Stub of the listing-lag measurement (scripts/release-listing-lag.mjs): logs that it ran, with the packages whose uploads the
+// publish steps recorded, in order, and prints a line for the step summary; LAG_FAIL makes it fail, as a crash would.
+const lag = `import { appendFileSync, readFileSync } from 'node:fs';
+const uploaded = readFileSync('.release/publish/uploaded', 'utf8').split('\\n').filter(Boolean);
+if (!uploaded.every(line => /^[a-c] \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z$/.test(line))) { console.error('bad upload line'); process.exit(2); }
+appendFileSync('events.log', 'listing-lag ' + uploaded.map(line => line.split(' ')[0]).join(',') + '\\n');
+if (process.env.LAG_FAIL) process.exit(1);
+console.log('| lag table |');
+`;
+const LAG_LINE = '| lag table |\n';
 const FLOOR = '0.1.0-beta.68';
 const manifests = { a: { name: '@scope/a', version: '0.1.0-beta.99' }, b: { name: '@scope/b', version: '0.1.0-beta.99' }, c: { name: '@scope/launcher', version: '0.4.38', agentrun: { hostedServeFloor: FLOOR } } };
 // npm's dist-tags for each package unless a run names its own: older than every version this release publishes.
@@ -168,6 +178,7 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/hosted-serve-floor.mjs'), hold);
     await writeFile(join(dir, 'scripts/publish-dist-tag.mjs'), distTag(`http://127.0.0.1:${server.address().port}${prefix}/`));
     await writeFile(join(dir, 'scripts/release-cut.mjs'), cut);
+    await writeFile(join(dir, 'scripts/release-listing-lag.mjs'), lag);
     await writeFile(join(dir, '.release/release-plan.json'), JSON.stringify({ packages: ['a', 'b', 'c'].map(directory => ({ directory, filename: `${directory}.tgz` })) }));
     // Stub npm: records every command line, and each publish as it starts and, a moment later, as it ends, so publishes that
     // overlap can be seen to; a package named in PUBLISH_FAILS is refused, as npm refuses a publish it cannot complete.
@@ -200,7 +211,9 @@ async function publishRuns(runs) {
       const events = (await readFile(join(dir, 'events.log'), 'utf8')).trim().split('\n').filter(Boolean);
       const npm = (await readFile(join(dir, 'npm.log'), 'utf8')).trim().split('\n').filter(Boolean);
       const outputs = Object.fromEntries((await readFile(output, 'utf8')).split('\n').filter(Boolean).map(line => line.split(/=(.*)/s).slice(0, 2)));
-      results.push({ ...result, events: events.slice(seen), asked: [...asked], registryAsked: [...registryAsked], npm: npm.slice(seenNpm), outputs, summary: await readFile(summary, 'utf8'),
+      // `summary` is what the steps warned in the step summary; the listing-lag table, always there once the verification ran, is apart.
+      const said = await readFile(summary, 'utf8');
+      results.push({ ...result, events: events.slice(seen), asked: [...asked], registryAsked: [...registryAsked], npm: npm.slice(seenNpm), outputs, summary: said.replace(LAG_LINE, ''), lagTable: said.includes(LAG_LINE),
         receipts: { a: await receipt('a'), b: await receipt('b'), c: await receipt('c') } });
       seen = events.length;
       seenNpm = npm.length;
@@ -246,6 +259,31 @@ test('only the launcher waits for the registry to list the packages it pins, bes
   assert.deepEqual(publishes(events), ['publish a', 'publish b', 'publish c']);
   assert.deepEqual(events.filter(event => /^verified /.test(event)).sort(), ['verified a', 'verified b', 'verified c']);
   assert.ok(events.indexOf('pins-listed c') < events.indexOf('older-launchers latest') && events.indexOf('older-launchers latest') < events.indexOf('publish-start c'), `then it waits for the older releases' launchers, then goes out: ${events.join(', ')}`);
+});
+
+// The listing lag is measured from the time each upload ended, so the step records it as npm accepts each one, the launcher's too;
+// the measurement runs once every package was waited for, and only measures.
+test('each upload npm accepted is recorded with its time, and the lag is measured once every package was verified, into the summary', async () => {
+  const { status, stderr, events, summary, lagTable } = await publish({ FIRST_UPLOADS: 'b' });
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(events.filter(event => event.startsWith('listing-lag ')), ['listing-lag b,a,c'], 'the first upload, then the others, then the launcher');
+  assert.ok(['a', 'b', 'c'].every(pkg => events.indexOf(`verified ${pkg}`) < events.indexOf('listing-lag b,a,c')), events.join(', '));
+  assert.equal(lagTable, true);
+  assert.equal(summary, '', 'nothing else is said');
+  const refused = await publish({ PUBLISH_FAILS: 'a', BAD: 'b' });
+  assert.equal(refused.status, 1);
+  assert.deepEqual(refused.events.filter(event => event.startsWith('listing-lag ')), ['listing-lag b,c'], 'a refused upload is not recorded, and a failed verification still gets its lags');
+  const crashed = await publish({ LAG_FAIL: '1' });
+  assert.equal(crashed.status, 0, 'a measurement that fails does not fail the release');
+  assert.match(crashed.stdout, /::warning::npm's listing lag could not be measured\./);
+});
+
+test('a re-run measures only its own uploads: what an earlier attempt uploaded is not measured again', async () => {
+  const [first, again] = await publishRuns([{ PUBLISH_FAILS: 'a' }, {}]);
+  assert.equal(first.status, 1);
+  assert.deepEqual(first.events.filter(event => event.startsWith('listing-lag ')), ['listing-lag b,c']);
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(again.events.filter(event => event.startsWith('listing-lag ')), ['listing-lag a'], 'the re-run uploaded a alone');
 });
 
 test('pins npm never lists hold the launcher back as a refused publish: the others are published and verified, and the step fails naming it', async () => {

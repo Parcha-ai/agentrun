@@ -325,6 +325,8 @@ jobs:
           : > .release/publish/published
           : > .release/publish/refused
           : > .release/publish/held
+          # When npm accepted each upload, for the lag before npm listed it (scripts/release-listing-lag.mjs, in the verification).
+          : > .release/publish/uploaded
           # Published as latest: npm's package page shows the README of the publish that carried the latest tag, and moving latest
           # later with dist-tag carries no README. A held launcher goes out at next, and a package whose tag npm already holds at a
           # newer version under superseded (above). Each publish's output is kept in .release/ and printed once it ends. The
@@ -333,7 +335,8 @@ jobs:
             local archive tag
             archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === process.argv[1]).filename' "$1")"
             tag="$(cat ".release/check/$1/tag")"
-            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$1.log" 2>&1
+            npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ > ".release/publish-$1.log" 2>&1 || return
+            echo "$1 $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >> .release/publish/uploaded
           }
           # What one upload did (the package, the upload's exit status), and its output.
           record() {
@@ -397,6 +400,7 @@ jobs:
               echo "${out#*$'\n'}"
             fi
             npm publish ".release/packages/$archive" --ignore-scripts --access public --tag "$tag" --provenance --registry=https://registry.npmjs.org/ || return
+            echo "$1 $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >> .release/publish/uploaded
             # The record a re-run reads back from this attempt's log (release-cut.mjs --earlier-launcher-tag): the tag it went out under.
             echo "The launcher $1 went out under $tag."
           }
@@ -464,6 +468,10 @@ jobs:
               behind+=("$package")
             fi
           done
+          # How long npm took to list each upload, now that every one was waited for: a table in the step summary, and
+          # .release/listing-lag.json in the release's evidence. It only measures: a release it could not measure is a warning, never
+          # a failed step.
+          node scripts/release-listing-lag.mjs >> "$GITHUB_STEP_SUMMARY" || echo "::warning::npm's listing lag could not be measured."
           [ "${#refused[@]}" -eq 0 ] || { echo "npm refused publishing ${refused[*]}; every package published was verified" >&2; exit 1; }
           [ "${#bad[@]}" -eq 0 ] || { echo "a published package failed verification against the registry: ${bad[*]}" >&2; exit 1; }
           [ "${#behind[@]}" -eq 0 ] || { echo "npm's latest names an older version than ${behind[*]} published as latest" >&2; exit 1; }
