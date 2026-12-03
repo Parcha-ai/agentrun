@@ -20,6 +20,11 @@ import { carriedLedger } from "../paid-calls.js";
 import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
 import type { JournalReads, Store } from "../store/store.js";
+import { stepLine } from "../step-marks.js";
+
+/** When this module's body began, after every import (secrets.js's too), on the process's own clock from its start
+ *  (performance.timeOrigin): its `child.import` step, said at the claim's start, once the run's id is known. */
+const importedMs = performance.now();
 
 /** How often the run's process reads its loop's held state (LoopDeps.live) and posts it to its runner when it moved: the
  *  runner's live ticker reads the newest it was posted. */
@@ -106,6 +111,9 @@ channel.expose("loop", async (method, args) => {
       const store = channel.remote<Store>("store", { where: init.where, readJournal });
       const journal = remoteJournal(init.claim);
       const deps = childDeps(init, store, journal, held, channel);
+      // The process's start to its first line (step-marks.ts), ended when its imports were: posted to its runner's log.
+      const importedAt = Math.round(performance.timeOrigin + importedMs);
+      deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));
       let read: (() => HeldState | undefined) | undefined;
       const loopDeps: LoopDeps = {
         journal: () => journal,

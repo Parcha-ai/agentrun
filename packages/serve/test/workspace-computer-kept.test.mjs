@@ -33,6 +33,8 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { memoryIntervals } from "./memory-intervals.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
+/** A log line that is no step mark (step-marks.ts): the claim's computer says its steps on the same log. */
+const notStep = (line) => !/ event=step /.test(line);
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 function scratch() {
@@ -1665,7 +1667,7 @@ test("a kept Docker sandbox its provider refuses to attach again (its proxy made
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: it couldn't be taken back. It's a new sandbox: the one before is gone, with what was on it.");
   assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, refused: true });
-  assert.deepEqual(logged, [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${words}`], "the provider's words on the log alone");
+  assert.deepEqual(logged.filter(notStep), [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${words}`], "the provider's words on the log alone");
   assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true, "its delete at the launch marked its row ended");
   await resumed.release();
 });
@@ -1690,7 +1692,7 @@ test("a kept Docker sandbox whose runner is gone and whose take-back its provide
   plainOf(ready);
   assert.equal(ready, "The sandbox is ready: Linux (amd64), from Docker. The sandbox wasn't kept: the runner that kept it is gone. It's a new sandbox: the one before is gone, with what was on it.");
   assert.deepEqual(resumed.replaced, { kind: "sandbox", folderKept: false, lost: true, refused: true });
-  assert.deepEqual(logged, [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${DOCKER_MOUNTS_REFUSAL}`]);
+  assert.deepEqual(logged.filter(notStep), [`run run-1's kept sandbox c1 could not be taken back, so the claim goes on on a new one: ${DOCKER_MOUNTS_REFUSAL}`]);
   assert.equal((await readKept(one.store.settings, "run-1"))?.ended, true, "the launch's delete marked its row ended: nothing is left for a janitor");
   await resumed.release();
   // The run ends with the claim at epoch 5: its end removes the row.
@@ -1986,7 +1988,7 @@ test("an interval that can't be written never fails the claim: it is said on the
   const held = await one.claim(3, { log: (line) => void said.push(line) });
   assert.equal(held.computer.kind, "desktop");
   assert.equal(await held.park(), true, "its park keeps it as before");
-  assert.deepEqual(said, ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
+  assert.deepEqual(said.filter(notStep), ["the computer interval of e2b c1 (run run-1) was not written: the store is down", "the computer interval of e2b c1 was not written: the store is down"]);
 });
 
 // A computer's time on the run's ledger (compute-cost.ts), priced by the operator's per-resource settings: its first

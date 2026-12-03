@@ -36,6 +36,7 @@ import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
+import { stepMarks, stepNow } from "../step-marks.js";
 
 /** The setting kind (what an agent is given, not a computer's capabilities().kind), a machine's kind and groups, and one
  *  provider of the kind registry: the computer module's own types. Where a run's shell is: the kernel registry's. */
@@ -633,6 +634,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           throw failure(error, `${entry.label} could not start a ${kind} computer`, "claim-disk", "Archil", "disk");
         }
       };
+      // The start's step marks (step-marks.ts) on the claim's log, where it was told one.
+      const mark = stepMarks(told.runId, tell?.log);
       let stored: StoredFolder | undefined;
       // The run's folder made ready for a new computer: a synced folder's store read whole (held to the caps before
       // anything is rented), and its mount (an Archil mount's credential minted).
@@ -648,8 +651,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
             throw isOwnWords(error) ? unavailable(`${aLabel(entry.label, true)} ${kind} can't hold this run's folder: ${error.message.replace(/\.$/, "")}.`) : failure(error, `${aLabel(entry.label, true)} ${kind} can't hold this run's folder`, "claim-disk", "Archil", "disk");
           }
         }
+        const at = stepNow();
         try {
-          return !mounts ? undefined : folder === "sync" ? { kind: "sync" } : await workspace.mountSpec();
+          const mount: MountSpec | undefined = !mounts ? undefined : folder === "sync" ? { kind: "sync" } : await workspace.mountSpec();
+          // Its mount's spec: an Archil folder's mount credential minted here.
+          if (mount?.kind === "archil") mark("computer.mount_spec", at);
+          return mount;
         } catch (error) {
           // The run's mount credential, minted at Archil's control API (archil-claim.ts): a refused mint or token-user
           // listing is Archil's, carried as the claim's refusal's cause; the claim's own refusal, and a workspace that
@@ -676,7 +683,9 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         let diskSaid: string | undefined;
         const noted = notingStore(store, (words) => { diskSaid ??= words; });
         try {
+          const at = stepNow();
           held.folder = again ? await pullFolder(noted, own, signal) : await holdSynced(noted, own, stored!, signal);
+          mark("computer.folder", at, { vendor: entry.id });
         } catch (error) {
           const lead = `${entry.label} could not start a ${kind} computer`;
           throw diskSaid === undefined ? failure(error, lead, "claim-sync") : unavailable(`${lead}: the run's folder could not be kept on its disk: ${diskSaid}`);
@@ -690,10 +699,15 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       if (again) {
         await emptied();
         launched = again;
+        mark("computer.launch", stepNow(), { vendor: entry.id, kept: 1 });
       } else {
         const mount = later ? undefined : await readied();
         try {
+          const at = stepNow();
           launched = await side.launch(entry, { kind, keys, configuration, ...(mount ? { mount } : {}), ...(gpu ? { gpu: { type: gpu.type, count: gpu.count } } : {}), ...(persistent ? { persistent: true as const } : {}), ...(later ? { lazy: later } : {}), ...(signal ? { signal } : {}) });
+          // The whole launch (image, vendor, connect): its parts are the computer.* marks inside it. A lazy sandbox's
+          // launch makes nothing: its parts are marked at the run's first call of it.
+          mark("computer.launch", at, { vendor: entry.id, ...(later ? { lazy: 1 } : {}) });
         } catch (error) {
           throw await launchFailure(error);
         }

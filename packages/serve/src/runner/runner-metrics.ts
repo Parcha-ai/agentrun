@@ -19,6 +19,7 @@
 //   an alert: a runner that can't count a run's files (its Archil key, its disk) fails every end the same way.
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { logLine } from "../print.js";
+import { stepLine } from "../step-marks.js";
 import type { RunnerEvent } from "./runner.js";
 
 /** How often a runner says its gauge line. */
@@ -44,6 +45,9 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
       return logLine("runner_drained", { runner, ms: event.ms, held: event.held, left: event.left });
     case "census-failed":
       return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause });
+    case "step":
+      // A run's step mark the runner says itself (step-marks.ts): the one step line every site says, no runner field.
+      return stepLine(event.runId, event.step, event.ms, event.fields, event.at);
     default:
       return undefined;
   }

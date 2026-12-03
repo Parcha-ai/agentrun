@@ -642,6 +642,10 @@ export interface ModelProxyHooks {
   /** When a paid request's response headers arrive, before its body: the ids they give it (`providerIdsOf`), so a
    *  request a crash cuts off after this point is known to have reached the provider, under those ids. */
   responded?(ids: Record<string, string>, ticket?: unknown): Promise<void>;
+  /** Once per paid request of the harness's own (never the host's side request), as its successful stream first shows
+   *  the model's output (outputBeganIn), read of each whole event (eventReader), before the client has the piece that
+   *  ends it: a timing mark, never awaited; a throw is dropped. */
+  began?(ticket?: unknown): void;
   /** A note the host has for the session's next main-model request (the spend cap's wrap-up), taken by this call: the
    *  proxy asks only for a paid request on the session's model whose policy can place one (`addNote`), with that request
    *  as its client sent it (NoteRequest: its input bound and output asks, measured before the note is placed). */
@@ -1987,6 +1991,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let answered: { ok: boolean } | undefined;
     /** That the provider's answer began, with its status: what a client that left before the end had of it. */
     let began: { ok: boolean; status: number } | undefined;
+    /** Whether the host's `began` is still to be told of this request's first output (a paid stream of the harness's). */
+    let outputUntold = hooks.began !== undefined;
     /** The code of the provider's fetch failing before any response (rejectionCode): a connect-phase one never left. */
     let failedCode: string | undefined;
     let watchEnd: (() => void) | undefined;
@@ -2253,8 +2259,20 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
               line = "";
             }
           }
-          // Then each event this piece ends, whole: an error event, and a stop whose data spans several lines.
-          if (upstream.ok) for (const event of events.push(text)) tellEvent(event);
+          // Then each event this piece ends, whole: an error event, a stop whose data spans several lines, and the model's
+          // first output, told once (a timing mark) of a paid stream of the harness's only: an event cut across pieces,
+          // mid-JSON included, is read once its last piece is here.
+          if (upstream.ok) {
+            for (const event of events.push(text)) {
+              tellEvent(event);
+              if (outputUntold && eventStream && !route.free && host === undefined && event.text !== undefined && outputBeganIn(event.text)) {
+                outputUntold = false;
+                try {
+                  hooks.began?.(ticket);
+                } catch {}
+              }
+            }
+          }
           // A whole JSON body (no event stream) may be printed across lines, so no one line holds its stop: while it fits the
           // window, it is read whole at each piece that may close it (ends in "}"), which is a few pieces, never one each.
           if (wholeBody === undefined && text.trimStart() !== "") wholeBody = (tail + text).trimStart().startsWith("{");

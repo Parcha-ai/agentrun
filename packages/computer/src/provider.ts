@@ -436,10 +436,29 @@ export interface KeyChoice {
  * create's context: requestId is the caller's id of this request, not of the computer (serve passes the run's claim; a
  * conformance run one per create). Required, with no generated fallback. Every provider names the computer from it
  * (computerNameFor), so a retry of the same request (a timeout, a crash between the vendor's answer and ours) finds
- * the computer the first one made instead of making a second; one that ended is refused as exists.
+ * the computer the first one made instead of making a second; one that ended is refused as exists. `mark`: told each of
+ * the create's own steps as it ends (CreateMark).
  */
 export interface CreateContext extends CallContext {
 	requestId: string;
+	mark?: CreateMark;
+}
+
+/**
+ * A create's step marks, the caller's: told once per step as it ends, with its name (stable, dotted, lowercase: list,
+ * create, running, upload, install, mount, init, hello, inside, listed, ...) and its length in ms. Steps alone: no
+ * value of the step (an id, a key, an output) is told. Told synchronously; a mark that throws is ignored.
+ */
+export type CreateMark = (step: string, ms: number) => void;
+
+/** `mark`'s step `step`, begun at `startedAt` (performance.now()), told as ended now; none told without a mark. */
+export function marked(mark: CreateMark | undefined, step: string, startedAt: number): void {
+	if (mark === undefined) return;
+	try {
+		mark(step, performance.now() - startedAt);
+	} catch {
+		// A caller's mark is never the create's failure.
+	}
 }
 
 /** A request id's most characters: it is hashed into the name, never sent. */
