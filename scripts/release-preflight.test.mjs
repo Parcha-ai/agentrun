@@ -633,13 +633,15 @@ test('a tag that carries no fragment needs a clean tree, as before', () => tagge
   await assert.rejects(checkReleaseTree(root, `v${version}`, version), /These changelogs are not the fold/);
 }));
 
-test('the release workflow folds what its tag carries after the daemon is built from the tagged tree, before it packs anything, and the preflight checks it after', () => {
+test('the release workflow folds what its tag carries first, before the queue\'s archives are checked against it and before anything is built or packed, and the preflight checks it after', () => {
   // The build, the fold and the checks are .github/actions/release-archives, run by the verify job or by the merge queue's run.
   const archives = readFileSync(new URL('../.github/actions/release-archives/action.yml', import.meta.url), 'utf8');
   const inArchives = text => { const index = archives.indexOf(text); assert.ok(index > 0, `the archives action runs ${text}`); return index; };
   const foldStep = inArchives('run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"');
-  // The daemon is built from the tree as tagged, before the fold edits it.
-  assert.ok(inArchives('run: pnpm --filter @parcha/agentrun-computer run build:daemon') < foldStep, 'after the daemon is built');
+  // The queue's archives are taken only when they pack this fold's changelogs (release-prebuilt.mjs --trust); nothing built reads
+  // a changelog, and the daemon's bytes are of its own source (computerd.json).
+  assert.ok(foldStep < inArchives('run: node scripts/release-prebuilt.mjs --trust'), 'before the queue\'s archives are checked');
+  assert.ok(foldStep < inArchives('run: pnpm run build'), 'before anything is built');
   assert.ok(foldStep < inArchives('run: pnpm run export:source'), 'before the source is exported');
   assert.ok(foldStep < inArchives('run: pnpm run verify:packages --console'), 'before the archives are packed and verified');
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');

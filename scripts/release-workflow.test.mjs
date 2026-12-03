@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { parse } from 'yaml';
+import { artifactName, JOB, RECEIPT_FILES, receiptName, SMOKE_JOB } from './release-prebuilt.mjs';
 
 const exec = promisify(execFile);
 
@@ -326,70 +327,106 @@ const archives = parse(readFileSync(new URL('../.github/actions/release-archives
 const archiveStep = pattern => archives.runs.steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
 const ci = parse(readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8'));
 
-test('the archives are built, checked and verified by one composite action, its fold after computerd is built, the changelogs kept with them', () => {
+test('the archives are built, checked and verified by one composite action, its fold first, the changelogs kept with them', () => {
   assert.equal(archives.runs.using, 'composite');
   pinned(archives.runs.steps.filter(step => !step.uses?.startsWith('./')));
   for (const step of archives.runs.steps.filter(step => step.run)) assert.equal(step.shell, 'bash', 'a composite step names its shell');
   const order = [
+    /^node scripts\/changes\.mjs --fold "\$\{RELEASE_VERSION#v\}"$/,
     /^node scripts\/release-prebuilt\.mjs --wait-minutes 3$/,
     /^actions\/download-artifact@[0-9a-f]{40}$/,
-    /^node scripts\/release-prebuilt\.mjs --trust$/,
+    /^node scripts\/release-prebuilt\.mjs --trust "\$RUNNER_TEMP\/queue-receipts"$/,
     /^rm -rf \.release$/,
     /^pnpm install --frozen-lockfile --ignore-scripts$/,
     /^pnpm run build$/,
     /^actions\/setup-go@/,
     /^pnpm --filter @parcha\/agentrun-computer run build:daemon$/,
-    /^node scripts\/changes\.mjs --fold "\$\{RELEASE_VERSION#v\}"$/,
     /^node scripts\/generate-author-contract\.mjs --check$/,
     /^pnpm run export:source$/,
-    /^pnpm run verify:packages --console$/,
+    /^pnpm run verify:packages --console \$STAGE_FLAG$/,
     /^pnpm run verify:source$/,
     /git rev-parse 'HEAD\^\{tree\}' > \.release\/tree/,
   ].map(archiveStep);
   assert.ok(order.every(at => at >= 0), 'every step is there');
-  assert.deepEqual([...order].sort((x, y) => x - y), order, 'in this order: the queue\'s archives are looked for before anything is built, and the daemon is built from the tree as it is, before the fold edits it');
+  assert.deepEqual([...order].sort((x, y) => x - y), order, 'in this order: the fold first, so the queue\'s archives are taken only when they pack its changelogs, and the queue\'s archives looked for before anything is built');
   assert.equal(archives.runs.steps[archiveStep(/--fold/)].env.RELEASE_VERSION, '${{ inputs.version }}');
-  assert.equal(archives.runs.steps[archiveStep(/^pnpm run verify:packages --console$/)].env.AGENTRUN_AUDIT, 'report', 'the audit is report only in a release');
+  assert.equal(archives.runs.steps[archiveStep(/^pnpm run verify:packages /)].env.AGENTRUN_AUDIT, 'report', 'the audit is report only in a release');
   assert.match(archives.runs.steps.at(-1).run, /cp "\$file" "\.release\/changelog\/\$file"/, 'the folded changelogs go with the archives');
   assert.equal(archives.runs.steps[archiveStep(/build:daemon$/)].env.GOFLAGS, '-buildvcs=false', 'the daemon\'s bytes do not depend on the commit holding the tree');
 });
 
-test('before anything is built, the action looks for the queue\'s archives, and builds, checks and verifies nothing only when each is the one the queue verified', () => {
+// Which of the action's steps run, with archives that are not the queue's (or none looked for), in `stage`: a step's `if` here is
+// one of the few shapes the test below pins, so this reads them as written.
+const runsIn = stage => archives.runs.steps.filter(step => {
+  if (step.if === undefined) return true;
+  if (/^(?:inputs\.find-prebuilt|steps\.(?:find|download|download-receipts)\.outcome|steps\.find\.outputs)/.test(step.if)) return false;
+  const [trusted, ...rest] = step.if.split(' && ');
+  assert.equal(trusted, "steps.trust.outputs.trusted != 'true'", step.if);
+  return rest.every(term => { const [, not] = term.match(/^inputs\.stage != '(\w+)'$/) ?? assert.fail(term); return not !== stage; });
+});
+const said = step => step.run ?? step.uses;
+
+test('before anything is built, the action looks for the queue\'s archives and receipts, and builds, checks and verifies nothing only when each archive is the one the queue packed and smoked', () => {
   assert.deepEqual(archives.inputs['find-prebuilt'], { description: archives.inputs['find-prebuilt'].description, required: false, default: 'false' });
   assert.deepEqual(archives.inputs['github-token'], { description: archives.inputs['github-token'].description, required: false, default: '' });
   assert.equal(archives.outputs['queue-verified'].value, "${{ steps.trust.outputs.trusted == 'true' }}", 'the caller\'s preflight knows there is no build to repack');
   const find = archives.runs.steps[archiveStep(/--wait-minutes 3$/)];
   assert.equal(find.id, 'find');
-  assert.equal(find.if, "inputs.find-prebuilt == 'true'", 'only where the caller asks: the merge queue\'s own job never looks');
+  assert.equal(find.if, "inputs.find-prebuilt == 'true'", 'only where the caller asks: the merge queue\'s own jobs never look');
   assert.equal(find.env.GH_TOKEN, '${{ inputs.github-token }}');
   assert.equal(find['continue-on-error'], undefined, 'it never fails: a lookup that fails is prebuilt=false');
-  const download = archives.runs.steps[archiveStep(/^actions\/download-artifact@/)];
+  const [download, receipts] = archives.runs.steps.filter(step => /^actions\/download-artifact@/.test(step.uses ?? ''));
   assert.equal(download.id, 'download');
   assert.equal(download.if, "steps.find.outputs.prebuilt == 'true'");
   assert.equal(download['continue-on-error'], true, 'an artifact that is gone, on a re-run after its retention, leaves the job to build and verify the tag');
   assert.deepEqual(download.with, { name: '${{ steps.find.outputs.prebuilt-artifact }}', 'run-id': '${{ steps.find.outputs.prebuilt-run }}', 'github-token': '${{ inputs.github-token }}', path: '.release' });
-  const trust = archives.runs.steps[archiveStep(/--trust$/)];
+  assert.equal(receipts.id, 'download-receipts');
+  assert.equal(receipts.if, "steps.download.outcome == 'success'");
+  assert.equal(receipts['continue-on-error'], true);
+  assert.deepEqual(receipts.with, { name: '${{ steps.find.outputs.prebuilt-receipt }}', 'run-id': '${{ steps.find.outputs.prebuilt-run }}', 'github-token': '${{ inputs.github-token }}', path: '${{ runner.temp }}/queue-receipts' }, 'the smoke\'s artifact goes beside .release/, never over the archives: --trust takes only its receipts');
+  const trust = archives.runs.steps[archiveStep(/--trust /)];
   assert.equal(trust.id, 'trust');
-  assert.equal(trust.if, "steps.download.outcome == 'success'", 'only archives that downloaded whole');
+  assert.equal(trust.if, "steps.download-receipts.outcome == 'success'", 'only archives and receipts that downloaded whole');
   assert.equal(trust['continue-on-error'], undefined, 'it never fails: archives it can\'t check are trusted=false');
   const untrusted = "steps.trust.outputs.trusted != 'true'";
-  assert.equal(archives.runs.steps[archiveStep(/^rm -rf \.release$/)].if, untrusted, 'whatever is not trusted goes, a partial download too');
+  const notSmoke = `${untrusted} && inputs.stage != 'smoke'`;
+  assert.equal(archives.runs.steps[archiveStep(/^rm -rf \.release$/)].if, notSmoke, 'whatever is not trusted goes, a partial download too; the smoke stage\'s .release/ is the archives it smokes');
   const building = [/^pnpm run build$/, /^actions\/setup-go@/, /build:daemon$/];
-  const verifying = [
+  const checking = [
     /^node scripts\/generate-author-contract\.mjs --check$/,
     /^node scripts\/check-typescript-floor\.mjs$/,
     /^node scripts\/check-codex-pins\.mjs$/,
     /^node scripts\/generate-schema\.mjs --check$/,
     /^pnpm run export:source$/,
     /^node scripts\/check-generated\.mjs$/,
-    /^pnpm run verify:packages --console$/,
-    /^pnpm run verify:source$/,
   ];
-  for (const pattern of [...building, ...verifying]) assert.equal(archives.runs.steps[archiveStep(pattern)].if, untrusted, `${pattern} runs unless the queue's archives are trusted`);
+  for (const pattern of [...building, ...checking]) assert.equal(archives.runs.steps[archiveStep(pattern)].if, notSmoke, `${pattern} runs unless the queue's archives are trusted, and not in the smoke stage`);
+  assert.equal(archives.runs.steps[archiveStep(/^pnpm run verify:packages /)].if, untrusted);
+  assert.equal(archives.runs.steps[archiveStep(/^pnpm run verify:source$/)].if, `${untrusted} && inputs.stage != 'pack'`, 'it installs the exported source from the registry: never in the pack stage');
   // The preflight reads pnpm-lock.yaml with yaml, a root devDependency (scripts/pnpm-lock.mjs), whichever archives the release has.
   assert.equal(archives.runs.steps[archiveStep(/^pnpm install /)].if, undefined, 'the install always runs: the preflight needs it with the queue\'s archives too');
-  for (const pattern of [/--fold/, /\.release\/tree/]) assert.equal(archives.runs.steps[archiveStep(pattern)].if, undefined, `${pattern} always runs`);
-  assert.equal(archives.runs.steps.filter(step => step.if !== undefined).length, building.length + verifying.length + 4, 'nothing else is conditional');
+  assert.equal(archives.runs.steps[archiveStep(/--fold/)].if, undefined, 'the fold always runs');
+  assert.equal(archives.runs.steps.filter(step => step.if !== undefined).length, building.length + checking.length + 8, 'nothing else is conditional');
+});
+
+test('the tree the merge queue cut stays in .release/tree with its archives: only a build here writes it', () => {
+  const kept = archives.runs.steps[archiveStep(/\.release\/tree/)];
+  assert.match(kept.run, /^\s*git rev-parse 'HEAD\^\{tree\}' > \.release\/tree$/m);
+  // With the queue's archives this would put this checkout's tree over the one the queue cut, which --trust and the preflight's
+  // --queue-verified compare with this tree: neither could then fail, and release-verified would name a tree nothing packed.
+  assert.equal(kept.if, "steps.trust.outputs.trusted != 'true' && inputs.stage != 'smoke'", 'not over the queue\'s tree, and not in the smoke stage, whose .release/ the pack stage wrote');
+  assert.equal(archives.runs.steps.filter(step => /\.release\/tree/.test(step.run ?? '')).length, 1, 'and no other step writes it');
+});
+
+test('the action\'s stages split the verification where the registry comes in: pack runs nothing from it, smoke builds nothing', () => {
+  assert.deepEqual(archives.inputs.stage, { description: archives.inputs.stage.description, required: false, default: 'all' });
+  const flag = archives.runs.steps[archiveStep(/^pnpm run verify:packages /)].env.STAGE_FLAG;
+  assert.equal(flag, "${{ inputs.stage == 'pack' && '--pack-only' || inputs.stage == 'smoke' && '--packed' || '' }}");
+  const [pack, smoke, all] = ['pack', 'smoke', 'all'].map(stage => runsIn(stage).map(said));
+  assert.ok(!pack.includes('pnpm run verify:source'), 'pack: no verify:source, which installs from the registry');
+  assert.deepEqual(pack.filter(line => /\b(?:npm|pnpm)\s+(?:i|install|ci|add|exec|dlx)\b|\bnpx\b|verify:/.test(line ?? '')), ['pnpm install --frozen-lockfile --ignore-scripts', 'pnpm run verify:packages --console $STAGE_FLAG'], 'pack: the lockfile\'s install, and verify:packages, which with --pack-only packs and installs nothing');
+  assert.deepEqual(smoke, ['node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"', 'pnpm install --frozen-lockfile --ignore-scripts', 'pnpm run verify:packages --console $STAGE_FLAG', 'pnpm run verify:source'], 'smoke: the install, then the smokes; nothing built, packed or written over the pack\'s .release/');
+  assert.deepEqual(all, archives.runs.steps.filter(step => step.if === undefined || step.if.startsWith("steps.trust.outputs.trusted != 'true'")).map(said), 'all: every step a build runs, as before the stages');
 });
 
 test('the verify job takes the queue\'s verified archives with the same action, or builds the tag, and its preflight knows which', () => {
@@ -422,50 +459,105 @@ test('the gate waits for nothing of the queue\'s: its checks only, in 10 minutes
   assert.ok(!JSON.stringify(jobs).includes('needs.gate.outputs'), 'no job reads an output the gate no longer has');
 });
 
-test('the merge queue cuts its own commit and keeps that cut\'s archives, named for its tree, without holding any merge', () => {
+// The merge queue's two jobs (ci.yml): release-archives makes the bytes npm gets, on a GitHub-hosted runner, and keeps them before
+// anything from the registry runs; release-smoke installs and smokes them in a job of its own, and keeps its receipts alone.
+const what = step => step.uses ? `uses ${step.uses.replace(/@.*$/, '')}${step.with?.stage ? ` ${step.with.stage}` : ''}` : `run ${step.run.trim().split('\n').at(-1)}`;
+
+test('the merge queue cuts its own commit and keeps that cut\'s archives, named for its tree, on a GitHub-hosted runner, before anything from the registry runs, without holding any merge', () => {
   const job = ci.jobs['release-archives'];
   assert.equal(job.if, "github.event_name == 'merge_group'");
-  for (const [name, other] of Object.entries(ci.jobs)) assert.ok(![other.needs ?? []].flat().includes('release-archives'), `${name} does not wait for it`);
+  assert.equal(job['runs-on'], 'ubuntu-latest', 'the bytes npm gets are made on a GitHub-hosted runner, as the release\'s own build');
+  for (const [name, other] of Object.entries(ci.jobs)) assert.deepEqual([other.needs ?? []].flat().filter(each => each === 'release-archives'), name === 'release-smoke' ? ['release-archives'] : [], `${name} does not wait for it`);
+  assert.deepEqual(job.outputs, { date: '${{ steps.date.outputs.date }}', tree: '${{ steps.cut.outputs.tree }}', 'alone-tree': '${{ steps.alone.outputs.tree }}' });
+  // Every step, in order. A step that installs or runs anything from the registry (verify:packages without --pack-only, verify:source,
+  // a smoke) is not among them: it would run on the runner that makes the archives.
+  assert.deepEqual(job.steps.map(what), [
+    'uses actions/checkout',
+    'uses actions/setup-node',
+    `run npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts`,
+    'run echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"',
+    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run git checkout -q --detach "$RELEASE_TAG"',
+    'uses ./.github/actions/release-archives pack',
+    'uses actions/upload-artifact',
+    'run node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run git clean -ffdxq',
+    'uses ./.github/actions/release-archives pack',
+    'uses actions/upload-artifact',
+  ]);
   const at = pattern => job.steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
   assert.equal(job.steps[at(/^actions\/checkout@/)].with['fetch-depth'], 0, 'the tags and main, as release-cut.yml has them');
-  assert.ok(at(/^npm install --global npm@11\.21\.0 "pnpm@/) >= 0, 'npm and pnpm as the publish job installs them');
   assert.equal(job.steps.filter(step => /^actions\/setup-node@/.test(step.uses ?? '')).every(step => step.with.cache === undefined), true, 'no dependency cache, as the publish job');
-  const cut = job.steps[at(/release-cut\.mjs/)];
-  assert.equal(cut.run, 'node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" >> "$GITHUB_OUTPUT"');
+  const cut = job.steps[at(/release-cut\.mjs --local --sha/)];
+  assert.equal(cut.id, 'cut');
+  assert.equal(cut.env.CUT_DATE, '${{ steps.date.outputs.date }}', 'dated as release-smoke cuts it again');
   const checkout = at(/^git checkout -q --detach "\$RELEASE_TAG"$/);
   const build = at(/^\.\/\.github\/actions\/release-archives$/);
   const upload = at(/^actions\/upload-artifact@[0-9a-f]{40}$/);
-  assert.ok(at(/release-cut\.mjs/) < checkout && checkout < build && build < upload, 'cut, check out the cut, build it, keep it');
   for (const step of [checkout, build, upload]) assert.equal(job.steps[step].if, "steps.cut.outputs.skip != 'true'");
-  assert.equal(job.steps[build].with.version, '${{ steps.cut.outputs.tag }}');
+  assert.deepEqual(job.steps[build].with, { version: '${{ steps.cut.outputs.tag }}', stage: 'pack' });
   const kept = job.steps[upload].with;
-  assert.equal(kept.name, 'release-archives-${{ steps.cut.outputs.tree }}', 'release-prebuilt.mjs\'s artifactName');
+  assert.equal(kept.name, `${artifactName('${{ steps.cut.outputs.tree }}')}`, 'release-prebuilt.mjs\'s artifactName');
   assert.equal(kept.path, '.release');
   assert.equal(kept['include-hidden-files'], true, 'upload-artifact skips a path that starts with a dot otherwise');
   assert.equal(kept['if-no-files-found'], 'error');
+  assert.equal(JOB, 'release-archives', 'the job release-prebuilt.mjs waits for, and takes the archives of only as it kept them');
 });
 
 // release-cut.yml folds the commits before a push into its release, or has released them alone, depending on when they were pushed.
-test('the merge queue also builds the cut that releases each commit before its own alone first, from a clean tree, under that tree\'s name', () => {
+test('the merge queue also packs the cut that releases each commit before its own alone first, from a clean tree, under that tree\'s name', () => {
   const { steps } = ci.jobs['release-archives'];
   const at = pattern => steps.findIndex(step => pattern.test(step.run ?? step.uses ?? ''));
-  const first = at(/^node scripts\/release-cut\.mjs --local --sha /);
-  const alone = at(/node scripts\/release-cut\.mjs --local --alone --sha "\$GITHUB_SHA" >> "\$GITHUB_OUTPUT"\n$/);
+  const alone = at(/node scripts\/release-cut\.mjs --local --alone --sha "\$GITHUB_SHA" --date "\$CUT_DATE" >> "\$GITHUB_OUTPUT"\n$/);
   const builds = steps.flatMap((step, index) => (step.uses === './.github/actions/release-archives' ? [index] : []));
   const uploads = steps.flatMap((step, index) => (/^actions\/upload-artifact@[0-9a-f]{40}$/.test(step.uses ?? '') ? [index] : []));
-  assert.equal(builds.length, 2);
-  assert.equal(uploads.length, 2);
-  assert.ok(first < builds[0] && builds[0] < uploads[0] && uploads[0] < alone, 'the cut with every commit is built and kept first');
   assert.equal(steps[alone].id, 'alone');
   assert.equal(steps[alone].if, "steps.cut.outputs.skip != 'true'", 'nothing to release, nothing to cut again');
-  assert.equal(steps[alone].env.RELEASE_TAG, '${{ steps.cut.outputs.tag }}');
+  assert.deepEqual(steps[alone].env, { RELEASE_TAG: '${{ steps.cut.outputs.tag }}', CUT_DATE: '${{ steps.date.outputs.date }}' });
   assert.match(steps[alone].run, /^git tag -d "\$RELEASE_TAG" > \/dev\/null\n/, 'the first cut\'s tag goes first: the second cut may make the same version');
   const checkout = at(/^git checkout -q --force --detach "\$RELEASE_TAG"\ngit clean -ffdxq\n$/);
-  assert.ok(alone < checkout && checkout < builds[1] && builds[1] < uploads[1], 'cut, a clean checkout of it, build, keep');
   assert.equal(steps[checkout].env.RELEASE_TAG, '${{ steps.alone.outputs.tag }}');
   for (const index of [checkout, builds[1], uploads[1]]) assert.equal(steps[index].if, "steps.alone.outputs.tag != ''", 'only when the second cut cut something');
-  assert.equal(steps[builds[1]].with.version, '${{ steps.alone.outputs.tag }}');
+  assert.deepEqual(steps[builds[1]].with, { version: '${{ steps.alone.outputs.tag }}', stage: 'pack' });
   assert.deepEqual(steps[uploads[1]].with, { ...steps[uploads[0]].with, name: 'release-archives-${{ steps.alone.outputs.tree }}' });
+});
+
+test('the merge queue smokes those archives in a job of its own, after they are kept, and keeps its receipts alone', () => {
+  const job = ci.jobs[SMOKE_JOB];
+  assert.equal(SMOKE_JOB, 'release-smoke');
+  assert.equal(job.needs, 'release-archives', 'it starts once the archives are kept, and runs nothing on their runner');
+  assert.equal(job.if, "github.event_name == 'merge_group' && needs.release-archives.outputs.tree != ''", 'no cut, nothing to smoke');
+  const receiptPaths = `${RECEIPT_FILES.map(file => `.release/${file}`).join('\n')}\n`;
+  const steps = job.steps;
+  assert.deepEqual(steps.map(what), [
+    'uses actions/checkout',
+    'uses actions/setup-node',
+    `run npm install --global npm@11.21.0 "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" --ignore-scripts`,
+    'run node scripts/release-cut.mjs --local --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
+    'uses actions/download-artifact',
+    'uses ./.github/actions/release-archives smoke',
+    'uses actions/upload-artifact',
+    'run node scripts/release-cut.mjs --local --alone --sha "$GITHUB_SHA" --date "$CUT_DATE" >> "$GITHUB_OUTPUT"',
+    'run test "$(git rev-parse \'HEAD^{tree}\')" = "$PACKED_TREE"',
+    'uses actions/download-artifact',
+    'uses ./.github/actions/release-archives smoke',
+    'uses actions/upload-artifact',
+  ]);
+  pinned(steps.filter(step => /^actions\/(?:download|upload)-artifact@/.test(step.uses ?? '')));
+  for (const [first, tree, tag, cut] of [[0, 'tree', 'steps.cut.outputs.tag', 3], [8, 'alone-tree', 'steps.alone.outputs.tag', 8]]) {
+    const at = index => steps[first === 0 ? index : index + 5];
+    const when = first === 0 ? undefined : "needs.release-archives.outputs.alone-tree != ''";
+    assert.equal(steps[cut].env.CUT_DATE, '${{ needs.release-archives.outputs.date }}', 'cut on the day release-archives cut it');
+    assert.equal(at(4).env.PACKED_TREE, `\${{ needs.release-archives.outputs.${tree} }}`, 'the tree release-archives packed, or the job stops');
+    assert.equal(at(4).env.RELEASE_TAG, `\${{ ${tag} }}`);
+    assert.deepEqual(at(5).with, { name: `release-archives-\${{ needs.release-archives.outputs.${tree} }}`, path: '.release' }, 'the archives as release-archives kept them');
+    assert.deepEqual(at(6).with, { version: `\${{ ${tag} }}`, stage: 'smoke' });
+    assert.deepEqual(at(7).with, { name: receiptName(`\${{ needs.release-archives.outputs.${tree} }}`), path: receiptPaths, 'if-no-files-found': 'error', 'retention-days': 3, overwrite: true }, 'its receipts, and none of the archives: release.yml takes the bytes from release-archives only');
+    for (const index of [4, 5, 6, 7]) assert.equal(at(index).if, when);
+  }
+  assert.equal(steps[8].if, "needs.release-archives.outputs.alone-tree != ''");
+  assert.match(steps[9].run, /^git checkout -q --force --detach "\$RELEASE_TAG"\ngit clean -ffdxq\n/, 'a clean tree for the second cut');
 });
 
 test('the GitHub release is published once every publish job passed, from the folded changelog, by the only job that may write the repository', () => {
