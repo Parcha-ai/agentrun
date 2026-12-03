@@ -57,7 +57,7 @@ The OSS server supports the same metadata observer protocol as hosted AgentRun. 
 `/api/v2/control/connectors/capabilities`; compatible servers advertise polling and metadata-only OTLP logs.
 Use the Python connector's ordinary `agentrun-connector connect`, not `remote connect`. Observation does not need a
 Node bridge, imported definition or model key. Install the connector with `pipx install parcha-agentrun-connector`
-(or `uv tool install parcha-agentrun-connector`); until it is on PyPI, install it from a checkout of this repository
+(or `uv tool install parcha-agentrun-connector`), or from a checkout of this repository
 with `uv tool install ./connector`. Its command is `agentrun-connector` (or `python -m agentrun_connector`); `agentrun`
 is the Node management CLI. The PyPI package `agentrun-cli` is a different company's product, not this project. Confirm the exact destination and selected sources. Never switch to a hosted
 destination because an older OSS server lacks the receiver; explain that the selected server needs upgrading.
