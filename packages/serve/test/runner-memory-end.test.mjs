@@ -150,14 +150,15 @@ test("one end at a time: none while the last is still ending, then none within a
   assert.equal(ended.length, 1, "none while the first is ending");
   free();
   await first;
-  // From its end: a minute less a moment ends none, and reads nothing.
+  assert.equal(reads, readsThen, "no memory read while ending");
+  // From its end: a minute less a moment ends none, the memory read only for what the end freed.
   clock.now += 59_999;
   await it.check();
   assert.equal(ended.length, 1, "none within a minute of the last end");
-  assert.equal(reads, readsThen, "no memory read while ending or within the pace");
+  assert.equal(reads, readsThen + 1, "within the pace, the memory read for what the end freed");
   clock.now += 1;
   await it.check();
-  assert.equal(reads, readsThen + 1, "the memory read again for the next");
+  assert.equal(reads, readsThen + 2, "the memory read again for the next");
   assert.deepEqual(ended.map((one) => one.runId), ["run-a", "run-b"]);
   assert.equal(it.ends(), 2);
 });
@@ -298,6 +299,40 @@ test("an end that frees half its run's memory or more lets the next come", async
   clock.now += 65_000;
   await it.check();
   assert.deepEqual(ended.map((one) => one.runId), ["run-a", "run-b"], "the next run is ended");
+});
+
+test("what an end freed is read while the next waits: memory it freed that another run took again within the minute still counts as freed", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  let used = 990;
+  const reads = [];
+  const { it, lines } = ender({ memory: () => (reads.push(clock.now), { usedBytes: used * MIB, limitBytes: 1000 * MIB }), runs: [run("run-a", 10, ended), run("run-b", 20, ended)], rows: () => procs([11, 10, 100], [21, 20, 190])().filter((one) => one.pgid !== 20 || ended.length === 0), clock });
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-b"]);
+  // run-b's 190 MiB freed (800 MiB), read during the minute; then run-a grows the container back to 990 MiB.
+  used = 800;
+  clock.now += 5_000;
+  await it.check();
+  assert.ok(reads.includes(5_000), "the memory is read during the wait");
+  assert.deepEqual(ended.map((one) => one.runId), ["run-b"], "no end within the minute");
+  used = 990;
+  clock.now += 60_000;
+  await it.check();
+  assert.deepEqual(ended.map((one) => one.runId), ["run-b", "run-a"], "the end freed its memory: the next is ended, not held as not freed");
+  assert.ok(!lines.some((line) => fieldsOf(line).why === "not_freed"), lines.join("\n"));
+});
+
+test("an end that freed nothing while the next waited still holds the next", async () => {
+  const ended = [];
+  const clock = { now: 0 };
+  const { it, lines } = ender({ memory: () => at(99), runs: [run("run-a", 10, ended), run("run-b", 20, ended)], rows: procs([11, 10, 300], [21, 20, 200]), clock });
+  await it.check();
+  for (let i = 0; i < 14; i++) {
+    clock.now += 5_000;
+    await it.check();
+  }
+  assert.deepEqual(ended.map((one) => one.runId), ["run-a"]);
+  assert.equal(fieldsOf(lines.at(-1)).why, "not_freed");
 });
 
 test("what an end freed is read at the cgroup level it was chosen at, though another level is the fullest now", async () => {

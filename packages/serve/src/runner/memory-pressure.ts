@@ -278,9 +278,10 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
   let ending: Promise<void> | undefined;
   let lastAt: number | undefined;
   let ended = 0;
-  /** The last end's memory, as read when it was chosen (its cgroup level's), and what its run held: the next read of that
-   *  level is held to it. */
-  let freeing: { usedBytes: number; level?: string; rssBytes: number } | undefined;
+  /** The last end's memory, as read when it was chosen (its cgroup level's), what its run held, and the least that level
+   *  read since (read while the next end waits, so memory another run takes again within the wait does not hide what the
+   *  end freed): the next end is held to it. */
+  let freeing: { usedBytes: number; level?: string; rssBytes: number; lowest?: number } | undefined;
   let notFreed = false;
   let said: MemoryEndHeld | undefined;
   const say = (line: string) => {
@@ -295,9 +296,18 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
     said = why;
     return undefined;
   };
+  /** What `memory` reads at `last`'s cgroup level: the fullest level now may be another (a pod's, once its container's end
+   *  freed it), and a level not read again tells nothing. */
+  const usedAtLevel = (last: NonNullable<typeof freeing>, memory: ContainerMemory): number | undefined => (last.level === memory.level ? memory.usedBytes : last.level === undefined ? undefined : memory.usedAt?.get(last.level));
+  /** The least `freeing`'s level read, kept while the next end waits. */
+  const keepLowest = (memory: ContainerMemory | undefined) => {
+    const used = freeing && memory && usedAtLevel(freeing, memory);
+    if (freeing && used !== undefined && (freeing.lowest === undefined || used < freeing.lowest)) freeing.lowest = used;
+  };
   const pick = (): { run: EndableRun; rss: number; memory: ContainerMemory } | undefined => {
     const memory = read();
     if (memory === undefined) return undefined;
+    keepLowest(memory);
     const last = freeing;
     freeing = undefined;
     if (memoryPct(memory) < MEMORY_END_PCT) {
@@ -305,9 +315,8 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
       said = undefined;
       return undefined;
     }
-    // What the last end freed, at the level it was chosen at: the fullest level now may be another (a pod's, once its
-    // container's end freed it), and a level not read again tells nothing.
-    const usedNow = last && (last.level === memory.level ? memory.usedBytes : last.level === undefined ? undefined : memory.usedAt?.get(last.level));
+    // What the last end freed, at the level it was chosen at, the least it read since the end.
+    const usedNow = last?.lowest;
     if (last && usedNow !== undefined && last.usedBytes - usedNow < MEMORY_END_FREED_SHARE * last.rssBytes) notFreed = true;
     if (notFreed) return held("not_freed", memory);
     const scoped = runs().flatMap((run) => {
@@ -330,7 +339,14 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
     ends: () => ended,
     check() {
       if (ending) return Promise.resolve();
-      if (lastAt !== undefined && now() - lastAt < paceMs) return Promise.resolve();
+      if (lastAt !== undefined && now() - lastAt < paceMs) {
+        try {
+          keepLowest(freeing && read());
+        } catch {
+          // A read that failed keeps nothing.
+        }
+        return Promise.resolve();
+      }
       let most: ReturnType<typeof pick>;
       try {
         most = pick();
