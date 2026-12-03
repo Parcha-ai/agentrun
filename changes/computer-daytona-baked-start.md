@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-computer
+kind: feature
+---
+A Daytona computer on connect exec starts from an image Daytona builds with the daemon in it. After the first create of a snapshot, the provider has Daytona build `FROM` that snapshot's image, pinned to its digest. The build copies in the daemon and an entrypoint, each held to its sha256 by `sha256sum -c`. The entrypoint checks the daemon against the create's `AGENTRUN_DAEMON_SHA256` and starts init as the sandbox boots, so a create uploads, installs and starts nothing. The bridge writes `hello` with the daemon's reads before its log stream opens, and the convergence reads run beside the start. In the test org (N=20) the time after Daytona's create fell from 2059 ms to 317 ms at p50, and the whole start from 2125 ms to 1215 ms. A built image is never in Daytona's default pool, so its create is slower (p50 884 ms against 59 ms). The API key needs `write:snapshots`, and `delete:snapshots` for the sweep of old builds. Without them, the build is said once on `onNote` and creates install as before. `bake: false` turns it off.

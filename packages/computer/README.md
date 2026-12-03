@@ -1588,10 +1588,39 @@ the sandbox from its default snapshot; the provider never guesses a snapshot's n
 `default` is reached by its id.) Create records the image it was asked for in the label `agentrun.computer.image`,
 beside the deadline's in the provider's own namespace, and attach reports that as `image`.
 
-A Daytona computer is never baked ([PROVIDERS.md](PROVIDERS.md), "A baked image"): every create on connect exec
-uploads and installs the daemon. Daytona's hosted cloud refuses a snapshot over a sandbox's commit ("imageName may not
-reference an internal Daytona snapshot registry"), and a sandbox made from the commit alone took 2.4-4.5 s to create
-live, against 63-122 ms from Daytona's default pool.
+On connect exec a Daytona computer is baked by Daytona's own build ([PROVIDERS.md](PROVIDERS.md), "A baked image",
+`build`), never by a snapshot of a machine: Daytona's hosted cloud refuses a snapshot over a sandbox's commit
+("imageName may not reference an internal Daytona snapshot registry"). After the first create of a snapshot, the
+provider builds `<prefix>-<8 hex>-<12 hex>` (`agentrun-seed` unless `bake.prefix` says otherwise) with five Dockerfile
+lines (`src/daytona-bake.ts`):
+
+- `FROM` the snapshot's image, pinned to the digest Daytona registered it with. A snapshot that is not active, not
+  registered from a digest, or `default` is not built from, and its creates install as before.
+- `COPY` the daemon and `baked-start` into `/opt/agentrun`.
+- `RUN sha256sum -c` of both against the sha256 the provider computed, then make them root's, mode 755.
+- `ENTRYPOINT ["sh", "/opt/agentrun/baked-start"]`.
+
+The build context goes to Daytona's object storage with the keys `GET /object-storage/push-access` hands out, in one
+SigV4-signed PUT (`src/hosted/s3-put.ts`); those keys sign that put alone and reach no log, note or error. The key
+needs `write:snapshots`, plus `delete:snapshots` for the sweep. Without them the build is refused, said once on
+`onNote`, and creates install as before. A create of the built image sends the daemon's sha256 and init's flags as the
+sandbox's env, and `baked-start` checks the daemon against that sha256 and starts init as the sandbox boots. The
+provider runs no command before the daemon's bridge, and the bridge writes `hello` and the daemon's four reads before
+its log stream opens. The stream reads the command's log file from its start: `session/execute.go:51` creates the file
+before the command runs, `session/log.go:43` opens it on each upgrade, and `internal/util/log_reader.go:15-26` reads
+from offset 0 (daytonaio/daytona@b5a5d9e7). A name Daytona holds is refused 409, so a create lists nothing first. The
+convergence reads run beside the start, and the POST's answer stands for the read of the sandbox.
+
+A built image is never in Daytona's default pool. A pooled sandbox has booted with no env, so it could not start the
+daemon anyway. Measured in the test org on 12-03, N=20 interleaved from agentrun-box-91bc4d1eed97 (the vendor's create,
+then everything after it, p50/p90/max ms):
+
+| | create | after create | whole start |
+| --- | --- | --- | --- |
+| install per create (main) | 59/78/111, from the pool | 2059/2823/5332 | 2125/2868/5390 |
+| built image | 884/2886/9124 | 317/544/1398 | 1215/3196/9668 |
+
+The first create after the build was the 9.1 s one.
 
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
