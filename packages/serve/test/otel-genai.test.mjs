@@ -20,7 +20,7 @@ import { agent, follow, serve, whenFree, withEnv } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { genAiTracing, OPEN_MAX, otelOn, postedTracing, traceIdOf, tracePosts } = await import("../dist/otel/tracer.js");
+const { flushTraces, genAiTracing, OPEN_MAX, otelOn, postedTracing, traceIdOf, tracePosts } = await import("../dist/otel/tracer.js");
 const { chatAttributes, routeTrace, toolAttributes, tracedModel, USAGE_ATTRIBUTES, WRITTEN_MAX } = await import("../dist/otel/genai.js");
 const { keepText, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
 const { hostSecrets, otlpHeaderCut } = await import("../dist/secrets.js");
@@ -1716,9 +1716,32 @@ test("a claim's end never waits on the collector: with an exporter that never an
 
 test("under the runner subcommand (each run a process of its own), a run's release waits on no collector: its process sends nothing, its runner's exporter takes its spans, and no flush comes before the release", { timeout: 120_000 }, async (t) => {
   // A collector that takes a request and never answers: what a run's process would wait on if it sent its own spans.
-  // Only a POST is an export: a GET or HEAD is a prober finding the port, never a span.
+  // Only a POST is an export: a GET or HEAD is a prober finding the port, never a span. The endpoint is this process's too, so
+  // the server's own request spans (otel/request-spans.ts, made by the runner's start) go here, on their batch's 5 s timer:
+  // what is read of each post is its spans, to tell the run's from the server's.
+  // Once the run's claim is released the collector answers, what it held first and all after, so this process's flush ends.
   const asked = [];
-  const collector = createServer((req) => void asked.push(`${req.method} ${req.url}`));
+  const posted = [];
+  const held = [];
+  let answering = false;
+  const answer = (res) => res.writeHead(200, { "content-type": "application/json" }).end("{}");
+  const collector = createServer((req, res) => {
+    asked.push(`${req.method} ${req.url}`);
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      if (req.method === "POST") {
+        try {
+          for (const { scopeSpans = [] } of JSON.parse(body).resourceSpans ?? []) for (const { spans = [] } of scopeSpans) for (const { traceId, name } of spans) posted.push({ traceId, name });
+        } catch {
+          posted.push({ traceId: null, name: `(a body that is not OTLP JSON: ${body.slice(0, 80)})` });
+        }
+      }
+      if (answering) answer(res);
+      else held.push(res);
+    });
+  });
   await new Promise((resolve) => collector.listen(0, "127.0.0.1", resolve));
   t.after(() => {
     collector.closeAllConnections();
@@ -1743,7 +1766,13 @@ test("under the runner subcommand (each run a process of its own), a run's relea
   const { last } = await follow(server.api, run.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal(last.status, "completed");
   await until(async () => (await server.store.runs.get(run.body.run_id)).runner === null, "the run's claim was released", 20_000);
-  assert.deepEqual(asked.filter((request) => request.startsWith("POST ")), [], `the run's process sent no span to the collector itself (all it was asked: ${JSON.stringify(asked)})`);
+  // This process's own spans, sent now rather than on their timer: once the flush ends, every post they make has come, and
+  // none of them is the run's.
+  answering = true;
+  for (const res of held.splice(0)) answer(res);
+  await flushTraces();
+  const runs = posted.filter((span) => span.traceId === traceIdOf(run.body.run_id) || /^(?:invoke_agent|chat|execute_tool)\b/.test(span.name) || span.traceId === null);
+  assert.deepEqual(runs, [], `the run's process sent no span to the collector itself (all it was asked: ${JSON.stringify(asked)}; spans: ${JSON.stringify(posted)})`);
   // The run's process posts its root span's end to the runner and releases its claim without waiting for it (by design),
   // so the release can be seen before the runner has taken the post: the span comes, the order of the two is not ours.
   await until(() => hanging.exported.some((span) => span.name.startsWith("invoke_agent ")), "the runner's exporter took the run's root span", 10_000);
