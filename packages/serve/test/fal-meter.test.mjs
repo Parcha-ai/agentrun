@@ -465,6 +465,10 @@ test("media on another host whose copy to fal's storage fails is refused unsent 
     assert.equal(run.received("run_model"), 0, "never sent");
     assert.equal(run.asked.uploads.length, 1, "one copy tried, never again");
   }
+  // upload_file gives no answer at all (the request failed on its way): refused the same.
+  const silent = await setup(t, { media, gate: (_url, message) => (message?.method === "tools/call" && message.params?.name === "upload_file" ? { status: 502, body: { error: "bad gateway" } } : undefined) });
+  assert.equal(textOf(await silent.call("run_model", job)), said("upload_file did not answer"));
+  assert.equal(silent.received("run_model"), 0, "never sent");
   // With no cap the job runs as it was made, booked as an unknown charge, as any job that can't be priced is.
   const open = await setup(t, { capUsd: null, media, upload: () => ({ isError: true, content: [{ type: "text", text: "upload failed" }] }), run: (args) => reply(args, { result: { text: "hello" } }) });
   await open.call("run_model", job);

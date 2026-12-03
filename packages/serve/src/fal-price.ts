@@ -732,9 +732,14 @@ export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { medi
       return { unread: url };
     }
   };
+  /** Each copy this meter made on fal's storage, by the sha256 of its bytes: the same bytes copied again name the same
+   *  copy, so a retry of a job under its submission_key leaves as the same request and fal's journal dedupes it. A file
+   *  on fal's storage never changes (onFalMedia), so the copy holds those bytes still. */
+  const copied = new Map<string, string>();
   /** The longest the media at `urls` play (voiceSeconds), each read once: a file on fal's own media with FAL_MEDIA_READ,
-   *  one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read (copyToFal). Every length
-   *  is read before anything is uploaded. Else the URL whose length could not be read, or the one whose copy failed. */
+   *  one elsewhere with COPIED_MEDIA_READ and then uploaded to fal's storage, its bytes as read (copyToFal), unless this
+   *  meter copied the same bytes before. Every length is read before anything is uploaded. Else the URL whose length
+   *  could not be read, or the one whose copy failed. */
   const played = async (urls: readonly string[], ask: Parameters<McpMeter["quote"]>[2], signal: AbortSignal): Promise<{ seconds: number; copies: Map<string, string> } | { unread: string } | { uncopied: string; why: string }> => {
     const files = await Promise.all([...new Set(urls)].map(async (url) => {
       const onFal = onFalMedia(url) !== undefined;
@@ -751,8 +756,11 @@ export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { medi
     const read = files as { url: string; onFal: boolean; bytes: Uint8Array; seconds: number }[];
     const copies = new Map<string, string>();
     for (const file of read.filter((one) => !one.onFal)) {
-      const copy = await copyToFal(file.bytes, ask);
+      const sum = createHash("sha256").update(file.bytes).digest("hex");
+      const before = copied.get(sum);
+      const copy = before ? { url: before } : await copyToFal(file.bytes, ask);
       if ("why" in copy) return { uncopied: file.url, why: copy.why };
+      copied.set(sum, copy.url);
       copies.set(file.url, copy.url);
     }
     return { seconds: Math.max(...read.map((file) => file.seconds)), copies };

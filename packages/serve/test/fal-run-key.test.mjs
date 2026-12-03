@@ -221,11 +221,19 @@ test("a job whose media the meter copied to fal's storage leaves naming the copy
   const runModel = account.tools.run_model.run;
   account.tools.run_model.run = (args) => (sent.push(args), runModel(args));
   account.tools.get_pricing.run = ({ endpoint_id }) => ({ content: [{ type: "text", text: JSON.stringify({ prices: [{ endpoint_id, unit_price: 0.03, unit: "minutes", currency: "USD" }] }) }] });
-  account.tools.upload_file = { description: "upload_file", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: JSON.stringify({ cdn_url: "https://v3.fal.media/files/up/input.wav" }) }] }) };
+  // fal gives each file it stores its own path.
+  let uploads = 0;
+  account.tools.upload_file = { description: "upload_file", input: { type: "object", properties: {} }, run: () => ({ content: [{ type: "text", text: JSON.stringify({ cdn_url: `https://v3.fal.media/files/up/${(uploads += 1)}-input.wav` }) }] }) };
   const a = await runOn(t, account, { run: RUN_A, media: async () => SAMPLES.wav.bytes });
-  const reply = await a.call("run_model", { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/voice.wav", language_code: "en" }, submission_key: "stt-1" });
+  const job = { endpoint_id: "fal-ai/elevenlabs/speech-to-text", input: { audio_url: "https://media.example/voice.wav", language_code: "en" }, submission_key: "stt-1" };
+  const reply = await a.call("run_model", job);
   assert.equal(reply.isError, undefined, textOf(reply));
   assert.equal(JSON.parse(textOf(reply)).submission_key, "stt-1", "the agent reads its own key back");
-  assert.deepEqual(sent.map((one) => [one.endpoint_id, one.input]), [["fal-ai/elevenlabs/speech-to-text", { audio_url: "https://v3.fal.media/files/up/input.wav", language_code: "en" }]], "the job leaves naming fal's copy");
+  assert.deepEqual(sent.map((one) => [one.endpoint_id, one.input]), [["fal-ai/elevenlabs/speech-to-text", { audio_url: "https://v3.fal.media/files/up/1-input.wav", language_code: "en" }]], "the job leaves naming fal's copy");
   assert.ok(KEY_SHAPE.test(sent[0].submission_key) && sent[0].submission_key !== "stt-1", `its key scoped to the run: ${sent[0].submission_key}`);
+  // The run sends the job again (its reply was lost): the same bytes name the same copy, so fal dedupes it.
+  const retry = await a.call("run_model", job);
+  assert.equal(JSON.parse(textOf(retry)).submission_replayed, true, `a retry within the run is the same submission: ${textOf(retry)}`);
+  assert.equal(uploads, 1, "the same bytes are copied once");
+  assert.deepEqual(sent[1], sent[0], "the retry leaves as the same request");
 });
