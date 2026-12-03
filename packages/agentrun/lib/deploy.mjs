@@ -651,6 +651,9 @@ async function deploy(ctx) {
   // The plan and the apply both name the package uploaded here (its sha): another upload of the same name in between
   // makes them 412, never applies a package this deploy did not plan.
   const body = { grants, sha: template.sha, ...(parameters ? { parameters } : {}), ...(onto ?? {}) };
+  // The workspace is read beside the plan, after the upload, so a deploy refused before it still sends nothing. Its
+  // answer waits for the plan's: a read that fails names no workspace (workspaceOf).
+  const reading = workspaceOf(to).catch(() => null);
   let planned;
   try {
     ({ value: planned } = await to.call("POST", `/templates/${enc(template.id)}/apply`, { ...body, dry_run: true }));
@@ -659,8 +662,7 @@ async function deploy(ctx) {
     throw error;
   }
   const plan = planned.plan;
-  // Read after the upload and its plan, so a deploy refused before them still sends nothing.
-  const workspace = await workspaceOf(to);
+  const workspace = await reading;
   for (const line of planLines(to.base, template, sha, plan, grants, setUpBy(planned), workspace)) say(io, line);
   // An agent this package already made there with these parameters (the plan's twins), which no lock here names (it is
   // gone, or this CLI never wrote it): another would run beside it, its schedules firing twice. --agent says which.
@@ -679,6 +681,10 @@ async function deploy(ctx) {
     if (io.stdin.isTTY) say(io, "Not applied.");
     return 2;
   }
+  // A folder's deploy onto an agent it knows (its lock's, or --agent's) reads that agent's console page beside the apply:
+  // the page is the agent's, whatever revision the apply makes. An agent's deploy reads it after it pauses the source's
+  // schedules, and a new agent's once it has an id.
+  const page = onto && from.kind === "folder" ? consoleUrlOf(to, onto.agent_id).catch(() => null) : undefined;
   const { value: applied } = await to.call("POST", `/templates/${enc(template.id)}/apply`, body);
   // A trigger the apply could not make yet (a connection or a feed the target lacks; a warning says which) is not in its
   // answer. The lock then names no package, so the next deploy of the same files applies again and makes it once it can.
@@ -721,7 +727,7 @@ async function deploy(ctx) {
   say(io, `Deployed ${template.name} to ${to.base}${inWorkspace(workspace)}: the agent ${applied.agent_id}, revision ${applied.revision_version} (${applied.agent_change}). Lock: ${from.lock.file}.`);
   // The source's schedules first: a slow console read must not keep them firing beside the new agent's.
   const code = from.kind === "agent" ? await sourceSchedules(io, from, values) : 0;
-  const consoleUrl = await consoleUrlOf(to, applied.agent_id);
+  const consoleUrl = page && applied.agent_id === onto.agent_id ? await page : await consoleUrlOf(to, applied.agent_id);
   if (consoleUrl) say(io, `Open it: ${consoleUrl}`);
   io.stdout.write(`${JSON.stringify({ status: "deployed", ...written, workspace, console_url: consoleUrl, revision_version: applied.revision_version, agent_change: applied.agent_change, template: template.id, warnings, ...(setUp.size ? { triggers_set_up: [...setUp.values()] } : {}) })}\n`);
   return code;
