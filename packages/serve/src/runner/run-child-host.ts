@@ -1533,7 +1533,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const runRow = await rowRead;
         if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
         // The launch as this run runs it: on a named disk, with nothing learned on another disk (launchOnItsDisk).
-        const read = readLaunchBody((await launchRead).body);
+        const launchBody = (await launchRead).body;
+        const read = readLaunchBody(launchBody);
         const launch = read && launchOnItsDisk(read);
         if (!launch) throw new Error(`run ${claim.runId}: its launch record could not be read as a launch`);
         await storedHeld;
@@ -1751,6 +1752,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}),
             ...(loopDeps.releaseBoundMs === undefined ? {} : { releaseBoundMs: loopDeps.releaseBoundMs }),
             ...(loopDeps.releaseMarginMs === undefined ? {} : { releaseMarginMs: loopDeps.releaseMarginMs }),
+            // What this runner read of the run above (its launch's body, never its sealed bytes; its row; its revision),
+            // each a read the process may make of its own run: its start takes them from here, not over the channel again.
+            read: { run: runRow, revision: revisionRow, launchBody },
           };
           // The MCP reach and whom the server serves, read for the start; then the start sent (a point).
           mark("runner.reach", at);

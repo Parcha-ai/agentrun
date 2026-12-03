@@ -33,7 +33,7 @@ import { firstMessage, inputMessage, messageText, opensFiles } from "../run-mani
 import { learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
 import { timeProviders } from "../prices.js";
-import type { Store } from "../store/store.js";
+import type { RevisionRow, RunRow, Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
 import { quotaBecause, quotaCovers, quotaKeysOf, quotaNodeText, quotaSpentText, type ToolQuota, quotaUncountedText } from "../tool-quotas.js";
@@ -170,6 +170,20 @@ export const BROWSER_ON_RUNNER = true;
 export const browserListed = (host: Pick<ToolHost, "ledger" | "browserComputer">, granted: readonly string[]): boolean =>
   BROWSER_ON_RUNNER && host.ledger?.paid !== undefined && (granted.includes(BROWSER_TOOL) || host.browserComputer !== undefined);
 
+/** A claim's run row and its revision, as its runner read them (AdapterSpecDeps.claimRead). */
+export interface ClaimRead {
+  readonly run: RunRow;
+  readonly revision: RevisionRow;
+}
+
+/** Run `runId`'s row and its revision: the claim's its runner handed (AdapterSpecDeps.claimRead) where it is that run's,
+ *  else read from the store now, the revision none where the row is gone. */
+export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "claimRead">, runId: string): Promise<{ readonly run: RunRow | undefined; readonly revision: RevisionRow | undefined }> {
+  if (deps.claimRead?.run.id === runId) return deps.claimRead;
+  const run = await deps.store.runs.get(runId);
+  return { run, revision: run ? await deps.store.agents.revision(run.revisionId) : undefined };
+}
+
 /** What the runner hands the spec builder, beside the claim and the loop's own Harness (the AdapterRun): the store (its
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
@@ -186,6 +200,10 @@ export interface AdapterSpecDeps {
    *  the run's own process (run-child.ts): taken as it is there, never capped again on settings read later, so the run's
    *  tools and the keys it was handed are of one reading. Absent: the claim caps its launch itself. */
   readonly claimedPlane?: RunLaunch["plane"];
+  /** The claim's run row and revision as its runner read them at the claim (run-child-host.ts), handed to the run's own
+   *  process with its start (run-child.ts): its loop's choice and its spec take them from here (runAndRevision), never
+   *  over the channel again. Absent: each reads them from the store. */
+  readonly claimRead?: ClaimRead;
   /** The key the store's sealed values are opened under (store/seal.ts): the runner's. Undefined in a run's own process
    *  (run-child.ts), which never holds it: what a claim opens with it is asked of the runner there (held.ts). */
   readonly sealKey: Buffer | undefined;
@@ -483,8 +501,9 @@ export type RunPermissions = {
 };
 
 export async function adapterRunGate(store: Pick<Store, "settings">, claim: Pick<Claim, "runId">, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals } }, root: RunFiles, shell: ShellPlace | undefined, options: { readonly effectOf?: (name: string) => ToolEffect | undefined; readonly argumentsOf?: ArgumentsOf; readonly facts: AdapterFacts | undefined; readonly names?: readonly string[]; readonly turnedOff?: boolean; readonly onComputerOff?: (kind: string) => Promise<void>; /** The run's tool quotas (RunLaunch.toolQuotas). */ readonly quotas?: readonly ToolQuota[]; /** An MCP tool's or monid endpoint's catalog name by its wire name, as the journal records it (ClaimMcp.catalogOf). */ readonly catalogOf?: (wire: string) => string | undefined }): Promise<NonNullable<AdapterRunSpec["gate"]> & { readonly permissions: RunPermissions; readonly learn: (flows: readonly LearnedWorkflow[]) => void; readonly askedOn: (host: ToolHost) => void; readonly computerOff: () => boolean; /** Whether the run can write a file now, as its gate decides a save_as (RunGate.writeBar): what its files note and computer_screenshot's save_as are offered by. */ readonly writes: () => boolean; /** The computer ops the gate refuses whatever their arguments (RunGate.opsRefused: not given, denied, or an ask no one can approve): what computer_op and a script's `computer` leave out. */ readonly opsRefused: () => readonly string[] }> {
-  let current = await storeSettings(store);
-  const approvers = await readApprovers(store.settings);
+  // Two reads of the server's settings that need nothing of each other: asked at once.
+  const [first, approvers] = await Promise.all([storeSettings(store), readApprovers(store.settings)]);
+  let current = first;
   // A Workspace's paths are in the run's folder: its folder named as a computer names it, for the gate's path checks.
   const folder = typeof root === "string" ? root : COMPUTER_ROOT;
   // Where the run's shell is (run-tools.ts shell): with no computer, a tool no setting names takes the kernel's ruled
@@ -728,12 +747,15 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   mark("child.reach", at);
   holds.logTo(log);
   at = stepNow();
-  const runRow = await deps.store.runs.get(claim.runId);
+  // The server's Archil settings (below) need nothing of the run's reads: asked beside them, awaited where they are used.
+  const archilRead = loadArchilSettings(deps.store, deps.env);
+  archilRead.catch(() => undefined);
+  // In a run's own process, its runner's claim read (AdapterSpecDeps.claimRead): no round trip.
+  const { run: runRow, revision: revisionRow } = await runAndRevision(deps, claim.runId);
   if (!runRow) throw new Error(`run ${claim.runId}: its row is gone from the store`);
   // A run handed a browser sign-in this runner can't read back (its seal does not open here, or nothing of it is kept):
   // what it said could repeat a pointer nothing can cut, so it ends failed at its claim, in main's words (runs.ts).
   if (!(await (deps.sealKey ? handedSignInReadsBack(deps.store, deps.sealKey, runRow) : heldOrThrow("a handed sign-in's read-back").signInReadsBack()))) throw new ClaimRefused(UNREADABLE_SIGN_IN);
-  const revisionRow = await deps.store.agents.revision(runRow.revisionId);
   if (!revisionRow) throw new Error(`run ${claim.runId}: its revision ${runRow.revisionId} is gone from the store`);
   const body = (revisionRow.body ?? {}) as RevisionBody;
   const sourceOptions = { data: deps.data, sealKey: deps.sealKey, env: deps.env, ...(run.signal ? { signal: run.signal } : {}), control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } };
@@ -747,7 +769,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in this
   // claim's memory only); else Mode 1, the run's local folder. The same for the pi and the CLI spec.
-  const archilSettings = await loadArchilSettings(deps.store, deps.env);
+  const archilSettings = await archilRead;
   const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
   // Its region with no serverless exec, where it has none: a run with no computer that mounts its folder has no shell.
   const noExec = noExecRegionOf(archilSettings);
