@@ -247,6 +247,88 @@ test("a bake that fails: creates install the daemon as ever, onNote says why onc
 	await provider.release(second, "delete");
 });
 
+/** An onNote that throws once it has kept the note: a caller's callback that breaks. */
+const throwing = (notes) => (note) => {
+	notes.push(note);
+	throw new Error("the note callback broke");
+};
+
+test("an onNote that throws while the bake a create kicked fails: no unhandled rejection, a later create installs as ever, and the retry's wait still holds", async () => {
+	const unhandled = [];
+	const count = (reason) => unhandled.push(String(reason));
+	process.on("unhandledRejection", count);
+	try {
+		const notes = [];
+		const fake = fakeHost({ bake: "fail" });
+		const provider = new HostedProvider(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, onNote: throwing(notes) });
+		const first = made(await create(provider));
+		await settled();
+		await new Promise((done) => setImmediate(done));
+		assert.deepEqual(unhandled, [], "the background bake's failure reached no unhandled rejection");
+		assert.equal(fake.bakes.length, 1, "it was tried");
+		assert.equal(notes.filter(({ note }) => note.startsWith("baking")).length, 1, JSON.stringify(notes));
+		const refused = await provider.bakeImage("img");
+		assert.equal(refused.ok, false);
+		assert.match(refused.error.message, /500: the snapshot could not be made/);
+		const second = made(await create(provider));
+		assert.equal(uploadsOf(fake, second.id).length, 1, "a later create installs the daemon as ever");
+		await settled();
+		assert.equal(fake.bakes.length, 1, "not again within the retry's wait");
+		await provider.release(first, "delete");
+		await provider.release(second, "delete");
+		await new Promise((done) => setImmediate(done));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off("unhandledRejection", count);
+	}
+});
+
+test("an onNote that throws never changes a bake's answer: a failed bake answers its own failure, and a bake whose sweep could not list answers its image, which creates start from", async () => {
+	const failNotes = [];
+	const failing = fakeHost({ bake: "fail" });
+	const a = new HostedProvider(failing.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, onNote: throwing(failNotes) });
+	const refused = await a.bakeImage("img");
+	assert.equal(refused.ok, false);
+	assert.match(refused.error.message, /500: the snapshot could not be made/);
+	assert.equal(failNotes.filter(({ note }) => note.startsWith("baking")).length, 1, JSON.stringify(failNotes));
+	const sweepNotes = [];
+	const sweeping = fakeHost({ bake: "ok", listImages: "fail" });
+	const b = new HostedProvider(sweeping.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, onNote: throwing(sweepNotes) });
+	const image = made(await b.bakeImage("img"));
+	assert.ok(sweepNotes.some(({ note }) => note.includes("were not swept") && note.includes("503: the listing is down")), JSON.stringify(sweepNotes));
+	assert.equal(sweepNotes.some(({ note }) => note.startsWith("baking")), false, "no failure said: the bake stands");
+	const ref = made(await create(b));
+	assert.equal(sweeping.machines.get(ref.id).request.image, image, "creates start from it");
+	await b.release(ref, "delete");
+});
+
+test("a baked image refused for its sha256 whose delete failed is never taken again: the next bake's find skips it and bakes anew under the same name, over it where the vendor's id is the name's (E2B), and the create after starts from the new build", async () => {
+	for (const idByName of [false, true]) {
+		const on = idByName ? "ids by name" : "ids of their own";
+		const failForget = (step) => {
+			if (step === "forget") throw new Error("500: the delete failed");
+		};
+		const { fake, provider } = setup({ bakeScope: `refused-${idByName}`, find: true, idByName, onStep: failForget });
+		const bad = made(await provider.bakeImage("img"));
+		fake.tamper(bad);
+		const refused = await create(provider);
+		assert.equal(refused.ok, false, on);
+		assert.equal(refused.error.code, "refused", on);
+		assert.equal(fake.images.has(bad), true, `${on}: the delete failed, so the vendor still holds it`);
+		const installs = made(await create(provider));
+		assert.equal(fake.machines.get(installs.id).request.image, "img", `${on}: the next create installs the daemon as ever`);
+		await settled();
+		assert.equal(fake.finds.length, 2, `${on}: its bake asked for the name again: ${fake.finds.join(", ")}`);
+		assert.equal(fake.bakes.length, 2, `${on}: found only the refused image, so it baked again`);
+		assert.equal(fake.bakes[1].name, fake.bakes[0].name, `${on}: under the same name`);
+		const next = made(await create(provider));
+		const image = fake.machines.get(next.id).request.image;
+		assert.notEqual(image, "img", `${on}: the create after starts from a baked image`);
+		assert.equal(fake.images.get(image)?.from, fake.bakes[1].machine, `${on}: the new build's, never the refused one`);
+		for (const ref of [installs, next]) await provider.release(ref, "delete");
+	}
+});
+
 test("an image the vendor drops within the hour is baked again, and no create starts from it", async () => {
 	const { fake, provider } = setup({ expiresIn: 30 * 60_000 });
 	const first = made(await provider.bakeImage("img"));
