@@ -298,6 +298,32 @@ test("an onNote that throws leaves network none's tripwire as its probe read it:
 	await provider.release(ref, "delete");
 });
 
+test("a throw in the bake a create kicked, past any note (a host's image whose expiresAt is no Date): no unhandled rejection, and the creates after install the daemon as ever", async () => {
+	const unhandled = [];
+	const count = (reason) => unhandled.push(String(reason));
+	process.on("unhandledRejection", count);
+	try {
+		const { fake, provider } = setup({ descriptor: NETWORK_DESCRIPTOR });
+		const snapshot = fake.host.bake.snapshot;
+		fake.host.bake.snapshot = async (...args) => ({ ...(await snapshot(...args)), expiresAt: "2026-12-04T00:00:00Z" });
+		const first = made(await create(provider, { ...SPEC, network: "open" }));
+		await settled();
+		await new Promise((done) => setImmediate(done));
+		assert.equal(fake.bakes.length, 1, "it was tried");
+		assert.deepEqual(unhandled, [], "the bake's throw reached no unhandled rejection");
+		const second = made(await create(provider, { ...SPEC, network: "open" }));
+		assert.equal(fake.machines.get(second.id).request.image, "img", "the next create installs as ever");
+		assert.equal(uploadsOf(fake, second.id).length, 1);
+		await settled();
+		await new Promise((done) => setImmediate(done));
+		assert.deepEqual(unhandled, []);
+		await provider.release(first, "delete");
+		await provider.release(second, "delete");
+	} finally {
+		process.off("unhandledRejection", count);
+	}
+});
+
 test("an onNote that throws never changes a bake's answer: a failed bake answers its own failure, and a bake whose sweep could not list answers its image, which creates start from", async () => {
 	const failNotes = [];
 	const failing = fakeHost({ bake: "fail" });
