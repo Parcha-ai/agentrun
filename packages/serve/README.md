@@ -852,7 +852,7 @@ read, a share and an export still cut them once the end erased them. The runner 
   list's depth). `retry=1` marks the one retry below, once its census is written.
 - `runner_census_failed runner run cause ms files bytes`: an end with no census within 60 s (`cause=timeout`), one whose
   count failed (the error's code or name, such as `UNAVAILABLE`), or one that can't be counted over an earlier end's
-  marker (`unscanned`, `uncovered`). `ms` is how long the end waited, `files` and `bytes` how far the count got. The end
+  marker (`unscanned`, `uncovered`, `locked`). `ms` is how long the end waited, `files` and `bytes` how far the count got. The end
   writes "unscanned" and the run's files are withheld (`403`) from a cut read, a share and an export. One line per end, so
   a counter of these lines counts ends.
 - `runner_census_retry_failed runner run cause ms files bytes`: the one retry made no census either (`timeout`, a code or
@@ -860,13 +860,16 @@ read, a share and an export still cut them once the end erased them. The runner 
 
 The lines carry counts and causes only, never a path, a file name or a value. After an end that wrote "unscanned", the
 runner counts once more in the background, within its own 60 s, with the values it opened before the end erased them (a
-count still going when the end stopped waiting is awaited, not started again). A continued run whose message hands the
-same values again is counted in full at its next end. Otherwise `agentrun-serve recensus RUN --data DIR` counts the run
-again from the values its caller handed it, given as JSON on stdin (`{"model_key": ..., "keys": {...}, "mcp_auth":
-{...}, "values": [...]}`), never on the command line. Each path checks the values against a keyed MAC of each value the
-end recorded in its marker (never the value), and writes the census only while the run's launch still holds that marker
-and no secrets a later message handed. A run that ended "unscanned" before this release kept no such record: it stays
-withheld.
+count still going when the end stopped waiting is awaited, not started again); those values stay in the runner's memory
+for up to two waits after the store erased them. A continued run whose message hands the same values again is counted in
+full at its next end. One whose message hands other values locks the marker: no later end of the run counts it
+(`cause=locked`), so a message can't test guesses at what the run was handed. Otherwise `agentrun-serve recensus RUN
+--data DIR` counts the run again from the values its caller handed it, given as JSON on stdin (`{"model_key": ...,
+"keys": {...}, "mcp_auth": {...}, "values": [...]}`), never on the command line; prefer `--values FILE` (mode 0600) or a
+pipe from a secret manager to `echo`, which leaves them in the shell's history. Each path checks the values against a
+keyed MAC of each value the end recorded in its marker (never the value), and writes the census only while the run's
+launch still holds that marker and no secrets a later message handed. A run that ended "unscanned" before this release
+kept no such record: it stays withheld.
 
 `GET /v2/health`, with no credential like capabilities, answers `200 {status: "ok", checks: {store: "ok", disk: "ok"}}`
 when the agent store opens for a read and the data directory's disk has at least 64 MiB free (`AGENTRUN_MIN_FREE_MB`),

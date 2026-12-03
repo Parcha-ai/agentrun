@@ -19,7 +19,7 @@
 //   `bytes` what it read, `capped=1` when a cap cut the walk short (2,000 files, 64 MiB, a file past 256 KiB, a folder
 //   past the list's depth: run-census.ts CensusTally).
 // - `runner_census_failed runner run cause ms files bytes`, one per end that made no census (runner.ts census-failed: the
-//   error's code or name, "timeout", or "unscanned" / "uncovered" when no count can be made over an earlier end's
+//   error's code or name, "timeout", or "unscanned" / "uncovered" / "locked" when no count can be made over an earlier end's
 //   marker): that end writes "unscanned" and the run's files are withheld after it. `ms` how long the end waited,
 //   `files` and `bytes` what the count had read by then. Any of these is worth an alert: a runner that can't count a
 //   run's files (its Archil key, its disk) fails every end the same way.

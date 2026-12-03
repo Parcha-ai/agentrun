@@ -254,8 +254,10 @@ export const MARKER_JSON_MAX = CENSUS_JSON_MAX + MARKER_HELD_MAX * 40 + 64;
 /** A recoverable "unscanned" marker: an end erased its launch's secrets with no census made under them. `held`: a keyed
  *  MAC (heldMac) of each value it erased, and of each one an earlier marker held that no census counted since, sorted;
  *  never a value. `prior`: the last census an end made before it, or null for none. Every reader that cuts by a census
- *  reads it as none (no `v`, no `files`): the run's files stay withheld until a count replaces it (countOver). */
-export type CensusMarker = { readonly unscanned: 1; readonly held: readonly string[]; readonly prior: Census | null };
+ *  reads it as none (no `v`, no `files`): the run's files stay withheld until a count replaces it (countOver). `locked`:
+ *  a continued run's end handed values that did not hold every `held` MAC. From then on only an operator's re-census
+ *  (recensusRun) counts it, so a message can't be used to test guesses at what the run was handed. */
+export type CensusMarker = { readonly unscanned: 1; readonly held: readonly string[]; readonly prior: Census | null; readonly locked?: 1 };
 
 /** The keyed MAC of a handed `value` in a marker (CensusMarker.held): HMAC-SHA256 under a key derived from the seal key
  *  `sealKey` (apart from fileMac's and pathMac's), cut to 128 bits, so the marker holds no plain hash of a value. */
@@ -280,7 +282,9 @@ function priorOf(text: string | null): Prior {
     if (!parsed.held.every((mac) => typeof mac === "string" && HELD_MAC.test(mac))) return { kind: "bare" };
     const prior = parsed.prior === null ? null : parsedCensus(JSON.stringify(parsed.prior));
     if (prior === undefined) return { kind: "bare" };
-    return { kind: "marker", marker: { unscanned: 1, held: parsed.held as string[], prior } };
+    const locked = (parsed as { locked?: unknown }).locked;
+    if (locked !== undefined && locked !== 1) return { kind: "bare" };
+    return { kind: "marker", marker: { unscanned: 1, held: parsed.held as string[], prior, ...(locked === 1 ? { locked: 1 as const } : {}) } };
   } catch {
     return { kind: "bare" };
   }
@@ -292,30 +296,35 @@ export const isCensusMarker = (text: string | null): boolean => priorOf(text).ki
 /** The marker an end that makes no census writes over `prior` (the launch's census before it) for `values` (what it
  *  erases): `held` the MACs of `values` with those an earlier marker held, `prior` the last census. Undefined when `prior`
  *  is bare (what an earlier end erased is not known: the end writes the bare marker, as it always did) or the marker
- *  would pass MARKER_HELD_MAX or MARKER_JSON_MAX. */
-export function markerOver(prior: string | null, values: readonly string[], sealKey: Buffer): string | undefined {
+ *  would pass MARKER_HELD_MAX or MARKER_JSON_MAX. `lock`: the marker is locked (CensusMarker.locked); a locked marker
+ *  stays locked. */
+export function markerOver(prior: string | null, values: readonly string[], sealKey: Buffer, { lock = false }: { readonly lock?: boolean } = {}): string | undefined {
   const was = priorOf(prior);
   if (was.kind === "bare") return undefined;
   const held = new Set(was.kind === "marker" ? was.marker.held : []);
   for (const value of values) held.add(heldMac(sealKey, value));
   if (held.size > MARKER_HELD_MAX) return undefined;
   const last = was.kind === "census" ? (JSON.parse(was.text) as Census) : was.kind === "marker" ? was.marker.prior : null;
-  const text = JSON.stringify({ unscanned: 1, held: [...held].sort(), prior: last } satisfies CensusMarker);
+  const locked = lock || (was.kind === "marker" && was.marker.locked === 1);
+  const text = JSON.stringify({ unscanned: 1, held: [...held].sort(), prior: last, ...(locked ? { locked: 1 as const } : {}) } satisfies CensusMarker);
   return text.length > MARKER_JSON_MAX ? undefined : text;
 }
 
 /** Why a count over a launch's census can't be made: `unscanned`, its census is the bare marker, so what an earlier end
- *  erased is not known; `uncovered`, its marker holds a value the values given don't. */
-export type CountRefusal = "unscanned" | "uncovered";
+ *  erased is not known; `uncovered`, its marker holds a value the values given don't; `locked`, its marker is locked and
+ *  the count is not an operator's (CensusMarker.locked). */
+export type CountRefusal = "unscanned" | "uncovered" | "locked";
 
 /** What a count for `values` over `prior` (a launch's census) merges with (censusAfter): nothing (null) for none, the
  *  census for a census, and for a marker its prior census, but only when the MACs of `values` hold every one of its
- *  `held`: a count without one of them would leave where it sat uncut. */
-export function countBase(prior: string | null, values: readonly string[], sealKey: Buffer): { readonly base: string | null } | { readonly refused: CountRefusal } {
+ *  `held`: a count without one of them would leave where it sat uncut. A locked marker is counted only for an operator
+ *  (`operator`): a run's own end over it is refused before its values are compared, so its outcome says nothing of them. */
+export function countBase(prior: string | null, values: readonly string[], sealKey: Buffer, { operator = false }: { readonly operator?: boolean } = {}): { readonly base: string | null } | { readonly refused: CountRefusal } {
   const was = priorOf(prior);
   if (was.kind === "none") return { base: null };
   if (was.kind === "census") return { base: was.text };
   if (was.kind === "bare") return { refused: "unscanned" };
+  if (was.marker.locked === 1 && !operator) return { refused: "locked" };
   const given = new Set(values.map((value) => heldMac(sealKey, value)));
   if (!was.marker.held.every((mac) => given.has(mac))) return { refused: "uncovered" };
   return { base: was.marker.prior === null ? null : JSON.stringify(was.marker.prior) };
@@ -346,9 +355,11 @@ export function runCensus(store: Pick<Store, "runs" | "settings" | "sealedKeys">
     const sealed = row.sealed;
     const values = launchValuesOf(sealKey, runId, sealed);
     if (values === "unreadable") return undefined;
-    const marker = markerOver(row.census, values, sealKey);
-    const markerPatch = marker === undefined ? undefined : { json: marker, sealed };
     const based = countBase(row.census, values, sealKey);
+    // An end whose values don't cover an earlier end's marker locks it: one message's guesses at what the run was handed
+    // are all a message gets, and only an operator's re-census counts the run after it.
+    const marker = markerOver(row.census, values, sealKey, { lock: "refused" in based && based.refused === "uncovered" });
+    const markerPatch = marker === undefined ? undefined : { json: marker, sealed };
     if ("refused" in based) {
       watch.refused = based.refused;
       return markerPatch;
@@ -426,8 +437,8 @@ export async function recensusRun(store: Pick<Store, "runs" | "settings" | "seal
   if (was.kind === "bare") return refused("unscanned");
   const sealKey = options.sealKey;
   if (!sealKey) return refused("unreadable");
-  const based = countBase(row.census, values, sealKey);
-  if ("refused" in based) return refused(based.refused);
+  const based = countBase(row.census, values, sealKey, { operator: true });
+  if ("refused" in based) return refused(based.refused === "locked" ? "uncovered" : based.refused);
   const over = row.census!;
   const tally = newTally();
   const began = performance.now();

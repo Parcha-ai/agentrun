@@ -94,9 +94,11 @@ async function mode2Run(t) {
 /** Runs run-1 to its end on a runner under `census` (censusMs `censusMs`), and the runner's events, collected until
  *  `done(events)` holds (5 s at most). `completes`: its loop ends it completed (a journal commit carries its end), else
  *  its loop throws and the runner ends it failed. The runner is closed before it answers. */
-async function endRun(t, { store, census }, { censusMs, done, completes = false }) {
+async function endRun(t, run, { censusMs, done, completes = false }) {
+  const { store, census } = run;
   const events = [];
-  const createLoop = completes ? fauxLoops({ turns: 1 }).createLoop : failingLoop;
+  // One faux loop per run across its turns: a continued run's next turn goes on the conversation its first turn rooted.
+  const createLoop = completes ? (run.loops ??= fauxLoops({ turns: 1 })).createLoop : failingLoop;
   const runner = startRunner({ store, createLoop, name: "runner-a", census, censusMs, onEvent: (event) => events.push(event), ...TIMING });
   t.after(() => runner.close());
   const until = Date.now() + 5_000;
@@ -105,6 +107,12 @@ async function endRun(t, { store, census }, { censusMs, done, completes = false 
   // Closed once its events are in, so a later runner of the test is the one that claims the run next.
   await runner.close();
   return events;
+}
+
+/** Waits for run-1's turn to have ended completed (its state "ended"): the census event comes before the end's write. */
+async function turnEnded(run) {
+  for (const until = Date.now() + 5_000; Date.now() < until && (await run.store.runs.get("run-1")).state !== "ended"; ) await sleep(20);
+  assert.equal((await run.store.runs.get("run-1")).state, "ended", "the turn ended completed");
 }
 
 /** A cut read of run-1's `path` (GET /v2/runs/{id}/files/{path}?cut=run), through the route's own reader: [status, text or
@@ -288,6 +296,11 @@ test("markerOver keeps the last census and every value no census counted since; 
   const second = JSON.parse(markerOver(first, [OTHER_KEY], sealKey));
   assert.deepEqual(second.held, [heldMac(sealKey, TOOL_KEY), heldMac(sealKey, OTHER_KEY)].sort(), "a second end's marker over the first holds both");
   assert.equal(markerOver(CENSUS_UNSCANNED, [TOOL_KEY], sealKey), undefined, "over the bare marker: the bare marker again");
+  const locked = markerOver(first, [OTHER_KEY], sealKey, { lock: true });
+  assert.equal(JSON.parse(locked).locked, 1);
+  assert.equal(JSON.parse(markerOver(locked, [TOOL_KEY], sealKey)).locked, 1, "a locked marker stays locked");
+  assert.equal(isCensusMarker(locked), true);
+  assert.equal(isCensusMarker(JSON.stringify({ ...JSON.parse(locked), locked: true })), false, "a lock that is not 1 is no marker this build reads");
   assert.equal(first.includes(TOOL_KEY), false);
 });
 
@@ -297,13 +310,14 @@ test("a continued run whose earlier end left the marker takes a full census at i
   const events = await endRun(t, run, { completes: true, censusMs: 5_000, done: (events) => events.some((event) => event.type === "census" || event.type === "census-failed") });
   const made = events.find((event) => event.type === "census");
   assert.ok(made, JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
+  await turnEnded(run);
   assert.equal(made.retry, undefined, "its end's own census");
   const launch = await run.store.runs.launch("run-1");
   assert.ok(JSON.parse(launch.census).files[pathMac(run.sealKey, "notes.md")], `a real census: ${launch.census}`);
   assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
 });
 
-test("a continued run whose message hands other values than the marker held writes the marker again, holding both, and says why", { timeout: 30_000 }, async (t) => {
+test("a continued run whose message hands other values than the marker held writes the marker again, holding both and locked, and says why; a later message can't count it, even with the right values: only an operator can", { timeout: 60_000 }, async (t) => {
   const run = await endedUnscanned(t);
   await run.store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } }, { launchSealed: sealRunLaunch(run.sealKey, "run-1", { keys: { OTHER_KEY } }) });
   const events = await endRun(t, run, { completes: true, censusMs: 5_000, done: (events) => events.some((event) => event.type === "census" || event.type === "census-failed") });
@@ -311,8 +325,21 @@ test("a continued run whose message hands other values than the marker held writ
   assert.equal(failed?.cause, "uncovered", JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
   const launch = await run.store.runs.launch("run-1");
   assert.deepEqual(JSON.parse(launch.census).held, [heldMac(run.sealKey, TOOL_KEY), heldMac(run.sealKey, OTHER_KEY)].sort());
+  assert.equal(JSON.parse(launch.census).locked, 1, "a message whose values didn't cover the marker locks it");
   assert.deepEqual(await cutRead(run, "notes.md"), [403, "forbidden"]);
-  // Both values handed again count it.
+  // The census event comes before the end's write lands: the next message waits for the run to have ended.
+  await turnEnded(run);
+  // A message that now hands every value the marker holds (a guess that would be right) is refused before its values are
+  // compared: the run's files stay withheld, so a message's outcome says nothing of what the run was handed.
+  await run.store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on again." } }, { launchSealed: sealRunLaunch(run.sealKey, "run-1", { keys: { TOOL_KEY, OTHER_KEY } }) });
+  const again = await endRun(t, run, { completes: true, censusMs: 5_000, done: (events) => events.some((event) => event.type === "census" || event.type === "census-failed") });
+  assert.equal(again.find((event) => event.type === "census-failed")?.cause, "locked", JSON.stringify(again.filter((event) => event.type.startsWith("census"))));
+  assert.equal(again.some((event) => event.type === "census"), false, "no census, no retry");
+  await turnEnded(run);
+  const relocked = JSON.parse((await run.store.runs.launch("run-1")).census);
+  assert.equal(relocked.locked, 1, "still locked");
+  assert.deepEqual(await cutRead(run, "notes.md"), [403, "forbidden"]);
+  // An operator's re-census with both values counts it.
   const done = await recensusRun(run.store, "run-1", recensusValues(JSON.stringify({ keys: { TOOL_KEY, OTHER_KEY } })), run.options);
   assert.equal(done.written, true, JSON.stringify(done));
   assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
