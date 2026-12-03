@@ -113,8 +113,9 @@ export async function startWorkflowRevision(options: RunOptions): Promise<Workfl
  * What the store's `carryBack` takes for a run whose workflow ended in `outcome` (its `status`, and a refusal's `code`
  * and `message`): the state, and the labels of the nodes that completed, in graph order (chains aside), then `failed at
  * <label>` for each deepest node that failed and `escalated at <label>` for the node a gate fired at; with none of
- * these, `<state> before any node completed`. A refusal before any task is `refused: <message>`. It reads the run with
- * `readWorkflowRun` over the run's journal.
+ * these, `<state> before any node completed`. A failed run's own words follow where it failed (`failed at <label>:
+ * <message>`, else `<state> before any node completed: <message>`), on one line and at most FAILURE_WORDS_MAX characters.
+ * A refusal before any task is `refused: <message>`. It reads the run with `readWorkflowRun` over the run's journal.
  */
 export async function workflowCarry(run: Pick<WorkflowRunStart, "runId" | "storage" | "revision">, outcome: Pick<WorkflowOutcome, "status"> & { code?: string; message?: string }, options: { context?: Context } = {}): Promise<{ state: RunState; summary: string }> {
   if (outcome.status === "refused" && outcome.code !== undefined && BEFORE_ANY_TASK.has(outcome.code)) return { state: "failed", summary: `refused: ${outcome.message ?? outcome.code}` };
@@ -124,10 +125,27 @@ export async function workflowCarry(run: Pick<WorkflowRunStart, "runId" | "stora
   const inState = (state: NodeState) => view.graph.nodes.filter((node) => view.status[node.path] === state);
   const done = inState("done").filter((node) => node.kind !== "chain").map((node) => node.label);
   const failed = inState("failed").filter((node, _, all) => !all.some((other) => other.path.startsWith(`${node.path}/`))).map((node) => node.label);
-  const summary = [done.join(", "), failed.length ? `failed at ${failed.join(", ")}` : "", view.escalatedAt ? `escalated at ${view.escalatedAt.label}` : ""];
-  // The store refuses an empty summary: a run with none of the three still says how it ended.
+  // A failed run says why after where: the failure's own words (an output that missed its schema, a step that threw),
+  // on one line and clipped, never the node's label alone.
   const state = stateOf(outcome);
-  return { state, summary: summary.filter(Boolean).join("; ") || `${state} before any node completed` };
+  const why = state === "failed" ? failureWords(outcome) : "";
+  const failedAt = failed.length ? `failed at ${failed.join(", ")}${why ? `: ${why}` : ""}` : "";
+  const summary = [done.join(", "), failedAt, view.escalatedAt ? `escalated at ${view.escalatedAt.label}` : ""];
+  // The store refuses an empty summary: a run with none of the three still says how it ended.
+  const said = summary.filter(Boolean).join("; ") || `${state} before any node completed`;
+  return { state, summary: why && !failed.length ? `${said}: ${why}` : said };
+}
+
+/** The most of a failure's words a run's summary keeps. */
+export const FAILURE_WORDS_MAX = 300;
+
+/** A failed outcome's words for its run's summary: its message on one line, clipped to FAILURE_WORDS_MAX; empty when it
+ *  says nothing beyond its code or the outcome's status (a failure pi recorded with no message). */
+function failureWords(outcome: { status: string; code?: string; message?: string }): string {
+  const message = (outcome.message ?? "").replace(/\s+/g, " ").trim();
+  const bare = [outcome.code, outcome.status, "failed", "faulted"].some((word) => word !== undefined && message.toLowerCase() === word.toLowerCase());
+  const words = bare ? "" : message;
+  return words.length > FAILURE_WORDS_MAX ? `${words.slice(0, FAILURE_WORDS_MAX - 3).trimEnd()}...` : words;
 }
 
 const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
