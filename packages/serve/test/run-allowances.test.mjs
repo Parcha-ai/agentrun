@@ -423,3 +423,20 @@ async function modelRequestsOf(store) {
     await harness.close(ctx);
   }
 }
+
+test("a run on its own model key leaves monid's spend and holds out of the key: $0.60 spent and $0.20 held on monid's allowance leave anthropic's request the whole $1 key; with every charge on the key it would get $0.20", async () => {
+  const keyed = async (offModelKey) => {
+    const store = memorySessionStore();
+    const rc = cap.runCap({ sessions: store, capUsd: () => 2, modelOf: () => PRICED("anthropic"), allowances: () => [allowance("anthropic", 1), allowance("monid", 1)], modelKeyUsd: () => 1, ...(offModelKey ? { offModelKey } : {}) });
+    const paid = await rc.tools(await store.open(cap.TOOL_SESSION));
+    await paid.admit({ id: "m1", name: "monid:apollo/people/match", holdUsd: 0.6, basis: "its pinned price", chargedBy: "monid" });
+    await paid.settle("m1", 0.6);
+    await paid.admit({ id: "m2", name: "monid:apollo/people/match", holdUsd: 0.2, basis: "its pinned price", chargedBy: "monid" });
+    return rc.before({ key: "main", label: "main", model: "m", turn: 1, maxTurns: null, spentUsd: 0, inFlight: [], inputTokensMax: 1000, outputTokensAsked: 64_000 });
+  };
+  const off = await keyed((provider) => provider === "monid");
+  assert.ok(off && !("refuse" in off), JSON.stringify(off));
+  assert.ok(Math.abs(off.holdUsd - 1) < TOL, `the whole key, anthropic's whole allowance: ${off.holdUsd}`);
+  const on = await keyed(undefined);
+  assert.ok(on && !("refuse" in on) && Math.abs(on.holdUsd - 0.2) < TOL, `every charge against the key: ${JSON.stringify(on)}`);
+});

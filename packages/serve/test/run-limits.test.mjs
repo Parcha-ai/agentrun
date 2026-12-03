@@ -8,7 +8,7 @@ import { FAL_TOOL } from "../dist/fal-gateway-models.js";
 import { MODEL_KEYS } from "../dist/model.js";
 import { budgetProviders, offKeyProviders, pricesInForce, timeProviders, TOOL_PROVIDERS } from "../dist/prices.js";
 import { MONID_PROVIDER } from "../dist/tool-names.js";
-import { capOfBody, limitsAfterRaisesOf, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, modelKeyUsdOf, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
+import { capOfBody, launchAllowancesOf, limitsAfterRaisesOf, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, modelKeyUsdOf, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
 
 const fields = (issues) => issues.map((issue) => [issue.field, issue.reason]);
 // The providers a server prices, as their charges name them: an allowance names one of them, letter for letter.
@@ -183,4 +183,9 @@ test("a run's model-key budget leaves out monid's allowance, as it does computer
   const limits = { timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "anthropic", usd: 1 }, { provider: "fal", usd: 0.25 }, { provider: "monid", usd: 3 }, { provider: "daytona", usd: 4 }] };
   // other_usd + anthropic's + fal's: never monid's $3 nor daytona's $4.
   assert.equal(modelKeyUsdOf(limits, off), 1.75);
+  // And the cap leaves their charges out of the key's spend (the kernel's offModelKey), beside its budget.
+  const cap = launchAllowancesOf({ limits }, off, () => true);
+  assert.equal(cap.modelKeyUsd(), 1.75);
+  assert.ok(cap.offModelKey("monid") && cap.offModelKey("daytona") && !cap.offModelKey("fal") && !cap.offModelKey("anthropic"));
+  assert.equal(launchAllowancesOf({ limits }).offModelKey, undefined, "no key budget, nothing left out of it");
 });

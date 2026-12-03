@@ -64,6 +64,9 @@ export interface RunCapOptions {
   /** What the run's model key holds, where it is below the cap (BeforeRequestOptions.modelKeyUsd), read before every
    *  check. Undefined: the cap alone. */
   modelKeyUsd?(): number | undefined;
+  /** Whether a provider's charges are billed off the run's model key (BeforeRequestOptions.offModelKey): left out of the
+   *  key's spend and holds. Undefined: every charge counts against it. */
+  offModelKey?(provider: string): boolean;
   /** Whether the host pays a provider's charges itself, apart from the run's cap (BeforeRequestOptions.absorbs): its
    *  steps are never refused, and each step is booked with its provider so its spend is told apart. */
   absorbs?(provider: string): boolean;
@@ -154,6 +157,7 @@ export function runCap(options: RunCapOptions): RunCap {
     ...(options.allowances ? { allowances: options.allowances } : {}),
     ...(options.absorbs ? { absorbs: options.absorbs } : {}),
     ...(options.modelKeyUsd ? { modelKeyUsd: options.modelKeyUsd } : {}),
+    ...(options.offModelKey ? { offModelKey: options.offModelKey } : {}),
   });
   /** Whether the run's charges are told apart by provider: on a run with allowances, or with providers the host absorbs. */
   const charges = () => options.absorbs !== undefined || (options.allowances?.()?.length ?? 0) > 0;
