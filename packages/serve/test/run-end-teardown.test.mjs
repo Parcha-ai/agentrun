@@ -83,11 +83,21 @@ function wrapper(dir, docker) {
   const hold = join(dir, "hold");
   const held = join(dir, "held");
   const failRm = join(dir, "fail-rm");
+  const failSweeps = join(dir, "fail-sweeps");
   const program = join(dir, "docker");
   writeFileSync(held, "");
   writeFileSync(hold, "");
+  writeFileSync(failSweeps, "0");
   writeFileSync(program, [
     "#!/bin/sh",
+    // A list by the egress label alone is the leftover sweep's: it fails while the count is above 0, each one taking one.
+    'for arg in "$@"; do',
+    `  if [ "$arg" = label=agentrun.computer.egress ] && [ "$(cat '${failSweeps}')" -gt 0 ]; then`,
+    `    echo $(( $(cat '${failSweeps}') - 1 )) > '${failSweeps}'`,
+    "    echo 'Error response from daemon: the list failed' >&2",
+    "    exit 1",
+    "  fi",
+    "done",
     `if [ "$1" = rm ] && [ -e '${failRm}' ]; then`,
     `  rm -f '${failRm}'`,
     "  echo 'Error response from daemon: the removal failed this once' >&2",
@@ -123,6 +133,9 @@ function wrapper(dir, docker) {
     waiting: () => existsSync(hold) && heldPids().some(alive),
     /** The next docker rm fails (exit 1, a daemon's error) without reaching Docker; the ones after it go through. */
     failNextRm: () => writeFileSync(failRm, ""),
+    /** The next `count` leftover sweeps' lists fail (exit 1, a daemon's error); `sweepsLeft()`: how many are still to fail. */
+    failSweeps: (count) => writeFileSync(failSweeps, String(count)),
+    sweepsLeft: () => Number(readFileSync(failSweeps, "utf8")),
     /** Lets every held run, and every later one, go on to Docker. */
     letGo: () => existsSync(hold) && unlinkSync(hold),
     /** Kills every held run (only those pids), so none reaches Docker. */
@@ -257,8 +270,9 @@ async function opened(t, hostOf) {
       });
     };
   };
-  /** Runner `name`: its model `fetch`, its provider's image step `prepare`, and `wrap` over its store. */
-  const start = async (name, { fetch = DONE(), prepare = "ok", wrap = (store) => store } = {}) => {
+  /** Runner `name`: its model `fetch`, its provider's image step `prepare`, `wrap` over its store, and its run end's
+   *  bound on the computers (`endMs`, the default's when undefined). */
+  const start = async (name, { fetch = DONE(), prepare = "ok", wrap = (store) => store, endMs } = {}) => {
     const own = await openSqliteStore({ dataDir: data, role: "runner" });
     stores.push(own);
     const store = wrap(own);
@@ -268,7 +282,7 @@ async function opened(t, hostOf) {
     const createLoop = createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim));
     const runner = startRunner({
       store, name, ...TIMING, createLoop,
-      runEnded: runEndComputers({ store, computers: computerDeps, log: (line) => logged.push(line), retryMs: 50 }),
+      runEnded: runEndComputers({ store, computers: computerDeps, log: (line) => logged.push(line), retryMs: 50, ...(endMs === undefined ? {} : { timeoutMs: endMs }) }),
       onEvent: (event) => {
         if (event.type === "ended") ended.push({ status: event.status, at: Date.now(), left: host.left() });
       },
@@ -384,6 +398,21 @@ for (const { name: hostName, make, skip } of HOSTS) {
     await run.teardown("lease lost");
   });
 
+  test(`${hostName}: a run whose first runner lost its lease mid-create and could not remove its own proxy (one docker rm failed), completed by the next claim, leaves no container once its end is said`, opts, async (t) => {
+    const run = await opened(t, make);
+    const cut = { on: false };
+    await run.heldAt("runner-a", { wrap: (store) => renewsCut(store, cut) });
+    // runner-a's claim runs out and its create is cut off; its own removal of its proxy is the rm that fails.
+    run.host.front.failNextRm();
+    cut.on = true;
+    await until(() => !run.host.front.waiting(), "runner-a's lost claim cut off its held create");
+    await run.start("runner-b", { fetch: DONE() });
+    const end = await run.theEnd();
+    assert.equal(end.status, "ended");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("lease lost (its create's removal failed)");
+  });
+
   test(`${hostName}: a run cancelled at its first claim while that claim's create is held leaves no container once its end is said`, opts, async (t) => {
     const run = await opened(t, make);
     await run.heldAt("runner-a");
@@ -406,3 +435,32 @@ for (const { name: hostName, make, skip } of HOSTS) {
     await run.teardown("cancelled (epoch 1, its create's removal failed)");
   });
 }
+
+// The run's end when its sweep of what the claims left fails: the release is incomplete, so the end asks again within
+// its bound (the fake host alone: the failures are the wrapper's, whatever the daemon).
+const [FAKE] = HOSTS;
+
+test("fake Docker: a run's end whose leftover sweep fails twice asks again within its bound and removes the killed claim's proxy and volume", { timeout: 180_000 }, async (t) => {
+  const run = await opened(t, FAKE.make);
+  await run.lose("runner-a");
+  // runner-b says it is done at once: no computer of its own, so its claim makes no sweep, and the run's end is the one.
+  run.host.front.failSweeps(2);
+  await run.start("runner-b", { fetch: DONE() });
+  const end = await run.theEnd();
+  assert.equal(end.status, "ended");
+  assert.equal(run.host.front.sweepsLeft(), 0, "both failing sweeps were asked");
+  assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+  assert.ok(run.logged.some((line) => /is over: removed what its claims left with no computer on docker, computer-[0-9a-f]{12}-egress, computer-[0-9a-f]{12}-egress \(volume\)$/.test(line)), `logged: ${JSON.stringify(run.logged)}`);
+});
+
+test("fake Docker: a run's end whose leftover sweep fails until its bound says so in the log, and the run's end stands", { timeout: 180_000 }, async (t) => {
+  const run = await opened(t, FAKE.make);
+  await run.lose("runner-a");
+  run.host.front.failSweeps(1_000_000);
+  await run.start("runner-b", { fetch: DONE(), endMs: 1_500 });
+  const end = await run.theEnd();
+  assert.equal(end.status, "ended");
+  assert.ok(run.host.front.sweepsLeft() < 1_000_000 - 1, "the sweep was asked more than once");
+  assert.ok(run.logged.some((line) => /its computers could not be let go: on docker, .*is incomplete: .*could not remove what its claims left behind: .*the list failed.* \(asked until its bound\)$/.test(line)), `logged: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual((await run.proxies()), ["1"], "the killed claim's proxy is left, said, for the janitor");
+});

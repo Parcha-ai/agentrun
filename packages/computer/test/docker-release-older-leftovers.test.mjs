@@ -1,0 +1,95 @@
+// releaseOlder on Docker removes what the run's ended claims left with no computer: the egress proxy and volume of a
+// create cut off between its proxy and its computer's docker run, however young (those claims are over, so no create of
+// theirs is under way). Only the run's own parts below the epoch go: the current claim's, one with no epoch, another
+// run's (a create of its own under way) and a proxy whose computer is there all stay. A sweep that fails leaves the
+// release incomplete, in words. Against the fake docker in test/fake-docker.mjs; no Docker is needed.
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { releaseOlder } from "../dist/index.js";
+import { DockerProvider } from "../dist/docker.js";
+import { allowed, fakeDocker } from "./fake-docker.mjs";
+
+const ALLOW = ["pypi.org"];
+const proxyOf = (name) => `${name}-egress`;
+const labelsOf = (run, epoch) => ({ "agentrun.run": run, ...(epoch === undefined ? {} : { "agentrun.epoch": String(epoch) }) });
+/** A computer with its proxy and volume, all made just now (well inside the leftover grace). */
+const young = (name, labels) => {
+	const made = allowed({ name, allow: ALLOW, labels, proxy: { created: new Date().toISOString() } });
+	return { containers: made.containers, volumes: made.volumes.map((volume) => ({ ...volume, CreatedAt: new Date().toISOString() })) };
+};
+/** A create cut off between its proxy and its computer just now: the young proxy and volume, no computer. */
+const cutOff = (name, labels) => {
+	const made = young(name, labels);
+	return { containers: made.containers.filter((one) => one.Name !== `/${name}`), volumes: made.volumes };
+};
+const seeded = (...parts) => ({ containers: parts.flatMap((one) => one.containers), volumes: parts.flatMap((one) => one.volumes) });
+
+const A1 = "computer-0000000000a1"; // run-a, epoch 1: a claim that is over
+const A2 = "computer-0000000000a2"; // run-a, epoch 2: a claim that is over
+const A3 = "computer-0000000000a3"; // run-a, epoch 3: the claim releaseOlder is for, its create under way
+const A0 = "computer-0000000000a0"; // run-a, no epoch label
+const B1 = "computer-0000000000b1"; // run-b, epoch 1: another run's create under way
+const B2 = "computer-0000000000b2"; // run-b, epoch 1: another run's live computer
+
+test("releaseOlder removes the run's cut-off creates below the epoch, however young, and nothing of the current claim's, an unlabelled epoch's or another run's", async () => {
+	const { provider, names, volumeNames } = fakeDocker(seeded(
+		cutOff(A1, labelsOf("run-a", 1)), cutOff(A2, labelsOf("run-a", 2)), cutOff(A3, labelsOf("run-a", 3)), cutOff(A0, labelsOf("run-a")),
+		cutOff(B1, labelsOf("run-b", 1)), young(B2, labelsOf("run-b", 1)),
+	));
+	const done = await releaseOlder(provider, "run-a", 3);
+	assert.equal(done.ok, true, JSON.stringify(done));
+	assert.deepEqual(done.value.released, []);
+	assert.deepEqual(done.value.leftovers.sort(), [proxyOf(A1), `${proxyOf(A1)} (volume)`, proxyOf(A2), `${proxyOf(A2)} (volume)`]);
+	// The current claim's create and the part with no epoch keep the grace; run-b's create under way and its live
+	// computer, proxy and volume are never read as run-a's.
+	assert.deepEqual(names().sort(), [proxyOf(A0), proxyOf(A3), B2, proxyOf(B1), proxyOf(B2)].sort());
+	assert.deepEqual(volumeNames().sort(), [proxyOf(A0), proxyOf(A3), proxyOf(B1), proxyOf(B2)].sort());
+});
+
+test("releaseOlder deletes an older claim's computer, then sweeps: the computer takes its own proxy, and a cut-off create's goes too", async () => {
+	const { provider, names, volumeNames } = fakeDocker(seeded(young(A1, labelsOf("run-a", 1)), cutOff(A2, labelsOf("run-a", 2))));
+	const done = await releaseOlder(provider, "run-a", 3);
+	assert.equal(done.ok, true, JSON.stringify(done));
+	assert.deepEqual(done.value.released.map((ref) => ref.name), [A1]);
+	assert.deepEqual(done.value.leftovers.sort(), [proxyOf(A2), `${proxyOf(A2)} (volume)`]);
+	assert.deepEqual([names(), volumeNames()], [[], []]);
+});
+
+test("fail closed: with claimsBelow, a proxy whose computer is there is never removed, however young and whatever its epoch", async () => {
+	const { provider, names, volumeNames, calls } = fakeDocker(young(A1, labelsOf("run-a", 1)));
+	const swept = await provider.sweepLeftovers({ labels: labelsOf("run-a"), now: new Date(), claimsBelow: 3 });
+	assert.equal(swept.ok, true, JSON.stringify(swept));
+	assert.deepEqual(swept.value, []);
+	assert.deepEqual([names().sort(), volumeNames()], [[A1, proxyOf(A1)], [proxyOf(A1)]]);
+	assert.ok(calls().some((args) => args[0] === "inspect" && args.at(-1) === A1), "the computer was read");
+	assert.ok(!calls().some((args) => args[0] === "rm" || (args[0] === "volume" && args[1] === "rm")), "no removal");
+});
+
+test("claimsBelow is refused without the run's label, or with one that is not an epoch: nothing is listed or removed", async () => {
+	const { provider, names, calls } = fakeDocker(seeded(cutOff(A1, labelsOf("run-a", 1))));
+	for (const [labels, claimsBelow] of [[{}, 3], [labelsOf("run-a"), -1], [labelsOf("run-a"), 1.5]]) {
+		const swept = await provider.sweepLeftovers({ labels, now: new Date(), claimsBelow });
+		assert.equal(swept.ok, false, JSON.stringify({ labels, claimsBelow }));
+		assert.equal(swept.error.code, "invalid");
+	}
+	assert.deepEqual(names(), [proxyOf(A1)]);
+	assert.deepEqual(calls(), []);
+});
+
+test("a sweep that fails leaves releaseOlder incomplete, naming what it released and what it could not remove", async (t) => {
+	const fake = fakeDocker(seeded(young(A1, labelsOf("run-a", 1)), cutOff(A2, labelsOf("run-a", 2))));
+	// A docker in front of the fake one that fails the sweep's lists (by the egress label alone), as a daemon that errs.
+	const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "release-older-leftovers-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const program = join(dir, "docker");
+	writeFileSync(program, ["#!/bin/sh", 'for arg in "$@"; do', '  if [ "$arg" = label=agentrun.computer.egress ]; then echo "Error response from daemon: the list failed" >&2; exit 1; fi', "done", `exec '${fake.program}' "$@"`, ""].join("\n"));
+	chmodSync(program, 0o755);
+	const provider = new DockerProvider({ ...fake.options, docker: program });
+	const done = await releaseOlder(provider, "run-a", 3);
+	assert.equal(done.ok, false, JSON.stringify(done));
+	assert.match(done.error.message, /is incomplete: it released computer-0000000000a1, and could not remove what its claims left behind: .*the list failed/);
+	assert.deepEqual(fake.names(), [proxyOf(A2)], "the computer and its own proxy went; the cut-off create's proxy is left, said");
+});
