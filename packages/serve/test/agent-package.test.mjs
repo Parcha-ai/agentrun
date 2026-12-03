@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
 import { memoryFiles, readPackage, readPackages } from "../dist/templates.js";
+import { agentPackage } from "../dist/agent-package.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { scratch, serve } from "./support.mjs";
@@ -373,4 +374,23 @@ test("what the agent may not do here, it may not do from the package: a tool its
   const unlisted = structuredClone(background.body);
   unlisted.report.blocked[0].kind = "not_a_kind";
   assert.throws(() => check("/agents/{agent_id}/package", "get", "200", unlisted), /not_a_kind|enum|one of/, "a kind the document does not list");
+});
+
+test("an agent with the fal tool exports its fal models as tool_policy.fal, which the package reads back as they were", async (t) => {
+  const models = { "fal-ai/flux/schnell": 0.003, "fal-ai/ideogram/v3": 0.03 };
+  const exported = (tools) => agentPackage({
+    agent: { id: "agent-fal", name: "Fal images", description: "Makes images on fal." },
+    definition: { version: 1, harness: "pi", model: "anthropic/claude-sonnet-4-6", tools, tool_settings: { fal: { models } }, instructions: "Make it." },
+    skills: {}, template: null, origin: undefined, servers: new Map(), triggers: [], signIns: [], now: Date.now(),
+  });
+  const manifestOf = (pkg) => parseYaml(pkg.files.find((f) => f.path === "agent.md").content.split("---\n")[1]);
+  const pkg = exported(["read", "fal"]);
+  assert.deepEqual(manifestOf(pkg).tool_policy, { fal: { models } });
+  const dir = join(await scratch(t), pkg.name);
+  for (const file of pkg.files) {
+    mkdirSync(dirname(join(dir, file.path)), { recursive: true });
+    writeFileSync(join(dir, file.path), file.content);
+  }
+  assert.deepEqual(readPackage(dir).toolPolicy, { fal: { models } }, "read back as exported");
+  assert.equal(manifestOf(exported(["read"])).tool_policy, undefined, "never without the fal tool: a package reads tool_policy.fal only beside it");
 });

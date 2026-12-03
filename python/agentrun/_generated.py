@@ -601,6 +601,7 @@ __all__ = [
     "GetTemplateResponseTemplateModelTiersHere",
     "GetTemplateResponseTemplateOutput",
     "GetTemplateResponseTemplateToolPolicy",
+    "GetTemplateResponseTemplateToolPolicyFal",
     "GetTimelineResponse",
     "GetToolSettingsResponse",
     "GetToolSettingsResponseBrowser",
@@ -708,6 +709,7 @@ __all__ = [
     "ImportTemplateResponseTemplateModelTiersHere",
     "ImportTemplateResponseTemplateOutput",
     "ImportTemplateResponseTemplateToolPolicy",
+    "ImportTemplateResponseTemplateToolPolicyFal",
     "InputIssue",
     "JsonObject",
     "LearningResource",
@@ -861,6 +863,7 @@ __all__ = [
     "ListTemplatesResponseTemplatesItemModelTiersHere",
     "ListTemplatesResponseTemplatesItemOutput",
     "ListTemplatesResponseTemplatesItemToolPolicy",
+    "ListTemplatesResponseTemplatesItemToolPolicyFal",
     "ListToolKeysResponse",
     "ListToolKeysResponseKeysItem",
     "ListToolKeysResponseKeysItemCheck1",
@@ -9535,7 +9538,7 @@ class CapabilitiesToolsItem(_CapabilitiesToolsItemRequired, total=False):
     why: CapabilitiesToolsItemWhy
     held: list[CapabilitiesToolsItemHeldItem]
     ask_needs: Literal["password"]
-    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "anthropic", "openai", "particle", "openrouter"]
+    key: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter"]
 
 
 CapabilitiesToolsItemResolves = TypedDict("CapabilitiesToolsItemResolves", {"pi": "str", "claude-agent": "str", "codex": "str", "opencode": "str"})
@@ -10109,8 +10112,13 @@ class GetTemplateResponseTemplateModelChoicesItem(TypedDict):
     secrets: list[str]
 
 
-class GetTemplateResponseTemplateToolPolicy(TypedDict):
+class GetTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
+    fal: GetTemplateResponseTemplateToolPolicyFal
+
+
+class GetTemplateResponseTemplateToolPolicyFal(TypedDict):
+    models: dict[str, float]
 
 
 class GetTemplateResponseTemplateComputerHere(TypedDict):
@@ -10269,8 +10277,13 @@ class ImportTemplateResponseTemplateModelChoicesItem(TypedDict):
     secrets: list[str]
 
 
-class ImportTemplateResponseTemplateToolPolicy(TypedDict):
+class ImportTemplateResponseTemplateToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
+    fal: ImportTemplateResponseTemplateToolPolicyFal
+
+
+class ImportTemplateResponseTemplateToolPolicyFal(TypedDict):
+    models: dict[str, float]
 
 
 class ImportTemplateResponseTemplateComputerHere(TypedDict):
@@ -10410,8 +10423,13 @@ class ListTemplatesResponseTemplatesItemModelChoicesItem(TypedDict):
     secrets: list[str]
 
 
-class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict):
+class ListTemplatesResponseTemplatesItemToolPolicy(TypedDict, total=False):
     bash: Literal["read-only"]
+    fal: ListTemplatesResponseTemplatesItemToolPolicyFal
+
+
+class ListTemplatesResponseTemplatesItemToolPolicyFal(TypedDict):
+    models: dict[str, float]
 
 
 class ListTemplatesResponseTemplatesItemComputerHere(TypedDict):
@@ -10480,7 +10498,7 @@ class ListToolKeysResponse(TypedDict):
 
 
 class ListToolKeysResponseKeysItem(TypedDict):
-    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "anthropic", "openai", "particle", "openrouter"]
+    id: Literal["firecrawl", "parallel", "monid", "browserbase", "kernel", "typesafe", "fal", "anthropic", "openai", "particle", "openrouter"]
     kind: Literal["tool", "model"]
     label: str
     unlocks: list[str]

@@ -261,7 +261,7 @@ export interface components {
       default_permission: "allow" | "ask" | "deny";
       permissions: ("allow" | "ask" | "deny")[];
       ask_needs?: "password";
-      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
     }[];
     workflows?: {
       nodes: string[];
@@ -4288,7 +4288,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -4891,7 +4894,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -5875,7 +5881,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -5935,7 +5944,7 @@ export interface operations {
     body: never;
     answer: {
       keys: {
-        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
         kind: "tool" | "model";
         label: string;
         unlocks: string[];
