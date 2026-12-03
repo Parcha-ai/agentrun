@@ -339,7 +339,9 @@ function restarted({ scope, prefix, images, boots = false }) {
 	const script = `
 		const { fakeHost } = await import(${JSON.stringify(new URL("./fake-host.mjs", import.meta.url).href)});
 		const { HostedProvider } = await import(${JSON.stringify(new URL("../dist/hosted/provider.js", import.meta.url).href)});
-		const [scope, prefix, images, boots, daemonPath] = JSON.parse(process.argv[1]);
+		const [scope, prefix, held, boots, daemonPath] = JSON.parse(process.argv[1]);
+		// The daemon's bytes came as JSON's form of a Buffer: a Buffer again, so the image's daemon reads back as made.
+		const images = held.map(([ref, one]) => [ref, { ...one, daemon: { ...one.daemon, bytes: Buffer.from(one.daemon.bytes.data) } }]);
 		const fake = fakeHost({ bake: "ok", bakeScope: scope, find: true, boots, images });
 		const provider = new HostedProvider(fake.host, { daemonPath, timeouts: ${JSON.stringify(TIMEOUTS)}, bake: { prefix } });
 		const baked = await provider.bakeImage("img");
