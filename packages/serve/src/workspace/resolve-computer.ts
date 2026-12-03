@@ -30,7 +30,7 @@ import { recordedClient } from "../computer-calls.js";
 import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
-import { emptyMeta, finalSyncWords, type FolderStore, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { emptyMeta, finalSyncWords, type FolderStore, type HeldFolder, holdSynced, notingStore, pullFolder, recordMeta, recordMetaOnDisk, recordWords, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { restartWith } from "../start-switches.js";
@@ -386,8 +386,10 @@ export type ResolvedComputer = {
    *  computer_unavailable and the words: serve's own as they are, a provider's failure in serve's sentence for its class
    *  (provider-error-words.ts), its own words on one log line through `tell` (the run's; absent, the runner's stderr).
    *  `lazy`: a sandbox not taken back from the park is made at the run's first call of it (ClaimSide.launch's `lazy`),
-   *  its folder's steps then, in the same words; until it is made, its sync and release do nothing. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly signal?: AbortSignal }): Promise<StartedComputer>;
+   *  its folder's steps then, in the same words; until it is made, its sync and release do nothing. `metaOnDisk`: the
+   *  disk runs commands (a Mode 2 region with serverless exec), so an Archil mount's release records the folder's modes
+   *  and links on the disk once the computer is let go (recordMetaOnDisk), not through the computer before. */
+  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -599,7 +601,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, signal }) {
+    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -731,11 +733,22 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // An Archil mount's park and release: its modes and links recorded in sync.json first (recordMeta), read through
         // the machine's own client as it is then (a lost one's replacement, never the lost one; asking it starts none),
         // for a later claim that syncs the folder; the computer goes whatever that answered, and a failed one is said.
+        // Where the disk runs commands, the release lets the computer go first and records them on the disk
+        // (recordMetaOnDisk): a listing through the computer pays a round trip to Archil per entry. A park that keeps
+        // the computer still lists through it, since the computer holds the folder.
         const record = async (): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : recordMeta(disk, launched.own ?? own));
         return {
           computer,
           sync: record,
           async release() {
+            if (metaOnDisk) {
+              const made = !(await unmade());
+              await launched.release();
+              if (!made) return;
+              const recorded = await recordMetaOnDisk(disk, workspace);
+              if (!recorded.ok) throw new Error(recordWords(recorded.error.message));
+              return;
+            }
             const recorded = await record();
             await launched.release();
             if (!recorded.ok) throw new Error(recordWords(recorded.error.message));

@@ -121,6 +121,19 @@ test("mount and revoke take an agent's workspace, agents/<agent>/workspace (EXPE
   }
 });
 
+test("mount and revoke of an agent's workspace give its top alone to the tool user, never walking its tree: every writer of a workspace makes its files the tool user's", async (t) => {
+  // The live pane: a repo checkout of 8,027 entries, already the tool user's, still took the walk about 120 s on E2B (one
+  // lstat per entry, ~15 ms each to Archil), the whole mount step's bound. The clone, the computer's tools and the
+  // object API all write a workspace as the tool user; the top is the object API's folder marker, root's.
+  for (const verb of ["mount", "revoke"]) {
+    const b = await box(t);
+    b.tree(`mkdir -p '${b.mp}/repo/src' && echo a > '${b.mp}/repo/file' && echo b > '${b.mp}/repo/src/inner'\n`);
+    const ran = b.run([verb, DISK, REGION, "agents/a1/workspace"]);
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.deepEqual(ran.calls.filter((call) => call.startsWith("chown")), [chowned(b)], `${verb}: the top alone`);
+  }
+});
+
 test("revoke: the same mount with --force, which takes the folder back from a box that is gone; then the same chown", async (t) => {
   const b = await box(t);
   const ran = b.run(["revoke", DISK, REGION, FOLDER]);

@@ -13,8 +13,9 @@
 #
 # mount   archil mount <disk>:/<path> /workspace --region <region>: exclusive, so no other client writes the folder;
 #         then every path of the mounted tree that is not agentrun-tool's is given to it (the links themselves, never
-#         followed, and never past the mount): the disk's object API makes files root's, 644, and while a computer holds
-#         the folder no outside write lands (Archil refuses it), so what the object API made is all there at the mount.
+#         followed, and never past the mount): the server's commands on the disk run as root, and while a computer holds
+#         the folder no outside write lands (Archil refuses it), so what they made is all there at the mount. An agent's
+#         workspace gives agentrun-tool its top alone: everything that writes it writes as agentrun-tool.
 #         With egress=<gateway>:<mount lane>:<data lane> (an IPv4 address and two ports, neither 8100 nor 32050), the
 #         archil client reaches Archil through that egress gateway alone, set up before it runs: `computerd archil-relay`
 #         listens on the computer's loopback (127.0.0.1:3129), and an nftables table of the helper's own (inet
@@ -139,10 +140,16 @@ take() {
   ARCHIL_MOUNT_TOKEN=$token "$ARCHIL" mount $force "$disk:/$folder" "$MP" --region "$region" || rc=$?
   token=
   [ "$rc" -eq 0 ] || exit "$rc"
-  # The whole tree is the tool user's: the tools write the run's folder, and the disk's object API made what is in it
-  # root's (644, 755). Only what is not the tool user's already; links themselves (-h), never followed; never past the
-  # mount (-xdev). Nothing outside lands while this computer holds the folder, so this once is enough.
-  "$FIND" "$MP" -xdev ! -uid "$TOOL_UID" -exec "$CHOWN" -h "$TOOL:$TOOL" {} + || {
+  # The whole tree is the tool user's: the tools write the run's folder, and the server's commands on the disk (they run
+  # as root) made what they wrote root's. Only what is not the tool user's already; links themselves (-h), never
+  # followed; never past the mount (-xdev). Nothing outside lands while this computer holds the folder, so this once is
+  # enough. An agent's workspace gives its top alone: every writer of it writes as the tool user (the clone, the
+  # computer's tools, the object API), and the walk is one stat per entry over the network (a repo of 8,027 entries took
+  # it about 120 s), so it is never walked.
+  case "$folder" in
+    */workspace) "$CHOWN" -h "$TOOL:$TOOL" "$MP" ;;
+    *) "$FIND" "$MP" -xdev ! -uid "$TOOL_UID" -exec "$CHOWN" -h "$TOOL:$TOOL" {} + ;;
+  esac || {
     printf 'agentrun-archil: %s is mounted, but this computer cannot give its tree to %s, so the tools could not write it\n' "$MP" "$TOOL" >&2
     exit 4
   }
