@@ -1,7 +1,8 @@
 // Network none's tripwire through the runner (computer-for-claim.ts): a provider whose create answers with a tripwire
 // (CreatedComputer.tripwire, the hosted providers under network none) has the run's first call sent at once and its
 // answer held until the tripwire settles. One that passes lets the run go on; one that fails ends the run in its words,
-// the sandbox never made again in its place, and the computer let go. Through the runner, its store and the spec builder
+// the sandbox never made again in its place, and the computer let go, also when it fails before the claim's connect
+// answered (the connect then answering gone) on each path that makes one. Through the runner, its store and the spec builder
 // pi really uses (adapter-run-spec.ts); the sandbox a loopback stand-in over the run's folder, and the model a script.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -27,7 +28,6 @@ const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, poll
 after(closeOpenSessions);
 
 const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
-const WORDS = "Fake could not keep network none: the computer c1 was deleted: network: declared none, read back an answer from 1.1.1.1:443";
 
 const until = async (done, what, ms = 60_000) => {
   const end = Date.now() + ms;
@@ -39,15 +39,30 @@ const until = async (done, what, ms = 60_000) => {
   }
 };
 
-/** A sandbox provider whose every create answers with a tripwire the test settles (`docker.settle(result)`). What
- *  happens is kept in order in `docker.events`: each call that reached a sandbox, the tripwire's settling, each release. */
+/** The words a sandbox's failed tripwire says (a hosted provider's, under network none). */
+const wordsOf = (id) => `Fake could not keep network none: the computer ${id} was deleted: network: declared none, read back an answer from 1.1.1.1:443`;
+const WORDS = wordsOf("c1");
+
+/** A sandbox provider whose every create answers with a tripwire of its own the test settles (`docker.settle(result, id)`,
+ *  c1's when no id is given). One whose id is in `docker.failFast` fails while its connect is out, as a probe that read
+ *  an outside answer at once does: the provider deletes it, then the connect answers gone. `docker.lose`: the id of a
+ *  sandbox its vendor no longer has once the run's read of notes.txt reaches it (gone, as a lost one answers). What
+ *  happens is kept in order in `docker.events`: each call that reached a sandbox, each tripwire's settling, each connect
+ *  that answered gone, each release. */
 function sandboxes() {
   const held = new Map();
   const made = [];
   const events = [];
-  let settle;
-  const tripwire = new Promise((resolve) => (settle = resolve));
-  const docker = { held, made, events, settle: (result) => (events.push(`tripwire ${result.ok ? "passed" : "failed"}`), settle(result)) };
+  const wires = new Map();
+  const wireOf = (id) => {
+    if (!wires.has(id)) {
+      let settle;
+      const promise = new Promise((resolve) => (settle = resolve));
+      wires.set(id, { promise, settle });
+    }
+    return wires.get(id);
+  };
+  const docker = { held, made, events, failFast: new Set(), lose: undefined, settle: (result, id = "c1") => (events.push(`tripwire ${result.ok ? "passed" : "failed"}${id === "c1" ? "" : ` ${id}`}`), wireOf(id).settle(result)) };
   docker.provider = {
     id: "fake",
     version: "0",
@@ -62,13 +77,21 @@ function sandboxes() {
       const ref = { id: `c${made.length + 1}`, name: `c${made.length + 1}` };
       made.push(ref.id);
       held.set(ref.id, { ref, labels: spec.labels, computer: fakeComputer(spec.mount.path) });
-      return { ok: true, value: { ...ref, tripwire } };
+      return { ok: true, value: { ...ref, tripwire: wireOf(ref.id).promise } };
     },
     async connect(ref) {
-      const one = held.get(ref.id);
+      if (docker.failFast.has(ref.id)) {
+        held.delete(ref.id);
+        docker.settle({ ok: false, error: { code: "refused", message: wordsOf(ref.id) } }, ref.id);
+        await wireOf(ref.id).promise;
+        events.push(`connect gone ${ref.id}`);
+        return { ok: false, error: { code: "gone", message: `the computer ${ref.id} is gone` } };
+      }
       const client = {
         async call(method, params, options) {
           events.push(`call ${method}`);
+          if (docker.lose === ref.id && method === "files.read" && JSON.stringify(params).includes("notes.txt")) held.delete(ref.id);
+          const one = held.get(ref.id);
           return one ? one.computer.client.call(method, params, options) : { ok: false, error: { code: "gone", message: `the connection to ${ref.id} ended` } };
         },
         close() {},
@@ -90,7 +113,9 @@ function sandboxes() {
   return docker;
 }
 
-async function opened(t) {
+/** A run on a runner over the sandboxes above. `startNow`: its sandbox made at the claim, as a run's hold or checkout
+ *  asks; else at the run's first call of it (lazy). */
+async function opened(t, { startNow = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-network-none-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const stores = [server];
@@ -105,7 +130,7 @@ async function opened(t) {
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   const docker = sandboxes();
-  const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf } };
+  const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, ...(startNow ? { startNow: true } : {}) };
   const ends = [];
   const start = async (fetch) => {
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -175,4 +200,42 @@ test("a person's cancel while an answer is held: the computer is let go only onc
   assert.equal(row.state, "stopped");
   const order = run.docker.events;
   assert.ok(order.indexOf("tripwire passed") < order.indexOf("release c1"), JSON.stringify(order));
+});
+
+/** The run ended failed in `words`, as its row and its served view say them. */
+const failedIn = async (run, words) => {
+  const row = await run.settled(["failed"]);
+  assert.equal(row.state, "failed");
+  assert.equal(row.summary, words, "the run's end is the tripwire's words, never the connect's gone or a lost sandbox's");
+  const served = await viewOverStore(run.server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+  assert.equal(served.error.message, words);
+};
+
+// A tripwire that fails fast deletes the sandbox under the claim's connect, which then answers gone: the tripwire is
+// watched from the create's answer, so the run still ends in its words and nothing is made in its place. On each path
+// that makes one: at the claim (startNow), at the run's first call of it (lazy), and in place of a lost one (lostAware).
+for (const [where, startNow] of [["at the claim", true], ["at the run's first call of it", false]]) {
+  test(`a sandbox made ${where} whose tripwire fails while its connect is out, the connect then answering gone: the run ends failed in the tripwire's words, and none is made in its place`, { timeout: 120_000 }, async (t) => {
+    const run = await opened(t, { startNow });
+    run.docker.failFast.add("c1");
+    await run.start(scriptedOrigin([WRITE, READ, READ, { say: "done" }]));
+    await failedIn(run, WORDS);
+    assert.deepEqual(run.docker.made, ["c1"], "never made again: the tripwire's refusal is no loss");
+    const order = run.docker.events;
+    assert.ok(order.indexOf("tripwire failed") < order.indexOf("connect gone c1"), JSON.stringify(order));
+    assert.ok(!order.some((event) => event.startsWith("call ")), `nothing reached it: ${JSON.stringify(order)}`);
+  });
+}
+
+test("a sandbox made in place of a lost one whose tripwire fails while its connect is out, the connect then answering gone: the run ends failed in that tripwire's words, and no third is made", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t);
+  run.docker.failFast.add("c2");
+  run.docker.lose = "c1";
+  await run.start(scriptedOrigin([WRITE, READ, READ, READ, { say: "done" }]));
+  await until(() => run.docker.events.some((event) => event.startsWith("call ")), "a call reached the sandbox");
+  run.docker.settle({ ok: true, value: undefined });
+  await failedIn(run, wordsOf("c2"));
+  assert.deepEqual(run.docker.made, ["c1", "c2"], "the lost one was made again once; the new one's refusal is no loss");
+  const order = run.docker.events;
+  assert.ok(order.indexOf("tripwire failed c2") < order.indexOf("connect gone c2"), JSON.stringify(order));
 });

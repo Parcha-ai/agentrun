@@ -262,7 +262,10 @@ provider.
   any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
   deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
   is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
-  ends failed in the same words, and the claim never makes the computer again in its place. The conformance run treats
+  ends failed in the same words, and the claim never makes the computer again in its place. The claim watches the
+  tripwire from create's answer, before it connects: one that fails while the connect is out (the delete then answers
+  the connect gone) still ends the run in its words, at the claim, at the run's first call or in place of a lost
+  computer. The conformance run treats
   a computer as ready only once its tripwire settled ok: a failure fails the case that needed it in its words, and the
   computer is deleted after the tripwire settled. A case that judges whether create made a computer (a planted key's,
   a spec `check()` refused) still sees that it did, whatever its tripwire read. A call cancelled while

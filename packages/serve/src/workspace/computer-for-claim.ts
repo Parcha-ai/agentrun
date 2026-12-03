@@ -69,7 +69,7 @@ import { inToolCall, stopRun } from "../paid-calls.js";
 import { getSealedKey } from "../server-keys.js";
 import type { Claim, Store } from "../store/index.js";
 import { type AgentComputerHold, agentComputerOf, forgetAgentComputer, holdAgentComputer, keepAgentComputer, liveHolderOf, reconcileAgentComputer, serverIdOf } from "./agent-computer.js";
-import { claimCutClient, tripwireHeld } from "../computer-calls.js";
+import { claimCutClient, tripwireHeld, TripwireRefused, type TripwireWatch, tripwireWatch } from "../computer-calls.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
@@ -649,18 +649,25 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec): { 
  *  own, its connection's `close` (a park keeps the machine), and its release, which deletes it. */
 type ProviderComputer = LaunchedComputer & { readonly client: ComputerClient; readBack(options?: { readonly signal?: AbortSignal }): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; close(): Promise<void> };
 
-/** Network none's tripwire on a computer its provider just made (CreatedComputer.tripwire), and the run's stop it ends the
- *  run by when it fails (ComputerForClaimDeps.stopRun, else the tool call's: stopRun). */
-type Tripwire = { readonly tripwire?: Promise<Result<void>>; readonly stop: (words: string) => Promise<void> };
+/** Why a connect to the computer `ref` just made failed (`error`), as its start throws it, once `ref` is let go (its
+ *  interval ended once its delete answered ok). With a tripwire (`tripwire`, watched since its create answered), it is
+ *  let go once that settled, as a release is: one that failed, before or while the connect was out, deleted the computer
+ *  under it, so the connect's gone is its refusal, thrown in its words (TripwireRefused), the run stopped in them already. */
+async function connectFailed(provider: ComputerProvider, ref: ComputerRef, ended: () => Promise<void>, error: ComputerError, tripwire: TripwireWatch | undefined): Promise<Error> {
+  const refused = await tripwire?.settled;
+  const released = await provider.release(ref, "delete").catch(() => undefined);
+  if (released?.ok) await ended();
+  return refused ? new TripwireRefused(refused.message) : failed(error);
+}
 
 /** The run's computer `ref` of `provider`, connected (`connection`), as the claim holds it (ProviderComputer). `ended`:
- *  told once its delete answered ok (its interval's end, computer-intervals.ts). `wire`: its create's tripwire, which
- *  holds each answer until it settles and ends the run when it fails (computer-calls.ts tripwireHeld); its release waits
- *  for it. */
-function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>, wire?: Tripwire): ProviderComputer {
+ *  told once its delete answered ok (its interval's end, computer-intervals.ts). `tripwire`: its create's (network
+ *  none's), watched since the create answered (computer-calls.ts tripwireWatch), before the connect, so one that fails
+ *  under the connect still stops the run in its words; it holds each answer until it settles (tripwireHeld), and its
+ *  release waits for it. */
+function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>, tripwire?: TripwireWatch): ProviderComputer {
   const { hello } = connection;
-  const held = wire?.tripwire === undefined ? undefined : tripwireHeld(connection.client, wire.tripwire, wire.stop);
-  const client = held?.client ?? connection.client;
+  const client = tripwire ? tripwireHeld(connection.client, tripwire) : connection.client;
   const watch = watchOf(provider, ref);
   const close = async () => {
     await connection.close().catch(() => undefined);
@@ -683,7 +690,7 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
     close,
     async release() {
       // Let go once its tripwire ended: a delete under its probe would fail it, and end the run in its words.
-      await held?.settled;
+      await tripwire?.settled;
       await close();
       const released = await provider.release(ref, "delete");
       if (!released.ok) throw failed(released.error);
@@ -729,6 +736,8 @@ async function providerLaunch(
     throw createRefusal(created.error, claim.runId, entry, log);
   }
   const ref = { id: created.value.id, name: created.value.name };
+  // Its tripwire watched from here, before the connect: one that fails fast deletes it under the connect.
+  const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, stop) : undefined;
   // What it was made with: its provider's figures where it said them, else what was asked. Metered from here.
   const figures = figuresOf(spec, created.value.resources);
   at = stepNow();
@@ -739,12 +748,8 @@ async function providerLaunch(
   at = stepNow();
   const connected = await provider.connect(ref);
   mark("computer.connect", at, vendor);
-  if (!connected.ok) {
-    const released = await provider.release(ref, "delete").catch(() => undefined);
-    if (released?.ok) await ended();
-    throw failed(connected.error);
-  }
-  return { ...providerComputer(provider, ref, connected.value, ended, { ...(created.value.tripwire ? { tripwire: created.value.tripwire } : {}), stop }), releasedOlder };
+  if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
+  return { ...providerComputer(provider, ref, connected.value, ended, tripwire), releasedOlder };
 }
 
 /** The words a hosted provider's connection answers every call in once its vendor deleted the machine (the computer
@@ -899,7 +904,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     } catch (error) {
       startError = error;
       spent = { code: "refused", message: error instanceof Error ? error.message : String(error) };
-      await renewal.stop(spent.message);
+      // A tripwire's refusal stopped the run in its words already, once.
+      if (!(error instanceof TripwireRefused)) await renewal.stop(spent.message);
       return spent;
     }
     if (released) {
@@ -920,6 +926,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     try {
       fresh = await renewal.remake(made + 1, ownOf);
     } catch (error) {
+      // The new one's tripwire failed: no loss, so nothing more is made; the run was stopped in its words already, and
+      // every later call answers them.
+      if (error instanceof TripwireRefused) return (spent = { code: "refused", message: error.message });
       // Serve's own refusal (a folder over a cap, the run's spend cap) stands as it is; a provider's is said in serve's words.
       return { code: "gone", message: `the computer ${gone.ref.name} was lost, and a new one could not be started: ${isOwnWords(error) ? error.message : renewal.said(error, "lost-start")}` };
     }
@@ -1375,17 +1384,15 @@ export async function computerForClaim(
         throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
       }
       const ref = { id: created.value.id, name: created.value.name };
+      // Its tripwire watched from here, before the connect, as a launch's is (providerLaunch).
+      const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, (words) => (deps.stopRun ?? stopRun)(words)) : undefined;
       const figures = figuresOf(spec, created.value.resources);
       await writes.opened(entry.id, ref.id, launch.runId, "sandbox", figures);
       meter?.start(entry.id, ref.id, figures, ahead);
       const ended = () => writes.ended(entry.id, ref.id);
       const connected = await provider.connect(ref);
-      if (!connected.ok) {
-        const released = await provider.release(ref, "delete").catch(() => undefined);
-        if (released?.ok) await ended();
-        throw failed(connected.error);
-      }
-      const again = providerComputer(provider, ref, connected.value, ended, { ...(created.value.tripwire ? { tripwire: created.value.tripwire } : {}), stop: (words) => (deps.stopRun ?? stopRun)(words) });
+      if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
+      const again = providerComputer(provider, ref, connected.value, ended, tripwire);
       if (mount) {
         try {
           if (store && stored) folderHeld.folder = await holdSynced(store, own(again), stored, deps.signal);
