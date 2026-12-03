@@ -13,6 +13,10 @@ export const SERVER_GAUGE_EVERY_MS = 60_000;
 const LOOP_DELAY_RESOLUTION_MS = 20;
 const MIB = 1024 * 1024;
 
+/** A delay the monitor recorded (`ns`), in ms past its own sampling interval: each sample it records is that whole interval
+ *  (LOOP_DELAY_RESOLUTION_MS) and the delay past it, so the interval is taken off, never below 0. 0 when not a number. */
+export const loopDelayMs = (ns: number): number => (Number.isFinite(ns) ? Math.max(0, ns / 1e6 - LOOP_DELAY_RESOLUTION_MS) : 0);
+
 /** The loop's delay over an interval (ms) and the process's memory (bytes) a gauge line says. */
 export interface ServerGauge {
   readonly p50Ms: number;
@@ -38,12 +42,11 @@ export const serverGaugeLine = (gauge: ServerGauge): string =>
 
 /** Says the gauge line through `write` every `everyMs` (its timer never holds the process up) until stop(). `inFlight`: the
  *  work under way (loop-doing.ts). The monitor's histogram counts in ns and is reset at each line; with no sample yet, its
- *  figures are 0. Each sample it records is its whole sampling interval (LOOP_DELAY_RESOLUTION_MS) and the delay past it,
- *  so the figures said are the delay alone: the interval taken off, never below 0. */
+ *  figures are 0. The figures said are the delay alone (loopDelayMs). */
 export function startServerGauge({ write, inFlight, everyMs = SERVER_GAUGE_EVERY_MS }: { write: (line: string) => void; inFlight: () => number; everyMs?: number }): { stop(): void } {
   const monitor = monitorEventLoopDelay({ resolution: LOOP_DELAY_RESOLUTION_MS });
   monitor.enable();
-  const ms = (ns: number) => (Number.isFinite(ns) ? Math.max(0, ns / 1e6 - LOOP_DELAY_RESOLUTION_MS) : 0);
+  const ms = loopDelayMs;
   const timer = setInterval(() => {
     try {
       const memory = process.memoryUsage();

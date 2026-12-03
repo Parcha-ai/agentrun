@@ -11,7 +11,7 @@ import { serve } from "./support.mjs";
 
 const { LoopWatch } = await import("../dist/liveness.js");
 const { DOING_KEPT, DOING_NAMED, LoopDoing, loopDoing } = await import("../dist/loop-doing.js");
-const { SERVER_GAUGE_EVERY_MS, serverGaugeLine, startServerGauge } = await import("../dist/server-gauge.js");
+const { loopDelayMs, SERVER_GAUGE_EVERY_MS, serverGaugeLine, startServerGauge } = await import("../dist/server-gauge.js");
 
 const MIB = 1024 * 1024;
 const fieldsOf = (line) => Object.fromEntries([...line.matchAll(/(\w+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
@@ -82,21 +82,29 @@ test("streams held open long before a hold never crowd out the work that held it
 });
 
 test("the work during a hold names at most DOING_NAMED, and keeps only the last DOING_KEPT that ended", () => {
-  let now = 0;
-  const doing = new LoopDoing(() => now);
-  for (let i = 0; i < DOING_KEPT + 10; i++) {
-    const end = doing.begin(`work-${i}`);
+  // A build ends first, then requests: a build is named ahead of every request, so it is named while it is kept, and is
+  // not once DOING_KEPT later ones pushed it out.
+  const ended = (requests) => {
+    let now = 0;
+    const doing = new LoopDoing(() => now);
+    const build = doing.begin("listing first");
     now += 1;
-    end();
-  }
-  const named = doing.during(1_000_000);
-  assert.equal(named.length, DOING_NAMED);
-  // Each ran 1 ms: a tie, so what is kept is what is named, and none of the first ten is kept.
-  const kept = new Set();
-  for (let window = 1; window <= DOING_KEPT + 20; window++) for (const one of doing.during(window)) kept.add(one.label);
-  assert.ok(!kept.has("work-0") && !kept.has("work-9"), "the first ten are gone");
-  assert.ok(kept.has(`work-${DOING_KEPT + 9}`), "the last is kept");
-  assert.deepEqual(new LoopDoing(() => now).during(1_000), [], "nothing under way, nothing ended: none");
+    build();
+    for (let i = 0; i < requests; i++) {
+      const end = doing.begin(`GET /r${i}`);
+      now += 1;
+      end();
+    }
+    return doing.during(1_000_000).map((work) => work.label);
+  };
+  const kept = ended(DOING_KEPT - 1);
+  assert.equal(kept.length, DOING_NAMED);
+  assert.equal(kept[0], "listing first", "kept while DOING_KEPT hold it");
+  const pushed = ended(DOING_KEPT + 10);
+  assert.equal(pushed.length, DOING_NAMED);
+  assert.ok(!pushed.includes("listing first"), `pushed out by DOING_KEPT later ones: ${pushed}`);
+  assert.equal(pushed[0], `GET /r${DOING_KEPT + 9}`, "the newest named first");
+  assert.deepEqual(new LoopDoing(() => 0).during(1_000), [], "nothing under way, nothing ended: none");
 });
 
 test("the gauge line: the loop's delay median, 99th percentile and longest, heap used and total, resident memory, and the work under way", () => {
@@ -124,15 +132,26 @@ test("the gauge says its line every interval until stopped, with this process's 
   assert.equal(lines.length, said, "none after its stop");
 });
 
+test("a delay the monitor recorded reads past its own 20 ms sampling interval, never below 0", () => {
+  assert.equal(loopDelayMs(20e6), 0, "a sample of the interval alone is no delay");
+  assert.ok(Math.abs(loopDelayMs(20.4e6) - 0.4) < 1e-9, "0.4 ms past it");
+  assert.equal(loopDelayMs(1_520e6), 1_500, "a loop held 1.5 s");
+  assert.equal(loopDelayMs(5e6), 0, "never below 0");
+  assert.equal(loopDelayMs(Number.NaN), 0);
+  assert.equal(loopDelayMs(Number.POSITIVE_INFINITY), 0);
+});
+
 test("an idle loop's gauge reads no delay: the monitor's own sampling interval is not the loop's", async () => {
+  // The real monitor on this idle loop. A line is the least delayed of three, so a burst of the host's other work during one
+  // interval (the suite runs files side by side) does not decide it; the interval itself is in every line, so before the
+  // fix all three read 20 or more.
   const lines = [];
-  const gauge = startServerGauge({ write: (line) => lines.push(line), inFlight: () => 0, everyMs: 400 });
-  for (let i = 0; i < 100 && lines.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  const gauge = startServerGauge({ write: (line) => lines.push(line), inFlight: () => 0, everyMs: 300 });
+  for (let i = 0; i < 200 && lines.length < 3; i++) await new Promise((resolve) => setTimeout(resolve, 20));
   gauge.stop();
-  assert.ok(lines.length > 0, "a line");
-  const fields = fieldsOf(lines[0]);
-  assert.ok(Number(fields.loop_p50_ms) < 2, lines[0]);
-  assert.ok(Number(fields.loop_p99_ms) < 10, lines[0]);
+  assert.ok(lines.length >= 3, `${lines.length} lines`);
+  const least = Math.min(...lines.map((line) => Number(fieldsOf(line).loop_p50_ms)));
+  assert.ok(least < 2, lines.join("\n"));
 });
 
 test("a server that logs starts its gauge, and its close stops it", { timeout: 60_000 }, async (t) => {
