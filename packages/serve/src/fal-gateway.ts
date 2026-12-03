@@ -268,6 +268,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       // lost after it was sent: its hold, since the job may have been made.
       (outcome) => ("thrown" in outcome ? null : outcome.result.status >= 200 && outcome.result.status < 300 ? price : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
       ledger.pause,
+      ledger.raises,
     );
     if ("refused" in stepped) return { ok: false, model, refused: stepped.refused };
     submitted = stepped.result;

@@ -911,6 +911,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         park: (refusal: { message: string; forGood: boolean; figures?: CapRefused["figures"] }, capNow: number) => parkOf(refusal as CapRefused, capNow),
         checkRaise,
         followUpOf: (raised: number) => followUpOf(raised),
+        // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
+        ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };
 
   // The gate before a call's intent, the same as the pi spec: the revision's tool settings over the store's, read from the

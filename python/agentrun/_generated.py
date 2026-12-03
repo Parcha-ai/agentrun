@@ -6066,6 +6066,7 @@ class Run(_RunRequired, total=False):
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
     tool_quotas: list[RunToolQuotasItem]
+    raises: Literal["never"]
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -8042,6 +8043,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     max_cost_usd: float
     quote_id: str
     limits: RunCreateInlineLimits
+    raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
     mcp_auth: dict[str, RunCreateInlineMcpAuthValue | ComposioRunBinding]
@@ -8549,6 +8551,7 @@ class RunCreate(_RunCreateRequired, total=False):
     max_cost_usd: float
     quote_id: str
     limits: RunCreateLimits
+    raises: Literal["never"]
     model_key: str
     keys: dict[str, str]
     mcp_auth: dict[str, RunCreateMcpAuthValue | ComposioRunBinding]
@@ -9410,6 +9413,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 
 
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
+    raises: bool
     tool_providers: list[str]
 
 

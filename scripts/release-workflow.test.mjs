@@ -98,8 +98,8 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
 });
 
 // A launcher held off `latest` for hosted is still published, by the publish step, at the `next` dist-tag
-// (release-publish-step.test.mjs runs the step). No later job publishes it and no second approval is asked: the workflow can't
-// move `latest` afterwards anyway, since a trusted publisher can't run `npm dist-tag`.
+// (release-publish-step.test.mjs runs the step). No later job publishes it and no second approval is asked: the workflow never
+// moves `latest` afterwards.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
   assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');

@@ -189,6 +189,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     onConnected: (said) => void record.said.push(["ready", said.kind]),
     onMade: (kind) => void record.made.push(kind),
     ...(recreates === undefined ? {} : { recreates }),
+    launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
@@ -518,13 +519,13 @@ test("a sandbox made at its first call and then lost is started again as any is:
 
 test("a first start that fails ends the run in the start's words, at the call that asked, and every later call answers them, making nothing", async () => {
   const { record, answer, inCall, paused, store } = await claim({ lazy: true });
-  record.refuse = 1;
+  record.refuse = 3;
   const refused = await inCall(...STAT);
   assert.equal(refused.ok, false);
   assert.match(refused.error.message, /Modal couldn't be reached/, refused.error.message);
   assert.deepEqual(paused.map((one) => [one.refuse, one.forGood]), [[refused.error.message, true]], "the run stopped for good in them");
   assert.deepEqual(await inCall(...STAT), refused, "a later call answers the same");
-  assert.deepEqual(record.requests, ["run-1#3"], "tried once");
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1", "run-1#3#retry-2"], "a provider not reached (a 503) is tried twice more, each a new request");
   assert.deepEqual(await intervalsOf(store), []);
   assert.equal(record.revoked, 1, "the mount credential minted for it removed");
   await answer.release();
