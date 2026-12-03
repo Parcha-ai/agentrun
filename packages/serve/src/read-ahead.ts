@@ -95,12 +95,27 @@ export function readAheadOf(snapshot: Store): ReadAhead {
   };
 }
 
+/** Why a build was made again inside a snapshot (outsideSnapshot): a read the read-ahead did not make (`missed`, its list
+ *  is wrong), or a read ahead that failed (`failed`, the store's). */
+export type ReadAheadFallback = "missed" | "failed";
+
+/** The builds made again inside a snapshot since this process started, by why (readAheadSaid counts them): the server's
+ *  gauge says them each minute, and the test processes fail on any `missed` (test/fixtures/sqlite-guard-register.mjs). */
+export const readAheadFallbacks: Record<ReadAheadFallback, number> = { missed: 0, failed: 0 };
+
+/** outsideSnapshot's `missed` for a reader of the store: counts the fallback (readAheadFallbacks) and says it on one
+ *  `<event> <what> read=… why=missed|failed` warn line. */
+export const readAheadSaid = (event: string, what: string) => (why: string, fallback: ReadAheadFallback): void => {
+  readAheadFallbacks[fallback] += 1;
+  console.warn(`[serve] ${event} ${what} why=${fallback} read=${why.slice(0, 200)}`);
+};
+
 /** What `build` made over `store` as one snapshot of it, with the build itself outside the snapshot: `ahead` makes the
  *  build's reads in the snapshot (through a ReadAhead), the snapshot commits, and `build` runs over the reads it kept, so
  *  no transaction stays open while the build works (a long one would hold the event loop with it open, and Postgres ends
  *  a transaction idle that long). A read `ahead` did not make (ReadAheadMiss, even one the build caught) or a read that
  *  failed throws the build away: it is made again as before, reads and build in one snapshot, and `missed` is told why. */
-export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => Promise<void>, build: (store: Store) => Promise<T>, missed: (why: string) => void): Promise<T> {
+export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => Promise<void>, build: (store: Store) => Promise<T>, missed: (why: string, fallback: ReadAheadFallback) => void): Promise<T> {
   let read: ReadAhead;
   try {
     read = await store.snapshot(async (snapshot) => {
@@ -109,7 +124,7 @@ export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => 
       return one;
     });
   } catch (error) {
-    missed(`read: ${(error as Error).message}`);
+    missed(`read: ${(error as Error).message}`, "failed");
     return store.snapshot(build);
   }
   read.freeze();
@@ -118,11 +133,11 @@ export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => 
     built = await build(read.store);
   } catch (error) {
     if (read.misses.length === 0 && !(error instanceof ReadAheadMiss)) throw error;
-    missed(read.misses[0] ?? (error as Error).message);
+    missed(read.misses[0] ?? (error as Error).message, "missed");
     return store.snapshot(build);
   }
   if (read.misses.length) {
-    missed(read.misses[0]!);
+    missed(read.misses[0]!, "missed");
     return store.snapshot(build);
   }
   return built;

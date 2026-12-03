@@ -76,7 +76,7 @@ import { laidOf, pathViewOf, type RunAllIn, runAllInOf, runLearningEnd, runOwnOv
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
 import { answerBudget, CUT_ENTRY, forgetServedAnswers, isCliRecord, rowCutsOnce, servedSince, runReflect, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds } from "./store-reads/journal.js";
-import { outsideSnapshot } from "./read-ahead.js";
+import { outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
@@ -382,7 +382,7 @@ async function storeRunOf(store: Store, runId: string, deps: ViewDeps): Promise<
   };
   if (!(await store.runs.get(runId))) return undefined;
   const run = await underCut(async () => (await cutOf()) ?? "unreadable", (cut) =>
-    outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since), (why) => console.warn(`[serve] view_read_ahead_miss run=${runId} read=${why.slice(0, 200)}`)));
+    outsideSnapshot(store, (snapshot) => viewReadsAhead(snapshot, runId, deps), (snapshot) => storeRunIn(snapshot, runId, deps, cut, since), readAheadSaid("view_read_ahead_miss", `run=${runId}`)));
   // An ended run whose end stored its cost unknown while its booking is priced: its store is healed now, after the
   // snapshot (which may not write), so every reader of the stored cost (the list, /stats, /usage, the learning bill)
   // reads the figure this read shows. One conditional write (Runs.healCost); a failure is said and the next read tries again.

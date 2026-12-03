@@ -625,12 +625,18 @@ export class WholeRefused extends Error {
  *  structured answer's raw text) and wholeAnswers (a cut final answer's text, served through `whole.serve`). */
 export class Whole {
   readonly #rows: readonly TimelineEvent[];
+  /** Each id's last row's text, indexed in one pass the first time a text is asked for. */
+  #textById: Map<string, string | null> | undefined;
   constructor(rows: readonly TimelineEvent[]) {
     this.#rows = rows;
   }
   /** The text of row `id` (its last row of that id), else undefined (no such row) or null (no text). */
   textOf(id: string): string | null | undefined {
-    return this.#rows.findLast((row) => row.id === id)?.text;
+    if (!this.#textById) {
+      this.#textById = new Map();
+      for (const row of this.#rows) this.#textById.set(row.id, row.text);
+    }
+    return this.#textById.get(id);
   }
   /** The rows to `read`, a reader that gives back no row of them. */
   readWith<T extends string | null>(read: (rows: readonly TimelineEvent[]) => T): T {
