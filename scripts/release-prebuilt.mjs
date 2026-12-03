@@ -161,20 +161,26 @@ export const attestationArgs = ({ file, repository, parent, ref, bundle }) => [
 ];
 
 /** A check of a file's attestation (attestationArgs) by `run(command, args, options)`, which rejects when gh exits non-zero: true
- *  when gh verifies it against one of `bundles` (each tried in turn, once), else gh's last line of error against the last one
- *  (`gh: ...`, for the log), and false without asking when the repository, commit, ref or bundles are unknown. Nothing gh reads is
- *  fetched (the bundle is on disk) but Sigstore's trust root. The checks share one `budget` (ms, by `now`, from this call): each gh
- *  gets at most 2 minutes and what is left of it, and none runs once it is spent. */
+ *  when gh verifies it against one of `bundles` (each tried in turn, once), else why not against the last one, for the log (`gh: `
+ *  and gh's last line of error, or the signal that ended it), and false without asking when the repository, commit, ref or bundles
+ *  are unknown. Nothing gh reads is fetched (the bundle is on disk) but Sigstore's trust root. The checks share one `budget` (ms, by
+ *  `now`, from the first gh): each gh gets at most 2 minutes and what is left of it, is killed with SIGKILL at that limit (a SIGTERM
+ *  can be trapped, and a gh that then exits 0 late would overrun it), and none runs once it is spent. */
 export const attestedBy = ({ repository, parent, ref, bundles, run = promisify(execFile), now = Date.now, budget = 180_000 }) => {
-  const deadline = now() + budget;
+  let deadline;
   return async file => {
     if (!repository || !parent || !ref || !Array.isArray(bundles) || !bundles.length) return false;
+    deadline ??= now() + budget;
     let said;
     for (const bundle of bundles) {
       const left = deadline - now();
       if (left <= 0) return `the signature checks used their ${budget / 1000} s`;
-      try { await run('gh', attestationArgs({ file, repository, parent, ref, bundle }), { timeout: Math.min(120_000, left), maxBuffer: 16 * 1024 * 1024 }); return true; }
-      catch (error) { said = `gh: ${String(error?.stderr ?? error?.message ?? '').trim().split('\n').at(-1).slice(0, 300) || `exit ${error?.code}`}`; }
+      const timeout = Math.min(120_000, left);
+      try { await run('gh', attestationArgs({ file, repository, parent, ref, bundle }), { timeout, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 }); return true; }
+      catch (error) {
+        if (error?.signal) said = error.killed ? `gh: killed (${error.signal}) at its ${Math.round(timeout / 1000)} s limit` : `gh: ended by ${error.signal}`;
+        else said = `gh: ${String(error?.stderr ?? error?.message ?? '').trim().split('\n').at(-1).slice(0, 300) || `exit ${error?.code}`}`;
+      }
     }
     return said;
   };
