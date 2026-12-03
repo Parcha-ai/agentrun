@@ -375,12 +375,15 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         ...(options.fetch ? { fetch: options.fetch } : {}),
       }, randomBytes(32).toString("base64url"));
       let hostClosed = false;
+      // Its listener on the host's signal goes with it: that signal can outlive the session, and the listener holds the port.
+      const onHostAbort = () => void closeHost();
       const closeHost = async () => {
         if (hostClosed) return;
         hostClosed = true;
+        io.signal.removeEventListener("abort", onHostAbort);
         await hostPort.close().catch(() => {});
       };
-      io.signal.addEventListener("abort", () => void closeHost(), { once: true });
+      io.signal.addEventListener("abort", onHostAbort, { once: true });
       if (io.signal.aborted) await closeHost();
       // A new session's Codex starts now (its machine, its app-server, initialized), while the host writes its first
       // message: the drive its send begins takes it. Let go with the session, or when that drive stops before.
