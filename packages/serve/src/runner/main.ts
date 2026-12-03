@@ -72,7 +72,7 @@ import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
 import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
 import { metricLine, startRunnerGauge } from "./runner-metrics.js";
-import { containerMemory, firstRefusal, memoryGate } from "./memory-pressure.js";
+import { type ContainerMemory, containerMemory, firstRefusal, memoryGate } from "./memory-pressure.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
 import { listedHarnesses } from "../harness-allow.js";
@@ -327,6 +327,11 @@ export function checkRunner(options: { dataDir: string; name: string; now?: () =
 export const runnerCensus = (store: Store, dataDir: string, sealKey: Buffer, env: NodeJS.ProcessEnv, makeDisk?: ServerRunWorkspaceOptions["makeDisk"]): ReturnType<typeof runCensus> =>
   runCensus(store, { data: dataDir, sealKey, env: withSecrets(env, "own"), ...(makeDisk ? { makeDisk } : {}) });
 
+/** A runner's claim gate (runner.ts claimGate): its container's memory first (memory-pressure.ts memoryGate, read by
+ *  `readMemory`), then its disk (disk-free.ts diskFreeGate). A refusal ends the asking. */
+export const runnerClaimGate = (store: Parameters<typeof diskFreeGate>[0], dataDir: string, env: Parameters<typeof diskFreeGate>[2], kind: string, readMemory: () => ContainerMemory | undefined = containerMemory): ((fresh: boolean) => Promise<string | undefined>) =>
+  firstRefusal(memoryGate(readMemory), diskFreeGate(store, dataDir, env, kind));
+
 /** Opens the store as a runner and starts claiming runs. */
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
   const warn = options.warn ?? ((message: string) => void process.stderr.write(`agentrun-serve runner: ${message}\n`));
@@ -389,7 +394,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       // so a claim never takes it to its OOM kill. A runner on a disk of its own claims nothing while the server keeps
       // runs' folders on the server's disk (Mode 1), and says why on its presence row (disk-free.ts): those runs wait for
       // a runner on the server's disk.
-      claimGate: firstRefusal(memoryGate(), diskFreeGate(store, options.dataDir, env, kind)),
+      claimGate: runnerClaimGate(store, options.dataDir, env, kind),
       onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
     });
   } catch (error) {

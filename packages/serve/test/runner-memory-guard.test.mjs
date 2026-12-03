@@ -114,3 +114,17 @@ test("the running gauge reads the container's memory at each line", async () => 
   assert.equal(fieldsOf(lines[0]).mem_pct, "50");
   assert.equal(fieldsOf(lines.at(-1)).mem_pct, "98");
 });
+
+test("a runner's claim gate asks its memory first: at 85% it refuses without reading the disk gate's store, and below it the disk gate decides", async () => {
+  const { runnerClaimGate } = await import("../dist/runner/main.js");
+  const reads = [];
+  const store = { settings: { get: async (key) => (reads.push(key), null) } };
+  let pct = 90;
+  const gate = runnerClaimGate(store, "/nonexistent-data-dir", {}, "postgres", () => ({ usedBytes: pct * MIB, limitBytes: 100 * MIB }));
+  assert.equal(await gate(true), MEMORY_HIGH);
+  assert.deepEqual(reads, [], "the memory refusal ends the asking");
+  pct = 10;
+  const words = await gate(true);
+  assert.notEqual(words, MEMORY_HIGH, "below the line the memory gate lets the disk gate decide");
+  assert.notDeepEqual(reads, [], "and the disk gate read its store");
+});
