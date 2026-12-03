@@ -854,6 +854,16 @@ export const PROC_UNREADABLE = "agentrun-kernel: the model proxy can't read /pro
 
 /** What a client the peer check refuses is told: no step, no pid (those are in the host's log). */
 const NOT_THE_SESSION = "the session's key is admitted only from the session's own process";
+
+/** `res` with its end (its last bytes and its close) held until `first` settles; what is written before it goes out at
+ *  once. An answer cut off (`destroy`) is not held. */
+function endAfter(res: ServerResponse, first: Promise<unknown>): void {
+  const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
+  res.end = ((...args: unknown[]) => {
+    void first.then(() => end(...args), () => end(...args));
+    return res;
+  }) as ServerResponse["end"];
+}
 /** The stall bound for a model on the host's own machine (an Ollama model), which says nothing while it loads or reads a
  *  long prompt: 30 minutes, as long as the CLIs wait on one (their LOCAL_STREAM_IDLE_MS). Its route's own fetch must not
  *  cut it sooner. */
@@ -1529,8 +1539,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   const uid = process.getuid?.() ?? -1;
   /** Whether the client of `req` may send the session's key: checked, and a refusal logged, once per connection. Under
    *  `log` every connection is admitted at once: the check runs, and its line is said when its verdict lands, after its
-   *  request may have been sent on. */
-  const fromSession = async (req: IncomingMessage): Promise<boolean> => {
+   *  request may have been sent on; only the end of the answer, `res`, waits for it. */
+  const fromSession = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     if (!peerCheck || !options.peers) return true;
     const { mode, session, runUid } = options.peers;
     const socket = req.socket;
@@ -1556,8 +1566,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       })();
       checked.set(socket, admitted);
     }
-    // Log-only, nothing waits for the verdict (it never refuses).
-    return mode === "enforce" ? admitted : true;
+    if (mode === "enforce") return admitted;
+    // Log-only, nothing waits for the verdict (it never refuses) but the answer's end: its head and its stream go out at
+    // once, its last bytes and its close once the verdict is in. A client that exits as soon as it has its answer is still
+    // there when its socket is read, so the line names it.
+    endAfter(res, admitted);
+    return true;
   };
 
   /** The host's log, which must never break a request (a throw from it is dropped). */
@@ -1620,7 +1634,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       const sent = policy.keyOf(req.headers);
       if (!sameKey(sent, key) && sideOf(sent) === undefined) return refuse(res, 401, "this session's key is required", req);
-      if (sameKey(sent, key) && !(await fromSession(req))) return refuse(res, 403, NOT_THE_SESSION, req);
+      if (sameKey(sent, key) && !(await fromSession(req, res))) return refuse(res, 403, NOT_THE_SESSION, req);
       res.writeHead(route.local, { "content-type": "application/json", "content-length": String(Buffer.byteLength(route.localJson)) });
       return res.end(route.localJson);
     }
@@ -1632,7 +1646,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // environment, so the key alone is not the session. Enforced, the check runs while the body is read and read by the
     // policy, and is awaited before the provider's credential is read: a request it refuses reads no credential and sends
     // nothing, not even its count.
-    const admitted = host === undefined ? fromSession(req) : undefined;
+    const admitted = host === undefined ? fromSession(req, res) : undefined;
     /** A refusal before the verdict is awaited: a client the check refuses is told only that. */
     const refuseChecked = async (status: number, message: string) =>
       admitted !== undefined && !(await admitted) ? refuse(res, 403, NOT_THE_SESSION, req) : refuse(res, status, message, req);
