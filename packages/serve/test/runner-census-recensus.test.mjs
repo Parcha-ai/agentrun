@@ -168,7 +168,9 @@ test("an end whose census runs out of time leaves it going: the retry takes its 
   const events = await endRun(t, run, { censusMs: 500, done: (events) => events.some((event) => (event.type === "census" && event.retry) || event.type === "census-retry-failed") });
   const failed = events.find((event) => event.type === "census-failed");
   assert.equal(failed.cause, "timeout");
-  assert.ok(failed.ms >= 500, `the failure line's ms is the wait: ${failed.ms}`);
+  // The wait, give or take a timer's jitter: Node's 500 ms timer can fire a fraction of a ms early by performance.now(),
+  // which the line rounds (499 seen under a loaded full run).
+  assert.ok(failed.ms >= 495 && failed.ms < 700, `the failure line's ms is the wait: ${failed.ms}`);
   const retried = events.find((event) => event.type === "census" && event.retry);
   assert.ok(retried, JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
   assert.equal(retried.files, 1);
