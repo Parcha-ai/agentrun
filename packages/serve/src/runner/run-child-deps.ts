@@ -46,6 +46,13 @@ export interface ChildInit {
   /** The runner found that its server serves its owner alone (serves-others.ts, from its AdapterSpecDeps.serverFacts).
    *  Absent, this process counts it as serving others (claude-skill-args.ts KNOWS_NOTHING). */
   readonly servesOwner?: true;
+  /** The hand-over (run-child-host.ts): what the process's environment changes from the one it was spawned with,
+   *  before any claim, to the claim's (each name set, each name gone). */
+  readonly env: { readonly set: Readonly<Record<string, string>>; readonly unset: readonly string[] };
+  /** How many bytes of the claim's keys its pipe (fd 3) holds, written before the start. */
+  readonly keysBytes: number;
+  /** The claim has a viewer: the process asks its runner for its listening socket on its IPC channel. */
+  readonly viewer?: true;
 }
 
 /** The person's hold on the claim's computer (computer-hold.ts), as the run's loop reads it here: the runner's hold, where

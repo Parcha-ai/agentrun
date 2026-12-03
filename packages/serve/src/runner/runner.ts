@@ -1859,6 +1859,8 @@ export function startRunner(options: RunnerOptions): Runner {
       for (const held of live) if (!held.ending && !held.abort.signal.aborted) held.abort.abort(new Error("the runner is closing"));
       for (const held of runs.values()) held.fence.lost = true;
       stopTimers();
+      // What its loop factory holds beside its loops (the run processes spawned ahead of their claims) is let go.
+      await createLoop.close?.();
       // The live view's last tick, once every loop has ended or been given up: a draining run kept its live view to the
       // end of its loop.
       await ticker?.close();
@@ -1871,6 +1873,8 @@ export function startRunner(options: RunnerOptions): Runner {
       killed = true;
       closed = true;
       stopTimers();
+      // The run processes spawned ahead of their claims go with it, as they would with a runner killed outright.
+      void createLoop.close?.().catch(() => undefined);
       // A crash says nothing more: its word goes stale, as a dead runner's does.
       presence?.stop();
       // A crash writes nothing more: the live view's ticker stops at once, beside a new holder of its runs.

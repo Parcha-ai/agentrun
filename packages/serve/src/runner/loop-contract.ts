@@ -253,4 +253,6 @@ export interface HeldState {
   readonly partial?: { readonly text: string };
 }
 
-export type LoopFactory = (deps: LoopDeps) => Loop;
+/** A loop for each claim. `close`, where it has one: what the factory holds beside its loops (run-child-host.ts: the run
+ *  processes spawned ahead of their claims) let go, by the runner's close once its loops ended. */
+export type LoopFactory = ((deps: LoopDeps) => Loop) & { readonly close?: () => Promise<void> };

@@ -1,6 +1,8 @@
-// A run is a process of its own (design: option A). The runner claims as it always did and runs no loop itself: at each
-// claim it starts the run's own process (run-child.ts) and hands it, on two inherited descriptors, the run's own keys
-// (fd 3: secrets.ts reads and closes it as the process loads) and a channel (fd 4: run-channel.ts). Over the channel the
+// A run is a process of its own (design: option A). The runner claims as it always did and runs no loop itself: each
+// run's own process (run-child.ts) is spawned before its claim, holding nothing of any run (WarmChildren), and at the
+// claim it is handed, once, on inherited descriptors, the run's own keys (fd 3: secrets.ts receiveSecrets reads and
+// closes it at the hand-over), a channel (fd 4: run-channel.ts) and its viewer's listening socket (sent on its IPC
+// channel, fd 5, made at the hand-over). A process is never handed a second claim, and never kept past its run. Over the channel the
 // run's process asks for what it would otherwise hold: its journal, under the claim's fence (the runner's own journal
 // of the claim, LoopDeps.journal); the store reads its loop makes, bound to the claim's run and agent; and what the seal key
 // opens for the claim (held.ts), never the key. The runner keeps the claim, its renewals, its commands and its end.
@@ -16,15 +18,16 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir } from "node:fs/promises";
 import type { Socket } from "node:net";
+import { warmChildrenOf } from "./memory-claim.js";
 import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV, withoutSecrets } from "../secrets.js";
+import { copyEnv, encode, SECRET_NAMES, withoutSecrets } from "../secrets.js";
 import { MONID_KEY_ENV } from "../monid.js";
 import { monidCaller, type MonidCall } from "./monid-run.js";
 import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
-import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
+import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { openCalendar } from "../calendar/address.js";
 import { openAccount } from "../email/account.js";
@@ -274,6 +277,10 @@ export class Slots {
   /** The slots retired (retire). */
   get retired(): readonly number[] {
     return [...this.#retired];
+  }
+  /** How many slots of this runner are free (another runner on the data directory may hold some of them). */
+  get free(): number {
+    return this.#free.length;
   }
   /** Gives `slot` back, its lock ended first. */
   async give(slot: number): Promise<void> {
@@ -692,23 +699,51 @@ const grantsEmail = (granted: readonly string[]): boolean => granted.some((tool)
  *  each credential the claim opens, refreshes or mints for the run, which its MCP will not start without (mustHold). */
 export type RunnerCut = HeldRedact;
 
-/** The descriptor a run's process is handed its viewer's listening socket on (VIEWER_FD_ENV names it there). */
-const VIEWER_FD = 5;
-
-/** The listening socket for run `runId`'s browser viewer: made by this runner on its live address (live-reach.ts
+/** The listening socket for run `runId`'s browser viewer, made at the claim's hand-over to its warm process and sent to
+ *  it then over the process's IPC channel (WarmChildren): made by this runner on its live address (live-reach.ts
  *  runnerLiveOf: its bind, its host in the row) or on loopback, so the address every hand-over of the run names is one
- *  this runner chose and its process serves on. None, said on the log, where it can't be made: the run then hands over
- *  no viewer. */
-async function openRunViewer(deps: Pick<AdapterSpecDeps, "env"> & { readonly sealKey: Buffer }, runId: string, log: (line: string) => void): Promise<{ readonly fd: number; readonly at: ViewerListener; close(): void } | undefined> {
+ *  this runner chose and its process serves on. Never made before the claim: model-written code of an earlier run on
+ *  this host could connect to a socket opened ahead, and that connect would wait in its backlog for the next run's
+ *  viewer. None, said on the log, where it can't be made: the run then hands over no viewer. */
+async function openRunViewer(deps: Pick<AdapterSpecDeps, "env"> & { readonly sealKey: Buffer }, runId: string, log: (line: string) => void): Promise<{ readonly handle: object; readonly at: ViewerListener; close(): void } | undefined> {
   try {
     const live = runnerLiveOf(deps.env ?? {}, deps.sealKey);
     const made = await openViewerListener(live?.bind ?? LIVE_LOOPBACK);
     if (!made) throw new Error("this platform gives no descriptor for a listening socket");
-    return { fd: made.fd, at: { port: made.port, ...(live ? { host: live.host } : {}) }, close: made.close };
+    return { handle: made.handle, at: { port: made.port, ...(live ? { host: live.host } : {}) }, close: made.close };
   } catch (error) {
     log(`run ${runId}: no browser viewer can be handed over: its listening socket could not be made: ${(error as Error)?.message ?? error}`);
     return undefined;
   }
+}
+
+/** At a claim's hand-over to its process `child`: `viewer`'s listening socket sent on the process's IPC channel once the
+ *  process asks for it ({viewer: true}: it listens for the answer then, and one sent before would find no listener),
+ *  then the runner's own copy closed; the process closes the channel once it holds the socket. With no viewer, or any
+ *  other message, the channel is closed from this side at once and nothing is sent. */
+function handViewer(child: ChildProcess, viewer: { readonly handle: object; close(): void } | undefined, log: (line: string) => void): void {
+  const disconnect = () => {
+    if (child.connected) child.disconnect();
+  };
+  if (!viewer) return disconnect();
+  child.once("message", (message: unknown) => {
+    if ((message as { viewer?: unknown } | null)?.viewer !== true) {
+      log("a run's process asked its runner for something other than its viewer on its IPC channel: the channel is closed");
+      return disconnect();
+    }
+    // Anything it says after the ask closes the channel.
+    child.once("message", disconnect);
+    const sent = (error?: Error | null) => {
+      if (error) log(`a run's process could not be sent its viewer's listening socket: ${error.message}`);
+      viewer.close();
+    };
+    try {
+      child.send({ viewer: true }, viewer.handle as never, sent);
+    } catch (error) {
+      sent(error as Error);
+      disconnect();
+    }
+  });
 }
 
 /** Held (held.ts) for one claim, on the runner: each answer the claim's own, read with the runner's seal key from the
@@ -1289,6 +1324,283 @@ export interface ChildLoopsOptions {
 /** The node and module a run's process starts with. */
 export const childArgv = (): string[] => [process.execPath, "--import", new URL("../secrets.js", import.meta.url).pathname, new URL("./run-child.js", import.meta.url).pathname];
 
+/** Where a run's process spawned ahead of its claim (WarmChildren) has its home and temporary folder until its claim's
+ *  hand-over sets them, on a slot: none it can write, so nothing it does before its claim leaves a file there. */
+export const WARM_NOWHERE = "/nonexistent";
+
+/** A run's process spawned before its claim (WarmChildren): its slot (uid isolation), taken and reaped before its spawn,
+ *  the environment it was spawned with (the runner's, never a claim's), its exit, and its descriptors (the key pipe, fd
+ *  3, empty until its hand-over; the channel, fd 4, on which the runner exposes nothing until then). */
+export interface WarmChild {
+  readonly child: ChildProcess;
+  readonly slot: number | undefined;
+  readonly env: Readonly<Record<string, string>>;
+  readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  readonly keyPipe: Socket;
+  readonly socket: Socket;
+  /** When it was spawned (stepNow()). */
+  readonly at: number;
+}
+
+/** The environment a run's process is spawned with, before any claim: the runner's run environment's plain values (its
+ *  secrets are not enumerable, so none is here), no key-shaped name and, on a slot, HOME and TMPDIR nowhere
+ *  (WARM_NOWHERE). No pipe of keys is named: secrets.ts reads none as the process loads. */
+export function warmEnv(base: NodeJS.ProcessEnv, isolation: RunIsolation): Record<string, string> {
+  const env = childEnv(base, isolation.kind === "uid" ? { TMPDIR: WARM_NOWHERE, HOME: WARM_NOWHERE } : {});
+  return Object.fromEntries(Object.entries(env).flatMap(([name, value]) => (typeof value === "string" ? [[name, value]] : [])));
+}
+
+/** What the hand-over changes of a warm process's environment (`from`) for it to be `to`: each name set or changed, and
+ *  each name gone. */
+export function envDelta(from: Readonly<Record<string, string>>, to: NodeJS.ProcessEnv): { readonly set: Record<string, string>; readonly unset: string[] } {
+  const set: Record<string, string> = {};
+  for (const [name, value] of Object.entries(to)) if (typeof value === "string" && from[name] !== value) set[name] = value;
+  return { set, unset: Object.keys(from).filter((name) => typeof to[name] !== "string") };
+}
+
+/** How long a warm process that died before its claim waits before its place is filled again, at first and at most
+ *  (doubled on each death in a row, back to none once a warm process is handed a claim). */
+const WARM_RESPAWN_MS = 1_000;
+const WARM_RESPAWN_MAX_MS = 60_000;
+
+/** The run processes a runner keeps spawned ahead of their claims (`size`, AGENTRUN_WARM_CHILDREN), so a claim's process
+ *  has its imports done when the claim comes. Each is spawned on a slot taken and reaped first (uid isolation), with the
+ *  runner's environment alone (warmEnv), and holds nothing of any run until its hand-over: no claim, key, model key or
+ *  listening socket. Each is taken once (take) and never comes back: its claim ends it, and its slot is given back only
+ *  after its reap (letGo), which is when its place is filled again. A warm process that dies, or says anything on its
+ *  channel or its IPC channel before its hand-over, is ended (its slot reaped) and its place filled after a backoff. */
+export class WarmChildren {
+  readonly #options: ChildLoopsOptions;
+  readonly #slots: Slots | undefined;
+  readonly #size: number;
+  readonly #spares: WarmChild[] = [];
+  /** Spawns under way to fill the pool. */
+  #filling = 0;
+  /** Takes waiting on a spawn under way, each handed the next one that lands. */
+  readonly #waiting: ((child: WarmChild | undefined) => void)[] = [];
+  /** Every warm process not yet taken or ended, with what ends it before its hand-over. */
+  readonly #watched = new Map<WarmChild, () => void>();
+  /** The ends under way of warm processes never handed a claim (#end), each holding its slot until its reap is over. */
+  readonly #ending = new Set<Promise<void>>();
+  #closed = false;
+  #backoff = 0;
+  #refill: NodeJS.Timeout | undefined;
+  constructor(options: ChildLoopsOptions, slots: Slots | undefined, size: number) {
+    this.#options = options;
+    this.#slots = slots;
+    this.#size = size;
+    this.fill();
+  }
+
+  /** Spawns warm processes until the pool holds its size, as free slots allow. */
+  fill(): void {
+    while (!this.#closed && this.#refill === undefined && this.#spares.length + this.#filling < this.#size && (this.#slots ? this.#slots.free > 0 : true)) {
+      this.#filling += 1;
+      void this.#spawn().then(
+        (child) => this.#landed(child),
+        (error: unknown) => {
+          this.#options.log(`a run's process could not be spawned ahead of its claim: ${(error as Error)?.message ?? error}`);
+          this.#landed(undefined);
+        },
+      );
+    }
+  }
+
+  /** A warm process for a claim, taken from the pool for good: a ready one, else the next spawn under way, else one
+   *  spawned now. Undefined when no slot is free for one (every free slot of this runner held by another runner on its
+   *  data directory, or retired). */
+  async take(): Promise<WarmChild | undefined> {
+    for (;;) {
+      if (this.#closed) return undefined;
+      const ready = this.#spares.shift();
+      if (ready) return this.#taken(ready);
+      if (this.#filling > this.#waiting.length) {
+        const next = await new Promise<WarmChild | undefined>((resolve) => this.#waiting.push(resolve));
+        if (next && this.#watched.has(next)) return this.#taken(next);
+        continue;
+      }
+      // A warm process ending (one that died, or spoke) holds its slot until its reap is over: its slot is the one to
+      // spawn on, once given back.
+      if (this.#slots && this.#slots.free === 0 && this.#ending.size > 0) {
+        await Promise.race(this.#ending);
+        continue;
+      }
+      break;
+    }
+    const own = await this.#spawn().catch((error: unknown) => {
+      this.#options.log(`a run's process could not be spawned: ${(error as Error)?.message ?? error}`);
+      return undefined;
+    });
+    return own ? this.#taken(own) : undefined;
+  }
+
+  /** After a claim's process ended: its slot given back where its reap held (and the pool filled on it), else retired. */
+  async letGo(slot: number | undefined, reaped: boolean): Promise<void> {
+    if (slot === undefined || !this.#slots) return this.fill();
+    if (!reaped) {
+      this.#slots.retire(slot);
+      return;
+    }
+    await this.#slots.give(slot);
+    this.fill();
+  }
+
+  /** Ends every warm process not taken (each reaped, its slot given back) and spawns no more. */
+  async close(): Promise<void> {
+    this.#closed = true;
+    clearTimeout(this.#refill);
+    for (const wait of this.#waiting.splice(0)) wait(undefined);
+    const ends = [...this.#watched.keys()].map((child) => this.#end(child));
+    await Promise.all(ends);
+    // Spawns under way end as they land (#landed, closed).
+    while (this.#filling > 0) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  #taken(child: WarmChild): WarmChild {
+    this.#watched.get(child)?.();
+    this.#watched.delete(child);
+    // A process handed a claim ends the backoff of those that died before it.
+    this.#backoff = 0;
+    child.child.ref();
+    child.socket.ref();
+    child.keyPipe.ref();
+    this.fill();
+    return child;
+  }
+
+  #landed(landed: WarmChild | undefined): void {
+    this.#filling -= 1;
+    // One that died or spoke before it landed was ended already (#died).
+    const child = landed && this.#watched.has(landed) ? landed : undefined;
+    if (child && this.#closed) {
+      void this.#end(child);
+      return;
+    }
+    const wait = this.#waiting.shift();
+    if (wait) return wait(child);
+    if (child) this.#spares.push(child);
+    // No slot for it: its place is filled after the backoff, never in a loop (one that died has its refill already).
+    else if (!landed) this.#later();
+  }
+
+  /** Fills the pool again after the backoff, doubled on each failure in a row. */
+  #later(): void {
+    if (this.#closed) return;
+    this.#backoff = Math.min(WARM_RESPAWN_MAX_MS, this.#backoff === 0 ? WARM_RESPAWN_MS : this.#backoff * 2);
+    clearTimeout(this.#refill);
+    this.#refill = setTimeout(() => {
+      this.#refill = undefined;
+      this.fill();
+    }, this.#backoff);
+    this.#refill.unref();
+  }
+
+  /** A slot taken and reaped, and a process spawned on it with the runner's environment alone; undefined when no slot
+   *  is free or its reap did not hold (the slot is then retired). */
+  async #spawn(): Promise<WarmChild | undefined> {
+    const { isolation, log } = this.#options;
+    const slot = await this.#slots?.take();
+    if (this.#slots && slot === undefined) return undefined;
+    // A slot is reaped before every process spawned on it: a runner that died (its locks ended with it) may have left a
+    // process of the slot's uid alive, which must never share a user with a run. A reap that does not hold retires it.
+    if (isolation.kind === "uid" && slot !== undefined && !(await reapSlot(isolation, slot, [], log))) {
+      this.#slots!.retire(slot);
+      log(`slot ${slot} is retired: its reap did not end every process of its user, so no run of this runner runs on it again until the runner restarts`);
+      return undefined;
+    }
+    const env = warmEnv(this.#options.deps.env ?? {}, isolation);
+    let argv = [...(this.#options.argv ?? childArgv())];
+    if (isolation.kind === "uid" && slot !== undefined) argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", "--keep-fd", "5", "--", ...argv];
+    const [program, ...rest] = argv;
+    const at = stepNow();
+    // fd 3: the key pipe, written at the hand-over alone. fd 4: the channel. fd 5: its IPC channel, on which its viewer's
+    // listening socket is sent at the hand-over, made then: no socket it could be reached on is opened before its claim.
+    const child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", "ipc"], env, detached: true });
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+      // A process that never started has no exit to wait for.
+      child.once("error", (error) => {
+        log(`a run's process did not start: ${error.message}`);
+        resolve({ code: null, signal: null });
+      });
+    });
+    child.on("error", () => undefined);
+    const keyPipe = child.stdio[3] as Socket;
+    const socket = child.stdio[4] as Socket;
+    keyPipe.on("error", () => undefined);
+    socket.on("error", () => undefined);
+    // Until its claim, nothing of it keeps the runner's process alive.
+    child.unref();
+    keyPipe.unref();
+    socket.unref();
+    (child.channel as { unref?: () => void } | null | undefined)?.unref?.();
+    const warm: WarmChild = { child, slot, env, exited, keyPipe, socket, at };
+    // Before its hand-over it says nothing: a byte on its channel, a message on its IPC channel, or its exit ends it and
+    // fills its place.
+    const early = (why: string) => () => {
+      if (!this.#watched.has(warm)) return;
+      log(`a run's process waiting for its claim ${why}: it is ended, and its place filled again`);
+      void this.#died(warm);
+    };
+    const said = early("wrote on its channel");
+    const messaged = early("sent a message on its IPC channel");
+    const gone = early("exited");
+    socket.on("data", said);
+    child.on("message", messaged);
+    void exited.then(gone);
+    this.#watched.set(warm, () => {
+      socket.off("data", said);
+      // The channel takes its reads from here (runChannel): nothing is read until it is made.
+      socket.pause();
+      child.off("message", messaged);
+    });
+    return warm;
+  }
+
+  /** A warm process that died or spoke before its hand-over: ended, and its place filled after the backoff. */
+  async #died(child: WarmChild): Promise<void> {
+    const at = this.#spares.indexOf(child);
+    if (at >= 0) this.#spares.splice(at, 1);
+    await this.#end(child);
+    this.#later();
+  }
+
+  /** A warm process never handed a claim, ended: on a slot, every process of the slot's uid killed and its temporary
+   *  folders swept (the reap), then the slot given back, or retired where the reap did not hold; else its group killed. */
+  async #end(child: WarmChild): Promise<void> {
+    this.#watched.get(child)?.();
+    this.#watched.delete(child);
+    const at = this.#spares.indexOf(child);
+    if (at >= 0) this.#spares.splice(at, 1);
+    const ending = this.#ended(child);
+    this.#ending.add(ending);
+    try {
+      await ending;
+    } finally {
+      this.#ending.delete(ending);
+    }
+  }
+
+  async #ended(child: WarmChild): Promise<void> {
+    const { isolation, log } = this.#options;
+    child.socket.destroy();
+    child.keyPipe.destroy();
+    if (isolation.kind === "uid" && child.slot !== undefined) {
+      // A reap that did not hold may have left the process alive: its slot is retired, and its exit not waited for.
+      if (!(await reapSlot(isolation, child.slot, [], log))) return this.#slots?.retire(child.slot);
+      await child.exited;
+      await this.#slots?.give(child.slot);
+      return;
+    }
+    if (child.child.pid !== undefined) {
+      try {
+        process.kill(-child.child.pid, "SIGKILL");
+      } catch {}
+    }
+    await child.exited;
+  }
+}
+
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,
  *  and its one write is the merge into the agent's learning, which no run's process may write. An SDK backend
@@ -1357,14 +1669,16 @@ const STAYS: ClaimPlace = { stays: true };
 const OFF_LOGIN: ClaimPlace = { stays: false, login: undefined };
 
 /** The runner's loop factory where each run is a process of its own: a ChildLoop per claim, but for a run that stays in
- *  the runner (staysInRunner). */
-export function childLoops(options: ChildLoopsOptions): LoopFactory {
+ *  the runner (staysInRunner). Its run processes are spawned ahead of their claims (WarmChildren, as many as
+ *  AGENTRUN_WARM_CHILDREN says); its close ends those no claim took. */
+export function childLoops(options: ChildLoopsOptions): LoopFactory & { close(): Promise<void> } {
   // Each slot locked on the data directory too: another runner on it whose range overlaps this one's never runs a run
   // on a slot this one holds.
   const slots = options.isolation.kind === "uid" ? new Slots(options.isolation.first, options.isolation.slots, slotLocks(options.deps.data)) : undefined;
+  const pool = new WarmChildren(options, slots, warmChildrenOf(options.deps.env ?? {}));
   const here = resolveRunnerLoop(options.deps);
   const reseeded = reseededLaunchOf({ store: options.deps.store, data: options.deps.data, shown: runnerShown(options.deps), log: options.log, waitMs: roundWaitMsOf(options.deps.env) });
-  return createDispatchLoop({
+  const factory = createDispatchLoop({
     // A run started while its agent's learning round was open reads its seed again first, here in its runner, before
     // its process reads its launch (learning-reseed.ts).
     launchOf: async (runId, epoch, signal) => {
@@ -1378,10 +1692,11 @@ export function childLoops(options: ChildLoopsOptions): LoopFactory {
       const place = await staysInRunner(options.deps, harness, launch, runId, options.isolation);
       stepMarks(runId, options.log)("runner.place", at);
       if (place.stays) return here(harness, launch, runId);
-      const own: LoopFactory = (loopDeps) => childLoop(options, slots, loopDeps, place.login);
+      const own: LoopFactory = (loopDeps) => childLoop(options, pool, loopDeps, place.login);
       return own;
     },
   });
+  return Object.assign(factory, { close: () => pool.close() });
 }
 
 registerRunErrors();
@@ -1423,8 +1738,6 @@ export function heldComputeLedgers(given: unknown, own: RunnerLedger): { readonl
   return run ? { ledger: run, runner } : { ledger: runner };
 }
 
-/** The environment a run's process starts with: the runner's run environment's plain values (runEnv: its secrets are
- *  not enumerable, so none is here), no key-shaped name, and where its keys come from. */
 /** The tool keys a claim reads that its runner keeps (an account's key that its runner makes the calls on for the run):
  *  never on a run's process's pipe. monid's: held.ts monidCall. */
 export const RUNNER_HELD_KEYS: readonly string[] = [MONID_KEY_ENV];
@@ -1436,12 +1749,14 @@ function withoutRunnerHeld(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
-function childEnv(base: NodeJS.ProcessEnv, keys: Buffer, extra: Record<string, string>): NodeJS.ProcessEnv {
+/** A run's process's environment: `base`'s plain values (runEnv: its secrets are not enumerable, so none is here), no
+ *  key-shaped name, and `extra` over them. Its keys go on its pipe, never here. */
+function childEnv(base: NodeJS.ProcessEnv, extra: Record<string, string>): NodeJS.ProcessEnv {
   const plain: NodeJS.ProcessEnv = {};
   for (const name of Object.keys(base)) if (typeof base[name] === "string") plain[name] = base[name];
   const env = withoutSecrets(plain);
   for (const name of SECRET_NAMES) delete env[name];
-  return { ...env, ...extra, [SECRETS_FD_ENV]: "3", [SECRETS_LEN_ENV]: String(keys.length) };
+  return { ...env, ...extra };
 }
 
 /** The runner's side of a run's channel over `socket`. Each call of the run's process runs inside the ledger of the tool
@@ -1458,7 +1773,7 @@ export function runChannel(socket: Duplex, onClose: (why: Error) => void, gate: 
 }
 
 /** `login`: the Claude login this run's claim read (staysInRunner), the one its runner hands the run (ClaimReads). */
-export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined): Loop {
+export function childLoop(options: ChildLoopsOptions, pool: WarmChildren, loopDeps: LoopDeps, login: ClaudeAgentLogin | undefined): Loop {
   const cut: RunnerCut = mustHold(loopDeps.redact, "A run's own process's loop");
   const { deps, isolation } = options;
   const log = (line: string) => options.log(cut(line));
@@ -1486,11 +1801,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     } catch {}
   };
   /** Ends the run's process: its channel closed (its loop ended), a grace to exit, then everything it left killed and, on
-   *  a slot, the slot reaped. */
+   *  a slot, the slot reaped. A process taken for the claim and never handed it gets no grace: it holds nothing of the
+   *  run, and is killed at once. */
   const end = async (slot: number | undefined, tops: readonly string[]): Promise<boolean> => {
     let timer: NodeJS.Timeout | undefined;
     const grace = Math.max(EXIT_GRACE_MS, loopDeps.releaseBoundMs ?? releaseBoundMs());
-    const gone = exited ? Promise.race([exited, new Promise((resolve) => (timer = setTimeout(resolve, grace)))]) : Promise.resolve();
+    const gone = exited && channel ? Promise.race([exited, new Promise((resolve) => (timer = setTimeout(resolve, grace)))]) : Promise.resolve();
     channel?.close();
     await gone;
     clearTimeout(timer);
@@ -1500,12 +1816,11 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     await exited?.catch(() => undefined);
     return reaped;
   };
-  /** Gives the slot back where its reap held, else retires it (Slots.retire), said on the log. */
+  /** Gives the slot back where its reap held, else retires it (Slots.retire), said on the log; the pool of warm
+   *  processes is filled again after (WarmChildren.letGo). */
   const letGo = async (slot: number | undefined, reaped: boolean, runId: string): Promise<void> => {
-    if (slot === undefined || !slots) return;
-    if (reaped) return slots.give(slot);
-    slots.retire(slot);
-    log(`run ${runId}: slot ${slot} is retired: its reap did not end every process of its user, so no run of this runner runs on it again until the runner restarts`);
+    if (slot !== undefined && !reaped) log(`run ${runId}: slot ${slot} is retired: its reap did not end every process of its user, so no run of this runner runs on it again until the runner restarts`);
+    await pool.letGo(slot, reaped);
   };
   return {
     start(claim) {
@@ -1577,34 +1892,26 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // Its keys' reads as one step: the ceilings' plane, the sealed keys, its own model key, the gateway's. A count alone.
         mark("claim.secrets", at, { count: handedKeys.length });
         at = stepNow();
-        const slot = await slots?.take();
-        if (slots && slot === undefined) {
-          // Every free slot of this runner is held by another runner on the data directory (ranges that overlap): the run
-          // is handed back unstarted, for a runner with a slot to claim.
+        // The claim's process, spawned ahead of it on a slot taken and reaped first (WarmChildren), taken for good: it is
+        // this claim's alone, and ends with it.
+        const warm = await pool.take();
+        if (!warm) {
+          // Every free slot of this runner is held by another runner on the data directory (ranges that overlap), or
+          // retired: the run is handed back unstarted, for a runner with a slot to claim.
           log(`run ${claim.runId}: handed back unstarted: every free slot of this runner is held by another runner on this data directory; give each runner on one data directory a range of its own (${RUN_SLOT_FIRST_ENV}, --loops)`);
           ready();
           return { state: "interrupted" };
         }
-        // A slot is reaped before its first run here too: a runner that died (its locks ended with it) may have left a
-        // process of the slot's uid alive, which must never share a user with this run. A reap that does not hold
-        // retires the slot, and the run is handed back unstarted.
-        if (isolation.kind === "uid" && slot !== undefined && !(await reapSlot(isolation, slot, [], log))) {
-          await letGo(slot, false, claim.runId);
-          ready();
-          return { state: "interrupted" };
-        }
+        const slot = warm.slot;
+        child = warm.child;
+        exited = warm.exited;
         if (isolation.kind === "uid" && slot !== undefined) hold = new SlotHold(slot, isolation.helper, log);
-        // The slot's take and its first reap (the run-as helper's).
-        mark("runner.slot", at);
+        // The wait for the claim's process: none for one that was ready.
+        mark("child.warm", at);
         at = stepNow();
         const tops = runTops(deps.data, runRow.agentId, claim.runId);
         // The run's pieced writes (big-writes.ts): let go when its channel ends, or at the claim's release.
         const bigs = runBigWrites();
-        // The run's browser viewer's listening socket, made here and handed to its process (fd 5): the one address any
-        // viewer hand-over of this claim names. Closed here once the process holds it, and at the claim's end.
-        const viewer = await openRunViewer(deps, claim.runId, log);
-        mark("runner.viewer", at);
-        const heldSide = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}) }, cut, log, bigs);
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
@@ -1612,7 +1919,17 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         let traced: ReturnType<typeof tracePosts> | undefined;
         // Whether this runner keeps content on its traces (otel/content.ts): the process is told, never handed the variable.
         let content = false;
+        // The viewer and the claim's held side, as the cleanup below finds them: made inside it, since the process taken
+        // above is this claim's from here, and a throw while they are made must still end it and give its slot back.
+        let viewerMade: Awaited<ReturnType<typeof openRunViewer>>;
+        let heldMade: ReturnType<typeof heldFor> | undefined;
         try {
+          // The run's browser viewer's listening socket, made here, at the claim, and sent to its process at the hand-over
+          // (its IPC channel): the one address any viewer hand-over of this claim names. Closed here once the process holds
+          // it, and at the claim's end.
+          const viewer = (viewerMade = await openRunViewer(deps, claim.runId, log));
+          mark("runner.viewer", at);
+          const heldSide = (heldMade = heldFor({ ...deps, env: claimEnv }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, login, ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(viewer ? { viewer: viewer.at } : {}) }, cut, log, bigs));
           at = stepNow();
           const tracing = await (options.tracing ?? genAiTracing()).catch(() => undefined);
           content = tracing?.content === true;
@@ -1621,7 +1938,6 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           traced = tracing ? tracePosts(tracing, claim.runId, cut, await agentOfRun(deps.store.agents, runRow.agentId)) : undefined;
           mark("runner.tracing", at);
           let extra: Record<string, string> = {};
-          let argv = [...(options.argv ?? childArgv())];
           // A claim that resumes a run whose last runner ended before giving its folders back finds them its last slot's,
           // perhaps shut (a run's own chmod 700): taken back first, so the inputs and folders below are laid as the
           // server's, then given to this slot.
@@ -1642,33 +1958,18 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             const scratch = scratchFolder(deps.data, runRow.agentId, claim.runId);
             const tmp = join(scratch, "tmp");
             extra = { TMPDIR: tmp, HOME: scratch };
-            argv = [isolation.helper, "run", String(slot), "--keep-fd", "3", "--keep-fd", "4", ...(viewer ? ["--keep-fd", String(VIEWER_FD)] : []), "--", ...argv];
           }
-          // The saved gateway's address and models go as plain variables (childEnv), and its mark says they are the saved one.
-          // The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
-          const env = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}) });
-          const [program, ...rest] = argv;
-          at = stepNow();
-          child = spawn(program!, rest, { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe", ...(viewer ? [viewer.fd] : [])], env, detached: true });
-          // The spawn call alone; the process's own start to its first line is its `child.import` (run-child.ts).
-          mark("child.spawn", at);
-          // The process holds the viewer's socket now: the runner's own copy goes, so only the run's viewer takes its
-          // connections.
-          viewer?.close();
-          exited = new Promise((resolve) => {
-            child!.once("exit", (code, signal) => resolve({ code, signal }));
-            // A process that never started has no exit to wait for.
-            child!.once("error", (error) => {
-              log(`run ${claim.runId}: its process did not start: ${error.message}`);
-              resolve({ code: null, signal: null });
-            });
-          });
-          const keyPipe = child.stdio[3] as Socket;
-          keyPipe.on("error", () => undefined);
-          keyPipe.end(keys);
-          const socket = child.stdio[4] as Socket;
+          // The environment the claim's process runs its loop under, laid over the one it was spawned with at the hand-over
+          // (envDelta): the saved gateway's address and models go as plain variables (childEnv), and its mark says they are
+          // the saved one. The server's keyless holds now (web-holds.ts), so the run's Web starts with them: hold data alone.
+          // Its keys go on its pipe, never here.
+          const env = childEnv(claimEnv, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}) });
+          // The claim's keys on its pipe (fd 3), which its process reads at the hand-over (secrets.ts receiveSecrets).
+          warm.keyPipe.end(keys);
           let broke: Error | undefined;
-          channel = runChannel(socket, (why) => void (broke ??= why), SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
+          channel = runChannel(warm.socket, (why) => void (broke ??= why), SERVER_SLOTS, { bigs, ledger: heldSide.ledger });
+          // Paused at its take (WarmChildren): its frames are the channel's from here.
+          warm.socket.resume();
           const bound: Bound = { claim, agentId: runRow.agentId, revisionId: runRow.revisionId };
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log));
           channel.expose("journal", journalTarget(loopDeps.journal(claim), cut));
@@ -1737,14 +2038,23 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}),
             ...(loopDeps.releaseBoundMs === undefined ? {} : { releaseBoundMs: loopDeps.releaseBoundMs }),
             ...(loopDeps.releaseMarginMs === undefined ? {} : { releaseMarginMs: loopDeps.releaseMarginMs }),
+            // The hand-over: what its environment changes from the one it was spawned with, how many bytes of keys its
+            // pipe holds, and whether it asks for its viewer's listening socket on its IPC channel.
+            env: envDelta(warm.env, env),
+            keysBytes: keys.length,
+            ...(viewer ? { viewer: true as const } : {}),
           };
+          // The viewer's listening socket, sent once, when the process asks for it at its hand-over (it listens for the
+          // message then: one sent before would find no listener); then its IPC channel is closed, from both sides, and
+          // the runner's copy of the socket goes, so only the run's viewer takes its connections.
+          handViewer(warm.child, viewer, log);
           // The MCP reach and whom the server serves, read for the start; then the start sent (a point).
           mark("runner.reach", at);
           mark("child.start", stepNow());
           const ended = channel.call("loop", "start", [init]) as Promise<LoopEnd>;
           // From here a command or a stop goes to the run's process, after its start on the channel.
           ready();
-          const died = exited.then((how) => {
+          const died = warm.exited.then((how) => {
             throw Object.assign(new ChannelClosed(`the run's process exited (${how.signal ?? `code ${how.code}`}) before its loop ended`), { died: true });
           });
           try {
@@ -1758,15 +2068,15 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           }
         } finally {
           ready();
-          viewer?.close();
+          viewerMade?.close();
           // A process gone before it ended its trace: its spans end with the claim (after its own end, a no-op).
           await traced?.end("run-error");
-          await heldSide.projectEnd?.();
+          await heldMade?.projectEnd?.();
           const reaped = await end(slot, tops).catch((error: unknown) => {
             log(`run ${claim.runId}: its process's end failed: ${(error as Error)?.message ?? error}`);
             return false;
           });
-          await heldSide.release();
+          await heldMade?.release();
           // The run's scratch folder, which its process never sweeps (the scratch's hold is the runner's): swept here once
           // the process is gone, on a slot once the reap made what is in it the server's, as a run in the runner's own
           // process sweeps it.

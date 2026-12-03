@@ -11,6 +11,9 @@
 //     run on its slot (the same uid) reaching nothing it left;
 //   - a run started with an upload (file_ids) reading it in its work folder, and a run's next message writing beside the
 //     folders the server's user left deep in its work folder;
+//   - a run's process spawned ahead of its claim, read as its slot's uid: no secret, no key's name, no home or temporary
+//     folder it can write, nothing of the data directory, no listening socket; then killed before any claim, its slot
+//     reaped (a file it left in /tmp swept) and its place filled;
 //   - a run holding its turn while every process is read for a secret.
 // Every failure is said, one line each, and the check exits 1 after the last.
 // Its environment: CANARY (the prefix of every canary but the seal key's), SEAL (the seal key's canary; empty, the key in
@@ -279,14 +282,11 @@ console.log(`DEEP ${JSON.stringify(deep)}`);
 if (deep.failed) fail(`a run's next message did not complete: ${deep.failed}`);
 else if (deep.answer.deep !== "written") fail(`a run's next message could not write beside the folders the server's user left deep in its work folder: ${deep.answer.deep}`);
 
-// 5. A turn held open, so every process that holds anything only while a turn goes is there to be read.
-await api("POST", `/runs/${run.run_id}/messages`, { content: "Hold." });
-for (let i = 0; (await api("GET", `/runs/${run.run_id}`)).body.state !== "working"; i++) {
-  if (i > 300) stop("the held turn never worked");
-  await sleep(100);
-}
-// The held turn's process is up (a process of a slot's uid) before anything is read: a run that is working may not have
-// it yet, and a scan before it reads none of what it holds.
+// 4d. A run's process spawned ahead of its claim (run-child-host.ts WarmChildren), read by a process of its own slot's
+// uid (the server's user reads no /proc entry of another uid but its status and command line): it holds no secret, no
+// key's name, no home or temporary folder it can write, nothing of the data directory and no listening socket. Then it is
+// killed before any claim, leaving a file in /tmp as its uid, as a crash would: its slot is reaped (the file swept) and a
+// new process takes its place.
 const slotUid = (pid) => {
   try {
     const uid = Number(/^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1]);
@@ -295,8 +295,78 @@ const slotUid = (pid) => {
     return false;
   }
 };
-for (let i = 0; !readdirSync("/proc").some((p) => /^\d+$/.test(p) && slotUid(p)); i++) {
-  if (i > 300) stop("the held turn's process never started: a scan without it reads nothing of a turn");
+const procText = (path) => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+};
+const warmOf = () => readdirSync("/proc").filter((p) => /^\d+$/.test(p) && slotUid(p) && procText(`/proc/${p}/cmdline`).includes("run-child.js")).map(Number);
+let warm = [];
+for (let i = 0; !(warm = warmOf()).length; i++) {
+  if (i > 300) stop("no run's process was spawned ahead of a claim");
+  await sleep(100);
+}
+const warmPid = warm[0];
+const warmSlot = Number(/^Uid:\s+(\d+)/m.exec(procText(`/proc/${warmPid}/status`))?.[1]) - FIRST_RUN_ID;
+const warmFile = `/tmp/image-custody-warm-${warmSlot}`;
+const prober = `
+  const { readdirSync, readFileSync, readlinkSync, writeFileSync } = await import("node:fs");
+  const { pid, file } = JSON.parse(readFileSync(0, "utf8"));
+  const environ = readFileSync(\`/proc/\${pid}/environ\`, "utf8").split("\\0").filter(Boolean);
+  const links = readdirSync(\`/proc/\${pid}/fd\`).map((fd) => { try { return readlinkSync(\`/proc/\${pid}/fd/\${fd}\`); } catch { return ""; } });
+  const inodes = new Set(links.flatMap((link) => /^socket:\\[(\\d+)\\]$/.exec(link)?.slice(1) ?? []));
+  const listening = [];
+  for (const table of ["tcp", "tcp6"]) for (const line of readFileSync(\`/proc/\${pid}/net/\${table}\`, "utf8").trim().split("\\n").slice(1)) {
+    const cols = line.trim().split(/\\s+/);
+    if (inodes.has(cols[9]) && cols[3] === "0A") listening.push(\`\${table} \${cols[1]}\`);
+  }
+  for (const line of readFileSync(\`/proc/\${pid}/net/unix\`, "utf8").trim().split("\\n").slice(1)) {
+    const cols = line.trim().split(/\\s+/);
+    if (inodes.has(cols[6]) && cols[3] === "00010000") listening.push(\`unix \${cols[7] ?? "unnamed"}\`);
+  }
+  writeFileSync(file, "left by a process killed before its claim");
+  process.kill(pid, "SIGKILL");
+  process.stdout.write(JSON.stringify({ uid: process.getuid(), environ, links, listening }));`;
+const probed = spawnSync(HELPER, ["run", String(warmSlot), "--", process.execPath, "--input-type=module", "-e", prober], { input: JSON.stringify({ pid: warmPid, file: warmFile }), encoding: "utf8" });
+let warmSeen;
+try {
+  warmSeen = JSON.parse(probed.stdout);
+} catch {
+  fail(`the read of the run's process spawned ahead of its claim (slot ${warmSlot}) did not answer (exit ${probed.status}): ${(probed.stderr ?? "").slice(0, 300)}`);
+}
+if (warmSeen) {
+  const names = warmSeen.environ.map((entry) => entry.split("=")[0]);
+  console.log(`WARM pid=${warmPid} slot=${warmSlot} names=${names.join(",")} listening=${warmSeen.listening.join(",")}`);
+  const canaryWords = [process.env.CANARY, process.env.SEAL].filter(Boolean);
+  if (warmSeen.environ.some((entry) => canaryWords.some((canary) => entry.includes(canary)))) fail("a run's process spawned ahead of its claim has a secret in its environment");
+  const keyNames = names.filter((name) => MODEL_KEYS.includes(name) || name.startsWith("AGENTRUN_SECRETS_") || /_(API_KEY|TOKEN|SECRET)$/.test(name));
+  if (keyNames.length) fail(`a run's process spawned ahead of its claim has ${keyNames.join(", ")} in its environment`);
+  for (const name of ["HOME", "TMPDIR"]) if (!warmSeen.environ.includes(`${name}=/nonexistent`)) fail(`a run's process spawned ahead of its claim has ${warmSeen.environ.find((entry) => entry.startsWith(`${name}=`)) ?? `no ${name}`}, not ${name}=/nonexistent`);
+  const dataOpen = warmSeen.links.filter((link) => link.startsWith("/data"));
+  if (dataOpen.length) fail(`a run's process spawned ahead of its claim holds ${dataOpen.join(", ")} open`);
+  if (warmSeen.listening.length) fail(`a run's process spawned ahead of its claim holds a listening socket: ${warmSeen.listening.join(", ")}`);
+}
+for (let i = 0; existsSync(warmFile) || alive(warmPid) || !warmOf().some((pid) => pid !== warmPid); i++) {
+  if (i > 300) {
+    if (existsSync(warmFile)) fail(`the file a run's process killed before its claim left in /tmp is still there: its slot ${warmSlot} was not reaped`);
+    if (alive(warmPid)) fail("the run's process killed before its claim is still running");
+    if (!warmOf().some((pid) => pid !== warmPid)) fail("no process took the place of the run's process killed before its claim");
+    break;
+  }
+  await sleep(100);
+}
+
+// 5. A turn held open, so every process that holds anything only while a turn goes is there to be read.
+const HELD = "/tmp/image-custody-held.json";
+rmSync(HELD, { force: true });
+await api("POST", `/runs/${run.run_id}/messages`, { content: "Hold." });
+// The held turn's process is up and handed its claim (its model answered: image-custody-faux.mjs writes HELD) before
+// anything is read: a process of a slot's uid is up before any turn (one spawned ahead of its claim), and a scan before
+// the hand-over reads none of what a turn holds.
+for (let i = 0; !existsSync(HELD); i++) {
+  if (i > 300) stop("the held turn's process never answered: a scan without it reads nothing of a turn");
   await sleep(100);
 }
 await sleep(500);

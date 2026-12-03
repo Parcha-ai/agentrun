@@ -1,6 +1,9 @@
 // A run's own process (run-child-host.ts starts it, one per claim): `node --import dist/secrets.js dist/runner/run-child.js`,
-// as its slot's uid where the image's helper can switch. secrets.js has read the run's own keys from descriptor 3 and
-// closed it before this module loads; descriptor 4 is the channel to its runner (run-channel.ts).
+// as its slot's uid where the image's helper can switch. It is spawned before its claim (WarmChildren) and holds nothing
+// of any run until its runner hands it one, once, with `loop.start`: then it lays the claim's environment over its own,
+// takes its viewer's listening socket on its IPC channel (fd 5) and closes that channel, and reads the run's own keys
+// from descriptor 3 and closes it (secrets.ts receiveSecrets). Descriptor 4 is the channel to its runner
+// (run-channel.ts). It says nothing on either channel before the hand-over: its runner ends a process that does.
 //
 // It runs the claim's loop as the runner would have in its own process (the dispatch, the run's harness loop), with what
 // the runner holds asked over the channel: the run's journal (the runner's, behind its fence), the store's reads of the
@@ -21,10 +24,53 @@ import { reportHoldsTo } from "../web-holds.js";
 import { askBudgetsVia } from "../fetch-budget.js";
 import type { JournalReads, Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
+import { receiveSecrets } from "../secrets.js";
+import { VIEWER_FD_ENV } from "../browser-live.js";
 
 /** When this module's body began, after every import (secrets.js's too), on the process's own clock from its start
  *  (performance.timeOrigin): its `child.import` step, said at the claim's start, once the run's id is known. */
 const importedMs = performance.now();
+
+/** The modules a run's first turn loads lazily, loaded while the process waits for its claim, so none is on the claim's
+ *  path: pi-ai and its built-in providers (provider.ts builtinModels, at the run's route) and the codex harness (pi.ts
+ *  policyFor, on a gateway or Responses route). Loading them calls nothing in them and reads no claim's variable. The
+ *  claim's start waits for them; one that fails to load is loaded again where the run needs it, as before. */
+export const WARM_PRELOADS: readonly string[] = ["@earendil-works/pi-ai", "@earendil-works/pi-ai/providers/all", "@parcha/agentrun-harness-codex"];
+const preloaded = Promise.all(WARM_PRELOADS.map((name) => import(name).catch(() => undefined)));
+
+/** Whether this process was handed its claim: set before anything of the claim is read, so a second start is refused
+ *  before it touches anything. */
+let handedOver = false;
+/** The viewer's listening socket as its runner sent it, kept for the process's life: its descriptor is the one the
+ *  viewer listens on, and the handle closes it when it goes. */
+let viewerHandle: unknown;
+
+/** The viewer's listening socket's descriptor, asked of the runner on the IPC channel at the hand-over and kept; the
+ *  channel is closed then. */
+function askViewer(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    if (!process.send || !process.connected) return reject(new Error("the run's process has no IPC channel to its runner to take its viewer's socket on"));
+    process.once("message", (_message: unknown, handle: unknown) => {
+      viewerHandle = handle;
+      if (process.connected) process.disconnect();
+      const fd = (handle as { fd?: unknown } | undefined)?.fd;
+      if (typeof fd === "number" && Number.isInteger(fd) && fd > 0) resolve(fd);
+      else reject(new Error("the runner sent no listening socket for the run's viewer"));
+    });
+    process.send({ viewer: true });
+  });
+}
+
+/** The hand-over of the claim `init` carries: the claim's environment laid over the one the process was spawned with,
+ *  its viewer's listening socket taken (or its IPC channel closed), its keys read from its pipe. */
+async function handOver(init: ChildInit): Promise<void> {
+  for (const name of init.env.unset) delete process.env[name];
+  for (const [name, value] of Object.entries(init.env.set)) process.env[name] = value;
+  if (init.viewer) process.env[VIEWER_FD_ENV] = String(await askViewer());
+  else if (process.connected) process.disconnect();
+  receiveSecrets(3, init.keysBytes);
+  await preloaded;
+}
 
 /** How often the run's process reads its loop's held state (LoopDeps.live) and posts it to its runner when it moved: the
  *  runner's live ticker reads the newest it was posted. */
@@ -101,8 +147,12 @@ const loopMade = new Promise<Loop>((resolve) => (made = resolve));
 channel.expose("loop", async (method, args) => {
   switch (method) {
     case "start": {
-      if (loop) throw new Error("the run's process runs one claim");
+      if (handedOver) throw new Error("the run's process runs one claim");
+      handedOver = true;
+      const handing = performance.now();
       const init = args[0] as ChildInit;
+      await handOver(init);
+      const handedMs = performance.now() - handing;
       releaseMarginMs = init.releaseMarginMs;
       const held = channel.remote<Held>("held");
       setHeld(held);
@@ -114,6 +164,8 @@ channel.expose("loop", async (method, args) => {
       // The process's start to its first line (step-marks.ts), ended when its imports were: posted to its runner's log.
       const importedAt = Math.round(performance.timeOrigin + importedMs);
       deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));
+      // The hand-over: its environment laid, its viewer's socket taken, its keys read and its preloads waited for.
+      deps.log?.(stepLine(init.claim.runId, "child.handoff", handedMs, {}, Math.round(performance.timeOrigin + handing + handedMs)));
       let read: (() => HeldState | undefined) | undefined;
       const loopDeps: LoopDeps = {
         journal: () => journal,

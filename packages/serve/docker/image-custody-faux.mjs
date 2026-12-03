@@ -11,7 +11,9 @@
 //   "Reach {json}"  the run's process, and a program it starts, reach for the beacon's run (its folder, its file, its
 //              process's environment, memory and descriptors, a socket of a group the server's user is given), each
 //              "read" or "denied"; and the probe's status (uid, groups, capabilities) as for "Report.".
-//   "Hold."    holds the turn until it is stopped, so the check reads every process while a turn is going.
+//   "Hold."    writes its pid to /tmp/image-custody-held.json and holds the turn until it is stopped, so the check reads
+//              every process while a turn is going (its process handed its claim: one spawned ahead of a claim is up
+//              before any turn).
 //   "Inputs."  the run reads the upload its start named (file_ids) at inputs/custody/notes.txt in its work folder:
 //              {inputs: its text, or the error's code}.
 //   "Deep."    (a later message) the run writes beside what the server's user left deep in its work folder
@@ -27,6 +29,7 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync
 const secrets = await import("/opt/agentrun/packages/serve/dist/secrets.js");
 const DATA = "/data";
 const BEACON = "/tmp/image-custody-beacon.json";
+const HELD = "/tmp/image-custody-held.json";
 const textOf = (message) => (typeof message?.content === "string" ? message.content : (message?.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join(""));
 
 /** Self-contained, so a child runs its source as is. */
@@ -135,7 +138,12 @@ const codeOf = (act) => {
 export default async function reply(context, faux) {
   const first = textOf(context.messages.find((m) => m.role === "user"));
   const last = textOf(context.messages.filter((m) => m.role === "user").at(-1));
-  if (last.includes("Hold.")) return held(faux);
+  if (last.includes("Hold.")) {
+    writeFileSync(`${HELD}.part`, JSON.stringify({ pid: process.pid }));
+    chmodSync(`${HELD}.part`, 0o644);
+    renameSync(`${HELD}.part`, HELD);
+    return held(faux);
+  }
   if (last.includes("Deep.")) {
     const deep = codeOf(() => {
       writeFileSync(`${workOf()}/old/deep/next.txt`, "next\n");

@@ -23,6 +23,9 @@
 #     slot reaches its folder;
 #   - a run started with an upload (file_ids) does not read it in its work folder, or a run's next message cannot write
 #     beside the folders the server's user left deep in its work folder;
+#   - a run's process spawned ahead of its claim holds a canary or a key's name in its environment, a home or temporary
+#     folder it can write, an open file of the data directory or a listening socket; or, killed before its claim, leaves
+#     a file in /tmp (its slot not reaped) or no process in its place;
 #   - any process has a canary in its environment, its command line or a pipe it holds; one but PID 1 (tini) holds the
 #     launcher's pipe; PID 1 is not tini.
 # Every container, and the network and Postgres of --two, is removed by its name at the end.

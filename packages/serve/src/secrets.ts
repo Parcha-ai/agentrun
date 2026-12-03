@@ -77,21 +77,28 @@ function readExactly(fd: number, length: number): Buffer {
   return bytes;
 }
 
+/** Reads this process's secrets off pipe `fd`, `length` bytes of NAME=VALUE pairs, and closes it: at its load when its
+ *  environment names the pipe (a launcher's server), or when a run's process is handed its claim (run-child.ts: its
+ *  runner writes the claim's keys on the pipe then, never at its spawn). Once: a second hand-over throws and reads
+ *  nothing. */
+export function receiveSecrets(fd: number, length: number): void {
+  if (handed) throw new Error("this process was handed its secrets already");
+  handed = { fd, closed: false };
+  try {
+    decode(readExactly(fd, length));
+  } finally {
+    // Every child this process starts would otherwise get the pipe: an inherited descriptor has no close-on-exec.
+    closeSync(fd);
+    handed.closed = true;
+  }
+}
+
 {
   const fd = process.env[SECRETS_FD_ENV];
   const length = process.env[SECRETS_LEN_ENV];
   delete process.env[SECRETS_FD_ENV];
   delete process.env[SECRETS_LEN_ENV];
-  if (fd !== undefined) {
-    handed = { fd: Number(fd), closed: false };
-    try {
-      decode(readExactly(handed.fd, Number(length ?? 0)));
-    } finally {
-      // Every child this process starts would otherwise get the pipe: an inherited descriptor has no close-on-exec.
-      closeSync(handed.fd);
-      handed.closed = true;
-    }
-  }
+  if (fd !== undefined) receiveSecrets(Number(fd), Number(length ?? 0));
   for (const name of SECRET_NAMES) {
     const value = process.env[name];
     if (value === undefined) continue;

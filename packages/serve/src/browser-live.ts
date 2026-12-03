@@ -55,7 +55,8 @@ export function handoverOf(fullscreen: string, tag: string, liveHost?: string): 
 }
 
 /** The variable that tells a run's own process which descriptor holds its viewer's listening socket: its runner made the
- *  socket, on loopback or on its live address, and handed it down at the process's start (run-child-host.ts). */
+ *  socket, on loopback or on its live address, at the claim's hand-over to the process and sent it down then
+ *  (run-child-host.ts, run-child.ts), never at the process's spawn. */
 export const VIEWER_FD_ENV = "AGENTRUN_VIEWER_FD";
 
 /** The descriptor `env` names (VIEWER_FD_ENV) for the viewer's listening socket, in a run's own process; else undefined. */
@@ -69,10 +70,10 @@ export function handedViewerFd(env: NodeJS.ProcessEnv): number | undefined {
 export type ViewerListener = { readonly port: number; readonly host?: string };
 
 /** A listening socket on `bind`, on a port the system picks, for a run's own process to serve its viewer on: its
- *  descriptor `fd` (handed to the process at its start), its `port`, and `close()`, which lets go of this process's own
- *  copy (once the run's process holds it, so only the viewer takes its connections; one this process took first is
- *  closed). Undefined where the platform names no descriptor for it. */
-export async function openViewerListener(bind: string): Promise<{ readonly fd: number; readonly port: number; close(): void } | undefined> {
+ *  `handle` (what a child's IPC channel sends: the process is sent it at its claim's hand-over), its `port`, and
+ *  `close()`, which lets go of this process's own copy (once the run's process holds it, so only the viewer takes its
+ *  connections; one this process took first is closed). Undefined where the platform names no descriptor for it. */
+export async function openViewerListener(bind: string): Promise<{ readonly handle: object; readonly port: number; close(): void } | undefined> {
   const server = createListener((socket) => socket.destroy());
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -82,15 +83,17 @@ export async function openViewerListener(bind: string): Promise<{ readonly fd: n
     });
   });
   server.unref();
-  // Node names no public accessor for a listening socket's descriptor; its handle's is the one spawn's stdio takes.
-  const fd = (server as unknown as { _handle?: { fd?: unknown } })._handle?.fd;
-  if (typeof fd !== "number" || !Number.isInteger(fd) || fd < 0) {
+  // Node names no public accessor for a listening socket's handle; its handle is what a child's IPC channel sends, and
+  // its descriptor what the run's process listens on.
+  const handle = (server as unknown as { _handle?: { fd?: unknown } })._handle;
+  const fd = handle?.fd;
+  if (!handle || typeof fd !== "number" || !Number.isInteger(fd) || fd < 0) {
     server.close();
     return undefined;
   }
   let closed = false;
   return {
-    fd,
+    handle,
     port: (server.address() as AddressInfo).port,
     close: () => {
       if (closed) return;
