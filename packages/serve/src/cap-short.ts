@@ -66,6 +66,11 @@ export async function capShortOf(env: NodeJS.ProcessEnv, harness: string, revisi
   }
 }
 
+/** A run's start refused for its model budget (shareShortOf): the refusal's words, and its two figures as numbers, the
+ *  budget the run had for model requests and the least one first request needs (whole cents, rounded up), for a caller
+ *  that says them in its own words. */
+export type ShareShort = { readonly message: string; readonly modelUsd: number; readonly leastUsd: number };
+
 /**
  * The refusal a run started with `modelUsd` for its model requests reads when its harness shares a turn's output
  * (ProviderPolicy.outputShare: agy's) and that budget cannot pay for one first request at the share's least output: the
@@ -76,7 +81,7 @@ export async function capShortOf(env: NodeJS.ProcessEnv, harness: string, revisi
  * provider adds. It is a floor of what the cap measures, so a run refused here is one the cap would refuse.
  * Never throws: a model or route that cannot be priced here says nothing (the run's other checks name it).
  */
-export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = ""): Promise<string | undefined> {
+export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revision: CapShortRevision, modelUsd: number, input = ""): Promise<ShareShort | undefined> {
   try {
     const first = await firstRequestOf(env, harness, revision);
     const share = first?.policy.outputShare;
@@ -89,8 +94,10 @@ export async function shareShortOf(env: NodeJS.ProcessEnv, harness: string, revi
     const needUsd = requestFigures({ kind: "model", id: "start", model, inputTokens: first.baseTokens + prompt, outputAsked: share.least, outputTokensLeast: share.least })?.leastUsd;
     if (needUsd === undefined || modelUsd >= needUsd) return undefined;
     const tokens = share.least.toLocaleString("en-US");
-    const need = centsMoney(Math.ceil(needUsd * 100) / 100);
-    return `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for one request on ${capModel.id}: each of ${harness}'s requests is sent with room for at least ${tokens} output tokens, which costs up to ${need} there. Give the run at least ${need} for model requests.`;
+    const leastUsd = Math.ceil(needUsd * 100) / 100;
+    const need = centsMoney(leastUsd);
+    const message = `This run's budget for model requests (${centsMoney(modelUsd)}) cannot pay for one request on ${capModel.id}: each of ${harness}'s requests is sent with room for at least ${tokens} output tokens, which costs up to ${need} there. Give the run at least ${need} for model requests.`;
+    return { message, modelUsd, leastUsd };
   } catch {
     return undefined;
   }
