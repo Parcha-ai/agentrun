@@ -4534,6 +4534,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Usage: { unpriced_runs: { type: "integer", minimum: 0, description: "How many runs in the report have a cost no one knows on them: they add no dollars to `total_usd`, so no sum passes them off as $0.", "x-agentrun-serve": "costsofar/1" } },
   UsageLine: { unpriced_runs: { type: "integer", minimum: 0, description: "How many of the runs counted on this line have a cost no one knows on it: they add no dollars to `usd`, so no sum passes them off as $0.", "x-agentrun-serve": "costsofar/1" }, not_metered_calls: { type: "integer", minimum: 1, description: "On the `tools` meter's line, set when the runs counted made tool calls with no price (an MCP tool its owner set none for): how many. They are outside `usd`.", "x-agentrun-serve": "mcpservers/1" } },
   Run: {
+    existing: { const: true, description: "EXPERIMENTAL, on POST /agents/{agent_id}/runs' 200 alone: a pane start found the agent's live pane, and this is it (nothing was started). Absent on every other answer.", "x-agentrun-serve": "pane/2" },
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
@@ -4747,6 +4748,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     name: { type: "string", description: "In a run's listing read with `?cut=run` alone, on every file: its `path` under the run's own cut, as a cut read cuts a file's text (each value the cut holds and each secret shape replaced by `[redacted]` in place), so a file named by a held value can be shown by its name. Absent from every file of a run whose end erased what its caller handed it (its files cut by that end's count, which says where a value sits in a file's text, never in its name). Absent without `cut` (and from a server that doesn't know it: show such a file by no name, never its `path`).", "x-agentrun-serve": "filecut/2" },
   },
   DefinitionInput: {
+    repo: {
+      type: ["string", "null"], pattern: "^[^/\\s]+/[^/\\s]+$", maxLength: 140,
+      description: "The GitHub repository (`owner/name`) the agent works on, an agentic definition's alone (a workflow's is 422 `not_allowed`). It joins the repositories its GitHub triggers bind it to: a run may name it as its `repo`, and a run that names none takes it when it is the one repository the agent is bound to. EXPERIMENTAL, for a pane (`pane: codex` on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): the server clones it into the agent's workspace (the one folder every pane of the agent mounts) at a pane's claim when that folder has no `.git`, a partial clone of the default branch with its whole history, with a read-only GitHub App token the agent never holds; and the pane's Codex is given the agentrun MCP server, whose `push_branch` pushes the workspace's HEAD to a branch (never the default branch) and whose `open_pull_request` opens a pull request from it, each with a token of the server's. An edit that leaves it out keeps the agent's; null clears it. Not `owner/name` (one slash, no space), 422 `wrong_type`.",
+      "x-agentrun-serve": "agentrepo/1",
+    },
     cli_learning: CLI_LEARNING_BINDING,
     sdk: {...SDK_BINDING, "x-agentrun-serve":"sdk/1", description:"An existing backend SDK agent. Execution stays in its application; register tasks through /agents/{agent_id}/sdk-runs."},
     native: NATIVE_BINDING,
@@ -5543,7 +5549,14 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   createRun.description = `${String(createRun.description).trimEnd()}\nHere a create's \`Idempotency-Key\` is also kept with the run it started, written in the agent store with the run itself: the same key and body replays that run, as it reads now, for as long as the run exists (after any restart, and past \`limits.idempotency_ttl_s\`, which bounds the other creates' keys); another body under the key is \`409 idempotency_mismatch\`.\n`;
   // replayonly/1: the create read as what its key holds, with `AgentRun-Replay-Only: true` (its 404 is the contract's own).
   createRun.parameters = [...((createRun.parameters as Json[] | undefined) ?? []), REPLAY_ONLY_PARAMETER];
-  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1" };
+  // pane/2 (EXPERIMENTAL, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): one live pane per agent. A pane start while the agent has a
+  // pane that has not ended answers that pane: 200, the run as the 202 sends it, with `existing: true` (Run.existing).
+  (createRun.responses as Record<string, Json>)["200"] = {
+    description: "EXPERIMENTAL, a start with `pane` on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1: the agent already has a pane that has not ended (an agent has at most one live pane, held in the store against starts at once from any server or runner sharing it), so nothing is started and that pane is answered, as the 202 sends a run, with `existing: true`. A run started with no `pane` never answers this.",
+    headers: { Location: ref("headers/Location") },
+    content: { "application/json": { schema: ref("schemas/Run") } },
+  };
+  createRun["x-agentrun-serve-changed"] = { description: "runorigin/1", parameters: "replayonly/1", responses: "pane/2" };
   changed.push("POST /agents/{agent_id}/runs");
   // models/2: capabilities' `models.source` takes on the values this server answers with that the contract's enum (managed,
   // chatgpt, env, faux) lacks, `gateway` and `providers`. A client that validates against the contract's enum refuses them,

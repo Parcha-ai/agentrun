@@ -220,7 +220,7 @@ function localSandbox() {
 }
 
 /** A pane run on the real store, its runner started over createPaneLoop. The model is a loopback Responses gateway. */
-async function paneRun(t, { idleMs = 60_000 } = {}) {
+async function paneRun(t, { idleMs = 60_000, launched = {}, hosted = {} } = {}) {
   const dir = scratch(t, "pane-run");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -229,7 +229,7 @@ async function paneRun(t, { idleMs = 60_000 } = {}) {
     await server.close().catch(() => {});
   });
   await server.agents.create({ id: "agent-1", name: "Pane" }, { id: "rev-1", kind: "agentic", body: { instructions: "Code.", computer: { kind: "sandbox", provider: "e2b" } } });
-  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex" };
+  const launch = { input: { content: "" }, title: "pane", place: { mode: "runner" }, model: { provider: "openai", modelId: "gpt-5.4-mini" }, pane: "codex", ...launched };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
 
   const requests = [];
@@ -266,6 +266,7 @@ async function paneRun(t, { idleMs = 60_000 } = {}) {
     log: (line) => logged.push(line),
     paneTimes: { idleMs, mirrorMs: 50 },
     paneCodex: { binary: APP_SERVER, boxBinary: "/fake/codex" },
+    ...hosted,
   };
   const runner = startRunner({
     store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
@@ -322,6 +323,27 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.equal(sandbox.made.released, sandbox.made.count, "every sandbox let go");
   const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a pane of an agent with a repository: cloned into the agent's workspace at the claim, every thread told so, and Codex given the agentrun MCP server with its two tools", { timeout: 120_000 }, async (t) => {
+  const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const gh = join(scratch(t, "pane-gh"), "gh");
+  const pull = pullRepo(gh, "acme/widgets");
+  git(pull.bare, "config", "uploadpack.allowFilter", "true");
+  // A public repository: this server has no GitHub App, so the clone is anonymous.
+  const site = await gitHttp(t, gh);
+  const { server, entries, logged, dir } = await paneRun(t, { launched: { repo: "acme/widgets" }, hosted: { githubWeb: site.url } });
+  const said = () => logged.join("\n");
+  const told = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.mcp), `the session's MCP line mirrored: ${said()}`);
+  assert.deepEqual(told.mcp, ["open_pull_request", "push_branch"], "Codex reached the server with the token its environment holds");
+  assert.match(told.instructions, /cloned the repository acme\/widgets/, "every thread is told what the claim made of the repository");
+  assert.match(told.instructions, /push_branch/);
+  const workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
+  assert.equal(git(workspace, "symbolic-ref", "HEAD"), "refs/heads/main");
+  assert.equal(git(workspace, "rev-parse", "HEAD"), pull.base);
+  assert.equal(git(workspace, "remote", "get-url", "origin"), `${site.url}/acme/widgets.git`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
 });
 
 test("a stop to a parked pane ends it with no session started and no sandbox made", { timeout: 120_000 }, async (t) => {

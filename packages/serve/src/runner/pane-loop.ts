@@ -11,6 +11,10 @@
 // runner.turn, as the native loop books them) and refused past its cap. Commands run in a sandbox made when the session
 // first needs one, the agent's workspace mounted (workspace/paths.ts agentWorkspaceKey: one folder for every pane of the
 // agent, never a run's own), and let go when idle (codex-attach.ts sharedBox): no sandbox is held.
+//
+// The agent's repository (its launch's `repo`) is cloned into that workspace at a claim when it has no .git
+// (agent-repo.ts), and the session is given the agentrun MCP server (pane-mcp.ts): push_branch and open_pull_request,
+// the server's own git and GitHub calls, since the agent never holds a GitHub token.
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
@@ -28,12 +32,16 @@ import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { scratchFolder } from "../workspace/paths.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { claimLiveAt, PI_WIRES, type AdapterSpecDeps } from "./adapter-run-spec.js";
+import { cloneAgentRepo } from "./agent-repo.js";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, withoutModelKeys } from "./claim-secrets.js";
 import type { CodexAttachModel, CodexBox } from "./codex-attach.js";
+import { githubAppAccess } from "./github-app.js";
 import { journalEntries } from "./journal-reader.js";
 import { KINDS } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { bookedSpend } from "./metrics.js";
+import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp } from "./pane-mcp.js";
+import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
 
@@ -137,6 +145,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
           let session: { stop(): Promise<void>; readonly ended: Promise<string> } | undefined;
           const home = join(scratchFolder(host.data, run.agentId, claim.runId), "pane", String(claim.epoch));
           let mirror: (() => Promise<void>) | undefined;
+          let paneMcp: PaneMcp | undefined;
           try {
             // Codex's home, fresh: its threads written back from the journal.
             await rm(home, { recursive: true, force: true });
@@ -174,7 +183,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // Started now (startNow): a sandbox left for later is made at the run's first tool call of it, and a pane's
             // commands come from its Codex session, never from a tool call of the run's.
             let made = 0;
-            const makeBox = async (): Promise<CodexBox> => {
+            const claimBox = async () => {
               const again = made++;
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) } as never,
@@ -186,8 +195,54 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 await computer.release("ended").catch(() => undefined);
                 throw new Error("A Codex pane's commands run in a sandbox, and this agent's computer is none.");
               }
-              return { client: box.computer.client, release: () => computer.release("ended") };
+              return { box, fresh: computer.fresh === true, release: () => computer.release("ended") };
             };
+            const makeBox = async (): Promise<CodexBox> => {
+              const { box, release } = await claimBox();
+              return { client: box.computer.client, release };
+            };
+
+            // The agent's repository (agent-repo.ts): cloned into the workspace once, when it has no .git, with a token
+            // for that one repository the agent never sees; every thread is told what was found or made, or why not.
+            // Where the region runs no command, the clone runs in a sandbox this claim starts for it, the workspace
+            // mounted (a computer only this claim has run anything in), let go once the clone is done.
+            const github = launch.repo === undefined ? undefined : await githubAppAccess(host.store, host.sealKey, launch.input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), repo: launch.repo });
+            const repoAccess = {
+              workspace: ws.workspace,
+              repo: launch.repo,
+              ...(github?.mint ? { mint: github.mint } : {}),
+              ...(github?.revoke ? { revoke: github.revoke } : {}),
+              hold: (secrets: readonly string[]) => deps.redact.hold(secrets),
+              ...(host.githubWeb ? { web: host.githubWeb } : {}),
+            };
+            const repoNote = await cloneAgentRepo({
+              ...repoAccess,
+              signal: held.signal,
+              ...(mode === 2 && noExec
+                ? {
+                    execIn: async () => {
+                      const { box, fresh, release } = await claimBox();
+                      if (!fresh) {
+                        await release().catch(() => undefined);
+                        throw new Error("the agent's sandbox is not one this claim started, so the server hands it no GitHub token");
+                      }
+                      return { workspace: await ws.workspace.attach(box.computer, box.check), release };
+                    },
+                  }
+                : {}),
+            });
+            host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
+            // The agentrun MCP server: push_branch and open_pull_request, the server's git and GitHub on the agent's behalf.
+            if (launch.repo !== undefined) {
+              paneMcp = await startPaneMcp({
+                repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" },
+                ...(host.githubApi ? { api: host.githubApi } : {}),
+                journal: (kind, data) => append(kind, data),
+                redact,
+                hold: (secrets) => deps.redact.hold(secrets),
+                log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
+              });
+            }
 
             // What uses the pane: a TUI attached, a model request, a request in the sandbox. Idle once none has for idleMs.
             let using = 0;
@@ -256,6 +311,8 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               ...(host.paneCodex?.boxBinary ? { boxBinary: host.paneCodex.boxBinary } : {}),
               redact,
               log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
+              instructions: repoNote.note,
+              ...(paneMcp ? { mcp: { name: PANE_MCP_NAME, url: paneMcp.url, tokenEnv: PANE_MCP_TOKEN_ENV, token: paneMcp.token, toolTimeoutSec: Math.ceil(CHECKOUT_MS / 1000) * 2 + 30 } } : {}),
             });
             lastUse = Date.now();
 
@@ -318,6 +375,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             // The session has stopped (its sandbox let go) on every way here. The holds let go in their order (the Archil
             // revoke, the Workspace's end sweeping its spill folder, the keys last), and only then is the rest dropped.
             deps.signal.removeEventListener("abort", cut);
+            await paneMcp?.close().catch(() => undefined);
             await holds.release();
             drop();
             await rm(home, { recursive: true, force: true }).catch(() => undefined);
