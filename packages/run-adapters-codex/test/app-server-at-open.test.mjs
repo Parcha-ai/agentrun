@@ -8,7 +8,8 @@
 // (FAKE_CODEX_FRAMES), its model requests through the session's proxy to a scripted provider. No network, no Codex.
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { getEventListeners } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -16,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { processAlive } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import { localMachine } from '../dist/host/machine.js';
 
 process.env.AGENTRUN_CODEX_STANDIN = '1';
 const FAKE = fileURLToPath(new URL('./fake-app-server.mjs', import.meta.url));
@@ -49,7 +51,9 @@ function adapter(credential = () => 'provider-secret', { env = {}, log } = {}) {
     const [own] = readdirSync(sessions);
     return /base_url\s*=\s*"([^"]+)"/.exec(readFileSync(join(sessions, own, 'codex-home', 'config.toml'), 'utf8'))?.[1];
   };
-  return { codex, received, proxyUrl };
+  /** The one session's CODEX_HOME under `sessions`. */
+  const codexHome = () => join(sessions, readdirSync(sessions)[0], 'codex-home');
+  return { codex, received, proxyUrl, codexHome };
 }
 
 const spec = (key = 'step:early') => ({ key, label: 'early', system: ['Answer briefly.'], tools: [], context: 'fresh' });
@@ -202,4 +206,122 @@ test('an app-server started at open that ended before the first message is not u
   assert.equal(pids.length, 2, `a fresh start after the early one ended: ${methods(frames).join(' ')}`);
   const turn = frames.find((f) => f.frame.method === 'turn/start');
   assert.ok(turn && turn.pid !== ready.pid, 'the turn ran on the fresh process');
+});
+
+test('a drive whose setup throws after it took the start made at open leaves no app-server and no model proxy', async (t) => {
+  const { codex, received, proxyUrl } = adapter();
+  const store = memorySessionStore();
+  // The tool's schema throws when it is written out, once armed: after the open's checks, at the drive's first look at its
+  // tools (the turn's budget, which a session with a known window keeps), before the drive's own start of anything.
+  let armed = false;
+  const inputSchema = { type: 'object', properties: { q: { type: 'string' } } };
+  Object.defineProperty(inputSchema, 'toJSON', { enumerable: false, value: () => {
+    if (armed) throw new Error('schema-written-out-7b2d');
+    const { toJSON: _, ...plain } = inputSchema;
+    return plain;
+  } });
+  const tool = { name: 'lookup', description: 'Looks a thing up.', inputSchema, replay: 'safe', call: async () => ({ text: 'ok' }) };
+  const session = await codex.open({ ...spec(), tools: [tool], contextWindow: 100_000 }, await io(store, 'step:early'));
+  t.after(() => session.close());
+  const ready = await until(() => initialized(received()), 'the app-server is initialized at open');
+  const url = proxyUrl();
+  armed = true;
+  const failed = await session.send('the message').then(() => session.turnEnd()).then((end) => end, (err) => ({ status: 'threw', error: String(err?.message ?? err) }));
+  assert.match(JSON.stringify(failed), /schema-written-out-7b2d/, 'the drive failed on its setup');
+  await until(() => !processAlive(ready.pid), 'the app-server started at open is gone', 5_000);
+  let reached = true;
+  for (const end = Date.now() + 5_000; reached && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 50))) {
+    reached = await fetch(`${new URL(url).origin}/`).then(() => true, () => false);
+  }
+  assert.equal(reached, false, "the session's model proxy is closed");
+});
+
+
+test("an open stopped while its start is attaching wipes nothing: a live session's codex-home on the same folder stays", async (t) => {
+  const { codex, received, codexHome } = adapter();
+  const store = memorySessionStore();
+  const live = await codex.open(spec(), await io(store, 'step:early'));
+  t.after(() => live.close());
+  await until(() => initialized(received()), "the live session's app-server is initialized");
+  // A file of the live session's own in its codex-home (a wipe takes it; a rewrite of the config would not bring it back).
+  const mark = join(codexHome(), 'live-mark');
+  writeFileSync(mark, 'live');
+  // A late open of the same session (its folder is the live one's), stopped before its start reached the folder.
+  const late = new AbortController();
+  const second = await codex.open(spec(), await io(store, 'step:early', late.signal));
+  late.abort(new Error('the late open was stopped'));
+  t.after(() => second.close());
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.equal(readdirSync(join(codexHome(), '..', '..')).length, 1, 'both opens are on the one session folder');
+  assert.ok(existsSync(mark), "the stopped open wiped the live session's codex-home");
+});
+
+/** Every abort listener added on any signal while `body` runs, less the ones taken off again: where each was added. */
+async function listenersLeft(body) {
+  const added = new Map();
+  const { addEventListener: add, removeEventListener: remove } = AbortSignal.prototype;
+  AbortSignal.prototype.addEventListener = function (type, fn, opts) {
+    if (type === 'abort') added.set(fn, { signal: this, at: new Error().stack.split('\n').slice(2, 5).join(' | ') });
+    return add.call(this, type, fn, opts);
+  };
+  AbortSignal.prototype.removeEventListener = function (type, fn, opts) {
+    if (type === 'abort' && added.get(fn)?.signal === this) added.delete(fn);
+    return remove.call(this, type, fn, opts);
+  };
+  const live = () => [...added.values()].filter((l) => !l.signal.aborted).map((l) => l.at);
+  try {
+    await body(live);
+  } finally {
+    AbortSignal.prototype.addEventListener = add;
+    AbortSignal.prototype.removeEventListener = remove;
+  }
+  // A once listener that ran is gone too.
+  return live();
+}
+
+test("a session leaves no abort listener behind once its drive took the start made at open, or once it closed before", async (t) => {
+  const { codex, received } = adapter();
+  const store = memorySessionStore();
+  const host = new AbortController();
+  const taken = await listenersLeft(async (live) => {
+    const session = await codex.open(spec('step:taken'), await io(store, 'step:taken', host.signal));
+    t.after(() => session.close());
+    await until(() => initialized(received()), 'the app-server is initialized at open');
+    await session.send('the message');
+    assert.equal((await session.turnEnd()).status, 'completed');
+    // The session lives on for its next turns: the start's listener went when its drive took the start.
+    assert.deepEqual(live().filter((at) => /\.warm /.test(at)), [], "the open's start still listens on the drive's signal after its drive took it");
+    await session.close();
+  });
+  assert.deepEqual(taken, [], 'listeners left after a taken start and a close');
+  const letGo = await listenersLeft(async () => {
+    const session = await codex.open(spec('step:closed'), await io(store, 'step:closed', host.signal));
+    t.after(() => session.close());
+    await until(() => received().filter((f) => f.frame.method === 'initialized').length === 2, 'the second app-server is initialized at open');
+    await session.close();
+  });
+  assert.deepEqual(letGo, [], 'listeners left after a start let go at close');
+  assert.equal(getEventListeners(host.signal, 'abort').length, 0, "the host's signal holds nothing of either session");
+});
+
+test("a machine whose model proxy can't be set up refuses only once its catalog read has ended", async (t) => {
+  const dir = mkdtempSync(join(ROOT, `m${n++}-`));
+  const pidFile = join(dir, 'catalog.pid');
+  // A "codex" that answers `debug models --bundled` after 800 ms, its pid written first.
+  const slow = join(dir, 'codex');
+  writeFileSync(slow, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => process.stdout.write(JSON.stringify({ models: [{ slug: 'm' }] })), 800);\n`);
+  chmodSync(slow, 0o755);
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  const acquire = localMachine({ dir: join(dir, 'session'), catalog: { command: slow }, proxy: { hooks: models, tools: [] } });
+  const ctx = { signal: new AbortController().signal, runId: 'run-m', halt: () => {} };
+  // A route with no models: building the proxy's policy throws, synchronously, while the catalog read runs.
+  const model = { options: { target: 'https://provider.invalid', credential: async () => 'k' } };
+  await assert.rejects(acquire({ ctx, model }));
+  const pid = await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, 'utf8')), 'the catalog read started');
+  assert.equal(processAlive(pid), false, 'the catalog read still runs after the machine refused');
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.deepEqual(unhandled.map(String), []);
 });

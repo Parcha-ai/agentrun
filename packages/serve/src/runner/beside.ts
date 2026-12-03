@@ -130,6 +130,10 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts).
   const { sweepEndedScratch } = await import("./scratch-sweep.js");
   await sweepEndedScratch(store, dataDir, { log: runnerLog });
+  // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
+  // load (adapters.ts startCodexStateSeed). A Codex run claimed before it is made starts without it, as without one.
+  // Only for runs of a uid of their own: a run of this runner's own user could rewrite it for the runs after it.
+  const seeding = (await import("../adapters.js")).startCodexStateSeed(dataDir, runs, runnerLog, { runsAs: isolation?.kind ?? "process" });
   // Its run start and end lines go where the server's lines do (print.ts runLine), the one stdout; `onLine` is where a
   // launcher in this process (a test) reads them instead. A claim it lost and an error (a renew or a stop that failed)
   // are said in its name as the runner subcommand says them (main.ts troubleLine: a lost claim on stdout, an error on
@@ -188,7 +192,8 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
       const stopRenewing = (by?: number) => (renewalsStopped ??= stopRenewals(store, renewalDrainFor(by)));
       // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
       await closeStoreAfter(async () => {
-        await Promise.all([swept?.close(), runner.close(stopRenewing)]);
+        // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
+        await Promise.all([swept?.close(), runner.close(stopRenewing), seeding.stop()]);
         paired?.stop();
         await claimInstallsStopped();
       }, () => stopRenewing(), store);
