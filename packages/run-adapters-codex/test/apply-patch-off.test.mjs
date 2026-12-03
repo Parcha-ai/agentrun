@@ -117,6 +117,34 @@ test("on the machine: a binary that gives its catalog has no note, and Codex's c
   }
 });
 
+test("on the machine: the session's model proxy starts while the catalog is read, not after it", async () => {
+  const dir = scratch();
+  const catalog = join(dir, 'bundled.json');
+  writeFileSync(catalog, JSON.stringify({ models: [entry('luna-test')] }, null, 2));
+  const reading = join(dir, 'reading');
+  const go = join(dir, 'go');
+  // The dump says it started, then holds until the test lets it go (at most 10 s).
+  const command = binaryIn(dir, `touch '${reading}'; i=0; while [ ! -e '${go}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; cat '${catalog}'`);
+  const listening = () => process.getActiveResourcesInfo().filter((kind) => kind === 'TCPServerWrap').length;
+  const before = listening();
+  const acquired = localMachine({ dir: join(dir, 'session'), env: { PATH: process.env.PATH }, proxy: { hooks, tools: [] }, catalog: { command } })({ ctx: { runId: 'r3' }, model: gatewayHandler(route) });
+  let started = false;
+  try {
+    for (const end = Date.now() + 10_000; !existsSync(reading); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, 'the catalog read starts');
+    for (const end = Date.now() + 3_000; !started && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20))) started = listening() > before;
+  } finally {
+    writeFileSync(go, '');
+  }
+  const machine = await acquired;
+  try {
+    assert.ok(started, 'the model proxy listened while the catalog was read');
+    assert.deepEqual(machine.notes, []);
+    assert.deepEqual(JSON.parse(readFileSync(join(machine.dirs['codex-home'], MODEL_CATALOG_FILE), 'utf8')).models.map((m) => m.apply_patch_tool_type), [null]);
+  } finally {
+    await machine.close();
+  }
+});
+
 test("a catalog that can't be read is said with the binary's name only: no host path, and no CODEX_HOME of its own", async () => {
   const bin = { command: '/opt/secret-place/bin/codex-b' };
   // It doesn't start: the spawn's error names the binary by its full path.
