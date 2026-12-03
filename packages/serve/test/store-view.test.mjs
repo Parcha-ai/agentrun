@@ -547,6 +547,7 @@ test("a failed run serves the provider's refusal text from its journal, cut of s
   assert.equal(view.status, "failed");
   assert.equal(view.error.code, "run_failed");
   assert.match(view.error.message, /The model provider refused: 401 Unauthorized/, "the provider's words, so the person sees why it failed");
+  assert.equal(view.error.details, undefined, "a provider's words are never marked as a workflow's own");
   assert.doesNotMatch(view.error.message, /sk-SECRET/, "the held key is cut");
 });
 
