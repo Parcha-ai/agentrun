@@ -4,7 +4,6 @@
 // count, never fighting the journal for SQLite's one writer. Never in the journal: run_live is outside it. A run's row
 // goes when its loop ends (store.live.drop), right after its end commit.
 import type { Claim, HeldState, Loop, LoopFactory } from "./loop-contract.js";
-import type { ProcRow } from "./memory-pressure.js";
 import type { Live } from "../store/store.js";
 import { redactedAnswer, redactedLive, redactedOutputWhole } from "../key-refusal.js";
 import { mustHold } from "./redact.js";
@@ -119,7 +118,7 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
         keepsComputer: (reason) => loop.keepsComputer?.(reason) ?? false,
         closing: () => loop.closing?.(),
         // A loop that knows its run's processes is endable for memory through this one too (Runner.endable).
-        ...(loop.owns && loop.endFor ? { owns: (proc: ProcRow) => loop.owns!(proc), endFor: (cause: string) => loop.endFor!(cause) } : {}),
+        ...(loop.processes && loop.endFor ? { processes: () => loop.processes!(), endFor: (cause: string) => loop.endFor!(cause) } : {}),
       };
     },
     close: async () => {

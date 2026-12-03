@@ -91,7 +91,7 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { type Held, type HeldComputerAsk, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, PlatformEnded } from "./loop-contract.js";
-import type { ProcRow } from "./memory-pressure.js";
+import { processesOf, procRows, type RunProcesses } from "./memory-pressure.js";
 import { Channel, ChannelClosed } from "./run-channel.js";
 import { registerRunErrors } from "./run-errors.js";
 import { exposeSaveSlots } from "./save-slots.js";
@@ -314,6 +314,10 @@ export class SlotHold {
     } finally {
       this.#kills.delete(reaping);
     }
+  }
+  /** Settled: the slot is going back, and nothing of it is this run's any more. */
+  get settled(): boolean {
+    return this.#settled;
   }
   async settle(): Promise<void> {
     this.#settled = true;
@@ -1493,15 +1497,26 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   let hold: SlotHold | undefined;
   /** The machine's cause this run was ended for (endFor), its timeline's words: its start() throws PlatformEnded in them. */
   let endedFor: string | undefined;
-  /** Kills the run's process and every process it started: its group (process isolation; a program that left the group
-   *  with setsid escapes it, a local install's limit), or every process of its own slot's uid while it holds the slot
-   *  (uid isolation: never a slot it gave back, which another run may hold). */
+  /** Kills the run's process and every process it started: under process isolation its group and every group in the tree
+   *  under it (memory-pressure.ts processesOf: a harness host starts its CLI in a session of its own, and the tools that
+   *  CLI starts in that CLI's group), each group and each process of the tree read before any is killed, so a tool whose
+   *  parent dies first is still in a group the kill names; under uid isolation every process of its own slot's uid while
+   *  it holds the slot (never a slot it gave back, which another run may hold). */
   const kill = async (): Promise<void> => {
     if (isolation.kind === "uid") return hold?.kill();
     if (child?.pid === undefined) return;
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {}
+    const tree = processesOf({ root: child.pid }, procRows());
+    const groups = new Set([child.pid, ...tree.map((row) => row.pgid)].filter((group) => group > 1 && group !== process.pid));
+    for (const group of groups) {
+      try {
+        process.kill(-group, "SIGKILL");
+      } catch {}
+    }
+    for (const row of tree) {
+      try {
+        if (row.pid !== process.pid) process.kill(row.pid, "SIGKILL");
+      } catch {}
+    }
   };
   /** Ends the run's process: its channel closed (its loop ended), a grace to exit, then everything it left killed and, on
    *  a slot, the slot reaped. */
@@ -1840,11 +1855,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
     keepsComputer(reason: StopReason): boolean {
       return reason.kind === "command" && reason.cancel !== true && keeps;
     },
-    // The run's processes are the ones its kill ends: its group (process isolation), or every process of its slot's uid
-    // while it holds the slot (uid isolation). None before its process starts or once it has exited.
-    owns(proc: ProcRow): boolean {
-      if (isolation.kind === "uid") return hold !== undefined && proc.uid === slotId(hold.slot);
-      return child?.pid !== undefined && child.exitCode === null && child.signalCode === null && proc.pgid === child.pid;
+    // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
+    // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once
+    // it has exited.
+    processes(): RunProcesses | undefined {
+      if (isolation.kind === "uid") return hold !== undefined && !hold.settled ? { uid: slotId(hold.slot) } : undefined;
+      return child?.pid !== undefined && child.exitCode === null && child.signalCode === null ? { root: child.pid } : undefined;
     },
     async endFor(cause: string): Promise<void> {
       if (endedFor !== undefined || !started) return;

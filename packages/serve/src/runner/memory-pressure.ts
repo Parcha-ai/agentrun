@@ -159,17 +159,18 @@ export const MEMORY_END_PACE_MS = 60_000;
 /** How often a runner reads its container's memory for the end, ms. */
 export const MEMORY_END_EVERY_MS = 5_000;
 
-/** A process on this machine as its runner reads it for a run's memory (procRows): its pid, its process group, its uid,
- *  and what it holds resident, bytes. */
+/** A process on this machine as its runner reads it for a run's memory (procRows): its pid, its parent's, its process
+ *  group, its uid, and what it holds resident, bytes. */
 export interface ProcRow {
   readonly pid: number;
+  readonly ppid: number;
   readonly pgid: number;
   readonly uid: number;
   readonly rssBytes: number;
 }
 
-/** Every process under `root` (procfs) the runner can read: /proc/<pid>/stat's process group (the field after the ppid,
- *  past the command's closing parenthesis, which may hold spaces) and /proc/<pid>/status's real uid and VmRSS (kB). A
+/** Every process under `root` (procfs) the runner can read: /proc/<pid>/stat's parent and process group (the two fields
+ *  after the state, past the command's closing parenthesis, which may hold spaces) and /proc/<pid>/status's real uid and VmRSS (kB). A
  *  process gone while it is read, or one with no resident memory (a kernel thread), is left out. A machine with no procfs
  *  to list (macOS) has none. */
 export function procRows(root: string = "/proc", read: (path: string) => string = (path) => readFileSync(path, "utf8"), list: () => readonly string[] = () => readdirSync(root)): ProcRow[] {
@@ -185,12 +186,13 @@ export function procRows(root: string = "/proc", read: (path: string) => string 
     try {
       const stat = read(`${root}/${name}/stat`);
       const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const ppid = Number(after[1]);
       const pgid = Number(after[2]);
       const status = read(`${root}/${name}/status`);
       const uid = Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]);
       const rssKb = Number(/^VmRSS:\s+(\d+)\s*kB/m.exec(status)?.[1]);
-      if (!Number.isInteger(pgid) || !Number.isInteger(uid) || !Number.isFinite(rssKb)) continue;
-      rows.push({ pid: Number(name), pgid, uid, rssBytes: rssKb * 1024 });
+      if (!Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(uid) || !Number.isFinite(rssKb)) continue;
+      rows.push({ pid: Number(name), ppid, pgid, uid, rssBytes: rssKb * 1024 });
     } catch {
       // Gone while read, or not readable: not one of a run's.
     }
@@ -198,12 +200,46 @@ export function procRows(root: string = "/proc", read: (path: string) => string 
   return rows;
 }
 
-/** A run its runner may end for memory (Runner.endable): `owns`, whether a process is one of its harness's (the processes
- *  its loop's kill ends), and `end`, which ends the run in `cause`'s words and resolves once it is gone. */
+/** Where a run's processes are, as its loop knows them (Loop.processes): the tree under its own process, `root` (process
+ *  isolation), or every process of its slot's uid while it holds the slot (uid isolation). */
+export type RunProcesses = { readonly root: number } | { readonly uid: number };
+
+/** The processes of `rows` that are `scope`'s: every process of its uid; or its root, every process descended from it
+ *  (by parent), and every process in a group one of those leads. A harness host starts its CLI in a session of its own
+ *  (setsid), and the tools that CLI starts stay in that CLI's group: they are the run's though they left the root's group,
+ *  and they stay the run's once their parent is gone (an orphan, reparented to init, keeps its group). */
+export function processesOf(scope: RunProcesses, rows: readonly ProcRow[]): ProcRow[] {
+  if ("uid" in scope) return rows.filter((row) => row.uid === scope.uid);
+  const byPid = new Map<number, ProcRow>();
+  const under = new Map<number, ProcRow[]>();
+  const add = (key: number, row: ProcRow) => under.set(key, [...(under.get(key) ?? []), row]);
+  for (const row of rows) {
+    byPid.set(row.pid, row);
+    add(row.ppid, row);
+    // A group's members under its leader too, unless the leader is their parent already.
+    if (row.pgid !== row.ppid && row.pgid !== row.pid) add(row.pgid, row);
+  }
+  const mine = new Map<number, ProcRow>();
+  const root = byPid.get(scope.root);
+  if (root) mine.set(root.pid, root);
+  const next = [scope.root];
+  for (let pid = next.pop(); pid !== undefined; pid = next.pop()) {
+    for (const row of under.get(pid) ?? []) {
+      if (mine.has(row.pid)) continue;
+      mine.set(row.pid, row);
+      next.push(row.pid);
+    }
+  }
+  return [...mine.values()];
+}
+
+/** A run its runner may end for memory (Runner.endable): `processes`, where its processes are (undefined while it has
+ *  none of its own: not started, exited, or a loop in the runner's process), and `end`, which ends the run in `cause`'s
+ *  words and resolves once it is gone: true when it ended so, false when it ended on its own terms first. */
 export interface EndableRun {
   readonly runId: string;
-  owns(proc: ProcRow): boolean;
-  end(cause: string): Promise<void>;
+  processes(): RunProcesses | undefined;
+  end(cause: string): Promise<boolean>;
 }
 
 const MIB = 1024 * 1024;
@@ -212,25 +248,71 @@ const MIB = 1024 * 1024;
 export const memoryEndCause = (memPct: number, rssBytes: number): string =>
   `ended by the platform: this run's machine reached ${memPct}% of its memory limit, and this run was using the most of it (${Math.round(rssBytes / MIB)} MiB), so it was ended before the machine ran out of memory and every run on it ended with it.`;
 
+/** After an end, the memory read next must have fallen by at least this share of what the ended run held, or the runner
+ *  ends no more until its memory is below MEMORY_END_PCT: what holds it is not the runs' (memoryEnder). */
+export const MEMORY_END_FREED_SHARE = 0.5;
+
+/** Why the runner holds its end while its memory is at MEMORY_END_PCT or more, said once each time it is
+ *  (`runner_memory_end_held`):
+ *  - `not_freed`: the last end did not free the memory its run held, so what holds it is not a run's;
+ *  - `none_covers`: no run holds as much as the memory over MEMORY_END_PCT, so no one end brings it back below;
+ *  - `none_seen`: runs with processes of their own are held, but none of their processes can be read (a /proc that hides
+ *    other users' processes). */
+export type MemoryEndHeld = "not_freed" | "none_covers" | "none_seen";
+
 /** The runner's end at MEMORY_END_PCT: `check` reads the container's memory (`read`) and, from MEMORY_END_PCT, ends the
- *  run among `runs` whose processes (`procs`) hold the most, writing a `runner_memory_end` line for it; `ends`, how many
- *  it ended. It ends none while the last one is still ending (its memory not yet freed), none within `paceMs` of the
- *  last one's end, and none when no run's memory can be read. A read that throws ends nothing. */
+ *  run among `runs` whose processes (`procs`, processesOf each run's) hold the most, when that is at least the memory over
+ *  MEMORY_END_PCT; a `runner_memory_end` line once the run ended so (not when it ended on its own terms first), and
+ *  `ends`, how many did. It ends none while the last one is still ending, none within `paceMs` of the last one's end, and
+ *  none once an end freed less than MEMORY_END_FREED_SHARE of its run's memory, until the memory is below MEMORY_END_PCT
+ *  again (a `runner_memory_end_held` line says why it holds, once). It reads no process while no run has processes of its
+ *  own. A read that throws ends nothing. */
 export function memoryEnder({ read, runs, procs = () => procRows(), write, runner, now = Date.now, paceMs = MEMORY_END_PACE_MS }: { read: () => ContainerMemory | undefined; runs: () => readonly EndableRun[]; procs?: () => readonly ProcRow[]; write: (line: string) => void; runner: string; now?: () => number; paceMs?: number }): { check(): Promise<void>; ends(): number } {
   let ending: Promise<void> | undefined;
   let lastAt: number | undefined;
   let ended = 0;
+  /** The last end's memory, as read when it was chosen, and what its run held: the next read is held to it. */
+  let freeing: { usedBytes: number; rssBytes: number } | undefined;
+  let notFreed = false;
+  let said: MemoryEndHeld | undefined;
+  const say = (line: string) => {
+    try {
+      write(line);
+    } catch {
+      // A line it could not write never holds the end back.
+    }
+  };
+  const held = (why: MemoryEndHeld, memory: ContainerMemory, most = 0): undefined => {
+    if (said !== why) say(logLine("runner_memory_end_held", { runner, why, mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: Math.round(memoryPct(memory)), most_mib: Math.round(most / MIB) }));
+    said = why;
+    return undefined;
+  };
   const pick = (): { run: EndableRun; rss: number; memory: ContainerMemory } | undefined => {
     const memory = read();
-    if (memory === undefined || memoryPct(memory) < MEMORY_END_PCT) return undefined;
-    const held = runs();
-    if (held.length === 0) return undefined;
+    if (memory === undefined) return undefined;
+    const last = freeing;
+    freeing = undefined;
+    if (memoryPct(memory) < MEMORY_END_PCT) {
+      notFreed = false;
+      said = undefined;
+      return undefined;
+    }
+    if (last && last.usedBytes - memory.usedBytes < MEMORY_END_FREED_SHARE * last.rssBytes) notFreed = true;
+    if (notFreed) return held("not_freed", memory);
+    const scoped = runs().flatMap((run) => {
+      const scope = run.processes();
+      return scope ? [{ run, scope }] : [];
+    });
+    if (scoped.length === 0) return undefined;
     const rows = procs();
     let most: { run: EndableRun; rss: number; memory: ContainerMemory } | undefined;
-    for (const run of held) {
-      const rss = rows.filter((row) => run.owns(row)).reduce((sum, row) => sum + row.rssBytes, 0);
+    for (const { run, scope } of scoped) {
+      const rss = processesOf(scope, rows).reduce((sum, row) => sum + row.rssBytes, 0);
       if (rss > 0 && (most === undefined || rss > most.rss)) most = { run, rss, memory };
     }
+    if (!most) return held("none_seen", memory);
+    const over = memory.usedBytes - (MEMORY_END_PCT / 100) * memory.limitBytes;
+    if (most.rss < over) return held("none_covers", memory, most.rss);
     return most;
   };
   return {
@@ -248,14 +330,13 @@ export function memoryEnder({ read, runs, procs = () => procRows(), write, runne
       const { run, rss, memory } = most;
       const pct = Math.round(memoryPct(memory));
       lastAt = now();
-      ended += 1;
-      try {
-        write(logLine("runner_memory_end", { runner, run: run.runId, rss_mib: Math.round(rss / MIB), mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: pct }));
-      } catch {
-        // A line it could not write never holds the end back.
-      }
       // The pace runs from the end's close, once its processes are gone: the next check reads the memory that freed.
-      ending = (async () => run.end(memoryEndCause(pct, rss)))()
+      ending = (async () => {
+        if (!(await run.end(memoryEndCause(pct, rss)))) return;
+        ended += 1;
+        freeing = { usedBytes: memory.usedBytes, rssBytes: rss };
+        say(logLine("runner_memory_end", { runner, run: run.runId, rss_mib: Math.round(rss / MIB), mem_mib: Math.round(memory.usedBytes / MIB), mem_limit_mib: Math.round(memory.limitBytes / MIB), mem_pct: pct }));
+      })()
         .catch(() => undefined)
         .finally(() => {
           lastAt = now();

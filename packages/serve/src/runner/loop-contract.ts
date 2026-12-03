@@ -7,7 +7,7 @@ import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
 import type { AlsoRow, Claim, Command, Journal } from "../store/store.js";
 import type { HeldRedact } from "./redact.js";
-import type { ProcRow } from "./memory-pressure.js";
+import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
@@ -163,12 +163,13 @@ export interface Loop {
    *  computer-held.ts): the runner then goes on handing it rows (the owner's calls and release) until it ends. Absent:
    *  never. */
   keepsComputer?(reason: StopReason): boolean;
-  /** Whether `proc` is one of this run's own processes, the ones its kill ends (run-child-host.ts: its process group, or
-   *  every process of its slot's uid): what its runner sums for the run's memory (memory-pressure.ts memoryEnder). Absent
-   *  from a loop that runs in the runner's own process, whose memory is not the run's alone. */
-  owns?(proc: ProcRow): boolean;
+  /** Where this run's own processes are, the ones its kill ends (run-child-host.ts: the tree under its process, or every
+   *  process of its slot's uid while it holds the slot): what its runner sums for the run's memory (memory-pressure.ts
+   *  memoryEnder). Undefined while it has none (not started, or exited). Absent from a loop that runs in the runner's own
+   *  process, whose memory is not the run's alone. */
+  processes?(): RunProcesses | undefined;
   /** Ends the run for a cause of the machine's (`cause`, its timeline's words): its processes killed, and its start()
-   *  throws PlatformEnded in those words. Resolves once the kill is sent. Absent where `owns` is. */
+   *  throws PlatformEnded in those words. Resolves once the kill is sent. Absent where `processes` is. */
   endFor?(cause: string): Promise<void>;
   /** The runner's close set LoopDeps.releaseBy while this loop was already stopping (a person's stop, which stays its
    *  stop and its end): a tool hosts' release under way is cut by it from now, as a shutdown's stop would cut it. Absent:
