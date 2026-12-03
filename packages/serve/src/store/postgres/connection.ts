@@ -318,6 +318,10 @@ function typed(error: unknown, deadlineMs?: number): Error {
   if (code === "55P03" || code === "40P01" || code === "40001") return new StoreBusy(`the store stayed locked past its busy wait: ${message}`);
   // 57014: a statement cancelled by the transaction's statement_timeout, its deadline.
   if (code === "57014" && deadlineMs !== undefined) return new StoreDeadline(deadlineMs);
+  // 25P03: the database ended the session, idle in its transaction past the deadline and its slack (sessionEnded). pg
+  // hands its FATAL to the statement in flight when one was sent before the client heard it: judged here, on the raw
+  // error, since the wrapped one below keeps the code only on its cause and sessionEnded would not see it (GREP-3K2).
+  if (code === "25P03" && deadlineMs !== undefined) return new StoreDeadline(deadlineMs);
   return new Error(`the store's Postgres: ${message}`, { cause: error });
 }
 
