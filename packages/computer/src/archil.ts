@@ -67,6 +67,8 @@ interface SdkCreate {
 	baseImage: string;
 	labels: Record<string, string>;
 	maxTtlSeconds: number;
+	/** What Archil does at maxTtlSeconds: delete it, or pause it (Archil's default). */
+	onTimeout: "delete" | "pause";
 	idleTtlSeconds: number;
 	vcpuCount?: number;
 	memSizeMiB?: number;
@@ -315,7 +317,8 @@ export class ArchilHost implements MachineHost {
 
 	/**
 	 * sandboxes.create, answering its id at once (wait false: the adapter waits for running). The backstop is Archil's
-	 * maxTtlSeconds (at its timeout Archil pauses it, and the janitor still deletes it), the idle timer is off, since a
+	 * maxTtlSeconds, at which Archil deletes it (onTimeout delete: never a pause, which would read as a run's park and be
+	 * resumed by attach), the idle timer is off, since a
 	 * computer with no process attached is still in use, and network none adds Archil's egress deny under init's own. No
 	 * native mount: the run's folder is the helper's (mount kind archil).
 	 */
@@ -327,6 +330,7 @@ export class ArchilHost implements MachineHost {
 				baseImage: req.image,
 				labels: req.labels,
 				maxTtlSeconds: Number.isFinite(ttl) ? ttl : MAX_TTL_S,
+				onTimeout: "delete",
 				idleTtlSeconds: 0,
 				...(req.cpus === undefined ? {} : { vcpuCount: req.cpus }),
 				...(req.memoryMb === undefined ? {} : { memSizeMiB: req.memoryMb }),

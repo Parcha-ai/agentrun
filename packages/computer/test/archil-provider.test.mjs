@@ -259,6 +259,7 @@ test("the wire: the real SDK's create sends no mounts, Archil's egress deny for 
 	assert.match(posted.url, /wait=false/);
 	assert.equal(posted.body.idle_ttl_seconds, 0, "the idle timer is off: a computer with no process attached is still in use");
 	assert.ok(Math.abs(posted.body.max_ttl_seconds - 3_600) <= 2, `the backstop is the request's, an hour away, not Archil's longest: ${posted.body.max_ttl_seconds}`);
+	assert.equal(posted.body.on_timeout, "delete", "at its backstop Archil deletes it, never pauses it: a paused one would read as a run's park");
 });
 
 test("labels reach Archil packed, each value 1 to 63 of letters, digits and ._- (Archil's 400 otherwise): an ISO deadline, the mount's JSON and a caller's free text, and the computer reads every label back", async () => {
@@ -515,6 +516,19 @@ test("a run's park: release stop pauses an Archil sandbox, its processes and mou
 	const again = made(await provider.connect(computer));
 	assert.equal(made(await again.client.call("process.wait", { id: started.id })).running, true, "the process started before the park still runs");
 	await again.close();
+	made(await provider.release(computer, "delete"));
+});
+
+test("a paused Archil sandbox past its deadline is not resumed by attach: refused, and left as it is for the janitor", async (t) => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	made(await provider.release(computer, "stop"));
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() + SPEC.lifetimeMs + 60_000 });
+	const refused = await provider.attach({ id: computer.id });
+	t.mock.timers.reset();
+	assert.equal(refused.ok, false, "refused");
+	assert.match(refused.error.message, /deadline/);
+	assert.deepEqual(vendor.calls.filter(([name, id]) => ["resume", "start"].includes(name) && id === computer.id), [], "never resumed");
 	made(await provider.release(computer, "delete"));
 });
 

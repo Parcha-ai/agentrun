@@ -1718,9 +1718,12 @@ export class HostedProvider implements ComputerProvider {
 	 * allows, and, when it runs, its daemon, as at create. One that drifted is refused and left as it is.
 	 */
 	async #attached(read: Machine, signal?: AbortSignal): Promise<Result<AttachedComputer>> {
-		// One a run's park paused (release's stop) runs again first, its processes and mount as they were.
+		// One a run's park paused (release's stop) runs again first, its processes and mount as they were; never one past
+		// its deadline, which is the janitor's to end.
 		let machine = read;
 		if (machine.state === "stopped" && machine.parked && this.#parks && ours(machine.labels)) {
+			const ends = deadlineOf(machine);
+			if (ends === undefined || ends.getTime() <= Date.now()) return this.#fail("refused", `the computer ${machine.labels[NAME_LABEL]} is paused past its deadline (${ends?.toISOString() ?? "none read"}), so attach does not resume it, and it is left as it is for the janitor`);
 			const resumed = await this.#resumed(machine, signal);
 			if (!resumed.ok) return resumed;
 			machine = resumed.value;
