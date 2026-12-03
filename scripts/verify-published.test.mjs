@@ -421,6 +421,16 @@ const manifest = async (root, directory, fields) => {
   await writeFile(join(root, 'packages', directory, 'package.json'), JSON.stringify({ name: releasePackageNames[directory], ...fields }));
 };
 const serve = packages.find(pkg => pkg.directory === 'serve');
+// npm's answers for a pin past its packuments: its version document, naming its tarball, and the tarball, the verified bytes. A test's
+// `packuments` answers every other URL; `tarball` answers a tarball (at once with the verified bytes, unless a test says otherwise).
+const tarballUrl = pkg => `${registry}${pkg.name}/-/${pkg.name.split('/')[1]}-${pkg.version}.tgz`;
+const serving = (packuments, tarball = async () => new Response(bytes)) => async (url, init) => {
+  const at = String(url);
+  const pkg = packages.find(each => at === tarballUrl(each) || at === `${registry}${encodeURIComponent(each.name)}/${each.version}`);
+  if (!pkg) return packuments(url, init);
+  if (at === tarballUrl(pkg)) return tarball(pkg);
+  return Response.json({ name: pkg.name, version: pkg.version, dist: { integrity: pkg.integrity, tarball: tarballUrl(pkg) } });
+};
 
 test('--pins waits until both packuments list every release package the package pins, and only those', () => fixture(async root => {
   await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version, '@earendil-works/pi-ai': '1.5.2' } });
@@ -430,11 +440,11 @@ test('--pins waits until both packuments list every release package the package 
   const listed = await waitForPins(root, 'agentrun', {
     now: () => waited,
     wait: async ms => { waited += ms; },
-    fetchImpl: async (url, init) => {
+    fetchImpl: serving(async (url, init) => {
       asked.add(String(url));
       // serve's abbreviated packument, the one an install reads, lists it four minutes late.
       return packument(serve, !(init.headers.accept === PACKUMENT_ACCEPT.abbreviated && waited < 240_000));
-    },
+    }),
   });
   assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
   assert.deepEqual([...asked], [`${registry}${encodeURIComponent(serve.name)}`], 'serve alone: pi-ai is not a release package');
@@ -451,12 +461,12 @@ test('--pins with self waits for the package itself in the same wait, beside wha
     self: true,
     now: () => waited,
     wait: async ms => { waited += ms; },
-    fetchImpl: async (url, init) => {
+    fetchImpl: serving(async (url, init) => {
       asked.add(String(url));
       const pkg = String(url).endsWith(encodeURIComponent(serve.name)) ? serve : launcher;
       // The launcher, uploaded beside serve, lists two minutes late; serve at once.
       return packument(pkg, pkg === serve || waited >= 120_000);
-    },
+    }),
   });
   assert.deepEqual(listed, [launcher, serve].sort((x, y) => packages.indexOf(x) - packages.indexOf(y)).map(pkg => `${pkg.name}@${pkg.version}`));
   assert.deepEqual([...asked].sort(), [launcher, serve].map(pkg => `${registry}${encodeURIComponent(pkg.name)}`).sort());
@@ -484,7 +494,7 @@ test('--pins counts a release package named as a peer or an optional dependency,
   await manifest(root, 'run-adapters', {});
   await manifest(root, 'serve', {});
   const asked = new Set();
-  const listed = await waitForPins(root, 'run-adapters-codex', { wait, fetchImpl: async url => { asked.add(String(url)); return packument(packages.find(pkg => String(url).endsWith(encodeURIComponent(pkg.name))), true); } });
+  const listed = await waitForPins(root, 'run-adapters-codex', { wait, fetchImpl: serving(async url => { asked.add(String(url)); return packument(packages.find(pkg => String(url).endsWith(encodeURIComponent(pkg.name))), true); }) });
   assert.deepEqual(listed.sort(), [`${kernel.name}@${kernel.version}`, `${serve.name}@${serve.version}`].sort());
   assert.equal(asked.size, 2);
 }));
@@ -503,12 +513,12 @@ test('--pins waits for the whole release tree an install needs, not only the dir
   const listed = await waitForPins(root, 'agentrun', {
     now: () => waited,
     wait: async ms => { waited += ms; },
-    fetchImpl: async url => {
+    fetchImpl: serving(async url => {
       asked.add(String(url));
       const pkg = packages.find(each => String(url).endsWith(encodeURIComponent(each.name)));
       // serve is listed at once; dsl, two levels down, three minutes later.
       return packument(pkg, pkg !== dsl || waited >= 180_000);
-    },
+    }),
   });
   assert.deepEqual(listed, packages.filter(pkg => [dsl, kernel, serve].includes(pkg)).map(pkg => `${pkg.name}@${pkg.version}`));
   assert.deepEqual([...asked].sort(), [dsl, kernel, serve].map(pkg => `${registry}${encodeURIComponent(pkg.name)}`).sort());
@@ -520,9 +530,49 @@ test('--pins never waits for the package itself, though a package it pins names 
   await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
   await manifest(root, 'serve', { peerDependencies: { [launcher.name]: launcher.version } });
   const asked = [];
-  const listed = await waitForPins(root, 'agentrun', { wait, fetchImpl: async url => { asked.push(String(url)); return packument(String(url).endsWith(encodeURIComponent(serve.name)) ? serve : launcher, String(url).endsWith(encodeURIComponent(serve.name))); } });
+  const listed = await waitForPins(root, 'agentrun', { wait, fetchImpl: serving(async url => { asked.push(String(url)); return packument(String(url).endsWith(encodeURIComponent(serve.name)) ? serve : launcher, String(url).endsWith(encodeURIComponent(serve.name))); }) });
   assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
   assert.ok(asked.every(url => url.endsWith(encodeURIComponent(serve.name))), `asked ${asked.join(', ')}`);
+}));
+
+// beta.151: the launcher's latest moved at 13:33:12Z, once both packuments listed every pin, and an install of it at 13:33:18Z failed
+// with E404 on pi-browser's tarball, 26 s after npm listed pi-browser. Listed is not installable: the wait goes on until npm serves
+// each pin's tarball, the bytes the release verified.
+test('--pins waits until npm serves each pin\'s tarball, not only until both packuments list it', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  let waited = 0;
+  const tarballsAsked = [];
+  const listed = await waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    // Both packuments list serve at once; its tarball answers 404 for 90 s.
+    fetchImpl: serving(async () => packument(serve, true), async pkg => { tarballsAsked.push(waited); return waited < 90_000 ? new Response(null, { status: 404 }) : new Response(bytes); }),
+  });
+  assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
+  assert.ok(waited >= 90_000 && waited < 90_000 + LISTING_POLL_MS + 1, `ended ${waited} ms in, within one poll of the tarball being served`);
+  assert.ok(tarballsAsked.length > 1 && tarballsAsked.every((at, index) => index === 0 || at - tarballsAsked[index - 1] === LISTING_POLL_MS), `asked every 5 s: ${tarballsAsked.join(', ')}`);
+}));
+
+test('--pins fails, naming the pin, when npm lists it but never serves its tarball within the budget', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  let waited = 0;
+  await assert.rejects(waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    fetchImpl: serving(async () => packument(serve, true), async () => new Response(null, { status: 404 })),
+  }), /never served the tarball of @parcha\/agentrun-serve@0\.1\.0-beta\.1: HTTP 404/);
+  assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - LISTING_POLL_MS - 1, `waited ${waited} ms`);
+}));
+
+test('--pins fails at once when the tarball npm serves is not the archive the release verified', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  await assert.rejects(waitForPins(root, 'agentrun', {
+    wait: async () => assert.fail('a tarball with other bytes is not waited out'),
+    fetchImpl: serving(async () => packument(serve, true), async () => new Response(Buffer.from('other bytes'))),
+  }), /tarball npm serves for @parcha\/agentrun-serve@0\.1\.0-beta\.1 differs from the verified archive/);
 }));
 
 test('packuments a registry in trouble does not serve (429, 5xx, a body it can\'t read) are asked again with the backoff; unlisted ones every 5 s', async () => {
