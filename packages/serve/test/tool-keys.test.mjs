@@ -181,7 +181,7 @@ test("before any model key is saved, a model key's row names every harness the k
     // Codex not installed yet installs on first use too; its binary off its pins: no key runs it.
     ["codex not installed yet", ROOMY_MIB, {}, OWN, { codex: false }],
     ["codex's binary off its pins", ROOMY_MIB, {}, { anthropic: ["pi", "claude-agent"], openai: ["pi", "opencode"], openrouter: ["pi", "claude-agent", "opencode"] }, { codexBin: unpinned }],
-    // 384 MiB holds the server's 128 and one codex run (192), never a claude-agent run (288) or an opencode run (704): no
+    // 384 MiB holds the server's 128 and one codex run (256), never a claude-agent run (288) or an opencode run (704): no
     // key would run them.
     ["a host too small for a claude-agent run", 384, { AGENTRUN_SERVE_CODEX_STANDIN: standIn }, { anthropic: ["pi"], openai: ["pi", "codex"], openrouter: ["pi", "codex"] }],
     // An endpoint the host names for claude-agent takes Anthropic's key alone, never OpenRouter's.

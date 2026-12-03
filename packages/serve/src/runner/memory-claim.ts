@@ -1,6 +1,6 @@
 // What a runner's memory holds of runs (RunnerOptions.memory): the budget is the host's memory less the server's own
 // (host.ts runsMemoryMib, of the container's limit when it has one), and each waiting run weighs what a run of its
-// harness reserves (its table entry's runMib: pi 128 MiB, codex 192, claude-agent 288, opencode 704). The count alone
+// harness reserves (its table entry's runMib: pi 128 MiB, codex 256, claude-agent 288, opencode 704). The count alone
 // (--max-runs, by default as many pi runs as fit) would let a 2 GB host take 15 claude-agent runs, about 3.2 GB as
 // measured, and the host's OOM kill would take every run on it; by weight it holds 6 and the rest wait queued.
 import { DEFAULT_HARNESS, harnessOfBody } from "../harness.js";

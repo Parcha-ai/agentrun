@@ -191,6 +191,10 @@ export type HarnessTableModule = { entries(builtins: Readonly<Record<string, Har
 //  (and x2). A check that reads a binary whole adds its size to the server and to each run (294 MB for codex, 230 MB
 //  for the claude-agent CLI), and these sizes do not cover it. The faux model and the faux
 //  harness reserve the size of the harness they stand in for, so tests admit as a real server does.
+//  Codex's is 256 since 2026-12-03: its app-server grows with the thread. Driven turn by turn on the pinned binary
+//  (scripted models on a loopback stand-in, each turn a code-mode script reading five 30 KB pages), its anon was 37 MB
+//  at the first turn, 75 MB with a 1.2 MB request and 114 MB with a 2.5 MB one, before Codex compacted the thread; its
+//  code-mode host stayed at 5 MB. The probe's 143 MB plus that growth to a 2.5 MB request is 220 MB → 256 (+16%).
 
 /** pi: the run's own process, on its own models. */
 const PI: HarnessEntry = Object.freeze({

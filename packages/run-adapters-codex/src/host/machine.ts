@@ -186,8 +186,14 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     }
   };
   if (options.signal) {
-    if (options.signal.aborted) kill("SIGKILL");
-    else options.signal.addEventListener("abort", () => kill("SIGKILL"), { once: true });
+    const signal = options.signal;
+    const onAbort = () => kill("SIGKILL");
+    if (signal.aborted) kill("SIGKILL");
+    else {
+      signal.addEventListener("abort", onAbort, { once: true });
+      // Off once the child is gone: the signal can outlive it (a session's), and the listener holds the child's frame.
+      void exited.then(() => signal.removeEventListener("abort", onAbort));
+    }
   }
   const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
   return {
