@@ -20,7 +20,7 @@ export type RunnerStore = Pick<Store, "leaseClock" | "claim" | "renew" | "renewM
   readonly runners?: Store["runners"];
   /** Each claim's turn and attempt: the runner says a claim it lost was cut by its lease's lapse, and reads a run's claims
    *  to count the runners its turn lost in a row (runner.ts lostInARow). A store without it (a test's) keeps none. */
-  readonly runAttempts?: Pick<Store["runAttempts"], "lapsed"> & Partial<Pick<Store["runAttempts"], "forRun">>;
+  readonly runAttempts?: Pick<Store["runAttempts"], "lapsed"> & Partial<Pick<Store["runAttempts"], "forRun" | "forRuns">>;
 };
 
 /** The store's fence: a write under an epoch that moved. */

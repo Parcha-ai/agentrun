@@ -87,6 +87,9 @@ export interface RunAttempts {
   lapsed(runId: string, epoch: number): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
+  /** Several runs' claims, each run's by epoch, in one read (a runner's batch of claims, runner.ts lostRunnersOf): every
+   *  run asked for is in the map, one with no claims as []. */
+  forRuns(runIds: readonly string[]): Promise<Map<string, RunAttemptRow[]>>;
 }
 
 /** A command the server wrote for a run (stop, cancel, steer, approve, deny, raise): one row, read by the run's runner in id order

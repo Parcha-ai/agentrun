@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { lostInARow, lostTooOftenWords, MAX_LOST_RUNNERS, startRunner } from "../dist/runner/runner.js";
+import { LOST_READS, lostInARow, lostTooOftenWords, MAX_LOST_RUNNERS, startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { PG_URL } from "./store-target.mjs";
@@ -373,6 +373,66 @@ test("a turn the guard ends whose census outlasts its lease still ends failed: i
   const { server, loops } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, slow);
   const row = await failedRun(server);
   assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3);
+});
+
+/** `store` whose reads of runs' claims (runAttempts.forRuns) go through `read(target, runIds, calls)`: every other call as is. */
+const lostReadsBy = (read) => (store) => {
+  const bound = (target, key) => {
+    const value = Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  };
+  let calls = 0;
+  const runAttempts = new Proxy(store.runAttempts, {
+    get: (target, key) => (key === "forRuns" ? async (runIds) => read(target, runIds, ++calls) : bound(target, key)),
+  });
+  return new Proxy(store, { get: (target, key) => (key === "runAttempts" ? runAttempts : bound(target, key)) });
+};
+
+test("a turn whose lost runners a read could not say once is read again before anything starts: the run still ends failed", async (t) => {
+  const once = lostReadsBy(async (target, runIds, calls) => {
+    if (calls === 1) throw new Error("the database is busy");
+    return target.forRuns(runIds);
+  });
+  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, once);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3, "runner-d started no loop");
+  assert.ok(events.some((event) => event.type === "error" && event.step === "lost runners"), "the failed read was said");
+  // forRuns: each run asked for, its claims by epoch as forRun reads them; one with none, [].
+  const read = await server.runAttempts.forRuns([RUN, "run-none"]);
+  assert.deepEqual(read.get(RUN), await server.runAttempts.forRun(RUN));
+  assert.equal(read.get(RUN).length, 4);
+  assert.deepEqual(read.get("run-none"), []);
+  assert.deepEqual(await server.runAttempts.forRuns([]), new Map());
+});
+
+test("a turn whose lost runners can never be read is never started nor given back: its claim lapses, and the next takeover ends it", async (t) => {
+  assert.ok(LOST_READS > 1);
+  const never = lostReadsBy(async () => {
+    throw new Error("the database is down");
+  });
+  const { server, loops, events, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, never, 1);
+  await until(() => events.filter((event) => event.type === "error" && event.step === "lost runners" && event.runId === RUN).length > 0, "runner-d gave up reading");
+  assert.equal(events.filter((event) => event.type === "handed-back").length, 0, "nothing given back: a release would start the turn anew");
+  runnerOn(t, runners[4], loops, "runner-e", short);
+  const row = await failedRun(server);
+  const lost = Number(/lost its runner (\d+) times/.exec(row.summary)?.[1]);
+  assert.ok(lost >= 4, row.summary);
+  assert.equal(loops.claims.length, 3, "neither runner-d nor runner-e started a loop");
+});
+
+test("a batch whose lost runners take longer than a lease to read keeps its claims: renewed while they wait, the turn ends at its third lost runner", async (t) => {
+  // runner-d's read takes three leases (400 ms each).
+  const slow = lostReadsBy(async (target, runIds) => {
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    return target.forRuns(runIds);
+  });
+  const { server, loops, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, slow, 1);
+  // A runner that would take the run over the moment runner-d's claim ran out: it never gets the chance.
+  runnerOn(t, runners[4], loops, "runner-e", short);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3), "ended by runner-d, its claim never lost");
   assert.equal(loops.claims.length, 3);
 });
 

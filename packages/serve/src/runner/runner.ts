@@ -146,6 +146,10 @@ export const CENSUS_MS = 60_000;
 /** How many times in a row a run's turn may lose its runner before the next claim ends it failed (RunnerOptions
  *  maxLostRunners). Three: one lost runner is a crash, two a coincidence; a third on the same turn is the turn. */
 export const MAX_LOST_RUNNERS = 3;
+/** The reads of a batch's lost runners (lostRunnersOf) before its lost claims are left unread, and the wait before the
+ *  first retry (doubled after each). */
+export const LOST_READS = 3;
+const LOST_READ_BACKOFF_MS = 200;
 
 /** How many claims in a row, ending with `claim`'s own (run_attempts rows by epoch), took `claim`'s turn over from a
  *  runner that was lost: cause `crash` (its runner died) or `lease_lapse` (it could not renew). A cut it handed back
@@ -1131,6 +1135,34 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  /** How many runners in a row the turn of each lost claim in a batch lost (lostInARow), read for the whole batch in one
+   *  store call (runAttempts.forRuns) while the batch is renewed (claimMore's `waiting`): a read per claim, in turn, would
+   *  hold the batch's later claims past their lease. A failed read is tried again (LOST_READS in all); a claim still
+   *  unread after that is "unread", and is never started: its turn may be one that takes runners down. */
+  const lostRunnersOf = async (claims: readonly Claim[]): Promise<Map<string, number | "unread">> => {
+    const out = new Map<string, number | "unread">();
+    const attempts = store.runAttempts;
+    const lost = claims.filter((claim) => claim.lost && !liveHold(runs.get(claim.runId)));
+    if (maxLostRunners <= 0 || !attempts?.forRuns || lost.length === 0) return out;
+    for (let read = 1; ; read++) {
+      try {
+        const rows = await attempts.forRuns(lost.map((claim) => claim.runId));
+        for (const claim of lost) out.set(claim.runId, lostInARow(rows.get(claim.runId) ?? [], claim));
+        return out;
+      } catch (error) {
+        if (read >= LOST_READS || closed || killed) {
+          for (const claim of lost) {
+            emit({ type: "error", runId: claim.runId, step: "lost runners", message: message(error) });
+            out.set(claim.runId, "unread");
+          }
+          return out;
+        }
+        emit({ type: "error", step: "lost runners", message: message(error) });
+        await new Promise<void>((resolve) => setTimeout(resolve, LOST_READ_BACKOFF_MS * 2 ** (read - 1)));
+      }
+    }
+  };
+
   /** A claim of a turn that lost its runner `lost` times in a row (lostInARow): it only ends the run failed, with no loop,
    *  renewed with the held claims (renewAll) while its end waits for the run's census, its row keeping what its earlier
  *  claims booked as its cost (bookedOf). Its end is said (announceEnd), so
@@ -1493,6 +1525,10 @@ export function startRunner(options: RunnerOptions): Runner {
     polling = true;
     // Each claimed run's `runner.claim` step runs from here: the gate's read, then the claim's.
     const polledAt = stepNow();
+    // The batch's claims not yet taken up by the loop below, renewed with the held ones (renewAll) as claims that only end
+    // their run are: the batch's reads before any loop starts (its commands, deadlines and lost runners) never let a later
+    // claim's lease run out before it starts.
+    const waiting = new Map<Claim, EndOnly>();
     try {
       const free = loops - runs.size - replaced.size;
       if (free <= 0) return;
@@ -1515,6 +1551,11 @@ export function startRunner(options: RunnerOptions): Runner {
         throw error;
       }
       for (const claim of claims) stepped(claim.runId, "runner.claim", polledAt, { from: claim.from, epoch: claim.epoch });
+      for (const claim of claims) {
+        const only: EndOnly = { claim, landed: false, renewing: false };
+        waiting.set(claim, only);
+        endOnly.add(only);
+      }
       const claimedAt = stepNow();
       // Asked again, fresh, before any loop starts on what this poll claimed: a run claimed as the gate's answer changed is
       // given back untouched (released at its epoch, as a closing runner gives back a batch), for a runner that can serve it.
@@ -1543,7 +1584,14 @@ export function startRunner(options: RunnerOptions): Runner {
       // its deadline on the learning clock only ends, cancelled as a person's cancel ends an unstarted run, so nothing of it
       // spends past the bound its run's caller was promised (learning_work.deadline_at).
       const deadlines = await learningDeadlinesOf(claims);
+      const lostRunners = await lostRunnersOf(claims);
       for (const claim of claims) {
+        // Taken up here: from now on its hold, its ending or its release renews it, or nothing does.
+        const only = waiting.get(claim);
+        if (only) {
+          endOnly.delete(only);
+          waiting.delete(claim);
+        }
         if (!(deadlines instanceof Map)) {
           emit({ type: "error", runId: claim.runId, step: "learning deadline", message: deadlines.unread });
           await release(claim, {}).then(() => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }), () => {});
@@ -1584,13 +1632,12 @@ export function startRunner(options: RunnerOptions): Runner {
         // run) is not resumed again: what in it takes a runner down (a turn that fills the runner's memory) would take
         // this one down too, and every run held beside it. The run fails here, its loop never started, as a loop that
         // could not be made fails below, so no runner claims it again.
-        if (claim.lost && maxLostRunners > 0 && store.runAttempts?.forRun && !liveHold(runs.get(claim.runId))) {
-          let lost = 0;
-          try {
-            lost = lostInARow(await store.runAttempts.forRun(claim.runId), claim);
-          } catch (error) {
-            emit({ type: "error", runId: claim.runId, step: "lost runners", message: message(error) });
-          }
+        // A claim whose lost runners could not be read is not started either, nor given back: a release would leave the run
+        // running with no cut, and the next claim would start it as a new turn. It lapses, and the runner that takes the
+        // run over next reads again, this claim one more lost runner.
+        const lost = lostRunners.get(claim.runId);
+        if (lost === "unread" && !liveHold(runs.get(claim.runId))) continue;
+        if (typeof lost === "number" && !liveHold(runs.get(claim.runId))) {
           if (lost >= maxLostRunners && !closed && !killed) {
             emit({ type: "lost-too-often", runId: claim.runId, epoch: claim.epoch, lost });
             const key = `${claim.runId}:${claim.epoch}`;
@@ -1634,6 +1681,7 @@ export function startRunner(options: RunnerOptions): Runner {
     } catch (error) {
       emit({ type: "error", step: "poll", message: message(error) });
     } finally {
+      for (const only of waiting.values()) endOnly.delete(only);
       polling = false;
     }
   };
