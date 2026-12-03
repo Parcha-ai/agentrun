@@ -16,7 +16,7 @@ import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type Ada
 import { abortedOutcome, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
 import { bridgeTool, NativeJournal, recoveryNote, settleTurn, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
-import { type BinaryProbe, checkedOnce, checkedOnceAsync, hostHeaderProblems, type ModelProxyOptions, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
 import { CLAUDE_AGENT_PACKAGE, ClaudeAgentNotInstalled, ClaudeAgentPinMismatch, ClaudeAgentThinkingOff } from "./errors.js";
@@ -269,6 +269,28 @@ export function verifyClaudeAgentCli(path: string | undefined, pins = claudeAgen
 export async function verifyClaudeAgentCliAsync(path: string | undefined, pins = claudeAgentCliPins()): Promise<{ path: string } | ClaudeAgentPinMismatch | ClaudeAgentNotInstalled> {
   if (!path) return verifyClaudeAgentCli(path, pins);
   return checkedOnceAsync(path, JSON.stringify(pins), () => checkCli(path, pins), (result) => !(result instanceof Error));
+}
+
+/** A host's check of the CLI at `path` (verifyClaudeAgentCliAsync: its sha256, then `claude --version`) for a process of
+ *  its own to keep (keepClaudeAgentCliVouch): the CLI's identity (the kernel's binaryIdentity: path, device, inode, size,
+ *  change times, pins) when the check passed against a sha256 pin and the CLI is the same file after it as before. A host
+ *  that lives long checks each CLI once while it stays that file (the kernel keeps the pass), and again once it is
+ *  replaced or touched. Undefined where the check failed, the CLI changed during it, or no sha256 is pinned for this
+ *  platform: there `--version` is the only check, and each process runs it itself. */
+export async function claudeAgentCliVouch(path: string, pins = claudeAgentCliPins()): Promise<string | undefined> {
+  if (!pins.sha256) return undefined;
+  const text = JSON.stringify(pins);
+  const before = binaryIdentity(path, text);
+  if (before === undefined) return undefined;
+  const result = await verifyClaudeAgentCliAsync(path, pins);
+  return !(result instanceof Error) && binaryIdentity(path, text) === before ? before : undefined;
+}
+
+/** A host's claudeAgentCliVouch of the CLI at `path`, kept in this process: verifyClaudeAgentCli answers its pass at
+ *  once, with no read and no `--version`, while the CLI is the file the host checked. False, and nothing kept, when it is
+ *  not that file now or no sha256 is pinned: the check then runs here as before. */
+export function keepClaudeAgentCliVouch(path: string, vouch: string, pins = claudeAgentCliPins()): boolean {
+  return pins.sha256 !== undefined && keepPassed(path, JSON.stringify(pins), vouch, { path });
 }
 
 /** The CLI at `path` against `pins`' sha256 and version, as the steps it reads (the kernel's BinaryCheck). */

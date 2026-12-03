@@ -907,9 +907,68 @@ const ACCEPTS = {
   "POST /templates/pkg-1/apply": [200, { plan: { action: "create", missing_secrets: [], unmatched_mcp: [], triggers: [], twins: [] }, agent_id: "agt_1", revision_id: "rev_1", revision_version: 1, agent_change: "made", triggers: [] }],
 };
 
-/** What a deploy sends to such a target: the upload, its plan, the capabilities read (with no key) that asks whether
- *  it names its caller's workspace (this fake does not), the apply, and the agent's read for its console page. */
+/** What a deploy sends to such a target: the upload; its plan and, beside it, the capabilities read (with no key) that
+ *  asks whether it names its caller's workspace (this fake does not); the apply; and the agent's read for its console
+ *  page. The plan and the capabilities read go out together, so either may arrive first. */
 const DEPLOYED = ["POST /templates/import", "POST /templates/pkg-1/apply", "GET /capabilities", "POST /templates/pkg-1/apply", "GET /agents/agt_1"];
+const deployed = (seen) => [seen[0], ...seen.slice(1, 3).filter((one) => one.startsWith("POST")), ...seen.slice(1, 3).filter((one) => !one.startsWith("POST")), ...seen.slice(3)];
+/** What a deploy wrote or planned, without the workspace reads (capabilities, caller) that go out beside its plan. */
+const unread = (seen) => seen.filter((one) => !/^GET (\/v2)?\/(capabilities|caller)$/.test(one));
+
+// The reads a deploy can do without go out beside the requests it waits on: the workspace read (capabilities, then the
+// caller) beside the plan, and, for a folder's deploy onto an agent it knows, the console page's read beside the apply.
+// This target holds its plan's answer until the caller is read and its apply's until the console page is: a deploy that
+// sent them one after another would release each hold only at its timeout.
+test("a deploy reads its workspace beside the plan, and the console page of an agent it knows beside the apply, not after them", { timeout: 120_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const HOLD_MS = 4_000;
+  const seen = [];
+  const released = {};
+  const waiting = new Map();
+  const came = new Set();
+  // A read that comes before the request it is beside releases that request's hold at once.
+  const arrived = (key) => (came.add(key), waiting.get(key)?.("read"));
+  const held = (name, key) => new Promise((done) => {
+    if (came.has(key)) return done("read");
+    waiting.set(key, done);
+    setTimeout(() => done("timeout"), HOLD_MS);
+  }).then((how) => (released[name] = how));
+  const plan = { action: "update", missing_secrets: [], unmatched_mcp: [], triggers: [], twins: [] };
+  const answer = async (key, body) => {
+    if (key === "POST /templates/import") return [201, { template: { id: "pkg-1", name: "pr-alert", sha: "f".repeat(64), mcp: [] } }];
+    if (key === "GET /capabilities") return [200, { features: { caller: true } }];
+    if (key === "GET /caller") return [200, { kind: "workspace_key", key: { id: "k-ci", name: "ci" }, workspace: { id: "w-1", name: "Team" } }];
+    if (key === "GET /agents/agt_1") return [200, { agent_id: "agt_1", revision: "rev_1", console_url: "https://console.example/agents/agt_1" }];
+    if (key === "POST /templates/pkg-1/apply" && body.dry_run) return (await held("plan", "GET /caller"), [200, { plan }]);
+    if (key === "POST /templates/pkg-1/apply") return (await held("apply", "console"), [200, { plan, agent_id: "agt_1", revision_id: "rev_2", revision_version: 2, agent_change: "updated", triggers: [] }]);
+    return [404, { error: { code: "not_found", message: "Not found." } }];
+  };
+  const fake = createServer((req, res) => {
+    if (!ours(req)) return void res.writeHead(404).end();
+    const key = `${req.method} ${req.url.replace(/^\/v2/, "")}`;
+    seen.push(key);
+    // The agent's first read is --agent's check; any after it is the console page's.
+    if (key === "GET /agents/agt_1" && seen.filter((one) => one === key).length > 1) arrived("console");
+    if (key === "GET /caller") arrived(key);
+    let text = "";
+    req.on("data", (chunk) => (text += chunk));
+    req.on("end", async () => {
+      const [status, body] = await answer(key, text ? JSON.parse(text) : {});
+      res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    });
+  });
+  await new Promise((resolve) => fake.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => (fake.closeAllConnections(), fake.close(resolve))));
+  const pkg = folder(dir, {});
+  const done = await cli(env, ["deploy", pkg, "--to", `http://127.0.0.1:${fake.address().port}/v2`, "--agent", "agt_1", "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
+  assert.equal(done.code, 0, done.err);
+  assert.deepEqual(released, { plan: "read", apply: "read" }, `each hold released by the read beside it, not its timeout: ${seen.join(", ")}`);
+  const deployed = done.json();
+  assert.deepEqual([deployed.workspace?.name, deployed.console_url], ["Team", "https://console.example/agents/agt_1"]);
+  assert.match(done.err, /in the workspace "Team"/);
+  assert.equal(seen[0], "GET /agents/agt_1", "--agent's agent is read first");
+  assert.equal(seen[1], "POST /templates/import", "nothing is read beside the upload: a deploy refused there sends nothing more");
+});
 
 test("a deploy is checked by the target's import alone: a package the server beside this CLI would refuse goes to a target that takes it", { timeout: 120_000 }, async (t) => {
   const { dir, env } = scratch();
@@ -918,7 +977,7 @@ test("a deploy is checked by the target's import alone: a package the server bes
   const pkg = folder(dir, { extra: ["category: productivity"] });
   const result = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
   assert.equal(result.code, 0, `a package the target accepts is deployed, whatever this CLI's server would say of it: ${result.err}`);
-  assert.deepEqual(fake.seen, DEPLOYED);
+  assert.deepEqual(deployed(fake.seen), DEPLOYED);
   assert.equal(JSON.parse(readFileSync(join(pkg, ".agentrun", "deploy.json"), "utf8")).agent_id, "agt_1");
 });
 
@@ -978,9 +1037,10 @@ test("a deploy whose plan the target refuses deletes the upload it made there: t
   const refused = await cli(env, ["deploy", bare, "--to", proxy.base, "--yes"], { AGENTRUN_API_KEY: target.token });
   assert.equal(refused.code, 2, refused.err);
   assert.match(refused.err, /name a box: this server has no Docker box for a new agent/, refused.err);
-  assert.deepEqual(proxy.seen.slice(0, 2), ["POST /v2/templates/import", "POST /v2/templates/upload%3Abare/apply"]);
-  assert.match(proxy.seen[2] ?? "", /^DELETE \/v2\/templates\/upload%3Abare\?sha=[0-9a-f]{64}$/, "the delete names the upload's sha");
-  assert.equal(proxy.seen.length, 3, proxy.seen.join("\n"));
+  const sent = unread(proxy.seen);
+  assert.deepEqual(sent.slice(0, 2), ["POST /v2/templates/import", "POST /v2/templates/upload%3Abare/apply"]);
+  assert.match(sent[2] ?? "", /^DELETE \/v2\/templates\/upload%3Abare\?sha=[0-9a-f]{64}$/, "the delete names the upload's sha");
+  assert.equal(sent.length, 3, proxy.seen.join("\n"));
   assert.deepEqual(await ids(), [], "no upload left behind");
   assert.deepEqual((await target.api("GET", "/agents")).body.agents, [], "nothing made");
 });
@@ -1003,7 +1063,7 @@ test("a refused plan deletes only an upload this deploy made: never one that rep
     const result = await cli(env, ["deploy", folder(dir, { name }), "--to", fake.base, "--yes"], key);
     assert.equal(result.code, 2, `${name}: ${result.err}`);
     assert.match(result.err, name === "stale" ? /another upload/ : /refused by the fake target/, `${name}: the refusal said: ${result.err}`);
-    return { ...result, seen: fake.seen };
+    return { ...result, seen: unread(fake.seen) };
   };
   const PLANNED = ["POST /templates/import", "POST /templates/pkg-1/apply"];
   assert.deepEqual((await deploy("made", refusingPlan())).seen, [...PLANNED, DROP], "an upload this deploy made, deleted at its sha");
@@ -1071,7 +1131,7 @@ test("a deploy refuses a package over the limits every target's check holds it t
   // Two eval fixtures of 1 MB each: no agent is given them, so they count toward neither limit, and the deploy goes on.
   const evals = await deploy("evals", { "evals/one/fixtures/a.json": "x".repeat(1 << 20), "evals/one/fixtures/b.json": "x".repeat(1 << 20) });
   assert.equal(evals.code, 0, evals.err);
-  assert.deepEqual(fake.seen, DEPLOYED);
+  assert.deepEqual(deployed(fake.seen), DEPLOYED);
 });
 
 test("a deploy the target's check refuses says what the check says: a package with no version is told it has none, apart from a bad version's words, and front matter that does not read names its line", { timeout: 120_000 }, async (t) => {

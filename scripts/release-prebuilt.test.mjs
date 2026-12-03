@@ -2,10 +2,12 @@
 // tag's one parent, once its release-archives job passed, named for the tag's tree; anything else builds them in the verify job.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { packPackage } from './pack-packages.mjs';
 import { artifactName, findPrebuilt, JOB, matchArchives, waitMinutes } from './release-prebuilt.mjs';
 
 const PARENT = 'a'.repeat(40);
@@ -147,4 +149,23 @@ test('no receipt, one that did not pass or lists nothing, or a package this chec
     assert.deepEqual(await matchArchives({ root, pack: pack() }), { matched: false, reason });
     assert.deepEqual(packed, []);
   }
+});
+
+/** A pack stage that lays other bytes than the package's own folder holds (fixtures/pack-stage.mjs). */
+const STAGER = fileURLToPath(new URL('./fixtures/pack-stage.mjs', import.meta.url));
+
+test('a package with a pack stage is matched by the staged archive the queue verified, not by a pack of its own folder', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'release-prebuilt-staged-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'packages', 'staged');
+  mkdirSync(join(cwd, 'dist'), { recursive: true });
+  mkdirSync(join(cwd, 'scripts'));
+  writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: '@x/staged', version: '1.0.0', files: ['dist'] }));
+  writeFileSync(join(cwd, 'dist', 'index.js'), 'export const fixture = true;\n');
+  copyFileSync(STAGER, join(cwd, 'scripts', 'pack-stage.mjs'));
+  mkdirSync(join(root, '.release', 'packages'), { recursive: true });
+  const packed = await packPackage(root, 'staged', join(root, '.release', 'packages'));
+  const sha256 = createHash('sha256').update(readFileSync(join(root, '.release', 'packages', packed.filename))).digest('hex');
+  writeFileSync(join(root, '.release', 'verification.json'), JSON.stringify({ status: 'passed', packages: [{ name: '@x/staged', filename: packed.filename, sha256 }] }));
+  assert.deepEqual(await matchArchives({ root }), { matched: true });
 });
