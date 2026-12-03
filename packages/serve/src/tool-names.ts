@@ -91,12 +91,21 @@ export const MONID_WEB_ENDPOINTS: Readonly<Record<string, string>> = Object.free
   "exa/contents": "reads web pages",
   "keenable/v1/search": "searches the web",
 });
+/** The built-in web tool each MONID_WEB_ENDPOINTS endpoint does the work of: a run with that tool on is not offered the
+ *  endpoint (runner/monid-run.ts besideBuiltInWeb). The same endpoints, one list. */
+export const MONID_WEB_TOOLS: Readonly<Record<string, "web_search" | "web_fetch">> = Object.freeze({
+  "exa/search": "web_search",
+  "exa/answer": "web_search",
+  "exa/contents": "web_fetch",
+  "keenable/v1/search": "web_search",
+});
 /** The built-in web tools a MONID_WEB_ENDPOINTS endpoint duplicates. */
 const BUILT_IN_WEB = ["web_search", "web_fetch"];
 /** The reason of a save's warning for such an endpoint (builtInWebWords). */
 export const BUILT_IN_WEB_REASON = "built_in_web";
 /** The warning for the monid grant `grant` among the agent's `tools`: an endpoint on MONID_WEB_ENDPOINTS, or a provider's
- *  wildcard holding any, granted beside web_search or web_fetch. A warning, never a refusal: the grant saves and runs.
+ *  wildcard holding any, granted beside web_search or web_fetch. A warning, never a refusal: the grant saves, and a run
+ *  with the built-in tool on is not offered the endpoint (MONID_WEB_TOOLS).
  *  Undefined for any other grant, or when neither built-in web tool is granted. */
 export function builtInWebWords(grant: string, tools: readonly string[]): string | undefined {
   if (!tools.some((tool) => BUILT_IN_WEB.includes(tool))) return undefined;

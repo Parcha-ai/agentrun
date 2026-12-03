@@ -84,3 +84,12 @@ for (const [name, given] of [["pi", PI], ["Codex", CODEX], ["Claude Agents", CLA
     assert.doesNotMatch(systemText(spec), /# Web\n/);
   });
 }
+
+test("Codex with its own search (web_search native on its plane): no monid search or page read, and the web section names web_fetch alone", { timeout: 120_000 }, async (t) => {
+  const { spec } = await specFor(t, { ...CODEX, body: { ...CODEX.body, tools: ["read", "web_search", "web_fetch", "monid:exa/*", "monid:apollo/people"] }, launch: { ...CODEX.launch, plane: { web_search: "native" } }, monidPin: PIN });
+  t.after(() => spec.release?.());
+  assert.deepEqual((spec.mcp?.tools.map((tool) => tool.name) ?? []).toSorted(), ["monid__apollo__people", "monid__exa__find_similar"], "its own search does web_search's work: Exa's search is still not offered");
+  const system = systemText(spec);
+  assert.match(system, /web_fetch is this platform's own web page reader/);
+  assert.doesNotMatch(system, /web_search/, "the harness searches with its own tool, which is not called web_search here");
+});

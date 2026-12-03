@@ -1,5 +1,6 @@
 // A run's system prompt, in the one order every harness's spec lays it (adapter-run-spec.ts, cli-run-spec.ts): the
-// environment line, the checkout's note, the revision's instructions with its skills, the output schema it answers in
+// environment line, the checkout's note, the revision's instructions with its skills, the run's web tools where it has
+// any (webSection: on every harness, the one place a run is told the built-in web_search and web_fetch are the ones to use), the output schema it answers in
 // (answer-json.ts outputContract), what it learned (learning.ts learnedBlock), then the effort guidance. # Learned comes
 // after the contract, so its owner's corrections are the last of the run's own words and are read as covering the whole
 // answer, not as overruled by the contract's "end with the json block".
@@ -12,11 +13,26 @@ export interface SystemParts {
   environment: string;
   note?: string | undefined;
   instructions: string;
+  /** The built-in web tools on for the run (monid-run.ts builtInWebOn), as the harness hands them; none, no # Web. */
+  web?: readonly string[] | undefined;
   outputSchema?: unknown;
   learned?: { section: string | undefined } | undefined;
   guidance?: string | undefined;
 }
 
+/** The # Web section for a run with the built-in `web` tools on: they are the platform's own, and the ones to use for every
+ *  search and page read, so a third party's search or page read granted beside them (an MCP server's, say) is not picked
+ *  in their place. Names only the tools on; undefined when neither is. */
+export function webSection(web: readonly string[]): string | undefined {
+  const search = web.includes("web_search");
+  const fetch = web.includes("web_fetch");
+  if (!search && !fetch) return undefined;
+  const what = search && fetch ? "web_search and web_fetch are this platform's own web tools" : search ? "web_search is this platform's own web search" : "web_fetch is this platform's own web page reader";
+  const use = [search && "web_search for every web search", fetch && "web_fetch for every web page you read"].filter(Boolean).join(" and ");
+  const other = search && fetch ? "searches the web or reads a page" : search ? "searches the web" : "reads a web page";
+  return `# Web\n${what}, built for agents. Use ${use}, not another tool that ${other}.`;
+}
+
 /** The run's system prompt, one entry per section, in order (see the file's head). */
 export const systemPrompt = (parts: SystemParts): string[] =>
-  [parts.environment, parts.note, parts.instructions, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
+  [parts.environment, parts.note, parts.instructions, parts.web && webSection(parts.web), outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
