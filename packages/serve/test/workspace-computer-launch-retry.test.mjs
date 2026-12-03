@@ -30,7 +30,7 @@ const TIMEOUT = { code: "timeout", message: "Groundbox's create did not answer w
 const BAD_GATEWAY = { code: "vendor", vendor: "groundbox", message: "POST /sandboxes answered 502 internal: upstream error" };
 
 /** A provider whose creates answer `creates` in turn (then ok), and whose connects answer `connects` in turn (then ok). */
-function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false, holdSecond = false } = {}) {
+function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false, holdSecond = false, slowRelease = 0 } = {}) {
   const computer = fakeComputer(root);
   const record = { requests: [], connects: 0, released: [], cutAt: [] };
   let made = 0;
@@ -69,6 +69,7 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
     },
     async release(ref, how) {
       record.released.push([ref.id, how]);
+      if (slowRelease > 0) await new Promise((resolve) => setTimeout(resolve, slowRelease));
       return releaseOk ? { ok: true, value: undefined } : { ok: false, error: { code: "timeout", message: "the delete did not answer" } };
     },
   };
@@ -217,4 +218,12 @@ test("a later try's create is cut where the launch's budget ends, and the run fa
   assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"]);
   assert.equal(record.cutAt.length, 1, "the second create was cut by its signal");
   void cuts;
+});
+
+test("no try begins past the bound when the cleanup before it took the time left", async () => {
+  const leftover = [{ ref: { id: "late", name: "late" }, labels: {}, state: "running" }];
+  const { made, record } = await claim({ creates: [BAD_GATEWAY], listed: leftover, slowRelease: 300 }, { retry: { pausesMs: [1, 1], withinMs: 200, totalMs: 60_000 } });
+  await assert.rejects(made, /couldn't be reached/);
+  assert.deepEqual(record.released, [["late", "delete"]], "the leftover still deleted");
+  assert.deepEqual(record.requests, ["run-1#3"], "no create after the bound");
 });

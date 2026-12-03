@@ -779,13 +779,15 @@ async function providerLaunch(
     // and neither bound has passed; else what the launch throws.
     const again = async (error: ComputerError, left: () => Promise<"nothing" | "kept">): Promise<boolean> => {
       const pauseMs = retry.pausesMs[times];
-      if (pauseMs === undefined || !launchUnreached(error) || aborted() || Date.now() - began + pauseMs >= retry.withinMs || budgetLeft() - pauseMs <= 0) return false;
-      if ((await left()) !== "nothing") return false;
+      // Both bounds read before the cleanup and again after it and the pause, so no try begins past them.
+      const inBounds = (wait: number): boolean => Date.now() - began + wait < retry.withinMs && budgetLeft() - wait > 0;
+      if (pauseMs === undefined || !launchUnreached(error) || aborted() || !inBounds(pauseMs)) return false;
+      if ((await left()) !== "nothing" || !inBounds(pauseMs)) return false;
       // The last try's failure is said where the launch's caller says it (one line, provider-error-words.ts); each one
       // tried again is said here, on a line of its own.
       log(`run ${claim.runId}: ${entry}'s computer start, try ${times + 1} of ${retry.pausesMs.length + 1}, was not reached (${error.code}); trying again in ${Math.round(pauseMs / 100) / 10} s: ${redactSecrets(error.message, secrets, Number.POSITIVE_INFINITY)}`);
       await launchPause(pauseMs, signal);
-      return !aborted();
+      return !aborted() && inBounds(0);
     };
     // Its first stretch held under the run's cap at what the create asks for, before anything is made: refused, nothing is.
     at = stepNow();
