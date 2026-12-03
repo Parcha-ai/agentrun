@@ -132,7 +132,7 @@ test('release.yml publishes parcha-agentrun beside the npm packages under the sa
   const { parse } = await import('yaml');
   const workflow = parse(await readFile(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8'));
   const job = workflow.jobs.pypi;
-  assert.equal(job.needs, 'verify', 'after the verify job alone, as the publish job, so it asks for the npm-release approval with the publish job');
+  assert.deepEqual([job.needs].flat().sort(), ['gate', 'verify'], 'after the gate and the verify job, as the publish job, so it asks for the npm-release approval with the publish job');
   assert.equal(job.if, workflow.jobs.publish.if, 'where npm publishing runs, and nowhere else');
   assert.equal(job.environment, 'npm-release', 'the approved release environment, the one the PyPI trusted publisher names');
   assert.deepEqual(job.permissions, { contents: 'read', 'id-token': 'write' });
