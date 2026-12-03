@@ -42,7 +42,7 @@ import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } 
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
 import { refuseLearnWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { RevisionMoved, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { RevisionMoved, PaneLive, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CommandRaced, ExternalBodyConflict, FiringMoved, type LaunchSealed, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
@@ -572,9 +572,10 @@ export interface StartDeps {
   /** The agent's runs whose learning round is open now (learning-rounds.ts openRoundsOf), read just before its seed (learningStartFor `rounds`): a run started while one is
    *  open names them in its learning start (`after`), and its claim reads its seed again once they end. Absent: none. */
   openRounds?(agentId: string): Promise<readonly string[]>;
-  /** What the agent's GitHub triggers bind it to (run-repo.ts bindingOf), read when a person's start names or defaults a
-   *  repository. Absent: the agent is bound to none. */
-  boundRepos?(agentId: string): Promise<RepoBinding>;
+  /** What the agent's GitHub triggers and its own repository (`own`, its current definition's `repo`) bind it to
+   *  (run-repo.ts bindingOf), read when a person's start names or defaults a repository. Absent: the agent is bound to
+   *  none. */
+  boundRepos?(agentId: string, own?: string): Promise<RepoBinding>;
   /** The host's secrets as they are shown now (learning-run.ts shown), for cutting the corrections a run is given. */
   shown?(): Shown;
 }
@@ -741,7 +742,11 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
  *  (store.runs.create), which a runner reads at its claim. No process, no door, no setup file: where the run runs is the
  *  runner's. Under `origin`, a key that already started a run gets that run (the store's one-run-per-key), so a retry never
  *  starts a second. */
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey }: StartOptions = {}): Promise<RunRow> {
+/** A start's run: `existing` when it is the agent's live pane a pane start found (Runs.create `pane`, PaneLive), never
+ *  a run this start made. */
+export type StartedRun = RunRow & { existing?: true };
+
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -779,13 +784,18 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   try {
     const labels = labelsOf(body.labels);
-    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
+    return await withHeldFiles(store, deps, runId, entry.agent.id, revision, launch, (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: true as const } : {}) }, { body: launchBody(launch), ...(sealed ? { sealed: sealed(runId, launch, target) } : {}) }));
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
     // origin retry lands here too. Its name is taken back only when no run of this id was made (an answer lost after its
     // commit keeps its name).
     if (named && (await store.runs.get(runId).then((row) => row === undefined, () => false))) await named.undo().catch(() => undefined);
     if (error instanceof RevisionMoved) throw new ApiError("precondition_failed", "The agent changed while this run was prepared. Start again using its current setup.");
+    // EXPERIMENTAL: the agent has a pane that has not ended. A pane start answers it, as it is now: an agent has one.
+    if (error instanceof PaneLive) {
+      const live = await store.runs.get(error.runId);
+      if (live) return { ...live, existing: true };
+    }
     // Another writer of the store got here first: under the same origin key and body its run is the one asked for, under
     // another body or with this run's id, the start is refused (refusedStart).
     if (error instanceof StoreConstraint) {
@@ -1092,7 +1102,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // agent's one repository when the first message names none. A trigger's run takes its repository from its event.
   const namedRepo = typeof body.repo === "string" ? body.repo : undefined;
   if (trigger && namedRepo !== undefined) throw invalid([{ field: "repo", reason: "not_allowed", message: "A run a trigger starts takes its repository from the event that fired it.", fix: "Remove repo." }]);
-  const picked = trigger ? {} : repoOf(await (deps.boundRepos?.(entry.agent.id) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
+  const ownRepo = (entry.revision?.body as { repo?: unknown } | undefined)?.repo;
+  const picked = trigger ? {} : repoOf(await (deps.boundRepos?.(entry.agent.id, typeof ownRepo === "string" ? ownRepo : undefined) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
   if (picked.refused) throw invalid([{ field: "repo", reason: "not_allowed", message: picked.refused }]);
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();

@@ -9,12 +9,14 @@
 // files (onCleanupFailed), or a sweep that fails, goes to the run's log in words and never fails the run: the spill
 // folder is beside the run's folder, each exec's files are its own, and the next sweep takes what is left.
 // Mode 1: the run's local folder (runFolder). Its end does nothing here; the tools' end clears what they keep in it.
+// A pane's claim (runner/pane-loop.ts, EXPERIMENTAL) opens its agent's workspace instead (`folder: "agent"`:
+// agentWorkspaceKey, agentWorkspaceFolder): the same steps on that folder, its spill folder beside it.
 import { mkdir } from "node:fs/promises";
 import { type ArchilClaim, HELD_ARCHIL } from "./archil-claim.js";
 import { archilWorkspace } from "./archil.js";
 import type { AttachableComputer, MountCheck } from "./attach.js";
 import { localWorkspace } from "./local.js";
-import { runFolder, runKey } from "./paths.js";
+import { agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
 const noMountCredential = async (): Promise<never> => {
@@ -43,6 +45,9 @@ export type RunWorkspaceOptions = {
   readonly runId: string;
   /** The run's log: what the run's Workspace has to say that is not a failure of the run. */
   readonly log: (message: string) => void;
+  /** Which folder the Workspace is over: the run's own (`run`, the default), or its agent's workspace (`agent`), which
+   *  a pane mounts. */
+  readonly folder?: "run" | "agent";
 } & (
   | { readonly mode: 1; /** The data directory. */ readonly data: string }
   | {
@@ -98,7 +103,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     // The run's folder, made here at the claim (the server's start made it before the per-run process ran): a fresh run has
     // none yet, and its Workspace, its tools and its first turn all open over it. Recursive and private, left as it is when
     // it is already there (a resumed claim).
-    const folder = runFolder(options.data, agentId, runId);
+    const folder = options.folder === "agent" ? agentWorkspaceFolder(options.data, agentId) : runFolder(options.data, agentId, runId);
     await mkdir(folder, { recursive: true, mode: 0o700 });
     return { workspace: localWorkspace(folder), end: async () => {} };
   }
@@ -106,11 +111,12 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   if (claim === undefined) throw new TypeError("a Mode 2 run's Workspace is opened with its claim's Archil claim (archilClaim)");
   // A run's own process: the folder its runner opened on the disk (archil-claim.ts archilWhereHeld).
   const heldThere = HELD_ARCHIL.get(claim);
+  if (heldThere && options.folder === "agent") throw new TypeError("an agent's workspace is opened by its runner, never in a run's own process");
   if (heldThere) return { workspace: heldThere, end: async () => {} };
   const say = (message: string): void => {
     try { log(message); } catch { /* the caller's log */ }
   };
-  const workspace = archilWorkspace(claim.disk, runKey(agentId, runId), {
+  const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
     ...(claim.image === undefined ? {} : { image: claim.image }),
     onCleanupFailed: say,
     // Archil's own words, when a call on the run's folder fails, to the runner's log under the run; the run reads serve's.

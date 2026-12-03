@@ -9,7 +9,8 @@
 // journal as they grow (MIRROR_MS) and written back into a fresh home at the next claim, so a runner's restart, a park
 // and a TUI's `resume` find every thread as it was. Each model request is booked on the run (runner.request and
 // runner.turn, as the native loop books them) and refused past its cap. Commands run in a sandbox made when the session
-// first needs one, the run's folder mounted, and let go when idle (codex-attach.ts sharedBox): no sandbox is held.
+// first needs one, the agent's workspace mounted (workspace/paths.ts agentWorkspaceKey: one folder for every pane of the
+// agent, never a run's own), and let go when idle (codex-attach.ts sharedBox): no sandbox is held.
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
@@ -153,7 +154,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
             const model = await paneModel(launch.model, body.model, modelEnv, async (named) => (await host.routeOf(named, modelEnv, "default", PI_WIRES, undefined, redact)).price);
             await planBeforeRun(modelEnv, model.plan ? { provider: PLAN_PROVIDER } : undefined);
 
-            // The run's folder: on its Archil disk where the server keeps one (Mode 2), else on this machine.
+            // The agent's disk: its Archil disk where the server keeps one (Mode 2), else this machine.
             const archilSettings = await loadArchilSettings(host.store, host.env);
             const mode: 1 | 2 = archilSettings === undefined ? 1 : 2;
             const noExec = noExecRegionOf(archilSettings);
@@ -161,13 +162,15 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
               ? undefined
               : await archilWhereHeld({ settings: archilSettings, keys: host.store.sealedKeys, sealKey: host.sealKey, signal: held.signal, env: host.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(host.mountControl ? { control: host.mountControl } : {}), run: { agentId: run.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: host.store }, ...(host.makeArchilDisk ? { makeDisk: host.makeArchilDisk } : {}) });
             holds.hold({ archil, keys: archil });
+            // The agent's workspace, not the run's folder: every pane of the agent mounts the one folder, so its work (its
+            // repository's checkout) outlives each run. One live pane per agent (the start's rule, Runs.create `pane`).
             const ws = archil === undefined
-              ? await openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
-              : await openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
+              ? await openRunWorkspace({ mode: 1, folder: "agent", agentId: run.agentId, runId: claim.runId, data: host.data, log: (line: string) => host.log?.(line) })
+              : await openRunWorkspace({ mode: 2, folder: "agent", agentId: run.agentId, runId: claim.runId, archil, log: (line: string) => host.log?.(line) });
             holds.hold({ ws });
 
             // A sandbox each time the session needs one: the claim's computer, made anew (its own create request), the
-            // run's folder mounted. Its mount credential is the claim's, revoked at the claim's end, not at each release.
+            // agent's workspace mounted. Its mount credential is the claim's, revoked at the claim's end, not at each release.
             // Started now (startNow): a sandbox left for later is made at the run's first tool call of it, and a pane's
             // commands come from its Codex session, never from a tool call of the run's.
             let made = 0;
