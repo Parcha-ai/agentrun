@@ -558,6 +558,8 @@ async function handle(m) {
       // FAKE_CODEX_START_MS: app-server takes that long to start (the drive places nothing before it has).
       return void setTimeout(() => reply({ userAgent: 'fake-app-server/0', codexHome: home }), Number(process.env.FAKE_CODEX_START_MS ?? 0));
     case 'initialized':
+      // FAKE_CODEX_SAY_AT_START: a line app-server writes once initialized, before any thread (as Codex's start notes).
+      if (process.env.FAKE_CODEX_SAY_AT_START) process.stdout.write(`${process.env.FAKE_CODEX_SAY_AT_START}\n`);
       return;
     case 'thread/start': {
       const id = randomUUID();

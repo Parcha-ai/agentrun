@@ -24,8 +24,8 @@ after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
 
 /** A Codex adapter on the stand-in, its frames in `frames`, its model a provider that answers every request with
- *  `credential`. */
-function adapter(credential = () => 'provider-secret') {
+ *  `credential`. `env`: more of the stand-in's switches; `log`: the adapter's log. */
+function adapter(credential = () => 'provider-secret', { env = {}, log } = {}) {
   const dir = mkdtempSync(join(ROOT, `t${n++}-`));
   const frames = join(dir, 'frames.jsonl');
   const sessions = join(dir, 'sessions');
@@ -38,8 +38,9 @@ function adapter(credential = () => 'provider-secret') {
     provider: { origin: 'https://provider.invalid', credential },
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir: sessions,
-    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_FRAMES: frames } },
+    standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_FRAMES: frames, ...env } },
     fetch,
+    ...(log ? { log } : {}),
   });
   /** Every line the stand-ins received so far, in order. */
   const received = () => (existsSync(frames) ? readFileSync(frames, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
@@ -104,6 +105,23 @@ test("the provider's credential is read in the send's async context, not the ope
   assert.equal((await session.turnEnd()).status, 'completed');
   assert.ok(read.length > 0, 'the credential was read');
   assert.deepEqual([...new Set(read)], ['send'], 'each read in the context of the send');
+});
+
+test('what the app-server says between its start at open and the first message reaches the drive that takes it', async (t) => {
+  const NOTE = 'start-note-not-json-5c1e';
+  const logged = [];
+  const { codex, received } = adapter(undefined, { env: { FAKE_CODEX_SAY_AT_START: NOTE }, log: (message, fields) => logged.push({ message, fields }) });
+  const store = memorySessionStore();
+  const session = await codex.open(spec(), await io(store, 'step:early'));
+  t.after(() => session.close());
+  await until(() => initialized(received()), 'the app-server is initialized at open');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(logged.filter((l) => JSON.stringify(l).includes(NOTE)).length, 0, 'no drive has it before the send');
+  await session.send('the message');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  const said = logged.filter((l) => JSON.stringify(l).includes(NOTE));
+  assert.equal(said.length, 1, JSON.stringify(said));
+  assert.equal(said[0].message, 'codex: stdout noise');
 });
 
 for (const how of ['closed', 'stopped by its host']) {
