@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { getJson } from './release-ci-gate.mjs';
 import { isMain } from './is-main.mjs';
-import { npmSpawnSync } from './npm-command.mjs';
+import { packDirectory } from './pack-packages.mjs';
 
 /** The minutes `--wait-minutes <n>` names (a number from 0 to 60), or 12 without it. */
 export function waitMinutes(argv) {
@@ -77,14 +77,12 @@ export async function findPrebuilt({ tree, parents, api, wait = sleep, now = Dat
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
-/** The archive `npm pack` makes of the package at `directory`, as the verification packs it (scripts/verify-packages.mjs). */
-function npmPack(directory) {
+/** The archive of the package at `directory`, packed as the verification packs it (pack-packages.mjs packDirectory: a package
+ *  with a pack stage from the folder its stage lays). */
+async function npmPack(directory) {
   const temporary = mkdtempSync(join(tmpdir(), 'agentrun-prebuilt-'));
   try {
-    const packing = npmSpawnSync(['pack', '--ignore-scripts', '--json', '--pack-destination', temporary], { cwd: directory, encoding: 'utf8' });
-    if (packing.error) throw packing.error;
-    if (packing.status !== 0) throw new Error(`npm pack in ${directory} exited with ${packing.status}: ${packing.stderr.trim()}`);
-    const [packed] = JSON.parse(packing.stdout);
+    const packed = await packDirectory(directory, temporary);
     return readFileSync(join(temporary, packed.filename));
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 }

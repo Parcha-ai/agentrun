@@ -408,4 +408,16 @@ test("every file the image adds beside the archives finds each file it imports b
       assert.ok(await inImage(file), `${script} imports ${file}, which the image does not hold`);
     }
   }
+  // Serve's archive holds its dist bundled (scripts/pack-stage.mjs): of its JavaScript only the entries keep their paths, so
+  // each serve dist file a helper imports by path is one of them.
+  const { ENTRIES } = await import(pathToFileURL(join(ROOT, "packages/serve/scripts/pack-stage.mjs")).href);
+  // A helper reaches one by a path relative to itself, or by its absolute path in the image (/opt/agentrun/...).
+  const byImagePath = /["'`]\/opt\/agentrun\/(packages\/serve\/dist\/[^"'`]+)["'`]/g;
+  for (const script of scripts) {
+    const text = await readFile(join(ROOT, script), "utf8");
+    const files = [...[...text.matchAll(RELATIVE_IMPORT)].map(([, spec]) => relative(ROOT, resolve(ROOT, dirname(script), spec))), ...[...text.matchAll(byImagePath)].map(([, file]) => file)];
+    for (const file of files.filter((each) => each.startsWith("packages/serve/dist/") && each.endsWith(".js"))) {
+      assert.ok(Object.hasOwn(ENTRIES, file.slice("packages/serve/dist/".length).replace(/\.js$/, "")), `${script} imports ${file}, which serve's bundle keeps only if pack-stage.mjs names it an entry`);
+    }
+  }
 });
