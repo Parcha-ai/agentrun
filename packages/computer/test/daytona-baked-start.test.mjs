@@ -168,7 +168,9 @@ test("a build: the base snapshot read, push access, one signed put of the contex
 	]);
 	assert.deepEqual(posted.buildInfo.contextHashes, [hash]);
 	assert.equal(posted.name, NAME);
-	assert.deepEqual(posted.entrypoint, ["sh", "/opt/agentrun/baked-start"]);
+	// The Dockerfile's ENTRYPOINT is the image's: Daytona refuses an entrypoint field beside a build (400 "Cannot specify
+	// an entrypoint when using a build info entry", read live 12-03).
+	assert.equal("entrypoint" in posted, false, "no entrypoint field beside buildInfo");
 	assert.equal(posted.cpu, 2);
 	assert.equal(posted.memory, 4);
 	assert.equal(posted.disk, 10);
