@@ -33,7 +33,7 @@ const ALLOWED = [
   { file: "runner/claim-secrets.ts", text: "const probe = withPlan({ ...working }, plan);", why: "workingEnv's values are plain, enumerable ones" },
   { file: "runner/cli-run-spec.ts", text: "decisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys(", why: "the decision keys are laid over it by hostDecisionKeys, which reads them by name" },
   { file: "runner/run-child-host.ts", text: "decisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys(", why: "the decision keys are laid over it by hostDecisionKeys, which reads them by name" },
-  { file: "runner/run-child-host.ts", text: "return { ...env, ...extra, [SECRETS_FD_ENV]:", why: "a run's process environment: its secrets go on its pipe, never on it" },
+  { file: "runner/run-child-host.ts", text: "return { ...env, ...extra };", why: "a run's process environment: its secrets go on its pipe at the hand-over, never on it" },
   { file: "runner/runner-check.ts", text: "openRunnerStore(dataDir, { ...env, [POOL_SIZE_ENV]: \"1\" }", why: "the store's URL is given apart; the copy is read for the pool size" },
 ];
 

@@ -124,9 +124,10 @@ test("a slot whose reap does not end every process of its user is retired before
   for (const end = Date.now() + 30_000; !lines.some((line) => line.includes("slot 0 is retired")); await sleep(50)) {
     assert.ok(Date.now() < end, `the slot was never retired: ${lines.join("\n")}; the helper was asked: ${helperLog().join(" | ")}`);
   }
-  assert.ok(lines.some((line) => line === `run ${runId}: slot 0 is retired: its reap did not end every process of its user, so no run of this runner runs on it again until the runner restarts`), lines.join("\n"));
+  // Retired at the reap before its first process's spawn, ahead of any claim (WarmChildren): no run's line.
+  assert.ok(lines.some((line) => line === "slot 0 is retired: its reap did not end every process of its user, so no run of this runner runs on it again until the runner restarts"), lines.join("\n"));
   // The helper is asked one thing: the slot's reap, before any folder of the run is laid (a reap at a run's end gives its
-  // folders back, --fix); never to run anything on it.
+  // folders back, --fix); never to run anything on it, the run's process or one spawned ahead of a claim.
   await sleep(500);
   const asked = helperLog();
   assert.equal(asked.length, 1, `the helper is asked only the slot's reap: ${asked.join(" | ")}`);
@@ -162,8 +163,11 @@ test("a claim that finds the run's folders shut by its last slot (a runner that 
     chmodSync(top, 0o700);
   }
   const asked = readFileSync(join(dir, "log"), "utf8").trim().split("\n").map((line) => line.split(" ").slice(0, 2).join(" "));
-  assert.deepEqual(asked.slice(0, 4), ["reap 0", "own runner", "own 0", "run 0"], "taken back before the slot is given its folders and run");
-  assert.deepEqual(asked.slice(-2), ["reap 0", "own runner"], "given back at the run's end");
+  // The run's process spawned on its slot, reaped first, ahead of the claim (WarmChildren); at the claim the folders taken
+  // back before they are given to the slot.
+  assert.deepEqual(asked.slice(0, 4), ["reap 0", "run 0", "own runner", "own 0"], "taken back before the slot is given its folders");
+  const after = asked.slice(asked.indexOf("own 0") + 1);
+  assert.deepEqual(after.slice(after.indexOf("reap 0"), after.indexOf("reap 0") + 2), ["reap 0", "own runner"], `given back at the run's end: ${asked.join(" | ")}`);
 });
 
 test("where runs have users of their own, a claude-agent run on AgentRun's own Claude Code login folder with no model_key of its own is claimed and handed to the helper as a run of its slot's user, the login's token in none of its arguments: never refused, never a hang", { timeout: 90_000 }, async (t) => {
@@ -343,14 +347,15 @@ test("a run's process: a raise its loop refuses (not above the cap) on a run par
   assert.equal(run.state, "parked", JSON.stringify(run));
 });
 
-test("where runs have users of their own, a run reopened by a message while its last process's slot is still reaped starts its next process only once that cleanup is done: its folders and TMPDIR survive it", { timeout: 120_000 }, async (t) => {
+test("where runs have users of their own, a run reopened by a message while its last process's slot is still reaped is handed to its next process only once that cleanup is done: its folders and TMPDIR survive it", { timeout: 120_000 }, async (t) => {
   const dir = scratchDir(t, "runas-reopen-");
   const helper = join(dir, "agentrun-runas");
-  // The image's helper, stood in for: every call logged, `run` becomes the run's process, and a slot's reap after a run of
-  // it is slow (its processes killed one by one), so the run's end commit lands well before its claim lets go. Its 3 s is
-  // a window, not a wait for something: a runner that started the reopened run's next process under the reap would do so
-  // inside it, and no event the right runner makes says it did not.
-  writeFileSync(helper, `#!/bin/sh\nd=$(dirname "$0")\nran=no; grep -q "^run $2 " "$d/log" 2>/dev/null && ran=yes\necho "$*" >> "$d/log"\ncase "$1" in\nreap) [ "$ran" = yes ] && { sleep 3; echo "reaped $2" >> "$d/events"; }; exit 0 ;;\nrun) echo "run $2" >> "$d/events"; shift 2; while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;\nesac\nexit 0\n`);
+  // The image's helper, stood in for: every call logged, `run` becomes the run's process, a slot given the run's folders
+  // (`own <slot>`) is an event, and a slot's reap after a run of it is slow (its processes killed one by one), so the
+  // run's end commit lands well before its claim lets go. Its 3 s is a window, not a wait for something: a runner that
+  // handed the reopened run to its next process under the reap would do so inside it, and no event the right runner
+  // makes says it did not.
+  writeFileSync(helper, `#!/bin/sh\nd=$(dirname "$0")\nran=no; grep -q "^run $2 " "$d/log" 2>/dev/null && ran=yes\necho "$*" >> "$d/log"\ncase "$1" in\nreap) [ "$ran" = yes ] && { sleep 3; echo "reaped $2" >> "$d/events"; }; exit 0 ;;\nown) [ "$2" != runner ] && echo "own $2" >> "$d/events"; exit 0 ;;\nrun) echo "run $2" >> "$d/events"; shift 2; while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;;\nesac\nexit 0\n`);
   chmodSync(helper, 0o755);
   // Its first turn answers at once; its second (the message's) waits until the first claim's cleanup is over (released,
   // written by the test at the runner's release of that claim, after its reap and sweep), then says whether its TMPDIR is
@@ -390,12 +395,14 @@ export default async function reply(context, faux) {
     assert.ok(Date.now() < end, `the reopened run never completed: ${JSON.stringify(run)}\n${lines.join("\n")}`);
   }
   assert.equal(run.result?.final_answer, "tmp kept, write yes", `the second process's TMPDIR was swept under it: ${JSON.stringify(run)}\n${lines.join("\n")}`);
-  // The first process's slot was reaped before the second process started.
+  // The first process's slot was reaped before the run's folders were given to the second process's slot. That process
+  // was spawned ahead of its claim on a slot of its own (WarmChildren), holding nothing of the run until then.
   const events = readFileSync(join(dir, "events"), "utf8").trim().split("\n");
-  const runs = events.flatMap((event, at) => (event.startsWith("run ") ? [at] : []));
-  assert.equal(runs.length, 2, events.join(" | "));
-  const reaped = events.findIndex((event) => event.startsWith("reaped "));
-  assert.ok(reaped > runs[0] && reaped < runs[1], `the first slot's reap ended before the second process ran: ${events.join(" | ")}`);
+  const owns = events.flatMap((event, at) => (/^own \d+$/.test(event) ? [at] : []));
+  assert.ok(owns.length >= 2, events.join(" | "));
+  const reaped = events.indexOf(`reaped ${events[owns[0]].slice(4)}`);
+  assert.ok(reaped > owns[0] && reaped < owns[1], `the first slot's reap ended before the run was handed to its second process: ${events.join(" | ")}`);
+  assert.notEqual(events[owns[0]], events[owns[1]], `the second process is on a slot of its own: ${events.join(" | ")}`);
 });
 
 test("a person's stop of a run in a process of its own, sent in its runner's drain, its browser's release never answering, has the cut's charge and record land inside the close's window, the run ending stopped", { timeout: 180_000 }, async (t) => {

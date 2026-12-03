@@ -474,10 +474,11 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       keyHeardFor: (runId) => keyRefusalsWriter(store, env, runId, () => {}) };
     // `childRuns` (a test's): each run a process of its own (run-child-host.ts childLoops), as the CLI's start runs them,
     // its keys and calls the runner's across the channel; the same user unless `childRuns.isolation` says otherwise (a
-    // stand-in helper's), its lines on `childRuns.log`, its runs' traces on `childRuns.tracing` (a test's exporter).
+    // stand-in helper's), its lines on `childRuns.log`, its runs' traces on `childRuns.tracing` (a test's exporter), its
+    // program `childRuns.argv` (a test's, run-child.js under a hook of its own).
     const childLog = childRuns?.log ?? (() => {});
     const childIsolation = childRuns?.isolation ?? { kind: "process", why: "a test's runner" };
-    const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}) }) : dispatchRunner(deps);
+    const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}), ...(childRuns.argv ? { argv: childRuns.argv } : {}) }) : dispatchRunner(deps);
     runner = startRunner({
       ...(runnerTiming ?? {}),
       store,
@@ -500,11 +501,15 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       // fake Composio's MCP origin, the server's composioMcpOrigin seam: the one a key read from the environment goes to. Its
       // GitHub site (githubWeb, the runner's alone): where a run's pull request is checked out from (pr-checkout.ts). The
       // locks of a test's fake registry, the server's harnessLocks seam: a claim's first-use install takes the same.
-      createLoop: (deps) => {
-        const loop = createLoop(deps);
-        loops.push(loop);
-        return loop;
-      },
+      // Its close too (LoopFactory.close): the run processes spawned ahead of their claims end with the runner.
+      createLoop: Object.assign(
+        (deps) => {
+          const loop = createLoop(deps);
+          loops.push(loop);
+          return loop;
+        },
+        createLoop.close ? { close: () => createLoop.close() } : {},
+      ),
     });
   } catch (error) {
     seal.release();

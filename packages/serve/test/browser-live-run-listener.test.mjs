@@ -1,5 +1,6 @@
 // A run's browser viewer on a runner that starts each claim in a process of its own (run-child-host.ts childLoops): the
-// runner makes the viewer's listening socket and hands it to the run's process (fd 5, AGENTRUN_VIEWER_FD), and every
+// runner makes the viewer's listening socket at the claim and sends it to the run's process at its hand-over (its IPC
+// channel; AGENTRUN_VIEWER_FD), and every
 // hand-over of the claim names that socket's port and the runner's own host. The run's process says only which session's
 // viewer is ready (its tag, path id and token): a port or a host it names is never written, so the server never connects
 // where the run's code points it (another service on the runner's loopback, another machine on its network).
@@ -27,27 +28,42 @@ const ID = "A".repeat(22);
 const TOKEN = "B".repeat(43);
 const CHANNEL = pathToFileURL(join(import.meta.dirname, "../dist/runner/run-channel.js")).href;
 
-/** The run's process: on the socket its runner handed it (if any) it serves its viewer's page; then it hands over a
- *  viewer at the canary's port twice (on loopback, and on another host), writes what it saw, and waits for `done`. */
+/** The run's process, spawned ahead of its claim and silent until its start: at the hand-over it asks its runner for its
+ *  viewer's listening socket on its IPC channel, as run-child.ts does (when the start says it has one), and serves its
+ *  viewer's page on it; then it hands over a viewer at the canary's port twice (on loopback, and on another host), writes
+ *  what it saw, and waits for `done`. */
 const STAND_IN = `import { writeFileSync, existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { Socket } from "node:net";
 const [channelUrl, out, done, canary, id, token] = process.argv.slice(2);
 const { Channel } = await import(channelUrl);
 const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }), { onClose: () => process.exit(0) });
-// Its loop runs until the test is done with it.
-channel.expose("loop", (method) => (method === "start" ? new Promise(() => {}) : undefined));
-const said = process.env.AGENTRUN_VIEWER_FD;
-let own = null;
-if (said) {
-  const server = createServer((req, res) => res.writeHead(req.url === "/v/" + id ? 200 : 404).end());
-  await new Promise((resolve) => server.listen({ fd: Number(said) }, resolve));
-  own = server.address().port;
+let handle;
+async function handedOver(init) {
+  let fd = null;
+  let own = null;
+  if (init.viewer) {
+    handle = await new Promise((resolve) => {
+      process.once("message", (_message, given) => resolve(given));
+      process.send({ viewer: true });
+    });
+    process.disconnect();
+    fd = handle?.fd ?? null;
+    const server = createServer((req, res) => res.writeHead(req.url === "/v/" + id ? 200 : 404).end());
+    await new Promise((resolve) => server.listen({ fd }, resolve));
+    own = server.address().port;
+  } else if (process.connected) process.disconnect();
+  const near = await channel.call("held", "liveViewerPut", [{ port: Number(canary), id, token, tag: "near" }]);
+  const far = await channel.call("held", "liveViewerPut", [{ port: Number(canary), host: "10.9.8.7", id, token, tag: "far" }]);
+  writeFileSync(out, JSON.stringify({ fd, own, near, far }));
+  setInterval(() => { if (existsSync(done)) process.exit(0); }, 20);
 }
-const near = await channel.call("held", "liveViewerPut", [{ port: Number(canary), id, token, tag: "near" }]);
-const far = await channel.call("held", "liveViewerPut", [{ port: Number(canary), host: "10.9.8.7", id, token, tag: "far" }]);
-writeFileSync(out, JSON.stringify({ fd: said ?? null, own, near, far }));
-setInterval(() => { if (existsSync(done)) process.exit(0); }, 20);
+// Its loop runs until the test is done with it.
+channel.expose("loop", (method, args) => {
+  if (method !== "start") return undefined;
+  void handedOver(args[0]);
+  return new Promise(() => {});
+});
 `;
 
 /** A loopback listener that counts the connections made to it. */
@@ -89,15 +105,18 @@ test("a run's process that hands over a viewer at another service's port, or on 
   const done = join(dir, "done");
   await writeFile(script, STAND_IN);
   const deps = { store, data: dir, sealKey: SEAL_KEY, env: {}, serverFacts: () => ({ runner: { placement: "beside" } }), computerForClaim: async () => assert.fail("the run names no computer") };
-  const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv: [process.execPath, script, CHANNEL, out, done, String(target.port), ID, TOKEN] })({
+  const factory = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv: [process.execPath, script, CHANNEL, out, done, String(target.port), ID, TOKEN] });
+  const loop = factory({
     signal: new AbortController().signal, journal: (claim) => store.journal(claim), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
   });
   const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
   const ended = loop.start(claim).then(() => undefined, (error) => error);
-  // Before the folder goes (the hooks run in the order they were added): the run's process ends, and its claim with it.
+  // Before the folder goes (the hooks run in the order they were added): the run's process ends, and its claim with it,
+  // then the process spawned for the next claim.
   stops.push(async () => {
     await writeFile(done, "");
     await ended;
+    await factory.close?.();
   });
   const seen = JSON.parse(await until(() => readFile(out, "utf8").catch(() => undefined), "the run's process handed its viewers over"));
 
@@ -107,7 +126,7 @@ test("a run's process that hands over a viewer at another service's port, or on 
   for (const row of rows) await viewerAnswers(row, reach);
   assert.equal(target.seen.count, 0, `the server made no connection to the port the run's process named: ${JSON.stringify(rows.map(({ token: _token, ...row }) => row))}`);
 
-  assert.equal(seen.fd, "5", "the run's process was handed its viewer's listening socket on fd 5");
+  assert.ok(Number.isInteger(seen.fd) && seen.fd > 5, `the run's process was sent its viewer's listening socket at its hand-over, a descriptor of its own: ${seen.fd}`);
   assert.equal(typeof seen.own, "number");
   assert.deepEqual([seen.near, seen.far], [true, true], "the hand-overs were taken, as ready viewers");
   assert.deepEqual(rows.map((row) => [row.tag, row.port, row.host ?? null]).sort(), [["far", seen.own, null], ["near", seen.own, null]], "each row names the runner's listener (on loopback), never the port or host the process named");
