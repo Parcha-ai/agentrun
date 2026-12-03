@@ -23,9 +23,10 @@ test.after(() => rmSync(dir, { recursive: true, force: true }));
 
 /** The steps a hosted create on a host whose daemon the adapter installs and starts says, in order: the request's list,
  *  the vendor's create, the list that converges on it, then the machine made ready (its daemon uploaded, then installed
- *  and started in one command, init; its hello, the probe inside, its listing) and the last converge. An Archil
- *  computer's install is a command of its own, and marked install (hosted-provider.test.mjs). */
-const STEPS = ["list", "daemon_read", "create", "converge", "running", "upload", "init", "hello", "inside", "listed", "converge.last"];
+ *  and started in one command, init; its hello, the probe inside) and the last converge. An Archil computer's install
+ *  is a command of its own, and marked install (hosted-provider.test.mjs). The listing's check runs after create
+ *  answers: no step. */
+const STEPS = ["list", "daemon_read", "create", "converge", "running", "upload", "init", "hello", "inside", "converge.last"];
 
 test("a hosted create tells its mark hook each awaited step, in order, each with a length", async () => {
   const fake = fakeHost();
