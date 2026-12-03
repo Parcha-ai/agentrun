@@ -72,7 +72,14 @@ test("procRows: each process's group, real uid and resident memory, its command'
   ]);
 });
 
-test("procRows on this machine reads this process, in its own group, with resident memory", () => {
+/** The live process reads need Linux's procfs; elsewhere (macOS) there is none to read. */
+const LINUX = process.platform === "linux";
+
+test("procRows with no procfs to list (macOS) reads no process, and throws nothing", () => {
+  assert.deepEqual(procRows("/p", () => "", () => { throw Object.assign(new Error("ENOENT: /p"), { code: "ENOENT" }); }), []);
+});
+
+test("procRows on this machine reads this process, in its own group, with resident memory", { skip: !LINUX && "no procfs off Linux" }, () => {
   const self = procRows().find((row) => row.pid === process.pid);
   assert.ok(self, "this process is read");
   assert.ok(self.rssBytes > 0);
@@ -287,7 +294,7 @@ test("a run whose loop knows none of its processes (a loop in the runner's own p
   assert.deepEqual(runner.endable(), []);
 });
 
-test("a run in a process of its own: its loop owns its process group alone, and endFor kills it and fails its start in the cause's words", { timeout: 30_000 }, async (t) => {
+test("a run in a process of its own: its loop owns its process group alone, and endFor kills it and fails its start in the cause's words", { timeout: 30_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
   const { childLoops } = await import("../dist/runner/run-child-host.js");
   const { launchBody } = await import("../dist/run-launch.js");
   const { heldRedactor } = await import("../dist/runner/redact.js");

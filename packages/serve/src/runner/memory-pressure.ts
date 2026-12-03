@@ -170,10 +170,17 @@ export interface ProcRow {
 
 /** Every process under `root` (procfs) the runner can read: /proc/<pid>/stat's process group (the field after the ppid,
  *  past the command's closing parenthesis, which may hold spaces) and /proc/<pid>/status's real uid and VmRSS (kB). A
- *  process gone while it is read, or one with no resident memory (a kernel thread), is left out. */
+ *  process gone while it is read, or one with no resident memory (a kernel thread), is left out. A machine with no procfs
+ *  to list (macOS) has none. */
 export function procRows(root: string = "/proc", read: (path: string) => string = (path) => readFileSync(path, "utf8"), list: () => readonly string[] = () => readdirSync(root)): ProcRow[] {
   const rows: ProcRow[] = [];
-  for (const name of list()) {
+  let names: readonly string[];
+  try {
+    names = list();
+  } catch {
+    return rows;
+  }
+  for (const name of names) {
     if (!/^\d+$/.test(name)) continue;
     try {
       const stat = read(`${root}/${name}/stat`);
