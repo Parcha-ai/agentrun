@@ -1792,8 +1792,15 @@ export function startRunner(options: RunnerOptions): Runner {
     }
     return now === null;
   };
+  /** Whether this runner may claim now: the claim pause lets it (pauseOpen) and its claim gate does. The gate is asked
+   *  during a pause too, so a refusal whose cause cleared (its disk settings saved) leaves its presence row then, not
+   *  once the pause ends. */
   const gateOpen = async (fresh: boolean): Promise<boolean> => {
-    if (!(await pauseOpen(fresh))) return false;
+    const unpaused = await pauseOpen(fresh);
+    return (await refusalOpen(fresh)) && unpaused;
+  };
+  /** Whether the claim gate lets this runner claim now, its presence row and its lines told at each change of answer. */
+  const refusalOpen = async (fresh: boolean): Promise<boolean> => {
     if (!options.claimGate) return true;
     let words: string | undefined;
     try {

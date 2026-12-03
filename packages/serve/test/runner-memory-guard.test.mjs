@@ -173,7 +173,7 @@ test("while its memory pauses it, a runner claims nothing and its presence row s
   assert.deepEqual(events.filter((event) => event.type === "pausing").map((event) => event.reason), [MEMORY_HIGH, null]);
 });
 
-test("a pause asked fresh after a poll's claim gives the claimed run back untouched, and a paused runner asks no claim gate", async (t) => {
+test("a pause asked fresh after a poll's claim gives the claimed run back untouched", async (t) => {
   const { server, runners: [store] } = await stores();
   await queue(server, "run-raced");
   const loops = heldLoops();
@@ -185,7 +185,29 @@ test("a pause asked fresh after a poll's claim gives the claimed run back untouc
   await until(async () => (await server.runs.get("run-raced"))?.runner === null, "the claim is released");
   assert.ok((await server.runs.claimable({ limit: 10 })).includes("run-raced"), "claimable again");
   assert.equal(loops.started.size, 0, "no loop started on it");
-  assert.ok(gated.length > 0 && !gated.includes(true), "the gate is asked only while the pause lets the runner claim");
+  assert.ok(gated.includes(true), "the claim gate is asked while paused too");
+});
+
+test("a disk refusal whose cause cleared leaves the presence row while memory still pauses the runner, and the runner claims only once both let it", async (t) => {
+  const { server, runners: [store] } = await stores();
+  await queue(server, "run-both");
+  const loops = heldLoops();
+  let pct = 90;
+  let disk = "a test's disk refusal";
+  let beats = 0;
+  const runner = startRunner({ store, createLoop: loops.createLoop, name: "runner-both", claimPause: memoryGate(() => ({ usedBytes: pct * MIB, limitBytes: 100 * MIB })), claimGate: async () => disk ?? undefined, onBeat: () => void beats++, ...TIMING });
+  t.after(async () => {
+    loops.endAll();
+    await runner.close();
+  });
+  await until(async () => (await runnersRefused(server.runners))?.includes(disk), "the disk refusal on its row");
+  disk = null;
+  await until(async () => (await runnersRefused(server.runners)) === undefined, "the refusal leaves its row while memory still pauses it");
+  const seen = beats;
+  await until(async () => beats >= seen + 5, "five more polls");
+  assert.equal(loops.started.size, 0, "still paused: nothing claimed");
+  pct = 10;
+  await until(async () => loops.started.has("run-both"), "claimed once memory lets it too");
 });
 
 test("cgroup dirs: the process's own cgroup, then each parent up to the mount; a path outside the mount is the mount", () => {
