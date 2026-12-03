@@ -22,8 +22,9 @@ import {
 import { SUBMIT_TOOL } from "./host-tools.js";
 import { toolResult } from "./pi-versions.js";
 
-/** The record a conversation delivered, or null while it has not, and the delivery attempts it has spent. */
-export const RecordDoc = defineDoc<{ record: JsonValue | null; attempts: number }>({
+/** The record a conversation delivered, or null while it has not, the delivery attempts it has spent, and what refused
+ *  its last refused submission (absent before any, and on a record an older build kept). */
+export const RecordDoc = defineDoc<{ record: JsonValue | null; attempts: number; rejected?: string }>({
   kind: "agentrun.record", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ record: null, attempts: 0 }),
   checkpointWhen: () => false,
 });
@@ -46,7 +47,7 @@ export function recordStore(api: Pick<ToolExecutionApi, "commit" | "snapshot" | 
       record: (await api.snapshot(RecordDoc, id, context)) ?? { record: null, attempts: 0 },
       gate: (await api.snapshot(GateDoc, id, context)) ?? { bounced: false, disagreements: [] },
     }),
-    reject: () => api.commit(async (tx) => { const state = await tx.doc(RecordDoc, id); state.attempts += 1; return state.attempts; }, context),
+    reject: (why) => api.commit(async (tx) => { const state = await tx.doc(RecordDoc, id); state.attempts += 1; state.rejected = why; return state.attempts; }, context),
     bounce: () => api.commit(async (tx) => {
       (await tx.doc(GateDoc, id)).bounced = true;
       const state = await tx.doc(RecordDoc, id);

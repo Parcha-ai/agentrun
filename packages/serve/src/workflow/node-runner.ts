@@ -113,6 +113,11 @@ async function underStop<T>(signal: AbortSignal | undefined, work: () => Promise
 }
 const listed = <T>(value: unknown): value is readonly T[] => Array.isArray(value);
 const isSubmit = (tool: { name: string }) => tool.name === SUBMIT_TOOL;
+/** A refusal's words as a node's failure carries them: one line, at most 200 characters. */
+const clipped = (words: string): string => {
+  const line = words.replace(/\s+/g, " ").trim();
+  return line.length > 200 ? `${line.slice(0, 197).trimEnd()}...` : line;
+};
 
 /** The node runner over a host. Install `extension` in the registry before the Harness opens; `on` binds the runner
  *  to where its conversations live (`taskScope`, `hostScope`). */
@@ -271,8 +276,11 @@ export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
             // Only the model's own refusal to answer is the item's: an abort, a stale or faulted run and a missing model are the run's.
             throw fail(`${node.label}: the model did not answer (${reason})`, true, { reason, ...(detail !== undefined ? { detail } : {}) }, reason === "model_error");
           }
-          const spent = ((await scope.snapshot(RecordDoc, outcome.conversationId, base))?.attempts ?? 0) >= maxAttempts;
-          throw fail(`${node.label} did not submit (${spent ? "its delivery attempts are spent" : "it ended its run without a record"})`, spent, undefined, spent);
+          const held = await scope.snapshot(RecordDoc, outcome.conversationId, base);
+          const spent = (held?.attempts ?? 0) >= maxAttempts;
+          // Spent attempts say what refused the last one (a field that missed the schema), so the run's failure says why.
+          const refused = spent && held?.rejected ? `; the last was refused: ${clipped(held.rejected)}` : "";
+          throw fail(`${node.label} did not submit (${spent ? "its delivery attempts are spent" : "it ended its run without a record"}${refused})`, spent, undefined, spent);
         } catch (error) {
           if (!signal?.aborted) throw error;
           // A pause keeps the node's work for the process that resumes it; any other stop ends that work, and a
