@@ -118,6 +118,16 @@ test("create's connection, never taken, is closed when the computer is released:
 	assert.equal(after.gets, 1);
 });
 
+test("create's connection, never taken, is closed by a release that finds the machine gone already (the vendor's own delete, its bridge left hung): no delete is sent, the bridge is killed all the same", async () => {
+	const { fake, provider } = setup();
+	const ref = made(await create(provider, OPEN));
+	fake.vanish(ref.id, "hang");
+	const deletes = fake.calls.filter(([name, id]) => name === "delete" && id === ref.id).length;
+	made(await provider.release(ref, "delete"));
+	assert.equal(fake.calls.filter(([name, id]) => name === "delete" && id === ref.id).length, deletes, "gone already: no delete sent");
+	assert.equal(kills(fake, ref.id), 1, "create's hung bridge killed with the release");
+});
+
 test("create's connection is closed when the computer is deleted another way: network none's tripwire that finds an answer deletes it, and kills the bridge it shared; no connect after takes it", async () => {
 	const { fake, provider } = setup({ box: { reached: ["1.1.1.1:443"] } });
 	const ref = made(await create(provider));
