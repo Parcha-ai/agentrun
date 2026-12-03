@@ -1,10 +1,11 @@
 // Daytona's built bake (MachineBake.build) and the create that starts from it, against an injected fetch alone: the
 // image built by Daytona's declarative build FROM the spec's snapshot's own digest-pinned image with the daemon and
 // baked-start in it (push access, one S3 put of the context, POST /snapshots, its state polled); the hook's find,
-// images and forget on /snapshots; the create's env and the machine its POST answers; and the bridge's first line
-// written before the log stream opens (Daytona's session log is a file read from its start: session/execute.go:51
-// creates it before the command runs, session/log.go:43 opens it on each upgrade, util/log_reader.go:15-26 reads from
-// offset 0; daytonaio/daytona@b5a5d9e7). Nothing reaches the network.
+// images and forget on /snapshots, and the warm pool it keeps on its own bake's snapshot alone (warmPool); the create
+// with no env, so a pool may serve it, and the machine its POST answers; a whole command in one process/execute (run);
+// and the bridge's first line written before the log stream opens (Daytona's session log is a file read from its
+// start: session/execute.go:51 creates it before the command runs, session/log.go:43 opens it on each upgrade,
+// util/log_reader.go:15-26 reads from offset 0; daytonaio/daytona@b5a5d9e7). Nothing reaches the network.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -13,7 +14,8 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { DaytonaProvider } from "../dist/daytona.js";
 import { AttachHub, MemoryMachineTokens } from "../dist/index.js";
-import { bakedStart } from "../dist/hosted/scripts.js";
+import { DAYTONA } from "../dist/descriptors/daytona.js";
+import { bakedStart, shellLine } from "../dist/hosted/scripts.js";
 import { untar } from "../dist/tar.js";
 
 const KEY = "daytona_fake_computer_key_0123456789";
@@ -274,7 +276,7 @@ test("forget deletes a bake's snapshot by its id, and refuses any name not shape
 	await provider(gone.fetch).host.bake.forget(NAME, CALL);
 });
 
-test("create: the request's env is the sandbox's, the machine is read from the POST's answer, and its toolbox URL with it: no GET of the sandbox before its first command", async () => {
+test("create: no env of ours (a pool serves only a create with none), the machine is read from the POST's answer, and its toolbox URL with it: no GET of the sandbox before its first command", async () => {
 	const created = { id: "sb-0001", name: "computer-0123456789ab", state: "started", labels: { "agentrun.computer": "1" }, toolboxProxyUrl: TOOLBOX, createdAt: "2026-12-03T00:00:00.000Z", autoDestroyAt: "2026-12-03T00:10:00.000Z", cpu: 2, memory: 4, disk: 10 };
 	const { requests, fetch: answered } = recorder({ "POST /api/sandbox": { body: created }, "POST /toolbox/sb-0001/process/session": { body: {} } });
 	const fetch = async (url, init = {}) => {
@@ -284,14 +286,13 @@ test("create: the request's env is the sandbox's, the machine is read from the P
 		return answered(url, init);
 	};
 	const host = provider(fetch, { webSocket: opening }).host;
-	const env = { AGENTRUN_DAEMON_SHA256: SHA256, AGENTRUN_INIT_ARGS: "--deadline d --user 2510:2510 --own-network" };
-	const answer = await host.create({ name: created.name, image: NAME, labels: { "agentrun.computer": "1" }, lifetimeMs: 600_000, egress: false, backstopAt: "2026-12-03T00:15:00.000Z", env }, CALL);
+	const answer = await host.create({ name: created.name, image: NAME, labels: { "agentrun.computer": "1" }, lifetimeMs: 600_000, egress: false, backstopAt: "2026-12-03T00:15:00.000Z" }, CALL);
 	assert.equal(answer.id, "sb-0001");
 	assert.equal(answer.machine.id, "sb-0001");
 	assert.equal(answer.machine.state, "running");
 	assert.deepEqual(answer.machine.createdAt, new Date(created.createdAt));
 	const post = requests.find(({ method, path }) => method === "POST" && path === "/api/sandbox");
-	assert.deepEqual(post.body.env, env);
+	assert.deepEqual(post.body.env, {}, "no env: a warm pool serves only a create with none (CreateWarmPool, api.json)");
 	assert.equal(post.body.snapshot, NAME);
 	const proc = await host.exec("sb-0001", ["computerd", "stdio"], CALL);
 	await proc.kill();
@@ -356,4 +357,136 @@ test("a bridge whose log stream never opens ends as a failure within its bound, 
 	// framedExec: a stream that broke fails wait() in its words (ExecPieces.events); it never hangs.
 	await assert.rejects(proc.wait(), /opening the log stream did not answer within 0\.2 s/);
 	assert.ok(Date.now() - began < 2_000, `${Date.now() - began} ms`);
+});
+
+test("run: a whole command is one POST of process/execute, its line piped to the shell with no input after it, bounded in seconds; its output whole, as stdout; never retried", async () => {
+	const sandbox = { id: "sb-0001", name: "computer-0123456789ab", state: "started", labels: {}, toolboxProxyUrl: TOOLBOX };
+	const argv = ["sh", "-c", "echo \"sha256 $1\"; exit 7", "sh", "it's"];
+	const answered = recorder({ "GET /api/sandbox/sb-0001": { body: sandbox }, "POST /toolbox/sb-0001/process/execute": { body: { exitCode: 7, result: "sha256 it's\nwords\n" } } });
+	const host = provider(answered.fetch).host;
+	assert.equal(typeof host.run, "function");
+	assert.deepEqual(await host.run("sb-0001", argv, { timeoutMs: 4_500 }), { exitCode: 7, stdout: "sha256 it's\nwords\n", stderr: "" });
+	const posts = answered.requests.filter(({ method }) => method === "POST");
+	assert.deepEqual(
+		posts.map(({ path }) => path),
+		["/toolbox/sb-0001/process/execute"],
+	);
+	// The toolbox pipes the command into the shell's stdin (apps/daemon/pkg/toolbox/process/execute.go): a child that
+	// reads its stdin must never read the rest of the line, so the line's own input is none.
+	assert.deepEqual(posts[0].body, { command: `${shellLine(argv)} </dev/null`, timeout: 5 });
+	for (const status of [500, 502]) {
+		const failing = recorder({ "GET /api/sandbox/sb-0001": { body: sandbox }, "POST /toolbox/sb-0001/process/execute": { status, body: { message: "upstream" } } });
+		await assert.rejects(provider(failing.fetch).host.run("sb-0001", argv, CALL), new RegExp(String(status)));
+		assert.equal(failing.requests.filter(({ method }) => method === "POST").length, 1, `${status}: never sent twice, a second start of init is never risked`);
+	}
+	const dial = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: answered.fetch, timeouts: TIMEOUTS, connect: "dial", dial: { url: "http://127.0.0.1:8080", tokens: new MemoryMachineTokens(), hub: new AttachHub({ helloMs: 1_000 }) } });
+	assert.equal(dial.host.run, undefined, "dial: no command of the adapter's runs in the machine");
+});
+
+// --- the warm pool on a bake's snapshot (warmPool): its own bake's alone ---
+
+/** fd101f0d: the account's permanent pool on agentrun-box (prod's), which nothing here may ever touch. */
+const PERMANENT = { id: "fd101f0d-373f-4e6b-a233-85aeeeb13ec2", snapshot: "agentrun-box-91bc4d1eed97", target: "us", pool: 5, currentSize: 5 };
+const OTHERS = [
+	PERMANENT,
+	{ id: "pool-other-build", snapshot: "agentrun-seed-0123abcd-999999999999", target: "us", pool: 2, currentSize: 2 },
+	{ id: "pool-other-prefix", snapshot: "agentrun-probe-bake-0123abcd-456789abcdef", target: "us", pool: 1, currentSize: 1 },
+	{ id: "pool-longer", snapshot: `${NAME}-x`, target: "us", pool: 1, currentSize: 1 },
+	{ id: "pool-before", snapshot: `x-${NAME}`, target: "us", pool: 1, currentSize: 1 },
+];
+const poolCalls = (requests) => requests.filter(({ path }) => path.startsWith("/api/warm-pools")).map(({ method, path, body }) => `${method} ${path}${body === undefined ? "" : ` ${JSON.stringify(body)}`}`);
+
+test("warmPool 0, the default: no pool call at all, in build, find or forget", async () => {
+	const built = withPut({ ...buildRoutes(), "GET /api/warm-pools": { body: OTHERS } });
+	await provider(built.fetch, { target: "us" }).host.bake.build(buildReq(), CALL);
+	await provider(built.fetch, { target: "us", warmPool: 0 }).host.bake.find(NAME, CALL);
+	await provider(built.fetch, { target: "us", warmPool: "0" }).host.bake.forget(NAME, CALL);
+	assert.deepEqual(poolCalls(built.requests), []);
+});
+
+test("warmPool n: once the build is active, a pool of n on its snapshot's name in the provider's target; once, and after the snapshot read active", async () => {
+	const { requests, fetch } = withPut({ ...buildRoutes(), "GET /api/warm-pools": { body: OTHERS }, "POST /api/warm-pools": (request) => ({ body: { id: "pool-ours", ...request.body, currentSize: 0 } }) });
+	const notes = [];
+	assert.deepEqual(await provider(fetch, { target: "us", warmPool: 2, onNote: (note) => notes.push(note) }).host.bake.build(buildReq(), CALL), { image: NAME });
+	assert.deepEqual(poolCalls(requests), ["GET /api/warm-pools", `POST /api/warm-pools ${JSON.stringify({ snapshot: NAME, pool: 2, target: "us" })}`]);
+	const order = requests.map(({ method, path }) => `${method} ${path}`);
+	assert.ok(order.indexOf("GET /api/warm-pools") > order.lastIndexOf(`GET /api/snapshots/${NAME}`), `after the build read active: ${order.join(", ")}`);
+	assert.deepEqual(notes, []);
+});
+
+test("find of an active bake keeps its pool at n: none is made, another size is set by PATCH, the same size left; no other snapshot's pool is ever touched, fd101f0d's least", async () => {
+	for (const [ours, expected] of [
+		[[], [`POST /api/warm-pools ${JSON.stringify({ snapshot: NAME, pool: 3, target: "us" })}`]],
+		[[{ id: "pool-ours", snapshot: NAME, target: "us", pool: 1, currentSize: 1 }], [`PATCH /api/warm-pools/pool-ours ${JSON.stringify({ pool: 3 })}`]],
+		[[{ id: "pool-ours", snapshot: NAME, target: "us", pool: 3, currentSize: 3 }], []],
+	]) {
+		const { requests, fetch } = recorder({
+			[`GET /api/snapshots/${NAME}`]: { body: snapshot() },
+			"GET /api/warm-pools": { body: [...OTHERS, ...ours] },
+			"POST /api/warm-pools": (request) => ({ body: { id: "pool-ours", ...request.body } }),
+			"PATCH /api/warm-pools/pool-ours": (request) => ({ body: { ...ours[0], ...request.body } }),
+		});
+		assert.deepEqual(await provider(fetch, { target: "us", warmPool: "3" }).host.bake.find(NAME, CALL), { image: NAME });
+		assert.deepEqual(poolCalls(requests), ["GET /api/warm-pools", ...expected], JSON.stringify(ours));
+	}
+	const building = recorder({ [`GET /api/snapshots/${NAME}`]: { body: snapshot({ state: "building" }) }, "GET /api/warm-pools": { body: OTHERS } });
+	assert.equal(await provider(building.fetch, { target: "us", warmPool: 3 }).host.bake.find(NAME, CALL), undefined);
+	assert.deepEqual(poolCalls(building.requests), [], "no pool for a snapshot that is not active");
+});
+
+test("forget deletes the pools on exactly that snapshot's name, by id, before the snapshot; never another's, and a name not shaped as a bake's touches no pool", async () => {
+	const ours = [
+		{ id: "pool-ours-1", snapshot: NAME, target: "us", pool: 2, currentSize: 2 },
+		{ id: "pool-ours-2", snapshot: NAME, target: "eu", pool: 1, currentSize: 0 },
+	];
+	const { requests, fetch } = recorder({
+		[`GET /api/snapshots/${NAME}`]: { body: snapshot() },
+		"GET /api/warm-pools": { body: [...OTHERS, ...ours] },
+		"DELETE /api/warm-pools/pool-ours-1": { status: 200 },
+		"DELETE /api/warm-pools/pool-ours-2": { status: 200 },
+		"DELETE /api/snapshots/snap-built": { status: 200 },
+	});
+	await provider(fetch, { target: "us", warmPool: 2 }).host.bake.forget(NAME, CALL);
+	assert.deepEqual(
+		requests.filter(({ method }) => method === "DELETE").map(({ path }) => path),
+		["/api/warm-pools/pool-ours-1", "/api/warm-pools/pool-ours-2", "/api/snapshots/snap-built"],
+	);
+	assert.equal(
+		requests.some(({ path, method }) => method !== "GET" && OTHERS.some(({ id }) => path.endsWith(id))),
+		false,
+		"no other pool",
+	);
+	for (const name of ["agentrun-box-91bc4d1eed97", "agentrun-debian", `${NAME}-x`]) {
+		const held = recorder({ [`GET /api/snapshots/${name}`]: { body: snapshot({ id: "snap-other", name }) }, "GET /api/warm-pools": { body: [...OTHERS, { id: "pool-held", snapshot: name, target: "us", pool: 1, currentSize: 1 }] } });
+		await assert.rejects(provider(held.fetch, { target: "us", warmPool: 2 }).host.bake.forget(name, CALL), /not a bake's/, name);
+		assert.deepEqual(poolCalls(held.requests), [], `${name}: no pool call`);
+	}
+	const unlisted = recorder({ [`GET /api/snapshots/${NAME}`]: { body: snapshot() }, "GET /api/warm-pools": { status: 500, body: { message: "down" } }, "DELETE /api/snapshots/snap-built": { status: 200 } });
+	await assert.rejects(provider(unlisted.fetch, { target: "us", warmPool: 2 }).host.bake.forget(NAME, CALL), /500/);
+	assert.equal(
+		unlisted.requests.some(({ method }) => method === "DELETE"),
+		false,
+		"pools not read: the snapshot is kept, never left with a pool on it",
+	);
+});
+
+test("a pool that cannot be made is a note, never the bake's failure: the build still answers its image", async () => {
+	const { fetch } = withPut({ ...buildRoutes(), "GET /api/warm-pools": { body: [] }, "POST /api/warm-pools": { status: 400, body: { statusCode: 400, message: "Warm pool quota exceeded" } } });
+	const notes = [];
+	assert.deepEqual(await provider(fetch, { target: "us", warmPool: 2, onNote: (note) => notes.push(note) }).host.bake.build(buildReq(), CALL), { image: NAME });
+	assert.equal(notes.length, 1, JSON.stringify(notes));
+	assert.equal(notes[0].computer, NAME);
+	assert.match(notes[0].note, /warm pool of 2 .*Warm pool quota exceeded/);
+});
+
+test("warmPool: a whole number, 0 or more, as a number or its digits (DAYTONA_WARM_POOL); above 0 it needs a target, which a pool's creates must name", () => {
+	const { fetch } = recorder();
+	assert.deepEqual(
+		DAYTONA.keys.find(({ name }) => name === "DAYTONA_WARM_POOL"),
+		{ name: "DAYTONA_WARM_POOL", option: "warmPool", required: false },
+	);
+	for (const ok of [0, 2, "2", " 3 ", ""]) provider(fetch, { target: "us", warmPool: ok });
+	provider(fetch, { warmPool: 0 });
+	for (const bad of [-1, 1.5, "x", "2x", true]) assert.throws(() => provider(fetch, { target: "us", warmPool: bad }), /warmPool \(DAYTONA_WARM_POOL\) is a whole number/, String(bad));
+	assert.throws(() => provider(fetch, { warmPool: 2 }), /warmPool \(DAYTONA_WARM_POOL\) needs a target \(DAYTONA_TARGET\)/);
 });

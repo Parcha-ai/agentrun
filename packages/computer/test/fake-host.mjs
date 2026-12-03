@@ -32,10 +32,6 @@ const STDIN_VERBS = new Set(["mount", "revoke"]);
 const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
 /** What boot says, after install's own words, when install failed: nothing else ran. */
 const INSTALL_REFUSED = "the daemon was not installed, so init was not started";
-/** Where a child's init writes, and a built image's entrypoint (scripts.ts bakedStart) its words. */
-const INIT_LOG = "/run/agentrun-init.log";
-/** The last line a built image's entrypoint writes to init's log when it started nothing. */
-const BAKED_REFUSED = "agentrun-computer: the baked daemon was not started";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -190,12 +186,12 @@ const START = Date.now();
  *    idByName: the snapshot's id is its name's (`team/<name>:default`), as E2B answers it, so a bake of a name made
  *    before builds over it: the same id, now the new build's.
  *  - build: with bake, the hook has build (MachineBake.build), Daytona's way: "ok" (the image, named the bake's name,
- *    holds the daemon given and the entrypoint's script; a create of it with a MachineRequest.env runs that entrypoint
- *    as root as the machine boots: the daemon read back and held to AGENTRUN_DAEMON_SHA256, the session buses closed,
- *    then init started from AGENTRUN_INIT_ARGS, every word to init's log, BAKED_REFUSED last where it started nothing),
+ *    holds the daemon given and the entrypoint's script, which only idles: a machine of it starts as a baked one does),
  *    "fail" (it throws), or "hold" (it answers once fake.releaseBake() is called). Each build is in fake.builds.
  *  - answersMachine: create answers the machine as the vendor's answer reads it ({ id, machine }), as Daytona's POST does.
  *  - facts.uniqueNames: create throws a HostError exists for a name a machine not deleted carries, as Daytona's 409.
+ *  - oneShot: the host has run (MachineHost.run), Daytona's process/execute: one call runs a whole command as exec
+ *    would, its output whole once it ends. Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -241,11 +237,12 @@ export function fakeHost({
 	idByName = false,
 	build,
 	answersMachine = false,
+	oneShot = false,
 } = {}) {
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [] };
+	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [], oneShots: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -812,36 +809,6 @@ export function fakeHost({
 			publicEgress: args.includes("--public-egress") ? flag("--public-egress") : "",
 		});
 	}
-	/**
-	 * A built image's entrypoint, run as the machine m boots from the create's env (scripts.ts bakedStart): with no
-	 * AGENTRUN_DAEMON_SHA256, nothing. Else the daemon read back ("sha256 <read>" to init's log; a tampered image's reads
-	 * another) and held to it, a synced folder made the computer user's, the session buses closed, then init started from
-	 * AGENTRUN_INIT_ARGS. A step that fails writes its words and BAKED_REFUSED, and nothing is started. Init's log is in
-	 * m.initLog (the log script) and at INIT_LOG (a download).
-	 */
-	function bakedEntry(m, env) {
-		const expected = env.AGENTRUN_DAEMON_SHA256;
-		if (!expected) return;
-		const read = m.daemon.tampered ? "1".repeat(64) : createHash("sha256").update(m.daemon.bytes).digest("hex");
-		let log = `sha256 ${read}\n`;
-		const wrote = () => m.files.set(INIT_LOG, Buffer.from((m.initLog = log)));
-		const refuse = (words) => {
-			log += `${words}\n${BAKED_REFUSED}\n`;
-			wrote();
-		};
-		if (read !== expected) return refuse(`the daemon at ${DAEMON} reads sha256 ${read}, not ${expected}, so it is not started`);
-		const args = (env.AGENTRUN_INIT_ARGS ?? "").split(" ");
-		const flag = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : "");
-		if (env.AGENTRUN_WORKSPACE) m.box.workspace ??= { path: env.AGENTRUN_WORKSPACE, type: "dir", owner: flag("--user"), mode: 0o700 };
-		for (const path of sockets.filter((one) => one.startsWith("/tmp/dbus-")).sort()) log += `${path === socketsFail ? "failed" : "closed"} ${path}\n`;
-		if (socketsFail !== undefined && sockets.includes(socketsFail)) return refuse(START_REFUSED);
-		wrote();
-		startInit(m, { deadline: flag("--deadline"), user: flag("--user"), max: flag("--max-deadline"), network: flag("--network"), windowManager: args.includes("--window-manager"), publicEgress: flag("--public-egress") });
-		if (m.initLog !== log) {
-			log = `${log}${m.initLog}`;
-			wrote();
-		}
-	}
 	const chunks = (proc) => (proc.chunks.length === 0 ? undefined : Buffer.concat(proc.chunks).toString("utf8"));
 
 	const host = {
@@ -895,8 +862,6 @@ export function fakeHost({
 					m.daemon = { ...baked.daemon, ...(baked.tampered ? { tampered: true } : {}) };
 					delete m.daemon.marker;
 					m.bakedFrom = req.image;
-					// A built image's entrypoint runs as the machine boots, before create answers.
-					if (baked.built) bakedEntry(m, req.env ?? {});
 				}
 				if (req.command && scriptOfWords(req.command)?.kind === "entrypoint") {
 					// The entrypoint's words: the daemon, the wait, the home, the display, the nonce, then --gate <path> or not,
@@ -973,6 +938,28 @@ export function fakeHost({
 						m.touched = clock.now();
 						return run(m, argv).api;
 					},
+					...(oneShot
+						? {
+								async run(id, argv, ctx) {
+									const m = machines.get(id);
+									const kind = scriptOfWords(argv)?.kind ?? rootVerb(argv) ?? "other";
+									await step(`once ${kind}`, ctx, m);
+									timers(m);
+									if (gone(m)) throw new NotFound(`machine ${id} not found`);
+									m.touched = clock.now();
+									fake.oneShots.push({ machine: id, kind });
+									const proc = run(m, argv).api;
+									await proc.end();
+									const text = async (stream) => {
+										const parts = [];
+										for await (const part of stream) parts.push(Buffer.from(part));
+										return Buffer.concat(parts).toString("utf8");
+									};
+									const [stdout, stderr, exitCode] = await Promise.all([text(proc.stdout), text(proc.stderr), proc.wait()]);
+									return { exitCode, stdout, stderr };
+								},
+							}
+						: {}),
 				}),
 		...(fileApi && facts.connect !== "dial"
 			? {

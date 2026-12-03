@@ -1,16 +1,14 @@
 // A hosted create from a built bake (MachineBake.build, Daytona's way): the image is built by the vendor FROM the
-// spec's image with the daemon and the baked-start entrypoint in it (no seed machine), and a create of it starts with
-// MachineRequest.env alone. The entrypoint, run by the vendor as root as the machine boots, holds the daemon to
-// AGENTRUN_DAEMON_SHA256, closes the session buses and starts init from AGENTRUN_INIT_ARGS: the adapter runs no command
-// before the daemon's bridge, and the checks from inside (hello, the four reads, the gate, the tripwire) are as ever.
-// One whose entrypoint started nothing refuses the create in init's log's words, the image forgotten when its daemon
-// was not this create's. Against the one fake host (test/fake-host.mjs), and baked-start itself under sh with stand-ins
-// for what needs root.
+// spec's image with the daemon and the baked-start entrypoint in it (no seed machine). The entrypoint only idles, so a
+// machine of the image may wait in the vendor's warm pool, and a create of it carries no env (a pool serves none that
+// does). The create then runs ONE command, ready, as for any baked image: the daemon held root's alone and its sha256
+// compared, inside, with this create's (its argument), the session buses closed, then init; the checks from inside
+// (hello, the four reads, the gate, the tripwire) are as ever. A host with a one-shot run (MachineHost.run, Daytona's
+// process/execute) runs it there. Against the one fake host (test/fake-host.mjs), and baked-start under sh.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -19,7 +17,6 @@ import { fakeHost } from "./fake-host.mjs";
 const { HostedProvider } = await import("../dist/hosted/provider.js");
 const scripts = await import("../dist/hosted/scripts.js");
 const { staleBakes } = await import("../dist/hosted/bake.js");
-const { MACHINE_TOKEN_SOURCE } = await import("../dist/index.js");
 
 const SPEC = { image: "img", lifetimeMs: 600_000, network: "none" };
 const TIMEOUTS = { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, listedStableMs: 0, mountMs: 2_000 };
@@ -78,7 +75,7 @@ test("a host that builds: the bake is one build FROM the spec's image with the d
 	await provider.release(first, "delete");
 });
 
-test("a create from a built image: the request names it with the env alone (the daemon's sha256 and init's flags, nothing secret), and the adapter runs no command before the daemon's bridge: no upload, no install, no ready", async () => {
+test("a create from a built image carries no env and no command (a warm pool serves only such a create), then runs ONE command before the bridge, ready: the daemon held to this create's sha256, given as its argument, the buses closed, init started; no upload, no install", async () => {
 	const { fake, provider } = setup({ sockets: ["/tmp/dbus-Y8OW6E3FDx"] });
 	const image = made(await provider.bakeImage("img"));
 	const marks = [];
@@ -86,40 +83,58 @@ test("a create from a built image: the request names it with the env alone (the 
 	const m = fake.machines.get(ref.id);
 	assert.equal(m.request.image, image, "a new machine of the built image");
 	assert.equal(m.labels["agentrun.computer.image"], "img", "its image label is still the spec's");
-	const { env } = m.request;
-	assert.deepEqual(Object.keys(env).sort(), ["AGENTRUN_DAEMON_SHA256", "AGENTRUN_INIT_ARGS"], "exactly these");
-	assert.equal(env.AGENTRUN_DAEMON_SHA256, SHA256);
-	assert.deepEqual(env.AGENTRUN_INIT_ARGS.split(" "), ["--deadline", m.labels["agentrun.computer.deadline"], "--user", "2510:2510", "--own-network", "--max-deadline", m.labels["agentrun.computer.max-deadline"]], "init's flags as start gives them");
-	for (const value of Object.values(env)) {
-		assert.doesNotMatch(value, new RegExp(MACHINE_TOKEN_SOURCE), "no machine token");
-		assert.doesNotMatch(value, /bearer|secret|token|key/i, "nothing that names a credential");
-	}
+	assert.equal(m.request.env, undefined, "no env");
 	assert.equal(m.request.boot, undefined, "no dial boot");
-	assert.equal(m.request.command, undefined, "no command: the image's entrypoint starts init");
-	assert.deepEqual(runsOf(fake, ref.id), ["run stdio"], "the bridge is the first and only command");
+	assert.equal(m.request.command, undefined, "no command: the image's entrypoint idles");
+	assert.deepEqual(runsOf(fake, ref.id), ["run ready", "run stdio"], "ready, then the bridge");
+	assert.deepEqual(
+		fake.verified.filter(({ machine }) => machine === ref.id).map(({ expected }) => expected),
+		[SHA256],
+		"held inside to this create's sha256, its argument",
+	);
 	assert.deepEqual(uploadsOf(fake, ref.id), [], "no upload");
-	assert.equal(m.init?.user, "2510:2510", "init started by the entrypoint");
-	assert.match(m.initLog, new RegExp(`^sha256 ${SHA256}$`, "m"), "the entrypoint read the daemon back before it started it");
-	assert.match(m.initLog, /^closed \/tmp\/dbus-Y8OW6E3FDx$/m, "and closed the session buses first");
-	for (const step of ["upload", "install", "init", "ready", "verify"]) assert.equal(marks.includes(step), false, `no ${step} mark: ${marks.join(", ")}`);
-	assert.ok(marks.includes("hello") && marks.includes("inside"), marks.join(", "));
+	assert.equal(m.init?.user, "2510:2510", "init started by ready");
+	assert.deepEqual(ref.notes, ["session buses in /tmp closed to the computer's user: /tmp/dbus-Y8OW6E3FDx"], "ready closed the session buses before init");
+	for (const step of ["upload", "install", "init", "verify"]) assert.equal(marks.includes(step), false, `no ${step} mark: ${marks.join(", ")}`);
+	assert.ok(marks.includes("ready") && marks.includes("hello") && marks.includes("inside"), marks.join(", "));
 	await provider.release(ref, "delete");
 });
 
-test("a synced folder's create from a built image: the env names the folder too, and the entrypoint makes it the computer user's before init", async () => {
+test("a host with a one-shot run (MachineHost.run, Daytona's process/execute): ready is one call of it, never an exec; the bridge alone is exec'd, and a create that installs runs its boot there too", async () => {
+	const { fake, provider } = setup({ oneShot: true });
+	const first = made(await create(provider));
+	const image = made(await provider.bakeImage("img"));
+	fake.calls.length = 0;
+	const ref = made(await create(provider));
+	assert.equal(fake.machines.get(ref.id).request.image, image);
+	const names = fake.calls.filter(([, machine]) => machine === ref.id).map(([name]) => name);
+	assert.deepEqual(
+		names.filter((name) => name.startsWith("once ") || name.startsWith("exec ")),
+		["once ready", "exec stdio"],
+		names.join(", "),
+	);
+	assert.deepEqual(
+		fake.oneShots.filter(({ machine }) => machine === first.id).map(({ kind }) => kind),
+		["boot"],
+		"the install path's boot, a command with no input, is one call too",
+	);
+	await provider.release(first, "delete");
+	await provider.release(ref, "delete");
+});
+
+test("a synced folder's create from a built image: ready makes the folder the computer user's before init", async () => {
 	const { fake, provider } = setup();
 	made(await provider.bakeImage("img"));
 	// A synced folder is made under a run's claim epoch: its labels name both.
 	const ref = made(await create(provider, { ...SPEC, labels: { "agentrun.run": "r1", "agentrun.epoch": "3" }, mount: { kind: "sync" } }));
 	const m = fake.machines.get(ref.id);
-	assert.deepEqual(Object.keys(m.request.env).sort(), ["AGENTRUN_DAEMON_SHA256", "AGENTRUN_INIT_ARGS", "AGENTRUN_WORKSPACE"]);
-	assert.equal(m.request.env.AGENTRUN_WORKSPACE, "/workspace");
+	assert.equal(m.request.env, undefined);
 	assert.deepEqual(m.box.workspace, { path: "/workspace", type: "dir", owner: "2510:2510", mode: 0o700 });
-	assert.deepEqual(runsOf(fake, ref.id), ["run stdio"]);
+	assert.deepEqual(runsOf(fake, ref.id), ["run ready", "run stdio"]);
 	await provider.release(ref, "delete");
 });
 
-test("a built image whose daemon reads another sha256: the entrypoint starts nothing, and the create is refused at once in init's log's words, its machine deleted and the image forgotten; the next create installs", async () => {
+test("a built image whose daemon reads another sha256: ready starts nothing, and the create is refused in its words, its machine deleted and the image forgotten; the next create installs", async () => {
 	const { fake, provider } = setup({}, { timeouts: { ...TIMEOUTS, helloMs: 8_000 } });
 	const image = made(await provider.bakeImage("img"));
 	assert.deepEqual(
@@ -133,14 +148,14 @@ test("a built image whose daemon reads another sha256: the entrypoint starts not
 	assert.equal(refused.ok, false);
 	assert.equal(refused.error.code, "refused");
 	assert.match(refused.error.message, new RegExp(`the daemon in the baked image ${image} reads sha256 ${"1".repeat(64)}, not ${SHA256}, so it was not started; the image is forgotten, and the next create installs the daemon`));
-	assert.ok(Date.now() - began < 3_000, `refused from init's log, never by waiting out helloMs: ${Date.now() - began} ms`);
+	assert.ok(Date.now() - began < 3_000, `refused by ready's answer, never by waiting out helloMs: ${Date.now() - began} ms`);
 	assert.deepEqual(fake.forgotten, [image], "the image forgotten");
 	const machine = [...fake.machines.values()].find((one) => one.request?.image === image);
-	assert.equal(machine.request.env.AGENTRUN_DAEMON_SHA256, SHA256, "the entrypoint was given the sha256 it refused");
-	assert.equal(
-		runsOf(fake, machine.id).some((what) => what === "run boot" || what.startsWith("run verify")),
-		false,
-		`no install and no verify: the entrypoint refused it (${runsOf(fake, machine.id).join(", ")})`,
+	assert.deepEqual(runsOf(fake, machine.id), ["run ready"], "ready alone: no install, no bridge");
+	assert.deepEqual(
+		fake.verified.filter(({ machine: id }) => id === machine.id).map(({ expected }) => expected),
+		[SHA256],
+		"ready was given the sha256 it refused",
 	);
 	assert.equal(machine.init, undefined, "init never started");
 	assert.equal(machine.deleted, true, "its machine deleted");
@@ -154,16 +169,16 @@ test("a built image whose daemon reads another sha256: the entrypoint starts not
 	await provider.release(next, "delete");
 });
 
-test("a built image whose entrypoint read our daemon but closed no session bus: refused in its words, init never started, and the image is kept (its daemon was ours)", async () => {
-	const { fake, provider } = setup({ sockets: ["/tmp/dbus-held"], socketsFail: "/tmp/dbus-held" }, { timeouts: { ...TIMEOUTS, helloMs: 8_000 } });
+test("a built image whose ready read our daemon but closed no session bus: refused in its words, init never started, and the image is kept (its daemon was ours)", async () => {
+	const { fake, provider } = setup({ sockets: ["/tmp/dbus-held"], socketsFail: "/tmp/dbus-held" });
 	const image = made(await provider.bakeImage("img"));
-	const began = Date.now();
 	const refused = await create(provider);
 	assert.equal(refused.ok, false);
 	assert.equal(refused.error.code, "refused");
-	assert.match(refused.error.message, /init was not started: a session bus in \/tmp was not closed/);
+	assert.match(refused.error.message, /closing the session buses in \/tmp to the computer's user failed/);
 	assert.match(refused.error.message, /failed \/tmp\/dbus-held/);
-	assert.ok(Date.now() - began < 3_000, `${Date.now() - began} ms`);
+	const machine = [...fake.machines.values()].find((one) => one.request?.image === image);
+	assert.equal(machine.init, undefined, "init never started");
 	assert.deepEqual(fake.forgotten, [], "the image stands");
 	assert.equal(fake.images.has(image), true);
 });
@@ -320,7 +335,7 @@ test("network none's tripwire on a computer from a built image: an outside addre
 	const { fake, provider } = setup({ box: { reached: ["1.1.1.1:443"] } });
 	made(await provider.bakeImage("img"));
 	const ref = made(await create(provider));
-	assert.deepEqual(runsOf(fake, ref.id), ["run stdio"], "from the built image");
+	assert.deepEqual(runsOf(fake, ref.id), ["run ready", "run stdio"], "from the built image");
 	assert.equal(typeof ref.tripwire?.then, "function", "the tripwire runs");
 	const tripped = await ref.tripwire;
 	assert.equal(tripped.ok, false);
@@ -356,7 +371,7 @@ test("a build in flight never holds a create: it installs, and the creates after
 	await pause(20);
 	const second = made(await create(provider));
 	assert.equal(fake.machines.get(second.id).request.image, fake.builds[0].name);
-	assert.deepEqual(runsOf(fake, second.id), ["run stdio"]);
+	assert.deepEqual(runsOf(fake, second.id), ["run ready", "run stdio"]);
 	await provider.release(first, "delete");
 	await provider.release(second, "delete");
 });
@@ -402,126 +417,26 @@ test("the sweep after a build deletes this bake's group's old builds alone: neve
 	);
 });
 
-// --- baked-start, run by sh: stand-ins only for what needs root ---
+// --- baked-start, run by sh ---
 
-/**
- * A root dir with a bin of stand-ins: id says root; ls says root's alone (0755, owner 0) but for $OPEN, which anyone can
- * write; chown passes; chmod fails on a path in $STUCK. The daemon is a script that writes its working directory and
- * argv to `started`.
- */
-function shellRoot(name) {
-	const root = mkdtempSync(join(tmpdir(), name));
-	const bin = join(root, "bin");
-	mkdirSync(bin);
-	const stub = (tool, body) => {
-		writeFileSync(join(bin, tool), `#!/bin/sh\n${body}\n`);
-		chmodSync(join(bin, tool), 0o755);
-	};
-	stub("id", 'case "$1" in -u) echo 0 ;; -un) echo root ;; *) echo "uid=0(root)" ;; esac');
-	stub("ls", 'for x; do :; done; if [ "$x" = "${OPEN-}" ]; then echo "drwxrwxrwx 2 1000 1000 4096 Jan 1 00:00 $x"; else echo "drwxr-xr-x 2 0 0 4096 Jan 1 00:00 $x"; fi');
-	stub("chown", "exit 0");
-	stub("chmod", 'for x; do :; done; [ -n "${STUCK-}" ] && [ "$x" = "$STUCK" ] && exit 1; exec /bin/chmod "$@"');
-	const started = join(root, "started");
-	const daemon = join(root, "opt", "computerd");
-	mkdirSync(join(root, "opt"));
-	writeFileSync(daemon, `#!/bin/sh\necho "$(pwd) $*" > ${started}\n`);
-	chmodSync(daemon, 0o755);
-	const sha256 = createHash("sha256").update(readFileSync(daemon)).digest("hex");
-	const paths = { daemon, work: join(root, "work"), socketDir: join(root, "run"), log: join(root, "init.log"), sockets: [`${root}/dbus-*`], hold: "exit 0" };
-	const run = (env = {}, options = {}) => {
-		const script = scripts.bakedStart({ ...paths, ...options });
-		const ran = spawnSync("sh", ["-c", script], { env: { PATH: `${bin}:${process.env.PATH}`, ...env }, encoding: "utf8" });
-		return { code: ran.status, out: ran.stdout + ran.stderr };
-	};
-	const log = () => (existsSync(paths.log) ? readFileSync(paths.log, "utf8") : undefined);
-	return { root, daemon, sha256, started, paths, run, log };
-}
-
-const ARGS = "--deadline 2026-12-03T12:00:00.000Z --user 2510:2510 --own-network --network allow:*.example.com";
-
-test("baked-start, run by sh: the daemon held to the env's sha256, then init started detached from its home with the env's flags, every word in init's log, root's alone", async () => {
-	const { root, sha256, started, paths, run, log } = shellRoot("computer-baked-start-");
+test("baked-start, run by sh: it idles (sleep, exec'd), whatever its env, and starts and writes nothing: a pool's machine waits as it is, and ready does the start", () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-baked-idle-"));
 	try {
-		const ran = run({ AGENTRUN_DAEMON_SHA256: sha256, AGENTRUN_INIT_ARGS: ARGS });
-		assert.equal(ran.code, 0, ran.out);
-		await until("init", () => existsSync(started), 5_000);
-		assert.equal(readFileSync(started, "utf8"), `${paths.work} init ${ARGS}\n`, "from its home, its flags word for word: no glob of *.example.com");
-		assert.match(log(), new RegExp(`^sha256 ${sha256}$`, "m"));
-		assert.doesNotMatch(log(), /not started/);
-		assert.equal(statSync(paths.log).mode & 0o777, 0o600, "the log is root's alone (umask 077)");
-		assert.equal(existsSync(paths.socketDir), true, "the socket directory made");
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		const said = join(root, "said");
+		writeFileSync(join(bin, "sleep"), `#!/bin/sh\necho "sleep $*" >> ${said}\n`);
+		chmodSync(join(bin, "sleep"), 0o755);
+		const script = scripts.bakedStart();
+		assert.doesNotMatch(script, /AGENTRUN_|computerd|\$/, "it reads no env and names no daemon");
+		const env = { PATH: `${bin}:${process.env.PATH}`, AGENTRUN_DAEMON_SHA256: SHA256, AGENTRUN_INIT_ARGS: "--user 2510:2510" };
+		const ran = spawnSync("sh", ["-c", script], { cwd: root, env, encoding: "utf8" });
+		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+		assert.equal(ran.stdout + ran.stderr, "");
+		assert.equal(readFileSync(said, "utf8"), "sleep 2147483647\n", "one sleep: BusyBox's and coreutils' alike (no `infinity`)");
+		assert.deepEqual(readdirSync(root).sort(), ["bin", "said"], "nothing written");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
 
-test("baked-start, run by sh: no sha256 in the env (a machine no create started) starts nothing and writes nothing", async () => {
-	const { root, started, run, log } = shellRoot("computer-baked-none-");
-	try {
-		assert.equal(run({ AGENTRUN_INIT_ARGS: ARGS }).code, 0);
-		await pause(200);
-		assert.equal(existsSync(started), false);
-		assert.equal(log(), undefined);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-test("baked-start, run by sh: a daemon that reads another sha256, or a path another user can write, starts nothing, and says why and BAKED_REFUSED in the log", async () => {
-	const { root, sha256, started, paths, run, log } = shellRoot("computer-baked-refuse-");
-	try {
-		run({ AGENTRUN_DAEMON_SHA256: "0".repeat(64), AGENTRUN_INIT_ARGS: ARGS });
-		await pause(200);
-		assert.equal(existsSync(started), false, "never started");
-		assert.match(log(), new RegExp(`^sha256 ${sha256}$`, "m"));
-		assert.match(log(), new RegExp(`the daemon at ${paths.daemon} reads sha256 ${sha256}, not ${"0".repeat(64)}, so it is not started`));
-		assert.equal(log().trimEnd().split("\n").at(-1), scripts.BAKED_REFUSED);
-		run({ AGENTRUN_DAEMON_SHA256: sha256, AGENTRUN_INIT_ARGS: ARGS, OPEN: join(root, "opt") });
-		await pause(200);
-		assert.equal(existsSync(started), false, "never started");
-		assert.match(log(), /is not root's alone/);
-		assert.equal(log().trimEnd().split("\n").at(-1), scripts.BAKED_REFUSED);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-test("baked-start, run by sh: the session buses are closed before init; one that will not close starts nothing", async () => {
-	const { root, sha256, started, run, log } = shellRoot("computer-baked-bus-");
-	const bus = join(root, "dbus-Y8OW6E3FDx");
-	const server = createServer();
-	await new Promise((done) => server.listen(bus, done));
-	try {
-		chmodSync(bus, 0o777);
-		run({ AGENTRUN_DAEMON_SHA256: sha256, AGENTRUN_INIT_ARGS: ARGS, STUCK: bus });
-		await pause(200);
-		assert.equal(existsSync(started), false, "never started");
-		assert.match(log(), new RegExp(`^failed ${bus}$`, "m"));
-		assert.match(log(), /init was not started: a session bus in \/tmp was not closed/);
-		assert.equal(log().trimEnd().split("\n").at(-1), scripts.BAKED_REFUSED);
-		run({ AGENTRUN_DAEMON_SHA256: sha256, AGENTRUN_INIT_ARGS: ARGS });
-		await until("init", () => existsSync(started), 5_000);
-		assert.match(log(), new RegExp(`^closed ${bus}$`, "m"));
-		assert.equal(statSync(bus).mode & 0o007, 0, "others' access taken off");
-	} finally {
-		server.close();
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-test("baked-start, run by sh: a synced folder is made the computer user's (0700) before init, from the env's path and the flags' user", async () => {
-	const { root, sha256, started, run } = shellRoot("computer-baked-sync-");
-	try {
-		const folder = join(root, "workspace");
-		run({ AGENTRUN_DAEMON_SHA256: sha256, AGENTRUN_INIT_ARGS: ARGS, AGENTRUN_WORKSPACE: folder });
-		await until("init", () => existsSync(started), 5_000);
-		assert.equal(statSync(folder).mode & 0o777, 0o700);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
-});
-
-test("bakedStartEnv: the sha256 and init's flags, and the synced folder where there is one; nothing else", () => {
-	assert.deepEqual(scripts.bakedStartEnv({ sha256: SHA256, flags: ["--deadline", "d", "--user", "1:1"] }), { AGENTRUN_DAEMON_SHA256: SHA256, AGENTRUN_INIT_ARGS: "--deadline d --user 1:1" });
-	assert.deepEqual(scripts.bakedStartEnv({ sha256: SHA256, flags: ["--own-network"], workspace: true }), { AGENTRUN_DAEMON_SHA256: SHA256, AGENTRUN_INIT_ARGS: "--own-network", AGENTRUN_WORKSPACE: "/workspace" });
-});
