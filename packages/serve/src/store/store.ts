@@ -1634,6 +1634,9 @@ export interface SealedSecrets {
 export interface SealedKeys {
   /** The sealed bytes saved under `name`, or undefined when none is. */
   get(name: string): Promise<Uint8Array | undefined>;
+  /** The sealed bytes saved under each of `names` that has a row, by name, in one read: the rows `get` would read for
+   *  those names, none other. */
+  getMany(names: readonly string[]): Promise<Map<string, Uint8Array>>;
   /** Saves `sealed` under `name`, inserted or replaced in place. */
   put(name: string, sealed: Uint8Array): Promise<void>;
   /** Saves `sealed` under `name` only where no row is, in one statement: of two writers racing on one name, one's bytes

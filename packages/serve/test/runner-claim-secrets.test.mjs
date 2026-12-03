@@ -210,11 +210,12 @@ test("a run that sends no model key (held, on a --faux runner, faux-pinned) gran
 
 const { claimModelKey, serverKeyless } = await import("../dist/runner/claim-secrets.js");
 
-/** `store` as a claim reads it, each saved key's row it asks for (store.sealedKeys.get, the one read a saved key is
- *  opened from) put on `reads` by name. */
+/** `store` as a claim reads it, each saved key's row it asks for (store.sealedKeys.get, or getMany's names: the reads a
+ *  saved key is opened from) put on `reads` by name. */
 function counted(store, reads) {
   const sealedKeys = Object.create(store.sealedKeys);
   sealedKeys.get = (name) => (reads.push(name), store.sealedKeys.get(name));
+  sealedKeys.getMany = (names) => (reads.push(...names), store.sealedKeys.getMany(names));
   return { sealedKeys, runs: store.runs };
 }
 

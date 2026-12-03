@@ -58,6 +58,18 @@ export async function getSealedKey(store: { sealedKeys: Pick<SealedKeys, "get"> 
   return "value" in opened ? opened.value : undefined;
 }
 
+/** The values saved under `names`, each opened now as getSealedKey opens it, from one read of their rows: a name with no
+ *  row, or one that does not open, is not in the answer. */
+export async function getSealedKeys(store: { sealedKeys: Pick<SealedKeys, "getMany"> }, sealKey: Buffer, names: readonly string[]): Promise<Map<string, string>> {
+  const opened = new Map<string, string>();
+  if (names.length === 0) return opened;
+  for (const [name, sealed] of await store.sealedKeys.getMany(names)) {
+    const one = openSealed(sealKey, name, sealed, undefined);
+    if ("value" in one) opened.set(name, one.value);
+  }
+  return opened;
+}
+
 /** The key's row goes. */
 export async function removeSealedKey(store: { sealedKeys: Pick<SealedKeys, "remove"> }, name: string): Promise<void> {
   await store.sealedKeys.remove(name);
