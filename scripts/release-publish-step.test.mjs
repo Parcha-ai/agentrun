@@ -112,6 +112,16 @@ if (process.env.LAG_FAIL) process.exit(1);
 console.log('| lag table |');
 `;
 const LAG_LINE = '| lag table |\n';
+// Stub of the timed dist-tag move (scripts/release-tag-move.mjs --package <directory>): logs it with its package and prints a line
+// for the step summary; MOVE_FAIL makes it fail, as a move it could not measure does.
+const move = `import { appendFileSync } from 'node:fs';
+const [flag, pkg, ...rest] = process.argv.slice(2);
+if (flag !== '--package' || !pkg || rest.length) { console.error('unexpected: ' + process.argv.slice(2).join(' ')); process.exit(2); }
+appendFileSync('events.log', 'tag-move ' + pkg + '\\n');
+if (process.env.MOVE_FAIL) process.exit(1);
+console.log('| tag move |');
+`;
+const MOVE_LINE = '| tag move |\n';
 const FLOOR = '0.1.0-beta.68';
 const manifests = { a: { name: '@scope/a', version: '0.1.0-beta.99' }, b: { name: '@scope/b', version: '0.1.0-beta.99' }, c: { name: '@scope/launcher', version: '0.4.38', agentrun: { hostedServeFloor: FLOOR } } };
 // npm's dist-tags for each package unless a run names its own: older than every version this release publishes.
@@ -179,6 +189,7 @@ async function publishRuns(runs) {
     await writeFile(join(dir, 'scripts/publish-dist-tag.mjs'), distTag(`http://127.0.0.1:${server.address().port}${prefix}/`));
     await writeFile(join(dir, 'scripts/release-cut.mjs'), cut);
     await writeFile(join(dir, 'scripts/release-listing-lag.mjs'), lag);
+    await writeFile(join(dir, 'scripts/release-tag-move.mjs'), move);
     await writeFile(join(dir, '.release/release-plan.json'), JSON.stringify({ packages: ['a', 'b', 'c'].map(directory => ({ directory, filename: `${directory}.tgz` })) }));
     // Stub npm: records every command line, and each publish as it starts and, a moment later, as it ends, so publishes that
     // overlap can be seen to; a package named in PUBLISH_FAILS is refused, as npm refuses a publish it cannot complete.
@@ -213,7 +224,7 @@ async function publishRuns(runs) {
       const outputs = Object.fromEntries((await readFile(output, 'utf8')).split('\n').filter(Boolean).map(line => line.split(/=(.*)/s).slice(0, 2)));
       // `summary` is what the steps warned in the step summary; the listing-lag table, always there once the verification ran, is apart.
       const said = await readFile(summary, 'utf8');
-      results.push({ ...result, events: events.slice(seen), asked: [...asked], registryAsked: [...registryAsked], npm: npm.slice(seenNpm), outputs, summary: said.replace(LAG_LINE, ''), lagTable: said.includes(LAG_LINE),
+      results.push({ ...result, events: events.slice(seen), asked: [...asked], registryAsked: [...registryAsked], npm: npm.slice(seenNpm), outputs, summary: said.replace(LAG_LINE, '').replace(MOVE_LINE, ''), lagTable: said.includes(LAG_LINE), moveTimed: said.includes(MOVE_LINE),
         receipts: { a: await receipt('a'), b: await receipt('b'), c: await receipt('c') } });
       seen = events.length;
       seenNpm = npm.length;
@@ -276,6 +287,26 @@ test('each upload npm accepted is recorded with its time, and the lag is measure
   const crashed = await publish({ LAG_FAIL: '1' });
   assert.equal(crashed.status, 0, 'a measurement that fails does not fail the release');
   assert.match(crashed.stdout, /::warning::npm's listing lag could not be measured\./);
+});
+
+// A launcher could go out under a tag nobody installs from and become latest with one `npm dist-tag add`, if npm shows a moved tag
+// fast. Each release times one move on the launcher it uploaded, after its latest was read back, and that only measures.
+test('the launcher this attempt uploaded gets one timed dist-tag move, after its latest is read back; it never fails the release', async () => {
+  const { status, stderr, events, summary, moveTimed } = await publish({});
+  assert.equal(status, 0, stderr);
+  assert.deepEqual(events.filter(event => event.startsWith('tag-move ')), ['tag-move c'], 'the launcher alone');
+  assert.ok(events.indexOf('verified c') < events.indexOf('tag-move c') && events.lastIndexOf('dist-tags c') < events.indexOf('tag-move c'), `after the verification and latest's read-back: ${events.join(', ')}`);
+  assert.ok(events.indexOf('tag-move c') < events.findIndex(event => event.startsWith('listing-lag ')), 'before the listing lags');
+  assert.equal(moveTimed, true);
+  assert.equal(summary, '');
+  const crashed = await publish({ MOVE_FAIL: '1' });
+  assert.equal(crashed.status, 0, 'a move it could not measure does not fail the release');
+  assert.match(crashed.stdout, /::warning::npm's dist-tag move could not be measured for c\./);
+  const held = await publish({ PINS_NEVER: 'c' });
+  assert.deepEqual(held.events.filter(event => event.startsWith('tag-move ')), [], 'a launcher not uploaded is not moved');
+  const [first, again] = await publishRuns([{}, {}]);
+  assert.deepEqual(first.events.filter(event => event.startsWith('tag-move ')), ['tag-move c']);
+  assert.deepEqual(again.events.filter(event => event.startsWith('tag-move ')), [], 'a re-run that found the launcher on npm already moves nothing');
 });
 
 test('a re-run measures only its own uploads: what an earlier attempt uploaded is not measured again', async () => {
