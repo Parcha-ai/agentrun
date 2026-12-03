@@ -2,9 +2,6 @@
 
 ## Unreleased
 
-- A run's runner floor rises to 37 on Postgres, so a runner of an earlier build left claiming from the store stops instead of failing runs it chooses a model for differently.
-  Upgrading: Postgres migration `0037` changes no table and raises the runner floor to 37. A runner of an earlier build could still claim from the store beside this server (its schema knowledge, 36, passed the floor) while choosing a run's model differently from what the server admits: it refused a namespaced gateway id such as `agent-model/fireworks/kimi-k3` by its own name check, after the run's sandbox had started. Drain and stop runners of earlier builds, start this build's server, then start this build's runners. A runner of an earlier build still running reads the floor at its next lease renewal, claims nothing more, hands its runs back and exits 3, logging "its runner floor rose to 37, above the version this runner knows (36)"; one started later is refused at its start. This build's runners name their agentrun version in those words too ("this runner (agentrun <version>) knows …"). On SQLite nothing changes.
-
 ## 0.1.0-beta.83 (2026-12-02)
 
 - `AGENT_MODEL_PI` names pi's own default model, the way `AGENT_MODEL_CODEX` names codex's: a pi agent that names no model runs on it, priced by `AGENT_MODEL_PI_PRICE`, and capabilities list it as pi's `default_model`. claude-agent keeps `AGENT_MODEL` and codex keeps `AGENT_MODEL_CODEX`. Behind a gateway claude-agent runs any id, so setting `AGENT_MODEL` to a pi model would move claude-agent with it; set `AGENT_MODEL_PI` instead. Unset, pi runs on `AGENT_MODEL` as before. `agentrun service install --env` takes both names, and a separate runner is handed them with the server's other model settings. <!-- changes/serve-pi-own-default-model.md -->
