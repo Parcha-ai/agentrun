@@ -15,6 +15,32 @@ const SITES = new Map<string, string>(Object.entries({
   orgo: "orgo.ai", "phone-harness": "phone-harness.com",
 }));
 
+const ALIASES = new Map<string, string>(Object.entries({
+  claude: "anthropic", "claude-agent": "anthropic", "claude-code": "anthropic", "claude-code-cli": "anthropic", "claude-cli": "anthropic", "claude-agent-sdk": "anthropic",
+  codex: "openai", "codex-cli": "openai", "codex-sdk": "openai", "openai-codex": "openai", chatgpt: "openai", jev: "typesafe",
+  "google-vertex": "google", "google-gemini-cli": "google", "meta-llama": "meta", "mistralai": "mistral",
+  "x-ai": "xai", "amazon-bedrock": "amazon", "local-chrome": "chrome", "exa-keyless": "exa",
+}));
+const canonical = (id: string): string => ALIASES.get(id.toLowerCase()) ?? id.toLowerCase();
+
+/** Use the named vendor, taking off only the server's stated routing prefix or OpenRouter's outer route. Never infer
+ *  a vendor from arbitrary model text: an unqualified/custom model retains a generic model icon. */
+export function providerIdForModel(model: string, routePrefix?: string | null): string | undefined {
+  let id = model;
+  if (routePrefix && id.startsWith(`${routePrefix}/`)) id = id.slice(routePrefix.length + 1);
+  if (id.startsWith("openrouter/") && id.slice("openrouter/".length).includes("/")) id = id.slice("openrouter/".length);
+  const slash = id.indexOf("/");
+  return slash > 0 ? canonical(id.slice(0, slash)) : SITES.has(canonical(id)) ? canonical(id) : undefined;
+}
+
+/** Only namespaces that identify their provider. A generic browser/search tool and a custom MCP server don't. */
+export function providerIdForTool(tool: string): string | undefined {
+  if (tool.startsWith("monid:") || tool.startsWith("monid.")) return "monid";
+  if (tool === "decisions.jev") return "typesafe";
+  if (tool === "decisions.parallel") return "parallel";
+  return undefined;
+}
+
 /** The built-in fetch's kernel is unrelated to the hosted Kernel browser provider. */
 export const toolProviderId = (provider: string, tool: string): string => provider === "kernel" && tool !== "browser" ? "kernel-fetch" : canonical(provider);
 export type ProviderIconKind = "provider" | "model" | "harness" | "tool" | "compute";
