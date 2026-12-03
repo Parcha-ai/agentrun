@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,9 @@ const PINS = { version: VERSION, platform: "linux-x64" };
 const CLAIM = { runId: "run-look", epoch: 3 };
 const SEALED = "its files are not the ones its seal names";
 const NOT_HELD = "something in it can be written by someone other than root or this server's user, or links out of it";
+/** The fixture file's times, a whole second: utimes takes a time as a double, which puts a whole second back to the
+ *  nanosecond (a time read with nanoseconds it rounds), so a test can put a file's modification time back exactly. */
+const WHOLE = 1_700_000_000;
 
 /** The runner's and the process's sides of the look, from LOOK_MODULE: a build without them fails here, by name. */
 function sides() {
@@ -58,6 +61,7 @@ async function fixture(t, files = 24) {
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: PACKAGE, version: VERSION }));
   for (let index = 0; index < files; index += 1) writeFileSync(join(pkg, "lib", index % 2 ? "deep" : "", `part-${index}.js`), `export const part = ${index};\n`.repeat(40));
   symlinkSync("lib/part-0.js", join(pkg, "main.js"));
+  utimesSync(join(pkg, "lib", "part-0.js"), WHOLE, WHOLE);
   copyFileSync(entry.lock, join(at, "package-lock.json"));
   copyFileSync(join(locks, "package.json"), join(at, "package.json"));
   await install.sealBake(entry, at, PINS);
@@ -91,12 +95,16 @@ async function runnerLook(fx, claim = CLAIM) {
   return { look, hashed: install.treeProbe.hashed - before };
 }
 
-/** `path` written with `text` (the same size as before), its modification time put back as it was. */
+/** `path` written with `text` (the same size as before), its times put back to the fixture's whole second, to the
+ *  nanosecond: its inode, size and modification time are as they were, and only its change time moved. */
 function rewriteKeepingTimes(path, text) {
-  const st = statSync(path);
-  assert.equal(Buffer.byteLength(text), st.size, "the same size");
+  const was = lstatSync(path, { bigint: true });
+  assert.equal(BigInt(Buffer.byteLength(text)), was.size, "the same size");
   writeFileSync(path, text);
-  utimesSync(path, st.atime, st.mtime);
+  utimesSync(path, WHOLE, WHOLE);
+  const now = lstatSync(path, { bigint: true });
+  assert.deepEqual([now.ino, now.size, now.mtimeNs], [was.ino, was.size, was.mtimeNs], "the same inode, size and modification time");
+  assert.notEqual(now.ctimeNs, was.ctimeNs, "its change time moved");
 }
 
 test("the runner checks the install against its seal once and reads only what changed after; the run's process reads no file of it, walks it once, and takes it", { skip }, async (t) => {
@@ -127,11 +135,14 @@ test("a same-size write since the runner's look, its modification time put back,
 test("a file renamed over another since the runner's look (its bytes and times the same) is refused in the run's process: another inode", { skip }, async (t) => {
   const fx = await fixture(t);
   const { look } = await runnerLook(fx);
-  const st = statSync(fx.file);
+  const was = lstatSync(fx.file, { bigint: true });
   const next = `${fx.file}.next`;
   copyFileSync(fx.file, next);
-  utimesSync(next, st.atime, st.mtime);
+  utimesSync(next, WHOLE, WHOLE);
   renameSync(next, fx.file);
+  const now = lstatSync(fx.file, { bigint: true });
+  assert.deepEqual([now.size, now.mtimeNs, now.mode], [was.size, was.mtimeNs, was.mode], "the same size, modification time and mode");
+  assert.notEqual(now.ino, was.ino, "another inode");
   assert.deepEqual(processCheck(fx, look).found, { why: SEALED });
 });
 
@@ -186,8 +197,7 @@ test("a write landing while the runner reads a file is refused at the runner: no
   const fx = await fixture(t);
   const text = readFileSync(fx.file, "utf8");
   // Its times set again as they were: its bytes the seal's, its change time new, so the runner's look reads it.
-  const st = statSync(fx.file);
-  utimesSync(fx.file, st.atime, st.mtime);
+  utimesSync(fx.file, WHOLE, WHOLE);
   let landed = false;
   install.treeProbe.afterRead = (path) => {
     if (path !== fx.file || landed) return;
