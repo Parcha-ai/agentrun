@@ -4305,7 +4305,7 @@ const PENDING: Json = {
             allowance_left_usd: { type: ["number", "null"], minimum: 0, description: "What was left of that provider's allowance; null when the run gives it none." },
             pool_left_usd: { type: "number", minimum: 0, description: "What was left of the run's pool: the cap less every allowance, less every charge that drew it." },
           },
-          description: "On a run started with allowances (`limits.allowances`): what the refused step could draw when it was refused, to a millionth. Its provider's allowance and the pool together fell short of `needs_usd`. A step whose provider has no allowance and whose pool has nothing left was not refused for want of cap, so raising the cap continues it only if the raise adds to the pool. Absent on a run without allowances, and on a pause written before it was kept.",
+          description: "On a run started with allowances (`limits.allowances`): what the refused step could draw when it was refused, to a millionth. Its provider's allowance and the pool together fell short of `needs_usd`. To continue, a raise must add enough to the pool or to that provider's allowance, including adding an allowance when it has none. Raising another provider's allowance does not help this step. Absent on a run without allowances, and on a pause written before it was kept.",
         },
         said: { type: "string", description: "The cap's refusal, in its words: what was spent, what the refused request needs at the least, and the cap that would run it. At most 2000 characters." },
         at: { type: "string", format: "date-time", description: "When the request was refused." },
