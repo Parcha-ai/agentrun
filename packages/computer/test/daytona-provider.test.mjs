@@ -1443,10 +1443,11 @@ test("a Daytona computer never bakes (no bake hook, on exec or dial): every crea
 	for (const requestId of ["r-no-bake-1", "r-no-bake-2"]) {
 		const made = await provider.create(SPEC, { requestId });
 		assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
-		const runs = fake.events.filter(({ machine, what }) => machine === made.value.ref.id && what.startsWith("run ")).map(({ what }) => what);
-		assert.equal(fake.uploads.filter(({ machine }) => machine === made.value.ref.id).length, 1, `${requestId}: the daemon uploaded`);
+		const { id } = made.value;
+		const runs = fake.events.filter(({ machine, what }) => machine === id && what.startsWith("run ")).map(({ what }) => what);
+		assert.equal(fake.uploads.filter(({ machine }) => machine === id).length, 1, `${requestId}: the daemon uploaded`);
 		assert.equal(runs[0], "run boot", `${requestId}: then installed and init started (${runs.join(", ")})`);
-		assert.equal(fake.machines.get(made.value.ref.id).request.image, SPEC.image, `${requestId}: from the spec's image`);
+		assert.equal(fake.machines.get(id).request.image, SPEC.image, `${requestId}: from the spec's image`);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
 	assert.deepEqual(fake.seeds(), [], "no seed machine");
