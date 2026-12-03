@@ -162,6 +162,8 @@ test("on the machine: a catalog that can't be written into codex-home fails the 
   if (!(machine instanceof Error)) await machine.close();
   assert.ok(machine instanceof Error, 'the acquire fails');
   assert.match(machine.message, /EISDIR|illegal operation on a directory/);
+  // The server's handle goes a moment after its close returns: a proxy left open never goes.
+  for (const end = Date.now() + 5_000; listening() > 0 && Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 20)));
   assert.equal(listening(), 0, 'the model proxy is closed when the acquire fails');
 });
 

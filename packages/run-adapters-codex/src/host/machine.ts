@@ -331,15 +331,16 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       await settled();
       throw err;
     });
+    // The read and the catalog's write, after the proxy started: either failing closes the proxy.
     let read: Awaited<NonNullable<typeof reading>> | undefined;
     try {
       read = await reading;
+      catalog = read?.bytes;
+      if (catalog) upload("codex-home", [{ path: MODEL_CATALOG_FILE, bytes: catalog }]);
     } catch (err) {
       await proxy.close().catch(() => {});
       throw err;
     }
-    catalog = read?.bytes;
-    if (catalog) upload("codex-home", [{ path: MODEL_CATALOG_FILE, bytes: catalog }]);
     // A catalog that could not be read is never silent: the run is told why apply_patch stays listed (the machine's notes).
     const notes = read?.why ? [read.why] : [];
     const lost = new AbortController();
