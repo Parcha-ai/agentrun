@@ -37,6 +37,7 @@ export const ENTRIES = {
   secrets: "serveFile",
   "store/sqlite/worker": "serveFile",
   "workspace/grep-worker": "serveFile",
+  "cli-learning/entry": "serveFile: the Claude Code and Codex hooks `learning connect` writes run it",
   "native/remote-worker-bridge": "a worker command a remote host starts by path",
   // What an image built on this package imports by path: the server's own (docker/ffmpeg-check.mjs,
   // scripts/bake-harnesses.mjs, scripts/dial-conformance.mjs, docker/image-custody-check.mjs) and a derived image's

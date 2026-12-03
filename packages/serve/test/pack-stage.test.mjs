@@ -45,7 +45,10 @@ test("each entry keeps its path under dist/, tsc's other JavaScript is left only
 test("every file the server names through serveFile, and every file the package's manifest points at, is in the bundle", async () => {
   const { out } = await bundled();
   const named = new Set();
-  for (const file of walk(join(PACKAGE, "src")).filter((path) => path.endsWith(".ts"))) for (const [, path] of readFileSync(file, "utf8").matchAll(/serve(?:File|Path)\("([^"]+)"\)/g)) named.add(path);
+  // Any quote: "…", '…' or `…`. A template names the folder before its first ${…}, which must be there.
+  for (const file of walk(join(PACKAGE, "src")).filter((path) => path.endsWith(".ts"))) {
+    for (const [, , path] of readFileSync(file, "utf8").matchAll(/serve(?:File|Path)\((["'`])(.*?)\1\)/g)) named.add(path.includes("${") ? path.slice(0, path.indexOf("${")) : path);
+  }
   assert.ok(named.size > 15, `serveFile names ${named.size} paths`);
   for (const path of named) assert.ok(existsSync(join(out, path)), `${path}, which src/ names through serveFile`);
   const manifest = JSON.parse(readFileSync(join(out, "package.json"), "utf8"));
