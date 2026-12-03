@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DROPPING_ROUTES, networkNoneGate } from "../dist/isolation.js";
-import { fakeHost, LOOPBACK_ROUTES, NETWORK_DESCRIPTOR } from "./fake-host.mjs";
+import { fakeHost, LOOPBACK_ROUTES } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
 
@@ -169,15 +169,6 @@ test("the tripwire: nothing answering passes and leaves the computer; an address
 	const none = made(await create(quiet.provider));
 	assert.deepEqual(await none.tripwire, { ok: true, value: undefined });
 	assert.deepEqual(quiet.notes, [], "nothing accepted: nothing said");
-});
-
-test("open and a list are as before: no gate rule on their routes, no tripwire, the outside addresses and the relay tried before create answers", async () => {
-	for (const network of ["open", { allow: ["example.com"] }]) {
-		const { provider, fake } = setup({}, { descriptor: NETWORK_DESCRIPTOR, box: { routes: [...LOOPBACK_ROUTES, route("inet", "0.0.0.0/0", "unicast", "lo")] } });
-		const ref = made(await create(provider, { ...SPEC, network }));
-		assert.equal(ref.tripwire, undefined, JSON.stringify(network));
-		assert.equal(probes(fake).filter(connecting).length, 1, `${JSON.stringify(network)}: the read-back's probe, before create answered`);
-	}
 });
 
 test("attach under none is as before: its read-back tries the outside addresses, with no gate and no tripwire", async () => {

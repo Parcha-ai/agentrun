@@ -134,7 +134,7 @@ const START = Date.now();
  *  - box: what the daemon reports (hello patch, uid, gid, status, interfaces, reached, accepted, quiet, raised, and
  *    workspace, the stat of a synced folder's directory: { path, type, owner "uid:gid", mode }, else install's); what
  *    network none's gate reads of the probe: routes (default the loopback's alone; null reads routesError back),
- *    nameservers (default 127.0.0.53) and dns (port 53's listeners, default none), and probe "no-gate" for a probe that
+ *    nameservers (default 127.0.0.53; null reads none back) and dns (port 53's listeners, default none), and probe "no-gate" for a probe that
  *    reports none of the three; tripwire, how a probe with targets ends: "hang" (never answers), "exit 1", "garbage"
  *    (stdout not its report) or "error" (exec.run answers an error);
  *  - display: "ok", "never", "dies", or, with the display up, "manager missing" (the window manager computerd starts
@@ -361,7 +361,7 @@ export function fakeHost({
 					raised: m.box.raised ?? [],
 					routes,
 					...(routes === null ? { routesError: m.box.routesError ?? "cannot dump the inet routes over rtnetlink: operation not supported" } : {}),
-					nameservers: m.box.nameservers ?? ["127.0.0.53"],
+					nameservers: m.box.nameservers === undefined ? ["127.0.0.53"] : m.box.nameservers,
 					dns: m.box.dns ?? { listeners: [], incomplete: [] },
 					reached: [...(m.box.reached ?? []), ...relayed.filter((t) => targets.includes(t))],
 					accepted: m.box.accepted ?? targets.filter((t) => !t.endsWith("/udp") && !t.startsWith("[") && t !== RELAY),
