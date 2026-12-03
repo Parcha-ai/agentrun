@@ -9,10 +9,11 @@ import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { extensionOf, typeOf } from "./file-types.js";
 import { mediaSeconds } from "./media-duration.js";
-import { clip, URL_MAX } from "@parcha/agentrun-web";
+import { clip, hostOf, URL_MAX } from "@parcha/agentrun-web";
 import { forModel } from "./result.js";
 import { isWorkspaceError, type Stat, type Workspace, workspaceErrorWords } from "./workspace/index.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
+import type { Robots } from "./fetch-robots.js";
 import { heldAt, saveOnce } from "./save-once.js";
 import { type Slots as SaveSlots, slots as saveSlots } from "./slots.js";
 import { MEDIA_DIR, savePath, WEB_SAVE_TOOL } from "./web-save-path.js";
@@ -35,9 +36,29 @@ export const LENGTH_TYPES = "mp3, wav, mp4 or m4a";
  *  absent for any other file, so an agent can time a cut or price a job billed by length. */
 export type Saved = { ok: true; path: string; bytes: number; content_type: string; duration_s?: number; url: string };
 export type Unsaved = { ok: false; url: string; path?: string; refused: string } | { ok: false; url: string; path?: string; error: string };
-/** The guard's resolver and fetch (a test's, or the fakes'), the caller's signal, a lower cap, and other slots than the
- *  server's (a test's). */
-export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { maxBytes?: number; timeoutMs?: number; slots?: SaveSlots };
+/** The guard's resolver and fetch (a test's, or the fakes'), the caller's signal, a lower cap, other slots than the
+ *  server's (a test's), and `admit`, asked with the URL before it is downloaded and with each redirect's target on a host
+ *  not asked about yet in this download before it is dialled: words refuse the download, nothing more sent (the run's
+ *  robots.txt check, web-run.ts robotsOf). */
+export type SaveOptions = Omit<PublicFetchOptions, "maxBytes"> & { maxBytes?: number; timeoutMs?: number; slots?: SaveSlots; admit?: (url: string) => Promise<string | undefined> };
+
+/** What `admit` refused a redirect's target with, thrown to end the download there (publicDownload beforeRedirect). */
+class AdmitRefused extends Error {}
+
+/** What `ask()` answers, or a rejection with `signal`'s reason as soon as it aborts: a save stopped or out of time waits
+ *  on nothing, and one stopped already asks nothing. What `ask` started goes on for its other waiters (a robots.txt
+ *  read the run's Robots shares). */
+function unlessAborted<T>(signal: AbortSignal, ask: () => Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    ask().then(
+      (value) => (signal.removeEventListener("abort", stop), resolve(value)),
+      (error: unknown) => (signal.removeEventListener("abort", stop), reject(error)),
+    );
+  });
+}
 
 /** The most web_save downloads at once per runner, across its runs (SERVER_SLOTS); the rest wait under their own
  *  deadline. Each holds its file in memory until its one write: its size when its host states its length, about twice
@@ -141,14 +162,34 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   } catch (error) {
     return failed(error);
   }
-  const { BrowserFailureError, publicDownload } = await import("@parcha/pi-browser");
-  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, ...guard } = options;
+  const { timeoutMs = SAVE_TIMEOUT_MS, maxBytes = SAVE_MAX_BYTES, slots = SERVER_SLOTS, admit, ...guard } = options;
+  // The save's time runs from here: its waits on robots.txt, on a slot and on the download all count against it.
   const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(guard.signal ? [guard.signal] : [])]);
   const cut = (error: unknown, waited: string): Unsaved => {
     const name = (error as Error)?.name;
     if (name === "TimeoutError" && !guard.signal?.aborted) return { ok: false, url: shown, path: at, error: `the download did not finish in ${timeoutMs / 1000} s${waited}` };
     return { ok: false, url: shown, path: at, error: wordsOf(error) };
   };
+  // Before a slot is taken or a byte sent: a URL its host's robots.txt does not allow waits for nothing.
+  let said: string | undefined;
+  try {
+    said = admit ? await unlessAborted(signal, () => admit(url)) : undefined;
+  } catch (error) {
+    return cut(error, ": it waited all that time for the host's robots.txt");
+  }
+  if (said !== undefined) return { ok: false, url: shown, path: at, refused: clip(`refused: ${said}`, WORDS_MAX_CHARS) };
+  const asked = new Set([hostOf(url)]);
+  const beforeRedirect = admit
+    ? async (target: string) => {
+        await guard.beforeRedirect?.(target);
+        const host = hostOf(target);
+        if (asked.has(host)) return;
+        const refused = await unlessAborted(signal, () => admit(target));
+        if (refused !== undefined) throw new AdmitRefused(refused);
+        asked.add(host);
+      }
+    : guard.beforeRedirect;
+  const { BrowserFailureError, publicDownload } = await import("@parcha/pi-browser");
   let release: () => void;
   try {
     release = await slots.take(signal);
@@ -159,8 +200,9 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
   try {
     let file: Awaited<ReturnType<typeof publicDownload>>;
     try {
-      file = await publicDownload(url, { ...guard, maxBytes, signal, userAgent: FETCH_USER_AGENT });
+      file = await publicDownload(url, { ...guard, ...(beforeRedirect ? { beforeRedirect } : {}), maxBytes, signal, userAgent: FETCH_USER_AGENT });
     } catch (error) {
+      if (error instanceof AdmitRefused) return { ok: false, url: shown, path: at, refused: clip(`refused: ${error.message}`, WORDS_MAX_CHARS) };
       if (error instanceof BrowserFailureError && error.failure.code === "refused") return { ok: false, url: shown, path: at, refused: clip(error.message, WORDS_MAX_CHARS) };
       return cut(error, "");
     }
@@ -197,8 +239,9 @@ function lengthOf(bytes: Uint8Array, type: string): number | undefined {
 export const savedText = (answer: Saved | Unsaved): string => JSON.stringify(answer);
 
 /** web_save on `work`, its download through `guard` (a test's or the fakes' resolver and fetch, none for the network), its
- *  slots `slots` (none: SERVER_SLOTS). */
-export function webSaveTool(work: () => Promise<Workspace> | Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> | Omit<PublicFetchOptions, "maxBytes" | "signal">, slots?: SaveSlots): ToolRegistration<TSchema, JsonValue> {
+ *  slots `slots` (none: SERVER_SLOTS), each URL checked by `robots` (the run's robots.txt check, its robots.txt fetched
+ *  on the same network as the download; none: not checked). */
+export function webSaveTool(work: () => Promise<Workspace> | Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> | Omit<PublicFetchOptions, "maxBytes" | "signal">, slots?: SaveSlots, robots?: Robots): ToolRegistration<TSchema, JsonValue> {
   return defineTool({
     name: WEB_SAVE_TOOL,
     description: `Download one file from a public URL into this run's folder, where it stays (the run's Files show and play it): use it for a generated image, audio or video a service answered with a link that expires. path is where to save it, relative to the run's folder; a bare name (cat.png) goes under ${MEDIA_DIR}/. A path that already holds a file is refused, never overwritten. The file must be a type its bytes show: an image (png, jpeg, gif, webp), audio (mp3, wav, ogg, m4a) or video (mp4, webm), and the path must have an extension of that type (cat.png, not cat or cat.bin); any other type (a page, a PDF, text) is saved only to a path whose extension names the type the host declares, except text: a file the host sends with no type (application/octet-stream or none) saves to a .txt or a .csv, and one it declares XML saves to a .txt alone, each only when its bytes are UTF-8 text with no NUL. At most ${SAVE_MAX_BYTES / (1024 * 1024)} MiB and ${SAVE_TIMEOUT_MS / 60_000} minutes. A private or local address, a port other than 80 or 443, or a scheme other than http(s) is refused, at every redirect too. Answers JSON: { ok: true, path, bytes, content_type, duration_s?, url } (url the final one, after redirects; duration_s an audio or video file's length in seconds, when its bytes give it: ${LENGTH_TYPES}), or { ok: false, url, refused } when it was refused, { ok: false, url, error } when it failed; nothing is left at the path when it does not save.`,
@@ -213,7 +256,9 @@ export function webSaveTool(work: () => Promise<Workspace> | Workspace, guard: (
     } as unknown as TSchema,
     replay: "unsafe",
     execute: async (args, _api, context) => {
-      const answer = await webSave(args, await work(), { ...(await guard()), ...(context?.abortSignal ? { signal: context.abortSignal } : {}), ...(slots ? { slots } : {}) });
+      const net = await guard();
+      const admit = robots && (async (url: string) => robots.check(url, { ...(net.lookup ? { lookup: net.lookup } : {}), ...(net.fetchImpl ? { fetchImpl: net.fetchImpl } : {}) }));
+      const answer = await webSave(args, await work(), { ...net, ...(context?.abortSignal ? { signal: context.abortSignal } : {}), ...(slots ? { slots } : {}), ...(admit ? { admit } : {}) });
       return forModel(savedText(answer), { details: answer as unknown as JsonValue });
     },
   });

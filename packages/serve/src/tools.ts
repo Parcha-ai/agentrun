@@ -23,7 +23,7 @@ import { isWorkspaceError, localWorkspace, type Workspace } from "./workspace/in
 import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web";
-import { fetchOptions } from "./web-run.js";
+import { fetchOptions, robotsOf } from "./web-run.js";
 import { harnessIds, onAdapter } from "./harness-table.js";
 import { META_TOOLS } from "./meta-tool-names.js";
 import { localFolderOf } from "./workspace/local.js";
@@ -901,7 +901,8 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     nodes: false,
     bind: async (host) => {
       const web = host.web;
-      return installTool(host, "web-save", webSaveTool(() => host.workspace ?? localWorkspace(host.where.work), async () => (web ? fakeSaveOptions(web) : fetchOptions(host.env, FAUX_ENV)), host.saveSlots) as unknown as ToolRegistration);
+      // Each URL checked against its host's robots.txt past the run's first pages of the host, with web_fetch's (robotsOf).
+      return installTool(host, "web-save", webSaveTool(() => host.workspace ?? localWorkspace(host.where.work), async () => (web ? fakeSaveOptions(web) : fetchOptions(host.env, FAUX_ENV)), host.saveSlots, robotsOf(host.env)) as unknown as ToolRegistration);
     },
   },
   // fal on the model gateway (fal-gateway.ts): one fal job through the gateway at AGENT_MODEL_BASE_URL on the run's own

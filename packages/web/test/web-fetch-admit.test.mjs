@@ -30,12 +30,14 @@ async function webWith(t, admit) {
 
 test("a read the admission refuses sends nothing to a provider or the host and answers its words; a part the run holds is never asked about; a refused read is asked about again", async (t) => {
   const asked = [];
+  const urls = [];
   let refuse = false;
-  const { w, reached } = await webWith(t, (host) => (asked.push(host), refuse ? WORDS : undefined));
+  const { w, reached } = await webWith(t, (host, url) => (asked.push(host), urls.push(url), refuse ? WORDS : undefined));
 
   const first = await w.fetch(PUBLIC);
   assert.equal(first.answer.ok, true, JSON.stringify(first.answer));
   assert.deepEqual(asked, ["public.example"], "asked with the host, once, before the read");
+  assert.deepEqual(urls, [PUBLIC], "and with the URL as parsed (its href), for a check of its path");
   assert.deepEqual(reached(), { firecrawl: 1, dialled: 0 });
 
   refuse = true;
@@ -109,7 +111,8 @@ test("a redirect the direct fetch would follow to a host its read was not admitt
   const SPENT = "this run reached its limit of new pages from spent.example";
   const net = hops();
   const asked = [];
-  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: net.guard, admit: (host) => (asked.push(host), host === "spent.example" ? SPENT : undefined) });
+  const urls = [];
+  const w = web.createWeb({ order: { search: [], fetch: ["direct"] }, guard: net.guard, admit: (host, url) => (asked.push(host), urls.push(url), host === "spent.example" ? SPENT : undefined) });
 
   const itself = await w.fetch("http://spent.example/page");
   assert.equal(itself.answer.refused, `refused: ${SPENT}`);
@@ -123,6 +126,7 @@ test("a redirect the direct fetch would follow to a host its read was not admitt
   assert.equal(redirected.answer.via, "direct", "the direct fetch read the first hop");
   assert.deepEqual(net.dialled, ["http://hop.example/spent"], "the spent host is never dialled");
   assert.deepEqual(asked, ["hop.example", "spent.example"]);
+  assert.deepEqual(urls.slice(-2), ["http://hop.example/spent", "http://spent.example/page"], "each with the URL it would read, a redirect's its target");
   assert.deepEqual(redirected.receipt.tries.map(({ provider, outcome, error, failure }) => ({ provider, outcome, error, failure })), [{ provider: "direct", outcome: "error", error: `refused: ${SPENT}`, failure: { class: "refused", code: "ADMIT", message: `refused: ${SPENT}` } }]);
 
   // Admitted: another host's page through two hops on it, then a redirect within the host the read began on, then back
