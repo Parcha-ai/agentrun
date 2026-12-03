@@ -27,6 +27,15 @@ const textOf = (content: unknown): string =>
 
 const later = (a: Message, b: Message): boolean => (a.placed !== undefined && b.placed !== undefined ? a.placed > b.placed : a.order > b.order);
 
+/** When an entry says it was written, as ms: its model message's `timestamp`, else a host's `data.at` (the times the run's
+ *  timeline rows show); undefined for an entry that says neither. */
+export function writtenAt(entry: unknown): number | undefined {
+  if (!isObject(entry)) return undefined;
+  const first = Array.isArray(entry.model) && isObject(entry.model[0]) ? entry.model[0] : undefined;
+  const at = typeof first?.timestamp === "number" ? first.timestamp : isObject(entry.data) ? entry.data.at : undefined;
+  return typeof at === "number" && Number.isFinite(at) && Math.abs(at) <= 8.64e15 ? at : undefined;
+}
+
 export class Turns {
   readonly #messages = new Map<string, Message>();
   readonly #texts = new Map<number, string>();
@@ -176,6 +185,19 @@ export class Turns {
    *  rows. */
   get newestText(): string | undefined {
     return this.#newestText;
+  }
+
+  /** Reads `entries` of the run's CLI session log (journal-reader.ts sessionLogOf), which `note` is not given: a CLI
+   *  harness writes its turn's work there (its model's messages, its own tools' calls and results), and on the run's own
+   *  record only the turn's start and end. Each entry that says when it was written (`writtenAt`) moves the open turn's
+   *  progress up to that time, never back; one of the end-of-run turn (`skip`) does not. */
+  noteWritten(entries: readonly unknown[], skip?: (id: number) => boolean): void {
+    if (!this.open) return;
+    for (const value of entries) {
+      if (!isObject(value) || (typeof value.id === "number" && skip?.(value.id))) continue;
+      const at = writtenAt(value);
+      if (at !== undefined && (this.#progress === undefined || at > this.#progress)) this.#progress = at;
+    }
   }
 
   /** When the turn of a message still open last wrote (its message taken, or an entry or a settlement since), as ms;

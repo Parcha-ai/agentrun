@@ -179,6 +179,40 @@ test("a working run reads working/working and live, its updated_at and last_prog
   assert.equal(moment.terminal, false);
 });
 
+test("a working CLI run's last_progress_at moves with its session log, not only its turn's start", async (t) => {
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const { store, clock } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Do it." }, title: "CLI run", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 3_600_000 });
+  const journal = store.journal(claim);
+  const SESSION = await journal.mintId();
+  const entry = async (conversationId, kind, fields) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind, ...fields } });
+  // The run's own record: the person's message, the session's key and the turn's start, then nothing until the turn ends.
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    await entry(ROOT, "pi.user", { model: [{ role: "user", content: "Do it.", timestamp: T0 }] }),
+    await entry(ROOT, KINDS.sessionKey, { data: { key: "claude:session-1", conversation: SESSION } }),
+    await entry(ROOT, KINDS.turnStart, { data: { at: T0 + 1_000 } }),
+  ], context);
+  // The harness's work, in its session's log: a model message asking for a tool, the tool's result, a host-stamped step.
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: SESSION } },
+    await entry(SESSION, "pi.assistant", { model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "t1", name: "web_fetch", arguments: {} }], timestamp: T0 + 600_000 }] }),
+    await entry(SESSION, "pi.tool-result", { model: [{ role: "tool", toolCallId: "t1", content: [{ type: "text", text: "ok" }], timestamp: T0 + 1_200_000 }] }),
+    await entry(SESSION, "agentrun.phase", { data: { at: T0 + 1_500_000, summary: "Working" } }),
+  ], context);
+  // The runner keeps the run's live row fresh; a tick is no entry of the run's, so it moves no progress on its own.
+  clock.now = T0 + 1_800_000;
+  await store.live.put([{ claim, state: {} }]);
+  const liveDeps = { ...deps, now: () => clock.now };
+
+  const view = await viewOverStore(store, "run-1", liveDeps);
+  assert.equal(view.status, "working");
+  assert.equal(view.last_progress_at, iso(T0 + 1_500_000), "the newest time its session log says it wrote");
+  assert.equal((await summaryOverStore(store, "run-1", liveDeps)).status, "working");
+});
+
 test("a run that asked the person a question reads input_required with a question pending", async (t) => {
   const { store } = await storeOn(t);
   await agent(store);

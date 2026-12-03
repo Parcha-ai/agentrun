@@ -98,9 +98,19 @@ const asRecords = (from: readonly EntryRecord[] | JournalRecords): JournalRecord
 
 /** The run's own record: every entry but those inside a CLI session's conversation (its resume log), whatever their kind. */
 export function recordOf(entries: readonly EntryRecord[]): EntryRecord[] {
-  const sessions = new Set(entries.filter((entry) => entry.kind === KINDS.sessionKey).map((entry) => String(dataOf<SessionKeyData>(entry).conversation)));
+  const sessions = sessionsOf(entries);
   return entries.filter((entry) => !sessions.has(String(entry.conversationId)));
 }
+
+/** The entries `recordOf` leaves out: those inside a CLI session's conversation, where a CLI harness writes its turn's work
+ *  (its model's messages, the calls of its own tools and their results). */
+export function sessionLogOf(entries: readonly EntryRecord[]): EntryRecord[] {
+  const sessions = sessionsOf(entries);
+  return entries.filter((entry) => sessions.has(String(entry.conversationId)));
+}
+
+const sessionsOf = (entries: readonly EntryRecord[]): Set<string> =>
+  new Set(entries.filter((entry) => entry.kind === KINDS.sessionKey).map((entry) => String(dataOf<SessionKeyData>(entry).conversation)));
 
 type PiToolInput = { kind?: string; assistant?: number; callId?: string };
 type PiToolState =
