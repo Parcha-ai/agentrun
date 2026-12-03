@@ -24,7 +24,7 @@ import { nodeThinking } from "./thinking.js";
 import { closeNodeAttempt, runNodeAttempt, type NodeScope } from "./node.js";
 import { DELIVERY_ATTEMPTS, lintRecordRoot, submitFooter, type Disagreement, type RecordContract, type Reviewer } from "./record.js";
 import { workspaceRecordFile } from "./record-file.js";
-import { RecordDoc, recordNudge, recordTool, spendNudge, submitDefinition, type RecordToolOptions } from "./record-tool.js";
+import { RecordDoc, RefusalDoc, recordNudge, recordTool, spendNudge, submitDefinition, type RecordToolOptions } from "./record-tool.js";
 
 /** A node's configuration: what its conversation's prompt and `submit` tool are drawn from. `input` is the node's
  *  prompt state, the JSON object its user text was stringified from, for a reader that shows what the node was given;
@@ -276,10 +276,10 @@ export function nodeRunner(host: NodeHost, options: { name?: string } = {}): {
             // Only the model's own refusal to answer is the item's: an abort, a stale or faulted run and a missing model are the run's.
             throw fail(`${node.label}: the model did not answer (${reason})`, true, { reason, ...(detail !== undefined ? { detail } : {}) }, reason === "model_error");
           }
-          const held = await scope.snapshot(RecordDoc, outcome.conversationId, base);
-          const spent = (held?.attempts ?? 0) >= maxAttempts;
+          const spent = ((await scope.snapshot(RecordDoc, outcome.conversationId, base))?.attempts ?? 0) >= maxAttempts;
           // Spent attempts say what refused the last one (a field that missed the schema), so the run's failure says why.
-          const refused = spent && held?.rejected ? `; the last was refused: ${clipped(held.rejected)}` : "";
+          const last = spent ? (await scope.snapshot(RefusalDoc, outcome.conversationId, base))?.last : null;
+          const refused = last ? `; the last was refused: ${clipped(last)}` : "";
           throw fail(`${node.label} did not submit (${spent ? "its delivery attempts are spent" : "it ended its run without a record"}${refused})`, spent, undefined, spent);
         } catch (error) {
           if (!signal?.aborted) throw error;
