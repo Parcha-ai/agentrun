@@ -8,6 +8,7 @@
 import { ORGO_BASE_IMAGE, ORGO_MACOS_IMAGE, ORGO_WINDOWS_IMAGE } from "../descriptors/orgo.js";
 import { create, type OrgoChannel, type OrgoProvider, type OrgoWebSocketFactory } from "../orgo.js";
 import type { OrgoDesktopProvider } from "../orgo-desktop.js";
+import type { ProviderNote } from "../mount-archil.js";
 import { buildDriftDaemon, DRIFT_VERSION } from "./drift-daemon.js";
 import { type Env, type HostedModuleOptions, requireLive, setOptions } from "./module-kit.js";
 
@@ -40,6 +41,8 @@ export interface OrgoModuleOptions extends HostedModuleOptions {
 	channel?: OrgoChannel;
 	/** The daemon to upload. */
 	daemonPath?: string;
+	/** What the provider says that is no failure (a tripwire's accepted-with-no-answer targets), for the report. */
+	onNote?: ProviderNote;
 }
 
 const live = (env: Env): void => requireLive(env, ENV.live, "the Orgo conformance module makes real computers", "a key for an account you can bill");
@@ -68,7 +71,7 @@ export function conformanceImage({ env = process.env }: Pick<OrgoModuleOptions, 
 	return env[ENV.template] || ORGO_BASE_IMAGE;
 }
 
-function build({ env = process.env, fetch, webSocket, channel }: OrgoModuleOptions, daemonPath: string | undefined): OrgoProvider | OrgoDesktopProvider {
+function build({ env = process.env, fetch, webSocket, channel, onNote }: OrgoModuleOptions, daemonPath: string | undefined): OrgoProvider | OrgoDesktopProvider {
 	const os = osOf(env);
 	if (os !== "linux") return create({ os, ...settingsFromEnv(env), maxLifetimeMs: CONFORMANCE_MAX_LIFETIME_MS, ...(fetch ? { fetch } : {}) });
 	return create({
@@ -77,6 +80,7 @@ function build({ env = process.env, fetch, webSocket, channel }: OrgoModuleOptio
 		...(fetch ? { fetch } : {}),
 		...(webSocket ? { webSocket } : {}),
 		...(channel ? { channel } : {}),
+		...(onNote ? { onNote } : {}),
 		...(daemonPath === undefined ? {} : { daemonPath }),
 	});
 }

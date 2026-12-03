@@ -245,20 +245,29 @@ Where a vendor reads no network policy back, `computerd probe` stands for one, a
 **nothing answers within 10 s**: a target counts as reached only when bytes come back from it. One rule for every
 provider.
 
-- **The gate, before the first call.** A hosted provider (Modal, E2B and the others built on `HostedProvider`)
-  starting a computer with network none proves it from the sandbox's own state before `create` answers, in the
-  targetless probe it already runs for its uid, gid and kernel (no exec of its own): no interface up but `lo`, no route
-  out (no default route, IPv4 or IPv6, and none on another interface; an `unreachable`, `blackhole` or `prohibit`
-  route drops what it matches and is no way out), and no resolver the namespace can reach (`nameservers` read, and no
-  port-53 listener in the namespace). Routes, nameservers or listeners it could not read prove nothing and refuse
-  alike. On any refusal the computer is deleted and `create` fails `refused` in words, such as `network: declared
-  none, read back a route out: inet unicast 0.0.0.0/0 dev eth0`; the run's first call never goes out. It costs one
-  route dump (about 1 ms) and the port-53 listing's reads, which run beside the rest of the probe. Open and allow are
-  not gated; attach and `network(ref)` read as before. A unix socket that reaches out of the sandbox is not a route and
-  is not read here.
-- **The tripwire, beside the first call.** The outside-address probe (the targets below) no longer runs before
-  `create` answers: it starts once the gate passed and runs beside the run's first calls, as
-  `CreatedComputer.tripwire`. The claim sends each call at once and holds its answer until the tripwire settles. On
+- **The gate, before the first call, on every network.** A hosted provider (Modal, E2B and the others built on
+  `HostedProvider`) starting a computer proves from the sandbox's own state before `create` answers, in the targetless
+  probe it already runs for its uid, gid and kernel (no exec of its own), that its programs have no way out of their
+  namespace: no interface up but `lo`, no route out (no default route, IPv4 or IPv6, and none on another interface; an
+  `unreachable`, `blackhole` or `prohibit` route drops what it matches and is no way out), and no resolver the
+  namespace can reach (`nameservers` read, and no port-53 listener in the namespace). The rule is the same under none,
+  open and a list: under open or a list the programs' namespace is network none's, and they reach out only through
+  init's relay on their own loopback (`127.0.0.1:3128`), which carries each connection over a Unix socket to the
+  egress proxy outside, where names resolve; so no resolver is needed inside. Routes, nameservers or listeners it could
+  not read prove nothing and refuse alike. On any refusal the computer is deleted and `create` fails `refused` in
+  words naming the network declared, such as `network: declared none, read back a route out: inet unicast 0.0.0.0/0
+  dev eth0`, `network: declared open, …` or, for a list, by its count, `network: declared allow (3 hosts), …`; the
+  run's first call never goes out. It costs one route dump (about 1 ms) and the port-53 listing's reads, which run
+  beside the rest of the probe. Orgo's Linux desktop (network none alone) runs the same gate at create, and on an
+  agent's computer whose daemon an attach installs again. Attach and `network(ref)` read as before. A unix socket that
+  reaches out of the sandbox is not a route and is not read here.
+- **Open and a list: the outside addresses before the answer.** After the gate, a computer under open or a list tries
+  the outside addresses and init's relay before `create` answers, as before: a direct answer from any outside address
+  refuses it, the relay must answer, and the proxy's policy file must serve the form asked. The outside is reachable
+  through the proxy there, so this is its tripwire, run before the answer; it gets no `CreatedComputer.tripwire`.
+- **The tripwire, beside the first call (network none).** The outside-address probe (the targets below) no longer runs
+  before `create` answers: it starts once the gate passed and runs beside the run's first calls, as
+  `CreatedComputer.tripwire`. On Orgo it tries Orgo's agent's ports on both loopbacks beside the outside addresses. The claim sends each call at once and holds its answer until the tripwire settles. On
   any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
   deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
   is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
@@ -1612,7 +1621,8 @@ of its own (`runAsync`, `suppressInputEcho`), its argv one shell line, its outpu
 its exit code from the session once that stream ends (the toolbox ends it once the command's exit code is written,
 `apps/daemon/internal/util/log_reader.go`), so a command that runs for hours costs no call while it runs. These are
 `framedExec`'s pieces (`src/hosted/framed-exec.ts`). The session is deleted once the command ends, or when the
-provider ends it:
+provider ends it. A command whose exit code was read answers without waiting for that DELETE. A DELETE that fails is
+reported through `onNote`, and the sandbox's delete waits for those still in flight:
 
 1. Upload the static binary through the toolbox's file upload, to `/tmp/agentrun-computerd-<random>`:
    `/files/upload-v2`, or `/files/upload` when the toolbox answers 404 for it. An older toolbox, as a self-hosted
@@ -1620,7 +1630,10 @@ provider ends it:
    on the older route.
 2. Install it with the shared install script: root-owned, mode 755, at
    `/opt/agentrun/computerd`, and make `/work` (its home) and `/run/agentrun` (its socket's directory). As root, or
-   through passwordless `sudo`; a sandbox with neither is refused in the script's words. The script prints the
+   through passwordless `sudo`; a sandbox with neither is refused in the script's words. Steps 2 and 3 are one session
+   command after the upload (an Archil computer's are two, its folder mounted between them). The binary is written
+   beside its path and moved into place only once it reads the uploaded sha256; one that reads another is removed and
+   refused, and init is never started. The script prints the
    installed binary's sha256 (`sha256sum`, BusyBox's or coreutils'), which must be the uploaded one's. It makes
    `/opt/agentrun` root's, mode 755, even when the snapshot already had it, removes whatever was at the daemon's path
    first, and then holds the whole path to one rule: the binary, `/opt/agentrun`, `/opt` and `/` each owned by root
@@ -1838,7 +1851,7 @@ no exec and no upload: create sends the boot env as `CreateSandbox.env`, `AGENTR
 words), create starts `agentrun-dial` itself in a toolbox session of its own, `agentrun-dial`: one async session
 command, as root, that sets `umask 077` (so init's start log is root's alone whatever the toolbox's umask, and the
 computer's programs inherit 077),
-then `&&` takes others' access off each socket `/tmp/dbus-*` names (the sockets step the exec path runs before init),
+then `&&` takes others' access off each socket `/tmp/dbus-*` names (as the exec path's start does before it starts init),
 then `&& AGENTRUN_ATTACH_URL='<url>' exec /usr/local/bin/agentrun-dial`, so a step that fails starts nothing. It is the
 launch line E2B's dial runs (`dialLaunch`), with no rootOnly paths here. The URL is no secret; the token stays in the sandbox's
 env, which the command inherits, and is on no command line. A session Daytona refuses fails create in its words, and
@@ -2117,8 +2130,9 @@ E2B's envd is the sandbox's first process, a systemd service with `Restart=alway
    taken off group and other users. It fails create if any entry is still not root's alone. It runs before anything of create's is in the
    sandbox, so the daemon's install and the Archil helper's sha256 check read what only root can change. Then
    `files.write` uploads the daemon as root to `/tmp/agentrun-computerd-<random>` (`index.mjs:2332-2435`), and the
-   same install command as Daytona's (`src/hosted/scripts.ts`) moves it to `/opt/agentrun/computerd`, root-owned, and
-   prints its sha256, which must be the uploaded one's, and who installed it (a create note).
+   same install as Daytona's (`src/hosted/scripts.ts`) moves it to `/opt/agentrun/computerd`, root-owned, and
+   prints its sha256, which must be the uploaded one's, and who installed it (a create note). As on Daytona, the
+   install and step 4 are one command (two for an Archil computer).
 4. The adapter's start command, a background command as root, starts `computerd init --deadline <time> --user
    2510:2510 --own-network --max-deadline <create's time plus the cap>` with `DISPLAY=:0`, in a clean environment,
    detached: in a session of its own (`setsid`), its output to `/run/agentrun-init.log`, so the command ends at once

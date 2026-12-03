@@ -1,6 +1,6 @@
 // image-custody.sh's check, run inside the container (`docker exec -i ... node --input-type=module -`), as the server's
 // user: one agent on the faux model (image-custody-faux.mjs), its revision on an OpenAI model and granted web_search, then
-//   - a run that reports what its process holds (Parallel's key alone, its web_search's: the faux model sends no key, so
+//   - a run that reports what its process holds (Firecrawl's key alone, its web_search's, ahead of Parallel's the server also holds: the faux model sends no key, so
 //     no model provider's) and reaches, and the status the helper left it (its uid, its groups, its
 //     capabilities, no_new_privs);
 //   - two live runs at once: one holding its turn (the beacon: a file in its folder, a program in a session of its own),
@@ -55,7 +55,7 @@ for (let i = 0; ; i++) {
 }
 const capabilities = (await api("GET", "/capabilities")).body;
 if (capabilities?.run_isolation !== "uid") fail(`the capabilities say run_isolation ${JSON.stringify(capabilities?.run_isolation)}, not "uid"`);
-// On an OpenAI model, granted web_search: the faux model answers and sends no key, so Parallel's key, the one its
+// On an OpenAI model, granted web_search: the faux model answers and sends no key, so Firecrawl's key (first, ahead of Parallel's), the one its
 // web_search runs on, is the one key its run's process needs; no model provider's key, not its revision's model's.
 const made = await api("POST", "/agents", { definition: { id: "custody", version: 1, name: "custody", instructions: "Answer.", skills: [], tools: ["web_search"], model: "openai/gpt-6.1-sol" } });
 if (made.status !== 201) stop(`the agent was not made (${made.status} ${JSON.stringify(made.body)})`);
@@ -103,10 +103,10 @@ const report = await finished(run);
 const held = Object.entries(report.handed).filter(([, has]) => has).map(([name]) => name);
 console.log(`REPORT handed=${held.join(",")} inEnv=${report.inEnv.join(",")}`);
 console.log(`REPORT dataOwner=${report.dataOwner} run=${JSON.stringify(report.run)} child=${JSON.stringify(report.child)}`);
-if (!held.includes("PARALLEL_API_KEY")) fail("the run's process was not handed the key of the tool it is given (Parallel's, for web_search)");
+if (!held.includes("FIRECRAWL_API_KEY")) fail("the run's process was not handed the key of the tool it is given (Firecrawl's, for web_search)");
 const modelKeys = held.filter((name) => MODEL_KEYS.includes(name));
 if (modelKeys.length) fail(`the run's process was handed ${modelKeys.join(", ")}: a faux run's model sends no key`);
-if (held.join() !== "PARALLEL_API_KEY") fail(`the run's process was handed ${held.join(", ")}, not its tool's key alone`);
+if (held.join() !== "FIRECRAWL_API_KEY") fail(`the run's process was handed ${held.join(", ")}, not its tool's key alone`);
 if (report.inEnv.length) fail(`the run's process has ${report.inEnv.join(", ")} in its environment`);
 for (const [who, seen] of [["the run's process", report.run], ["a program the run starts", report.child]]) {
   if (seen.error) {

@@ -47,7 +47,7 @@ export interface ProbeReport {
 	quiet?: string[];
 	raised?: string[];
 	/**
-	 * What network none's gate reads (isolation.ts networkNoneGate), as the probe wrote it, held to its shape there: the
+	 * What the network gate reads (isolation.ts networkGate), as the probe wrote it, held to its shape there: the
 	 * namespace's routes over rtnetlink (null with routesError when the dump failed), the nameservers resolv.conf names,
 	 * and the sockets listening on port 53 (dns: listeners and what could not be read).
 	 */

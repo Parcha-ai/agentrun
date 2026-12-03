@@ -27,7 +27,7 @@ export const GUARD: Guard = {
   html: async (html, url, options) => (await import("@parcha/pi-browser")).readPage(html, url, options),
 };
 
-export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Parallel key in Settings → API Keys to search with a key.";
+export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Firecrawl key (or a Parallel key) in Settings → API Keys to search with a key.";
 
 /** Under `--faux` only: a module whose default export gives `{ lookup, fetchImpl }` for the fetch. */
 export const FAUX_WEB_ENV = "AGENTRUN_SERVE_FAUX_WEB";
@@ -36,6 +36,9 @@ export const FAUX_EXA_ENV = "AGENTRUN_SERVE_FAUX_EXA";
 /** Under `--faux` only: the URL of a fake MCP server asked in place of keyless Firecrawl. With none named, Firecrawl is
  *  never asked. */
 export const FAUX_FIRECRAWL_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL";
+/** Under `--faux` only: a module whose default export is the fetch Firecrawl on its key (its /v2/search and /v2/scrape)
+ *  goes through, as AGENTRUN_SERVE_FAUX_PARALLEL is Parallel's. */
+export const FAUX_FIRECRAWL_KEYED_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL_KEYED";
 
 /** The fetch's resolver and transport: the faux module's under `--faux` with one named, else none. */
 export async function fetchOptions(env: NodeJS.ProcessEnv, fauxEnv: string): Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> {
@@ -196,6 +199,7 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),
+      firecrawl: async (...args) => ((await fauxFetch(env, FAUX_FIRECRAWL_KEYED_ENV)) ?? fetch)(...args),
       ...(env[FAUX_ENV] && env[FAUX_EXA_ENV] ? { "exa-keyless": async (...args: Parameters<typeof fetch>) => (await fauxFetch(env, FAUX_EXA_ENV))!(...args) } : {}),
     },
     words: { rateLimited: RATE_LIMITED },
