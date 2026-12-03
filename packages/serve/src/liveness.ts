@@ -41,6 +41,8 @@ export class LoopWatch {
   /** Each late tick within the window: when it came and how late. */
   #holds: { at: number; ms: number }[] = [];
   #timer: NodeJS.Timeout | undefined;
+  /** Told of each hold of stallMs or more, once it is over (onStall). */
+  #stalls: ((heldMs: number) => void)[] = [];
 
   constructor({ stallMs = DEFAULT_LIVE_STALL_MS, now = () => performance.now(), tickMs = LIVE_TICK_MS, windowMs = LIVE_WINDOW_MS }: { stallMs?: number; now?: () => number; tickMs?: number; windowMs?: number } = {}) {
     this.stallMs = stallMs;
@@ -64,6 +66,12 @@ export class LoopWatch {
     this.#timer = undefined;
   }
 
+  /** Tells `told` of each hold of stallMs or more, with how long it was (ms), at the tick that ends it: the work under
+   *  way then, or ended within it, is what held the loop (loop-doing.ts). A listener's throw is its own. */
+  onStall(told: (heldMs: number) => void): void {
+    this.#stalls.push(told);
+  }
+
   /** One tick: how late it came since the one before is a hold of the loop. */
   tick(): void {
     const at = this.#now();
@@ -71,6 +79,14 @@ export class LoopWatch {
     this.#last = at;
     if (late > 0) this.#holds.push({ at, ms: late });
     this.#forget(at);
+    if (late < this.stallMs) return;
+    for (const told of this.#stalls) {
+      try {
+        told(late);
+      } catch {
+        // Its own.
+      }
+    }
   }
 
   /** The loop's longest hold within the window, a hold still going (the tick that is late now) among them. */

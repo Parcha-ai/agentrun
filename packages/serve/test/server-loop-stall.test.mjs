@@ -1,0 +1,157 @@
+// A server whose event loop is held says so, and says what held it. Its loop watch (liveness.ts) tells each hold past its
+// stall bound once it is over (onStall), and the server writes a `server_loop_stall` line naming the work that overlapped
+// it (loop-doing.ts): the requests it was serving, the listings it was building, the webhook notices it was reading, each
+// with how long it ran, longest first. Every minute a `server_gauge` line says the loop's delay (median, 99th percentile,
+// longest), its heap and resident memory, and the work under way. A stall that once left only 500s and connections ended
+// as idle names its own work.
+import assert from "node:assert/strict";
+import http from "node:http";
+import { test } from "node:test";
+import { serve } from "./support.mjs";
+
+const { LoopWatch } = await import("../dist/liveness.js");
+const { DOING_KEPT, DOING_NAMED, LoopDoing, loopDoing } = await import("../dist/loop-doing.js");
+const { SERVER_GAUGE_EVERY_MS, serverGaugeLine, startServerGauge } = await import("../dist/server-gauge.js");
+
+const MIB = 1024 * 1024;
+const fieldsOf = (line) => Object.fromEntries([...line.matchAll(/(\w+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
+
+/** A LoopWatch on a clock the test moves, ticked by the test: `advance(ms)` moves the clock and ticks once. */
+function watchOnClock(stallMs = 2_000) {
+  let now = 0;
+  const watch = new LoopWatch({ stallMs, now: () => now, tickMs: 250, windowMs: 5_000 });
+  return { watch, advance: (ms) => ((now += ms), watch.tick()) };
+}
+
+test("the loop watch tells each hold of its stall bound or more, once it is over, with how long it was; a shorter one, none", () => {
+  const clock = watchOnClock(2_000);
+  const told = [];
+  clock.watch.onStall((ms) => told.push(ms));
+  clock.watch.onStall(() => {
+    throw new Error("a listener's throw is its own");
+  });
+  clock.advance(250);
+  clock.advance(250 + 1_999);
+  assert.deepEqual(told, [], "1999 ms late: no stall");
+  clock.advance(250 + 2_000);
+  clock.advance(250 + 27_000);
+  assert.deepEqual(told, [2_000, 27_000]);
+});
+
+test("the work during a hold: under way now, or ended within it, longest first; work that ended before it, or a second end, counts for nothing", () => {
+  let now = 0;
+  const doing = new LoopDoing(() => now);
+  const listing = doing.begin("listing run-1");
+  now = 10;
+  const early = doing.begin("GET /v2/agents");
+  now = 20;
+  early();
+  now = 100;
+  const read = doing.begin("GET /v2/runs/run-2");
+  now = 110;
+  const live = doing.begin("GET /v2/live");
+  now = 112;
+  live();
+  live();
+  now = 120;
+  assert.equal(doing.inFlight(), 2);
+  // The last 50 ms: 70 to 120.
+  assert.deepEqual(doing.during(50), [
+    { label: "listing run-1", ms: 120 },
+    { label: "GET /v2/runs/run-2", ms: 20 },
+    { label: "GET /v2/live", ms: 2 },
+  ]);
+  listing();
+  read();
+  assert.equal(doing.inFlight(), 0);
+  assert.deepEqual(doing.during(1).map((work) => work.label), ["listing run-1", "GET /v2/runs/run-2"], "ended at the hold's end: still in it");
+});
+
+test("the work during a hold names at most DOING_NAMED, and keeps only the last DOING_KEPT that ended", () => {
+  let now = 0;
+  const doing = new LoopDoing(() => now);
+  for (let i = 0; i < DOING_KEPT + 10; i++) {
+    const end = doing.begin(`work-${i}`);
+    now += 1;
+    end();
+  }
+  const named = doing.during(1_000_000);
+  assert.equal(named.length, DOING_NAMED);
+  // Each ran 1 ms: a tie, so what is kept is what is named, and none of the first ten is kept.
+  const kept = new Set();
+  for (let window = 1; window <= DOING_KEPT + 20; window++) for (const one of doing.during(window)) kept.add(one.label);
+  assert.ok(!kept.has("work-0") && !kept.has("work-9"), "the first ten are gone");
+  assert.ok(kept.has(`work-${DOING_KEPT + 9}`), "the last is kept");
+  assert.deepEqual(new LoopDoing(() => now).during(1_000), [], "nothing under way, nothing ended: none");
+});
+
+test("the gauge line: the loop's delay median, 99th percentile and longest, heap used and total, resident memory, and the work under way", () => {
+  assert.equal(SERVER_GAUGE_EVERY_MS, 60_000);
+  const line = serverGaugeLine({ p50Ms: 10.4, p99Ms: 210.6, maxMs: 27_695.2, heapUsedBytes: 512 * MIB, heapTotalBytes: 700 * MIB, rssBytes: 1_100 * MIB, inFlight: 7 });
+  assert.match(line, /event=server_gauge /);
+  const fields = fieldsOf(line);
+  assert.deepEqual(
+    [fields.loop_p50_ms, fields.loop_p99_ms, fields.loop_max_ms, fields.heap_used_mib, fields.heap_total_mib, fields.rss_mib, fields.in_flight],
+    ["10", "211", "27695", "512", "700", "1100", "7"],
+  );
+});
+
+test("the gauge says its line every interval until stopped, with this process's figures", async () => {
+  const lines = [];
+  const gauge = startServerGauge({ write: (line) => lines.push(line), inFlight: () => 3, everyMs: 30 });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  gauge.stop();
+  const said = lines.length;
+  assert.ok(said >= 2, `${said} lines`);
+  const fields = fieldsOf(lines.at(-1));
+  assert.equal(fields.in_flight, "3");
+  assert.ok(Number(fields.rss_mib) > 0 && Number(fields.heap_used_mib) > 0);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(lines.length, said, "none after its stop");
+});
+
+test("a server whose loop is held past its bound logs server_loop_stall with how long, naming the request it was serving and one that ended within the hold", { timeout: 120_000 }, async (t) => {
+  const clock = watchOnClock(2_000);
+  const lines = [];
+  const server = await serve(t, { runner: false, loopWatch: clock.watch, log: (line) => lines.push(line) });
+  const { port } = new URL(server.url);
+  // A request under way: its body is still coming.
+  const pending = http.request({ host: "127.0.0.1", port, method: "POST", path: "/v2/runs?x=secret-query", headers: { "content-type": "application/json", "content-length": "1000" } });
+  pending.on("error", () => undefined);
+  pending.write("{");
+  t.after(() => pending.destroy());
+  for (let i = 0; i < 100 && loopDoing.inFlight() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  // One answered just now.
+  assert.equal((await fetch(`${server.url}/v2/live`)).status, 200);
+  clock.advance(250);
+  assert.equal(lines.filter((line) => line.includes("event=server_loop_stall")).length, 0, "no stall yet");
+  clock.advance(250 + 3_000);
+  const stalls = lines.filter((line) => line.includes("event=server_loop_stall"));
+  assert.equal(stalls.length, 1, lines.join("\n"));
+  const fields = fieldsOf(stalls[0]);
+  assert.equal(fields.held_ms, "3000");
+  assert.match(fields.doing, /POST \/v2\/runs \d+ms/, "the request under way");
+  assert.doesNotMatch(fields.doing, /secret-query/, "never its query");
+  // The live request ended in real time within 3000 ms of the stall line.
+  assert.match(fields.doing, /GET \/v2\/live \d+ms/, "the request that ended within the hold");
+});
+
+test("a listing's build is work under way while it builds: a stall during it names the run", { timeout: 60_000 }, async (t) => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { createLister } = await import("../dist/run-listing.js");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent", name: "Listed" }, { id: "rev", kind: "agentic", body: { instructions: "Work." } });
+  await store.runs.create({ id: "run-listed", agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
+  const deps = { origin: "http://127.0.0.1:7340", serverSecrets: () => [] };
+  const lister = createLister(store, () => deps, { idleMs: Infinity });
+  t.after(() => lister.stop());
+  let during;
+  // Read while the build is under way: the build's own store read of the run.
+  const runs = store.runs;
+  const get = runs.get.bind(runs);
+  runs.get = async (...args) => ((during ??= loopDoing.during(0).map((one) => one.label)), get(...args));
+  t.after(() => void (runs.get = get));
+  await lister.build("run-listed", (await store.runs.listMark("run-listed")) ?? 0, deps);
+  assert.ok(during?.includes("listing run-listed"), JSON.stringify(during));
+});
