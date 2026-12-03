@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.163 (2026-12-03)
+
+- A codex agent can now use a tool whose input schema holds `propertyNames`, `contains` (with `minContains` and `maxContains`) or `dependentRequired`. Before, the save was refused with a 422 ("propertyNames is not supported by Codex 0.164.0 (it drops or retypes it)"), which kept monid's `exa/answer` off codex over a `propertyNames` in its `body.outputSchema`. Codex 0.164.0 only drops these keywords and keeps the node's type, as measured on the pinned binary (`test/fixtures/schema-column.json`). The adapter now writes each rule into the tool's description with its value spelled out. A rule that every value meets, like `propertyNames: { "type": "string" }`, adds nothing. When a rule can be broken, the adapter checks each call against the tool's original schema before the tool runs. A call that breaks it gets an error naming the rule and is not run. A schema the check can't compile is refused when the session is checked. The kernel exports the check as `toolArgumentProblems(schema, args)` and `toolArgumentCheckProblem(schema)`. <!-- changes/codex-dropped-schema-keywords.md -->
+
+## 0.1.0-beta.160 (2026-12-03)
+
+- A new Codex session starts its machine and Codex's app-server when it opens, and initializes it, while the host still writes the run's first message: the first turn starts on a process that is up, where it used to spawn and initialize one after the send. Nothing of the run's input reaches the process before the send: the thread, its instructions and the turn start after it. A session that ends before its first message (closed, or its host's signal) kills the early process and closes its model proxy. A session that already has a thread (a later message, a resumed run) starts Codex at its send, as before, and so does a session with Codex's built-ins on. The session's model proxy now starts while Codex's bundled model catalog is read, not after it. <!-- changes/codex-app-server-at-open.md -->
+
+## 0.1.0-beta.159 (2026-12-03)
+
+- A Codex run whose answer OpenAI refuses on a safety policy now fails `moderated` with the content-filter words ("The model provider stopped this answer (its content filter). Rephrase the request, or try another model."), as a content-filter stop does. Before, it failed `run_failed` with OpenAI's own text, which tells the reader to apply for an OpenAI access program. Such a refusal comes as error code `cyber_policy` or `bio_policy`, either on a stream that ends `response.failed` or on a 400's body. The model proxy reads that code, never the words, and ends the turn after the one refused request. A side call's refusal is still left to Codex. Any other failed answer or 400 goes through as before. <!-- changes/codex-safety-refusal-moderated.md -->
+
+## 0.1.0-beta.157 (2026-12-03)
+
+- A Codex code-mode script that reports progress with `notify()` while it runs past its yield no longer fails its turn with "codex-code-mode-host did not run the model's script: Codex answered it with no script status: <the notified text>". Codex writes each `notify()` value as one more output under the script's `exec` call, and the adapter took the first one for Codex's answer. It now reads the script's status only from Codex's own answers: the `exec`'s, and each `wait`'s on its cell. A host that really did not run the script still fails the turn, including after the script notified. <!-- changes/codex-notify-not-unrun.md -->
+
+## 0.1.0-beta.143 (2026-12-03)
+
+- A model proxy starts reading the o200k_base vocabulary when it starts, for a Codex policy whose model o200k_base counts, so the session's first request no longer waits half a second to a second for the read in a fresh process. A `ProviderPolicy` names that work with the new `prepare()`, which the proxy calls at its start and never awaits; the kernel's `o200kLoad()` is the vocabulary's. The vocabulary is parsed in slices with the event loop let run between them, and in half the time it took, so the early read never holds up the session's own start. A read that fails is met by the first count as before: the request keeps its byte bound and the failure is logged on it. <!-- changes/o200k-load-at-proxy-start.md -->
+
+## 0.1.0-beta.126 (2026-12-03)
+
+- A codex session no longer keeps a copy of its history for every turn it took. Each drive left a listener on the session's signal, which lives as long as the session, and the listener held the drive's whole frame: its model proxy with the request it last sent, and the rollout's lines. A run's memory grew with the square of its turns, about 380 MB of heap after 60 short turns, and now grows with its history (100 MB, most of it the test's own store). A codex run now reserves 256 MiB, not 192: Codex's app-server grows with the thread until Codex compacts it, from 37 MB of anon at the first turn to 114 MB with a 2.5 MB request, so a host holds fewer codex runs at once (an 8 GB one 31, not 42). <!-- changes/codex-drive-listeners-run-weight.md -->
+
+## 0.1.0-beta.110 (2026-12-02)
+
+- A run's GenAI trace can now carry its content, opt-in and off by default. With `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` (or the pinned conventions' `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`, which decides whenever it is set) in the runner's environment, a run's `invoke_agent` span carries its system prompt, the messages its model was given and the model's text (`gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`), and each `execute_tool` span the call's arguments and, for a call that succeeded, its result (`gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`). Every string goes through the run's redactor before it is kept, and each attribute is at most 16,384 bytes. On pi, the model's text is each turn's answer as pi keeps it, and a pi-native tool's result is kept as a host tool's is. Codex's host tool ends now carry their result text, as every other adapter's do (its own built-in tools report none). A workflow's run, a backend SDK run and a native job carry no content yet. No run receives the variable; a run in its own process is told by its runner. Off, every span is byte for byte what it was. With it on, the content is stored in the tracing backend, readable by anyone who can read the project's traces there: see "Content capture" in docs/traces.md. <!-- changes/serve-genai-content-capture.md -->
+
 ## 0.1.0-beta.82 (2026-12-02)
 
 **Breaking:**
