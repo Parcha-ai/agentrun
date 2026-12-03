@@ -2125,7 +2125,9 @@ export async function computerForClaim(
       const localUntil = kept.stamped + KEEP_MS;
       await writes.kept(keeps.entry, ref.id);
       // The live view ends (its frames and any take-over), saying what the run waits for and until when the computer is
-      // kept, never that it ended; the hold with it; the machine and its mount stay.
+      // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
+      // (capabilities.parks) pauses it then (release stop): its memory, processes and mount kept, no compute while the
+      // run waits, and the resume's attach runs it again. A pause that fails leaves it running, kept as any other is.
       released = (async () => {
         // The recording pauses: the claim that resumes the run goes on in a new file.
         await Promise.all(recordings.map((one) => one.stop("parked")));
@@ -2133,6 +2135,10 @@ export async function computerForClaim(
         await Promise.resolve(view?.close({ parked: cause, until: localUntil })).catch(() => undefined);
         endHold();
         await keeps.computer.close();
+        if (keeps.provider.capabilities().parks === "pause") {
+          const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
+          if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
+        }
       })();
       await released;
       // Its end at its time, by this process (KEEP_MS after the stamp, counted on its own clock, so the store's clock
