@@ -73,3 +73,9 @@ test("a model with a 16k window: a 50k result reaches Codex cut to the per-model
   }
   assert.equal(ended?.truncated, true);
 });
+
+test("a host tool's end carries the text its result reached Codex with, as every other adapter's does", async () => {
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async () => ({ text: 'the lookup result' }) };
+  const { ended } = await reached({ tools: [lookup], call: 'call lookup {"q":"x"}' });
+  assert.equal(ended?.result, 'the lookup result');
+});

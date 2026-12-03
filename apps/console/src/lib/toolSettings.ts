@@ -75,10 +75,9 @@ export function toolGates(raw: unknown): ToolGate[] {
   return ((raw ?? []) as ToolGate[]).map(({ name, permission, default_permission, permissions, ask_needs }) => ({ name, permission, default_permission, permissions, ...(ask_needs === "password" ? { ask_needs } : {}) }));
 }
 
-const PROVIDER: Record<string, string> = { auto: "auto", native: "native", kernel: "kernel fetch", "firecrawl-keyless": "Firecrawl keyless", "exa-keyless": "Exa keyless", parallel: "Parallel" };
-/** web_fetch's own help, where its ids mean another thing than search's (tool-plane.ts autoWeb): its auto is the built-in
- *  web_fetch, Parallel's extract its engine where the server holds a Parallel key, else keyless Firecrawl, which is sent
- *  each URL it reads, the guarded direct fetch behind either (FETCH_CHAINS).
+const PROVIDER: Record<string, string> = { auto: "auto", firecrawl: "Firecrawl", native: "native", kernel: "kernel fetch", "firecrawl-keyless": "Firecrawl keyless", "exa-keyless": "Exa keyless", parallel: "Parallel" };
+/** web_fetch's own help, where its ids mean another thing than search's (tool-plane.ts explainCapability): its auto is the
+ *  built-in web_fetch, which reads through Firecrawl's key, else Parallel's, else keyless Firecrawl; Firecrawl, keyed or not, is sent each URL it reads.
  *  The browser's own names and help: its providers are another set from search's and fetch's, and two of its ids
  *  ("auto", "kernel") mean other things there. The ids and the auto rule are the server's: packages/serve/src/tool-plane.ts
  *  PROVIDERS.browser (auto, browserbase, kernel, chrome) and browserBy (auto is Browserbase where its keys are set or
@@ -88,7 +87,8 @@ const BY_TOOL: Record<string, { label: Record<string, string>; help: Record<stri
   web_fetch: {
     label: {},
     help: {
-      auto: "Built in (our web_fetch). Its engine: Parallel's extract where this server holds a Parallel key; else keyless Firecrawl, which is sent each URL read. The guarded direct fetch is behind either.",
+      auto: "Built in (our web_fetch). Its engine: Firecrawl on its key where this server holds one; else Parallel's extract where it holds that key; else keyless Firecrawl. Firecrawl is sent each URL read. The guarded direct fetch is behind each.",
+      firecrawl: "Firecrawl's scrape on the Firecrawl key: a third party, sent each URL read (never a private or local one). This server's own fetch is behind it.",
       "firecrawl-keyless": "Firecrawl's keyless fetch: no key, a third party, sent each URL read (never a private or local one). This server's own fetch is behind it.",
     },
   },
@@ -107,7 +107,8 @@ const BY_TOOL: Record<string, { label: Record<string, string>; help: Record<stri
 export const providerLabel = (provider: string, tool?: string) => (tool && BY_TOOL[tool]?.label[provider]) ?? PROVIDER[provider] ?? provider;
 
 const HELP: Record<string, string> = {
-  auto: "Built in (our web_search). Its engine: Parallel where this server holds its key; else keyless Firecrawl, with keyless Exa behind it.",
+  auto: "Built in (our web_search). Its engine: Firecrawl on its key where this server holds one; else Parallel where it holds that key; else keyless Firecrawl, with keyless Exa behind it.",
+  firecrawl: "Firecrawl's search: needs the Firecrawl key.",
   native: "The harness's own search, or the model provider's hosted one, never a third party: unavailable where there is none.",
   "firecrawl-keyless": "Firecrawl's keyless search: no key, a third party, with keyless Exa behind it.",
   "exa-keyless": "Exa's keyless search: no key, a third party.",

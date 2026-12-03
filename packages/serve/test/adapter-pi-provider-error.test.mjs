@@ -10,7 +10,7 @@ import { capRun, quiet } from "./adapter-pi-cap-support.mjs";
 
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
-const { WIRES } = await import("../dist/wires.js");
+const { PI_WIRES } = await import("../dist/runner/adapter-run-spec.js");
 after(closeOpenSessions);
 
 /** A credential-shaped value, planted: the provider's key as the route holds it. */
@@ -47,7 +47,7 @@ function filesUnder(dir) {
 }
 
 test("a provider's error that echoes its credential leaves the credential nowhere in the run's record or summary, on either wire", async (t) => {
-  assert.deepEqual(Object.keys(ECHOING).sort(), Object.keys(WIRES).sort(), "every wire");
+  assert.deepEqual(Object.keys(ECHOING).sort(), [...PI_WIRES].sort(), "every wire pi speaks");
   for (const [wire, { model, answer, streams }] of Object.entries(ECHOING)) {
     const cases = [
       ["an error status", 401, JSON.stringify(answer()), "application/json"],

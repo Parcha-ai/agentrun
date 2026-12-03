@@ -389,6 +389,13 @@ export interface ComputerResources {
 export interface CreatedComputer extends ComputerRef {
 	notes?: ReadBackNotes;
 	resources?: ComputerResources;
+	/**
+	 * Network none's tripwire, where the provider proved network none from inside before create answered and tries the
+	 * outside addresses after (the hosted providers, README "Network none, read from inside"): settled ok once none of them
+	 * answered; failed, in words, once one answered or the probe ended in no report, the computer deleted by then. A caller
+	 * holds every answer of the computer's until it settles, and ends its use of the computer on a failure.
+	 */
+	tripwire?: Promise<Result<void>>;
 }
 
 /** A computer attach found: its ref, and the spec read back from it, so a caller sees what it attached to (root, open). */
@@ -436,10 +443,29 @@ export interface KeyChoice {
  * create's context: requestId is the caller's id of this request, not of the computer (serve passes the run's claim; a
  * conformance run one per create). Required, with no generated fallback. Every provider names the computer from it
  * (computerNameFor), so a retry of the same request (a timeout, a crash between the vendor's answer and ours) finds
- * the computer the first one made instead of making a second; one that ended is refused as exists.
+ * the computer the first one made instead of making a second; one that ended is refused as exists. `mark`: told each of
+ * the create's own steps as it ends (CreateMark).
  */
 export interface CreateContext extends CallContext {
 	requestId: string;
+	mark?: CreateMark;
+}
+
+/**
+ * A create's step marks, the caller's: told once per step as it ends, with its name (stable, dotted, lowercase: list,
+ * create, running, upload, install, mount, init, hello, inside, listed, ...) and its length in ms. Steps alone: no
+ * value of the step (an id, a key, an output) is told. Told synchronously; a mark that throws is ignored.
+ */
+export type CreateMark = (step: string, ms: number) => void;
+
+/** `mark`'s step `step`, begun at `startedAt` (performance.now()), told as ended now; none told without a mark. */
+export function marked(mark: CreateMark | undefined, step: string, startedAt: number): void {
+	if (mark === undefined) return;
+	try {
+		mark(step, performance.now() - startedAt);
+	} catch {
+		// A caller's mark is never the create's failure.
+	}
 }
 
 /** A request id's most characters: it is hashed into the name, never sent. */

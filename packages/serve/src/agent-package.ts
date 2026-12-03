@@ -17,6 +17,7 @@ import { CATCHUP_WINDOW_S } from "./triggers.js";
 import { isObject, type Json, MODEL_TIER_NAMES, stable } from "./validate.js";
 import { fileIssues } from "./filed-tool.js";
 import { PAIRED_ID_PREFIX } from "./workspace/attached-computers.js";
+import { FAL_TOOL, falModelsOf } from "./fal-gateway-models.js";
 
 /** A package's file as the API carries it: text as itself, anything else base64. */
 export type PackageFile = { path: string; encoding: "utf8" | "base64"; content: string };
@@ -300,6 +301,9 @@ export function agentPackage(input: ExportInput): AgentPackage {
   const secrets = [...new Set([...(template?.secrets ?? []), ...((plain ?? []).some(isMonidName) ? ["MONID_API_KEY"] : [])])].sort();
   if (template && !template.secrets) remade.push({ kind: "secrets", name: template.id, reason: `The key names version ${template.version} of ${template.id} declares were not kept when it was applied here, so the package names none: save the keys the agent uses on the target, and name them under secrets in ${MANIFEST}.` });
   const bash = settings.bash?.policy;
+  // fal's models, beside the fal tool alone (templates.ts reads tool_policy.fal only on a package that grants fal).
+  const falModels = plain?.includes(FAL_TOOL) ? falModelsOf((settings[FAL_TOOL] as { models?: unknown } | undefined)?.models) : undefined;
+  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: { ...falModels } } } : {}) };
   // Bash's policy holds every shell tool, and a package writes it only beside bash: a shell tool kept without bash would
   // run there what the policy refuses here.
   const shellKept = (plain ?? []).filter((tool) => Object.hasOwn(SHELL_FAMILY, tool));
@@ -326,7 +330,7 @@ export function agentPackage(input: ExportInput): AgentPackage {
     harness: [definition.harness], model: modelEntry,
     ...(typeof definition.thinking === "string" ? { effort: definition.thinking } : {}),
     ...(plain ? { tools: plain } : {}), ...(mcp.length ? { mcp } : {}),
-    ...(typeof bash === "string" && plain?.includes("bash") ? { tool_policy: { bash } } : {}),
+    ...(Object.keys(policy).length ? { tool_policy: policy } : {}),
     ...(computers ? { computer: computers } : {}), ...(needs ? { needs } : {}),
     ...(definition.checkout === "pull_request" || definition.checkout === "repository" ? { checkout: definition.checkout } : {}),
     ...(inputs ? { inputs } : {}), ...(secrets.length ? { secrets } : {}),

@@ -82,7 +82,7 @@ test("the stored token is printed on the boot that made it, and on no later one"
   assert.equal(second.seen.out.includes(token) || second.seen.out.includes(token.slice(0, 12)), false, "the second boot prints no token value");
 });
 
-const LINE = /^at=\S+ event=(boxes|harness_offers|cost_heal|run_listing_relist|request|auth_failed|run_started|run_ended)( [a-z_]+=("[^"]*"|\S+))*$/;
+const LINE = /^at=\S+ event=(boxes|harness_offers|cost_heal|run_listing_relist|request|auth_failed|run_started|run_ended|step)( [a-z_]+=("[^"]*"|\S+))*$/;
 const fields = (line) => Object.fromEntries([...line.matchAll(/([a-z_]+)=("[^"]*"|\S+)/g)].map(([, k, v]) => [k, v.replace(/^"|"$/g, "")]));
 
 /** Waits for a line of `event`: the runner says a run's end after the run is final, so a test that saw it complete reads the log after. */
@@ -118,6 +118,8 @@ test("one log line per request (method, path without its query, status, ms), per
   assert.deepEqual(of("boxes").map((b) => [b.available, b.unavailable]), [["none", BOX_IDS.join(",")]]);
   // One line at start says whether it relisted the failed runs' listings (run-listing.ts): a new store's first start does, and has none to mark.
   assert.deepEqual(of("run_listing_relist").map((r) => [r.keyed, r.marked]), [["true", "0"]]);
+  // The run's create and its queue, its step marks on the server's side (step-marks.ts).
+  assert.deepEqual(of("step").map((s) => [s.run, s.step]), [[run.run_id, "run.create"], [run.run_id, "run.queued"]]);
 });
 
 test("AGENTRUN_LOG=quiet turns the request lines off; the boxes, harness offers, start relist, run and refused-credential lines stay", async (t) => {
@@ -133,7 +135,8 @@ test("AGENTRUN_LOG=quiet turns the request lines off; the boxes, harness offers,
   const events = lines.map((line) => fields(line).event);
   // The start's relist line comes from the lister's first pass, which runs beside the requests: it is there once, wherever it falls.
   assert.equal(events.filter((event) => event === "run_listing_relist").length, 1, "one start relist line");
-  assert.deepEqual(events.filter((event) => event !== "run_listing_relist"), ["boxes", "harness_offers", "run_started", "run_ended", "auth_failed"]);
+  // A run's step marks stay too: they are its timeline (step-marks.ts), not per-request noise.
+  assert.deepEqual(events.filter((event) => event !== "run_listing_relist"), ["boxes", "harness_offers", "step", "step", "run_started", "run_ended", "auth_failed"]);
 });
 
 test("the bin writes the log lines to stdout", { timeout: 60_000 }, async (t) => {

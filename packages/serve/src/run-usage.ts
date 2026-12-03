@@ -93,6 +93,11 @@ export type RunUsageLine = {
    *  `total`: `create_race`, on `browser_time`, the time of browsers a create race left running that the run never held
    *  (released at its let-go, or by a release by a session's tag beside its own). Absent on every other line. */
   absorbed?: Absorbed;
+  /** On `tools`: its charges were sent on the run's own model key (a fal job through the model gateway, fal-gateway.ts),
+   *  whose gateway bills that key for them beside its model requests: booked on the run's ledger and in `total` and
+   *  `cost.usd`, left out of `cost.tools_usd`, on a line of its own beside the same charger's other calls. A caller that
+   *  bills the key's spend at its gateway has billed them already. Absent on every other line. */
+  on_model_key?: true;
   /** On `compute_time`: the resource (vcpu, memory, gpu, disk), a GPU's type, the part of `quantity` no claim held (in
    *  no cost), and how many of its computers are still open, their time counted up to `measured_to`. */
   resource?: ComputeResource;
@@ -256,7 +261,7 @@ function lastAtOrBelow<T>(rows: readonly T[], value: (row: T) => number): (n: nu
   };
 }
 
-type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; absorbed?: Absorbed };
+type Group = { meter: UsageMeter; name: string | null; provider?: string | null; chargedBy?: { provider: string; fallback: boolean }; tag?: string | null; at: AttemptTag; absorbed?: Absorbed; onModelKey?: true };
 
 /** A workflow decision's receipt as the lines read it (store-reads/decisions.ts): by its `decision_id`, which its
  *  request's booking names (`decision:<id>`), the model and provider that answered it, and how its cost was reached. */
@@ -314,7 +319,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   // A line is one meter, one name and, on `tokens`, one route: a model reached two ways (the run's own requests behind a
   // gateway, a decision on its provider) is two lines, never one labelled with either's provider.
   // A model's requests charged to two providers (two deployments served them) are a line each.
-  const keyOf = (group: Group) => `${group.meter}\u0000${group.name ?? ""}\u0000${group.provider ?? ""}\u0000${group.chargedBy ? `${group.chargedBy.provider}${group.chargedBy.fallback ? "?" : ""}` : ""}\u0000${group.tag ?? ""}\u0000${attemptKey(group.at)}\u0000${group.absorbed ?? ""}`;
+  const keyOf = (group: Group) => `${group.meter}\u0000${group.name ?? ""}\u0000${group.provider ?? ""}\u0000${group.chargedBy ? `${group.chargedBy.provider}${group.chargedBy.fallback ? "?" : ""}` : ""}\u0000${group.tag ?? ""}\u0000${attemptKey(group.at)}\u0000${group.absorbed ?? ""}\u0000${group.onModelKey ? "key" : ""}`;
   // A browser a create race left running that the run never held (its charge's tag, browser-cost.ts unheldTag): its time
   // is on a line of its own, booked and in `total`, and not billable (absorbed).
   const browserGroup = (name: string | null, tag: unknown, at: AttemptTag): Group => (unheldBrowserTag(tag) ? { meter: "browser_time", name, at: { ...at, billable: false }, absorbed: "create_race" } : { meter: "browser_time", name, at });
@@ -368,9 +373,9 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
   }
   for (const e of entries) {
     if (e.kind !== RUNNER_RECORDS.request) continue;
-    const d = (e.data ?? {}) as { model?: unknown; tool?: unknown; charged_by?: unknown; reported?: unknown; tag?: unknown };
+    const d = (e.data ?? {}) as { model?: unknown; tool?: unknown; charged_by?: unknown; reported?: unknown; tag?: unknown; on_model_key?: unknown };
     // A computer's time (compute-cost.ts) by its provider and resource (its tag); a browser's by its provider.
-    if (conv(e) === paidConv) groups.set(turnOf(e), d.tool === COMPUTE_TOOL ? { meter: "compute_time", name: named(d.charged_by), tag: named(d.tag), at: at(e) } : d.tool === "browser" ? browserGroup(named(d.charged_by), d.tag, at(e)) : { meter: "tools", name: named(d.charged_by), at: at(e) });
+    if (conv(e) === paidConv) groups.set(turnOf(e), d.tool === COMPUTE_TOOL ? { meter: "compute_time", name: named(d.charged_by), tag: named(d.tag), at: at(e) } : d.tool === "browser" ? browserGroup(named(d.charged_by), d.tag, at(e)) : { meter: "tools", name: named(d.charged_by), at: at(e), ...(d.on_model_key === true ? { onModelKey: true as const } : {}) });
     else if (named(d.model)?.startsWith("decision:")) {
       const receipt = receipts.get(String(d.model).slice("decision:".length));
       if (receipt && chargedByParallel(receipt)) {
@@ -493,7 +498,7 @@ export function usageLinesOf(entries: readonly EntryLike[], launch?: Pick<RunLau
       const basis = priced <= 0 ? "unpriced" : turns.every((turn) => reported.has(turn)) ? "reported" : "estimate";
       // Calls that ran unpriced only: none booked, so nothing is charged on the line, by its owner's choice of no price.
       const words: CostWords = booked.requests === 0 ? { usd: 0 } : costWordsOf(booked.parts);
-      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests, unit: "call", basis, ...group.at, ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
+      lines.push({ meter: "tools", model: null, provider: group.name, charged_by: group.name, quantity: booked.requests, unit: "call", basis, ...group.at, ...(group.onModelKey ? { on_model_key: true as const } : {}), ...words, ...(notMetered ? { not_metered_calls: notMetered } : {}) });
     } else {
       const s = seconds.get(key);
       // A browser's holds given back with no time charged (a call that held and used nothing, a provider priced at $0 with
@@ -631,6 +636,22 @@ export function withoutAbsorbed(entries: readonly EntryLike[]): EntryLike[] {
   }
   if (absorbed.size === 0) return [...entries];
   return entries.filter((e) => !((e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) && absorbed.has(turnOf(e))));
+}
+
+/** `entries` less the paid-tools session's requests and bookings of charges sent on the run's own model key (a runner.request
+ *  marked `on_model_key`: a fal job through the model gateway, fal-gateway.ts), so bookedSpend over them counts every paid
+ *  charge but those: the run read's `cost.tools_usd` (store-view.ts paidPartsOverStore). The gateway bills that key for
+ *  them beside its model requests, so `usd` less `tools_usd` is what the key paid for. */
+export function withoutModelKeyed(entries: readonly EntryLike[]): EntryLike[] {
+  const paid = entries.find((e) => e.kind === KINDS.sessionKey && (e.data as { key?: unknown } | undefined)?.key === TOOL_SESSION)?.data as { conversation?: unknown } | undefined;
+  const paidConv = Number(paid?.conversation ?? Number.NaN);
+  const turnOf = (e: EntryLike) => `${String(e.conversationId)}:${String((e.data as { turn?: unknown } | undefined)?.turn)}`;
+  const keyed = new Set<string>();
+  for (const e of entries) {
+    if (e.kind === RUNNER_RECORDS.request && Number(e.conversationId) === paidConv && (e.data as { on_model_key?: unknown } | undefined)?.on_model_key === true) keyed.add(turnOf(e));
+  }
+  if (keyed.size === 0) return [...entries];
+  return entries.filter((e) => !((e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn) && Number(e.conversationId) === paidConv && keyed.has(turnOf(e))));
 }
 
 /** What the absorbed lines of a run whose journal is `entries` cost, the run read's absorbed part of `usd`

@@ -21,6 +21,14 @@ export type AcpPackage = {
   readonly GOOSE_NOT_INSTALLED: string;
   readonly cursorFacts: AdapterFacts;
   readonly CURSOR_PIN: AcpPin;
+  /** Antigravity's agy: its facts, pin, install line, not-installed code, the gateway's Gemini models it runs (the first
+   *  its default) and its adapter. Absent from a package older than it. */
+  readonly agyFacts?: AdapterFacts;
+  readonly AGY_PIN?: AcpPin;
+  readonly AGY_INSTALL?: string;
+  readonly AGY_NOT_INSTALLED?: string;
+  readonly AGY_MODELS?: readonly string[];
+  agyAdapter?(options: Record<string, unknown>): AgentAdapter;
   readonly CURSOR_INSTALL: string;
   readonly CURSOR_CODES: { readonly headlessDisabled: string; readonly notInstalled: string };
   readonly CURSOR_LIMITS: { readonly maxTurns: number; readonly maxToolCalls: number };

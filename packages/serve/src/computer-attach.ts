@@ -23,7 +23,8 @@
 // row names that runner: the server relays its socket to the runner's attach listener (`relay`), where these same routes
 // (`owner`, the runner's) take it into the runner's hub. The relay is two sockets, each with this module's limits (a frame
 // over MAX_LINE_BYTES, a binary frame, ATTACH_IDLE_MS of silence), joined frame by frame: a close of either closes the
-// other with its code.
+// other with its code. Each direction's queue is bounded (RELAY_HIGH_WATER_BYTES): a side whose peer does not read is
+// itself not read until that queue drains, and one past RELAY_BUFFER_CAP_BYTES closes both.
 //
 // A paired computer goes the same way while a run holds it (workspace/paired-route.ts): its route, a server setting the
 // run's claim takes, names the runner whose hub holds the box for the run. The server's upgrade reads the route: none
@@ -285,21 +286,28 @@ export type AttachTiming = { readonly heartbeatMs: number; readonly idleMs: numb
  *  with ATTACH_CLOSE.idle once nothing (no frame, ping or pong) is heard for idleMs, and with ATTACH_CLOSE.binary on a
  *  binary frame. A frame over MAX_LINE_BYTES is the server's maxPayload, which closes it with 1009 itself. `closing` is
  *  told each close this side starts, when it starts: a peer that does not answer it (an idle one) ends the socket only
- *  once ws gives up on it. */
+ *  once ws gives up on it. A socket paused is never idle (its pongs wait unread); it is heard again from its resume. */
 export function attachSocketOf(ws: WebSocket, timing: AttachTiming = { heartbeatMs: ATTACH_HEARTBEAT_MS, idleMs: ATTACH_IDLE_MS }, closing?: (code: number, reason: string) => void): AttachSocket {
   const texts: ((text: string) => void)[] = [];
   const closes: ((code: number, reason: string) => void)[] = [];
   let ended: { code: number; reason: string } | undefined;
   let heard = Date.now();
   const hear = () => void (heard = Date.now());
+  // A ping still unsent (behind frames a peer does not read): the next beat sends none, so pings never pile up.
+  let pinging = false;
   const close = (code: number, reason: string) => {
     if (ws.readyState === ws.CLOSING || ws.readyState === ws.CLOSED) return;
     ws.close(code, closeReason(reason));
     closing?.(code, reason);
   };
   const beat = setInterval(() => {
+    // A socket this side paused (a relay's backpressure, joinSockets) goes unread: its silence is this side's, not idle.
+    if (ws.isPaused) hear();
     if (Date.now() - heard >= timing.idleMs) return close(ATTACH_CLOSE.idle, `nothing heard for ${Math.round(timing.idleMs / 1000)} s`);
-    if (ws.readyState === ws.OPEN) ws.ping();
+    if (ws.readyState === ws.OPEN && !pinging) {
+      pinging = true;
+      ws.ping(undefined, undefined, () => void (pinging = false));
+    }
   }, Math.min(timing.heartbeatMs, timing.idleMs));
   beat.unref();
   ws.on("ping", hear);
@@ -371,17 +379,83 @@ export const bearerOf = (authorization: string | undefined): string | undefined 
 /** A close code one side of a relay may send the other: its own, or 1001 for one a peer may not send (1005, 1006). */
 const sendable = (code: number): number => ((code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999) ? code : ATTACH_CLOSE.going);
 
+const MIB = 1024 * 1024;
+/** Bytes a relay may queue toward one side before it stops reading the other (joinSockets): four frames of the most. */
+export const RELAY_HIGH_WATER_BYTES = 4 * MAX_LINE_BYTES;
+/** Bytes queued toward a side at or below which the relay reads the other side again. */
+export const RELAY_LOW_WATER_BYTES = MAX_LINE_BYTES;
+/** Bytes queued toward one side past which the relay closes both sides with RELAY_OVERFLOW_CLOSE: reached only when
+ *  the reader's pause does not stop the other side's frames. */
+export const RELAY_BUFFER_CAP_BYTES = 16 * MAX_LINE_BYTES;
+/** The close both sides of a relay get when one side's queue passes its cap: policy violation, which a driver redials. */
+export const RELAY_OVERFLOW_CLOSE = 1008;
+
+/** Each relayed socket's close as its relay starts it (joinSockets): the socket read again, so its peer's answer is not
+ *  left behind a pause, and the other side closed at once with the same code. */
+const relayCloses = new WeakMap<WebSocket, (code: number, reason: string) => void>();
+
+/** Closes an attach socket with `code` and `reason`: through its relay where joinSockets joined it, else as it is. */
+export function closeAttach(ws: WebSocket, code: number, reason: string): void {
+  const relayed = relayCloses.get(ws);
+  if (relayed !== undefined) return relayed(code, reason);
+  ws.close(code, closeReason(reason));
+}
+
+/** A relay's byte limits per direction (joinSockets), and who is told when one side's queue passes its cap. */
+export interface RelayLimits {
+  readonly highWaterBytes?: number;
+  readonly lowWaterBytes?: number;
+  readonly capBytes?: number;
+  /** Told once, as the relay closes both sides: which side (0 the first socket, 1 the other) held `queued` bytes. */
+  readonly onOverflow?: (side: 0 | 1, queued: number) => void;
+}
+
 /** Two WebSockets joined frame by frame, each an attach socket with `timing` (attachSocketOf: its idle close, its binary
  *  refusal, the server's maxPayload), each closing the other with its code and reason: once it ended, or as soon as it
- *  starts a close of its own, so an idle peer's close reaches the other side at once. */
-export function joinSockets(one: WebSocket, other: WebSocket, timing?: AttachTiming): void {
+ *  starts a close of its own, so an idle peer's close reaches the other side at once.
+ *
+ *  Each direction holds a bounded queue: once a side has more than `highWaterBytes` written to it and not yet sent, the
+ *  relay stops reading the other side (ws pause), and reads it again once that queue is down to `lowWaterBytes`. A
+ *  sender that keeps writing while its peer does not read waits on its own socket, not in this process's memory. A
+ *  queue past `capBytes` (frames the pause did not stop) closes both sides with RELAY_OVERFLOW_CLOSE. */
+export function joinSockets(one: WebSocket, other: WebSocket, timing?: AttachTiming, limits: RelayLimits = {}): void {
+  const high = limits.highWaterBytes ?? RELAY_HIGH_WATER_BYTES;
+  const low = limits.lowWaterBytes ?? RELAY_LOW_WATER_BYTES;
+  const cap = limits.capBytes ?? RELAY_BUFFER_CAP_BYTES;
+  const raw = [one, other] as const;
   const sides: AttachSocket[] = [];
-  const [a, b] = [one, other].map((ws, at) => attachSocketOf(ws, timing, (code, reason) => sides[1 - at]!.close(sendable(code), reason)));
+  // A side's close reads the other again, so its close handshake is not left waiting behind a pause.
+  const closeOther = (at: number, code: number, reason: string) => {
+    raw[1 - at]!.resume();
+    sides[1 - at]!.close(sendable(code), reason);
+  };
+  const [a, b] = raw.map((ws, at) => attachSocketOf(ws, timing, (code, reason) => closeOther(at, code, reason)));
   sides.push(a!, b!);
-  a!.onText((text) => b!.send(text));
-  b!.onText((text) => a!.send(text));
-  a!.onClose((code, reason) => b!.close(sendable(code), reason));
-  b!.onClose((code, reason) => a!.close(sendable(code), reason));
+  raw.forEach((ws, at) => relayCloses.set(ws, (code, reason) => {
+    ws.resume();
+    sides[at]!.close(code, reason);
+  }));
+  let overflowed = false;
+  const forward = (from: 0 | 1) => (text: string) => {
+    const [source, target] = [raw[from], raw[1 - from]!];
+    if (target.readyState !== target.OPEN || overflowed) return;
+    target.send(text, () => {
+      if (source.isPaused && target.bufferedAmount <= low) source.resume();
+    });
+    const queued = target.bufferedAmount;
+    if (queued > cap) {
+      overflowed = true;
+      limits.onOverflow?.((1 - from) as 0 | 1, queued);
+      const reason = `the relay held more than ${Math.round(cap / MIB)} MiB for a side that does not read`;
+      for (const side of sides) side.close(RELAY_OVERFLOW_CLOSE, reason);
+      return;
+    }
+    if (queued > high && !source.isPaused) source.pause();
+  };
+  a!.onText(forward(0));
+  b!.onText(forward(1));
+  a!.onClose((code, reason) => closeOther(0, code, reason));
+  b!.onClose((code, reason) => closeOther(1, code, reason));
 }
 
 /** The attach socket's 401: a token no paired computer or hosted machine has good. */
@@ -498,7 +572,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     if (row === undefined || row.revokedAt !== null || !(await paired.revoke(id))) throw new ApiError("not_found", `no paired computer ${id}: GET /v2/computers lists them under paired`);
     const gone = `${row.name} was removed from this server's console: pair it again to use it`;
     hub.revoke(id, gone);
-    relayedPaired.get(id)?.ws.close(ATTACH_CLOSE.unauthorized, closeReason(gone));
+    const relayed = relayedPaired.get(id);
+    if (relayed !== undefined) closeAttach(relayed.ws, ATTACH_CLOSE.unauthorized, gone);
     note(id, null);
     // Not in the revoke's transaction: a route left by a crash between the two names a revoked computer, whose token
     // the upgrade refuses anyway, and the tick removes it.
@@ -695,7 +770,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
           sockets.add(one);
           one.once("close", () => sockets.delete(one));
         }
-        joinSockets(ws, upstream, options.timing);
+        // The side that did not read: 0 the box's socket, 1 the runner's listener.
+        joinSockets(ws, upstream, options.timing, { onOverflow: (side, queued) => log(`${event}_relay_overflow`, { ...named, unread: side === 0 ? "box" : "runner", queued_bytes: String(queued) }) });
         target.joined?.(ws);
         log(`${event}_relayed`, named);
       });
@@ -807,7 +883,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
    *  the upgrade sends it where its route says. */
   const move = (id: string, ws: WebSocket, why: string): void => {
     moving.set(id, now());
-    ws.close(ATTACH_CLOSE.going, closeReason(why));
+    closeAttach(ws, ATTACH_CLOSE.going, why);
   };
 
   /** The server's route tick (every PAIRED_ROUTE_MS, server.ts, its runner apart or beside it): one read of every route
@@ -870,7 +946,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   async function close(): Promise<void> {
     closing = true;
     const ended = [...sockets].map((ws) => new Promise<void>((done) => (ws.readyState === ws.CLOSED ? done() : ws.once("close", () => done()))));
-    for (const ws of sockets) ws.close(ATTACH_CLOSE.going, "the server is stopping");
+    for (const ws of sockets) closeAttach(ws, ATTACH_CLOSE.going, "the server is stopping");
     const cut = setTimeout(() => { for (const ws of sockets) ws.terminate(); }, 1000);
     await Promise.all(ended);
     clearTimeout(cut);

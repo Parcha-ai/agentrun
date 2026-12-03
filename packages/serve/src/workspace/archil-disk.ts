@@ -114,6 +114,9 @@ export class ArchilDiskMissing extends Error {
  * was an answer (the SDK's ArchilS3Error and ArchilApiError do, and so does the ranged read here), or ArchilDiskMissing
  * when Archil has no such disk.
  */
+/** A part of a multipart upload, as the disk took it. */
+export type UploadedPart = { readonly partNumber: number; readonly etag: string };
+
 export interface ArchilDisk {
   readonly id: string;
   /** GET `key` with the Range header `range` ("bytes=a-b"): the bytes a to b (fewer at the object's end), with status
@@ -121,6 +124,10 @@ export interface ArchilDisk {
    *  are read); a 206 whose Content-Range is another slice is refused; 416 (an empty body) when it starts past the
    *  end. The body holds only those bytes. */
   getRange(key: string, range: string): Promise<{ readonly status: number; readonly body: Uint8Array }>;
+  /** The bytes getRange gives, as one GET's body streams, each chunk handed on as it comes: so a large read is one
+   *  request, never many ranges (each of which a gateway that ignores Range would answer from the object's start).
+   *  Tried again only before its first byte; one that fails after it throws. */
+  getRangeStream(key: string, range: string): AsyncIterable<Uint8Array>;
   /** Resolves once the disk answered 200: the object is committed. */
   putObject(key: string, body: Uint8Array): Promise<void>;
   /** `key` made with `body` only where nothing is (If-None-Match: *): true once the disk committed it, false when
@@ -128,6 +135,15 @@ export interface ArchilDisk {
   createObject(key: string, body: Uint8Array): Promise<boolean>;
   /** At most 1 MiB. Resolves once the disk answered 200. */
   appendObject(key: string, body: Uint8Array): Promise<void>;
+  /** A multipart upload of `key` begun, by its id: nothing is at `key` from it until completeUpload. */
+  createUpload(key: string): Promise<string>;
+  /** Part `partNumber` (from 1) of upload `uploadId`: at least 5 MiB, but for the last part. */
+  uploadPart(key: string, uploadId: string, partNumber: number, body: Uint8Array): Promise<UploadedPart>;
+  /** The upload's parts made the object at `key`, replacing what was there. Not tried again: a complete that landed is
+   *  not there to complete again. */
+  completeUpload(key: string, uploadId: string, parts: readonly UploadedPart[]): Promise<void>;
+  /** The upload's parts dropped; one already gone is no failure. */
+  abortUpload(key: string, uploadId: string): Promise<void>;
   deleteObject(key: string): Promise<void>;
   /** The keys that were not deleted, with why. */
   deleteObjects(keys: readonly string[]): Promise<readonly { readonly key: string; readonly code?: string; readonly message?: string }[]>;
@@ -322,17 +338,76 @@ class SdkArchilDisk implements ArchilDisk {
   }
 
   async getRange(key: string, range: string): Promise<{ readonly status: number; readonly body: Uint8Array }> {
+    const got = await this.#ranged(key, range, () => AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS));
+    if (got.response === undefined) return { status: 416, body: new Uint8Array(0) };
+    // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
+    return { status: got.response.status, body: await slice(got.response, got.skip, got.limit) };
+  }
+
+  async *getRangeStream(key: string, range: string): AsyncGenerator<Uint8Array> {
+    // The timeout is a pause's, not the read's: it runs while this waits on the endpoint, never while the caller holds a
+    // chunk, so a large read the caller takes slowly is not cut off. Each try has its own signal, so a try that timed out
+    // leaves the next one whole; the one that answered goes on to govern its body.
+    const ms = this.#options.readTimeoutMs ?? READ_TIMEOUT_MS;
+    let idle = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      clearTimeout(timer);
+      const current = idle;
+      timer = setTimeout(() => current.abort(new DOMException(`the Archil S3 endpoint sent nothing of ${key} for ${ms} ms`, "TimeoutError")), ms);
+    };
+    const waiting = <T>(promise: Promise<T>): Promise<T> => {
+      arm();
+      return promise.finally(() => clearTimeout(timer));
+    };
+    const tried = () => {
+      idle = new AbortController();
+      arm();
+      return idle.signal;
+    };
+    const got = await this.#ranged(key, range, tried).finally(() => clearTimeout(timer));
+    if (got.response === undefined) return;
+    const reader = got.response.body?.getReader();
+    if (reader === undefined) return;
+    let skipped = 0;
+    let sent = 0;
+    try {
+      while (sent < got.limit) {
+        const { done, value } = await waiting(reader.read());
+        if (done) return;
+        let chunk = value;
+        if (skipped < got.skip) {
+          const drop = Math.min(chunk.length, got.skip - skipped);
+          skipped += drop;
+          chunk = chunk.subarray(drop);
+        }
+        if (chunk.length === 0) continue;
+        const piece = chunk.subarray(0, Math.min(chunk.length, got.limit - sent));
+        sent += piece.length;
+        yield piece;
+      }
+    } finally {
+      clearTimeout(timer);
+      await reader.cancel().catch(() => undefined);
+    }
+  }
+
+  /** The answer to a GET of `range` of `key`: a 206 of that slice (its Content-Range checked), or a 200 that ignored the
+   *  range, whose first `skip` bytes are to be dropped; none where it starts past the end (416). Tried again on a failed
+   *  connection, a 429 or a 5xx; a redirect is never followed. `signal` is made for each try. */
+  async #ranged(key: string, range: string, signal: () => AbortSignal): Promise<{ readonly response?: Response; readonly skip: number; readonly limit: number }> {
     const url = this.#url(key);
     const asked = /^bytes=(\d+)-(\d+)$/.exec(range);
     if (asked === null) throw new Error(`a ranged read asks for "bytes=<first>-<last>", not ${JSON.stringify(range)}`);
     const start = Number(asked[1]);
     const end = Number(asked[2]);
+    const limit = end - start + 1;
     const headers = { Authorization: `Bearer ${await this.#key()}`, Range: range };
     for (let attempt = 1; ; attempt++) {
       let response: Response;
       try {
         // No redirect is followed: the key would go with it.
-        response = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(this.#options.readTimeoutMs ?? READ_TIMEOUT_MS) });
+        response = await fetch(url, { method: "GET", headers, redirect: "error", signal: signal() });
       } catch (error) {
         const redirected = redirectOf(error);
         if (redirected !== undefined) throw new Error(`the Archil S3 endpoint answered a ranged read with a redirect, which is not followed: ${redirected}`);
@@ -347,12 +422,11 @@ class SdkArchilDisk implements ArchilDisk {
           await response.body?.cancel().catch(() => undefined);
           throw new Error(`the Archil S3 endpoint answered ${range} of ${key} with Content-Range ${JSON.stringify(response.headers.get("content-range"))}, not that slice`);
         }
-        return { status: 206, body: await slice(response, 0, end - start + 1) };
+        return { response, skip: 0, limit };
       }
-      // A 200 ignored the range: the same slice, the bytes before it dropped as they stream, and nothing read past it.
-      if (response.ok) return { status: response.status, body: await slice(response, start, end - start + 1) };
+      if (response.ok) return { response, skip: start, limit };
       const body = await response.text().catch(() => "");
-      if (response.status === 416) return { status: 416, body: new Uint8Array(0) };
+      if (response.status === 416) return { skip: 0, limit: 0 };
       if (transient(response.status) && attempt < RANGE_TRIES) {
         await pause(100 * 2 ** attempt);
         continue;
@@ -469,6 +543,23 @@ class SdkArchilDisk implements ArchilDisk {
 
   async appendObject(key: string, body: Uint8Array): Promise<void> {
     await this.#call(({ disk }) => disk.appendObject(key, body));
+  }
+
+  async createUpload(key: string): Promise<string> {
+    return (await this.#call(({ disk }) => disk.multipart.create(key, "application/octet-stream"))).uploadId;
+  }
+
+  async uploadPart(key: string, uploadId: string, partNumber: number, body: Uint8Array): Promise<UploadedPart> {
+    const { etag } = await this.#call(({ disk }) => disk.multipart.uploadPart(key, uploadId, partNumber, body));
+    return { partNumber, etag };
+  }
+
+  async completeUpload(key: string, uploadId: string, parts: readonly UploadedPart[]): Promise<void> {
+    await this.#call(({ disk }) => disk.multipart.complete(key, uploadId, parts.map(({ partNumber, etag }) => ({ partNumber, etag }))));
+  }
+
+  async abortUpload(key: string, uploadId: string): Promise<void> {
+    await this.#call(({ disk }) => disk.multipart.abort(key, uploadId));
   }
 
   async deleteObject(key: string): Promise<void> {

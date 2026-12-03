@@ -6,7 +6,7 @@ import { decideFetch, type FetchAnswer, judgePart } from "./decide/fetch.js";
 import { guardPage, type InjectionVerdict, type PageGuard, type WallVerdict } from "./decide/page-guard.js";
 import { decisionPay, type DecisionRecord, heldOnRefusal, type Sift, type StepOptions } from "./decide/record.js";
 import { type DecidePolicy, policyOf, siftSearch } from "./decide/search.js";
-import { missesOf, pageKey, type Pages, type Readers, sharedRead, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
+import { type Admit, missesOf, pageKey, type Pages, type Readers, sharedRead, type WebLog, type WebRead, webFetchText, webPart, webRead } from "./fetch.js";
 import { chargedSaid, type Fee, type Pay, unmetered, unsentOf } from "./fees.js";
 import type { Guard, GuardOptions } from "./guard.js";
 import { askedUrl, type Page, type Part, partProblem } from "./page.js";
@@ -54,7 +54,7 @@ export type WebConfig = {
   send?: Partial<Record<ProviderId, typeof fetch>>;
   words?: Words;
   now?: () => number;
-  bounds?: SearchBounds & { checkMs?: number; decideMs?: number };
+  bounds?: SearchBounds & { checkMs?: number; decideMs?: number; admitMs?: number };
   log?: WebLog;
   /** Holds known before the Web is made (Hold): each holds its breaker from the start, the Web's and a call's own alike;
    *  one already over holds nothing. */
@@ -73,6 +73,10 @@ export type WebConfig = {
   pageGuard?: boolean;
   /** The agent calling the web tools, as far as the run knows it: told to a provider that takes it (Parallel's search). */
   client?: WebClient;
+  /** Asked with its host and URL before a fetch reads a page the run's pages do not hold (Admit): words refuse the read,
+   *  unsent, and the fetch answers a failed page saying them; the host's own limits (a budget of new pages from one host,
+   *  what its robots.txt allows) are the caller's. None: every read is admitted. */
+  admit?: Admit;
 };
 /** `n`: how many results, where the search asked names none. `breakers`: the search breakers this call reads and trips
  *  (default the Web's own). `keyLimits`: where a quota of a provider's whole key goes (search.ts Failure.covers): the
@@ -356,6 +360,8 @@ export function createWeb(config: WebConfig): Web {
           ...(config.guard ? { guard: config.guard } : {}),
           ...(config.bounds?.checkMs === undefined ? {} : { checkMs: config.bounds.checkMs }),
           ...(config.log ? { log: config.log } : {}),
+          ...(config.admit ? { admit: config.admit } : {}),
+          ...(config.bounds?.admitMs === undefined ? {} : { admitMs: config.bounds.admitMs }),
           tries,
         }),
       );

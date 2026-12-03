@@ -153,6 +153,8 @@ export interface components {
     limits: components["Limits"];
     budgets: {
       limits: boolean;
+      raises?: boolean;
+      tool_providers?: string[];
       allowances: boolean;
     };
     learning_model: {
@@ -171,6 +173,9 @@ export interface components {
       pending: true;
       approve: boolean;
       approve_needs?: "password";
+      kept?: boolean;
+      judged_by?: "host" | null;
+      not_kept?: "no_launch_hook";
     };
     places: {
       modes: ("runner" | "sandbox")[];
@@ -256,7 +261,7 @@ export interface components {
       default_permission: "allow" | "ask" | "deny";
       permissions: ("allow" | "ask" | "deny")[];
       ask_needs?: "password";
-      key?: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
     }[];
     workflows?: {
       nodes: string[];
@@ -445,17 +450,21 @@ export interface components {
         permission?: "allow" | "deny";
       };
       web_fetch?: {
-        provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
       };
       web_search?: {
-        provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
       };
       web_save?: {
         permission?: "allow" | "ask" | "deny";
+      };
+      fal?: {
+        permission?: "allow" | "ask" | "deny";
+        models?: Record<string, number>;
       };
       email_search?: {
         permission?: "allow" | "ask" | "deny";
@@ -524,13 +533,16 @@ export interface components {
       } | {
         permission?: "allow" | "deny";
       } | {
-        provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
       } | {
-        provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
+      } | {
+        permission?: "allow" | "ask" | "deny";
+        models?: Record<string, number>;
       } | {
         permission?: "allow" | "ask" | "deny";
         scope?: "thread" | "mailbox";
@@ -646,6 +658,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     replay_only?: boolean;
+    tool_quotas?: boolean;
     caller_run_id?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -716,6 +729,7 @@ export interface components {
       };
       public_url?: boolean;
     };
+    launch_hook?: boolean;
     sdk_runs?: {
       started_at: boolean;
       title: boolean;
@@ -1029,6 +1043,15 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+      used: number;
+    }[];
+    raises?: "never";
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -1105,6 +1128,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -1174,6 +1202,7 @@ export interface components {
         usd: number;
       }[];
     };
+    raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
     mcp_auth?: Record<string, {
@@ -1204,6 +1233,13 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+    }[];
     trigger_firing?: {
       trigger_id: string;
       firing_id: string;
@@ -1227,6 +1263,7 @@ export interface components {
         usd: number;
       }[];
     };
+    raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
     mcp_auth?: Record<string, {
@@ -1242,6 +1279,13 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    tool_quotas?: {
+      tools: string[];
+      writes?: boolean;
+      most?: number;
+      ask?: boolean;
+      reason?: string;
+    }[];
   };
   RunError: {
     code: components["RunErrorCode"];
@@ -1249,11 +1293,11 @@ export interface components {
     retryable: boolean;
     next_action?: components["NextAction"];
     details?: {
-      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit";
+      reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "output_limit" | "workflow_failed";
     };
     limit?: "usd" | "requests";
   };
-  RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off";
+  RunErrorCode: "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
   RunFile: {
     path: string;
     size_bytes: number;
@@ -1457,6 +1501,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -3277,6 +3326,15 @@ export interface operations {
       }[];
     };
   };
+  getLive: {
+    body: never;
+    answer: {
+      status: "ok" | "failing";
+      checks: {
+        event_loop: "ok" | "stalled";
+      };
+    };
+  };
   getLocalModel: {
     body: never;
     answer: {
@@ -3846,6 +3904,7 @@ export interface operations {
         attempt: number | null;
         billable: boolean;
         absorbed?: "create_race";
+        on_model_key?: true;
         usd: number | null;
         so_far_usd?: number;
         unpriced?: number;
@@ -4239,7 +4298,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -4306,11 +4368,11 @@ export interface operations {
     body: never;
     answer: {
       web_search: {
-        provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       };
       web_fetch: {
-        provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       };
       browser: {
@@ -4325,10 +4387,10 @@ export interface operations {
         pin_broken?: true;
         allow_reads?: true;
       } | {
-        provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider: "auto" | "browserbase" | "kernel" | "chrome";
@@ -4842,7 +4904,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -5826,7 +5891,10 @@ export interface operations {
         tools: string[] | null;
         checkout: "pull_request" | "repository" | null;
         tool_policy: {
-          bash: "read-only";
+          bash?: "read-only";
+          fal?: {
+            models: Record<string, number>;
+          };
         } | null;
         computer: ("shell" | "none")[] | null;
         needs: string[] | null;
@@ -5886,7 +5954,7 @@ export interface operations {
     body: never;
     answer: {
       keys: {
-        id: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "openrouter";
         kind: "tool" | "model";
         label: string;
         unlocks: string[];
@@ -5909,6 +5977,13 @@ export interface operations {
           state: "not_checked";
           reason: string;
           at?: string;
+        } | null;
+        run_refusal: {
+          kind: "refused" | "no_credit";
+          status: number;
+          words: string;
+          at: string;
+          run_id: string;
         } | null;
       }[];
       reenter: {
@@ -6367,14 +6442,17 @@ export interface operations {
         permission?: "allow" | "deny";
       };
       web_fetch?: {
-        provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       };
       web_search?: {
-        provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       };
       web_save?: {
+        permission?: "allow" | "ask" | "deny";
+      };
+      fal?: {
         permission?: "allow" | "ask" | "deny";
       };
       email_search?: {
@@ -6435,10 +6513,10 @@ export interface operations {
       } | {
         permission?: "allow" | "deny";
       } | {
-        provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
@@ -6447,11 +6525,11 @@ export interface operations {
     };
     answer: {
       web_search: {
-        provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       };
       web_fetch: {
-        provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       };
       browser: {
@@ -6466,10 +6544,10 @@ export interface operations {
         pin_broken?: true;
         allow_reads?: true;
       } | {
-        provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider: "auto" | "browserbase" | "kernel" | "chrome";

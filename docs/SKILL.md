@@ -20,11 +20,15 @@ them to paste the secret there and save.
 ## How to ask
 
 Reuse choices and permissions already given in this conversation; ask only for what is missing. For a new choice,
-use your host's question tool. Call the tool; don't write the choices as chat text when the tool is available.
+use a callable question tool. If you end the turn while a choice is unanswered, your final reply must contain
+the question and every option. This applies even if the options already appeared in a tool or progress update.
 
 - Claude Code: `AskUserQuestion`. If it is listed but not loaded yet, load it, then call it.
-- Codex: `request_user_input_async` when available; otherwise `request_user_input` in Plan mode. If neither is
-  available, use the fallback below. An open asynchronous question is not permission to start its dependent step.
+- Codex: use `request_user_input_async` when available. Set each question's `title` to the question and its
+  `options` to an array with one string per choice. If only `request_user_input` is available in Plan mode, set
+  `id`, `header`, and `question`, then pass the choices as `options` with a `label` and `description` for each.
+  In normal Codex mode, if a question tool is missing or returns without a selection, finish the turn with
+  the numbered question in your final reply.
 - Cursor: `AskQuestion` ("Ask questions"). OpenCode: `question`.
 - pi: `question` or `questionnaire` if an extension added one. Otherwise use the fallback.
 - Any other host: its own ask tool (Gemini CLI and Copilot: `ask_user`; Hermes: `clarify`).
@@ -34,12 +38,29 @@ Each question is one sentence with a header of 12 characters or less and 2 or 3 
 its label with "(Recommended)". Don't add an "Other" or "Skip" option; the tool adds a free-text answer. Ask one
 question per call. Put two questions in one call only when neither answer changes the other.
 
-After you ask, stop and wait. Don't start the step while the question is open. If the answer is free text, map it to
-an option; if it doesn't match one, answer it and ask again.
+When `request_user_input_async` is available in Codex, use this payload for the destination choice. Keep all
+three options visible to the user. A call with only a title asks for free text.
 
-No question tool, or the call fails: send the same question as one short message, options numbered, recommended
-first, and end with "Reply with a number." Then stop. A reply that doesn't pick an option is not a yes for anything
-that installs, deploys or spends. Never answer a question for the person, and never pass a flag that answers one.
+```json
+{
+  "questions": [{
+    "title": "Where should AgentRun run?",
+    "options": [
+      "AgentRun Cloud (Recommended) — AgentRun hosts it with usage billing.",
+      "Deploy locally — Run the free software on this computer.",
+      "Self host — Run it on a machine or hosting provider you choose."
+    ]
+  }]
+}
+```
+
+**Text fallback.** Return the complete question and all options as your final answer and finish the turn.
+Put each option on its own numbered line, recommended first. End with "Reply with a number." Then stop.
+For the destination choice, use the exact final answer in step 2.
+
+After a question tool call, wait for the person's answer. If they answer in free text, map it to a choice. If it
+doesn't match one, answer it and ask again. Start the next step only after they choose.
+Never answer a question for the person, and never pass a flag that answers one.
 
 ## 1. Look at this session
 
@@ -74,6 +95,19 @@ server to maintain.
 - AgentRun Cloud (Recommended): choose your harness, model and compute; no keys required. Managed hosting with usage billing.
 - Deploy locally: free software on this computer; model usage follows the model account you connect.
 - Self host: run your own server on an always-on machine or a hosting provider you choose.
+
+If using the text fallback, finish this turn with the following final reply and wait for a new user message.
+Place any note about the current environment above the question in the same reply.
+
+```markdown
+Where should AgentRun run?
+
+1. **AgentRun Cloud (Recommended)** — AgentRun hosts it with usage billing.
+2. **Deploy locally** — Run the free software on this computer.
+3. **Self host** — Run it on a machine or hosting provider you choose.
+
+Reply with a number.
+```
 
 On **AgentRun Cloud**, continue with the Cloud section in step 3. Do not scan schedules or start a local server.
 On **Self host**:
@@ -142,9 +176,18 @@ Draft a new agent as soon as you know its task. Complete these steps in order be
    workspace. Do not generate a device code while the person is signing in, claiming credits or adding funds. If
    authorization reports a funding requirement, return to step 2; do not keep generating replacement codes.
 
-After that account setup, reuse the installed CLI; if absent, install only the command with
-`curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`. Set `BASE` to the chosen API address ending in `/v2`
-and use it on every request. A named preview or another server stays that destination throughout.
+After that account setup, check the installed CLI before reusing it. Read `~/.agentrun/bin/agentrun help` and
+confirm it lists `api`, `login` and `template` with `import` and `apply`. Read `~/.agentrun/bin/agentrun login --help`
+only after `login` is listed, and confirm it offers `--to` for device sign-in. Help checks need no credential or server
+request; do not start sign-in or send a token just to test command support.
+
+If the CLI is absent, cannot run or lacks these commands or the device sign-in option, install or upgrade only the
+command with `curl -fsSL https://agentrun.ai/install | sh -s -- --no-start`, then repeat the help checks. Do not start a
+local server or service for the Cloud path. If the installed release still lacks the required commands, stop the
+CLI flow and direct the person to their chosen Console. Do not retry unsupported commands. Never request a token.
+
+Set `BASE` to the chosen API address ending in `/v2` and use it on every request. A named preview or another server
+stays that destination throughout.
 
 Check the saved login with `~/.agentrun/bin/agentrun api GET /caller --base-url "$BASE"`. It works on CLI releases
 that predate `whoami` and needs neither agent listing nor compute access. Use the authenticated response's
@@ -268,7 +311,11 @@ The new-agent choices do not override an existing agent's harness or model.
    MCP, checkout or triggers added. Any mismatch, missing size/hash or run blocker stops the flow. Share a clickable
    link to the agent's existing Console page immediately after verification, before offering a first run, and say
    "Deployed to AgentRun; no runs started." Use the verified public Console URL, never an internal server address
-   or a template's URL in place of the agent link. External tools can be connected there later if requested.
+   or a template's URL in place of the agent link. For requested external tools, open **Settings → Tools** on this
+   same agent and use its connector and tool-selection controls. Configuration belongs in the agent's existing
+   Settings; do not add a separate **Finish setup** or activation step, repeat the upload, or create another copy.
+   When a later run is requested, verify that it can use the saved tools; a successful settings save alone does not
+   prove tool access. Report an unavailable connection or tool as a setup issue instead of claiming it is ready.
 8. Offer a first task using only the copied content. Run it only when requested, on the verified harness and model,
    with no invented spend cap. The Cloud CLI sign-in grants deployment access, not run access: use the person's
    authorized Console session, or open the agent page and give them the task to submit with **Run agent**. Follow

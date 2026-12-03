@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CLAUDE_LOGIN_PROVIDER } from "../dist/claude-login.js";
 import { PLAN_PROVIDER } from "../dist/chatgpt-plan.js";
+import { FAL_TOOL } from "../dist/fal-gateway-models.js";
 import { MODEL_KEYS } from "../dist/model.js";
 import { budgetProviders, pricesInForce } from "../dist/prices.js";
 import { capOfBody, limitsAfterRaisesOf, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
@@ -94,16 +95,19 @@ test("an allowance names a provider this server prices, as its charges name it: 
   assert.deepEqual(issuesOf({ limits: { time_usd: 1, other_usd: 1 } }, () => assert.fail("read")), []);
 });
 
-test("the providers an allowance may name: each GET /settings/prices lists, and each model provider whose key this server takes", () => {
+test("the providers an allowance may name: each GET /settings/prices lists, each model provider whose key this server takes, and fal, whose jobs the built-in fal tool makes", () => {
   const env = { AGENTRUN_BROWSER_USD_PER_HOUR_NEWBROWSER: "1" };
   const known = budgetProviders(env);
   // Read from the server's own price table and model keys, so the list can't drift from what it prices.
   const prices = pricesInForce(env);
   const listed = [...prices.compute, ...prices.browser].map((row) => row.provider);
   assert.ok(listed.includes("daytona") && listed.includes("newbrowser"), JSON.stringify(listed));
-  // And each provider a gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS): azure.
-  assert.deepEqual([...known].sort(), [...new Set([...listed, ...MODEL_KEYS.map((key) => key.id), "azure"])].sort());
+  // And each provider a gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS): azure. And fal, the name
+  // each of the built-in fal tool's jobs is charged by (fal-gateway.ts), so a run's fal allowance pays them.
+  assert.deepEqual([...known].sort(), [...new Set([...listed, ...MODEL_KEYS.map((key) => key.id), "azure", FAL_TOOL])].sort());
   assert.ok(known.has("anthropic"));
+  assert.ok(known.has("fal"));
+  assert.deepEqual(issuesOf({ limits: { time_usd: 0, other_usd: 0, allowances: [{ provider: "fal", usd: 1 }] } }, () => known, "limits"), [], "a run's fal allowance is taken");
   // Never another case, nor a plan's sign-in, which bills its owner's plan and never a run.
   for (const provider of ["Daytona", "ANTHROPIC", PLAN_PROVIDER, CLAUDE_LOGIN_PROVIDER, ""]) assert.ok(!known.has(provider), provider);
 });

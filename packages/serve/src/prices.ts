@@ -9,6 +9,7 @@
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { BROWSER_PRICE_ENV, BROWSER_PRICES, browserPrice, priceEnvOf } from "./browser-cost.js";
 import { COMPUTE_PRICE_ENV, COMPUTE_UNITS, type ComputeResource, computePriceEnvOf, unmetered, unsized } from "./compute-cost.js";
+import { FAL_TOOL } from "./fal-gateway-models.js";
 import { MODEL_KEYS } from "./model.js";
 import { SERVED_PROVIDERS } from "./model-charger.js";
 
@@ -83,11 +84,21 @@ export function browserPrices(env: NodeJS.ProcessEnv): BrowserPrice[] {
 /** GET /settings/prices' answer. */
 export const pricesInForce = (env: NodeJS.ProcessEnv): { compute: ComputePrice[]; browser: BrowserPrice[] } => ({ compute: computePrices(env), browser: browserPrices(env) });
 
+export { absorbedProviders } from "./absorbed.js";
+
 /** The providers a run's allowance may name (run-limits.ts KnownProviders): each computer and browser provider GET
- *  /settings/prices lists, each model provider whose key this server takes (model.ts MODEL_KEYS), and each provider a
- *  gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS: azure), as their charges name them. A plan's
- *  sign-in (chatgpt, claude-login) bills its owner's plan, never a run, so none names it. */
+ *  /settings/prices lists, each model provider whose key this server takes (model.ts MODEL_KEYS), each provider a
+ *  gateway's deployment is charged to (model-charger.ts SERVED_PROVIDERS: azure), and `fal`, whose jobs the built-in fal
+ *  tool makes (fal-gateway.ts: each a paid step charged by `fal`), as their charges name them. A plan's sign-in
+ *  (chatgpt, claude-login) bills its owner's plan, never a run, so none names it. */
+/** The providers that charge a run for computer and browser time: what a run's time budget and their allowances pay,
+ *  never its model key (run-limits.ts modelKeyUsdOf). */
+export const timeProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => {
+  const prices = pricesInForce(env);
+  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider)]);
+};
+
 export const budgetProviders = (env: NodeJS.ProcessEnv): ReadonlySet<string> => {
   const prices = pricesInForce(env);
-  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider), ...MODEL_KEYS.map((key) => key.id), ...SERVED_PROVIDERS]);
+  return new Set([...prices.compute.map((row) => row.provider), ...prices.browser.map((row) => row.provider), ...MODEL_KEYS.map((key) => key.id), ...SERVED_PROVIDERS, FAL_TOOL]);
 };

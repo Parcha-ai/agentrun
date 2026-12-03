@@ -42,7 +42,7 @@ async function checked(t, flow, example, refuse = []) {
   });
   const { sha } = await seedOf(data, store, AGENT);
   // A run the store does not hold: no tools, no gate, no output schema; the agent's learning the store's.
-  const deps = { store: { runs: { get: async () => undefined }, mcp: {}, learning: store.learning }, data };
+  const deps = { store: { runs: { get: async () => undefined }, mcp: {}, learning: store.learning, settings: store.settings }, data };
   return checkDraftOf(deps, { runId: "run-1", agentId: AGENT, seed: sha, draft: { name: flow.name, text: block(flow, example) }, refuse });
 }
 /** Whether `errors` is one error at `name`'s workflow.json saying its dry run failed. */

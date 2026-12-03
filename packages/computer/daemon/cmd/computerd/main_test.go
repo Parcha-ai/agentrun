@@ -466,8 +466,16 @@ func TestProbeSocketsListsAPathSocketItCanConnectToAndTheListeners(t *testing.T)
 		t.Fatalf("probe --sockets wrote %q; want tcp port %d among its listeners, held by %s...), computerd's", stdout, port, held)
 	}
 	code, stdout, _ = computerdOut(t, 30*time.Second, "probe")
-	if code != 0 || strings.Contains(stdout, `"sockets"`) || strings.Contains(stdout, `"listeners"`) {
-		t.Fatalf("probe without --sockets: exit %d, %q; want no sockets list and no listeners list", code, stdout)
+	// The report's own keys: its dns search (port 53's listeners, always there) holds a "listeners" key of its own.
+	var plain map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &plain); err != nil {
+		t.Fatalf("probe without --sockets wrote %q: %v", stdout, err)
+	}
+	if _, sockets := plain["sockets"]; code != 0 || sockets {
+		t.Fatalf("probe without --sockets: exit %d, %q; want no sockets list", code, stdout)
+	}
+	if _, listeners := plain["listeners"]; listeners {
+		t.Fatalf("probe without --sockets: %q; want no listeners list", stdout)
 	}
 }
 

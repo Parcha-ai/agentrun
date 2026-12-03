@@ -20,7 +20,8 @@ import { type BeforeRequest, modelPortFor, type Refusal, type RunSessions, type 
 import { LOCAL_MODEL_STALL_MS, type ModelProxy, type ProviderPolicy, type ProxyUsage, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { type CapModel, CapRefused, checkRaise, DecisionPriceUnreadable, DECISION_SESSION, type DecisionCapRequest, followUpOf, freeCeilingMessage, freeRequestLimitOf, maxRequestsOf, parkOf, type RaiseState, runCap, type RunDecisions } from "@parcha/agentrun-kernel/kernel/cap";
 import { completer } from "../llm.js";
-import { CODE_NODES_ENV } from "../runnable.js";
+import { absorbedProviders } from "../prices.js";
+import { codeRunner } from "./code-wasm.js";
 // The decision providers' list prices, the catalog's read and the replay check (decision-cap.ts), with holdOf, which the
 // parity tests hold this cap's figures to.
 import { askedBefore, catalogPrice, JEV_INPUT_USD, PARALLEL_DECISION_USD } from "../decision-cap.js";
@@ -33,15 +34,16 @@ import { forModel } from "../result.js";
 import { WEB_FETCH_TOOL } from "../web-fetch.js";
 import { runGate } from "../tool-gate.js";
 import { callNodeAskText, deniedText, modelNodeAskText } from "../refusal-words.js";
+import { quotaCovers, quotaKeysOf, quotaNodeText } from "../tool-quotas.js";
 import { loadToolSettings, planeOf, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parallelExtractFee, parallelSearchFee, searchArgs } from "@parcha/agentrun-web";
-import { bookedIn, type PaidBooking } from "../paid-calls.js";
+import { bookedIn, unraisedOf, type PaidBooking } from "../paid-calls.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { money, pricingOf, requestPrice, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { claimModelEnv, claimModelKey, claimSecrets, holdRunKey, keyedAtClaim, layJevRunKey, withoutModelKeys } from "./claim-secrets.js";
 import { type ModelRoute, routeOf } from "./model-route.js";
-import { capModelOf, PI_WIRES, storeSettings } from "./adapter-run-spec.js";
+import { capModelOf, PI_WIRES, storeSettings, traceOfRoute } from "./adapter-run-spec.js";
 import { policyFor } from "./adapters/pi.js";
 import { sessionProvider } from "../port-models.js";
 import { journalSessions } from "./sessions.js";
@@ -60,6 +62,10 @@ import { SUBMIT_TOOL } from "../workflow/host-tools.js";
 import { endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { warnHoldShort } from "../print.js";
+import { type KeyHeard, keyWatchOf } from "../key-refusals.js";
+import { agentOfRun, routeTrace, type RouteTrace, type SpecTrace, written } from "../otel/genai.js";
+import type { RunTrace } from "../otel/tracer.js";
+import { chatTraced, tracedCall } from "./loop-trace.js";
 
 /** The one session key the workflow's model requests book under (the run's one booking sums it, runBooking). */
 const SESSION = WORKFLOW_SESSION;
@@ -100,8 +106,13 @@ export interface WorkflowProvider {
   /** A model on the host's own machine (the route's `local`: an Ollama model), which says nothing while it loads: its
    *  proxy waits LOCAL_MODEL_STALL_MS, and pi-ai's client of it as long, as a pi session's on one does. */
   readonly local?: boolean;
+  /** The route as the run's GenAI trace names it (adapter-run-spec.ts traceOfRoute). Absent: read from the fields above. */
+  readonly trace?: RouteTrace;
   /** Told the credential an upstream 401 refused, so the next one is renewed (a ChatGPT plan's route). */
   readonly refused?: (credential: string) => Promise<void>;
+  /** The server's own key the route sends (model-route.ts ModelRoute.provider.key): what its provider says of it, the
+   *  claim's proxy tells the runner (WorkflowSpecDeps.keyHeardFor). */
+  readonly key?: string;
 }
 
 /** A tier's provider from the runner's model route (model-route.ts routeOf), the one way the runner resolves a model
@@ -125,6 +136,7 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
     origin: route.provider.origin,
     credential: route.provider.credential,
     ...(route.provider.headers ? { headers: route.provider.headers } : {}),
+    ...(route.provider.key ? { key: route.provider.key } : {}),
     policy: await policyFor(route.provider, route.model, []),
     price: (route.price ?? (() => null)) as (model: string, usage: ProxyUsage) => number | null,
     // As a pi turn's (capModelOf): a ChatGPT plan's route is billed to the plan (CapModel.plan), and a model serve has no
@@ -134,11 +146,15 @@ export async function providerFromRoute(route: ModelRoute): Promise<WorkflowProv
     ...(route.provider.plan ? { plan: true } : {}),
     ...(route.local ? { local: true } : {}),
     ...(route.provider.refused ? { refused: route.provider.refused } : {}),
+    trace: traceOfRoute(route),
   };
 }
 
 /** What the claim-time builder reads and wires. */
 export interface WorkflowSpecDeps {
+  /** Where the claim's model proxies tell what a provider said of the server's own key a tier's route sends
+   *  (key-refusals.ts), for the run `runId`. Absent: no tier is watched. */
+  readonly keyHeardFor?: (runId: string) => KeyHeard;
   readonly store: Pick<Store, "runs" | "agents" | "flush" | "sealedKeys" | "settings" | "sealedSecrets">;
   readonly env?: NodeJS.ProcessEnv;
   /** The runner's seal key, for reading a claim's sealed secrets from the store (claim-secrets.ts). Given in production, so
@@ -188,6 +204,11 @@ interface Claimed {
    *  (claim-secrets.ts sendsNoModelKey): a held run, its model kept from running, is laid none. Its pinned model is not
    *  read: the nodes route by tier as the runner's (routeProviderOf), whatever model the launch pins. */
   readonly hold: RunLaunch["hold"];
+  /** The launch's tool quotas (run-launch.ts RunLaunch.toolQuotas): a node's call of a tool one covers is refused. */
+  readonly toolQuotas?: RunLaunch["toolQuotas"];
+  /** The launch's raises (run-launch.ts RunLaunch.raises): "never", a node's paid tool call refused for room answers the
+   *  node and parks nothing. */
+  readonly raises?: RunLaunch["raises"];
 }
 
 /** The newest raise's cap on the run's root, else none: the effective cap after takeRaises wrote this claim's raise, read
@@ -243,6 +264,14 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     }
   };
   async function claimSpec(claim: { runId: string; runner?: string }, run: WorkflowSpecRun, proxies: ModelProxy[]): Promise<WorkflowRunSpec> {
+    // A tier's proxy on the server's own key tells what its provider says of that key (key-refusals.ts): a refusal, a
+    // request taken.
+    const heard = deps.keyHeardFor?.(claim.runId);
+    const watchOf = (provider: WorkflowProvider) => {
+      if (!heard || !provider.key) return {};
+      const watch = keyWatchOf(heard, provider.key);
+      return { providerError: watch.providerError, onResponse: watch.onResponse };
+    };
     const redact = mustHold(run?.redact, "A workflow run's spec");
     /** The keys a claim opens, held by the runner's one redactor (run.redact) before a decision can echo one. */
     const holding = async (opening: Promise<NodeJS.ProcessEnv>): Promise<NodeJS.ProcessEnv> => {
@@ -287,6 +316,15 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
 
     const models = createModels();
     const hooks = deferredHooks();
+    // What the run's trace names: its default tier's route, each tier's route by the name its proxy gives its requests
+    // (ModelRequest.route), and the agent it is a run of. Its requests' chat spans are named by these (requestModel).
+    const traceOf = (provider: WorkflowProvider): RouteTrace => provider.trace ?? routeTrace({ ...(provider.named ? { named: provider.named } : {}), origin: provider.origin, model: provider.modelId });
+    const runDefault = providers.get("default");
+    const specTrace: SpecTrace = {
+      ...(runDefault ? traceOf(runDefault) : {}),
+      routes: new Map([...providers].map(([tier, provider]) => [providerId(tier), traceOf(provider)])),
+      agent: await agentOfRun(deps.store.agents, claimed.agentId),
+    };
     // The call nodes' effects in flight: a model request inside one is not where a pause lands (pauseAtEffects).
     const flight: EffectsInFlight = { count: 0 };
     // The workflow's steps under way, by label: a model request the cap holds names its node when one step alone is open.
@@ -307,7 +345,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         // on one model id (a plan's and a paid one) are held apart, never at the other's price (capModelOf).
         route: providerId(tier),
         policy: await policyFor({ api: provider.api, origin: provider.origin, credential: provider.credential, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.plan ? { plan: true } : {}) }, provider.modelId, offered),
-        hooks: hooks.port,
+        // Each request the booking admits is a chat span of the claim's trace (loop-trace.ts chatTraced).
+        hooks: chatTraced(hooks.port as never, () => hooks.trace(), () => ({ trace: specTrace, redact })) as never,
         model: provider.modelId,
         origin: provider.origin,
         credential: async () => (await provider.credential()) ?? "",
@@ -315,7 +354,11 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         ...(provider.headers ? { headers: provider.headers } : {}),
         ...(provider.fetch ? { fetch: provider.fetch } : {}),
         ...(provider.refused ? { credentialRefused: provider.refused } : {}),
+        ...watchOf(provider),
         ...(provider.local ? { stallMs: LOCAL_MODEL_STALL_MS } : {}),
+        // A provider's words in an error answer pass the runner's one redactor, as pi's do (pi.ts routeProxy): what the
+        // key watch keeps for Settings carries no secret the runner holds.
+        redact,
       }, randomBytes(32).toString("base64url"));
       proxies.push(proxy);
       // pi-ai's client of the provider's wire at its proxy (port-models.ts sessionProvider), as pi's session reaches its own.
@@ -384,7 +427,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
     // echo a key the run holds.
     const nodeTools = new Map<string, NodeToolBinding>();
     for (const [name, binding] of nodeBindings) {
-      const booked = bookedNodeTools(binding, () => paidTools, parkAt);
+      const booked = bookedNodeTools(binding, () => paidTools, parkAt, claimed.raises);
       const tools = (booked.tools as ToolRegistration[]).map((tool) => answersCutInside(tool, redact));
       nodeTools.set(name, { tools, extensions: [defineExtension({ name: `node-tool-${name}`, tools: tools as unknown as ToolRegistration[] })] });
     }
@@ -408,6 +451,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
       revisionId: claimed.revisionId,
       ...(claimed.capUsd !== undefined ? { cap: capRuleOf(() => effectiveCapUsd ?? claimed.capUsd!) } : {}),
       endPatch: async () => endPatchOf(booking, run?.journal),
+      trace: specTrace,
       build: (loopHooks: WorkflowHostHooks) => {
         hooks.setPark(loopHooks);
         const hostDeps: WorkflowHostDeps = {
@@ -421,14 +465,14 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           steps,
           // The nodes' tools as the registry holds them (their booked registrations, never their bindings' own raw ones, which
           // would book beside the run's ledger), and the run's gate over them by name (main's registry.install).
-          sharedExtensions: [nodeToolGate(nodeNames, nodePolicy), ...[...nodeTools.values()].flatMap((binding) => binding.extensions)],
+          sharedExtensions: [nodeToolGate(nodeNames, nodePolicy, { trace: () => loopHooks.trace, redact, ...(run?.signal ? { claim: run.signal } : {}) }), ...[...nodeTools.values()].flatMap((binding) => binding.extensions)],
           nodeTool: (name) => nodeTools.get(name),
-          runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve()),
+          runEffect: runEffectOf(claimed, complete, callEnv, callPolicyOf(deps.store, claim.runId, claimed), () => paidTools, (line) => nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]) ?? Promise.resolve(), { trace: () => loopHooks.trace, redact, ...(run?.signal ? { claim: run.signal } : {}) }),
           workRoot: claimed.workRoot,
-          // Code nodes run only where this runner's own environment allows them, read at its claim: the run-start check
-          // (runnable.ts) is the server's, and this one holds at the step whatever the server checked.
-          codeNodes: (deps.env ?? process.env)[CODE_NODES_ENV] === "1",
-          onCodeNodesOff: (error) => loopHooks.codeNodesOff(error.message),
+          // Code nodes run each in an engine of its own (code-wasm.ts), on every server alike: its randomness seeded from the
+          // run, its run and what it cost on the node log as a `code` effect, and one that did not run to an outcome ends
+          // the run in its words (code_node_failed).
+          runCode: codeRunner({ seed: claim.runId, log: async (line) => { await nodeLog?.append([{ kind: KINDS.nodeEffect, data: cutStrings(line, redact) as never }]); }, failed: (error) => loopHooks.codeNodeFailed(error.code, error.message) }),
           flush: () => deps.store.flush(),
           // A decision node books through the run's one cap (admitted and settled as main holds it); a cap refusal for room
           // parks the run through the loop's hook, the same as a model node's. The cap is wired at harnessReady, so the
@@ -438,12 +482,14 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
           // a call node's tool failure the driver recorded as its effect's outcome is thrown past the driver
           // (failingEffects, main's `failing`), on the first run and on a resume that answers it from its receipt alike.
           // Once the engine has admitted it, each call's most cost is held on the run's one ledger (holdAtEffects): a hold
-          // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable.
+          // the cap refuses for room ends the effect held, nothing sent, and parks the run once that end is durable; on a
+          // run its host never raises, a paid tool's call fails in words that name no raise instead (claimed.raises).
           cap: pauseAtEffects(holdAtEffects(failingEffects(decisions ? decisionWorkflowCap(() => decisionCap, decisions, { paused: () => hooks.paused(), pause: () => hooks.pause(), park: parkAt }) : identityWorkflowCap()), {
             paid: () => paidTools,
             holdOf: (tool, input) => callHoldOf(tool, input, callEnv, tierModel),
             park: parkAt,
             flush: () => deps.store.flush(),
+            ...(claimed.raises ? { raises: claimed.raises } : {}),
           }), hooks, flight),
         };
         return workflowHost(hostDeps) as { extensions: readonly Extension[]; host: never };
@@ -461,7 +507,8 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: { runId: string;
         const writer = await sessions.open(SESSION);
         // Its model nodes' requests on free models count toward the run's limit of them, capped or not. A step waiting for
         // room under it (a map's branch, beside its siblings' holds) leaves at the run's stop or park, unsent.
-        const run = runCap({ sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy: servedProviderOfHost } : {}) });
+        const absorbed = absorbedProviders(deps.env ?? process.env);
+        const run = runCap({ sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy: servedProviderOfHost } : {}), absorbs: (provider) => absorbed.has(provider) });
         booking = await modelPortFor(writer, {
           key: SESSION,
           label: SESSION,
@@ -633,6 +680,8 @@ function deferredHooks() {
     paused: (): boolean => loop?.paused() ?? false,
     pause: (): void => loop?.pause(),
     setPark: (hooks: WorkflowHostHooks) => { loop = hooks; },
+    /** The claim's trace, once the loop hands its hooks over (none when tracing is off). */
+    trace: (): RunTrace | undefined => loop?.trace,
   };
 }
 const missing = (): never => { throw new Error("a workflow model request left before its run's booking was wired"); };
@@ -729,11 +778,14 @@ function reservedBooking(held: Reservation): PaidBooking {
  *     hold it counts. Held, the effect runs with the hold as its reservation; what is not taken is given back at its end.
  *     A hold the cap refuses ends the effect completed with nothing sent: refused for room, as held (CAP_HELD); refused
  *     for good, as the call's failure in the cap's words (TOOL_FAILED). So does the net: a call whose answer cost more
- *     than its hold (an `llm` answer priced at its usage).
+ *     than its hold (an `llm` answer priced at its usage). On a run its host never raises (`raises` "never",
+ *     RunLaunch.raises), a paid tool's call (a Parallel search or extract) refused for room ends as the call's failure
+ *     instead, in words that name no raise (paid-calls.ts unraisedOf), and nothing parks; an `llm` call's hold, a model
+ *     request's, is held and parks as ever.
  *   - `effect`, outside the driver: an effect this process ended held parks the run (`park`, as a model request's refusal
  *     does) once that end is durable (`flush`), and waits on the node's signal. One an earlier claim ended held (its
  *     receipt, replayed) is the park that claim made: the call goes again, a new effect judged at this claim's cap. */
-export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => RunTools | undefined; readonly holdOf: (tool: string, input: Record<string, unknown>) => CallHold; readonly park: (refusal: CapRefusal) => void; readonly flush: () => Promise<void> }): WorkflowCap {
+export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => RunTools | undefined; readonly holdOf: (tool: string, input: Record<string, unknown>) => CallHold; readonly park: (refusal: CapRefusal) => void; readonly flush: () => Promise<void>; readonly raises?: RunLaunch["raises"] }): WorkflowCap {
   let seq = 0;
   /** Effects between the driver's admission and its end, and the held ends waiting for none (see `effect`). */
   let running = 0;
@@ -787,6 +839,9 @@ export function holdAtEffects(cap: WorkflowCap, deps: { readonly paid: () => Run
           await paid.admit({ id, name: hold.name, holdUsd: hold.usd, basis: hold.basis, call, ...(hold.chargedBy ? { chargedBy: hold.chargedBy } : {}) });
         } catch (error) {
           if (error instanceof CapRefused && !error.forGood) {
+            // A run no raise will come to: a paid tool's call fails in words that name none, and nothing parks.
+            const unraised = deps.raises === "never" && !hold.llm ? unraisedOf(error) : undefined;
+            if (unraised !== undefined) return failed(params.node.label, unraised);
             // Held, nothing sent: an outcome a continuation never answers a call from (`ok: false`, a returned failure).
             const outcome = { ok: false, [CAP_HELD]: error.message, held_at: Date.now() };
             heldHere.set(outcome, error);
@@ -834,16 +889,21 @@ export const releaseCallHold = async (): Promise<void> => {
  *  gate's is (adapter-run-spec.ts storeSettings): with no good read before it every tool asks, so a call node is refused
  *  (the revision's own allow never stands alone over settings no read has seen); after one, the gate holds to that read
  *  marked unread (RunGate.serverSettings), so its denies still refuse. */
-type CallPolicy = (tool: string) => Promise<{ permission: "allow" | "ask" | "deny"; denyFrom: Parameters<typeof deniedText>[2] }>;
+/** `quota`: a tool quota of the run's covers the tool (tool-quotas.ts), which a workflow's node cannot keep (it counts no
+ *  call and waits for no person): the call is refused after a deny, in that quota's words (quotaNodeText). */
+type CallPolicy = (tool: string) => Promise<{ permission: "allow" | "ask" | "deny"; denyFrom: Parameters<typeof deniedText>[2]; quota?: NonNullable<RunLaunch["toolQuotas"]>[number] }>;
 function callPolicyOf(store: Pick<Store, "settings">, runId: string, claimed: Claimed): CallPolicy {
   // Nothing read yet: unread, so a policy asked before the first read fails closed too.
   let current: Awaited<ReturnType<typeof loadToolSettings>> = { settings: {}, problems: [], unreadable: true };
   // Only the permission is read here: a workflow never parks, so whether anyone can answer an ask plays no part. A
   // workflow runs on no harness's adapter, so no facts name its tools.
   const gate = runGate({ root: claimed.workRoot, work: claimed.workRoot, facts: undefined }, runId, claimed.revision as never, () => current, true);
+  const quotas = claimed.toolQuotas ?? [];
   return async (tool) => {
     current = await storeSettings(store);
-    return { permission: gate.policy(tool), denyFrom: gate.denyFrom(tool) };
+    const keys = quotas.length ? quotaKeysOf([tool, gate.askedAs(tool)]) : undefined;
+    const quota = keys && quotas.find((one) => quotaCovers(one, keys, undefined));
+    return { permission: gate.policy(tool), denyFrom: gate.denyFrom(tool), ...(quota ? { quota } : {}) };
   };
 }
 
@@ -872,7 +932,14 @@ export function failingEffects(cap: WorkflowCap): WorkflowCap {
   };
 }
 
-function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
+/** How a call node's call, and a model node's tool call, is traced: the claim's trace (none when tracing is off), the
+ *  runner's redactor its names are cut by, and the claim's signal (a call cut by the claim is the claim's end's). */
+type CallTracing = { readonly trace: () => RunTrace | undefined; readonly redact: (text: string) => string; readonly claim?: AbortSignal };
+
+/** Whether a call node's answer is its tool's failure, as runEffectOf gives one back (TOOL_FAILED). */
+const toolFailed = (output: unknown): boolean => output !== null && typeof output === "object" && Object.hasOwn(output, TOOL_FAILED);
+
+function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, env: NodeJS.ProcessEnv, policy: CallPolicy, paidTools: () => RunTools | undefined, log: (line: NodeLine) => Promise<void>, tracing?: CallTracing): EffectRun extends never ? never : WorkflowHostDeps["runEffect"] {
   // An `llm` call gives its call's hold back as its own model request is judged (the cap holds that request itself).
   const completeHeld: typeof complete = async (args, signal) => {
     await releaseCallHold();
@@ -890,24 +957,33 @@ function runEffectOf(claimed: Claimed, complete: ReturnType<typeof completer>, e
     if (!effect) throw new Error(`call node "${node.label}": agentrun-serve runs no tool ${node.tool ?? `via ${node.via}`}`);
     // Its start and its end on the run's node log (main's app.ts), which the run's graph lists as its effects.
     const at = { path: executionPath ?? null, item: item?.index ?? null, tool: node.tool!, label: node.label };
-    await logged({ t: "effect.start", ...at, input, at: new Date().toISOString() });
-    // Its tool's permission now (main's app.ts:382-384): a deny set since the run started is refused in the gate's words,
-    // and an ask too, since a call node cannot wait for an approval. Neither runs.
-    try {
-      const { permission, denyFrom } = await policy(node.tool!);
-      if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
-      if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
-      const output = await effect(input, { signal, env, work: claimed.workRoot, complete: completeHeld, ...(ledger ? { ledger } : {}) });
-      await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
-      return output;
-    } catch (error) {
-      const message = String((error as Error)?.message ?? error);
-      // Whole up to 64 KB, so the server redacts it before it cuts it for the graph (graph-served.ts); a longer one is
-      // marked cut.
-      await logged({ t: "effect.end", ...at, status: "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
-      if (signal.aborted || (error as Error)?.name === "AbortError") throw error;
-      return { ok: false, [TOOL_FAILED]: `call node "${node.label}": ${node.tool} failed: ${message.slice(0, 500)}` };
-    }
+    const call = async (): Promise<unknown> => {
+      await logged({ t: "effect.start", ...at, input, at: new Date().toISOString() });
+      // Its tool's permission now (main's app.ts:382-384): a deny set since the run started is refused in the gate's words,
+      // and an ask too, since a call node cannot wait for an approval. Neither runs.
+      try {
+        const { permission, denyFrom, quota } = await policy(node.tool!);
+        if (permission === "deny") throw new Error(deniedText(node.tool!, undefined, denyFrom));
+        if (quota) throw new Error(quotaNodeText(node.tool!, quota));
+        if (permission === "ask") throw new Error(callNodeAskText(node.tool!));
+        const output = await effect(input, { signal, env, work: claimed.workRoot, complete: completeHeld, ...(ledger ? { ledger } : {}) });
+        await logged({ t: "effect.end", ...at, status: "done", output, at: new Date().toISOString() });
+        return output;
+      } catch (error) {
+        const message = String((error as Error)?.message ?? error);
+        // Whole up to 64 KB, so the server redacts it before it cuts it for the graph (graph-served.ts); a longer one is
+        // marked cut.
+        await logged({ t: "effect.end", ...at, status: "failed", error: message.slice(0, 65_536), ...(message.length > 65_536 ? { error_truncated: true } : {}), at: new Date().toISOString() });
+        if (signal.aborted || (error as Error)?.name === "AbortError") throw error;
+        return { ok: false, [TOOL_FAILED]: `call node "${node.label}": ${node.tool} failed: ${message.slice(0, 500)}` };
+      }
+    };
+    // Its execute_tool span, from its start to its end (loop-trace.ts tracedCall): named by its tool, its id its execution's
+    // path, each cut by the runner's redactor; an error when it fails. Its input and output are on no span.
+    const on = tracing?.trace();
+    if (!on) return call();
+    const callId = `${executionPath ?? node.label}${item ? `#${item.index}` : ""}`;
+    return tracedCall(on, { callId, shownId: written(callId, tracing!.redact), name: written(node.tool!, tracing!.redact) }, call, toolFailed, tracing!.claim);
   }) as never;
 }
 
@@ -1108,14 +1184,27 @@ async function bindNodeTools(names: readonly string[], host: ToolHost): Promise<
  *  rule: a tool set to deny is refused in deniedText's words, one set to ask in the model-node words (a workflow's node
  *  cannot wait for a person: the gate parks no workflow call), neither run. Read through the gate's policy here rather
  *  than RunGate.extension, whose barrier is main's per-run store's: on the runner the journal's commit is the barrier. */
-function nodeToolGate(names: readonly string[], policy: CallPolicy): Extension {
+function nodeToolGate(names: readonly string[], policy: CallPolicy, tracing?: CallTracing): Extension {
   return defineExtension({
     name: "tool-gate",
     wraps: [...names].map((name) => wrapTool({ name } as ToolRegistration, (inner: ToolRegistration) => ({
       ...inner,
-      execute: gatedNodeCall(inner.name, policy, inner.execute as GatedExecute),
+      execute: tracedNodeCall(inner.name, tracing, gatedNodeCall(inner.name, policy, inner.execute as GatedExecute)),
     } as ToolRegistration))),
   });
+}
+
+/** A model node's tool call, the gate's answer included (a refusal is the call's error), as an execute_tool span of the
+ *  claim's trace (loop-trace.ts tracedCall): named by the tool (one the runner binds: RUNNER_NODE_TOOLS), its id the
+ *  call's (pi-durable's ToolExecutionApi.callId), an error when its result is one. Its arguments and result are on no
+ *  span. */
+function tracedNodeCall(name: string, tracing: CallTracing | undefined, execute: GatedExecute): GatedExecute {
+  return (args, api, context) => {
+    const on = tracing?.trace();
+    const callId = (api as unknown as { callId?: unknown }).callId;
+    if (!on || typeof callId !== "string") return execute(args, api, context);
+    return tracedCall(on, { callId, shownId: written(callId, tracing!.redact), name: written(name, tracing!.redact) }, () => execute(args, api, context), (result) => (result as { isError?: unknown } | null)?.isError === true, tracing!.claim);
+  };
 }
 
 /** A model node's tool call as its pi-durable task runs it: its args, the task's api and the call's context. */
@@ -1134,12 +1223,12 @@ type MemoApi = { memo(name: string, context: Context): Promise<unknown>; memo(na
 export function gatedNodeCall(name: string, policy: CallPolicy, execute: GatedExecute): GatedExecute {
   return async (args, api, context) => {
     const task = api as unknown as MemoApi;
-    const { permission, denyFrom } = await policy(name);
-    if (permission !== "allow") {
+    const { permission, denyFrom, quota } = await policy(name);
+    if (permission !== "allow" || quota) {
       // A call an earlier attempt of which this gate let through may have reached its host: whatever refuses it now, its
       // effect is not known, never "not run".
       const ran = (await task.memo(LET_THROUGH, context as unknown as Context)) === true ? "unknown" : "no";
-      return forModel(permission === "deny" ? deniedText(name, undefined, denyFrom, ran) : modelNodeAskText(name, ran), { isError: true });
+      return forModel(permission === "deny" ? deniedText(name, undefined, denyFrom, ran) : quota ? quotaNodeText(name, quota, ran) : modelNodeAskText(name, ran), { isError: true });
     }
     await task.memo(LET_THROUGH, true, context as unknown as Context);
     return execute(args, api, context);
@@ -1148,15 +1237,16 @@ export function gatedNodeCall(name: string, policy: CallPolicy, execute: GatedEx
 
 /** `binding`'s tools with each call's paid requests booked on the run's one ledger (Ledger.paid, the paid tool calls on
  *  the run's cap, as an agentic run's are), a refusal for room parking the run (Ledger.pause, as main's paidCall pauses):
- *  a node's tool call is the node's own turn, so the run parks and resumes it from its journal. */
-function bookedNodeTools(binding: ToolBinding, paid: () => RunTools | undefined, park: (refusal: CapRefusal) => void): NodeToolBinding {
+ *  a node's tool call is the node's own turn, so the run parks and resumes it from its journal. On a run no raise will
+ *  come to (`raises`, Ledger.raises), the refusal is the call's answer instead, and nothing parks. */
+function bookedNodeTools(binding: ToolBinding, paid: () => RunTools | undefined, park: (refusal: CapRefusal) => void, raises?: RunLaunch["raises"]): NodeToolBinding {
   return {
     extensions: binding.extensions,
     tools: binding.tools.map((tool) => ({
       ...tool,
       execute: (args: never, api: { callId: string }, context: never) => {
         const ledger = paid();
-        return bookedIn(ledger ? { call: api.callId, paid: ledger, pause: async (refusal) => park({ message: refusal.refuse, forGood: false, ...(refusal.figures ? { figures: refusal.figures } : {}) }) } : undefined, () => (tool.execute as (a: never, b: never, c: never) => Promise<unknown>)(args, api as never, context));
+        return bookedIn(ledger ? { call: api.callId, paid: ledger, pause: async (refusal) => park({ message: refusal.refuse, forGood: false, ...(refusal.figures ? { figures: refusal.figures } : {}) }), ...(raises ? { raises } : {}) } : undefined, () => (tool.execute as (a: never, b: never, c: never) => Promise<unknown>)(args, api as never, context));
       },
     })) as unknown as NodeToolBinding["tools"],
   };
@@ -1189,7 +1279,9 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<Claimed
   const workRoot = typeof launch?.documents === "string" ? launch.documents : "/tmp";
   // The hold as every reader of a launch reads it (a hold whose refusal does not read is still a refusal).
   const read = readLaunchBody(launchRow.body);
-  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold };
+  // Tool quotas that can't be read (the whole launch then unread) fail the claim: read as none, a node would call its tools unheld.
+  if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
+  return { agentId: run.agentId, revisionId: run.revisionId, revision: revision as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), workRoot, plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}) };
 }
 
 export { BACKGROUND_CONTEXT };
