@@ -393,6 +393,9 @@ export class HostedProvider implements ComputerProvider {
 	/** What the vendor said a machine this create made was given (Machine.resources), by machine id, from its read once it
 	 *  ran (#prepare) until the create answers with it (#createOnce). */
 	readonly #given = new Map<string, ComputerResources>();
+	/** The mount a machine this create made read back from inside (#start's inside check), by machine id, until the create
+	 *  answers with it (#createOnce). */
+	readonly #readBacks = new Map<string, MountReadBack>();
 	/** Network none's outside-address probe on a computer just started (#start), by machine id, from its start beside the
 	 *  rest of create until the create answers with its tripwire (#createOnce). Never rejects. */
 	readonly #wires = new Map<string, Promise<Result<ProbeReport>>>();
@@ -812,6 +815,8 @@ export class HostedProvider implements ComputerProvider {
 		const prepared = await this.#prepare(spec, ref, made, signal, mark);
 		const given = this.#given.get(ref.id);
 		this.#given.delete(ref.id);
+		const mount = this.#readBacks.get(ref.id);
+		this.#readBacks.delete(ref.id);
 		// A create that fails from here deletes the machine: its tripwire's probe ends with it, its answer read by nobody.
 		const wire = this.#wires.get(ref.id);
 		this.#wires.delete(ref.id);
@@ -837,7 +842,7 @@ export class HostedProvider implements ComputerProvider {
 		// Once this computer answers, never in its way: the image baked for the creates after it.
 		// Nothing of the bake's is create's failure, which has answered: a throw ends the bake there.
 		if (made.bake !== undefined) void this.#bake(made.bake, spec.image, made.daemon, made.sha256).catch(() => {});
-		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
+		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }), ...(mount === undefined ? {} : { mount }), ...(tripwire === undefined ? {} : { tripwire }) });
 	}
 
 	/**
@@ -930,7 +935,7 @@ export class HostedProvider implements ComputerProvider {
 				if (drift.length > 0) return this.#fail("exists", otherSpecWords(name, "was made", drift));
 				// What the vendor gave it, from this read of it running, as a fresh create answers it (#prepare): a retry, or
 				// another instance's computer adopted, is priced by the same figures.
-				if (attached.ok) return ok({ id: attached.value.id, name: attached.value.name, ...(attached.value.notes ? { notes: attached.value.notes } : {}), ...(machine.resources ? { resources: machine.resources } : {}) });
+				if (attached.ok) return ok({ id: attached.value.id, name: attached.value.name, ...(attached.value.notes ? { notes: attached.value.notes } : {}), ...(machine.resources ? { resources: machine.resources } : {}), ...(attached.value.spec.mount ? { mount: attached.value.spec.mount } : {}) });
 				if (attached.error.code === "aborted") return attached;
 				// Its daemon is not up yet, or not yet as declared (a desktop whose display the first create is still
 				// starting): the first create is still making it. A refusal that holds past createMs is exists.
@@ -1528,6 +1533,7 @@ export class HostedProvider implements ComputerProvider {
 			marked(mark, "inside", at);
 			if (!inside.ok) return inside;
 			notes = inside.value;
+			if (inside.mount !== undefined) this.#readBacks.set(ref.id, inside.mount);
 			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
 			// rest of create and the caller's first call, never under create's signal; the connection closes once they end.
 			if (network === "none") {

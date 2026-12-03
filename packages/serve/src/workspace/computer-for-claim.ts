@@ -676,8 +676,12 @@ async function connectFailed(provider: ComputerProvider, ref: ComputerRef, ended
  *  told once its delete answered ok (its interval's end, computer-intervals.ts). `tripwire`: its create's (network
  *  none's), watched since the create answered (computer-calls.ts tripwireWatch), before the connect, so one that fails
  *  under the connect still stops the run in its words; it holds each answer until it settles (tripwireHeld), and its
- *  release waits for it. */
-function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>, tripwire?: TripwireWatch): ProviderComputer {
+ *  release waits for it. `mount`: what its create read back from inside it (CreatedComputer.mount), which its read-back
+ *  answers: the folder a computer mounts is mounted by its create, before its init starts, and stays its own while the
+ *  claim holds it, so an attach of it, which a hosted provider makes with a connection of its own and a read of the
+ *  computer's whole inside again, is asked only where its create read none back. Each attach of the run's Workspace
+ *  still holds it to the run's folder (attach.ts checkReadBack). */
+function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>, tripwire?: TripwireWatch, mount?: MountReadBack): ProviderComputer {
   const { hello } = connection;
   const client = tripwire ? tripwireHeld(connection.client, tripwire) : connection.client;
   const watch = watchOf(provider, ref);
@@ -693,6 +697,7 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
     hello,
     client,
     async readBack(options: { readonly signal?: AbortSignal } = {}): Promise<Result<MountReadBack>> {
+      if (mount !== undefined) return { ok: true, value: mount };
       const attached = await provider.attach({ id: ref.id }, options.signal ? { signal: options.signal } : {});
       if (!attached.ok) return attached;
       return attached.value.spec.mount ? { ok: true, value: attached.value.spec.mount } : { ok: false, error: { code: "not_found", message: "nothing is mounted in this computer" } };
@@ -855,7 +860,7 @@ async function providerLaunch(
       if (await again(connected.error, async () => (released ? "nothing" : "kept"))) continue;
       throw failed(connected.error);
     }
-    return { ...providerComputer(provider, ref, connected.value, ended, tripwire), releasedOlder };
+    return { ...providerComputer(provider, ref, connected.value, ended, tripwire, created.value.mount), releasedOlder };
   }
 }
 
@@ -1499,7 +1504,7 @@ export async function computerForClaim(
       const ended = () => writes.ended(entry.id, ref.id);
       const connected = await provider.connect(ref);
       if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
-      const again = providerComputer(provider, ref, connected.value, ended, tripwire);
+      const again = providerComputer(provider, ref, connected.value, ended, tripwire, created.value.mount);
       if (mount) {
         try {
           if (store && stored) folderHeld.folder = await holdSynced(store, own(again), stored, deps.signal);

@@ -390,6 +390,13 @@ export interface CreatedComputer extends ComputerRef {
 	notes?: ReadBackNotes;
 	resources?: ComputerResources;
 	/**
+	 * The run's folder as create read it back from inside the computer before it answered, held there to the one its spec
+	 * asked (the hosted providers' inside check): what an attach of it reads back now. A caller that holds it to what it
+	 * asked need not ask attach again. Absent where create read none back (a spec that mounts nothing, a provider whose
+	 * create reads no mount back).
+	 */
+	mount?: MountReadBack;
+	/**
 	 * Network none's tripwire, where the provider proved network none from inside before create answered and tries the
 	 * outside addresses after (the hosted providers, README "Network none, read from inside"): settled ok once none of them
 	 * answered; failed, in words, once one answered or the probe ended in no report, the computer deleted by then. A caller
