@@ -543,8 +543,8 @@ export type CopyAgain = { readonly when: (error: unknown) => boolean; readonly a
  *  many files are read and written at once (default 1, one after another); `turn`: each file's read and write runs
  *  inside it, as a limit shared with other copies (slots) takes them; `signal`: stops the copy before its next file,
  *  rejecting with the signal's reason; `again`: a file whose write failed as `again.when` says is written once more,
- *  whole, `again.afterMs` later and inside its turn, unless the signal has stopped the copy by then (a write replaces,
- *  so a second one lands the same bytes). */
+ *  whole, `again.afterMs` later and inside its turn, unless the signal or another file's failure has stopped the copy by
+ *  then (a write replaces, so a second one lands the same bytes). */
 export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain } = {}): Promise<void> {
   await uploadTestHooks.beforeCopy?.(workspace);
   const names = takenNames(workspace);
@@ -561,6 +561,20 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
   let next = 0;
   // One file that fails stops the others before their next file: nothing more is written once the copy has failed.
   let failed = false;
+  /** Ends a pause before a second write (again) at once when the copy fails or its signal aborts. */
+  let stop = (): void => undefined;
+  const stopped = new Promise<void>((resolve) => (stop = resolve));
+  const pauseFor = async (ms: number): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => stop();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([new Promise<void>((resolve) => (timer = setTimeout(resolve, ms))), stopped]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  };
   const worker = async (): Promise<void> => {
     while (!failed && next < targets.length) {
       const { file, to } = targets[next++]!;
@@ -573,15 +587,18 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
           try {
             await workspace.write(to, bytes);
           } catch (error) {
-            if (again === undefined || !again.when(error)) throw error;
+            // Not tried again once another file has failed the copy: the run will not start on it.
+            if (again === undefined || !again.when(error) || failed) throw error;
             signal?.throwIfAborted();
-            await new Promise((resolve) => setTimeout(resolve, again.afterMs));
+            await pauseFor(again.afterMs);
             signal?.throwIfAborted();
+            if (failed) throw error;
             await workspace.write(to, bytes);
           }
         });
       } catch (error) {
         failed = true;
+        stop();
         throw error;
       }
     }

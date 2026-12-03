@@ -155,8 +155,8 @@ test("copyAgain: a lost connection, a reset stream, a 429 or a 5xx is tried agai
   assert.equal(copyAgain(new Error("fetch failed")), false, "not a WorkspaceError");
 });
 
-/** Mode 2's uploads over the Archil fake, each disk's putObject failing as `fail(key, tries)` says (`tries`: the puts
- *  of that key so far, this one counted) before it reaches the fake. */
+/** Mode 2's uploads over the Archil fake, each disk's putObject failing as `fail(key, tries)` says, or as it resolves
+ *  (`tries`: the puts of that key so far, this one counted), before it reaches the fake. */
 async function mode2(t, { fail = () => undefined, placeTimeoutMs } = {}) {
   const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "archil-copy-again-"));
   const store = await openSqliteStore({ dataDir: dir });
@@ -170,7 +170,7 @@ async function mode2(t, { fail = () => undefined, placeTimeoutMs } = {}) {
       if (name === "putObject") return async (key, body) => {
         const tries = (puts.get(key) ?? 0) + 1;
         puts.set(key, tries);
-        const failure = key.includes("/inputs/") ? fail(key, tries) : undefined;
+        const failure = key.includes("/inputs/") ? await fail(key, tries) : undefined;
         if (failure) throw failure;
         return value.call(target, key, body);
       };
@@ -229,5 +229,22 @@ test("a copy that failed just before the start's deadline is not tried again pas
   // The pause before a second try (2 s) outlasts the deadline: once it is over, nothing more is written.
   await new Promise((resolve) => setTimeout(resolve, 2_500));
   assert.equal(putsOf("triton.whl.02.part"), 1, "no try after the deadline");
+  assert.deepEqual(inputs(), [], "nothing left");
+});
+
+test("a file waiting to be copied again is not, once another file has failed the copy: the start is refused then, not after the pause", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const invalidPart = Object.assign(new Error("S3 CompleteMultipartUpload failed: 400 InvalidPart"), { status: 400, code: "InvalidPart" });
+  const { files, launch, inputs, putsOf } = await mode2(t, {
+    fail: async (key) => {
+      if (key.endsWith("head-smoke3.tar")) return resetStream();
+      if (key.endsWith("triton.whl.02.part")) return new Promise((resolve) => setTimeout(() => resolve(invalidPart), 300));
+      return undefined;
+    },
+  });
+  const at = Date.now();
+  await assert.rejects(files.place("run-both", "agent-both", launch), (error) => error instanceof ApiError && error.code === "upstream_failed");
+  assert.ok(Date.now() - at < 1_500, `refused when the other file failed, not after the 2 s pause (${Date.now() - at} ms)`);
+  assert.equal(putsOf("head-smoke3.tar"), 1, "the waiting file is not written again");
   assert.deepEqual(inputs(), [], "nothing left");
 });
