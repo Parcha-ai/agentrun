@@ -14,6 +14,10 @@
 // With no model gateway named, a self-hosted server runs the same job straight on fal's queue (FAL_QUEUE_DIRECT, the
 // same model, app and request routes) on its own fal key (FAL_KEY_ENV), as fal names it (`Key`): its own account, as with
 // any provider. That job is an ordinary paid tool step, never marked as on the run's model key, so `tools_usd` counts it.
+// No gateway's budget stands behind it, so it is held and booked at fal's list price for its own input (directQuote:
+// fal-price.ts falMeter, the price the MCP route holds a fal job at, its unit price read from fal's pricing API on the
+// server's key), never at one flat price per job: a job its input asks more of (more images, a larger size, a longer
+// video) is held at what fal bills for it, and one whose price can't be worked out from its input is refused unsent.
 // A server that names a gateway never reads that key (falRouteOf): a hosted server never falls back to it.
 //
 // The models and their prices are the agent's own (definition.tool_settings.fal.models, fal-gateway-models.ts): the
@@ -35,6 +39,7 @@ import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { clip, URL_MAX } from "@parcha/agentrun-web";
 import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_TOOL, falModelIdIssue, falModelsOf } from "./fal-gateway-models.js";
+import { falMeter } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -48,6 +53,9 @@ export { FAL_TOOL } from "./fal-gateway-models.js";
 export const FAL_QUEUE_PATH = "/fal-queue";
 /** fal's own queue, which a server with no model gateway reaches on its own fal key (FAL_KEY_ENV). */
 export const FAL_QUEUE_DIRECT = "https://queue.fal.run";
+/** fal's pricing API: an endpoint's unit price and unit, the answer fal's MCP server's get_pricing gives. It reads a price
+ *  and makes no job. */
+export const FAL_PRICING = "https://api.fal.ai/v1/models/pricing";
 /** The server's own fal key, read only where it names no model gateway: a self-hosted server's own account, as with any
  *  provider. A server that names one (AGENT_MODEL_BASE_URL) never reads it. */
 export const FAL_KEY_ENV = "FAL_KEY";
@@ -264,6 +272,29 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   return { status: response.status, ...(await boundedText(response)) };
 }
 
+/** A direct job's price: fal's list price for `input` (fal-price.ts falMeter, as the MCP route prices a fal job), its unit
+ *  price read from fal's pricing API on the server's key, its units from the input. fal's answer states no cost, so the
+ *  job is booked at it. A job whose price can't be worked out (an input that leaves its size or length to the model's
+ *  default, a unit this server can't count, no price read) is refused: this server pays fal on its own key, and nothing
+ *  is sent unpriced. */
+async function directQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>): Promise<{ holdUsd: number; basis: string } | { refused: string }> {
+  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+  // The meter's get_pricing, answered by fal's pricing API: the same body fal's MCP server answers it with. None (an
+  // error, a lost or unreadable answer) is no price, asked once more by the meter and never kept.
+  const pricing = async (_tool: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> => {
+    try {
+      const answer = await ask(deps, key, "GET", `${FAL_PRICING}?${new URLSearchParams({ endpoint_id: String(args.endpoint_id) })}`);
+      if (answer.over || answer.status < 200 || answer.status >= 300) return { isError: true };
+      return { structuredContent: JSON.parse(answer.text) as unknown };
+    } catch {
+      return undefined;
+    }
+  };
+  const quote = await falMeter().quote("run_model", { endpoint_id: model, input }, pricing, signal);
+  if (quote.unpriceable !== undefined) return { refused: scrub(`refused: fal's price for this ${model} job could not be worked out: ${quote.unpriceable}. This server pays fal for it on its own key, so it sends no job unpriced. Nothing was sent.`, key) };
+  return { holdUsd: quote.holdUsd, basis: `${quote.basis} (fal's pricing API), on this server's own fal key` };
+}
+
 /** One fal job (`args`: { model, input } to make one, { model, request_id } to collect one made before), as the tool
  *  answers it. Never throws. */
 export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer> {
@@ -290,19 +321,28 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
 
   const ledger = carriedLedger();
   if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
+  // On the gateway, the agent's price for one job (the gateway's for its route, its budget on the run's key behind it);
+  // direct, fal's list price for this input (directQuote), as nothing but the run's cap stands behind it.
+  let hold = price;
+  let basis = `this agent's price for one ${model} job, the model gateway's price for its route`;
+  if (deps.route === "direct") {
+    const quoted = await directQuote(deps, key, model, input as Record<string, unknown>);
+    if ("refused" in quoted) return { ok: false, model, refused: quoted.refused };
+    ({ holdUsd: hold, basis } = quoted);
+  }
   let submitted: { status: number; text: string; over?: true };
   try {
     const stepped = await paidStep(
       ledger.paid,
       ledger.call,
       deps.route === "direct"
-        ? { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, made on this server's own fal key`, by: FAL_TOOL, tool: FAL_TOOL }
-        : { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, the model gateway's price for its route`, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
+        ? { name: `fal ${model}`, holdUsd: hold, basis, by: FAL_TOOL, tool: FAL_TOOL }
+        : { name: `fal ${model}`, holdUsd: hold, basis, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
       () => ask(deps, key, "POST", `${queueOf(deps)}/${model}`, input),
       // Taken: its price, as the gateway (or, direct, fal) charges the key. Refused (a 4xx: the gateway's budget or route
       // check, or fal's own check of the input): nothing, as a refused submit makes no job. A 408 or a 5xx, or an answer
       // lost after it was sent: its hold, since the job may have been made.
-      (outcome) => ("thrown" in outcome ? null : outcome.result.status >= 200 && outcome.result.status < 300 ? price : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
+      (outcome) => ("thrown" in outcome ? null : outcome.result.status >= 200 && outcome.result.status < 300 ? hold : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
       ledger.pause,
       ledger.raises,
     );
@@ -321,7 +361,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     id = undefined;
   }
   if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: `${peer(deps)} took the job (it is charged) but its answer named no request id to collect it by.` };
-  return collect(deps, key, model, id, price);
+  return collect(deps, key, model, id, hold);
 }
 
 /** Waits for job `id` of `model`, then saves its outputs: its answer. `usd`: what this call charged for it (none when it
@@ -404,8 +444,11 @@ export const falText = (answer: FalAnswer): string => JSON.stringify(answer);
 export function falDescription(models: FalJobDeps["models"], route: FalRoute = "gateway"): string {
   const list = priced(models);
   const names = list.length ? list.map(([id, usd]) => `${id} (${money(usd)})`).join(", ") : "none: this agent lists no fal models, so every call is refused";
-  const how = route === "direct" ? "on fal.ai with this server's own fal key: its price counts toward the run's spend as a tool's" : "through this server's model gateway, on the run's own model key: its price is charged to the run like a model request";
-  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. Models, with the price of one job: ${names}.`;
+  const how = route === "direct"
+    ? "on fal.ai with this server's own fal key: it is priced at fal's list price for its input and counts toward the run's spend as a tool's, so name what fal bills it by in input (image_size and num_images, a duration, ...): a job whose price can't be read from its input is refused unsent"
+    : "through this server's model gateway, on the run's own model key: its price is charged to the run like a model request";
+  const listed = route === "direct" ? "Models, with the agent's price of one job as a guide (each job is held at fal's price for its own input)" : "Models, with the price of one job";
+  return `Make one fal job (an image, a video, audio) ${how}. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. ${listed}: ${names}.`;
 }
 
 /** The fal tool on `deps` (falJob), each call's signal its own. */
