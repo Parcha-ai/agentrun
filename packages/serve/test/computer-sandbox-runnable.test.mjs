@@ -101,6 +101,19 @@ test("Mode 2: an agent whose computer is a Modal sandbox, its keys saved, is rea
   assert.doesNotMatch(said.started[2] ?? "", PLACE_WORDS, JSON.stringify(said));
 });
 
+test("Mode 2: an Archil sandbox needs no second save: Archil on (its account key saved with the Archil settings) has it ready in the region Mode 2 names, its save warned of nothing and its run's start never refused for its computer; in Mode 1 it is not set up, naming its region", async (t) => {
+  const archilSandbox = async (api) => (await api("GET", "/computers")).body.kinds.find((one) => one.kind === "sandbox").providers.find((one) => one.id === "archil");
+  const off = await server(t, {});
+  assert.match((await archilSandbox(off)).why ?? "", /archilRegion/, "Mode 1: no region, not set up");
+  const api = await server(t, { archil: true });
+  const view = await archilSandbox(api);
+  assert.deepEqual([view.ready, view.why, view.folder], [true, undefined, "archil"], JSON.stringify(view));
+  const said = await saveAndStart(api, "remote-archil", { computer: { kind: "sandbox", provider: "archil" } });
+  assert.deepEqual([said.saved, said.refused], [[], []], JSON.stringify(said));
+  assert.doesNotMatch(said.started[2] ?? "", /Archil (sandbox )?(can't|needs)/, JSON.stringify(said));
+  assert.doesNotMatch(said.started[2] ?? "", PLACE_WORDS, JSON.stringify(said));
+});
+
 test("an agent whose computer is an e2b sandbox with no key saved is refused in Mode 2 in words that name Settings → Computers", async (t) => {
   const api = await server(t, { archil: true });
   const said = await saveAndStart(api, "remote-unkeyed", { computer: { kind: "sandbox", provider: "e2b" } });

@@ -11,7 +11,7 @@
 // `diskId`: it is dropped on read, and no agent uses that disk.
 import { createHash, randomBytes } from "node:crypto";
 import type { InputIssue } from "./errors.js";
-import { envValue, type KeyEnv } from "./key-meta.js";
+import { ARCHIL_ACCOUNT_KEY_ROW, envValue, type KeyEnv } from "./key-meta.js";
 import type { Settings } from "./store/index.js";
 import { pinnedImage } from "./workspace/archil-disk.js";
 import { ARCHIL_CONTROL_URLS, archilHasExec } from "./workspace/archil-mount-credential.js";
@@ -20,7 +20,7 @@ import { ARCHIL_CONTROL_URLS, archilHasExec } from "./workspace/archil-mount-cre
 export const ARCHIL_SETTINGS_KEY = "archil";
 /** The sealed-key row of the Archil account key (the file API and exec), saved through server-keys.ts. Named *_ROW: a
  *  constant named like a key holding a string reads as a literal credential to the source export. */
-export const ARCHIL_API_KEY_ROW = "archil.api_key";
+export const ARCHIL_API_KEY_ROW = ARCHIL_ACCOUNT_KEY_ROW;
 /** The exec image a Mode 2 server runs commands in when the owner saved none: Docker's official
  *  `buildpack-deps:trixie-scm` (Debian 13 with git 2.47.3, GNU coreutils, perl-base, grep, sed, mawk, diffutils and
  *  findutils; no ripgrep), pinned to the multi-arch index digest Docker Hub served for that tag on 2026-11-11. Archil's
@@ -146,6 +146,20 @@ export async function clearArchilSettings(store: { settings: Pick<Settings, "rem
  *  (archil-mount-credential.ts archilHasExec): a run there with no computer that mounts its folder has no shell
  *  (resolve-computer.ts shellPlaceOf). Undefined in Mode 1 (`archil` undefined) and where the region has exec. */
 export const noExecRegionOf = (archil: { readonly region: string } | undefined): string | undefined => (archil !== undefined && !archilHasExec(archil.region) ? archil.region : undefined);
+
+/** The computer providers' settings (computer-keys.ts ProviderSettings) a Mode 2 server's Archil settings `archil` name:
+ *  Archil's sandboxes in the account key's region, the one its disks mount in. None in Mode 1 (`archil` undefined), so
+ *  Archil's sandbox is not set up there. */
+export const archilProviderSettings = (archil: { readonly region: string } | undefined): Readonly<Record<string, string>> => (archil === undefined ? {} : { archilRegion: archil.region });
+
+/** The server's provider settings `given` with Archil's region over them (archilProviderSettings), read now from the
+ *  store's row or the environment (loadArchilSettings): what every maker of a provider outside a claim (the janitor's
+ *  sweeps, a run's end) hands providerOptions, so an Archil sandbox a claim made can be ended the way it was made. A
+ *  store with no settings, or one that can't be read, adds none. */
+export async function providerSettingsNow(given: Readonly<Record<string, string | undefined>> | undefined, store: { readonly settings?: Pick<Settings, "get"> | undefined }, env: KeyEnv = {}): Promise<Readonly<Record<string, string | undefined>>> {
+  const archil = store.settings ? await loadArchilSettings({ settings: store.settings }, env).catch(() => undefined) : archilSettingsFromEnv(env);
+  return { ...given, ...archilProviderSettings(archil) };
+}
 
 /** Why a run with no computer has no shell on a Mode 2 server whose Archil region `region` has no serverless exec
  *  (noExecRegionOf), in the words each refusal and note of it starts from. */
