@@ -462,8 +462,8 @@ test('recipeProblems takes quirks.mcpHttp "unadvertised" on MCP over http alone,
   assert.ok(recipeProblems({ ...base, declares: { load: true, mcp: 'stdio' }, quirks: { mcpHttp: 'unadvertised' } }).some((p) => /mcpHttp.*http/.test(p)));
 });
 
-test('ownProcesses and strayOf: a child forked that has not yet exec\'d is read as forked, with its parent\'s file and arguments, and is no stray; once it execs, it is read as what it runs, and is one', { skip: (!LINUX && 'reads /proc (Linux)') || (!existsSync('/usr/bin/python3') && 'needs python3, which forks without exec') }, async (t) => {
-  const { ownProcesses, strayOf } = await import('../dist/host/own-processes.js');
+test('ownProcesses and strayOf: a child forked that has not yet exec\'d is read as pending, with its parent\'s file and arguments, and let be for EXEC_GRACE_MS; past that it is judged, and once it execs it is read as what it runs', { skip: (!LINUX && 'reads /proc (Linux)') || (!existsSync('/usr/bin/python3') && 'needs python3, which forks without exec') }, async (t) => {
+  const { EXEC_GRACE_MS, ownProcesses, strayOf } = await import('../dist/host/own-processes.js');
   // The child forks and waits on its stdin, the parent's copy still, until the test writes a line: then it execs sleep.
   const py = spawn('/usr/bin/python3', ['-c', 'import os, sys\nif os.fork() == 0:\n    sys.stdin.readline()\n    os.execv("/bin/sleep", ["sleep", "30"])\nos.wait()'], { stdio: ['pipe', 'ignore', 'ignore'] });
   t.after(() => {
@@ -477,14 +477,49 @@ test('ownProcesses and strayOf: a child forked that has not yet exec\'d is read 
   const way = new Set([py.pid]);
   await until(() => ownProcesses(py.pid).length === 1, 'the fork');
   const [copy] = ownProcesses(py.pid);
-  assert.equal(copy.forked, true);
+  assert.equal(copy.pending, true);
+  assert.ok(copy.ageMs >= 0 && copy.ageMs < EXEC_GRACE_MS, `read young: ${copy.ageMs} ms`);
   assert.deepEqual(copy.argv, readFileSync(`/proc/${py.pid}/cmdline`, 'utf8').split('\0').slice(0, -1), 'its parent\'s arguments');
-  assert.equal(strayOf([copy], way, () => false), undefined, 'not judged before its exec');
+  assert.equal(strayOf([copy], way, () => false), undefined, 'let be while young');
+  // A copy that works on its own and never execs is found once its grace is spent.
+  const old = await until(() => ownProcesses(py.pid).find((p) => p.ageMs >= EXEC_GRACE_MS), 'the grace to pass', EXEC_GRACE_MS + 10_000);
+  assert.equal(old.pending, true);
+  assert.equal(strayOf([old], way, () => false)?.pid, old.pid, 'judged once its grace is spent');
   py.stdin.write('\n');
   await until(() => ownProcesses(py.pid)[0]?.argv[0] === 'sleep', 'the exec');
   const [ran] = ownProcesses(py.pid);
-  assert.equal(ran.forked, false);
+  assert.equal(ran.pending, false);
   assert.equal(strayOf([ran], way, () => false)?.pid, ran.pid, 'judged by what it runs');
+});
+
+test('ownProcesses: a child that execs while it is read, its flags read forked before its file and arguments and exec\'d after, is read as pending, never as its parent\'s arguments with no fork flag', async () => {
+  const { ownProcesses, strayOf } = await import('../dist/host/own-processes.js');
+  // A fake /proc: pid 10 with one child, 11, whose arguments still read as 10's (it had not exec'd when they were read).
+  const proc = scratch();
+  for (const pid of [10, 11]) mkdirSync(join(proc, String(pid), 'task', String(pid)), { recursive: true });
+  writeFileSync(join(proc, '10', 'task', '10', 'children'), '11 ');
+  writeFileSync(join(proc, '11', 'task', '11', 'children'), '');
+  writeFileSync(join(proc, '11', 'cmdline'), 'node\0agent.mjs\0');
+  symlinkSync(process.execPath, join(proc, '11', 'exe'));
+  writeFileSync(join(proc, 'uptime'), '1000.00 1.00\n');
+  // It execs just after its arguments are read: its stat's field 9 (flags) holds PF_FORKNOEXEC (0x40) until then, and not
+  // after. Field 22, its start, is 999.9 s.
+  const stat = (flags) => `11 (node) S 10 11 11 0 -1 ${flags} 0 0 0 0 0 0 0 0 20 0 1 0 99990 0 0`;
+  let execd = false;
+  const read = (path) => {
+    if (path.endsWith('/11/stat')) return stat(execd ? 0 : 0x40);
+    const text = readFileSync(path, 'utf8');
+    if (path.endsWith('/11/cmdline')) execd = true;
+    return text;
+  };
+  const [child] = ownProcesses(10, { proc, read });
+  assert.equal(child.pending, true, JSON.stringify(child));
+  assert.ok(Math.abs(child.ageMs - 100) < 1, `its age from its start: ${child.ageMs}`);
+  assert.equal(strayOf([child], new Set([10]), () => false), undefined, 'let be: what it runs was not read');
+  // The same read with the flag clear both times: the arguments are what it runs, and it is judged.
+  const [ran] = ownProcesses(10, { proc, read: (path) => (path.endsWith('/11/stat') ? stat(0) : readFileSync(path, 'utf8')) });
+  assert.equal(ran.pending, false);
+  assert.equal(strayOf([ran], new Set([10]), () => false)?.pid, 11);
 });
 
 test('strayOf: a layer of the launch that forks, on the way down to the agent, is never a stray; every other process below is, but the one allowed', async () => {
