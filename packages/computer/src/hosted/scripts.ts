@@ -5,8 +5,8 @@
 // connection runs stdio. Each is one argv, `sh -c '<script>' sh <args>`; shellCommand gives it as one string for a
 // vendor whose exec takes a shell line.
 import { PassThrough } from "node:stream";
-import { DAEMON_IN_COMPUTER, helloDrift, SOCKET_DIR, WORK } from "../drift.js";
-import { readOwnNetwork, TOOL_USER } from "../isolation.js";
+import { DAEMON_IN_COMPUTER, helloDrift, type ProbeReport, SOCKET_DIR, WORK } from "../drift.js";
+import { readNetworkNone, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { WORKSPACE } from "../mount.js";
 import type { ComputerCapabilities, ComputerConnection } from "../provider.js";
 import { fail, ok, type Result } from "../result.js";
@@ -425,9 +425,11 @@ const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringi
 /**
  * What the daemon reports of itself, read back through it: hello, its credentials (no capability in any set,
  * no_new_privs, no groups, a seccomp filter), its network (its own loopback alone, from its /proc/self/net/dev), its
- * working directory and binary. Each read is bounded by timeoutMs and the caller's signal.
+ * working directory and binary. Each read is bounded by timeoutMs and the caller's signal. `gate`: a computer with
+ * network none just started, whose probe is network none's gate too (isolation.ts readNetworkNone: no route out, no
+ * resolver it can reach), its report the value's `probe`, so the first call never goes out before it passed.
  */
-export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal): Promise<Result<string[]>> {
+export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal, gate = false): Promise<Result<string[]> & { probe?: ProbeReport }> {
 	// childCommands starts init with --own-network: hello must say which fence holds its programs.
 	const found = helloDrift(connection.hello, { version: expected.version, kind: expected.kind, groups: expected.groups, arch: expected.arch, fence: true });
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
@@ -454,9 +456,17 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 	}
 	if (fields.get("Seccomp") !== "2") found.push(`daemon seccomp: declared 2 (the filter that refuses vsock and io_uring), read back ${show(fields.get("Seccomp"))}`);
 	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe).
-	const net = await readOwnNetwork(connection.client, timeoutMs, bounded());
-	if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
-	found.push(...net.value);
+	let probe: ProbeReport | undefined;
+	if (gate) {
+		const net = await readNetworkNone(connection.client, timeoutMs, bounded());
+		if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
+		found.push(...net.value.drift);
+		probe = net.value.report;
+	} else {
+		const net = await readOwnNetwork(connection.client, timeoutMs, bounded());
+		if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
+		found.push(...net.value);
+	}
 	for (const [path, want, what] of [
 		["/proc/self/cwd", WORK, "working directory"],
 		["/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
@@ -465,7 +475,7 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 		if (!stat.ok) return fail(stat.error.code === "aborted" && !signal?.aborted ? "timeout" : stat.error.code, `reading the daemon's ${path}: ${stat.error.message}`);
 		if (stat.value.target !== want) found.push(`daemon ${what}: declared ${want}, read back ${show(stat.value.target)}`);
 	}
-	return ok(found);
+	return probe === undefined ? ok(found) : { ...ok(found), probe };
 }
 
 /** The echo of the running sh's pid and start time: PID_WRAPPER's line on stderr, and Groundbox's pid record in a file. */

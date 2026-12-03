@@ -46,6 +46,15 @@ export interface ProbeReport {
 	/** The quiet ones (down, no address), and those of them the probe could bring up as its user. */
 	quiet?: string[];
 	raised?: string[];
+	/**
+	 * What network none's gate reads (isolation.ts networkNoneGate), as the probe wrote it, held to its shape there: the
+	 * namespace's routes over rtnetlink (null with routesError when the dump failed), the nameservers resolv.conf names,
+	 * and the sockets listening on port 53 (dns: listeners and what could not be read).
+	 */
+	routes?: unknown;
+	routesError?: unknown;
+	nameservers?: unknown;
+	dns?: unknown;
 	reached: string[];
 	accepted: string[];
 }
@@ -78,6 +87,10 @@ export function probeReportOf(stdout: string): ProbeReport | { not: string } {
 		...(isAddresses(value.interfaces) ? { interfaces: value.interfaces } : {}),
 		...(isAddresses(value.quiet) ? { quiet: value.quiet } : {}),
 		...(isAddresses(value.raised) ? { raised: value.raised } : {}),
+		...("routes" in value ? { routes: value.routes } : {}),
+		...("routesError" in value ? { routesError: value.routesError } : {}),
+		...("nameservers" in value ? { nameservers: value.nameservers } : {}),
+		...("dns" in value ? { dns: value.dns } : {}),
 		reached: value.reached,
 		accepted: value.accepted,
 	};

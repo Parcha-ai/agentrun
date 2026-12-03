@@ -295,6 +295,27 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 		);
 	const createError = (result: Result<unknown>) =>
 		result.ok ? "" : `create ${result.error.code === "refused" ? "was refused" : `failed (${result.error.code})`}: ${result.error.message}`;
+	/** Each computer whose network none tripwire failed, or threw, by id: its words. Such a computer is never used. */
+	const tripwireFailed = new Map<string, string>();
+	/**
+	 * Network none's tripwire on a computer a create gave (CreatedComputer.tripwire), awaited: undefined once it settled ok
+	 * (or there is none), else its words, kept in tripwireFailed. The create's own outcome is not changed by it: a case
+	 * that asks whether create made a computer sees that it did. The computer stays tracked by its caller, so it is
+	 * deleted after the tripwire settled, never under it.
+	 */
+	const tripwireOf = async (created: CreatedComputer): Promise<string | undefined> => {
+		if (created.tripwire === undefined) return undefined;
+		const read = await created.tripwire.catch((error: unknown): Result<void> => fail("refused", `it threw: ${words(error)}`));
+		if (read.ok) return undefined;
+		const failed = `network none's tripwire on ${created.name}: ${read.error.message}`;
+		tripwireFailed.set(created.id, failed);
+		return failed;
+	};
+	/** Why a computer may not be used, in words (its tripwire failed), or undefined. */
+	const unusable = (ref: ComputerRef) => {
+		const failed = tripwireFailed.get(ref.id);
+		return failed === undefined ? undefined : createError(fail("refused", failed));
+	};
 	/** Records a computer's first hello, naming the computer and its role: the one it was made for, else the connecting case's. */
 	const sawHello = (computer: string, hello: HelloResult, role: ComputerRole) => {
 		if (report.daemons.some((daemon) => daemon.computer === computer)) return;
@@ -328,6 +349,13 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 			noteCreated(created, "shared");
 			if (!created.ok) return { error: createError(created) };
 			sharedRef = created.value;
+			let failed: string | undefined;
+			try {
+				failed = await within(tripwireOf(created.value), caseTimeoutMs, "network none's tripwire", signal);
+			} catch (error) {
+				return { error: words(error) };
+			}
+			if (failed !== undefined) return { error: createError(fail("refused", failed)) };
 			const connecting = provider.connect(created.value);
 			let connected: Result<ComputerConnection>;
 			try {
@@ -438,6 +466,8 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 			}
 		};
 		const connect = async (ref: ComputerRef) => {
+			const refused = unusable(ref);
+			if (refused !== undefined) throw new Error(`connect to ${ref.name}: ${refused}`);
 			const connecting = provider.connect(ref).then((connected) => {
 				if (!connected.ok) return connected;
 				let closing: Promise<void> | undefined;
@@ -459,10 +489,13 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 		 */
 		const attempt = (whole: ComputerSpec, by: ComputerProvider = provider, requestId = `${runner}/${c.id}/${++creates}`) => {
 			const make = () => by.create(whole, { signal: caseSignal, requestId });
-			const creating = (plantedBy.has(by) ? make() : capped(requestId, c.id, caseSignal, make)).then((created) => {
+			const creating = (plantedBy.has(by) ? make() : capped(requestId, c.id, caseSignal, make)).then(async (created): Promise<Result<CreatedComputer>> => {
 				noteCreated(created, c.id);
 				// A retry of one request answers the computer the first attempt made: it is tracked once.
 				if (created.ok && !refs.some((one) => one.ref.id === created.value.id)) track(created.value, by);
+				// Tracked first, so the case's end deletes it, after its tripwire settled. The answer is create's own, the
+				// tripwire awaited beside it: a case that judges create sees what it made; one that uses it is refused (unusable).
+				if (created.ok) await tripwireOf(created.value);
 				return created;
 			});
 			keep(creating, `create (${c.id})`);
@@ -471,6 +504,8 @@ export async function runConformance(provider: ComputerProvider, options: Confor
 		const create = async (extra?: Partial<ComputerSpec>) => {
 			const created = await attempt(spec(extra));
 			if (!created.ok) throw new Error(createError(created));
+			const refused = unusable(created.value);
+			if (refused !== undefined) throw new Error(refused);
 			return created.value;
 		};
 

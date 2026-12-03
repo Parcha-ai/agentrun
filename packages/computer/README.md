@@ -194,7 +194,13 @@ extension](#the-protocol-extension-kind-daemon-modes-screen-input-apps-lifetime)
   kernel's release, `interfaces` (the network interfaces its network namespace holds: `["lo"]` alone under
   `--own-network`), `reached` (the targets that answered), `accepted` (the targets that accepted a TCP connection and
   sent nothing back) and `results`, each target's `protocol`, `outcome` (`refused`, `accepted` or `answered`), `bytes`
-  and `detail` in words. With `--sockets` it adds the isolation case's two listings: `sockets`, the unix sockets it can
+  and `detail` in words. It always adds what network none is proven by from inside: `routes`, every IPv4 and IPv6
+  route the namespace holds, read over rtnetlink (`RTM_GETROUTE`), each `family` (`inet` or `inet6`), `dst` (CIDR;
+  `0.0.0.0/0` or `::/0` is a default route), `type` (`unicast`, `local`, `unreachable`, ...), `table` and `iface` (`""`
+  with no output interface), or `null` with `routesError` in words when the dump could not be read whole (one that
+  ends without `NLMSG_DONE` is not whole); `nameservers`, `/etc/resolv.conf`'s nameserver addresses (the resolver
+  library's `127.0.0.1` and `::1` when it names none); and `dns`, the TCP and UDP sockets that listen on port 53 in
+  the namespace (`listeners`, as below) and what of them it could not read (`incomplete`). With `--sockets` it adds the isolation case's two listings: `sockets`, the unix sockets it can
   connect to, by path or by abstract name (`@...`, which its network namespace holds), and `listeners`, the TCP and UDP sockets that listen in its own network namespace (TCP in
   LISTEN and UDP bound with no peer, read from `/proc/net/tcp`, `tcp6`, `udp` and `udp6`), each with its `protocol`,
   `address`, `port`, `uid`, the `owner` that holds it (`pid N (command)`, where `/proc` shows that process's
@@ -239,6 +245,35 @@ Where a vendor reads no network policy back, `computerd probe` stands for one, a
 **nothing answers within 10 s**: a target counts as reached only when bytes come back from it. One rule for every
 provider.
 
+- **The gate, before the first call.** A hosted provider (Modal, E2B and the others built on `HostedProvider`)
+  starting a computer with network none proves it from the sandbox's own state before `create` answers, in the
+  targetless probe it already runs for its uid, gid and kernel (no exec of its own): no interface up but `lo`, no route
+  out (no default route, IPv4 or IPv6, and none on another interface; an `unreachable`, `blackhole` or `prohibit`
+  route drops what it matches and is no way out), and no resolver the namespace can reach (`nameservers` read, and no
+  port-53 listener in the namespace). Routes, nameservers or listeners it could not read prove nothing and refuse
+  alike. On any refusal the computer is deleted and `create` fails `refused` in words, such as `network: declared
+  none, read back a route out: inet unicast 0.0.0.0/0 dev eth0`; the run's first call never goes out. It costs one
+  route dump (about 1 ms) and the port-53 listing's reads, which run beside the rest of the probe. Open and allow are
+  not gated; attach and `network(ref)` read as before. A unix socket that reaches out of the sandbox is not a route and
+  is not read here.
+- **The tripwire, beside the first call.** The outside-address probe (the targets below) no longer runs before
+  `create` answers: it starts once the gate passed and runs beside the run's first calls, as
+  `CreatedComputer.tripwire`. The claim sends each call at once and holds its answer until the tripwire settles. On
+  any reach, or a probe that could not be run or read (an error proves nothing, so it is never a pass), the provider
+  deletes the computer and the tripwire fails `refused` in words; every held answer is that refusal, every later call
+  is refused before it is sent (the provider's delete may have failed, so nothing more reaches the computer), the run
+  ends failed in the same words, and the claim never makes the computer again in its place. The claim watches the
+  tripwire from create's answer, before it connects: one that fails while the connect is out (the delete then answers
+  the connect gone) still ends the run in its words, at the claim, at the run's first call or in place of a lost
+  computer. The conformance run treats
+  a computer as ready only once its tripwire settled ok: a failure fails the case that needed it in its words, and the
+  computer is deleted after the tripwire settled. A case that judges whether create made a computer (a planted key's,
+  a spec `check()` refused) still sees that it did, whatever its tripwire read. A call cancelled while
+  its answer is held answers `aborted` at once, but a computer is released only after its tripwire settled, so a run
+  cancelled under it ends once the probe does (its bounds, below: milliseconds where every target is refused, up to
+  the 10 s read bound where a firewall accepts first). A tripwire that passes says its accepted-with-no-answer targets on `onNote`, not in
+  create's `notes`.
+
 - **Targets.** `host:port` is tried over TCP; `host:port/udp` (the `/udp` suffix, on `--connect` and in a provider's
   `probeTargets`) is sent a DNS query over UDP. Modal's and E2B's defaults are TCP to `1.1.1.1:443`, `8.8.8.8:443`
   and `[2606:4700:4700::1111]:443`, and DNS over UDP to `1.1.1.1:53/udp` and `[2606:4700:4700::1111]:53/udp`: DNS over
@@ -264,9 +299,9 @@ provider.
 - **An accepted-but-silent connection is recorded, never refused and never hidden.** Some firewalls accept every
   outbound connection first and decide after, closing a denied one with nothing sent back (E2B documents exactly this).
   Such a connection shows that nothing came back, so it is not counted as reached. The provider keeps the computer and
-  names the targets in its read-back's words: `notes` on what `create` returns and on what `attach` finds, such as
-  `network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443`. `network(ref)` reads back
-  none. The conformance report carries create's notes too, each naming its computer (see
+  names the targets in words: on `onNote` once a create's tripwire passed, and in `notes` on what `attach` finds, such
+  as `network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443`. `network(ref)` reads
+  back none. The conformance report carries the provider's notes too, each naming its computer (see
   [Conformance](#conformance)).
 - **What the rule can and cannot detect.** It detects a TCP or UDP path that carries bytes back within 10 s on a probed
   host:port. It cannot detect:
@@ -2169,7 +2204,7 @@ future". `e2b-dev/infra@ff3922213` `packages/orchestrator/pkg/tcpfirewall/handle
 hostname from the connection's first bytes, decides, and closes a denied connection without dialing the destination.
 E2B documents no stricter setting: `allowInternetAccess: false` is `denyOut 0.0.0.0/0`, and `dnsServers` matters only
 with a domain in `allowOut`. Under the shared rule only an answer refuses network none, so such a sandbox is kept, and
-create's and attach's `notes` name the accepted targets: `network: none; accepted with no answer (no bytes came back):
+create's tripwire (on `onNote`) and attach's `notes` name the accepted targets: `network: none; accepted with no answer (no bytes came back):
 1.1.1.1:443, 8.8.8.8:443`. The one live diagnostic (2026-11-07, a tool since removed) read that: every IPv4 target on 443/tcp and 80/tcp accepted
 and closed with 0 bytes, no answer on 53/udp, and, in the provider's own probe, no accept from the IPv6 target. UDP
 is not proxied: the same firewall drops non-TCP to the user deny set, which `denyOut` fills, in nftables
