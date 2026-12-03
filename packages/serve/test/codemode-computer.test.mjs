@@ -500,6 +500,24 @@ test("on Codex, whose own code mode reaches only the tools it is handed, a deskt
   }
 });
 
+test("a harness with a code mode of its own that does not run this session's scripts (Codex on a model its catalog runs no code mode for: its adapter's ownCodemode false) gets the host's codemode, and a desktop's step tools stay the scripts' as on every other harness", async (t) => {
+  const { fauxAdapter } = await import("@parcha/agentrun-kernel/testing");
+  for (const own of [false, true]) {
+    const { run, tools } = await desktop({ more: VENDOR, surface: "code" });
+    let handed;
+    const faux = fauxAdapter({ script: (spec) => ((handed ??= spec.tools.map((tool) => ({ name: tool.name, deferred: tool.deferred === true }))), [{ say: "done" }]) });
+    const asked = [];
+    const codex = Object.defineProperties(Object.create(faux), { id: { value: "codex" }, ownCodemode: { value: (spec) => (asked.push(spec.key), own) } });
+    await codemodeRun(t, [], tools, () => "allow", undefined, { computer: run.computer, adapter: codex, facts: codexFacts });
+    const label = `ownCodemode ${own}`;
+    assert.deepEqual(asked, ["root"], `${label}: the adapter is asked about the run's session`);
+    const names = handed.map((tool) => tool.name);
+    assert.equal(names.includes(CODEMODE), !own, `${label}: ${JSON.stringify(names)}`);
+    // Under surface code the step tools are the scripts' alone where the host's codemode can call them, listed where it can't.
+    for (const name of ["computer_op", "computer_act", "computer_screenshot"]) assert.ok(handed.some((tool) => tool.name === name && tool.deferred === !own), `${label}: ${name} ${own ? "listed" : "deferred"}: ${JSON.stringify(handed)}`);
+  }
+});
+
 /** A Responses origin for Codex's stand-in (FAKE_CODEX_MODEL=responses): its first answer is one code-mode `exec` whose
  *  script (the stand-in's: a JSON list of host tool calls) is `calls`; every later one says done. */
 function codexScript(calls) {
@@ -531,7 +549,9 @@ async function codexRun(t, calls, options = {}) {
   options.computer?.(computer);
   const harness = resolveHarness("codex");
   const fetch = codexScript(calls);
-  const adapterOf = (run_) => harness.adapter({ run: run_, model: "gpt-test", provider: { origin: "https://provider.invalid", credential: () => "not-a-secret" }, price: () => 0, sessionsDir, fetch }, { standIn: { command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } } });
+  // A model Codex runs its own code mode for (its catalog's code-mode only), whose `exec` the stand-in runs: the host
+  // offers no codemode beside it, and lists the computer's tools for Codex's scripts.
+  const adapterOf = (run_) => harness.adapter({ run: run_, model: "gpt-6-sol", provider: { origin: "https://provider.invalid", credential: () => "not-a-secret" }, price: () => 0, sessionsDir, fetch }, { standIn: { command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } } });
   const { server } = await codemodeRun(t, [], tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, facts: codexFacts, record: harness.record, ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
   return { computer, server };
 }

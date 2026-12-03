@@ -541,7 +541,8 @@ export interface AdapterFacts {
   /** Its model is its own, chosen on its own wire's settings, never the host's default for the other harnesses. */
   readonly ownModel: boolean;
   /** It runs the model's scripts itself (Codex's code mode, its nested calls the host's tools): the host offers no
-   *  `codemode` of its own beside it. Absent: the host's codemode is offered. */
+   *  `codemode` of its own beside it, on every session its adapter's `ownCodemode` does not answer false for (Codex's
+   *  runs its code mode on some models only). Absent: the host's codemode is offered. */
   readonly ownCodemode?: true;
   /** It defers a run's MCP tools behind a tool search of its own (Claude Code's ToolSearch), so the host offers no
    *  `tools_search` or `tools_call` beside it. Absent: the host's are offered when a run's catalog tools are deferred. */
@@ -602,4 +603,10 @@ export interface AgentAdapter {
   check(spec: SessionSpec): string[];
   /** Opens the session, restoring it from `io.writer` when its key has records. */
   open(spec: SessionSpec, io: SessionIO): Promise<AdapterSession>;
+  /** Whether it runs this session's scripts itself, for a harness whose facts say it has a code mode of its own
+   *  (AdapterFacts.ownCodemode) that runs on some models only (Codex's: a model its catalog marks code-mode only). True:
+   *  the host offers no codemode of its own beside it; false: the host does, as on every harness with none. The same
+   *  answer for the same spec at every claim, as a harness whose tools are fixed at start keeps them. Absent: the facts
+   *  decide alone. */
+  ownCodemode?(spec: SessionSpec): boolean;
 }
