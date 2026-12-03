@@ -43,6 +43,7 @@ import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
+import { timeProviders } from "../prices.js";
 import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
@@ -67,7 +68,7 @@ import { isWebHostTool } from "../tool-list.js";
 import { hostToolOf } from "../host-tools.js";
 import { ASK_TOOL, askPerson, type ToolHost } from "../tools.js";
 import { fakedPlane } from "../web-fake.js";
-import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
+import { type ClaimModelKey, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd } from "../learning-work.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
@@ -900,7 +901,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // The agent's own limit alone, which a local model's requests count toward too (run-cap.ts maxRequests).
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
     // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
-    ...launchAllowancesOf(launch),
+    ...launchAllowancesOf(launch, timeProviders(deps.env ?? {}), onClaimKey(runKey)),
   };
   const cap = capUsd === undefined
     ? undefined
@@ -910,6 +911,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         park: (refusal: { message: string; forGood: boolean; figures?: CapRefused["figures"] }, capNow: number) => parkOf(refusal as CapRefused, capNow),
         checkRaise,
         followUpOf: (raised: number) => followUpOf(raised),
+        // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
+        ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };
 
   // The gate before a call's intent, the same as the pi spec: the revision's tool settings over the store's, read from the

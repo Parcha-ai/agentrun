@@ -417,8 +417,9 @@ jobs:
           done
       # Every package published waits for the registry and is verified, at once, so its receipts say what the registry holds, even
       # when npm refused another. Then a launcher published as latest reads npm's latest back: the uploads keep their order, but this
-      # workflow can't move a dist-tag (a trusted publisher can only publish), so an older version holding latest fails the step and
-      # names the `npm dist-tag add` an npm owner runs.
+      # workflow does not move latest (a trusted publisher moves a dist-tag only on a package that allows it, and the timed move below
+      # touches a throwaway tag alone), so an older version holding latest fails the step and names the `npm dist-tag add` an npm
+      # owner runs.
       - name: Verify every package published against the registry
         shell: bash
         env:
@@ -468,6 +469,14 @@ jobs:
               echo "- $line" >> "$GITHUB_STEP_SUMMARY"
               behind+=("$package")
             fi
+          done
+          # How long npm takes to show a dist-tag move, for each launcher this attempt uploaded (scripts/release-tag-move.mjs): a throwaway
+          # tag added to its version, read back from both packuments, then removed, so latest and the package's page stay as the upload
+          # left them. It only measures: npm refusing the move (the package's trusted publisher does not allow `npm dist-tag`) is its
+          # result, and a move it could not measure is a warning, never a failed step.
+          for package in $launchers; do
+            grep -qx "$package" .release/publish/published || continue
+            node scripts/release-tag-move.mjs --package "$package" >> "$GITHUB_STEP_SUMMARY" || echo "::warning::npm's dist-tag move could not be measured for $package."
           done
           # How long npm took to list each upload, now that every one was waited for: a table in the step summary, and
           # .release/listing-lag.json in the release's evidence. It only measures: a release it could not measure is a warning, never

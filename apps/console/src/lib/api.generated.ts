@@ -153,6 +153,7 @@ export interface components {
     limits: components["Limits"];
     budgets: {
       limits: boolean;
+      raises?: boolean;
       tool_providers?: string[];
       allowances: boolean;
     };
@@ -1050,6 +1051,7 @@ export interface components {
       reason?: string;
       used: number;
     }[];
+    raises?: "never";
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -1195,6 +1197,7 @@ export interface components {
         usd: number;
       }[];
     };
+    raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
     mcp_auth?: Record<string, {
@@ -1255,6 +1258,7 @@ export interface components {
         usd: number;
       }[];
     };
+    raises?: "never";
     model_key?: string;
     keys?: Record<string, string>;
     mcp_auth?: Record<string, {
