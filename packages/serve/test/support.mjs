@@ -808,12 +808,13 @@ export function journalOf(data, runId) {
  *  Ledger.paid) over a fresh memory store, as a claim opens it: under `cap` (USD, or a function read at each check;
  *  undefined: no cap). Its `spend(usd)` books a step already settled at `usd` (owed: never refused), what the run spent
  *  before; `records()`, its runner records as written; `modelRequest(inputTokens)`, the run's one rule asked for a model
- *  request beside its paid calls (`model`'s, the kernel's CapModel): its verdict, `refuse` when it does not fit. */
-export async function toolLedger(cap, { model } = {}) {
+ *  request beside its paid calls (`model`'s, the kernel's CapModel): its verdict, `refuse` when it does not fit.
+ *  `allowances`: the run's per-provider allowances ({ provider, usd }[]), as a launch's limits hand them to its cap. */
+export async function toolLedger(cap, { model, allowances } = {}) {
   const [{ memorySessionStore }, kernelCap] = await Promise.all([import("@parcha/agentrun-kernel/testing"), import("@parcha/agentrun-kernel/kernel/cap")]);
   const store = memorySessionStore();
   const writer = await store.open(kernelCap.TOOL_SESSION);
-  const run = kernelCap.runCap({ sessions: store, capUsd: typeof cap === "function" ? cap : () => cap, modelOf: (id) => (id === model?.id ? model : undefined) });
+  const run = kernelCap.runCap({ sessions: store, capUsd: typeof cap === "function" ? cap : () => cap, modelOf: (id) => (id === model?.id ? model : undefined), ...(allowances ? { allowances: () => allowances } : {}) });
   const paid = await run.tools(writer);
   let turns = 0;
   const modelRequest = (inputTokensMax) => run.before({ key: "run:test", label: "run:test", model: model?.id, turn: (turns += 1), maxTurns: null, spentUsd: 0, inputTokensMax });

@@ -106,7 +106,7 @@ test("a trigger's target takes limits: its runs start with them, capped at their
 test("capabilities say this server enforces a run's per-provider allowances, and not its time/other split, and which paid tools' providers an allowance may name", async (t) => {
   const { api } = await serve(t, { runner: false });
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.budgets, { limits: false, allowances: true, tool_providers: ["fal"] });
+  assert.deepEqual(caps.budgets, { limits: false, allowances: true, tool_providers: ["fal", "monid"] });
 });
 
 test("an inline run takes an allowance for fal, the paid tool its capabilities list, and keeps it as given", { timeout: 120_000 }, async (t) => {
@@ -116,6 +116,16 @@ test("an inline run takes an allowance for fal, the paid tool its capabilities l
   assert.equal(created.status, 202, JSON.stringify(created.body));
   assert.deepEqual(created.body.cost.limits, limits);
   assert.deepEqual((await launchOf(store, created.body.run_id)).limits.allowances, [{ provider: "fal", usd: 0.25 }]);
+  await follow(api, created.body.run_id, ["completed"]);
+});
+
+test("an inline run takes an allowance for monid, the other paid tool its capabilities list, and keeps it as given", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t);
+  const limits = { time_usd: 0, other_usd: 0.5, allowances: [{ provider: "monid", usd: 0.25 }] };
+  const created = await api("POST", "/runs", INLINE({ limits }, "limits-monid"));
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  assert.deepEqual(created.body.cost.limits, limits);
+  assert.deepEqual((await launchOf(store, created.body.run_id)).limits.allowances, [{ provider: "monid", usd: 0.25 }]);
   await follow(api, created.body.run_id, ["completed"]);
 });
 

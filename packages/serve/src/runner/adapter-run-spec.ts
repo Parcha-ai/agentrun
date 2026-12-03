@@ -32,7 +32,7 @@ import { heldRefusedProvider } from "../provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
 import { learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
-import { timeProviders } from "../prices.js";
+import { offKeyProviders } from "../prices.js";
 import type { Store } from "../store/store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { type ArgumentsOf, deniedText, noApproverText, type Permission, type RunFiles, runGate, type SettingFrom, type ToolEffect } from "../tool-gate.js";
@@ -1060,7 +1060,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // The agent's own limit alone, which a local model's requests count toward too (run-cap.ts maxRequests).
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
     // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
-    ...launchAllowancesOf(launch, timeProviders(deps.env ?? {}), onClaimKey(runKey)),
+    ...launchAllowancesOf(launch, offKeyProviders(deps.env ?? {}), onClaimKey(runKey)),
   };
   // The run's cap figure and what a refusal does to it (parkOf, with the kernel's raise rule): present only when the run
   // has a cap. A park names the cap the loop holds the run to then (a raise's, else this one).

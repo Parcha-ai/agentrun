@@ -180,21 +180,22 @@ export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly Rais
  *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf).
  *  With them, `servedBy`: on a run with allowances, a model request is booked to the provider of the deployment its
  *  gateway's answer named (model-charger.ts servedProviderOfHost), though it was held against its model's primary. */
-export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, timeProviders?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; modelKeyUsd?: () => number | undefined } => {
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offKey?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; modelKeyUsd?: () => number | undefined } => {
   const allowances = launch.limits?.allowances;
-  const keyUsd = timeProviders && holdsOwnKey && launch.limits ? modelKeyUsdOf(launch.limits, timeProviders) : undefined;
+  const keyUsd = offKey && holdsOwnKey && launch.limits ? modelKeyUsdOf(launch.limits, offKey) : undefined;
   return { servedBy: servedProviderOfHost, ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => (holdsOwnKey!() ? keyUsd : undefined) }) };
 };
 
 /** What a run launched with `limits` may spend on model requests: everything but its time budget and the allowances of
- *  the providers that charge for computer and browser time (`timeProviders`, prices.ts timeProviders). A gateway that
+ *  the providers whose charges never reach its model key (`offKey`, prices.ts offKeyProviders: computer and browser time,
+ *  and monid, whose calls go out on the server's monid key). A gateway that
  *  hands a run its own key (model_key) budgets that key so (other_usd and the model allowances), so a run on its own key
  *  has its cap judge every model request against this too (the kernel's modelKeyUsd), and size a shared one to it. The
  *  key is minted once, at launch, and a raise moves the cap, never the key, so the launch's figure holds for the run.
  *  A run on the server's own keys has no such budget: launchAllowancesOf reads `holdsOwnKey` at each request (whether
  *  the run still holds the key of its launch, claim-secrets.ts onClaimKey), so a run on the server's keys, or on a key a
  *  message handed it later (that turn's, budgeted apart, none of the earlier spend on it), is judged on the cap alone. */
-export const modelKeyUsdOf = (limits: RunLimits, timeProviders: ReadonlySet<string>): number => limits.allowances.reduce((sum, one) => (timeProviders.has(one.provider) ? sum : sum + one.usd), limits.otherUsd);
+export const modelKeyUsdOf = (limits: RunLimits, offKey: ReadonlySet<string>): number => limits.allowances.reduce((sum, one) => (offKey.has(one.provider) ? sum : sum + one.usd), limits.otherUsd);
 
 /** The allowances a raise row's body carries (its `limits`, limitsBody), when it names any: what a raise entry keeps
  *  (RaiseData.allowances), so the run's cap draws them at their new figures. */
