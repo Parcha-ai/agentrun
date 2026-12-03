@@ -18,17 +18,21 @@ import { LAUNCH_RETRY, launchUnreached, retryRequestId } from "../dist/workspace
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
+// The adapter's timers and AbortSignal.timeout are unref'd, as a server's are: a test whose only wait is one of them would
+// end with the event loop empty (Node 22's runner cancels it). A server's own loop holds them; here a ref'd timer does.
+const keepAlive = setInterval(() => {}, 1_000);
+after(() => clearInterval(keepAlive));
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
-const FAST = { pausesMs: [1, 1], withinMs: 60_000 };
+const FAST = { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 };
 const TIMEOUT = { code: "timeout", message: "Groundbox's create did not answer within 120 s" };
 const BAD_GATEWAY = { code: "vendor", vendor: "groundbox", message: "POST /sandboxes answered 502 internal: upstream error" };
 
 /** A provider whose creates answer `creates` in turn (then ok), and whose connects answer `connects` in turn (then ok). */
-function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false } = {}) {
+function scripted(root, { creates = [], connects = [], releaseOk = true, listed = [], listFails = false, holdSecond = false } = {}) {
   const computer = fakeComputer(root);
-  const record = { requests: [], connects: 0, released: [] };
+  const record = { requests: [], connects: 0, released: [], cutAt: [] };
   let made = 0;
   const provider = {
     id: "fake",
@@ -43,6 +47,11 @@ function scripted(root, { creates = [], connects = [], releaseOk = true, listed 
     },
     async create(_spec, context) {
       record.requests.push(context.requestId);
+      if (holdSecond && record.requests.length === 2) {
+        await new Promise((resolve) => context.signal.addEventListener("abort", resolve, { once: true }));
+        record.cutAt.push(context.requestId);
+        return { ok: false, error: { code: "aborted", message: "create was aborted; a machine it makes after this is deleted as it lands" } };
+      }
       const answer = creates.shift();
       if (answer) return { ok: false, error: answer };
       made += 1;
@@ -91,8 +100,8 @@ async function claim(script, { retry = FAST, provider: id = "docker", mode = 1, 
   return { answer, made, record, lines };
 }
 
-test("the default: two tries more, 3 s then 10 s, none begun past 150 s", () => {
-  assert.deepEqual(LAUNCH_RETRY, { pausesMs: [3_000, 10_000], withinMs: 150_000 });
+test("the default: two tries more, 3 s then 10 s, none begun past 150 s, the whole launch held to 240 s", () => {
+  assert.deepEqual(LAUNCH_RETRY, { pausesMs: [3_000, 10_000], withinMs: 150_000, totalMs: 240_000 });
   assert.equal(retryRequestId({ runId: "run-1", epoch: 3 }, 1), "run-1#3#retry-1");
 });
 
@@ -166,16 +175,24 @@ test("past its tries, the run fails in the words it failed in before, the provid
 });
 
 test("no try begins past the bound on their time", async () => {
-  const { made, record } = await claim({ creates: [TIMEOUT, TIMEOUT] }, { retry: { pausesMs: [1, 1], withinMs: 1 } });
+  const { made, record } = await claim({ creates: [TIMEOUT, TIMEOUT] }, { retry: { pausesMs: [1, 1], withinMs: 1, totalMs: 60_000 } });
   await assert.rejects(made, /couldn't be reached/);
   assert.deepEqual(record.requests, ["run-1#3"]);
 });
 
-test("a failed create is not tried again while the provider lists a computer of the claim's: never two up at once", async () => {
-  const { made, record } = await claim({ creates: [BAD_GATEWAY], listed: [{ ref: { id: "late", name: "late" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3" }, state: "running" }] });
+test("a computer a failed create left under the claim's labels is deleted before the next try: never two up at once", async () => {
+  const { answer, made, record } = await claim({ creates: [BAD_GATEWAY], listed: [{ ref: { id: "late", name: "late" }, labels: { "agentrun.run": "run-1", "agentrun.epoch": "3" }, state: "running" }] });
+  await made;
+  assert.deepEqual(record.listed.at(-1), { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "listed by the claim's run and epoch");
+  assert.deepEqual(record.released, [["late", "delete"]], "the failed try's computer deleted before the next create");
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"]);
+  await answer.release();
+});
+
+test("a failed create whose leftover computer can't be deleted is not tried again", async () => {
+  const { made, record } = await claim({ creates: [BAD_GATEWAY], releaseOk: false, listed: [{ ref: { id: "late", name: "late" }, labels: {}, state: "running" }] });
   await assert.rejects(made, /couldn't be reached/);
   assert.deepEqual(record.requests, ["run-1#3"]);
-  assert.deepEqual(record.listed.at(-1), { "agentrun.run": "run-1", "agentrun.epoch": "3" }, "listed by the claim's run and epoch");
 });
 
 test("a failed create is not tried again when the listing does not answer: a computer it could not list may be up", async () => {
@@ -192,4 +209,12 @@ test("a retry's log line cuts the provider's saved keys from the provider's word
   assert.equal(tried.length, 1);
   assert.ok(!tried[0].includes(KEY), tried[0]);
   assert.match(tried[0], /answered 503: upstream refused /);
+});
+
+test("a later try's create is cut where the launch's budget ends, and the run fails as not reached", async () => {
+  const { made, record, cuts } = await claim({ creates: [TIMEOUT], holdSecond: true }, { retry: { pausesMs: [1], withinMs: 60_000, totalMs: 200 } });
+  await assert.rejects(made, (error) => /couldn't be reached/.test(error.message));
+  assert.deepEqual(record.requests, ["run-1#3", "run-1#3#retry-1"]);
+  assert.equal(record.cutAt.length, 1, "the second create was cut by its signal");
+  void cuts;
 });

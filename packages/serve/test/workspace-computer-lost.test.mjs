@@ -189,7 +189,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
     onConnected: (said) => void record.said.push(["ready", said.kind]),
     onMade: (kind) => void record.made.push(kind),
     ...(recreates === undefined ? {} : { recreates }),
-    launchRetry: { pausesMs: [1, 1], withinMs: 60_000 },
+    launchRetry: { pausesMs: [1, 1], withinMs: 60_000, totalMs: 60_000 },
   });
   const answer = await at(3);
   const client = answer.computer.computer.client;
