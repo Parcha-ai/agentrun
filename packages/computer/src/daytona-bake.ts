@@ -1,0 +1,202 @@
+// Daytona's bake hook (MachineBake, ./host.ts) on connect exec: an image built by Daytona's own declarative build, never
+// a machine's snapshot. The build is FROM the spec's snapshot's image, pinned to the digest Daytona registered it with,
+// with two files COPY'd in: the daemon and baked-start (./hosted/scripts.ts bakedStart), each held to its sha256 by
+// sha256sum -c in the build and made root's alone; baked-start is the image's entrypoint. Its context goes to Daytona's
+// object storage with the short-lived keys push access hands out (./hosted/s3-put.ts), which sign that one put and go
+// nowhere else. find, images and forget are on /snapshots; forget deletes only a name shaped as a bake's.
+//
+// Daytona's API (daytonaio/daytona@b5a5d9e7 apps/api): GET /snapshots/{idOrName}, GET /snapshots?name&page&limit
+// (name is a substring filter, so the prefix is held client-side), POST /snapshots (409 for a name it holds),
+// POST /snapshots/{id}/activate, DELETE /snapshots/{id}, GET /object-storage/push-access.
+import { createHash } from "node:crypto";
+import { type BakeBuild, type BakedImage, type HostCall, HostError, type ListedBake, type MachineBake } from "./host.js";
+import { orThrow } from "./hosted/process.js";
+import type { Rest } from "./hosted/rest.js";
+import { s3Put } from "./hosted/s3-put.js";
+import { dateOf } from "./hosted/values.js";
+import { tarOf } from "./tar.js";
+
+/** Where the build puts the two files: the daemon's path and baked-start's, in a directory root's alone. */
+const DIR = "/opt/agentrun";
+/** A bake's name (provider.ts #bakeName): a prefix, 8 hex of the account, host and image, 12 of the build. */
+const BAKE_NAME = /^[a-z][a-z0-9-]*-[0-9a-f]{8}-[0-9a-f]{12}$/;
+/** An image reference pinned to a digest: the base a build is FROM, so it is the bytes the spec's snapshot holds now. */
+const PINNED = /^[^\s@]+@sha256:[0-9a-f]{64}$/;
+/** How long the context's put may take, at most. */
+const PUT_MS = 300_000;
+/** The pause between two reads of a build's state. */
+const BUILD_POLL_MS = 3_000;
+/** The most pages of /snapshots read for a prefix. */
+const MAX_PAGES = 50;
+
+/** A snapshot as Daytona reads it, as far as the bake reads it. */
+interface Snapshot {
+	id?: string;
+	name?: string;
+	imageName?: string;
+	state?: string;
+	cpu?: number;
+	mem?: number;
+	disk?: number;
+	errorReason?: string | null;
+	lastUsedAt?: string | null;
+	createdAt?: string | null;
+}
+
+/** What push access hands out: one bucket's short-lived keys and where the bucket is. */
+interface PushAccess {
+	storageUrl: string;
+	accessKey: string;
+	secret: string;
+	sessionToken?: string;
+	bucket: string;
+	region: string;
+	organizationId: string;
+}
+
+/** The five lines of a build's Dockerfile: FROM the pinned base, the two files, their sha256 held, root's alone. */
+export function bakeDockerfile(from: string, sha256: string, scriptSha256: string, entrypoint: string): string {
+	const daemon = `${DIR}/computerd`;
+	return [
+		`FROM ${from}`,
+		`COPY computerd ${daemon}`,
+		`COPY baked-start ${entrypoint}`,
+		`RUN printf '%s  %s\\n' ${sha256} ${daemon} ${scriptSha256} ${entrypoint} | sha256sum -c - && chown 0:0 ${DIR} ${daemon} ${entrypoint} && chmod 0755 ${DIR} ${daemon} ${entrypoint}`,
+		`ENTRYPOINT ["sh", "${entrypoint}"]`,
+		"",
+	].join("\n");
+}
+
+/**
+ * The hook. scope: a hash of the API's address, the target and the key (never the key). fetch: the raw fetch the
+ * storage put goes through, with none of Daytona's headers. pause: between two reads of a build's state.
+ */
+export function daytonaBake({ rest, fetch, scope, target, pause }: { rest: Rest; fetch: typeof globalThis.fetch; scope: string; target?: string; pause: (ms: number) => Promise<void> }): MachineBake {
+	const snapshotUrl = (idOrName: string, tail = "") => rest.url(`/snapshots/${encodeURIComponent(idOrName)}${tail}`);
+	/** A snapshot by id or name; undefined when Daytona has none. */
+	const read = async (idOrName: string, signal?: AbortSignal): Promise<Snapshot | undefined> => {
+		const got = await rest.json("GET", snapshotUrl(idOrName), { retry: true }, signal);
+		if (!got.ok && got.error.code === "not_found") return undefined;
+		const found = orThrow(got) as Snapshot | null;
+		return typeof found?.id === "string" ? found : undefined;
+	};
+	const drop = async (id: string, signal?: AbortSignal) => {
+		const gone = await rest.call("DELETE", snapshotUrl(id), {}, signal);
+		if (!gone.ok && gone.error.code !== "not_found") throw new HostError(gone.error.code, gone.error.message);
+	};
+
+	/** The base a build is FROM: the spec's snapshot, active, registered from an image pinned to a digest. */
+	const baseOf = async (image: string, signal?: AbortSignal): Promise<Snapshot & { imageName: string }> => {
+		if (image === "default") throw new HostError("unsupported", "Daytona's default snapshot has no image a build can start FROM: no image is baked");
+		const base = await read(image, signal);
+		if (base === undefined) throw new HostError("unsupported", `Daytona has no snapshot ${image} to build FROM`);
+		if (base.state !== "active") throw new HostError("unsupported", `the snapshot ${image} reads ${base.state ?? "no state"}, not active: no image is built FROM it`);
+		if (typeof base.imageName !== "string" || !PINNED.test(base.imageName)) throw new HostError("unsupported", `the snapshot ${image} is not registered from an image pinned to a digest (${JSON.stringify(base.imageName ?? "")}), so a build FROM it could hold other bytes: no image is baked`);
+		return base as Snapshot & { imageName: string };
+	};
+
+	const pushAccess = async (signal?: AbortSignal): Promise<PushAccess> => {
+		const given = orThrow(await rest.json("GET", rest.url("/object-storage/push-access"), { retry: true }, signal)) as Partial<PushAccess> | null;
+		const fields = ["storageUrl", "accessKey", "secret", "bucket", "region", "organizationId"] as const;
+		const missing = fields.filter((field) => typeof given?.[field] !== "string" || given[field] === "");
+		// Its words name the fields alone, never a value.
+		if (given === null || missing.length > 0) throw new HostError("vendor", `Daytona's push access answered no ${missing.join(", ")}`);
+		return given as PushAccess;
+	};
+
+	/** The built snapshot read until active (an inactive one activated); a failed one is deleted and thrown. */
+	const untilActive = async (name: string, until: number, signal?: AbortSignal): Promise<BakedImage> => {
+		for (;;) {
+			const found = await read(name, signal);
+			if (found === undefined) throw new HostError("vendor", `the snapshot ${name} Daytona was building is gone`);
+			if (found.state === "active") return { image: name };
+			if (found.state === "error" || found.state === "build_failed") {
+				await drop(found.id as string, signal);
+				throw new HostError("vendor", `Daytona's build of ${name} ended ${found.state}${found.errorReason ? `: ${String(found.errorReason).slice(0, 300)}` : ""}; it was deleted`);
+			}
+			if (found.state === "inactive") orThrow(await rest.json("POST", snapshotUrl(found.id as string, "/activate"), {}, signal));
+			if (Date.now() + BUILD_POLL_MS >= until) throw new HostError("timeout", `Daytona's build of ${name} was not active in time (it reads ${found.state ?? "no state"})`);
+			await pause(BUILD_POLL_MS);
+			if (signal?.aborted) throw new HostError("aborted", `the build of ${name} was aborted`);
+		}
+	};
+
+	return {
+		scope,
+		async build({ name, image, daemon, sha256, entrypoint }: BakeBuild, ctx: HostCall): Promise<BakedImage> {
+			const until = Date.now() + ctx.timeoutMs;
+			const base = await baseOf(image, ctx.signal);
+			const script = Buffer.from(entrypoint.script, "utf8");
+			const scriptSha256 = createHash("sha256").update(script).digest("hex");
+			const context = tarOf([
+				{ name: "computerd", type: "file", mode: 0o755, body: Buffer.from(daemon), mtime: 0 },
+				{ name: "baked-start", type: "file", mode: 0o755, body: script, mtime: 0 },
+			]);
+			const hash = createHash("sha256").update(context).digest("hex").slice(0, 32);
+			const access = await pushAccess(ctx.signal);
+			await s3Put({
+				endpoint: access.storageUrl,
+				bucket: access.bucket,
+				key: `${access.organizationId}/${hash}/context.tar`,
+				region: access.region,
+				accessKey: access.accessKey,
+				secret: access.secret,
+				...(typeof access.sessionToken === "string" && access.sessionToken !== "" ? { sessionToken: access.sessionToken } : {}),
+				body: context,
+				fetch,
+				timeoutMs: Math.min(PUT_MS, Math.max(1, until - Date.now())),
+				...(ctx.signal ? { signal: ctx.signal } : {}),
+			});
+			const posted = await rest.json(
+				"POST",
+				rest.url("/snapshots"),
+				{
+					json: {
+						name,
+						buildInfo: { dockerfileContent: bakeDockerfile(base.imageName, sha256, scriptSha256, entrypoint.path), contextHashes: [hash] },
+						entrypoint: ["sh", entrypoint.path],
+						...(base.cpu === undefined ? {} : { cpu: base.cpu }),
+						...(base.mem === undefined ? {} : { memory: base.mem }),
+						...(base.disk === undefined ? {} : { disk: base.disk }),
+						...(target === undefined ? {} : { regionId: target }),
+					},
+					named: true,
+				},
+				ctx.signal,
+			);
+			// A name Daytona holds is this build's own (the name is the daemon's and baked-start's sha256): it is waited for.
+			if (!posted.ok && posted.error.code !== "exists") throw new HostError(posted.error.code, posted.error.message);
+			return untilActive(name, until, ctx.signal);
+		},
+		async find(name: string, ctx: HostCall): Promise<BakedImage | undefined> {
+			const found = await read(name, ctx.signal);
+			if (found === undefined) return undefined;
+			if (found.state === "active") return { image: name };
+			if (found.state === "inactive") orThrow(await rest.json("POST", snapshotUrl(found.id as string, "/activate"), {}, ctx.signal));
+			// One a build left failed is deleted, so the next bake of the name builds it.
+			else if ((found.state === "error" || found.state === "build_failed") && BAKE_NAME.test(found.name ?? "")) await drop(found.id as string, ctx.signal);
+			return undefined;
+		},
+		async images(prefix: string, ctx: HostCall): Promise<ListedBake[]> {
+			const listed: ListedBake[] = [];
+			for (let page = 1; page <= MAX_PAGES; page++) {
+				const query = new URLSearchParams({ name: prefix, page: String(page), limit: "100" });
+				const got = orThrow(await rest.json("GET", `${rest.url("/snapshots")}?${query}`, { retry: true }, ctx.signal)) as { items?: Snapshot[]; totalPages?: number } | null;
+				for (const one of got?.items ?? []) {
+					if (typeof one.id !== "string" || typeof one.name !== "string" || !one.name.startsWith(prefix)) continue;
+					const used = dateOf(one.lastUsedAt ?? one.createdAt);
+					listed.push({ image: one.id, name: one.name, ...(used === undefined ? {} : { lastUsedAt: used }) });
+				}
+				if (typeof got?.totalPages !== "number" || page >= got.totalPages) return listed;
+			}
+			throw new HostError("vendor", `the listing of the snapshots ${prefix}* ran past ${MAX_PAGES} pages`);
+		},
+		async forget(image: string, ctx: HostCall): Promise<void> {
+			const found = await read(image, ctx.signal);
+			if (found === undefined) return;
+			// Never a snapshot this hook did not build: agentrun-box-*, a documents or GPU snapshot, a base.
+			if (!BAKE_NAME.test(found.name ?? "")) throw new HostError("refused", `the snapshot ${found.name ?? image} is not a bake's, so it is not deleted`);
+			await drop(found.id as string, ctx.signal);
+		},
+	};
+}

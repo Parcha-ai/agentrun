@@ -351,7 +351,7 @@ test("a bridge whose log stream never opens ends as a failure within its bound, 
 	const host = provider(fetch, { webSocket }).host;
 	const began = Date.now();
 	const proc = await host.exec("sb-0001", ["computerd", "stdio"], { timeoutMs: 200 });
-	const code = await proc.wait();
-	assert.notEqual(code, 0);
+	// framedExec: a stream that broke fails wait() in its words (ExecPieces.events); it never hangs.
+	await assert.rejects(proc.wait(), /opening the log stream did not answer within 0\.2 s/);
 	assert.ok(Date.now() - began < 2_000, `${Date.now() - began} ms`);
 });

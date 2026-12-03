@@ -109,7 +109,8 @@ test("a create from a built image: the request names it with the env alone (the 
 test("a synced folder's create from a built image: the env names the folder too, and the entrypoint makes it the computer user's before init", async () => {
 	const { fake, provider } = setup();
 	made(await provider.bakeImage("img"));
-	const ref = made(await create(provider, { ...SPEC, mount: { kind: "sync" } }));
+	// A synced folder is made under a run's claim epoch: its labels name both.
+	const ref = made(await create(provider, { ...SPEC, labels: { "agentrun.run": "r1", "agentrun.epoch": "3" }, mount: { kind: "sync" } }));
 	const m = fake.machines.get(ref.id);
 	assert.deepEqual(Object.keys(m.request.env).sort(), ["AGENTRUN_DAEMON_SHA256", "AGENTRUN_INIT_ARGS", "AGENTRUN_WORKSPACE"]);
 	assert.equal(m.request.env.AGENTRUN_WORKSPACE, "/workspace");

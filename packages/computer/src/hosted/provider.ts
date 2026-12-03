@@ -7,7 +7,7 @@
 // for the listing, list and attach, the network (fixed at create), the deadline and extend, delete-then-wait-gone, the
 // sweep of a create whose answer never came, and the words of every refusal.
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -77,8 +77,45 @@ import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootO
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
-import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, INSTALL_LINE, INSTALL_REFUSED, installerOf, START_REFUSED } from "./scripts.js";
-import { BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
+import {
+	ARCHIL_GATE,
+	BAKED_REFUSED,
+	BAKED_START,
+	bakedStart,
+	bakedStartEnv,
+	closedSocketsOf,
+	type DaemonExpected,
+	type DaemonReads,
+	daemonDrift,
+	daemonReads,
+	type HostedCommands,
+	hostedCommands,
+	INIT_LOG,
+	initFlags,
+	INSTALL_LINE,
+	INSTALL_REFUSED,
+	installerOf,
+	START_REFUSED,
+} from "./scripts.js";
+import { BAKE_BUILD_MS, BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
+
+/**
+ * The daemon binary read once per file as it is now (its device, inode, size and mtime), with its sha256: every create
+ * and bake of the process reads it, and a binary rebuilt in place is another file to stat, so it is read again.
+ */
+const DAEMONS = new Map<string, { stat: string; daemon: Buffer; sha256: string }>();
+
+/** The daemon at path, from DAEMONS where its stat is unchanged; throws where there is no file to read. */
+function daemonAt(path: string): { daemon: Buffer; sha256: string } {
+	const { dev, ino, size, mtimeMs } = statSync(path);
+	const stat = `${dev} ${ino} ${size} ${mtimeMs}`;
+	const known = DAEMONS.get(path);
+	if (known?.stat === stat) return known;
+	const daemon = readFileSync(path);
+	const read = { stat, daemon, sha256: createHash("sha256").update(daemon).digest("hex") };
+	DAEMONS.set(path, read);
+	return read;
+}
 
 /** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
 const SEED_MARGIN_MS = 20_000;
@@ -354,10 +391,15 @@ interface Made {
 	commands: HostedCommands;
 	/** Who the daemon runs as, uid:gid: the provider's daemon user, or the spec's where the host takes one. */
 	user: string;
-	/** The baked image the machine was made from (./bake.ts), with its key; none: the spec's image, the daemon installed. */
-	baked?: { key: string; image: string };
+	/**
+	 * The baked image the machine was made from (./bake.ts), with its key; none: the spec's image, the daemon installed.
+	 * built: an image the vendor built (MachineBake.build), whose entrypoint started init from the request's env.
+	 */
+	baked?: { key: string; image: string; built?: true };
 	/** The key to bake once this create answers, where its image is bakeable and none was there to start from. */
 	bake?: string;
+	/** The machine as the vendor's create answered it, where it did (MachineHost.create): read with no get. */
+	machine?: Machine;
 }
 
 type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promise<Result<{ deadline: Date }>>;
@@ -424,6 +466,16 @@ export class HostedProvider implements ComputerProvider {
 	readonly #bakePrefix: string | undefined;
 	/** The age past which a bake's sweep deletes its group's old builds (HostedOptions.bake sweepAfterMs). */
 	readonly #sweepAfterMs: number;
+	/**
+	 * Where the host builds its bakes (MachineBake.build) for a child daemon: the entrypoint each build holds
+	 * (scripts.ts bakedStart, with the host's root-only paths) and its sha256, a part of the bake's key and name.
+	 */
+	readonly #built: { script: string; sha256: string } | undefined;
+	/**
+	 * Each create's start of its last convergence, on a host whose names are unique (#createOnce), by machine id: called
+	 * once the bridge's hello is sent, so the listing runs beside the reads from inside.
+	 */
+	readonly #bridged = new Map<string, () => void>();
 
 	constructor(host: MachineHost, options: HostedOptions) {
 		const {
@@ -500,8 +552,12 @@ export class HostedProvider implements ComputerProvider {
 		const sweepAfterMs = bake === false || bake.sweepAfterMs === undefined ? BAKE_KEEP_MS : bake.sweepAfterMs;
 		if (!Number.isSafeInteger(sweepAfterMs) || sweepAfterMs <= 0) throw new Error(`bake.sweepAfterMs must be a whole number of ms above 0, not ${String(sweepAfterMs)}`);
 		this.#sweepAfterMs = sweepAfterMs;
+		// A built image's entrypoint is a child's start (bakedStart): a pid1 host's bake is its seed's snapshot alone.
+		const script = host.bake?.build !== undefined && host.facts.daemon === "child" ? bakedStart({ rootOnly: host.facts.rootOnly ?? [] }) : undefined;
+		this.#built = script === undefined ? undefined : { script, sha256: createHash("sha256").update(script).digest("hex") };
+		const makes = this.#built !== undefined || host.bake?.snapshot !== undefined;
 		// A dial machine fetches the daemon itself, and a host with no exec runs nothing to read it back.
-		this.#bakePrefix = host.bake !== undefined && host.exec !== undefined && host.facts.connect !== "dial" ? prefix : undefined;
+		this.#bakePrefix = host.bake !== undefined && makes && host.exec !== undefined && host.facts.connect !== "dial" ? prefix : undefined;
 	}
 
 	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
@@ -788,28 +844,40 @@ export class HostedProvider implements ComputerProvider {
 		return differ;
 	}
 
-	/** taken: the vendor refused this create's name as one a machine has (exists), so the name's machine is read once more. */
+	/**
+	 * taken: the vendor refused this create's name as one a machine has (exists), so the name's machine is read once more.
+	 * On a host whose names are unique (HostFacts.uniqueNames) the first try lists nothing: the vendor's refusal of a
+	 * name it holds is the check, and this runs again with taken, which lists.
+	 */
 	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>, mark?: CreateMark): Promise<Result<CreatedComputer>> {
-		// By the request's name alone, never narrowed by this spec's run and epoch (nameAsk): the request's computer made
-		// under another run or epoch is found, and refused as exists by #again, never made twice.
+		const unique = this.host.facts.uniqueNames === true;
 		let at = performance.now();
-		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal);
-		marked(mark, "list", at);
-		if (!listed.ok) return listed;
-		const found = listed.value.filter((machine) => ours(machine.labels, name));
-		// A kept computer this listing shows stays kept: one listing is no proof the next shows it, and only the listing's
-		// check lets it go, once its polls span listedStableMs (#untilListed).
-		if (found.length === 0) {
+		if (unique && taken === undefined) {
 			const kept = await this.#keptOf(name, signal);
 			if (!kept.ok) return kept;
 			if (kept.value !== undefined) return this.#again(spec, name, kept.value, signal);
+		} else {
+			// By the request's name alone, never narrowed by this spec's run and epoch (nameAsk): the request's computer made
+			// under another run or epoch is found, and refused as exists by #again, never made twice.
+			const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal);
+			marked(mark, "list", at);
+			if (!listed.ok) return listed;
+			const found = listed.value.filter((machine) => ours(machine.labels, name));
+			// A kept computer this listing shows stays kept: one listing is no proof the next shows it, and only the listing's
+			// check lets it go, once its polls span listedStableMs (#untilListed).
+			if (found.length === 0) {
+				const kept = await this.#keptOf(name, signal);
+				if (!kept.ok) return kept;
+				if (kept.value !== undefined) return this.#again(spec, name, kept.value, signal);
+			}
+			if (found.length > 1) return this.#fail("exists", `${found.length} machines carry the name ${name} (${found.map((m) => m.id).join(", ")}): create with a new request id`);
+			if (found.length === 1) return this.#again(spec, name, found[0] as Machine, signal);
+			if (taken) return taken;
 		}
-		if (found.length > 1) return this.#fail("exists", `${found.length} machines carry the name ${name} (${found.map((m) => m.id).join(", ")}): create with a new request id`);
-		if (found.length === 1) return this.#again(spec, name, found[0] as Machine, signal);
-		if (taken) return taken;
 		const launched = await this.#launch(spec, name, signal, mark);
 		if (!launched.ok) return launched.error.code === "exists" ? this.#createOnce(spec, name, signal, launched, mark) : launched;
 		const { ref, made } = launched.value;
+		if (unique) return this.#createUnique(spec, name, ref, made, signal, mark);
 		// From here the machine exists: every step takes the caller's signal, and a failure or an abort deletes it.
 		// Another provider instance's create of this request may have made one too (#converge): the oldest is kept. This
 		// first look may narrow by this spec's run and epoch (nameAsk: Render's one page by the whole name, not every page of
@@ -842,12 +910,61 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "converge.last", at);
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
+		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
+	}
+
+	/**
+	 * #createOnce from the vendor's answer on a host whose names are unique: no second machine of the request can be made
+	 * there, so the convergence reads (#converge, as on any host) run beside the start instead of before and after it.
+	 * The first from the vendor's answer, the last from the bridge's hello sent (#bridged; else once the start ends);
+	 * create answers once both have. Where either keeps another, older machine of the request, this one is deleted and
+	 * that one answered (#again), whatever the start came to.
+	 */
+	async #createUnique(spec: ComputerSpec, name: string, ref: ComputerRef, made: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<CreatedComputer>> {
+		const began = performance.now();
+		const first = this.#converge(name, ref.id, signal, nameAsk(this.host, spec)).then((read) => (marked(mark, "converge", began), read));
+		let last: Promise<Result<Machine | undefined>> | undefined;
+		const startLast = (): Promise<Result<Machine | undefined>> => {
+			const at = performance.now();
+			last ??= this.#converge(name, ref.id, signal).then((read) => (marked(mark, "converge.last", at), read));
+			return last;
+		};
+		this.#bridged.set(ref.id, () => void startLast());
+		let prepared: Result<string[]>;
+		try {
+			prepared = await this.#prepare(spec, ref, made, signal, mark);
+		} finally {
+			this.#bridged.delete(ref.id);
+		}
+		const [looked, settled] = await Promise.all([first, startLast()]);
+		const given = this.#given.get(ref.id);
+		this.#given.delete(ref.id);
+		const wire = this.#wires.get(ref.id);
+		this.#wires.delete(ref.id);
+		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
+		// Another instance's machine of this request, older: this one goes (the convergence may have deleted it already).
+		for (const read of [looked, settled]) {
+			if (read.ok && read.value !== undefined && read.value.id !== ref.id) {
+				await this.#kill(ref.id);
+				return this.#again(spec, name, read.value, signal);
+			}
+		}
+		if (!prepared.ok) return this.#abandon(ref, prepared.error, signal);
+		if (!settled.ok) return this.#abandon(ref, settled.error, signal, true);
+		return this.#answer(spec, ref, made, prepared.value, given, wire, signal);
+	}
+
+	/**
+	 * A create's answer once its machine passed and no other of its request is kept: the listing's check started, the
+	 * tripwire read once its probe ends, and the image baked for the creates after it.
+	 */
+	#answer(spec: ComputerSpec, ref: ComputerRef, made: Made, notes: string[], given: ComputerResources | undefined, wire: Promise<Result<ProbeReport>> | undefined, signal?: AbortSignal): Result<CreatedComputer> {
 		this.#checkListed(ref, made.labels, signal, nameAsk(this.host, spec));
 		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
 		// Once this computer answers, never in its way: the image baked for the creates after it.
 		// Nothing of the bake's is create's failure, which has answered: a throw ends the bake there.
 		if (made.bake !== undefined) void this.#bake(made.bake, spec.image, made.daemon, made.sha256).catch(() => {});
-		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
+		return ok({ ...ref, ...(notes.length > 0 ? { notes } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
 	}
 
 	/**
@@ -983,12 +1100,12 @@ export class HostedProvider implements ComputerProvider {
 	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<{ ref: ComputerRef; made: Made }>> {
 		const read = performance.now();
 		let daemon: Buffer;
+		let sha256: string;
 		try {
-			daemon = readFileSync(this.#daemonPath);
+			({ daemon, sha256 } = daemonAt(this.#daemonPath));
 		} catch {
 			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
 		}
-		const sha256 = createHash("sha256").update(daemon).digest("hex");
 		marked(mark, "daemon_read", read);
 		if (signal?.aborted) return this.#fail("aborted", `create was aborted before ${this.#label} was called`);
 		const now = Date.now();
@@ -1029,6 +1146,12 @@ export class HostedProvider implements ComputerProvider {
 		const run = spec.labels?.[RUN_LABEL];
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
+		// A built image's entrypoint starts init as the machine boots, from this env alone (scripts.ts bakedStart): the
+		// daemon's sha256 and init's flags as start gives them, and a synced folder's path. No token, no key.
+		const built = image !== undefined && this.#built !== undefined;
+		const env = built
+			? bakedStartEnv({ sha256, flags: initFlags({ deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }), workspace: spec.mount?.kind === "sync" })
+			: undefined;
 		const request: MachineRequest = {
 			name,
 			image: image ?? spec.image,
@@ -1041,6 +1164,7 @@ export class HostedProvider implements ComputerProvider {
 			egress: archil || throughProxy(spec.network) || boot !== undefined,
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
+			...(env === undefined ? {} : { env }),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),
 			...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
 			...(spec.memoryMb === undefined ? {} : { memoryMb: spec.memoryMb }),
@@ -1071,20 +1195,23 @@ export class HostedProvider implements ComputerProvider {
 			return this.#fail(code, `${this.#label} did not create the machine: ${message}${swept}`);
 		}
 		this.#requests.made(name);
-		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
-		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon, sha256, commands, user, ...bakes } });
+		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image, ...(built ? { built: true as const } : {}) } };
+		const { machine } = created.value;
+		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon, sha256, commands, user, ...bakes, ...(machine === undefined ? {} : { machine }) } });
 	}
 
 	/**
 	 * The bake key of a computer of spec with this daemon (./bake.ts), where it may start from a baked image: the host's
 	 * account (bake.scope), the host, the image, the daemon's sha256 and the paths the seed makes root's alone. None for an
 	 * Archil computer, whose mount is its own step before init; a GPU computer, whose machine is not the seed's kind (the
-	 * seed has no GPU); or where the provider bakes nothing.
+	 * seed has no GPU); a desktop where the host builds its bakes (its entrypoint starts no display); or where the provider
+	 * bakes nothing. A build's key holds its entrypoint's sha256 too: another baked-start is another image.
 	 */
 	#bakeKeyOf(spec: ComputerSpec, sha256: string): string | undefined {
 		const bake = this.host.bake;
 		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil" || spec.gpu !== undefined) return undefined;
-		return bakeKey([bake.scope, this.id, this.host.facts.daemon, spec.image, sha256, ...(this.host.facts.rootOnly ?? [])]);
+		if (this.#built !== undefined && this.#desktop !== undefined) return undefined;
+		return bakeKey([bake.scope, this.id, this.host.facts.daemon, spec.image, sha256, ...(this.host.facts.rootOnly ?? []), ...(this.#built === undefined ? [] : [`built ${this.#built.sha256}`])]);
 	}
 
 	/**
@@ -1095,12 +1222,12 @@ export class HostedProvider implements ComputerProvider {
 	 */
 	async bakeImage(image: string): Promise<Result<string>> {
 		let daemon: Buffer;
+		let sha256: string;
 		try {
-			daemon = readFileSync(this.#daemonPath);
+			({ daemon, sha256 } = daemonAt(this.#daemonPath));
 		} catch {
 			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
 		}
-		const sha256 = createHash("sha256").update(daemon).digest("hex");
 		const key = this.#bakeKeyOf({ image, lifetimeMs: 0, network: "none" }, sha256);
 		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
 		const baked = await this.#bake(key, image, daemon, sha256);
@@ -1124,12 +1251,14 @@ export class HostedProvider implements ComputerProvider {
 	 * A bake's name: the prefix, 8 hex of the account, host and image (the bake key's parts but the daemon), and the
 	 * daemon's sha256, 12. The same in every process for one key, so the vendor holds one image per account, image and
 	 * daemon build however often the process starts; another daemon build is another name, so an image is never baked
-	 * over one a process of the last build still starts from.
+	 * over one a process of the last build still starts from. A built image's 12 are of the daemon's sha256 and its
+	 * entrypoint's together: a changed baked-start is a new name, never an old image reused.
 	 */
 	#bakeName(image: string, sha256: string): string {
 		const bake = this.host.bake as NonNullable<MachineHost["bake"]>;
 		const of = bakeKey([bake.scope, this.id, this.host.facts.daemon, image, ...(this.host.facts.rootOnly ?? [])]);
-		return `${this.#bakePrefix}-${of.slice(0, 8)}-${sha256.slice(0, 12)}`;
+		const build = this.#built === undefined ? sha256 : createHash("sha256").update(`${sha256}\n${this.#built.sha256}`).digest("hex");
+		return `${this.#bakePrefix}-${of.slice(0, 8)}-${build.slice(0, 12)}`;
 	}
 
 	/**
@@ -1151,6 +1280,18 @@ export class HostedProvider implements ComputerProvider {
 			if (!found.ok) throw new BakeFailed(found.error);
 			if (found.value !== undefined && !refused(key, found.value.image)) return found.value;
 		}
+		const { build, snapshot: snapshotOf } = bake;
+		if (this.#built !== undefined && build !== undefined) {
+			// The vendor builds it, FROM image, with the daemon and baked-start in it: no seed machine.
+			const entrypoint = { path: BAKED_START, script: this.#built.script };
+			const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
+			const made = await this.#call(`the build of the baked image ${name}`, (ctx) => build.call(bake, { name, image, daemon: bytes, sha256, entrypoint }, ctx), BAKE_BUILD_MS);
+			if (!made.ok) throw new BakeFailed(made.error);
+			// One this process refused, answered again (its delete failed): never started from, and no build over it here.
+			if (refused(key, made.value.image)) throw new BakeFailed({ code: "refused", message: `the build of ${name} answered ${made.value.image}, an image whose daemon was refused here, so creates install the daemon` });
+			return made.value;
+		}
+		if (snapshotOf === undefined) throw new BakeFailed({ code: "unsupported", message: `${this.#label} makes no image of a machine` });
 		const pid1 = this.host.facts.daemon === "pid1";
 		const now = Date.now();
 		const ends = now + SEED_LIFETIME_MS;
@@ -1179,7 +1320,7 @@ export class HostedProvider implements ComputerProvider {
 			if (!installed.ok) throw new BakeFailed(installed.error);
 			const left = ends - Date.now() - SEED_MARGIN_MS;
 			if (left <= 0) throw new BakeFailed({ code: "timeout", message: `the seed ${name} had no time left for its snapshot` });
-			const snapshot = await this.#call(`the snapshot of the seed ${name}`, (ctx) => bake.snapshot(ref.id, name, ctx), Math.min(left, MAX_TIMEOUT_MS));
+			const snapshot = await this.#call(`the snapshot of the seed ${name}`, (ctx) => snapshotOf.call(bake, ref.id, name, ctx), Math.min(left, MAX_TIMEOUT_MS));
 			if (!snapshot.ok) throw new BakeFailed(snapshot.error);
 			return snapshot.value;
 		} finally {
@@ -1338,11 +1479,14 @@ export class HostedProvider implements ComputerProvider {
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
 	 * recorded that does not refuse it (notes).
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user, baked }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user, baked, machine }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const { execMs } = this.#timeouts;
 		let at = performance.now();
-		const running = await this.#running(ref, signal);
-		marked(mark, "running", at);
+		// The machine as the vendor's create answered it, where it reads running as declared: no get. Else read while it starts.
+		const answered = machine === undefined ? undefined : unpacked(this.host, machine);
+		const asAnswered = answered?.state === "running" && this.#machineDrift(answered, labels).length === 0;
+		const running = asAnswered ? ok(answered) : await this.#running(ref, signal);
+		if (!asAnswered) marked(mark, "running", at);
 		if (!running.ok) return running;
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);
 		const drift = this.#machineDrift(running.value, labels);
@@ -1352,6 +1496,7 @@ export class HostedProvider implements ComputerProvider {
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
 		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
+		if (baked?.built) return this.#fromBuilt(spec, ref, commands, sha256, baked, want, signal, mark);
 		if (baked !== undefined) return this.#fromBaked(spec, ref, commands, sha256, baked, want, signal, mark);
 		const uploaded = await this.#upload(ref, commands, daemon, signal, mark);
 		if (!uploaded.ok) return uploaded;
@@ -1458,6 +1603,50 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
+	 * #prepare on a machine of a built image (MachineBake.build): its entrypoint (scripts.ts bakedStart) held the daemon
+	 * to the request's AGENTRUN_DAEMON_SHA256, closed the session buses and started init as the machine booted, so no
+	 * command runs before the bridge (#start, ready). While no daemon listens, init's log is read: an entrypoint that
+	 * started nothing (BAKED_REFUSED) refuses the create at once, in the log's words, never by waiting out helloMs. A
+	 * daemon there that read another sha256, or none, forgets the image as #fromBaked does; a bus that would not close
+	 * keeps it (its daemon was this create's).
+	 */
+	async #fromBuilt(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: { key: string; image: string }, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+		const waiting = async (): Promise<Result<never> | undefined> => {
+			const log = await this.#initLog(ref, signal);
+			if (log === undefined || !log.split("\n").includes(BAKED_REFUSED)) return undefined;
+			const read = /^sha256 ([0-9a-f]{64})$/m.exec(log)?.[1];
+			const said = log
+				.split("\n")
+				.filter((line) => line !== BAKED_REFUSED && !/^sha256 /.test(line))
+				.join("\n")
+				.trim()
+				.slice(0, 500);
+			if (read !== sha256) {
+				await this.#forgetBaked(baked);
+				const why = read === undefined ? `reads back no sha256 (${said})` : `reads sha256 ${read}, not ${sha256}`;
+				return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);
+			}
+			return this.#fail("refused", `the entrypoint of the baked image ${baked.image} did not start the daemon: ${said}`);
+		};
+		return this.#start(spec, ref, commands, want, signal, mark, undefined, true, waiting);
+	}
+
+	/**
+	 * Init's log (INIT_LOG, root's alone): through the host's download where it has one, else the log command; undefined
+	 * where it could not be read (none yet).
+	 */
+	async #initLog(ref: ComputerRef, signal?: AbortSignal): Promise<string | undefined> {
+		const { requestMs } = this.#timeouts;
+		const download = this.host.download?.bind(this.host);
+		if (download !== undefined) {
+			const read = await this.#call(`reading init's log in ${ref.name}`, (ctx) => download(ref.id, INIT_LOG, ctx, 65_536), requestMs, signal);
+			return read.ok ? Buffer.from(read.value).toString("utf8") : undefined;
+		}
+		const log = await runToExit(this.host, ref.id, hostedCommands().log, { ms: requestMs, ...(signal ? { signal } : {}), what: `reading init's log in ${ref.name}` });
+		return log.ok ? log.value.stdout : undefined;
+	}
+
+	/**
 	 * What start printed (a child's start, boot or ready), read: the session buses it closed, for the create's notes; or a
 	 * refusal in its words: a bus that would not close (START_REFUSED), or another failure. Install's lines (who
 	 * installed it, what it reads) are not its words.
@@ -1492,9 +1681,12 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * The rest of #prepare from the daemon's upload on (sha256 given: boot installs it) or its install on: init started,
-	 * its first connection checked. ready: init was started already (a child's ready, #fromBaked).
+	 * its first connection checked. ready: init was started already (a child's ready, #fromBaked; a built image's
+	 * entrypoint, #fromBuilt). waiting: read while no daemon listens yet (#openWhenListening). Over a bridge, the reads
+	 * from inside are sent with its hello (openBridge early) but for a desktop, whose display starts first; and the
+	 * create's last convergence starts then (#bridged).
 	 */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, sha256?: string, ready = false): Promise<Result<string[]>> {
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, sha256?: string, ready = false, waiting?: () => Promise<Result<never> | undefined>): Promise<Result<string[]>> {
 		/** What the start said, for the create's notes: who installed the daemon (boot), the session buses closed. */
 		const started: string[] = [];
 		let at = performance.now();
@@ -1521,23 +1713,31 @@ export class HostedProvider implements ComputerProvider {
 			at = performance.now();
 		}
 		const dialNotes: string[] = [];
+		const network = networkOfForm(formOf(spec.network));
+		// The reads from inside, sent with the hello of the bridge that answers it (#checkInside's gate: a computer just
+		// started, so its network's, where it is a form the probe reads).
+		let reads: DaemonReads | undefined;
+		const gate = typeof network === "string" || !("other" in network) ? network : undefined;
+		const early = (client: ComputerConnection["client"]) => {
+			reads = this.#desktop === undefined ? daemonReads(client, this.#timeouts.helloMs, signal, gate) : undefined;
+			this.#bridged.get(ref.id)?.();
+		};
 		// To the daemon's hello: its first connection open (or its dial in), from init's start where it is not started here.
-		const opened = this.#dialing ? await this.#whenDialed(ref, dialNotes, signal) : await this.#openWhenListening(ref, signal);
+		const opened = this.#dialing ? await this.#whenDialed(ref, dialNotes, signal) : await this.#openWhenListening(ref, signal, early, waiting);
 		marked(mark, "hello", at);
 		if (!opened.ok) {
-			if (opened.error.code === "aborted" || this.#dialing) return opened;
+			if (opened.error.code === "aborted" || this.#dialing || "waited" in opened) return opened;
 			const why = await this.#initWords(ref);
 			return this.#fail(opened.error.code, `the daemon did not answer: ${opened.error.message}${why ? `; init wrote: ${why}` : ""}`);
 		}
 		let notes: string[];
-		const network = networkOfForm(formOf(spec.network));
 		let wire: Promise<Result<ProbeReport>> | undefined;
 		let kept = false;
 		try {
 			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
 			at = performance.now();
-			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected);
+			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, reads);
 			marked(mark, "inside", at);
 			if (!inside.ok) return inside;
 			notes = inside.value;
@@ -1591,6 +1791,7 @@ export class HostedProvider implements ComputerProvider {
 		want: Expected,
 		signal?: AbortSignal,
 		folder?: RecordedFolder,
+		reads?: DaemonReads,
 	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string; hello?: ComputerConnection["hello"] }> {
 		let current = connection;
 		if (starting && this.#desktop) {
@@ -1606,7 +1807,8 @@ export class HostedProvider implements ComputerProvider {
 		// relay are tried here, after the gate (#networkDrift).
 		const asked = typeof network === "string" || !("other" in network) ? network : undefined;
 		const gate = starting ? asked : undefined;
-		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal, gate);
+		// Reads sent with the bridge's hello (#start) are of this connection where no display was started on it first.
+		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal, gate, current === connection ? reads : undefined);
 		if (!found.ok) return found;
 		const drift = [...found.value];
 		const notes: string[] = [];
@@ -1661,7 +1863,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** One stdio bridge into the machine, after hello, unchecked; its client says so once the machine is deleted. */
-	async #open(ref: ComputerRef, signal?: AbortSignal, helloMs = this.#timeouts.helloMs): Promise<Opened> {
+	async #open(ref: ComputerRef, signal?: AbortSignal, helloMs = this.#timeouts.helloMs, early?: (client: ComputerConnection["client"]) => void): Promise<Opened> {
 		const { requestMs } = this.#timeouts;
 		if (this.#dialing) {
 			// A dial machine's connection is over the socket it dialed, which the hub holds under its name: a drop fails the
@@ -1677,7 +1879,7 @@ export class HostedProvider implements ComputerProvider {
 			}
 			return ok(deletedSaid(this.host, ref, this.#label, requestMs, { ...connection, hello: hello.value }));
 		}
-		const opened = await openBridge(this.host, ref.id, { argv: hostedCommands().stdio, name: ref.name, version: VERSION, requestMs, helloMs, ...(signal ? { signal } : {}) });
+		const opened = await openBridge(this.host, ref.id, { argv: hostedCommands().stdio, name: ref.name, version: VERSION, requestMs, helloMs, ...(signal ? { signal } : {}), ...(early ? { early } : {}) });
 		if (!opened.ok) return opened;
 		// A host with download takes a read past one chunk out through it, not the bridge (./download.ts).
 		const download = this.host.download?.bind(this.host);
@@ -1686,12 +1888,18 @@ export class HostedProvider implements ComputerProvider {
 		return ok(deletedSaid(this.host, ref, this.#label, requestMs, connection));
 	}
 
-	/** #open, tried again while the bridge finds no daemon listening, until hello or helloMs in all. */
-	async #openWhenListening(ref: ComputerRef, signal?: AbortSignal): Promise<Opened> {
+	/**
+	 * #open, tried again while the bridge finds no daemon listening, until hello or helloMs in all. waiting, read after
+	 * each try that found none: a failure it answers ends the wait as the answer (waited).
+	 */
+	async #openWhenListening(ref: ComputerRef, signal?: AbortSignal, early?: (client: ComputerConnection["client"]) => void, waiting?: () => Promise<Result<never> | undefined>): Promise<Opened & { waited?: true }> {
 		const until = Date.now() + this.#timeouts.helloMs;
 		for (;;) {
-			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()));
-			if (opened.ok || !opened.notListening || signal?.aborted || Date.now() + LISTEN_RETRY_MS >= until) return opened;
+			const opened = await this.#open(ref, signal, Math.max(1, until - Date.now()), early);
+			if (opened.ok || !opened.notListening || signal?.aborted) return opened;
+			const stop = await waiting?.();
+			if (stop !== undefined) return { ...stop, waited: true };
+			if (Date.now() + LISTEN_RETRY_MS >= until) return opened;
 			await pause(LISTEN_RETRY_MS, signal);
 		}
 	}

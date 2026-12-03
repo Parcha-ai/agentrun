@@ -23,6 +23,8 @@ export const SEED_LIFETIME_MS = 300_000;
 export const BAKE_RETRY_MS = 600_000;
 /** An image the vendor drops within this is not started from: it is baked again. */
 export const BAKE_RENEW_MS = 3_600_000;
+/** The longest a vendor's build of an image (MachineBake.build) is waited for: a build pulls its base and is minutes. */
+export const BAKE_BUILD_MS = 1_200_000;
 
 /** A bake's answer: the image, or why there is none. */
 export type Baked = { ok: true; image: string } | { ok: false; error: Pick<ComputerError, "code" | "message"> };

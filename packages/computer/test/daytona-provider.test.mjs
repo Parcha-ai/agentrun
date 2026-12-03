@@ -1198,7 +1198,9 @@ function dialDaytona({ states = ["started"], session, exec, routes = {} } = {}) 
 
 test("connect dial: create sends every boot name but AGENTRUN_ATTACH_URL as the sandbox's env, then starts agentrun-dial in a session of its own, async, through dialLaunch's line (E2B's), the URL a quoted assignment on it and the token on none", async () => {
 	const { rec, seen, host } = dialDaytona();
-	assert.deepEqual(await host.create(dialRequest(), { timeoutMs: 2_000 }), { id: REF.id });
+	const created = await host.create(dialRequest(), { timeoutMs: 2_000 });
+	assert.equal(created.id, REF.id);
+	assert.equal(created.machine?.id, REF.id, "create answers the machine as the POST answered it");
 	const { env } = posted(rec);
 	assert.deepEqual(Object.keys(env).sort(), BOOT_NAMES);
 	assert.equal(env.AGENTRUN_ATTACH_TOKEN, DIAL_TOKEN, "the token stays in the sandbox's env, which a session command inherits");

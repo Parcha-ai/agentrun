@@ -305,12 +305,14 @@ export type Opened = Result<ComputerConnection> & { notListening?: true };
 /**
  * One connection to the daemon over a process the stdio command runs: its stdout is what the client reads, writes go to
  * its stdin in order, and close kills it. Hello is asked within helloMs; a bridge that ended before hello, with no
- * daemon to reach, is notListening.
+ * daemon to reach, is notListening. early: called with the client once hello is sent, before its answer, so requests
+ * made there go with it (the writes waiting are sent in one write: on Daytona one input call); their answers are the
+ * caller's to read, and fail gone where the bridge does.
  */
 export async function openBridge(
 	host: MachineHost,
 	id: string,
-	{ argv, name, version, requestMs, helloMs, signal }: { argv: readonly string[]; name: string; version: string; requestMs: number; helloMs: number; signal?: AbortSignal },
+	{ argv, name, version, requestMs, helloMs, signal, early }: { argv: readonly string[]; name: string; version: string; requestMs: number; helloMs: number; signal?: AbortSignal; early?: (client: DaemonClient) => void },
 ): Promise<Opened> {
 	const fail = failFor(host.descriptor.id);
 	// Never signalled, only raced: the bridge lives on after this call. It has no command timeout, so one the vendor
@@ -338,12 +340,18 @@ export async function openBridge(
 			// Its words are what came before.
 		}
 	})();
+	const sent = (bytes: Uint8Array, done: (error?: Error | null) => void) =>
+		proc.write(bytes).then(
+			() => done(),
+			(error: unknown) => done(error instanceof Error ? error : new Error(String(error))),
+		);
 	const writable = new Writable({
 		write(chunk: Buffer, _encoding, done) {
-			proc.write(new Uint8Array(chunk)).then(
-				() => done(),
-				(error: unknown) => done(error instanceof Error ? error : new Error(String(error))),
-			);
+			void sent(new Uint8Array(chunk), done);
+		},
+		// The requests made while a write was out go as one, in order.
+		writev(chunks, done) {
+			void sent(new Uint8Array(Buffer.concat(chunks.map(({ chunk }) => chunk as Buffer))), done);
 		},
 	});
 	const client = new DaemonClient({ readable, writable });
@@ -353,7 +361,9 @@ export async function openBridge(
 			client.close();
 			await race(host, proc.kill(), "the stdio bridge's kill", requestMs).catch(() => {});
 		})());
-	const hello = await client.call("hello", { client: `@parcha/agentrun-computer ${version}` }, { signal: bounded(helloMs, signal) });
+	const asked = client.call("hello", { client: `@parcha/agentrun-computer ${version}` }, { signal: bounded(helloMs, signal) });
+	early?.(client);
+	const hello = await asked;
 	if (!hello.ok) {
 		await close();
 		if (signal?.aborted) return fail("aborted", `hello to the daemon in ${name} was aborted`);

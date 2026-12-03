@@ -4,11 +4,12 @@
 // the command's log stream and its stdin sent as the command's input. With connect dial, create starts agentrun-dial
 // itself in a toolbox session (README, Daytona on dial). The rest of the computer is the shared machine-host adapter's
 // (./hosted/provider.ts). Every Daytona fact used here is cited in the README's Daytona section.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { daytonaBake } from "./daytona-bake.js";
 import { connectOf, kindRefusal, mountsOf } from "./descriptor.js";
 import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuSnapshot } from "./descriptors/daytona.js";
 import { COMPUTER_LABEL } from "./drift.js";
-import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type ExecPieces, type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, timeoutsOf } from "./hosted/provider.js";
 import { boundOf, orThrow, seconds, pause as sleep, words } from "./hosted/process.js";
@@ -266,6 +267,8 @@ class DaytonaHost implements MachineHost {
 	readonly dialLog?: MachineHost["dialLog"];
 	readonly dialExit?: MachineHost["dialExit"];
 	readonly redial?: MachineHost["redial"];
+	/** connect exec alone: Daytona builds the image a computer starts from, daemon and start in it. */
+	readonly bake?: MachineBake;
 	/**
 	 * The session and command that run agentrun-dial, by sandbox id, from its create or its second start, and the attach
 	 * URL its line sets: what dialLog and dialExit read, and redial starts again. Let go of at its delete.
@@ -293,7 +296,7 @@ class DaytonaHost implements MachineHost {
 	/** Told a session's removal that failed (HostedOptions.onNote): no failure of the command, never dropped. */
 	readonly #onNote: ProviderNote | undefined;
 
-	constructor(options: { descriptor: HostDescriptor; rest: Rest; headers: Record<string, string>; webSocket: WebSocketFactory; arch: "amd64" | "arm64"; sandboxClass: "container" | "linux-vm"; target?: string; gpu: DaytonaGpuSnapshot; autoStop: number; autoDelete: number; pollMs: number; pause: (ms: number) => Promise<void>; connect: "exec" | "dial"; onNote: ProviderNote | undefined }) {
+	constructor(options: { descriptor: HostDescriptor; rest: Rest; headers: Record<string, string>; webSocket: WebSocketFactory; arch: "amd64" | "arm64"; sandboxClass: "container" | "linux-vm"; target?: string; gpu: DaytonaGpuSnapshot; autoStop: number; autoDelete: number; pollMs: number; pause: (ms: number) => Promise<void>; connect: "exec" | "dial"; onNote: ProviderNote | undefined; scope: string; fetch: typeof globalThis.fetch }) {
 		this.descriptor = options.descriptor;
 		this.#rest = options.rest;
 		this.#headers = options.headers;
@@ -322,12 +325,17 @@ class DaytonaHost implements MachineHost {
 			// computerd starts it as root makes its network namespace: the tool user can make none here (Sysbox, with
 			// kernel.apparmor_restrict_unprivileged_userns=1, measured 11-19).
 			windowManager: true,
-			...(options.connect === "dial" ? { connect: options.connect } : {}),
+			// A sandbox name Daytona holds is refused 409 (create's named call: exists), so on exec no create lists first and
+			// the convergence reads run beside the start. A dial machine's token and socket go by the name: it lists first.
+			...(options.connect === "dial" ? { connect: options.connect } : { uniqueNames: true as const }),
 		};
 		if (options.connect === "exec") {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
 			this.upload = (id, path, bytes, ctx) => this.#upload(id, path, bytes, ctx);
 			this.download = (id, path, ctx, maxBytes) => this.#download(id, path, ctx, maxBytes);
+			// An image Daytona builds with the daemon and its start in it (./daytona-bake.ts): exec alone, as a dial machine's
+			// start is agentrun-dial's session command, which no entrypoint runs.
+			this.bake = daytonaBake({ rest: this.#rest, fetch: options.fetch, scope: options.scope, ...(options.target === undefined ? {} : { target: options.target }), pause: options.pause });
 		} else {
 			this.dialLog = (id, ctx) => this.#dialLog(id, ctx);
 			this.dialExit = (id, ctx) => this.#dialExit(id, ctx);
@@ -383,16 +391,17 @@ class DaytonaHost implements MachineHost {
 	 * machine's boot env but AGENTRUN_ATTACH_URL is the sandbox's env, which every session command inherits, and create
 	 * then starts agentrun-dial within ctx.timeoutMs (#startDial; README, Daytona on dial).
 	 */
-	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }> {
+	async create(req: MachineRequest, ctx: HostCall): Promise<{ id: string; machine: Machine }> {
 		const until = Date.now() + ctx.timeoutMs;
 		const gpu = req.gpu !== undefined;
-		const { AGENTRUN_ATTACH_URL: attach, ...env } = req.boot?.env ?? {};
+		const { AGENTRUN_ATTACH_URL: attach, ...boot } = req.boot?.env ?? {};
 		const body = {
 			name: req.name,
 			// "default" sends no snapshot, and Daytona makes the sandbox from its default snapshot.
 			...(gpu ? { snapshot: this.#gpu.snapshot } : req.image === DAYTONA_DEFAULT_SNAPSHOT ? {} : { snapshot: req.image }),
 			labels: { ...req.labels },
-			env,
+			// A built image's entrypoint reads req.env (./hosted/scripts.ts bakedStart); a dial machine's agentrun-dial its boot env.
+			env: { ...boot, ...req.env },
 			public: false,
 			// A GPU sandbox runs in region earth alone, whatever the provider's target.
 			...(gpu ? { target: DAYTONA_GPU_REGION } : this.#target === undefined ? {} : { target: this.#target }),
@@ -410,8 +419,12 @@ class DaytonaHost implements MachineHost {
 		const sb = orThrow(posted) as Sandbox | null;
 		const id = sb?.id;
 		if (typeof id !== "string" || id === "") throw new Error("POST /sandbox: no sandbox id in the answer");
+		// The answer is the sandbox whole: its toolbox's URL is kept, so the first command reads no sandbox first.
+		// One that is not https is left for #toolbox to refuse, on the first command.
+		const proxy = (sb as Sandbox).toolboxProxyUrl;
+		if (typeof proxy === "string" && proxy.startsWith("https://")) this.#toolboxes.set(id, `${httpsBase(proxy, `the toolbox URL Daytona gave for ${id}`)}/${encodeURIComponent(id)}`);
 		if (req.boot !== undefined) await this.#startDial(sb as Sandbox, attach ?? "", until, ctx.timeoutMs);
-		return { id };
+		return { id, machine: this.#machineOf(sb as Sandbox) };
 	}
 
 	/**
@@ -703,17 +716,23 @@ class DaytonaHost implements MachineHost {
 			lines(Buffer.alloc(0), true);
 			ended();
 		});
-		// The stream opens within the call's bound, or the command is let go of: its output would be lost.
+		// The command is the caller's once it runs, its stream asked for: what it writes before the stream opens is not
+		// lost, since the stream reads the command's log, a file, from its start (session/execute.go:51 creates it before
+		// the command runs, session/log.go:43 opens it on each upgrade, internal/util/log_reader.go:15-26 reads it from
+		// offset 0; daytonaio/daytona@b5a5d9e7). So a write goes out at once (a bridge's hello), and the stream opens
+		// within the call's bound beside it, or the command ends in that failure and is let go of.
 		const bound = boundOf(ctx.timeoutMs, ctx.signal, "opening the log stream");
-		try {
-			const failed = await Promise.race([open, bound.promise]);
-			if (failed !== undefined) throw new Error(failed);
-		} catch (error) {
-			await this.#letGo(command);
-			throw error;
-		} finally {
-			bound.clear();
-		}
+		void Promise.race([open, bound.promise])
+			.then(
+				(failed) => (failed === undefined ? undefined : new Error(failed)),
+				(error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+			)
+			.then(async (failure) => {
+				bound.clear();
+				if (failure === undefined) return;
+				ended(failure);
+				await this.#letGo(command);
+			});
 		return command;
 	}
 
@@ -880,6 +899,10 @@ export class DaytonaProvider extends HostedProvider {
 			pause: pause ?? ((ms) => sleep(ms)),
 			connect: via,
 			onNote: hosted.onNote,
+			// The account its baked images are of: the API, the target and the key, hashed (MachineBake.scope).
+			scope: createHash("sha256").update(`daytona\n${base}\n${target ?? ""}\n${apiKey}`).digest("hex"),
+			// The storage put of a build's context goes through it bare: none of Daytona's headers reach the storage.
+			fetch: fetcher ?? fetch,
 		});
 		super(host, { ...hosted, timeouts: hostedTimeouts });
 	}

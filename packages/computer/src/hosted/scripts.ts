@@ -439,6 +439,74 @@ export function dialLaunch({ rootOnly = [], attach }: { rootOnly?: readonly stri
 	].join(" && ");
 }
 
+/** Where a built bake's image holds its entrypoint (bakedStart): beside the daemon, in the directory that is root's alone. */
+export const BAKED_START = `${DAEMON_IN_COMPUTER.slice(0, DAEMON_IN_COMPUTER.lastIndexOf("/"))}/baked-start`;
+
+/** The last line bakedStart writes to init's log when it started nothing: create then refuses, in the log's words. */
+export const BAKED_REFUSED = "agentrun-computer: the baked daemon was not started";
+
+/**
+ * The environment a machine of a built bake starts with (MachineRequest.env), all bakedStart reads: the daemon's sha256
+ * and init's flags (initFlags' words), and for a synced folder its path. Nothing secret: each is a label's, an
+ * operator setting's or a public build's.
+ */
+export function bakedStartEnv({ sha256, flags, workspace = false }: { sha256: string; flags: readonly string[]; workspace?: boolean }): Record<string, string> {
+	return { AGENTRUN_DAEMON_SHA256: sha256, AGENTRUN_INIT_ARGS: flags.join(" "), ...(workspace ? { AGENTRUN_WORKSPACE: WORKSPACE } : {}) };
+}
+
+/**
+ * A built bake's entrypoint (MachineBake.build): a child host's whole start, run by the vendor as root as the machine
+ * boots, from the create's env (bakedStartEnv), with no command from the adapter. ready's steps in ready's order, each
+ * only once the one before it passed: the host's root-only paths made root's alone; the daemon's path held root's alone
+ * (`held`) and the binary's sha256 read and compared with AGENTRUN_DAEMON_SHA256 before anything runs it; init's home
+ * and socket directory made, and a synced folder made the computer user's (0700); the session buses closed (shut);
+ * then init started detached (setsid, umask 077, its stdin none), from its home in a clean environment, with
+ * AGENTRUN_INIT_ARGS as its flags. Every word goes to init's log (INIT_LOG), root's alone, and a step that fails ends
+ * it with BAKED_REFUSED there, nothing started. With no sha256 given (a machine of the image no create started),
+ * nothing starts. Then it holds (`hold`), so the vendor's first process keeps its child. POSIX sh, BusyBox and
+ * coreutils alike. The paths are parameters for the test alone: the image holds the defaults.
+ */
+export function bakedStart({
+	daemon = DAEMON_IN_COMPUTER,
+	work = WORK,
+	socketDir = SOCKET_DIR,
+	log = INIT_LOG,
+	sockets = SESSION_BUSES,
+	rootOnly = [],
+	hold = "exec sleep 2147483647",
+}: { daemon?: string; work?: string; socketDir?: string; log?: string; sockets?: readonly string[]; rootOnly?: readonly string[]; hold?: string } = {}): string {
+	return [
+		"#!/bin/sh",
+		"# agentrun-computer: baked-start",
+		// Not x: held() assigns x. u is the computer's user, read from init's flags.
+		`d=${quote(daemon)}; h=${quote(work)}; r=${quote(socketDir)}; l=${quote(log)}`,
+		"e=${AGENTRUN_DAEMON_SHA256-}; a=${AGENTRUN_INIT_ARGS-}; k=${AGENTRUN_WORKSPACE-}",
+		`[ -n "$e" ] || ${hold}`,
+		"umask 077",
+		ROOT,
+		HELD,
+		"failed=0",
+		...SHUT,
+		"begin() {",
+		...(rootOnly.length > 0 ? [`\tsh -c ${quote(ROOT_ONLY_SCRIPT)} sh ${rootOnly.map(quote).join(" ")} || return $?`] : []),
+		'\theld "$d" || return 6',
+		'\tw=$($p sha256sum "$d" | cut -c1-64)',
+		'\techo "sha256 $w"',
+		'\t[ "$w" = "$e" ] || { echo "the daemon at $d reads sha256 $w, not $e, so it is not started"; return 7; }',
+		'\t$p mkdir -p "$h" "$r" || { echo "making $h and $r failed"; return 5; }',
+		"\tu=; set -f; set -- $a; set +f",
+		'\twhile [ $# -gt 0 ]; do [ "$1" = --user ] && u=${2-}; shift; done',
+		'\t[ -z "$k" ] || { [ -n "$u" ] && [ ! -L "$k" ] && $p mkdir -p "$k" && $p chown "$u" "$k" && $p chmod 0700 "$k"; } || { echo "the synced folder $k was not made the computer user\'s"; return 8; }',
+		...sockets.map((pattern) => `\tshut ${quote(pattern)}`),
+		`\t[ "$failed" = 0 ] || { echo "${START_REFUSED}"; return 1; }`,
+		"\tset -f",
+		`\tsetsid $p env -i PATH=${PATH} HOME="$h" AGENTRUN_COMPUTERD_SOCKET="$r/computerd.sock" sh -c 'cd "$HOME" && exec "$@"' sh "$d" init $a &`,
+		"}",
+		`begin >"$l" 2>&1 </dev/null || echo "${BAKED_REFUSED}" >>"$l"`,
+		hold,
+	].join("\n");
+}
+
 export interface ChildCommandOptions {
 	/** Where the vendor's upload left the daemon. */
 	staging?: string;
@@ -520,25 +588,34 @@ export interface DaemonExpected {
 const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringify(value));
 
 /**
+ * daemonDrift's four reads from inside, sent together: its /proc/self/status, its network (with a gate, the gate's
+ * probe), its working directory and its binary, each bounded by timeoutMs and the signal from now. None tries an outside
+ * address. Started on their own, they may go with the bridge's hello (openBridge early), and daemonDrift reads them.
+ */
+export function daemonReads(client: ComputerConnection["client"], timeoutMs: number, signal?: AbortSignal, gate?: NetworkSpec) {
+	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
+	return Promise.all([
+		client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() }),
+		gate !== undefined ? readNetworkGate(client, gate, timeoutMs, bounded()) : readOwnNetwork(client, timeoutMs, bounded()).then((read) => (read.ok ? ok({ drift: read.value, report: undefined as ProbeReport | undefined }) : read)),
+		client.call("files.stat", { path: "/proc/self/cwd" }, { signal: bounded() }),
+		client.call("files.stat", { path: "/proc/self/exe" }, { signal: bounded() }),
+	]);
+}
+
+/** daemonReads' answers, before daemonDrift holds them to what was declared. */
+export type DaemonReads = ReturnType<typeof daemonReads>;
+
+/**
  * What the daemon reports of itself, read back through it: hello, its credentials (no capability in any set,
  * no_new_privs, no groups, a seccomp filter), its network (its own loopback alone, from its /proc/self/net/dev), its
  * working directory and binary, the four sent together. Each read is bounded by timeoutMs and the caller's signal. `gate`: the network of a
  * computer just started, whatever it is, whose probe is the network gate too (isolation.ts readNetworkGate: no route
  * out, no resolver it can reach), its report the value's `probe`, so the first call never goes out before it passed.
  */
-export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal, gate?: NetworkSpec): Promise<Result<string[]> & { probe?: ProbeReport }> {
+export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal, gate?: NetworkSpec, reads?: DaemonReads): Promise<Result<string[]> & { probe?: ProbeReport }> {
 	// childCommands starts init with --own-network: hello must say which fence holds its programs.
 	const found = helloDrift(connection.hello, { version: expected.version, kind: expected.kind, groups: expected.groups, arch: expected.arch, fence: true });
-	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
-	// Every read is from inside, none tries an outside address: all four are sent together, and their answers are held to
-	// what was declared in this order, the first that failed answering for them all, as when they ran one by one.
-	const { client } = connection;
-	const [status, net, cwd, exe] = await Promise.all([
-		client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() }),
-		gate !== undefined ? readNetworkGate(client, gate, timeoutMs, bounded()) : readOwnNetwork(client, timeoutMs, bounded()).then((read) => (read.ok ? ok({ drift: read.value, report: undefined }) : read)),
-		client.call("files.stat", { path: "/proc/self/cwd" }, { signal: bounded() }),
-		client.call("files.stat", { path: "/proc/self/exe" }, { signal: bounded() }),
-	]);
+	const [status, net, cwd, exe] = await (reads ?? daemonReads(connection.client, timeoutMs, signal, gate));
 	if (!status.ok) return fail(status.error.code === "aborted" && !signal?.aborted ? "timeout" : status.error.code, `reading the daemon's /proc/self/status: ${status.error.message}`);
 	const fields = new Map<string, string>();
 	for (const line of Buffer.from(status.value.data, "base64").toString("utf8").split("\n")) {

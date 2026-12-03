@@ -33,9 +33,10 @@ export interface MachineHost {
 	 * carries req.name where the vendor can find it again by listing: the vendor's native name, or a label. A native name
 	 * the vendor already has throws exists (a REST host's named call: hosted/rest.ts), and the adapter adopts the machine
 	 * the name lists, as a retry does. An answer that never comes is not a machine the adapter forgets: it lists by
-	 * req.labels and deletes what it finds.
+	 * req.labels and deletes what it finds. machine: the machine as the vendor's answer reads it, where the answer holds
+	 * it whole (Daytona's POST /sandbox): the adapter starts from it, with no get.
 	 */
-	create(req: MachineRequest, ctx: HostCall): Promise<{ id: string }>;
+	create(req: MachineRequest, ctx: HostCall): Promise<{ id: string; machine?: Machine }>;
 	/**
 	 * One machine as the vendor reads it now; undefined once the vendor no longer has it (not found is that, or a
 	 * HostError not_found), and for a record the vendor keeps of a machine that is deleted and will not come back
@@ -150,6 +151,19 @@ export interface MachineHost {
 	readonly bake?: MachineBake;
 }
 
+/**
+ * An image the vendor builds (MachineBake.build), named name: FROM image, the spec's, pinned to what it is now; the
+ * daemon's bytes at its path in the computer (root's, 0755), held to sha256 as the build copies it; and the entrypoint,
+ * whose script runs as root as each machine of it boots (./hosted/scripts.ts bakedStart), at entrypoint.path.
+ */
+export interface BakeBuild {
+	name: string;
+	image: string;
+	daemon: Uint8Array;
+	sha256: string;
+	entrypoint: { path: string; script: string };
+}
+
 /** An image a bake made or found: its ref, as create takes it, and when the vendor drops it, if it does. */
 export interface BakedImage {
 	image: string;
@@ -163,11 +177,13 @@ export interface BakedImage {
  * whole (it may delete what a bake left half made, so the next bake of the name is made). forget deletes one. scope is
  * the account the images are of (a hash, never a key): one account's image is never named by another's create.
  * images lists this account's images whose names start with a prefix, where the vendor keeps images until they are
- * deleted: the adapter forgets the old daemon builds' (./hosted/bake.ts staleBakes).
+ * deleted: the adapter forgets the old daemon builds' (./hosted/bake.ts staleBakes). build, in snapshot's place, has
+ * the vendor build the image itself (BakeBuild): no seed machine; a create of it starts with MachineRequest.env.
  */
 export interface MachineBake {
 	readonly scope: string;
-	snapshot(id: string, name: string, ctx: HostCall): Promise<BakedImage>;
+	snapshot?(id: string, name: string, ctx: HostCall): Promise<BakedImage>;
+	build?(req: BakeBuild, ctx: HostCall): Promise<BakedImage>;
 	find?(name: string, ctx: HostCall): Promise<BakedImage | undefined>;
 	forget(image: string, ctx: HostCall): Promise<void>;
 	images?(prefix: string, ctx: HostCall): Promise<ListedBake[]>;
@@ -246,6 +262,12 @@ export interface MachineRequest {
 	 * AGENTRUN_INIT_ARGS.
 	 */
 	boot?: { env: Record<string, string> };
+	/**
+	 * A machine of an image MachineBake.build made alone: its environment, as given, which the image's entrypoint
+	 * (./hosted/scripts.ts bakedStart) reads as the machine boots: AGENTRUN_DAEMON_SHA256, AGENTRUN_INIT_ARGS and, for a
+	 * synced folder, AGENTRUN_WORKSPACE. Never a secret.
+	 */
+	env?: Record<string, string>;
 }
 
 /**
@@ -349,4 +371,10 @@ export interface HostFacts {
 	 * exec.
 	 */
 	connect?: "dial";
+	/**
+	 * The vendor refuses a create whose name a machine already carries (Daytona's 409), so no two machines of one request
+	 * are ever made: create asks no listing before the vendor, and the convergence reads run beside the start, settled
+	 * before create answers.
+	 */
+	uniqueNames?: true;
 }
