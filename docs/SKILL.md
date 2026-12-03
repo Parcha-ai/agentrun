@@ -161,17 +161,17 @@ schedule as part of deployment; a first run needs its own explicit request.
 
 Draft a new agent as soon as you know its task. Complete these steps in order before uploading or creating an agent:
 
-1. **Sign in to the Console.** Open [Billing](https://console.agentrun.ai/settings?section=billing) and have the person
-   sign in. Reuse the Console's selected workspace unless the person named another. For a named
-   preview or another Cloud server, use that server's Console and Billing page throughout, not these production links.
+1. **Sign in to the Console.** Open [Credits](https://console.agentrun.ai/settings?section=credits) and have the person
+   sign in. Reuse the Console's selected workspace unless the person named another. For a named preview or another
+   Cloud server, use that server's Console and its Credits and Billing pages throughout, not these production links.
 2. **Fund the account or claim credits.** If that workspace is not funded or has no available credit, guide the person
-   to [Partner credits](https://console.agentrun.ai/settings?section=billing#partner-credits), where they can claim
-   $1,000 in free credits subject to the displayed offers and eligibility, or to Billing to add funds. They complete
-   any required verification or payment in the Console; never collect payment details or verification codes in chat.
-   Do not require every offer or a new payment when the workspace already has funding and available credit. Wait
-   until the Console confirms the funding or credit claim and shows available credit. If you cannot observe that
-   confirmation, use the question tool to confirm completion and wait for the answer. Opening the page, saving a
-   payment method or starting a claim is not completion.
+   to [Credits](https://console.agentrun.ai/settings?section=credits), where they can claim $1,000 in free credits
+   subject to the displayed offers and eligibility, or to [Billing](https://console.agentrun.ai/settings?section=billing)
+   to add funds. They complete any required verification or payment in the Console; never collect payment details or
+   verification codes in chat. Do not require every offer or a new payment when the workspace already has funding and
+   available credit. Wait until the Console confirms the funding or credit claim and shows available credit. If you
+   cannot observe that confirmation, use the question tool to confirm completion and wait for the answer. Opening the
+   page, saving a payment method or starting a claim is not completion.
 3. **Authorize the CLI only after funding is confirmed.** Device authorization cannot finish for an unfunded Cloud
    workspace. Do not generate a device code while the person is signing in, claiming credits or adding funds. If
    authorization reports a funding requirement, return to step 2; do not keep generating replacement codes.

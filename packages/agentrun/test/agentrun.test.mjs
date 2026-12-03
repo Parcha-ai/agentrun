@@ -958,7 +958,10 @@ test("the setup skill confirms Cloud funding for the selected workspace before d
   assert.ok(loginAt > 0, "Cloud setup includes device authorization");
   const beforeLogin = setup.slice(0, loginAt);
   assert.match(beforeLogin, /Draft a new agent as soon as you know its task.*before uploading or creating an agent/);
-  assert.match(beforeLogin, /sign in.*Reuse the Console's selected workspace.*funded or has no available credit.*Partner credits/);
+  assert.match(beforeLogin, /sign in.*Reuse the Console's selected workspace.*funded or has no available credit/);
+  assert.match(beforeLogin, /funded or has no available credit.*\[Credits\]\(https:\/\/console\.agentrun\.ai\/settings\?section=credits\), where they can claim/, "credits are claimed on the Console's Credits page");
+  assert.match(beforeLogin, /\[Billing\]\(https:\/\/console\.agentrun\.ai\/settings\?section=billing\) to add funds/, "funds are added on Billing");
+  assert.doesNotMatch(setupSkill(), /section=billing#partner-credits/, "Billing no longer lists partner credits");
   assert.match(beforeLogin, /until the Console confirms the funding or credit claim and shows available credit/);
   assert.match(beforeLogin, /use the question tool to confirm completion and wait for the answer/);
   assert.match(beforeLogin, /Do not generate a device code while the person is signing in, claiming credits or adding funds/);
