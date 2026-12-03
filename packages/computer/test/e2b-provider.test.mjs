@@ -1168,16 +1168,11 @@ test("another key's host never finds, lists or starts from this key's snapshot, 
 	assert.doesNotMatch(fromA.error.message, /404/, "the same create with a's key gets past E2B's refusal: the fake tells the teams apart");
 });
 
-test("E2B's bake images (the old builds' sweep): listSnapshots with the key's connection, every page, the snapshots whose name (team and tag aside) starts with the prefix, each by its listed id with its last use from GET /templates/{id} (lastSpawnedAt, else updatedAt, else createdAt) under the key's X-API-KEY; a refused read or a listing past 50 pages throws", async () => {
+test("E2B's bake images (the old builds' sweep), in the shapes E2B answered live on 12-03: listSnapshots with the key's connection, every page, the snapshots whose name (team aside) starts with the prefix, each by its listed id (team/name:tag); its age from its template, found by its listed name (GET /templates/aliases/{team/name}, then GET /templates/{templateID}: lastSpawnedAt, else createdAt; GET /templates/{snapshotID} is a 404) under the key's X-API-KEY; a refused read or a listing past 50 pages throws", async () => {
 	const PREFIX = "agentrun-seed-89abcdef-";
-	const pages = [
-		[
-			{ snapshotId: `team-fake/${PREFIX}aaaaaaaaaaaa:default`, names: [`team-fake/${PREFIX}aaaaaaaaaaaa:default`] },
-			{ snapshotId: "team-fake/someone-elses:default", names: ["team-fake/someone-elses:default"] },
-		],
-		[{ snapshotId: `team-fake/${PREFIX}bbbbbbbbbbbb:default`, names: [`team-fake/${PREFIX}bbbbbbbbbbbb:default`] }],
-		[{ snapshotId: "tpl-raw0123:default", names: [`team-fake/${PREFIX}cccccccccccc:default`] }],
-	];
+	// E2B's listing as it answered live: names without the tag, snapshotId with it.
+	const snap = (name, team = "team-fake") => ({ snapshotId: `${team}/${name}:default`, names: [`${team}/${name}`] });
+	const pages = [[snap(`${PREFIX}aaaaaaaaaaaa`), snap("someone-elses")], [snap(`${PREFIX}bbbbbbbbbbbb`)], [snap(`${PREFIX}cccccccccccc`)]];
 	const asked = [];
 	const listing = (all) => ({
 		...recorder().Sandbox,
@@ -1194,17 +1189,44 @@ test("E2B's bake images (the old builds' sweep): listSnapshots with the key's co
 			};
 		},
 	});
+	// A template as GET /templates/{templateID} answered live for a snapshot (its fields, and a spawn left lastSpawnedAt null).
+	const template = (templateID, name, at) => ({
+		aliases: [name],
+		buildCount: 1,
+		buildID: "926e9d11-3c9b-42b7-aea7-e4abc57ae01d",
+		buildStatus: "ready",
+		builds: [{ buildID: "926e9d11-3c9b-42b7-aea7-e4abc57ae01d", cpuCount: 2, createdAt: at.createdAt, diskSizeMB: 23688, envdVersion: "0.12.1", finishedAt: at.createdAt, memoryMB: 512, status: "ready", updatedAt: at.createdAt }],
+		cpuCount: 2,
+		createdBy: null,
+		diskSizeMB: 23688,
+		envdVersion: "0.12.1",
+		isDefault: false,
+		memoryMB: 512,
+		names: [`team-fake/${name}`],
+		public: false,
+		spawnCount: 0,
+		templateID,
+		...at,
+	});
 	const templates = {
-		[`team-fake/${PREFIX}aaaaaaaaaaaa:default`]: { lastSpawnedAt: "2026-11-20T10:00:00Z", updatedAt: "2026-11-01T10:00:00Z", createdAt: "2026-11-01T09:00:00Z" },
-		[`team-fake/${PREFIX}bbbbbbbbbbbb:default`]: { lastSpawnedAt: null, updatedAt: "2026-11-02T10:00:00Z", createdAt: "2026-11-02T09:00:00Z" },
-		"tpl-raw0123:default": { lastSpawnedAt: null, createdAt: "2026-11-03T09:00:00Z" },
+		tplaaaa: template("tplaaaa", `${PREFIX}aaaaaaaaaaaa`, { lastSpawnedAt: "2026-11-20T10:00:00Z", updatedAt: "2026-11-01T09:00:00Z", createdAt: "2026-11-01T09:00:00Z" }),
+		// The live shape: never spawned by E2B's count, updatedAt the creation.
+		tplbbbb: template("tplbbbb", `${PREFIX}bbbbbbbbbbbb`, { lastSpawnedAt: null, updatedAt: "2026-11-02T09:00:01.067192Z", createdAt: "2026-11-02T09:00:01.067192Z" }),
+		// updatedAt moved past createdAt is no use of it: the age counts from createdAt.
+		tplcccc: template("tplcccc", `${PREFIX}cccccccccccc`, { lastSpawnedAt: null, updatedAt: "2026-11-30T09:00:00Z", createdAt: "2026-11-03T09:00:00Z" }),
 	};
+	const aliases = { [`team-fake/${PREFIX}aaaaaaaaaaaa`]: "tplaaaa", [`team-fake/${PREFIX}bbbbbbbbbbbb`]: "tplbbbb", [`team-fake/${PREFIX}cccccccccccc`]: "tplcccc" };
 	const fetched = [];
 	const fetch = async (url, init) => {
 		fetched.push({ url: String(url), method: init.method, key: new Headers(init.headers).get("x-api-key") });
-		const id = decodeURIComponent(new URL(url).pathname.replace(/^.*\/templates\//, ""));
+		const path = new URL(url).pathname.replace(/^.*?\/templates\//, "");
+		if (path.startsWith("aliases/")) {
+			const templateID = aliases[decodeURIComponent(path.slice("aliases/".length))];
+			return templateID === undefined ? Response.json({ code: 404, message: "template alias not found" }, { status: 404 }) : Response.json({ public: false, templateID });
+		}
+		const id = decodeURIComponent(path);
 		const body = templates[id];
-		return body === undefined ? new Response('{"message":"not found"}', { status: 404 }) : Response.json({ templateID: "tpl", names: [], ...body });
+		return body === undefined ? Response.json({ code: 404, message: `Template ${id} not found` }, { status: 404 }) : Response.json(body);
 	};
 	const made = (Sandbox, options = {}) => new E2BProvider({ apiKey: KEY, Sandbox, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, fetch, ...options });
 	const listed = await made(listing(pages)).host.bake.images(PREFIX, { timeoutMs: 5_000 });
@@ -1212,23 +1234,28 @@ test("E2B's bake images (the old builds' sweep): listSnapshots with the key's co
 		listed.map(({ image, name, lastUsedAt }) => [image, name, lastUsedAt?.toISOString()]),
 		[
 			[`team-fake/${PREFIX}aaaaaaaaaaaa:default`, `${PREFIX}aaaaaaaaaaaa`, "2026-11-20T10:00:00.000Z"],
-			[`team-fake/${PREFIX}bbbbbbbbbbbb:default`, `${PREFIX}bbbbbbbbbbbb`, "2026-11-02T10:00:00.000Z"],
-			["tpl-raw0123:default", `${PREFIX}cccccccccccc`, "2026-11-03T09:00:00.000Z"],
+			[`team-fake/${PREFIX}bbbbbbbbbbbb:default`, `${PREFIX}bbbbbbbbbbbb`, "2026-11-02T09:00:01.067Z"],
+			[`team-fake/${PREFIX}cccccccccccc:default`, `${PREFIX}cccccccccccc`, "2026-11-03T09:00:00.000Z"],
 		],
 	);
 	assert.equal(asked[0].apiKey, KEY);
 	assert.equal(asked[0].name, undefined, "the whole listing: E2B's name filter is no prefix");
 	assert.deepEqual(
 		fetched.map(({ url }) => url),
-		[`team-fake/${PREFIX}aaaaaaaaaaaa:default`, `team-fake/${PREFIX}bbbbbbbbbbbb:default`, "tpl-raw0123:default"].map((id) => `https://api.e2b.app/templates/${encodeURIComponent(id)}`),
-		"one read per listed snapshot of the prefix, by its listed id; none for another's",
+		["aaaa", "bbbb", "cccc"].flatMap((x) => [`https://api.e2b.app/templates/aliases/${encodeURIComponent(`team-fake/${PREFIX}${x.repeat(3)}`)}`, `https://api.e2b.app/templates/tpl${x}`]),
+		"per listed snapshot of the prefix: its template's id by its listed name, then the template; none for another's",
 	);
 	assert.ok(fetched.every(({ method, key }) => method === "GET" && key === KEY));
 	const onOtherApi = made(listing([pages[1]]), { apiUrl: "https://e2b-api.example/v1" });
 	await onOtherApi.host.bake.images(PREFIX, { timeoutMs: 5_000 });
-	assert.match(fetched.at(-1).url, /^https:\/\/e2b-api\.example\/v1\/templates\//, "the API URL given");
-	const refused = [[{ snapshotId: `team-fake/${PREFIX}dddddddddddd:default`, names: [`team-fake/${PREFIX}dddddddddddd:default`] }]];
-	await assert.rejects(made(listing(refused)).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /404/);
+	assert.deepEqual(
+		fetched.slice(-2).map(({ url }) => url),
+		[`https://e2b-api.example/v1/templates/aliases/${encodeURIComponent(`team-fake/${PREFIX}bbbbbbbbbbbb`)}`, "https://e2b-api.example/v1/templates/tplbbbb"],
+		"the API URL given",
+	);
+	await assert.rejects(made(listing([[snap(`${PREFIX}dddddddddddd`)]])).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /404/, "no template has its name: the sweep stops, none deleted");
+	aliases[`team-fake/${PREFIX}eeeeeeeeeeee`] = "tpl-gone";
+	await assert.rejects(made(listing([[snap(`${PREFIX}eeeeeeeeeeee`)]])).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /404/, "its template gone: the same");
 	const endless = listing(Array.from({ length: 51 }, () => []));
 	await assert.rejects(made(endless).host.bake.images(PREFIX, { timeoutMs: 5_000 }), /past 50 pages/);
 	const { listSnapshots, ...noList } = listing([]);
