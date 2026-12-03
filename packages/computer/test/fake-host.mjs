@@ -178,7 +178,10 @@ const START = Date.now();
  *    fake.tamper(image) makes an image's daemon read another sha256 from then on; fake.bakes lists each snapshot,
  *    fake.forgotten each image the hook was asked to delete. find: the hook has find (MachineBake.find), which answers
  *    the held image of that name and lists each name asked in fake.finds; images: the images the vendor holds as the
- *    fake starts, [ref, { name, daemon }] pairs, as another process's bake left them.
+ *    fake starts, [ref, { name, daemon, lastUsedAt? }] pairs, as another process's bake left them. listImages: the
+ *    hook has images (MachineBake.images), which answers the held images whose names start with the prefix, with their
+ *    lastUsedAt (a Date) where they have one, or throws when listImages is "fail"; each prefix asked is in fake.listings.
+ *    fake.bakes[i].ran lists the commands run on the seed before its snapshot, and .open its processes still open then.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -220,11 +223,12 @@ export function fakeHost({
 	expiresIn,
 	find = false,
 	images = [],
+	listImages = false,
 } = {}) {
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [] };
+	const fake = { machines, calls: [], events: [], requests: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], forgotten: [], finds: [], listings: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -423,13 +427,14 @@ export function fakeHost({
 		return error("unsupported", `${method} is not a method`);
 	}
 
-	/** One process: what it writes, its stdin, its end. */
+	/** One process: what it writes, its stdin, its end. m.open counts the machine's processes that have not exited. */
 	function processOf(m, what) {
 		const out = feed();
 		const err = feed();
 		const done = deferred();
 		let exitCode;
 		const chunks = [];
+		m.open = (m.open ?? 0) + 1;
 		const proc = {
 			m,
 			out,
@@ -442,6 +447,7 @@ export function fakeHost({
 				if (exitCode !== undefined) return;
 				if (stderr) err.push(stderr);
 				exitCode = code;
+				m.open--;
 				out.end();
 				err.end();
 				done.resolve(code);
@@ -972,11 +978,25 @@ export function fakeHost({
 									},
 								}
 							: {}),
+						...(listImages
+							? {
+									async images(prefix, ctx) {
+										await step("images", ctx);
+										fake.listings.push(prefix);
+										if (listImages === "fail") throw new Error("503: the listing is down");
+										return [...fake.images.entries()]
+											.filter(([, one]) => one.name?.startsWith(prefix))
+											.map(([image, { name, lastUsedAt }]) => ({ image, name, ...(lastUsedAt === undefined ? {} : { lastUsedAt }) }));
+									},
+								}
+							: {}),
 						async snapshot(id, name, ctx) {
 							const m = machines.get(id);
 							await step("snapshot", ctx, m);
 							if (gone(m)) throw new NotFound(`machine ${id} not found`);
-							fake.bakes.push({ machine: id, name, timeoutMs: ctx.timeoutMs, init: m.init !== undefined, daemon: m.daemon === undefined ? undefined : { ...m.daemon } });
+							// What the seed had at the snapshot: init or not, its processes still open, every command run on it.
+							const ran = fake.events.filter(({ machine, what }) => machine === id && what.startsWith("run ")).map(({ what }) => what);
+							fake.bakes.push({ machine: id, name, timeoutMs: ctx.timeoutMs, init: m.init !== undefined, open: m.open ?? 0, ran, daemon: m.daemon === undefined ? undefined : { ...m.daemon } });
 							if (bake === "hold") {
 								const wait = deferred();
 								heldBakes.push(wait);
