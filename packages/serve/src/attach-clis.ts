@@ -10,6 +10,10 @@ export type { AttachCli };
 /** The server's switch for the experiment, read by the server (a run create's `pane` and the attach route) and the runner. */
 export const CODEX_TUI_FLAG = "AGENTRUN_EXPERIMENTAL_CODEX_TUI";
 
+/** EXPERIMENTAL: `archil` runs a Mode 2 pane's commands in the agent's own Archil sandbox (workspace/archil-sandbox.ts),
+ *  never on the computer its definition names: read by the runner (runner/pane-loop.ts) and a pane start's check. */
+export const PANE_SANDBOX_ENV = "AGENTRUN_PANE_SANDBOX";
+
 /** Codex's attach CLI: its harness's id, read from its facts as the harness table's are (never its name as a literal). */
 export const CODEX_CLI = codexFacts.id as AttachCli;
 
