@@ -29,7 +29,7 @@ import { raisedAllowancesOf } from "../run-limits.js";
 import { absorbedProviders } from "../prices.js";
 import { connectedLaterWords } from "../mcp-probe.js";
 import { durableWait } from "../workflow/pi-versions.js";
-import { genAiTracing, type GenAiTracing, type RunTrace } from "../otel/tracer.js";
+import { genAiTracing, type GenAiTracing, type RunTrace, serveVersion } from "../otel/tracer.js";
 import { inputSaid } from "../otel/content.js";
 import { requestModel, type SpecTrace, tracedAgent, tracedEvent } from "../otel/genai.js";
 
@@ -2212,6 +2212,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
         let spec: AdapterRunSpec;
+        // Which runner works this claim, and on which build, told before the spec is built: a run a stray runner took (an
+        // earlier build still claiming from the store) says so on its timeline. With no root yet it waits for the root's
+        // creating commit, as computerMade does (a spec that fails first makes the root for it, below); on a root a claim
+        // before this one made, it is written at once, unless the last such row names this runner and build.
+        let claimedByWaits = false;
+        if (restarts === 0) {
+          const entry = claimedByEntry(claim.runner);
+          if (!rootMade && !(await harness.conversation(ROOT_CONVERSATION_ID, context)) && !rootMade) {
+            beforeRoot.push(entry);
+            claimedByWaits = true;
+          } else if (!(await saidClaimedBy(claim.runner))) await harness.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), context);
+        }
         loopMarks = stepMarks(claim.runId, options.log);
         const specAt = stepNow();
         try {
@@ -2233,6 +2245,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // failure is written first, the root it makes with it (each one's own catch keeps a failed write from throwing).
           await Promise.all([...phaseWrites]);
           await rootMaking?.catch(() => undefined);
+          // A setup that failed before any root (a model its build refuses, a computer that won't start): the root is made
+          // now, its creating commit taking the row naming the claim's runner, and the end goes on it with why.
+          if (claimedByWaits && !rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) await harness.root(context).catch(() => undefined);
           if (rootMade && claim.from !== "parked" && !gate.sealed && !deps.signal.aborted) {
             const ended = await writeEnd(harness, await harness.root(context), gate, { state: "failed", summary: said(error) }, []).catch(() => undefined);
             if (ended) return ended;
@@ -4756,6 +4771,22 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const written = await Promise.race([new Promise<boolean>((resolve) => writtenAll.push(() => resolve(true))), new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), boundMs)))]);
     clearTimeout(timer);
     if (!written) console.warn(`[runner] ${bookingsWriting} paid request booking(s) still being written after ${boundMs / 1000} s; going on without them: each reads at its hold, and the run's cost unknown`);
+  }
+
+  /** The phase row naming a claim's runner and its build (HOST_PHASE, its data's `runner` and `version` kept beside the
+   *  words), its name cut as the takeover row cuts the lost runner's. */
+  function claimedByEntry(runner: string): { kind: string; data: JsonValue } {
+    const version = serveVersion();
+    const said = runner.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 100) || "unnamed";
+    return { kind: HOST_PHASE, data: { summary: `Run by runner ${said} (agentrun ${version})`, runner, version, at: Date.now() } };
+  }
+
+  /** Whether the last row naming a runner on the run's root names this runner on this build: a run worked by one runner
+   *  says it once, and a claim by another (or by the same one on another build) says it again. */
+  async function saidClaimedBy(runner: string): Promise<boolean> {
+    const named = (await entriesOf(gate!.journal, ROOT_CONVERSATION_ID, context)).findLast((entry) => entry.kind === HOST_PHASE && typeof (entry.data as { runner?: unknown } | undefined)?.runner === "string");
+    const last = named?.data as { runner?: unknown; version?: unknown } | undefined;
+    return last?.runner === runner && last?.version === serveVersion();
   }
 
   /** The run's timeline says it went on after its runner was lost (RUN_RESUMED, `after: runner_lost`): one root entry,
