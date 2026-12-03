@@ -42,7 +42,7 @@ import { journalEntries } from "./journal-reader.js";
 import { KINDS } from "./journal-kinds.js";
 import { endedBy, stopEnd, type Claim, type LoopFactory, type StopReason } from "./loop-contract.js";
 import { bookedSpend } from "./metrics.js";
-import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp } from "./pane-mcp.js";
+import { PANE_MCP_NAME, PANE_MCP_TOKEN_ENV, startPaneMcp, type PaneMcp, type PaneMcpOptions } from "./pane-mcp.js";
 import { CHECKOUT_MS } from "./pr-checkout.js";
 import { holdClaimed, mustHold } from "./redact.js";
 import { SpecHolds } from "./spec-holds.js";
@@ -80,7 +80,7 @@ const SESSIONS = "sessions";
 /** For tests: the pane's bounds. */
 export type PaneTimes = { readonly idleMs?: number; readonly mirrorMs?: number; readonly boxIdleMs?: number };
 
-export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string> } }): LoopFactory {
+export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { readonly paneTimes?: PaneTimes; readonly paneCodex?: { readonly binary?: string; readonly boxBinary?: string; readonly fetch?: (cache: string) => Promise<string> }; readonly paneFetch?: NonNullable<PaneMcpOptions["fetch"]> }): LoopFactory {
   return (deps) => {
     const redact = mustHold(deps.redact, "A pane");
     let stopped: StopReason | undefined;
@@ -257,17 +257,18 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                 : {}),
             });
             host.log?.(`pane ${claim.runId}: ${repoNote.cloned ? `cloned ${launch.repo} into the agent's workspace` : "no clone made"}`);
-            // The agentrun MCP server: push_branch and open_pull_request, the server's git and GitHub on the agent's behalf.
-            if (launch.repo !== undefined) {
-              paneMcp = await startPaneMcp({
-                repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" },
-                ...(host.githubApi ? { api: host.githubApi } : {}),
-                journal: (kind, data) => append(kind, data),
-                redact,
-                hold: (secrets) => deps.redact.hold(secrets),
-                log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
-              });
-            }
+            // The agentrun MCP server: web_fetch, the server's own read of the web past the sandbox's egress, on the claim's
+            // keys (modelEnv, as a headless run's web_fetch reads its claimed env); and, with a repository, push_branch and
+            // open_pull_request, the server's git and GitHub on the agent's behalf.
+            paneMcp = await startPaneMcp({
+              ...(launch.repo !== undefined ? { repo: { ...repoAccess, where: mode === 2 && !noExec ? "disk" : "copy" } } : {}),
+              ...(host.githubApi ? { api: host.githubApi } : {}),
+              fetch: host.paneFetch ?? (async (args, signal) => (await import("./pane-web.js")).paneFetch(modelEnv, args, signal)),
+              journal: (kind, data) => append(kind, data),
+              redact,
+              hold: (secrets) => deps.redact.hold(secrets),
+              log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
+            });
 
             // What uses the pane: a TUI attached, a model request, a request in the sandbox. Idle once none has for idleMs.
             let using = 0;

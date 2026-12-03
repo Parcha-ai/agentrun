@@ -1,6 +1,9 @@
 // EXPERIMENTAL (AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): the agentrun MCP server a pane's Codex session is given
 // (codex-attach.ts sessionConfig `[mcp_servers.agentrun]`), so the agent publishes its work without ever holding a GitHub
-// token. Two tools:
+// token, and reads the web from the server. Its tools:
+//   - web_fetch {url, offset?, max_chars?, objective?}: one public page read by the server, the run's own web_fetch
+//     (web-fetch.ts fetchFor, its public-host guard and providers, on the claim's keys), past the sandbox's egress allow
+//     list; it is offered wherever the pane is given one (PaneMcpOptions.fetch), with or without a repository;
 //   - push_branch {branch?}: the workspace's HEAD pushed to refs/heads/<branch> of the run's repository (agent-repo.ts
 //     pushBranch: copied out of the workspace, pushed from the copy with a token for that one repository, never to the
 //     default branch);
@@ -10,11 +13,14 @@
 // system chose, and answers only a request that carries its bearer token: random, this claim's, handed to Codex in an
 // environment variable (PANE_MCP_TOKEN_ENV, never in its config file) and held by the run's redactor. Each call is
 // journaled on the run as a tool call (KINDS.callStart, then KINDS.callEnd), its input and output redacted.
+// The repository's two tools are offered only where the run names a repository. A push and a pull request run one at a
+// time, in the order Codex sent them; a page is read beside them, never queued behind a push.
 // Stateless Streamable HTTP through the official SDK (one McpServer per request), as computer-mcp.ts serves.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createMcpHandler, fromJsonSchema, McpServer } from "@modelcontextprotocol/server";
+import { WEB_FETCH_DESCRIPTION, WEB_FETCH_PARAMETERS } from "@parcha/agentrun-web";
 import { openPullRequest, pushBranch, type PushOptions } from "./agent-repo.js";
 import { KINDS } from "./journal-kinds.js";
 
@@ -29,6 +35,7 @@ const BODY_MAX = 1024 * 1024;
 
 /** The tools' input schemas, as a client's tools/list reads them. */
 export const PANE_MCP_TOOLS = {
+  web_fetch: { description: WEB_FETCH_DESCRIPTION, input: WEB_FETCH_PARAMETERS as unknown as Record<string, unknown> },
   push_branch: {
     description: "Push this workspace's current commit (HEAD) to a branch of the agent's GitHub repository, as the server: you hold no GitHub token, so this is how work leaves the workspace. Commit first. The branch is the current branch's own name unless `branch` is given; the repository's default branch is never pushed to, and a branch that moved on GitHub is never pushed over (fetch and rebase or merge first).",
     input: {
@@ -54,7 +61,10 @@ export const PANE_MCP_TOOLS = {
 
 export interface PaneMcpOptions {
   /** The run's repository, its workspace and GitHub: what each push reads (agent-repo.ts PushOptions, its branch aside). */
-  readonly repo: Omit<PushOptions, "branch">;
+  readonly repo?: Omit<PushOptions, "branch">;
+  /** One page read by the server (web_fetch's arguments): the text the model reads, and whether the page was read. Absent:
+   *  no web_fetch is offered. */
+  readonly fetch?: (args: { url?: unknown; offset?: unknown; max_chars?: unknown; objective?: unknown }, signal: AbortSignal) => Promise<{ ok: boolean; text: string }>;
   /** GitHub's REST API (a test's own); absent, api.github.com. */
   readonly api?: string;
   /** One journal entry on the run, written before the call goes on. */
@@ -94,9 +104,11 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
 
   type Answer = { ok: boolean; text: string; refused?: true };
   const call = (tool: keyof typeof PANE_MCP_TOOLS, input: Record<string, unknown>, signal: AbortSignal, run: () => Promise<Answer>) => {
-    const next = queue.then(async () => {
+    // A read is safe to run again and waits for nothing; a push or a pull request waits for the one before it.
+    const read = tool === "web_fetch";
+    const next = (read ? Promise.resolve() : queue).then(async () => {
       const callId = `${PANE_MCP_NAME}-${tool}-${now()}-${++calls}`;
-      await opts.journal(KINDS.callStart, { callId, tool: `${PANE_MCP_NAME}.${tool}`, input: redactDeep(input, opts.redact), replaySafe: false, at: now() });
+      await opts.journal(KINDS.callStart, { callId, tool: `${PANE_MCP_NAME}.${tool}`, input: redactDeep(input, opts.redact), replaySafe: read, at: now() });
       let answer: Answer;
       try {
         answer = await run();
@@ -108,17 +120,26 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
       opts.log?.(`${PANE_MCP_NAME}.${tool}: ${answer.ok ? "done" : "not done"}: ${text.slice(0, 300)}`);
       return { content: [{ type: "text" as const, text }], ...(answer.ok ? {} : { isError: true as const }) };
     });
-    queue = next.catch(() => undefined);
+    if (!read) queue = next.catch(() => undefined);
     return next;
   };
 
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: PANE_MCP_NAME, version: "1.0.0" });
+    const fetchPage = opts.fetch;
+    if (fetchPage) {
+      server.registerTool("web_fetch", { description: PANE_MCP_TOOLS.web_fetch.description, inputSchema: fromJsonSchema(PANE_MCP_TOOLS.web_fetch.input as never) }, (args: unknown, ctx) => {
+        const given = (args ?? {}) as Record<string, unknown>;
+        return call("web_fetch", given, ctx.mcpReq.signal, () => fetchPage(given, ctx.mcpReq.signal)) as never;
+      });
+    }
+    const repo = opts.repo;
+    if (!repo) return server;
     server.registerTool("push_branch", { description: PANE_MCP_TOOLS.push_branch.description, inputSchema: fromJsonSchema(PANE_MCP_TOOLS.push_branch.input as never) }, (args: unknown, ctx) => {
       const given = (args ?? {}) as { branch?: unknown };
       return call("push_branch", given as Record<string, unknown>, ctx.mcpReq.signal, async () => {
         if (given.branch !== undefined && typeof given.branch !== "string") return { ok: false, refused: true, text: "Nothing was pushed: branch is a branch's name, a string." };
-        const answer = await pushBranch({ ...opts.repo, signal: ctx.mcpReq.signal, ...(given.branch !== undefined ? { branch: given.branch } : {}) });
+        const answer = await pushBranch({ ...repo, signal: ctx.mcpReq.signal, ...(given.branch !== undefined ? { branch: given.branch } : {}) });
         if (answer.ok) pushed = { branch: answer.branch, base: answer.base };
         return answer;
       }) as never;
@@ -129,8 +150,8 @@ export async function startPaneMcp(opts: PaneMcpOptions): Promise<PaneMcp> {
         if (typeof given.title !== "string" || given.title.trim() === "" || typeof given.body !== "string" || (given.base !== undefined && (typeof given.base !== "string" || given.base === ""))) return { ok: false, refused: true, text: "No pull request was opened: title and body are strings (title not empty), and base, when given, a branch's name." };
         if (!pushed) return { ok: false, refused: true, text: "No pull request was opened: push_branch has pushed no branch in this session. Commit on a branch of its own, call push_branch, then open the pull request." };
         // EXPERIMENTAL: GitHub's REST API, logged plainly as such.
-        opts.log?.(`${PANE_MCP_NAME}.open_pull_request (EXPERIMENTAL): ${opts.repo.repo} ${pushed.branch} into ${given.base ?? pushed.base}`);
-        return openPullRequest({ repo: opts.repo.repo, ...(opts.repo.mint ? { mint: opts.repo.mint } : {}), ...(opts.repo.revoke ? { revoke: opts.repo.revoke } : {}), ...(opts.repo.hold ? { hold: opts.repo.hold } : {}), ...(opts.api ? { api: opts.api } : {}), signal: ctx.mcpReq.signal }, { branch: pushed.branch, base: (given.base as string | undefined) ?? pushed.base, title: given.title, body: given.body });
+        opts.log?.(`${PANE_MCP_NAME}.open_pull_request (EXPERIMENTAL): ${repo.repo} ${pushed.branch} into ${given.base ?? pushed.base}`);
+        return openPullRequest({ repo: repo.repo, ...(repo.mint ? { mint: repo.mint } : {}), ...(repo.revoke ? { revoke: repo.revoke } : {}), ...(repo.hold ? { hold: repo.hold } : {}), ...(opts.api ? { api: opts.api } : {}), signal: ctx.mcpReq.signal }, { branch: pushed.branch, base: (given.base as string | undefined) ?? pushed.base, title: given.title, body: given.body });
       }) as never;
     });
     return server;
