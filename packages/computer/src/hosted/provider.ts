@@ -1220,15 +1220,9 @@ export class HostedProvider implements ComputerProvider {
 		try {
 			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
-<<<<<<< HEAD
-			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected);
-||||||| 3840231297
-			const inside = await this.#checkInside(opened.value, ref.name, networkOfForm(formOf(spec.network)), true, want, signal, expected);
-=======
 			at = performance.now();
-			const inside = await this.#checkInside(opened.value, ref.name, networkOfForm(formOf(spec.network)), true, want, signal, expected);
+			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected);
 			marked(mark, "inside", at);
->>>>>>> origin/main
 			if (!inside.ok) return inside;
 			notes = inside.value;
 			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
