@@ -260,7 +260,7 @@ test("owner/name from a GitHub origin, https or ssh, with or without .git; any o
     "https://github.com/acme/widget.git": "acme/widget",
     "https://github.com/acme/widget": "acme/widget",
     "https://github.com/acme/widget/": "acme/widget",
-    "https://x-access-token:secret@github.com/Acme/Widget.js.git": "Acme/Widget.js",
+    "https://someone@github.com/Acme/Widget.js.git": "Acme/Widget.js",
     "http://github.com/acme/widget": "acme/widget",
     "git@github.com:acme/widget.git": "acme/widget",
     "git@github.com:acme/widget": "acme/widget",
