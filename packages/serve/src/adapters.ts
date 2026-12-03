@@ -619,12 +619,11 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   const codex = await load();
   const standIn = env[CODEX_STANDIN_ENV] ? (JSON.parse(env[CODEX_STANDIN_ENV]) as { command: string; args?: string[]; env?: Record<string, string> }) : undefined;
   const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot);
-  // The runner's seed of Codex's state databases, used only when it is the data's owner's alone (the runner's uid: a
-  // run's process, a slot's user, reads it and can't write it).
-  // Given only to a run of another uid than the data owner's (a slot's), which can't write it; the adapter holds the same.
-  const owner = statSync(dataOf(env)).uid;
+  // The runner's seed of Codex's state databases, given only to a run of another uid than the data owner's (a slot's),
+  // which can't write it; the adapter holds the same. A data folder not made yet holds no seed.
   const runsAs = process.getuid?.();
-  const stateSeed = binary && runsAs !== undefined && runsAs !== owner ? { root: codexStateSeedRoot(dataOf(env)), owner } : undefined;
+  const owner = binary && runsAs !== undefined ? statSync(dataOf(env), { throwIfNoEntry: false })?.uid : undefined;
+  const stateSeed = binary && owner !== undefined && runsAs !== owner ? { root: codexStateSeedRoot(dataOf(env)), owner } : undefined;
   // The id as the provider's endpoint names it (providerFor): a gateway's own name for the model as model.ts chose it,
   // whole (AGENT_MODEL_GATEWAY_IDS says whether it is provider-qualified), OpenAI's model id, which chooseModel has
   // already taken out of "openai/<id>", or OpenRouter's whole slug.

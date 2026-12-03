@@ -47,6 +47,18 @@ test("a runner's start makes the seed once for the installed Codex; a run of the
   assert.throws(() => statSync(data), { code: "ENOENT" });
 });
 
+test("a run whose data folder isn't made yet (a stand-in Codex, no install) is given no seed, and its adapter is made", async (t) => {
+  const codex = await import("@parcha/agentrun-harness-codex");
+  const home = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const data = join(home, "not-made");
+  const standIn = JSON.stringify({ command: process.execPath, args: ["-e", ""] });
+  let given;
+  await codexOf({ AGENTRUN_SERVE_DATA: data, AGENTRUN_SERVE_CODEX_STANDIN: standIn, OPENAI_API_KEY: `not-a-secret-${"k"}` }, needs, async () => ({ ...codex, codexAdapter: (options) => ((given = options), codex.codexAdapter(options)) }));
+  assert.ok(given, "the run's adapter was made");
+  assert.equal(given.stateSeed, undefined);
+});
+
 test("no Codex installed in the data: a runner's start makes no seed and says nothing, and its runs are given none", async (t) => {
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
