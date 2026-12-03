@@ -789,6 +789,41 @@ test("a read by its id that fails at listedMs keeps the computer, with a note: a
 	made(await provider.release(ref, "delete"));
 });
 
+test("a computer whose delete at listedMs fails stays kept by its id: list() still reads it, a sweep deletes it once the vendor's delete answers, and a later read that finds it gone lets it go", async () => {
+	for (const [what, after] of [
+		["swept", "sweep"],
+		["gone out of band", "gone"],
+	]) {
+		const fake = fakeHost({ facts: { lifetime: "janitor" } });
+		let stopped = false;
+		let refusing = false;
+		const host = {
+			...fake.host,
+			list: async () => [],
+			get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return stopped && got && !got.deleted ? { ...got, state: "stopped" } : got; },
+			delete: async (id, ctx) => { if (refusing) throw new HostError("vendor", "503 from the vendor"); return fake.host.delete(id, ctx); },
+		};
+		const { told, onNote } = noted();
+		const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 100 }, onNote });
+		const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "unlisted-undeleted" }));
+		[stopped, refusing] = [true, true];
+		const said = await told;
+		assert.match(said.note, /a read by its id finds it stopped, so it could not be deleted \(.*503 from the vendor.*\); it ends at its deadline$/, what);
+		assert.equal(only(fake).deleted, false, what);
+		assert.deepEqual(made(await provider.list({ team: "a" })).map(({ ref: { id }, state }) => [id, state]), [[ref.id, "stopped"]], `${what}: list() still reads it by its id while the listing leaves it out`);
+		refusing = false;
+		if (after === "sweep") {
+			assert.deepEqual(made(await sweep(provider, { labels: { team: "a" }, now: new Date(Date.now() + 2 * HOUR) })), { deleted: [ref.name], kept: 0 }, `${what}: the sweep found it by its id and deleted it`);
+			assert.equal(only(fake).deleted, true, what);
+		} else await fake.host.delete(ref.id, { timeoutMs: 1_000 });
+		const reads = () => fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length;
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], `${what}: once gone, list() shows nothing`);
+		const before = reads();
+		assert.deepEqual(made(await provider.list({ team: "a" })), [], what);
+		assert.equal(reads(), before, `${what}: and reads it by its id no more`);
+	}
+});
+
 test("a computer the listing shows late, within listedMs, is left alone: no note and no delete; from then on list() goes by the listing alone", async () => {
 	const { notes, onNote } = noted();
 	// Left out of the name's listing, both convergence reads and the check's first five polls.
