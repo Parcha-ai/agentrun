@@ -124,7 +124,7 @@ test.skip("a run's graph reads while it goes and while it is paused mid-map at m
   // the text pins every judge to a confident yes, so each item ends done wherever it runs.
   for (const name of names) pdf(join(docs, `${name}.pdf`), `Document ${name} FAUX_YES`);
   withEnv(t, { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_MS: "300", AGENTRUN_SMOKE_DECISION_CALLS: join(dir, "calls.jsonl") }, ["PARALLEL_API_KEY", "OPENROUTER_API_KEY"]);
-  const { api } = await serve(t, { documents: docs, allowCodeNodes: true, fauxJev: FAUX_DECISIONS });
+  const { api } = await serve(t, { documents: docs, fauxJev: FAUX_DECISIONS });
   const flow = {
     v: 2, name: "judged",
     schemas: {
@@ -213,7 +213,7 @@ test("a tool that fails in a map item fails that item only when the map collects
   pdf(join(docs, "a.pdf"), "Document a");
   pdf(join(docs, "c.pdf"), "Document c");
   await writeFile(join(docs, "broken.pdf"), "not a PDF at all\n");
-  const { api } = await serve(t, { documents: docs, allowCodeNodes: true });
+  const { api } = await serve(t, { documents: docs });
   const flow = docsFlow();
   Object.assign(flow.root.steps[0], { onItemFailure: "collect", failedAs: "unreadable", maxConcurrency: 3 });
   flow.root.steps[1].code = "(s) => ({ tally: { count: s.drawn.filter(Boolean).length, prompt: 'Summarize ' + s.unreadable.length + ' unreadable' } })";
@@ -261,7 +261,7 @@ test("POST /workflows/validate answers every issue by path, writes nothing; a sa
 });
 
 test("a map's items name the branch each route in its body took for them", async (t) => {
-  const { api } = await serve(t, { allowCodeNodes: true });
+  const { api } = await serve(t);
   const flow = {
     v: 2, name: "sorted",
     schemas: { In: { type: "object", required: ["kinds"], properties: { kinds: { type: "array", items: { type: "string" } } } }, Out: { type: "object", required: ["n"], properties: { n: { type: "integer" } } } },
@@ -296,62 +296,43 @@ test("an agentic run has no graph and does not pause", async (t) => {
   assert.equal(refused.status, 422);
 });
 
-test("code nodes run in a sandbox: on a server with none for them a workflow with one saves with a warning and its run is 409 (code_nodes_need_sandbox); a shell call is refused either way", async (t) => {
+test("code nodes run on every server, each in an engine of its own: a workflow with one saves with no warning of them and its run is not refused for them; a shell call is refused", async (t) => {
+  // The old switch is no longer read: set or not, a save says the same.
+  for (const env of [{}, { AGENTRUN_SERVE_CODE_NODES: "1" }]) {
+    withEnv(t, env, ["AGENTRUN_SERVE_CODE_NODES", "AGENTRUN_CODE_NODES_SANDBOX"]);
+    const { api } = await serve(t);
+    const saved = await api("POST", "/agents", flowAgent("docs", docsFlow(), { tools: ["pdf_pages", "llm"] }));
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    assert.deepEqual(saved.body.warnings, [], JSON.stringify(env));
+    const run = await api("POST", "/agents/docs/runs", { input: { documents: ["a.pdf"] } });
+    assert.notEqual(run.status, 409, JSON.stringify(run.body));
+  }
+  const { api } = await serve(t);
+  const shell = docsFlow();
+  shell.root.steps[1] = { node: "call", label: "tally", via: "shell", command: "true", as: "tally", deadline_s: 10 };
+  const made = await api("POST", "/agents", flowAgent("shell", shell, { tools: ["pdf_pages", "llm"] }));
+  assert.equal(made.status, 422, JSON.stringify(made.body));
+  assert.ok(made.body.error.fields.some((f) => /calls a shell or the executor/.test(f.message)), JSON.stringify(made.body.error.fields));
+});
+
+test("a hosted (Mode 2) server runs workflows' code nodes too, with nothing to set: a save warns nothing of them", async (t) => {
+  withEnv(t, { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-test-key" }, ["AGENTRUN_SERVE_CODE_NODES", "AGENTRUN_CODE_NODES_SANDBOX", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   const { api } = await serve(t);
   const saved = await api("POST", "/agents", flowAgent("docs", docsFlow(), { tools: ["pdf_pages", "llm"] }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const warning = saved.body.warnings.find((w) => /code nodes/.test(w.message));
-  assert.deepEqual([warning?.field, warning?.reason], ["definition.workflow", "not_set_up_here"], JSON.stringify(saved.body.warnings));
-  assert.match(warning.message, /^This workflow's code nodes run in a sandbox, and this server has none for them: The sandbox for them \(this server's default\) is a Docker sandbox/);
-  assert.match(warning.message, /--allow-code-nodes \(AGENTRUN_SERVE_CODE_NODES=1\) to run them in its own process, which is not a security boundary/, "a self-hosted operator is told of the escape hatch");
-  const refused = await api("POST", "/agents/docs/runs", { input: { documents: ["a.pdf"] } });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.equal(refused.body.error.code, "agent_not_runnable");
-  assert.equal(refused.body.error.details.code, true);
-  assert.equal(refused.body.error.details.code_nodes_need_sandbox, true);
-  const shell = docsFlow();
-  shell.root.steps[1] = { node: "call", label: "tally", via: "shell", command: "true", as: "tally", deadline_s: 10 };
-  for (const allowCodeNodes of [false, true]) {
-    const on = allowCodeNodes ? (await serve(t, { allowCodeNodes })).api : api;
-    const made = await on("POST", "/agents", flowAgent(`shell-${allowCodeNodes}`, shell, { tools: ["pdf_pages", "llm"] }));
-    assert.equal(made.status, 422, `${allowCodeNodes}: ${JSON.stringify(made.body)}`);
-    assert.ok(made.body.error.fields.some((f) => /calls a shell or the executor/.test(f.message)), JSON.stringify(made.body.error.fields));
-  }
+  assert.ok(!saved.body.warnings.some((w) => /code node/i.test(w.message)), JSON.stringify(saved.body.warnings));
 });
 
-test("a hosted (Mode 2) server refuses a workflow with code nodes it has no sandbox for, AGENTRUN_SERVE_CODE_NODES=1 or not: the flag never runs them in its process", async (t) => {
-  withEnv(t, { AGENTRUN_SERVE_CODE_NODES: "1", AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-test-key" }, ["AGENTRUN_CODE_NODES_SANDBOX", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
-  const lines = [];
-  const { api } = await serve(t, { log: (line) => lines.push(String(line)) });
-  assert.ok(lines.some((line) => /code_nodes_in_process/.test(line) && /is ignored: a hosted \(Mode 2\) server runs code nodes only in a sandbox/.test(line)), `its start says the flag is ignored: ${lines.filter((line) => /code_nodes/.test(line)).join(" | ")}`);
-  const saved = await api("POST", "/agents", flowAgent("docs", docsFlow(), { tools: ["pdf_pages", "llm"] }));
-  assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const warning = saved.body.warnings.find((w) => /code nodes/.test(w.message));
-  assert.match(warning?.message ?? "", /this server names no sandbox for them: its operator sets AGENTRUN_CODE_NODES_SANDBOX/, JSON.stringify(saved.body.warnings));
-  assert.doesNotMatch(warning.message, /--allow-code-nodes/, "a hosted operator is not pointed at the escape hatch");
-  const refused = await api("POST", "/agents/docs/runs", { input: { documents: ["a.pdf"] } });
-  assert.equal(refused.status, 409, JSON.stringify(refused.body));
-  assert.equal(refused.body.error.details.code_nodes_need_sandbox, true);
-});
-
-test("a save never evaluates a code node's source in the server's process, even with the escape hatch on: its checks only parse it", async (t) => {
+test("a save never evaluates a code node's source in the server's process: its checks only parse it", async (t) => {
   delete Math.__agentrunSaveProbe;
   t.after(() => { delete Math.__agentrunSaveProbe; });
-  const { api } = await serve(t, { allowCodeNodes: true });
+  const { api } = await serve(t);
   const flow = docsFlow();
   // An expression that marks this process when evaluated, then gives the node's function.
   flow.root.steps[1] = { ...flow.root.steps[1], code: "(() => { Math.__agentrunSaveProbe = 1; return (s) => ({ tally: { count: s.drawn.length, prompt: 'p' } }); })()" };
   const saved = await api("POST", "/agents", flowAgent("probe", flow, { tools: ["pdf_pages", "llm"] }));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   assert.equal(Math.__agentrunSaveProbe, undefined, "the save evaluated the code node's source");
-});
-
-test("AGENTRUN_SERVE_CODE_NODES=1 allows code nodes as --allow-code-nodes does", async (t) => {
-  withEnv(t, { AGENTRUN_SERVE_CODE_NODES: "1" }, ["AGENTRUN_SERVE_CODE_NODES"]);
-  const { api } = await serve(t);
-  const saved = await api("POST", "/agents", flowAgent("docs", docsFlow(), { tools: ["pdf_pages", "llm"] }));
-  assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  assert.deepEqual(saved.body.warnings, []);
 });
 
 test("OpenRouter's decision models run on the OpenRouter key Jev's route reads, handed on either Jev route; capabilities say which", async () => {

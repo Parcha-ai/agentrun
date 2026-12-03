@@ -38,7 +38,7 @@ surviveClosedPipes();
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
 
-const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--allow-code-nodes] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
+const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
        agentrun-serve validate-template DIR
        agentrun-serve install-harness goose|cursor|agy|antigravity [--data DIR]
@@ -78,10 +78,6 @@ const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--
                     max_concurrent_runs says the same
   --documents DIR   a read-only directory of documents a workflow's pdf_pages calls read by file name (default
                     AGENTRUN_SERVE_DOCUMENTS)
-  --allow-code-nodes run workflows' code nodes in the runner's own process, with no sandbox: an unsafe escape hatch
-                    that is not a security boundary (default off, or AGENTRUN_SERVE_CODE_NODES=1). Off, each code node
-                    runs in a sandbox of its run's own (AGENTRUN_CODE_NODES_SANDBOX names the provider, else Docker).
-                    A hosted (Mode 2) server ignores it
   --drain-timeout D how long the runner beside the server lets each busy run finish its turn when the server stops
                     (default 30s; the image's is 6s, inside Docker's 10 s grace); a run still busy then is stopped and
                     resumes at the next start
@@ -558,6 +554,8 @@ if (process.argv[2] === "eval-template") {
         "max-runs": { type: "string" },
         "drain-timeout": { type: "string" },
         documents: { type: "string" },
+        // Accepted and ignored: code nodes run in a WebAssembly engine on every server now (runner/code-wasm.ts), so an
+        // older start line that names it still starts.
         "allow-code-nodes": { type: "boolean", default: false },
         learning: { type: "string" },
         "no-runner": { type: "boolean", default: false },
@@ -601,6 +599,7 @@ if (process.argv[2] === "eval-template") {
     console.error(`--faux-github goes with --faux\n\n${USAGE}`);
     process.exit(2);
   }
+  if (values["allow-code-nodes"] || process.env.AGENTRUN_SERVE_CODE_NODES === "1") process.stderr.write("agentrun-serve: --allow-code-nodes (AGENTRUN_SERVE_CODE_NODES) is no longer read: every server runs code nodes, each in a WebAssembly engine of its own.\n");
   const data = values.data ?? defaultData();
   const given = secret("AGENTRUN_TOKEN") || undefined;
   // More tokens, each with an id (api-token.ts), for a rotation with no caller refused; never printed. A list that cannot
@@ -733,7 +732,7 @@ if (process.argv[2] === "eval-template") {
       ...(harnessRecipesOf(values["harness-recipe"], process.env).length ? { harnessRecipes: harnessRecipesOf(values["harness-recipe"], process.env) } : {}),
       // Their runs on the owner's own sign-in, only as the owner says it here (no setting names it) and the start proves.
       ...(values["harness-sign-in"] ? { harnessSignIn: true } : {}),
-      ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values["allow-code-nodes"] ? { allowCodeNodes: true } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
+      ...(values["drain-timeout"] ? { drainTimeout: values["drain-timeout"] } : {}), ...(values.documents ? { documents: values.documents } : {}), ...(values.learning !== undefined ? { learning: values.learning as LearningMode } : {}), log: outLine,
       // The public address is the server's with accounts on or off: the Host names it serves, the webhook URLs it gives.
       ...(publicUrl && publicName ? { publicUrl, publicUrlFrom: publicName } : {}),
       ...(accounts ? { accounts, openSetup: !publicUrl, countSessions: true } : {}), ...(apiOnly ? { apiOnly } : {}), ...(shareHost ? { shareHost } : {}), ...(launchHook ? { launchHook } : {}), ...(runKeys ? { runKeys } : {}), ...(noCostWords ? { noCostWords } : {}),

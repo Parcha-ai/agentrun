@@ -226,8 +226,8 @@ const errorOfRow = (summary: string | null, stop?: EndData["stop"]): { code: str
   // A claim its runner refused for a harness it does not offer (harness-allow.ts notAllowedEnd): harness_not_allowed.
   const notAllowed = notAllowedEndMessage(summary);
   if (notAllowed !== undefined) return { code: HARNESS_NOT_ALLOWED, message: notAllowed, retryable: false };
-  // A workflow run failed at a code node (runner/code-nodes-off.ts): code_nodes_off where it had nowhere to run,
-  // code_node_failed where it did not run to an outcome on its sandbox, each in its words.
+  // A workflow run failed at a code node (runner/code-nodes-off.ts): code_node_failed where it stopped short of an
+  // outcome in its engine, code_nodes_off on a run that ended before every server ran them, each in its words.
   const codeEnd = codeNodeEndOf(summary);
   if (codeEnd !== undefined) return { code: codeEnd.code, message: codeEnd.message, retryable: false };
   if (summary !== null && contentFiltered(summary)) return { code: MODERATED, message: CONTENT_FILTER_WORDS, retryable: false };

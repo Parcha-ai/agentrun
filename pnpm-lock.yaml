@@ -529,6 +529,9 @@ importers:
       proxy-addr:
         specifier: 2.0.8
         version: 2.0.8
+      quickjs-wasi:
+        specifier: 3.6.2
+        version: 3.6.2
       smol-toml:
         specifier: 1.9.1
         version: 1.9.1

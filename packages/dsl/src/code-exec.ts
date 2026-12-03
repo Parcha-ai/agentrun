@@ -94,10 +94,10 @@ const EMPTY_SOURCE = "code transform source must be a non-empty string";
 const ASYNC_FUNCTION = "code transforms are synchronous; async functions are not supported";
 const THENABLE = "code transforms are synchronous; returned a Promise or thenable";
 /** The start of the error a code node's program gives for a value JSON would drop silently (a function, a symbol). */
-const NOT_JSON = "a code node run in an isolated computer must return JSON data, and its value holds a ";
+const NOT_JSON = "a code node must return JSON data, and its value holds a ";
 
 /** The factory's body: `src` evaluated once, strict, under the denied globals' parameters. Both compileTransform and
- *  transformProgram build their function from this one text, so a code node means the same wherever it runs. */
+ *  transformScript build their function from this one text, so a code node means the same wherever it runs. */
 const factoryBody = (src: string): string =>
   `"use strict";\nconst __fn = (${src});\nif (typeof __fn !== "function") throw new Error("code must evaluate to a single (value) => value function");\nreturn __fn;`;
 
@@ -134,50 +134,47 @@ export function compileTransform(src: string): (value: any, ctx?: any) => any {
   };
 }
 
-/** The files a code node's program reads and writes, in the directory it runs in (transformProgram). */
-export const TRANSFORM_FILES = { program: "run.mjs", input: "in.json", output: "out.json" } as const;
-
-/** What a code node's program writes to its output file: the function's value (`undefined: true` for undefined, which
+/** What a code node's script answers (transformScript): the function's value (`undefined: true` for undefined, which
  *  JSON has no word for), or the error it threw, in compileTransform's words. */
 export type TransformOutcome = { readonly ok: true; readonly value?: unknown; readonly undefined?: true } | { readonly ok: false; readonly error: string };
 
 /**
- * A code node as a standalone Node.js program (ES module), for a host that runs code nodes in an isolated computer
- * rather than in its own process. Run with `node run.mjs` in a directory holding `in.json` ({ state, ctx }), it builds
- * the function exactly as compileTransform does (the same factory text, denied globals and synchronous checks), calls
- * it once with the state and ctx, and writes a TransformOutcome to `out.json`. A value JSON can't carry (a BigInt, a
- * cycle, or a function or symbol, which JSON would drop without a word) is an error. The program writes nothing else and reads no environment: the isolation is the computer's.
+ * A code node as one script for a JavaScript engine of the host's own, for a host that runs code nodes in an isolated
+ * engine (a WebAssembly one) rather than in its own process. The script is a function expression: called with one
+ * string, the JSON of `{ state, ctx }`, it builds the function exactly as compileTransform does (the same factory text,
+ * denied globals and synchronous checks), calls it once, and returns one string, the JSON of a TransformOutcome. A value
+ * JSON can't carry (a BigInt, a cycle, or a function or symbol, which JSON would drop without a word) is an error. It
+ * uses only the language itself: no module, no host object, nothing in or out but the two strings.
  */
-export function transformProgram(src: string): string {
+export function transformScript(src: string): string {
   if (typeof src !== "string" || !src.trim()) throw new Error(EMPTY_SOURCE);
   const text = JSON.stringify;
   return [
-    `import { readFileSync, writeFileSync } from "node:fs";`,
-    `import { isAsyncFunction, isPromise } from "node:util/types";`,
-    `const DENIED = ${text(DENIED_GLOBALS)};`,
-    `const at = (name) => new URL("./" + name, import.meta.url);`,
-    `let outcome;`,
-    `try {`,
-    `  const input = JSON.parse(readFileSync(at(${text(TRANSFORM_FILES.input)}), "utf8"));`,
-    `  let factory;`,
-    `  try { factory = new Function(...DENIED, ${text(factoryBody(src))}); }`,
-    `  catch (e) { throw new Error("code transform failed to compile: " + (e?.message || e)); }`,
-    `  const fn = factory(...DENIED.map(() => undefined));`,
-    `  if (isAsyncFunction(fn)) throw new Error(${text(ASYNC_FUNCTION)});`,
-    `  const result = fn(input.state, input.ctx);`,
-    `  if (isPromise(result)) { void Promise.prototype.then.call(result, undefined, () => {}); throw new Error(${text(THENABLE)}); }`,
-    `  if (result && typeof result.then === "function") throw new Error(${text(THENABLE)});`,
-    `  outcome = result === undefined ? { ok: true, undefined: true } : { ok: true, value: result };`,
-    `  const kept = outcome;`,
-    `  outcome = JSON.stringify(outcome, function (key, value) {`,
-    `    if (typeof value !== "function" && typeof value !== "symbol") return value;`,
-    `    const where = this === kept && key === "value" ? "" : " at " + JSON.stringify(key);`,
-    `    throw new Error(${text(NOT_JSON)} + typeof value + where);`,
-    `  });`,
-    `} catch (e) {`,
-    `  outcome = JSON.stringify({ ok: false, error: String(e?.message ?? e) });`,
-    `}`,
-    `writeFileSync(at(${text(TRANSFORM_FILES.output)}), outcome);`,
-    ``,
+    `(function (input) {`,
+    `  "use strict";`,
+    `  var DENIED = ${text(DENIED_GLOBALS)};`,
+    `  var MakeFunction = Function, OwnPromise = Promise, stringify = JSON.stringify, parse = JSON.parse;`,
+    `  var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;`,
+    `  var AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {}).constructor;`,
+    `  try {`,
+    `    var given = parse(input);`,
+    `    var factory;`,
+    `    try { factory = MakeFunction.apply(null, DENIED.concat([${text(factoryBody(src))}])); }`,
+    `    catch (e) { throw new Error("code transform failed to compile: " + ((e && e.message) || e)); }`,
+    `    var fn = factory.apply(null, DENIED.map(function () { return undefined; }));`,
+    `    if (fn instanceof AsyncFunction || fn instanceof AsyncGeneratorFunction) throw new Error(${text(ASYNC_FUNCTION)});`,
+    `    var result = fn(given.state, given.ctx);`,
+    `    if (result instanceof OwnPromise) { OwnPromise.prototype.then.call(result, undefined, function () {}); throw new Error(${text(THENABLE)}); }`,
+    `    if (result && typeof result.then === "function") throw new Error(${text(THENABLE)});`,
+    `    var kept = result === undefined ? { ok: true, undefined: true } : { ok: true, value: result };`,
+    `    return stringify(kept, function (key, value) {`,
+    `      if (typeof value !== "function" && typeof value !== "symbol") return value;`,
+    `      var where = this === kept && key === "value" ? "" : " at " + stringify(key);`,
+    `      throw new Error(${text(NOT_JSON)} + typeof value + where);`,
+    `    });`,
+    `  } catch (e) {`,
+    `    return stringify({ ok: false, error: String(e && e.message !== undefined ? e.message : e) });`,
+    `  }`,
+    `})`,
   ].join("\n");
 }

@@ -1,28 +1,20 @@
-// transformProgram(): a code node as a standalone program for a host that runs it in an isolated computer. Run with
-// node in a directory holding in.json, it must answer what compileTransform answers in this process: the same value,
-// or the same error words, for each fixture below.
+// transformScript(): a code node as one script for a host's own JavaScript engine (serve runs it in QuickJS compiled to
+// WebAssembly). Called with the JSON of { state, ctx }, it must answer what compileTransform answers in this process:
+// the same value, or the same error words, for each fixture below. Here it runs in Node's own engine; the WebAssembly
+// engine's run of the same script is serve's (test/code-wasm.test.mjs).
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test } from 'node:test';
-import { compileTransform, TRANSFORM_FILES, transformProgram } from '../dist/index.js';
+import { compileTransform, transformScript } from '../dist/index.js';
 
-/** The program's outcome for `src` on `state` and `ctx`, run by node in a fresh directory. */
-function viaProgram(src, state, ctx) {
-  const dir = mkdtempSync(join(tmpdir(), 'transform-program-'));
-  try {
-    writeFileSync(join(dir, TRANSFORM_FILES.program), transformProgram(src));
-    writeFileSync(join(dir, TRANSFORM_FILES.input), JSON.stringify({ state, ctx }));
-    execFileSync(process.execPath, [TRANSFORM_FILES.program], { cwd: dir, env: {}, timeout: 30_000 });
-    return JSON.parse(readFileSync(join(dir, TRANSFORM_FILES.output), 'utf8'));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+/** The script's outcome for `src` on `state` and `ctx`: one string in, one string out. */
+function viaScript(src, state, ctx) {
+  const run = new Function(`return ${transformScript(src)};`)();
+  const out = run(JSON.stringify({ state, ctx }));
+  assert.equal(typeof out, 'string', 'the script answers one string');
+  return JSON.parse(out);
 }
 
-/** compileTransform's outcome for the same, in the program's shape. */
+/** compileTransform's outcome for the same, in the script's shape. */
 function inProcess(src, state, ctx) {
   try {
     const value = compileTransform(src)(state, ctx);
@@ -55,36 +47,36 @@ const fixtures = {
 
 for (const [name, src] of Object.entries(fixtures)) {
   test(`parity: ${name}`, () => {
-    assert.deepEqual(viaProgram(src, state, ctx), inProcess(src, state, ctx));
+    assert.deepEqual(viaScript(src, state, ctx), inProcess(src, state, ctx));
   });
 }
 
-test('a value JSON cannot carry is the program\'s error, never a silent drop', () => {
-  const outcome = viaProgram('() => 10n', state, ctx);
+test('a value JSON cannot carry is the script\'s error, never a silent drop', () => {
+  const outcome = viaScript('() => 10n', state, ctx);
   assert.equal(outcome.ok, false);
   assert.match(outcome.error, /BigInt/);
 });
 
-test('a function or a symbol in the value is the program\'s error, never a silent drop', () => {
+test('a function or a symbol in the value is the script\'s error, never a silent drop', () => {
   for (const [src, where] of [
     ['() => ({ total: () => 1 })', /function at "total"/],
     ['() => () => 1', /holds a function$/],
     ['() => [1, Symbol("s")]', /symbol at "1"/],
     ['() => ({ deep: { f() {} } })', /function at "f"/],
   ]) {
-    const outcome = viaProgram(src, state, ctx);
+    const outcome = viaScript(src, state, ctx);
     assert.equal(outcome.ok, false, src);
     assert.match(outcome.error, /must return JSON data/, src);
     assert.match(outcome.error, where, src);
   }
 });
 
-test('an empty source is refused before any program is made, in compileTransform\'s words', () => {
-  assert.throws(() => transformProgram('  '), /non-empty string/);
+test('an empty source is refused before any script is made, in compileTransform\'s words', () => {
+  assert.throws(() => transformScript('  '), /non-empty string/);
   assert.throws(() => compileTransform('  '), /non-empty string/);
 });
 
-test('the program carries the source as data: a quote or backtick in it cannot break out of the program text', () => {
+test('the script carries the source as data: a quote or backtick in it cannot break out of the script text', () => {
   const src = '() => "a\\"b`${1}`" + \'c\'';
-  assert.deepEqual(viaProgram(src, state, ctx), inProcess(src, state, ctx));
+  assert.deepEqual(viaScript(src, state, ctx), inProcess(src, state, ctx));
 });

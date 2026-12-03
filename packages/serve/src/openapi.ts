@@ -5685,8 +5685,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // A failed run's own codes beside the contract's (store-view.ts errorOfRow): a run whose sandbox was lost more times than
   // its claim starts new ones (computer-lost.ts), a run still queued while every runner here refused to claim
   // (runner/presence.ts), a run whose runner refused its claim for a harness it does not offer (harness-allow.ts), a
-  // workflow run that reached a code node with nowhere to run it, and one whose code node did not run to an outcome on
-  // its sandbox (runner/code-nodes-off.ts).
+  // workflow run that reached a code node on a runner that ran none (older runs), and one whose code node stopped short of
+  // an outcome in its engine (runner/code-nodes-off.ts).
   const runErrorCode = schemas.RunErrorCode as Json & { enum?: string[] };
   const runOwn = [COMPUTER_UNAVAILABLE_CODE, RUNNER_REFUSED_CODE, HARNESS_NOT_ALLOWED, CODE_NODES_OFF_CODE, CODE_NODE_FAILED_CODE].filter((code) => Array.isArray(runErrorCode.enum) && !runErrorCode.enum.includes(code));
   if (runOwn.length) {
