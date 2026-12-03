@@ -958,9 +958,13 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   proxy before it leaves the machine's network, and the probe also checks that init's relay answers and that the
   proxy serves the spec's form. If any step fails after the machine exists, it
   deletes the machine and waits until `get` answers none, twice running.
-- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot(id, name, ctx), forget(image, ctx) }`.
-  `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine that `create` takes
-  as `MachineRequest.image`, and answers its ref and, where your API drops it, when. `forget` deletes the image.
+- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot(id, name, ctx), find?(name, ctx),
+  forget(image, ctx) }`. `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine
+  that `create` takes as `MachineRequest.image`, and answers a `BakedImage`: its ref, where your API drops it when, and
+  `boots` (below). `forget` deletes the image. The name is
+  `<prefix>-<the scope, host and image, 8 hex>-<the daemon's sha256, 12>`, the same in every process, so where your
+  images outlive the process, give `find`: it answers the image of that name, or none. A process that starts again asks
+  `find` first and makes no other; your `snapshot` of a name you already hold should replace it, never add one beside.
   After the first create of an image, AgentRun bakes once per scope, image and daemon build in the process
   (`src/hosted/bake.ts`). It makes a seed machine for that alone: its one label `agentrun.seed`, no network, at most
   300 s to live, a `sleep` as a `pid1` host's command. It installs the daemon in the seed, snapshots it and deletes it
@@ -968,11 +972,12 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   (`verify` on `pid1`, `ready` on `child`) reads the daemon back and checks it against the create's sha256 before
   init starts. If the daemon reads another sha256, the create is refused, its machine deleted and the image dropped.
   Archil computers, GPU computers and dial machines always install. A failed bake is said once on `onNote` and tried
-  again after 10 minutes; until then, creates install. If your images can carry an entrypoint of their own, set
-  `bake.boots`. The image's entrypoint is then `bakedEntrypoint` (`src/hosted/scripts.ts`), and `create` puts
+  again after 10 minutes; until then, creates install. If an image you made carries an entrypoint of its own, answer
+  it with `boots: true`. Its entrypoint is then `bakedEntrypoint` (`src/hosted/scripts.ts`), and `create` puts
   `MachineRequest.ready` in the machine's environment as one shell line, `AGENTRUN_READY`. The machine runs `ready`
   as it starts, and AgentRun runs no command before the daemon's bridge. If the daemon does not answer, AgentRun
-  reads `ready`'s log and refuses the create the same way.
+  reads `ready`'s log and refuses the create the same way. `AGENTRUN_READY` holds public values alone (paths, the
+  daemon's sha256, init's flags): your API keeps a create's env, and the machine's own processes can read it.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.

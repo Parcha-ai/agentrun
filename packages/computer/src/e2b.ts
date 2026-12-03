@@ -273,16 +273,31 @@ class E2BHost implements MachineHost {
 		}
 		// Snapshots where the SDK has them (e2b 2.x's Sandbox.createSnapshot and deleteSnapshot), scoped to the key's
 		// account: a hash of the API and the key, never the key itself.
-		const sdk = this.#Sandbox as Partial<Pick<SdkSandboxClass, "createSnapshot" | "deleteSnapshot">>;
+		// listSnapshots, where the SDK has it, finds a bake's image by its name after a restart (MachineBake.find).
+		const sdk = this.#Sandbox as Partial<Pick<SdkSandboxClass, "createSnapshot" | "deleteSnapshot" | "listSnapshots">>;
 		if (connect === "exec" && typeof sdk.createSnapshot === "function" && typeof sdk.deleteSnapshot === "function") {
 			this.bake = {
 				scope: createHash("sha256").update(`e2b\n${connection.domain}\n${connection.apiUrl}\n${connection.apiKey}`).digest("hex"),
 				snapshot: (id, name, ctx) => this.#snapshot(id, name, ctx),
+				...(typeof sdk.listSnapshots === "function" ? { find: (name: string, ctx: HostCall) => this.#findSnapshot(name, ctx) } : {}),
 				forget: async (image, ctx) => {
 					await this.#Sandbox.deleteSnapshot(image, this.#api(ctx.timeoutMs, ctx.signal));
 				},
 			};
 		}
+	}
+
+	/**
+	 * A bake's image by its name (MachineBake.find): listSnapshots asked for that name, and the snapshot one of whose
+	 * names is it, its team (`team/`) and tag (`:default`) aside. E2B keeps one template per name: a bake of the same name
+	 * again builds over it, never beside it.
+	 */
+	async #findSnapshot(name: string, ctx: HostCall): Promise<{ image: string } | undefined> {
+		const { signal, ...api } = this.#api(ctx.timeoutMs, ctx.signal);
+		const items = await this.#Sandbox.listSnapshots({ ...api, name }).nextItems(signal ? { signal } : {});
+		const bare = (full: string) => full.replace(/:[^:/]*$/, "").split("/").at(-1);
+		const found = items.find((one) => one.names.some((full) => bare(full) === name));
+		return found === undefined ? undefined : { image: found.snapshotId };
 	}
 
 	readonly bake?: MachineBake;
@@ -291,8 +306,9 @@ class E2BHost implements MachineHost {
 	 * The seed as a snapshot (Sandbox.createSnapshot), which Sandbox.create takes as its template: its filesystem alone, so
 	 * a sandbox made from it boots its own kernel, with its own boot_id and entropy. Never full (memory too): every sandbox
 	 * made from one resumes the seed's memory, and three read one boot_id live (12-03). A team without filesystem
-	 * snapshots is refused (400), and the bake fails as any bake does. The name is the bake's own, so no other bake's
-	 * build is replaced.
+	 * snapshots is refused (400), and the bake fails as any bake does. The name is the bake's own (account, image and
+	 * daemon build): a bake of it again, after a restart that found none, builds over that template, so E2B keeps one per
+	 * name whatever the restarts.
 	 */
 	async #snapshot(id: string, name: string, ctx: HostCall): Promise<{ image: string }> {
 		const info = await this.#Sandbox.createSnapshot(id, { ...this.#api(ctx.timeoutMs, ctx.signal), name, mode: "filesystem" });

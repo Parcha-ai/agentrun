@@ -8,7 +8,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { connectOf, kindRefusal, mountsOf } from "./descriptor.js";
 import { DAYTONA, DAYTONA_DEFAULT_SNAPSHOT, DAYTONA_GPU, DAYTONA_GPU_REGION, DAYTONA_GPU_SNAPSHOT, type DaytonaGpuSnapshot, daytonaGpuSnapshot } from "./descriptors/daytona.js";
 import { COMPUTER_LABEL } from "./drift.js";
-import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type BakedImage, type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { type ExecPieces, type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { HostedProvider, type HostedOptions, type HostedTimeouts, timeoutsOf } from "./hosted/provider.js";
 import { boundOf, orThrow, seconds, pause as sleep, words } from "./hosted/process.js";
@@ -152,6 +152,8 @@ const SNAPSHOT_FAILED = new Set(["error", "build_failed", "removing", "inactive"
 
 /** The suffix of the snapshot a bake commits its seed to, under the image's own (DaytonaHost #bakeSnapshot). */
 const COMMIT_SUFFIX = "-fs";
+/** The bound of a delete of a snapshot a bake left: within the slack a host call has past its own time (CALL_SLACK_MS). */
+const CLEANUP_MS = 4_000;
 
 /** options.listedMs as a whole number of ms above 0 (a number, or its digits as DAYTONA_LISTED_MS gives them), or undefined when unset. */
 function listedMsOf(value: unknown): number | undefined {
@@ -353,8 +355,8 @@ class DaytonaHost implements MachineHost {
 			// A dial machine fetches its daemon itself: nothing to bake.
 			this.bake = {
 				scope: options.scope,
-				boots: true,
 				snapshot: (id, name, ctx) => this.#bakeSnapshot(id, name, ctx),
+				find: (name, ctx) => this.#findBaked(name, ctx),
 				forget: (image, ctx) => this.#forgetSnapshot(image, ctx),
 			};
 		} else {
@@ -577,11 +579,13 @@ class DaytonaHost implements MachineHost {
 	 * registry while the sandbox reads snapshotting). A sandbox snapshot keeps the seed image's own entrypoint, which
 	 * runs nothing of ours. So the image is a second snapshot over the commit's ref (POST /snapshots), with the baked
 	 * entrypoint (bakedEntrypoint), which runs a create's ready as the sandbox starts, and the commit's size, region and
-	 * class. Its name is the answer once Daytona reads it active. Both waits are bounded by ctx's time. A commit that ends
-	 * with no snapshot of its name, or a snapshot that reads a failed state, throws in Daytona's words. The commit stays
-	 * until forget: the image's ref may be its.
+	 * class. Its name is the answer once Daytona reads it active, as an image that boots (BakedImage.boots). Both waits are
+	 * bounded by ctx's time. A commit that ends with no snapshot of its name, or one that reads a failed state, throws in
+	 * Daytona's words. The second snapshot refused, failed (its pull of the commit's internal ref, say) or not active in
+	 * time is deleted by the id its POST answered, onNote says so, and the image is the commit alone: a create from it
+	 * runs ready by a command, as before the image booted. The commit stays until forget: the image's ref is its.
 	 */
-	async #bakeSnapshot(id: string, name: string, ctx: HostCall): Promise<{ image: string }> {
+	async #bakeSnapshot(id: string, name: string, ctx: HostCall): Promise<BakedImage> {
 		const until = Date.now() + ctx.timeoutMs;
 		const commitName = `${name}${COMMIT_SUFFIX}`;
 		orThrow(await this.#rest.json("POST", sandboxUrl(this.#rest, id, "/snapshot"), { json: { name: commitName }, timeoutMs: ctx.timeoutMs }, ctx.signal));
@@ -603,9 +607,53 @@ class DaytonaHost implements MachineHost {
 			...(region === undefined ? {} : { regionId: region }),
 			...(commit.sandboxClass === undefined ? {} : { sandboxClass: commit.sandboxClass }),
 		};
-		orThrow(await this.#rest.json("POST", this.#rest.url("/snapshots"), { json: body, timeoutMs: Math.max(1, until - Date.now()) }, ctx.signal));
-		await this.#whenActive(name, until, ctx, async () => undefined);
-		return { image: name };
+		let made: string | undefined;
+		try {
+			const posted = orThrow(await this.#rest.json("POST", this.#rest.url("/snapshots"), { json: body, timeoutMs: Math.max(1, until - Date.now()) }, ctx.signal)) as Snapshot | null;
+			made = typeof posted?.id === "string" ? posted.id : undefined;
+			await this.#whenActive(name, until, ctx, async () => undefined);
+			return { image: name, boots: true };
+		} catch (error) {
+			if (ctx.signal?.aborted) throw error;
+			if (made !== undefined) await this.#dropSnapshot(name, made, ctx.signal);
+			this.#onNote?.({ computer: name, note: `the snapshot ${name} over the seed's commit was not made (${words(error)}), so computers start from the commit ${commitName} and run ready by a command` });
+			return { image: commitName };
+		}
+	}
+
+	/**
+	 * The bake of name that a process before this one made (MachineBake.find), read by name. The image active, or once
+	 * the one still building is (within ctx's time), is the answer, booting. Else the image is deleted where there is one
+	 * (failed, or not active in time), and the commit under it, active, is the answer, not booting (#bakeSnapshot's
+	 * fallback); a commit not active is deleted too, so the bake that comes next can make its own of that name; none of
+	 * either: undefined. Deletes are by id and best effort: one that fails is told to onNote.
+	 */
+	async #findBaked(name: string, ctx: HostCall): Promise<BakedImage | undefined> {
+		const until = Date.now() + ctx.timeoutMs;
+		const image = await this.#snapshotOf(name, ctx.signal);
+		if (image !== undefined) {
+			try {
+				if (image.state !== "active") await this.#whenActive(name, until, ctx, async () => {
+					throw new HostError("not_found", `the snapshot ${name} went away while it was building`);
+				});
+				return { image: name, boots: true };
+			} catch (error) {
+				if (ctx.signal?.aborted) throw error;
+				if (typeof image.id === "string") await this.#dropSnapshot(name, image.id, ctx.signal);
+			}
+		}
+		const commitName = `${name}${COMMIT_SUFFIX}`;
+		const commit = await this.#snapshotOf(commitName, ctx.signal);
+		if (commit === undefined) return undefined;
+		if (commit.state === "active") return { image: commitName };
+		if (typeof commit.id === "string") await this.#dropSnapshot(commitName, commit.id, ctx.signal);
+		return undefined;
+	}
+
+	/** A snapshot a bake left deleted by its id, within CLEANUP_MS; a failure is told to onNote, never thrown. */
+	async #dropSnapshot(name: string, id: string, signal?: AbortSignal): Promise<void> {
+		const removed = await this.#rest.call("DELETE", this.#rest.url(`/snapshots/${encodeURIComponent(id)}`), { timeoutMs: CLEANUP_MS }, signal);
+		if (!removed.ok && removed.error.code !== "not_found") this.#onNote?.({ computer: name, note: `the snapshot ${name} (${id}) was not deleted: ${removed.error.message}` });
 	}
 
 	/**

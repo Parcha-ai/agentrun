@@ -7,7 +7,12 @@
 // The cache is the module's, not a provider's: serve makes a provider per claim, and every provider of the process over
 // one account shares its images. A key is the account's scope with the host, image and daemon (bakeKey): another
 // account, image or daemon build is another key, so an image is never named by a create it was not made for.
+//
+// A bake's name is the account, host and image's hash with the daemon's sha256 (provider.ts #bakeName), so a process
+// that starts again asks the vendor for it first (MachineBake.find) and makes no other: one image per account, image and
+// daemon build at the vendor, whatever the restarts.
 import { createHash } from "node:crypto";
+import type { BakedImage } from "../host.js";
 import type { ComputerError } from "../result.js";
 
 /** The seed's one label: the bake's name, the image's where the vendor names images. */
@@ -19,12 +24,19 @@ export const BAKE_RETRY_MS = 600_000;
 /** An image the vendor drops within this is not started from: it is baked again. */
 export const BAKE_RENEW_MS = 3_600_000;
 
-/** A bake's answer: the image, or why there is none. */
-export type Baked = { ok: true; image: string } | { ok: false; error: Pick<ComputerError, "code" | "message"> };
+/** A bake's answer: the image (whether it boots: BakedImage), or why there is none. */
+export type Baked = { ok: true; image: string; boots?: boolean } | { ok: false; error: Pick<ComputerError, "code" | "message"> };
+
+/** The image a create starts from: its ref, and whether it runs the create's ready itself (BakedImage.boots). */
+export interface BakedRef {
+	image: string;
+	boots?: boolean;
+}
 
 /** What a key holds: the image made, the bake in flight, or the last failure. */
 interface Entry {
 	image?: string;
+	boots?: boolean;
 	/** When the vendor drops the image, in ms since the epoch: none, never. */
 	expiresAt?: number;
 	making?: Promise<Baked>;
@@ -38,10 +50,11 @@ const BAKES = new Map<string, Entry>();
 export const bakeKey = (parts: readonly string[]): string => createHash("sha256").update(parts.join("\n")).digest("hex");
 
 /** The image a create starts from: one made, which the vendor keeps past BAKE_RENEW_MS from now; else none. */
-export function bakedOf(key: string, now = Date.now()): string | undefined {
+export function bakedOf(key: string, now = Date.now()): BakedRef | undefined {
 	const entry = BAKES.get(key);
 	if (entry?.image === undefined) return undefined;
-	return entry.expiresAt === undefined || entry.expiresAt - now > BAKE_RENEW_MS ? entry.image : undefined;
+	if (entry.expiresAt !== undefined && entry.expiresAt - now <= BAKE_RENEW_MS) return undefined;
+	return { image: entry.image, ...(entry.boots === true ? { boots: true } : {}) };
 }
 
 /**
@@ -49,16 +62,17 @@ export function bakedOf(key: string, now = Date.now()): string | undefined {
  * flight is waited for; a failure within BAKE_RETRY_MS is the answer again, with no bake; else make runs, and its image
  * (or its failure, told to failed once) is kept. make throws a failure's words.
  */
-export function bakeOnce(key: string, make: () => Promise<{ image: string; expiresAt?: Date }>, failed: (error: Pick<ComputerError, "code" | "message">) => void): Promise<Baked> {
+export function bakeOnce(key: string, make: () => Promise<BakedImage>, failed: (error: Pick<ComputerError, "code" | "message">) => void): Promise<Baked> {
 	const entry = BAKES.get(key) ?? {};
-	const image = bakedOf(key);
-	if (image !== undefined) return Promise.resolve({ ok: true, image });
+	const baked = bakedOf(key);
+	if (baked !== undefined) return Promise.resolve({ ok: true, ...baked });
 	if (entry.making !== undefined) return entry.making;
 	if (entry.failure !== undefined && entry.failedAt !== undefined && Date.now() - entry.failedAt < BAKE_RETRY_MS) return Promise.resolve({ ok: false, error: entry.failure });
 	const making = make().then(
-		({ image: made, expiresAt }): Baked => {
-			BAKES.set(key, { image: made, ...(expiresAt === undefined ? {} : { expiresAt: expiresAt.getTime() }) });
-			return { ok: true, image: made };
+		({ image: made, expiresAt, boots }): Baked => {
+			const booting = boots === true ? { boots: true } : {};
+			BAKES.set(key, { image: made, ...booting, ...(expiresAt === undefined ? {} : { expiresAt: expiresAt.getTime() }) });
+			return { ok: true, image: made, ...booting };
 		},
 		(error: unknown): Baked => {
 			const failure = failureOf(error);

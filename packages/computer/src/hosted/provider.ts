@@ -16,7 +16,7 @@ import { CreateRequests, endedWords, otherSpecWords, readBackDiffer } from "../c
 import { mountsOf, syncs } from "../descriptor.js";
 import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
-import { BACKSTOP_MARGIN_MS, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
+import { BACKSTOP_MARGIN_MS, type BakedImage, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
 import { declaredNetwork, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { releaseOlder } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
@@ -78,7 +78,7 @@ import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, INSTALL_LINE, INSTALL_REFUSED, installerOf, START_REFUSED } from "./scripts.js";
-import { BakeFailed, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS } from "./bake.js";
+import { BakeFailed, type BakedRef, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS } from "./bake.js";
 
 /** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
 const SEED_MARGIN_MS = 20_000;
@@ -173,8 +173,10 @@ export interface HostedOptions {
 	 * Computers started from an image with the daemon baked in (./bake.ts), where the host has a bake hook
 	 * (MachineHost.bake) and runs commands (exec): on by default. An image is baked beside a create that installs the
 	 * daemon, from a seed machine made for that alone, and the creates after it start from it, the daemon read back
-	 * there and held to their sha256. prefix names the image and its seed, `<prefix>-<daemon's sha256, 12>-<8 hex>`:
-	 * default agentrun-seed. false: every computer installs the daemon. An Archil computer always does.
+	 * there and held to their sha256. prefix names the image and its seed, `<prefix>-<8 hex>-<daemon's sha256, 12>`, the 8
+	 * hex the account, host and image's (#bakeName): the same name in every process, so one that starts again finds the
+	 * image (MachineBake.find) instead of baking another. Default agentrun-seed. false: every computer installs the
+	 * daemon. An Archil computer always does.
 	 */
 	bake?: false | { prefix?: string };
 }
@@ -336,6 +338,9 @@ function gpuOf(written: string | undefined): { gpu?: { type: string; count: numb
 /** The caller's labels of a machine: every one but the adapter's own namespace and the mount's. */
 const callerLabels = (labels: Record<string, string>) => Object.fromEntries(Object.entries(labels).filter(([key]) => key !== COMPUTER_LABEL && !key.startsWith(`${COMPUTER_LABEL}.`) && key !== MOUNT_LABEL));
 
+/** A baked image a machine is made from (./bake.ts), with the key it was baked under. */
+type Baking = BakedRef & { key: string };
+
 /** What create made before the machine: its deadlines, its labels, the daemon with its sha256, and its scripts. */
 interface Made {
 	deadline: string;
@@ -347,7 +352,7 @@ interface Made {
 	/** Who the daemon runs as, uid:gid: the provider's daemon user, or the spec's where the host takes one. */
 	user: string;
 	/** The baked image the machine was made from (./bake.ts), with its key; none: the spec's image, the daemon installed. */
-	baked?: { key: string; image: string };
+	baked?: Baking;
 	/** The key to bake once this create answers, where its image is bakeable and none was there to start from. */
 	bake?: string;
 }
@@ -984,7 +989,8 @@ export class HostedProvider implements ComputerProvider {
 		const backstopAt = new Date(now + this.#maxLifetimeMs + BACKSTOP_MARGIN_MS).toISOString();
 		// An image with this daemon baked in, where one is made: the machine starts from it, and nothing is installed.
 		const key = this.#bakeKeyOf(spec, sha256);
-		const image = key === undefined ? undefined : bakedOf(key);
+		const baked = key === undefined ? undefined : bakedOf(key);
+		const image = baked?.image;
 		const run = spec.labels?.[RUN_LABEL];
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
@@ -1000,8 +1006,8 @@ export class HostedProvider implements ComputerProvider {
 			egress: archil || throughProxy(spec.network) || boot !== undefined,
 			...(this.host.facts.daemon === "pid1" && boot === undefined ? { command: commands.entrypoint } : {}),
 			...(boot === undefined ? {} : { boot: { env: boot.value } }),
-			// A baked image that runs ready itself as it starts (MachineBake.boots): this create's.
-			...(image !== undefined && this.host.bake?.boots === true ? { ready: commands.ready } : {}),
+			// A baked image that runs ready itself as it starts (BakedImage.boots): this create's.
+			...(baked?.boots === true ? { ready: commands.ready } : {}),
 			...(spec.gpu === undefined ? {} : { gpu: spec.gpu }),
 			...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
 			...(spec.memoryMb === undefined ? {} : { memoryMb: spec.memoryMb }),
@@ -1032,7 +1038,7 @@ export class HostedProvider implements ComputerProvider {
 			return this.#fail(code, `${this.#label} did not create the machine: ${message}${swept}`);
 		}
 		this.#requests.made(name);
-		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
+		const bakes = key === undefined ? {} : baked === undefined ? { bake: key } : { baked: { key, ...baked } };
 		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon, sha256, commands, user, ...bakes } });
 	}
 
@@ -1079,14 +1085,34 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * A bake (./bake.ts): a seed machine from image, made for it alone (its one label SEED_LABEL, no computer's, no network,
-	 * no boot, at most SEED_LIFETIME_MS to live; a pid1 host's command a sleep, never the entrypoint), the daemon installed
-	 * as a create installs it and read back to sha256, init never started; then the host's snapshot of it, and the seed's
-	 * delete by its id whatever happened. Throws a step's failure (BakeFailed).
+	 * A bake's name: the prefix, 8 hex of the account, host and image (the bake key's parts but the daemon), and the
+	 * daemon's sha256, 12. The same in every process for one key, so the vendor holds one image per account, image and
+	 * daemon build however often the process starts; another daemon build is another name, so an image is never baked
+	 * over one a process of the last build still starts from.
 	 */
-	async #seed(image: string, daemon: Buffer, sha256: string): Promise<{ image: string; expiresAt?: Date }> {
+	#bakeName(image: string, sha256: string): string {
 		const bake = this.host.bake as NonNullable<MachineHost["bake"]>;
-		const name = `${this.#bakePrefix}-${sha256.slice(0, 12)}-${randomBytes(4).toString("hex")}`;
+		const of = bakeKey([bake.scope, this.id, this.host.facts.daemon, image, ...(this.host.facts.rootOnly ?? [])]);
+		return `${this.#bakePrefix}-${of.slice(0, 8)}-${sha256.slice(0, 12)}`;
+	}
+
+	/**
+	 * A bake (./bake.ts). First the image a bake of this name made before, in any process, where the host finds images
+	 * (MachineBake.find): it is the answer, and no seed is made. Else a seed machine from image, made for it alone (its one
+	 * label SEED_LABEL, no computer's, no network, no boot, at most SEED_LIFETIME_MS to live; a pid1 host's command a
+	 * sleep, never the entrypoint), the daemon installed as a create installs it and read back to sha256, init never
+	 * started; then the host's snapshot of it, and the seed's delete by its id whatever happened. A found image is held to
+	 * the create's sha256 as a made one is (#fromBaked). Throws a step's failure (BakeFailed).
+	 */
+	async #seed(image: string, daemon: Buffer, sha256: string): Promise<BakedImage> {
+		const bake = this.host.bake as NonNullable<MachineHost["bake"]>;
+		const name = this.#bakeName(image, sha256);
+		if (bake.find !== undefined) {
+			const find = bake.find.bind(bake);
+			const found = await this.#call(`the lookup of the baked image ${name}`, (ctx) => find(name, ctx), this.#timeouts.createMs);
+			if (!found.ok) throw new BakeFailed(found.error);
+			if (found.value !== undefined) return found.value;
+		}
 		const pid1 = this.host.facts.daemon === "pid1";
 		const now = Date.now();
 		const ends = now + SEED_LIFETIME_MS;
@@ -1127,7 +1153,7 @@ export class HostedProvider implements ComputerProvider {
 	 * A baked image whose daemon was not this create's: no create starts from it again, and the vendor's copy is deleted,
 	 * best effort (the vendor drops it at its end either way).
 	 */
-	async #forgetBaked({ key, image }: { key: string; image: string }): Promise<void> {
+	async #forgetBaked({ key, image }: Baking): Promise<void> {
 		evict(key, image);
 		const bake = this.host.bake;
 		if (bake !== undefined) await this.#call(`the delete of the baked image ${image}`, (ctx) => bake.forget(image, ctx), this.#timeouts.requestMs);
@@ -1343,9 +1369,9 @@ export class HostedProvider implements ComputerProvider {
 	 * Loud, never a quiet install: an image whose daemon changed under its id is the vendor's fault or another's hand,
 	 * and this create's name is spent on it. A child host whose images run ready themselves runs none (#fromBooted).
 	 */
-	async #fromBaked(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: { key: string; image: string }, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	async #fromBaked(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: Baking, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const pid1 = this.host.facts.daemon === "pid1";
-		if (!pid1 && this.host.bake?.boots === true) return this.#fromBooted(spec, ref, commands, sha256, baked, want, signal, mark);
+		if (!pid1 && baked.boots === true) return this.#fromBooted(spec, ref, commands, sha256, baked, want, signal, mark);
 		const at = performance.now();
 		const ran = await runToExit(this.host, ref.id, pid1 ? commands.verify : commands.ready, {
 			ms: this.#timeouts.execMs,
@@ -1369,14 +1395,14 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * #fromBaked where the image ran this create's ready itself as the machine started (MachineBake.boots, MachineRequest
+	 * #fromBaked where the image ran this create's ready itself as the machine started (BakedImage.boots, MachineRequest
 	 * .ready): no command before the daemon's bridge. The daemon's hello stands for ready's words: init starts only once
 	 * the daemon there read back to this create's sha256 and the session buses closed. A daemon that does not answer has
 	 * ready's log read (READY_LOG): one that read another sha256, or none (the image never ran ready), refuses the create
 	 * and forgets the image as #fromBaked does; a bus that would not close is refused in start's words. The buses ready
 	 * closed are not in the create's notes: reading them is a command, time before the computer answers.
 	 */
-	async #fromBooted(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: { key: string; image: string }, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	async #fromBooted(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: Baking, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const started = await this.#start(spec, ref, commands, want, signal, mark, undefined, true);
 		if (started.ok || started.error.code === "aborted") return started;
 		const log = await runToExit(this.host, ref.id, commands.readyLog, { ms: this.#timeouts.requestMs, what: `reading ready's log in ${ref.name}` });
@@ -1396,7 +1422,7 @@ export class HostedProvider implements ComputerProvider {
 	 * (the machine is deleted by #createOnce) and the image forgotten, so the next create installs the daemon and bakes
 	 * anew.
 	 */
-	async #notBaked(baked: { key: string; image: string }, sha256: string, read: string | undefined, none: string): Promise<Result<never>> {
+	async #notBaked(baked: Baking, sha256: string, read: string | undefined, none: string): Promise<Result<never>> {
 		await this.#forgetBaked(baked);
 		const why = read === undefined ? `reads back no sha256 (${none})` : `reads sha256 ${read}, not ${sha256}`;
 		return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);

@@ -318,7 +318,7 @@ const READY_SCRIPT = [
 export const READY_LOG = `${SOCKET_DIR}-ready.log`;
 
 /**
- * The entrypoint a bake hook that boots (MachineBake.boots: Daytona's) gives its images: [l]. A machine a create makes
+ * The entrypoint a bake hook gives the images that boot (BakedImage.boots: Daytona's) [l]. A machine a create makes
  * from one runs that create's ready (MachineRequest.ready, one shell line in the machine's AGENTRUN_READY) as root as it
  * starts, under umask 077, its stdin none and its words to l: the daemon read back and held to the create's sha256, the
  * session buses closed, then init, as the exec path's ready does them, and its exit is ready's. With no AGENTRUN_READY

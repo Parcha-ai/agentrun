@@ -1596,8 +1596,13 @@ entrypoint. Each later create of that snapshot makes a sandbox from `<name>` wit
 sandbox starts, Daytona's daemon runs the entrypoint, which runs `ready` as root: the daemon read back and checked
 against the create's sha256, the session buses closed, then init. The provider runs no toolbox command before the
 daemon's bridge. If the daemon does not answer, the provider reads `ready`'s log (`/run/agentrun-ready.log`), and a
-daemon that read another sha256 refuses the create and drops the image. `forget` deletes both snapshots by id. A GPU
-computer is never baked: Daytona makes it from its GPU snapshot whatever the image.
+daemon that read another sha256 refuses the create and drops the image. If Daytona refuses `<name>` or it fails (its
+pull of the first one's internal ref, say) or is not active in time, it is deleted by its id, `onNote` says so, and the
+image is `<name>-fs` alone: each create runs `ready` as one toolbox command. The names are the same in every process
+(`<prefix>-<account, image, 8 hex>-<daemon's sha256, 12>`), so a process that starts again reads `<name>` first, then
+`<name>-fs`, and uses the one active; one still building is waited for, and one that failed or is half made is deleted
+by its id. `forget` deletes both snapshots by id. A GPU computer is never baked: Daytona makes it from its GPU snapshot
+whatever the image.
 
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
@@ -2131,7 +2136,9 @@ The clouds whose docs say they speak E2B's API, and what each needs. None of the
 
 The steps below are the first create of a template. After it, the provider bakes the template with the daemon
 installed into a filesystem snapshot (`Sandbox.createSnapshot`, `mode: "filesystem"`, named
-`agentrun-seed-<sha256, 12>-<8 hex>`) from a seed sandbox made for it alone, which is killed once the snapshot is made.
+`agentrun-seed-<account and template, 8 hex>-<daemon's sha256, 12>`) from a seed sandbox made for it alone, which is
+killed once the snapshot is made. The name is the same in every process: one that starts again finds it
+(`Sandbox.listSnapshots`) and bakes nothing, and a bake of a name E2B holds builds over that template, never beside it.
 Each later create is a new sandbox from that snapshot, which boots its own kernel. A full snapshot is never used: every
 sandbox made from one resumes the seed's memory, and three read one `boot_id` live on 12-03. A team without filesystem
 snapshots gets a 400, and the bake fails as below. Its one `ready` command reads the daemon back and checks it against the create's sha256, then
