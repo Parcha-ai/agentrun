@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## 0.1.0-beta.126 (2026-12-03)
+
+- A codex session no longer keeps a copy of its history for every turn it took. Each drive left a listener on the session's signal, which lives as long as the session, and the listener held the drive's whole frame: its model proxy with the request it last sent, and the rollout's lines. A run's memory grew with the square of its turns, about 380 MB of heap after 60 short turns, and now grows with its history (100 MB, most of it the test's own store). A codex run now reserves 256 MiB, not 192: Codex's app-server grows with the thread until Codex compacts it, from 37 MB of anon at the first turn to 114 MB with a 2.5 MB request, so a host holds fewer codex runs at once (an 8 GB one 31, not 42). <!-- changes/codex-drive-listeners-run-weight.md -->
+
+## 0.1.0-beta.110 (2026-12-02)
+
+- A run's GenAI trace can now carry its content, opt-in and off by default. With `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` (or the pinned conventions' `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=SPAN_ONLY`, which decides whenever it is set) in the runner's environment, a run's `invoke_agent` span carries its system prompt, the messages its model was given and the model's text (`gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`), and each `execute_tool` span the call's arguments and, for a call that succeeded, its result (`gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`). Every string goes through the run's redactor before it is kept, and each attribute is at most 16,384 bytes. On pi, the model's text is each turn's answer as pi keeps it, and a pi-native tool's result is kept as a host tool's is. Codex's host tool ends now carry their result text, as every other adapter's do (its own built-in tools report none). A workflow's run, a backend SDK run and a native job carry no content yet. No run receives the variable; a run in its own process is told by its runner. Off, every span is byte for byte what it was. With it on, the content is stored in the tracing backend, readable by anyone who can read the project's traces there: see "Content capture" in docs/traces.md. <!-- changes/serve-genai-content-capture.md -->
+
 ## 0.1.0-beta.82 (2026-12-02)
 
 **Breaking:**
