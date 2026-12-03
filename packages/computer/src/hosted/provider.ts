@@ -78,7 +78,7 @@ import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, INSTALL_LINE, INSTALL_REFUSED, installerOf, START_REFUSED } from "./scripts.js";
-import { BakeFailed, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
+import { BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
 
 /** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
 const SEED_MARGIN_MS = 20_000;
@@ -179,10 +179,12 @@ export interface HostedOptions {
 	 * daemon, from a seed machine made for that alone, and the creates after it start from it, the daemon read back
 	 * there and held to their sha256. prefix names the image and its seed, `<prefix>-<8 hex>-<daemon's sha256, 12>`, the 8
 	 * hex the account, host and image's (#bakeName): the same name in every process, so one that starts again finds the
-	 * image (MachineBake.find) instead of baking another. Default agentrun-seed. false: every computer installs the
-	 * daemon. An Archil computer always does.
+	 * image (MachineBake.find) instead of baking another. Default agentrun-seed. sweepAfterMs: where the vendor keeps
+	 * images until they are deleted (MachineBake.images), each bake deletes its group's images of other daemon builds
+	 * unused (or, where the vendor reports no use, made) more than this long ago; default 7 days (BAKE_KEEP_MS). false:
+	 * every computer installs the daemon. An Archil computer always does.
 	 */
-	bake?: false | { prefix?: string };
+	bake?: false | { prefix?: string; sweepAfterMs?: number };
 }
 
 /** The server a dial host's machines reach, and what it holds of them (MachineHost facts.connect "dial"). */
@@ -410,6 +412,8 @@ export class HostedProvider implements ComputerProvider {
 	readonly #mounts: { mounts: MountKind[]; unmounted: Unmounted };
 	/** The bakes' name prefix; none: no computer of this provider's starts from a baked image (HostedOptions.bake). */
 	readonly #bakePrefix: string | undefined;
+	/** The age past which a bake's sweep deletes its group's old builds (HostedOptions.bake sweepAfterMs). */
+	readonly #sweepAfterMs: number;
 
 	constructor(host: MachineHost, options: HostedOptions) {
 		const {
@@ -471,9 +475,12 @@ export class HostedProvider implements ComputerProvider {
 		// Extend only where the end can follow it: the host moves its timer or its deadline label.
 		if (host.extend) this.extend = (ref, ttlMs, context) => this.#extendSerial(ref, ttlMs, context?.signal);
 		const { bake = {} } = options;
-		if (bake !== false && (typeof bake !== "object" || bake === null)) throw new Error(`bake is false or { prefix }, not ${JSON.stringify(bake)}`);
+		if (bake !== false && (typeof bake !== "object" || bake === null)) throw new Error(`bake is false or { prefix, sweepAfterMs }, not ${JSON.stringify(bake)}`);
 		const prefix = bake === false ? undefined : (bake.prefix ?? "agentrun-seed");
 		if (prefix !== undefined && !/^[a-z][a-z0-9-]{0,40}$/.test(prefix)) throw new Error(`bake.prefix must be lowercase letters, digits and -, at most 41, starting with a letter, not ${JSON.stringify(prefix)}`);
+		const sweepAfterMs = bake === false || bake.sweepAfterMs === undefined ? BAKE_KEEP_MS : bake.sweepAfterMs;
+		if (!Number.isSafeInteger(sweepAfterMs) || sweepAfterMs <= 0) throw new Error(`bake.sweepAfterMs must be a whole number of ms above 0, not ${String(sweepAfterMs)}`);
+		this.#sweepAfterMs = sweepAfterMs;
 		// A dial machine fetches the daemon itself, and a host with no exec runs nothing to read it back.
 		this.#bakePrefix = host.bake !== undefined && host.exec !== undefined && host.facts.connect !== "dial" ? prefix : undefined;
 	}
@@ -1160,7 +1167,7 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * Where the host lists its images (MachineBake.images, a vendor that keeps them until they are deleted): this bake's
-	 * group's images of other daemon builds last used more than BAKE_KEEP_MS ago (staleBakes), each deleted by the id the
+	 * group's images of other daemon builds last used more than sweepAfterMs ago (staleBakes), each deleted by the id the
 	 * listing answered; never the current one. Best effort: a failure is said on onNote and the bake stands.
 	 */
 	async #sweepBakes(image: string, name: string, current: string): Promise<void> {
@@ -1171,7 +1178,7 @@ export class HostedProvider implements ComputerProvider {
 		const note = (words: string) => this.#onNote?.({ computer: image, note: `the old baked images ${group}* were not swept: ${words}` });
 		const listed = await this.#call(`the listing of the baked images ${group}*`, (ctx) => images(group, ctx), this.#timeouts.listMs);
 		if (!listed.ok) return note(listed.error.message);
-		for (const old of staleBakes(listed.value, { name, image: current })) {
+		for (const old of staleBakes(listed.value, { name, image: current }, Date.now(), this.#sweepAfterMs)) {
 			const gone = await this.#call(`the delete of the old baked image ${old}`, (ctx) => bake.forget(old, ctx), this.#timeouts.requestMs);
 			if (!gone.ok) note(gone.error.message);
 		}

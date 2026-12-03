@@ -2135,9 +2135,14 @@ computerd at `/opt/agentrun/computerd` (0755, root's, its bytes read back to the
 command reads the daemon back and checks it against the create's sha256, then closes the session buses and starts
 init: no upload and no install ([PROVIDERS.md](PROVIDERS.md), "A baked image"). E2B keeps a snapshot until it is
 deleted, so after each bake the provider lists this key's snapshots of the same account and template
-(`Sandbox.listSnapshots`), reads each one's last use (`GET /templates/{id}`: `lastSpawnedAt`, else `updatedAt`, else
-`createdAt`) and deletes, by the id the listing gave, those of another daemon build unused for more than 7 days, never
-the current build's. A cloud that speaks E2B's API without snapshots fails the bake once every 10 minutes, said on
+(`Sandbox.listSnapshots`: each one's id, `team/name:tag`, and its names, `team/name`), reads each one's template by
+the name it listed (`GET /templates/aliases/{team/name}` for its template id, then `GET /templates/{templateID}`;
+`GET /templates/{snapshot id}` answers 404) and deletes, by the id the listing gave (`Sandbox.deleteSnapshot`), those
+of another daemon build whose `lastSpawnedAt`, else `createdAt`, is more than 7 days old (`bake.sweepAfterMs`), never
+the current build's. Live on 12-03, a sandbox made from a snapshot left its template's `lastSpawnedAt` null and
+`spawnCount` 0, so an E2B snapshot's age counts from its making: an old build still in use by a process of another
+daemon build is deleted all the same, and that process's next create from it fails `not_found`, drops the image and
+installs and bakes again. A cloud that speaks E2B's API without snapshots fails the bake once every 10 minutes, said on
 `onNote`, and installs as before.
 
 Sandboxes resumed from one snapshot share the seed's kernel memory, its `boot_id` too, as plain creates from one E2B

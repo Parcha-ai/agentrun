@@ -974,9 +974,11 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   Archil computers, GPU computers and dial machines always install. A failed bake is said once on `onNote` and tried
   again after 10 minutes; until then, creates install. Where your API keeps images until they are deleted, give
   `images`: the scope's images whose names start with a prefix, each `{ image, name, lastUsedAt? }`, its id as your
-  listing gives it and its last use. After each bake AgentRun lists the bake's own prefix (the name less the daemon's
-  12 hex) and deletes with `forget`, by that id, every image of another daemon build last used more than 7 days ago;
-  never the current build's, never one with no last use, never another name.
+  listing gives it and its last use, or its making where your API reports no use (E2B's does not: a sandbox made from
+  a snapshot leaves its template's `lastSpawnedAt` null, so an E2B snapshot's age counts from its `createdAt`). After
+  each bake AgentRun lists the bake's own prefix (the name less the daemon's 12 hex) and deletes with `forget`, by that
+  id, every image of another daemon build last used more than `bake.sweepAfterMs` ago (`HostedOptions`, 7 days by
+  default); never the current build's, never one with no last use, never another name.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.

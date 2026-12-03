@@ -90,7 +90,7 @@ export interface E2BProviderOptions extends Omit<HostedOptions, "maxLifetimeMs">
 	 * which every connection goes over.
 	 */
 	connect?: "exec" | "dial";
-	/** The fetch of the one call the SDK has no method for (a template's last use, GET /templates/{id}); global fetch by default. */
+	/** The fetch of the two calls the SDK has no method for (a snapshot's template by its name, then the template, for its age); global fetch by default. */
 	fetch?: typeof fetch;
 }
 
@@ -253,7 +253,7 @@ class E2BHost implements MachineHost {
 	readonly #Sandbox: SdkSandboxClass;
 	readonly #connection: E2BConnectionOptions;
 	readonly #requestMs: number;
-	/** E2B's API over fetch, the key in its X-API-KEY header as the SDK sends it: for a template's last use alone (#lastUse). */
+	/** E2B's API over fetch, the key in its X-API-KEY header as the SDK sends it: for a snapshot's template alone (#lastUse). */
 	readonly #rest: Rest;
 	/** Each sandbox create or connect gave, by id, for envd's commands and files: let go of at its delete. */
 	readonly #sandboxes = new Map<string, Sandbox>();
@@ -314,38 +314,45 @@ class E2BHost implements MachineHost {
 
 	/**
 	 * This key's snapshots whose names start with prefix (MachineBake.images), their team and tag aside: listSnapshots
-	 * page by page (E2B lists the key's team's alone), each with the id the listing answered and its last use, read by
-	 * #lastUse. A listing past SNAPSHOT_PAGES pages fails: none is deleted.
+	 * page by page (E2B lists the key's team's alone), each with the id the listing answered (team/name:tag, what
+	 * deleteSnapshot takes) and its last use, read by #lastUse from the name it listed. A listing past SNAPSHOT_PAGES
+	 * pages fails: none is deleted.
 	 */
 	async #listedSnapshots(prefix: string, ctx: HostCall): Promise<ListedBake[]> {
 		const { signal, ...api } = this.#api(ctx.timeoutMs, ctx.signal);
 		const pages = this.#Sandbox.listSnapshots(api);
-		const listed: { image: string; name: string }[] = [];
+		const listed: { image: string; name: string; full: string }[] = [];
 		for (let page = 0; pages.hasNext; page++) {
 			if (page === SNAPSHOT_PAGES) throw new HostError("vendor", `E2B's listing of snapshots ran past ${SNAPSHOT_PAGES} pages`);
 			for (const { snapshotId, names } of await pages.nextItems(signal ? { signal } : {})) {
-				const name = names.map(bareName).find((one) => one.startsWith(prefix));
-				if (name !== undefined) listed.push({ image: snapshotId, name });
+				const full = names.find((one) => bareName(one).startsWith(prefix));
+				if (full !== undefined) listed.push({ image: snapshotId, name: bareName(full), full });
 			}
 		}
 		const read: ListedBake[] = [];
-		for (const one of listed) {
-			const lastUsedAt = await this.#lastUse(one.image, ctx);
-			read.push({ ...one, ...(lastUsedAt === undefined ? {} : { lastUsedAt }) });
+		for (const { image, name, full } of listed) {
+			const lastUsedAt = await this.#lastUse(full, ctx);
+			read.push({ image, name, ...(lastUsedAt === undefined ? {} : { lastUsedAt }) });
 		}
 		return read;
 	}
 
 	/**
-	 * A snapshot's last use: its template's lastSpawnedAt, else (never started from) its updatedAt, else its createdAt,
-	 * the first of them that is a date (GET /templates/{id}, which the SDK has no method for), by the id the listing
-	 * answered. None when the answer has none. A refusal throws.
+	 * A snapshot's last use, from its template (two calls the SDK has no method for): the template's id by the name the
+	 * listing gave (GET /templates/aliases/{team/name}), then the template (GET /templates/{templateID}; it takes no
+	 * snapshot id, team/name:tag, and answers 404). Its lastSpawnedAt, else its createdAt: live on 12-03, a sandbox made
+	 * from a snapshot left lastSpawnedAt null and spawnCount 0, so in practice a snapshot's age counts from its making.
+	 * updatedAt is no use of it. None when the answer has neither. A refusal throws.
 	 */
-	async #lastUse(image: string, ctx: HostCall): Promise<Date | undefined> {
-		const answer = await this.#rest.json("GET", this.#rest.url(`/templates/${encodeURIComponent(image)}`), { timeoutMs: ctx.timeoutMs }, ctx.signal);
+	async #lastUse(full: string, ctx: HostCall): Promise<Date | undefined> {
+		const alias = await this.#rest.json("GET", this.#rest.url(`/templates/aliases/${encodeURIComponent(full)}`), { timeoutMs: ctx.timeoutMs }, ctx.signal);
+		if (!alias.ok) throw new HostError(alias.error.code, alias.error.message);
+		const { templateID } = (alias.value ?? {}) as { templateID?: unknown };
+		if (typeof templateID !== "string" || templateID === "") throw new HostError("vendor", `E2B named no template for the snapshot ${full}`);
+		const answer = await this.#rest.json("GET", this.#rest.url(`/templates/${encodeURIComponent(templateID)}`), { timeoutMs: ctx.timeoutMs }, ctx.signal);
 		if (!answer.ok) throw new HostError(answer.error.code, answer.error.message);
 		const template = (answer.value ?? {}) as Record<string, unknown>;
-		for (const field of ["lastSpawnedAt", "updatedAt", "createdAt"]) {
+		for (const field of ["lastSpawnedAt", "createdAt"]) {
 			const at = typeof template[field] === "string" ? dateOf(template[field]) : undefined;
 			if (at !== undefined) return at;
 		}

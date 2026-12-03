@@ -81,19 +81,22 @@ export function evict(key: string, image: string): void {
 	if (BAKES.get(key)?.image === image) BAKES.delete(key);
 }
 
-/** How long an old daemon build's image is kept past its last use where the vendor keeps images until deleted. */
+/**
+ * How long an old daemon build's image is kept past its last use (or its making, where the vendor reports no use) where
+ * the vendor keeps images until deleted, when HostedOptions.bake gives no sweepAfterMs.
+ */
 export const BAKE_KEEP_MS = 7 * 86_400_000;
 
 /**
  * The images of a listing (MachineBake.images) the adapter deletes: those of this bake's group alone (its prefix and
  * its account, host and image's 8 hex, then another daemon build's 12 hex, nothing else), never the current name or
- * image, and last used more than BAKE_KEEP_MS before now. One with no last use is kept. Answers their listed ids.
+ * image, and last used more than keepMs before now. One with no last use is kept. Answers their listed ids.
  */
-export function staleBakes(listed: readonly ListedBake[], current: { name: string; image: string }, now = Date.now()): string[] {
+export function staleBakes(listed: readonly ListedBake[], current: { name: string; image: string }, now = Date.now(), keepMs = BAKE_KEEP_MS): string[] {
 	const group = current.name.slice(0, current.name.lastIndexOf("-"));
 	const ours = new RegExp(`^${group.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-[0-9a-f]{12}$`);
 	return listed
-		.filter(({ image, name, lastUsedAt }) => ours.test(name) && name !== current.name && image !== current.image && lastUsedAt !== undefined && now - lastUsedAt.getTime() > BAKE_KEEP_MS)
+		.filter(({ image, name, lastUsedAt }) => ours.test(name) && name !== current.name && image !== current.image && lastUsedAt !== undefined && now - lastUsedAt.getTime() > keepMs)
 		.map(({ image }) => image);
 }
 
