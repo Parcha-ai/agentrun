@@ -114,6 +114,7 @@ import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.
 import { heardOf, keyRefusalsWriter, runnerWords } from "../key-refusals.js";
 import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
+import { serveFile } from "../serve-file.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
 export const RUNAS_HELPER = "/usr/local/bin/agentrun-runas";
@@ -800,6 +801,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
    *  anything writes there; its end sweeps it again at the claim's release, after the computer's release and before the
    *  Archil claim's (registered after archilOf's). Each claim opens its own: a handle is never another claim's. */
   let opened: ReturnType<typeof openedAtUse> | undefined;
+  /** The open made the run's folder (RunWorkspace.rootMade): the inputs look for nothing in it. */
+  let rootMade = false;
   const runWorkspace = async (): Promise<Workspace> => {
     const made = await archilOf();
     if (!opened) {
@@ -809,6 +812,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
           : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, log }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
+        rootMade = ws.rootMade === true;
         return ws;
       });
       releases.push(() => at.end());
@@ -1251,7 +1255,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // The run's uploads and its opening message (uploads.ts placeRunInputs), placed by this runner before the run's
       // process starts: their hold is the server's alone. The claim's first use of its Workspace, so its open (Mode 2's
       // start sweep) comes before the run's process can write there.
-      await placeRunInputs(deps.data, claim.runId, await runWorkspace(), filesToCopy(launch), messageText(launch.input));
+      const workspace = await runWorkspace();
+      await placeRunInputs(deps.data, claim.runId, workspace, filesToCopy(launch), messageText(launch.input), rootMade);
     }),
     release: () => projectRelease ??= (async () => {
       projectReleased = true; projectGate?.close();
@@ -1287,7 +1292,7 @@ export interface ChildLoopsOptions {
 }
 
 /** The node and module a run's process starts with. */
-export const childArgv = (): string[] => [process.execPath, "--import", new URL("../secrets.js", import.meta.url).pathname, new URL("./run-child.js", import.meta.url).pathname];
+export const childArgv = (): string[] => [process.execPath, "--import", serveFile("dist/secrets.js").pathname, serveFile("dist/runner/run-child.js").pathname];
 
 /** Whether a run stays in its runner's process rather than one of its own: one that runs no agent's code or tool here.
  *  A built-in learning run (its launch names harness "learning"): its grade is one ask through the runner's model route,

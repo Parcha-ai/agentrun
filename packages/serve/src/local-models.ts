@@ -30,6 +30,14 @@ const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0
 const GEMINI_4_CONTEXT = 1_048_576;
 const GEMINI_4_OUTPUT = 65_536;
 
+/** OpenAI's price of GPT-5.6 Sol, USD per million tokens: $5 input, $0.50 cached input, $30 output, and a request whose
+ *  input passes 272k tokens at 2x input (cached input too) and 1.5x output, with no promotion
+ *  (https://developers.openai.com/api/docs/models/gpt-5.6-sol, read 2026-12-03). The model gateway bills it at this
+ *  price on both of its routes (OpenAI's and Azure AI Foundry's). A cache write is input, at the input price, as OpenAI
+ *  bills it. pi-ai 1.5.2 and 1.7.0 still list $4 / $20 / $0.40, OpenAI's price cut, which ran at least to 2026-11-21 and
+ *  is over. */
+export const GPT_5_6_SOL_PRICE = { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5, tiers: [{ inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 10 }] };
+
 /** What serve sets over pi-ai's own catalog entries, by provider and id: a price (`cost`), and how the model takes its
  *  tools (`toolsAs`, absent: native). pi-ai 1.5.0 lists particle-ai/particle-1 at
  *  OpenRouter's current promotional price ($0.05 input, $0.003 cache read, $0.50 output). A run's cap holds each request
@@ -47,6 +55,12 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "google", id: "gemini-4-argon", cost: { ...GEMINI_4_ARGON_PRICE } },
   { provider: "google-vertex", id: "gemini-4-argon", cost: { ...GEMINI_4_ARGON_VERTEX_PRICE } },
   { provider: "openrouter", id: "google/gemini-4-argon", cost: { ...GEMINI_4_ARGON_PRICE } },
+  // GPT-5.6 Sol: pi-ai lists OpenAI's ended price cut ($4 / $20) under every provider. OpenAI's own provider, Azure's and
+  // OpenRouter's (each bills OpenAI's price) take the current one. A gateway id names no provider and is priced at the
+  // highest entry listed (model.ts listedPrice), OpenAI's, so a run on the gateway is held and booked at its price.
+  { provider: "openai", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
+  { provider: "azure", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
+  { provider: "openrouter", id: "openai/gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
 ];
 
 /** `list` with each overridden model's price in place of the catalog's, whole: a field of the catalog's cost the override

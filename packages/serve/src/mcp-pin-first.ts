@@ -16,6 +16,7 @@ import { type McpServersOverStore, mcpServersOverStore } from "./mcp-servers-sto
 import { SEAL_KEY_ENV } from "./tool-keys.js";
 import { mcpNameOf } from "./tool-names.js";
 import { type GithubAppAccess, GITHUB_UNUSABLE } from "./runner/mcp-github.js";
+import { serveFile } from "./serve-file.js";
 
 /** One server's listing as a save pins it (McpServersOverStore.pinListing); undefined when no such server is saved. */
 export type PinListing = Awaited<ReturnType<McpServersOverStore["pinListing"]>>;
@@ -84,7 +85,7 @@ export function registryListing(store: Parameters<typeof mcpServersOverStore>[0]
   const minted: string[] = [];
   let listing = 0;
   const open = async () => {
-    const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    const { version } = JSON.parse(await readFile(serveFile("package.json"), "utf8")) as { version: string };
     const opened = mcpServersOverStore(store, { [SEAL_KEY_ENV]: sealKey.toString("base64") }, version, network);
     opened.attach("", "", loopback, own);
     if (appOrigin) opened.appOrigin = appOrigin;

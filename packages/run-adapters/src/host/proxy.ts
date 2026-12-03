@@ -153,6 +153,9 @@ export interface ProviderPolicy {
    *  count that failed or said none. That request's input bound when it is below the byte bound. Undefined: the body has
    *  no local count (a model whose tokenizer the policy does not have), and keeps its byte bound. Absent: never counted. */
   countInputLocally?(body: Record<string, unknown>): Promise<number | undefined> | number | undefined;
+  /** What the session's first request would otherwise wait on (the local count's vocabulary: o200kLoad), started when
+   *  the proxy starts. Never awaited and never throws: a failure is left for that request, which meets it as before. */
+  prepare?(): void;
   /** The most input tokens the body `apply` returned can be billed for, from `earlier`, the session's last request on
    *  the same model whose answer reported what its whole input billed (`messagesInputAfter`, `responsesInputAfter`): for a request the provider
    *  did not count, its input bound when it is below its other bounds. Undefined: the earlier request says nothing of this
@@ -1479,6 +1482,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   if (!key) throw new Error("agentrun-kernel: a model proxy needs the session's key");
   const wrongHeaders = hostHeaderProblems(options.headers);
   if (wrongHeaders.length) throw new Error(`agentrun-kernel: ${wrongHeaders.join("; ")}`);
+  policy.prepare?.();
   const hostHeaders = { ...options.headers };
   const forward = options.fetch ?? fetch;
   const origin = baseOf(options.origin);

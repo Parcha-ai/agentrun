@@ -38,13 +38,14 @@ import { webFixtureOf } from "./web-fake.js";
 import { workspaceNow } from "./workspace-scope.js";
 import { APPROVALS, type Approvals } from "./approvals.js";
 import { agreeOnOf, type LearningSetting, learningSettingIssue, learningSettingOf, pathSegments } from "./learning-setting.js";
+import { serveFile } from "./serve-file.js";
 
 /** The packages this server ships. */
 /** What applying a template reads of the server beyond its package (server.ts wires it): the GitHub connection, the
  *  App's id, slug and installations (github-connection.ts), never a secret; undefined when GitHub is not connected. */
 export type TemplatesDeps = { githubConnection: () => GitHubConnectionView | undefined };
 
-export const TEMPLATES_DIR = fileURLToPath(new URL("../templates/", import.meta.url));
+export const TEMPLATES_DIR = fileURLToPath(serveFile("templates/"));
 export const MANIFEST = "agent.md";
 
 /** A package's model tier, mapped to the server's own (model.ts Tier: AGENT_MODEL_FAST, AGENT_MODEL, AGENT_MODEL_STRONG). */

@@ -1,6 +1,6 @@
 // A runner's metrics as log lines, in the server's one log format (print.ts logLine: `at=<ISO> event=<name> key=value`),
 // so a log-based metric counts them or reads a figure from them with no metrics server. Runner names, run ids, epochs,
-// causes and numbers only: never a prompt, a key, a path or a customer's word. Nine lines:
+// causes and numbers only: never a prompt, a key, a path or a customer's word. Ten lines:
 //
 // - `runner_claimed runner run epoch from`, one per claim; `took_over=1` when it took the run over from a runner whose
 //   lease ran out (`lost_runner`, that runner): the run's earlier runner died or lost its claim.
@@ -26,6 +26,8 @@
 // - `runner_census_retry_failed runner run cause ms files bytes`, when that one retry made no census either or could not
 //   write it (`cause=moved`: a message or a later census replaced the marker first). Its own event, so the count of
 //   `runner_census_failed` stays one per end.
+// - `runner_run_lost_too_often runner run epoch lost`, one per run ended failed at a claim because its turn had lost
+//   its runner `lost` times in a row (runner.ts lostInARow): a turn that takes runners down. Worth an alert too.
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { logLine } from "../print.js";
 import { stepLine } from "../step-marks.js";
@@ -52,6 +54,8 @@ export function metricLine(runner: string, event: RunnerEvent): string | undefin
       return logLine("runner_claim_revived", { runner, run: event.runId, epoch: event.epoch, late_ms: Math.round(event.lateMs) });
     case "drained":
       return logLine("runner_drained", { runner, ms: event.ms, held: event.held, left: event.left });
+    case "lost-too-often":
+      return logLine("runner_run_lost_too_often", { runner, run: event.runId, epoch: event.epoch, lost: event.lost });
     case "census-failed":
       return logLine("runner_census_failed", { runner, run: event.runId, cause: event.cause, ms: event.ms, files: event.files, bytes: event.bytes });
     case "step":

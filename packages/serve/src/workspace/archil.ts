@@ -584,15 +584,25 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
-  /** The root made on the disk when it is not there yet; one already there is not put again, so a computer whose mount
-   *  holds it (Archil's write delegation refuses a put there) never stands in the way. A failure throws, in Archil's words. */
-  async ensureRoot(): Promise<void> {
+  /** The root made on the disk when it is not there yet: true when this call made it. One already there is not put
+   *  again, so a computer whose mount holds it (Archil's write delegation refuses a put there) never stands in the way.
+   *  A root not there is made from the top down: the folder above it is put first (a fresh run has neither, and a put
+   *  under a folder not there is 404 on an Archil that makes no parent, which #put then walks up from), so the root's
+   *  own put lands at once. That first put is only a head start: whatever it meets, the root's put decides. A failure
+   *  throws, in Archil's words. */
+  async ensureRoot(): Promise<boolean> {
     const marker = `${this.#root}/`;
     try {
       for await (const page of this.#pages(this.#root, false)) {
-        if (page.commonPrefixes.includes(marker) || page.objects.some((o) => o.key === marker)) return;
+        if (page.commonPrefixes.includes(marker) || page.objects.some((o) => o.key === marker)) return false;
+      }
+      const cut = this.#root.lastIndexOf("/");
+      if (cut > 0) {
+        const above = `${this.#root.slice(0, cut)}/`;
+        await this.#put(above, () => this.#disk.putObject(above, new Uint8Array(0))).catch(() => undefined);
       }
       await this.#put(marker, () => this.#disk.putObject(marker, new Uint8Array(0)));
+      return true;
     } catch (error) {
       throw this.#failed(error, "", "mkdir");
     }

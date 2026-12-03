@@ -11,7 +11,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, 
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { agent, claimsAfterRow, client, FAST_BEATS, follow, serve, webhookLookup, whenFree, withEnv } from "./support.mjs";
 
@@ -23,9 +23,14 @@ const FAUX_MCP = new URL("./fixtures/faux-mcp.mjs", import.meta.url).pathname;
 const FAUX_CHANNEL = new URL("./fixtures/faux-channel.mjs", import.meta.url).pathname;
 const TOKEN = `not-a-secret-${"run-child-e2e-0123"}`;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const scratchDir = (t, prefix) => {
+// Each test's scratch folder goes once the file's tests are done, never in the test's own hooks: those run in the order they
+// were added and stop at the first that throws, so a folder made before the test's server was removed while that server still
+// wrote into it (ENOTEMPTY), and the server's close after it never ran, its runner holding the file open until CI's timeout.
+const scratch = [];
+after(() => Promise.all(scratch.map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 5 }))));
+const scratchDir = (prefix) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), prefix));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  scratch.push(dir);
   return dir;
 };
 const answerOf = async (api, runId) => (await api("GET", `/runs/${runId}`)).body.result?.final_answer;
@@ -39,7 +44,7 @@ async function started(api, id, extra, body) {
 }
 
 test("a run's process reads the upload its start named, at inputs/<path> in its work folder", { timeout: 120_000 }, async (t) => {
-  const reader = join(scratchDir(t, "child-reader-"), "faux-reader.mjs");
+  const reader = join(scratchDir("child-reader-"), "faux-reader.mjs");
   writeFileSync(reader, `const textOf = (m) => (typeof m?.content === "string" ? m.content : (m?.content ?? []).map((c) => (c.type === "text" ? c.text : "")).join(""));
 export default function reply(context, faux) {
   const last = context.messages.at(-1);
@@ -107,7 +112,7 @@ test("an SDK backend run whose deadline passed is closed by its runner and ends 
 });
 
 test("a slot whose reap does not end every process of its user is retired before any run starts on it: the helper is never asked to run the run there", { timeout: 60_000 }, async (t) => {
-  const dir = scratchDir(t, "runas-");
+  const dir = scratchDir("runas-");
   const helper = join(dir, "agentrun-runas");
   writeFileSync(helper, `#!/bin/sh\necho "$*" >> "$(dirname "$0")/log"\ncase "$1" in\ncheck) exit 0 ;;\nreap) echo "a process of the slot's user is still alive" >&2; exit 1 ;;\nesac\nexit 0\n`);
   chmodSync(helper, 0o755);
@@ -138,7 +143,7 @@ test("a slot whose reap does not end every process of its user is retired before
 test("a claim that finds the run's folders shut by its last slot (a runner that ended before giving them back) takes them back before it lays anything, and the run completes", { timeout: 90_000 }, async (t) => {
   const { FAUX, startInProcessRunner } = await import("./support.mjs");
   const { runTops } = await import("../dist/runner/run-child-host.js");
-  const dir = scratchDir(t, "runas-resume-");
+  const dir = scratchDir("runas-resume-");
   const helper = join(dir, "agentrun-runas");
   // The image's helper, stood in for: every call logged; `own runner` reopens what it is given (the server's user owns
   // it again), `run` becomes the run's process, the rest succeed.
@@ -168,7 +173,7 @@ test("a claim that finds the run's folders shut by its last slot (a runner that 
 
 test("where runs have users of their own, a claude-agent run on AgentRun's own Claude Code login folder with no model_key of its own is claimed and handed to the helper as a run of its slot's user, the login's token in none of its arguments: never refused, never a hang", { timeout: 90_000 }, async (t) => {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
-  const dir = scratchDir(t, "runas-login-");
+  const dir = scratchDir("runas-login-");
   const helper = join(dir, "agentrun-runas");
   // The image's helper, stood in for: every call logged, none run, so the run's process never starts and the run ends.
   writeFileSync(helper, `#!/bin/sh\necho "$*" >> "$(dirname "$0")/log"\nexit 0\n`);
@@ -196,7 +201,7 @@ test("where runs have users of their own, a claude-agent run on AgentRun's own C
 });
 
 test("a lost create's recovery under way in a run's process when its loop ends is waited for there: the browser it finds is released before the process exits", { timeout: 120_000 }, async (t) => {
-  const dir = scratchDir(t, "child-recovery-");
+  const dir = scratchDir("child-recovery-");
   const pidFile = join(dir, "pid");
   const releasedFile = join(dir, "released");
   const computer = new URL("../../computer/dist/index.js", import.meta.url).href;
@@ -236,7 +241,7 @@ export default function reply(context, faux) {
 });
 
 test("the server started with its runner beside it (serveWithRunner) runs each run in a process of its own", { timeout: 90_000 }, async (t) => {
-  const data = join(scratchDir(t, "beside-"), "agents");
+  const data = join(scratchDir("beside-"), "agents");
   const started_ = await serveWithRunner({ data, port: 0, faux: FAUX_CHANNEL, drainTimeout: "5s", mcpLoopback: true, webhookLookup });
   t.after(() => started_.close());
   const api = client(started_.serve.baseUrl, started_.serve.token);
@@ -250,7 +255,7 @@ test("the server started with its runner beside it (serveWithRunner) runs each r
 test("a person's stop of a run in a process of its own, its browser's release never answering, books the cut's charge and writes the cut before the runner ends the process", { timeout: 180_000 }, async (t) => {
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { journalRecords } = await import("../dist/runner/journal-reader.js");
-  const dir = scratchDir(t, "child-stop-cut-");
+  const dir = scratchDir("child-stop-cut-");
   // The vendor is asked to release the session and never answers until the test lets it go (faux-browser.mjs).
   const hold = join(dir, "let-go");
   t.after(() => existsSync(dir) && writeFileSync(hold, ""));
@@ -289,7 +294,7 @@ test("a run in a process of its own takes its runner's release margin: a cut who
   const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
   const { journalRecords } = await import("../dist/runner/journal-reader.js");
   const { RELEASE_MARGIN_MS } = await import("../dist/runner/loop-contract.js");
-  const dir = scratchDir(t, "child-margin-");
+  const dir = scratchDir("child-margin-");
   // The vendor's release never answers, so the release is cut; the cut's booking then hangs on the vendor's list (its
   // let-go of the run's unheld sessions), so the cut is written only once the release's margin is over (faux-browser.mjs).
   const hold = join(dir, "let-go");
@@ -344,7 +349,7 @@ test("a run's process: a raise its loop refuses (not above the cap) on a run par
 });
 
 test("where runs have users of their own, a run reopened by a message while its last process's slot is still reaped starts its next process only once that cleanup is done: its folders and TMPDIR survive it", { timeout: 120_000 }, async (t) => {
-  const dir = scratchDir(t, "runas-reopen-");
+  const dir = scratchDir("runas-reopen-");
   const helper = join(dir, "agentrun-runas");
   // The image's helper, stood in for: every call logged, `run` becomes the run's process, and a slot's reap after a run of
   // it is slow (its processes killed one by one), so the run's end commit lands well before its claim lets go. Its 3 s is
@@ -403,7 +408,7 @@ test("a person's stop of a run in a process of its own, sent in its runner's dra
   const { journalRecords } = await import("../dist/runner/journal-reader.js");
   const { RELEASE_MARGIN_MS } = await import("../dist/runner/loop-contract.js");
   const { runnerStopBy } = await import("../dist/runner/runner.js");
-  const dir = scratchDir(t, "child-close-stop-");
+  const dir = scratchDir("child-close-stop-");
   const hold = join(dir, "let-go");
   t.after(() => existsSync(dir) && writeFileSync(hold, ""));
   withEnv(t, { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_RELEASE_HOLD: hold }, ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "FAUX_BROWSER_RELEASE_HOLD", "FAUX_BROWSER_PROVIDER"]);
