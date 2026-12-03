@@ -1128,6 +1128,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
@@ -1496,6 +1501,11 @@ export interface components {
       needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
+      allowance?: {
+        provider: string | null;
+        allowance_left_usd: number | null;
+        pool_left_usd: number;
+      };
       said: string;
       at: string;
       node?: string | null;
