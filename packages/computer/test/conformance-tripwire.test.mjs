@@ -17,10 +17,10 @@ const reasons = (report) => Object.fromEntries(report.results.filter((r) => r.re
 
 /**
  * The fake provider, each create answering with a tripwire that settles `settle()` 50 ms later. `events` keeps, in order,
- * each computer's create, its tripwire's settling, each connect to it and each release of it.
+ * each computer's create, its tripwire's settling, each connect to it and each release of it. `options`: the fake's.
  */
-function tripwired(settle) {
-  const fake = fakeComputers();
+function tripwired(settle, options = {}) {
+  const fake = fakeComputers(options);
   const events = [];
   const base = fake.provider;
   const provider = {
@@ -101,3 +101,45 @@ for (const [what, settle, words] of [
     assert.deepEqual(fake.alive(), []);
   });
 }
+
+// A case that judges whether create made a computer sees the create's own outcome, never the tripwire's: a computer
+// made where it should not have been is made, whatever its tripwire then read. Each such computer is still released
+// only after its tripwire settled.
+// Each computer's events from its create on: no-key-in-errors also calls the planted provider with the run's own ref,
+// whose name a fake of its own may share.
+const releasedAfterSettling = (events) => {
+  for (const [name, all] of byComputer(events)) {
+    const seen = all.slice(Math.max(0, all.indexOf("create")));
+    const settled = seen.findIndex((event) => event.startsWith("tripwire "));
+    const released = seen.indexOf("release");
+    assert.notEqual(released, -1, `${name} is deleted: ${seen.join(", ")}`);
+    assert.equal(settled !== -1 && released > settled, true, `${name} is deleted after its tripwire settled: ${seen.join(", ")}`);
+  }
+};
+const FAILED = () => ({ ok: false, error: { code: "refused", message: WORDS } });
+
+test("health.no-key-in-errors fails a provider that makes a computer with planted secrets, though that computer's tripwire failed", async () => {
+  const secret = "agentrun-planted-0123456789abcdef01234567";
+  const fake = fakeComputers();
+  const planted = tripwired(FAILED);
+  const report = await runConformance(fake.provider, {
+    image: IMAGE,
+    cases: conformanceCases.filter((c) => c.id === "health.no-key-in-errors"),
+    planted: async () => ({ provider: planted.provider, secrets: [secret] }),
+  });
+  assert.equal(statuses(report)["health.no-key-in-errors"], "fail", JSON.stringify(reasons(report)));
+  assert.match(reasons(report)["health.no-key-in-errors"], /create with a planted secret made no computer/);
+  assert.equal(planted.events.some((event) => event.startsWith("create ")), true, planted.events.join(", "));
+  releasedAfterSettling(planted.events);
+  assert.deepEqual(planted.fake.alive(), []);
+  assert.deepEqual(fake.alive(), []);
+});
+
+test("provider.check-refuses fails a provider whose create makes a computer check refused, though that computer's tripwire failed", async () => {
+  const { fake, events, provider } = tripwired(FAILED, { createIgnoresCheck: true, lifetime: "vendor" });
+  const report = await runConformance(provider, { image: IMAGE, cases: conformanceCases.filter((c) => c.id === "provider.check-refuses") });
+  assert.equal(statuses(report)["provider.check-refuses"], "fail", JSON.stringify(reasons(report)));
+  assert.match(reasons(report)["provider.check-refuses"], /expected an error \(refused\), got ok/);
+  releasedAfterSettling(events);
+  assert.deepEqual(fake.alive(), []);
+});
