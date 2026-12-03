@@ -71,7 +71,15 @@ const DISK = /^(?:dsk-[0-9a-f]{16}|[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}\/[A-Za-z0-
  */
 export const ARCHIL_REGION = "[a-z0-9]+-[a-z0-9][a-z0-9-]{0,62}";
 const REGION = new RegExp(`^${ARCHIL_REGION}$`);
-const FOLDER = /^agents\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/runs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/work$/;
+/**
+ * The folders an Archil mount may name: a run's work folder, agents/<agent>/runs/<run>/work (its run is group 2), or,
+ * EXPERIMENTAL (a Codex pane), its agent's workspace, agents/<agent>/workspace, which every pane of the agent mounts in
+ * place of its run's (group 2 undefined: it carries no run). The helper's `matches` (box/agentrun-archil) reads the same.
+ */
+const FOLDER = /^agents\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/(?:runs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/work|workspace)$/;
+/** A recorded mount's place (MOUNT_LABEL's `place`): its run's work folder, or its agent's workspace. */
+type Place = "run" | "workspace";
+const folderAt = (agent: string, run: string, place: Place) => (place === "workspace" ? `agents/${agent}/workspace` : `agents/${agent}/runs/${run}/work`);
 const TOKEN = /^[A-Za-z0-9._~+/=-]{16,4096}$/;
 
 /**
@@ -96,8 +104,9 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	if (!DISK.test(text(mount.disk))) refuse("mount", "mount.disk is a disk id (dsk- and 16 hex digits) or owner/name");
 	if (!REGION.test(text(mount.region))) refuse("mount", "mount.region is a provider, a dash and its region, such as aws-us-east-1");
 	const folder = FOLDER.exec(text(mount.folder));
-	if (folder === null) refuse("mount", "mount.folder is agents/<agent>/runs/<run>/work, nothing else");
-	else if (runWrong === undefined && folder[2] !== run) refuse("mount", `mount.folder is run ${folder[2]}'s folder, not the run this computer is labelled for (${RUN_LABEL})`);
+	if (folder === null) refuse("mount", "mount.folder is agents/<agent>/runs/<run>/work or agents/<agent>/workspace, nothing else");
+	// An agent's workspace carries no run: the folder's run is held to the labelled run where it names one.
+	else if (runWrong === undefined && folder[2] !== undefined && folder[2] !== run) refuse("mount", `mount.folder is run ${folder[2]}'s folder, not the run this computer is labelled for (${RUN_LABEL})`);
 	if (!TOKEN.test(text(mount.token))) refuse("mount", "mount.token is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
 	return found;
 }
@@ -438,10 +447,13 @@ export function syncingClient(client: ComputerClient, once: () => Promise<Result
 
 /**
  * The label an Archil computer carries its mount in: kind, disk, region and the folder's agent as JSON, never the token.
- * The folder's run is the computer's agentrun.run label (check holds them equal), so the label does not repeat it.
+ * A run folder's run is the computer's agentrun.run label (check holds them equal), so the label does not repeat it, and
+ * its label is as an earlier build wrote it; an agent's workspace adds `place: "workspace"`, so it reads back as itself.
  */
 export function archilLabels(mount: ArchilMount): Record<string, string> {
-	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: FOLDER.exec(mount.folder)?.[1] ?? "" }) };
+	const folder = FOLDER.exec(mount.folder);
+	const place = folder !== null && folder[2] === undefined ? { place: "workspace" } : {};
+	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: folder?.[1] ?? "", ...place }) };
 }
 
 /**
@@ -452,10 +464,14 @@ export function recordedMount(labels: Record<string, string> | undefined): Recor
 	const text = labels?.[MOUNT_LABEL];
 	if (text === undefined) return undefined;
 	try {
-		const { kind, disk, region, agent, ...rest } = (JSON.parse(text) ?? {}) as Record<string, unknown>;
-		if (kind === "sync") return disk === undefined && region === undefined && agent === undefined && Object.keys(rest).length === 0 ? { kind } : undefined;
+		const parsed = (JSON.parse(text) ?? {}) as Record<string, unknown>;
+		const { kind, disk, region, agent, place: written, ...rest } = parsed;
+		if (kind === "sync") return disk === undefined && region === undefined && agent === undefined && !("place" in parsed) && Object.keys(rest).length === 0 ? { kind } : undefined;
+		// An earlier build's label has no place: a run folder's. A place written is "run" or "workspace", nothing else.
+		const place = "place" in parsed ? written : "run";
 		const run = labels?.[RUN_LABEL];
-		const folder = `agents/${String(agent)}/runs/${String(run)}/work`;
+		if (place !== "run" && place !== "workspace") return undefined;
+		const folder = folderAt(String(agent), String(run), place);
 		if (kind !== "archil" || typeof disk !== "string" || typeof region !== "string" || typeof agent !== "string" || typeof run !== "string" || Object.keys(rest).length > 0 || !FOLDER.test(folder)) return undefined;
 		return { kind, disk, region, folder };
 	} catch {

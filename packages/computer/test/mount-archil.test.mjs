@@ -84,6 +84,35 @@ test("archilRefusals: an Archil spec takes the run and epoch labels, the helper'
 	assert.deepEqual(archilRefusals({ ...SPEC, mount: { kind: "bind", path: "/x" } }), [], "a bind is not this rule's");
 });
 
+// EXPERIMENTAL (a Codex pane): an agent's workspace, agents/<agent>/workspace, the one folder each pane of the agent
+// mounts in place of its run's. It carries no run, so the run label's equality is a run folder's rule alone.
+const WORKSPACE_MOUNT = { ...MOUNT, folder: "agents/a1/workspace" };
+
+test("archilRefusals: an agent's workspace folder passes; a run folder of another run is still refused; nothing else of the workspace's shape passes", () => {
+	assert.deepEqual(archilRefusals({ ...SPEC, mount: WORKSPACE_MOUNT }), [], "agents/<agent>/workspace, under the run's labels");
+	assert.ok(archilRefusals({ ...SPEC, labels: { [EPOCH_LABEL]: "3" }, mount: WORKSPACE_MOUNT }).some(({ message }) => /agentrun\.run/.test(message)), "still made for a run: its label is required");
+	assert.ok(archilRefusals({ ...SPEC, mount: { ...MOUNT, folder: "agents/a1/runs/r2/work" } }).some(({ message }) => /run r2.*agentrun\.run/.test(message)), "another run's folder");
+	for (const folder of ["agents/a1/workspace/", "agents/a1/workspace/x", "agents/a1/workspaces", "agents/../workspace", "agents//workspace", "agents/.a/workspace", "agents/a1/runs/r1/workspace", "agents/a1/work", "workspace", "/agents/a1/workspace"]) {
+		const refusals = archilRefusals({ ...SPEC, mount: { ...MOUNT, folder } });
+		assert.ok(refusals.some(({ field, message }) => field === "mount" && /mount\.folder/.test(message)), `${folder}: ${JSON.stringify(refusals)}`);
+	}
+});
+
+test("archilLabels and recordedMount round-trip an agent's workspace as well as a run's folder; a run folder's label is as before", () => {
+	const run = archilLabels(MOUNT);
+	assert.equal(run[MOUNT_LABEL], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1" }), "a run folder's label unchanged: an earlier build's reads the same");
+	assert.deepEqual(recordedMount({ ...LABELS, ...run }), { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: MOUNT.folder });
+	const workspace = archilLabels(WORKSPACE_MOUNT);
+	assert.equal(workspace[MOUNT_LABEL], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "workspace" }));
+	noToken(workspace, "the workspace's label");
+	assert.deepEqual(recordedMount({ ...LABELS, ...workspace }), { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: WORKSPACE_MOUNT.folder });
+	assert.deepEqual(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "run" }) }), { kind: "archil", disk: MOUNT.disk, region: MOUNT.region, folder: MOUNT.folder }, "place run names the run's");
+	for (const place of ["work", "agents/a1/workspace", "", 7, null]) assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place }) }), undefined, `place ${JSON.stringify(place)} is no place this provider writes`);
+	const line = `${MOUNT.disk}:/${WORKSPACE_MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
+	const read = archilReadBack({ mounts: `proc /proc proc rw,hidepid=invisible 0 0\n${line}\n`, epoch: 3, served: true, recorded: recordedMount({ ...LABELS, ...workspace }) });
+	assert.deepEqual(read, computer.readBackOf(WORKSPACE_MOUNT, 3), "the mount table reads the workspace back");
+});
+
 test("archilMount's preflight gives the helper back to root, 0755, a regular file never through a link, before it reads the helper's sha256", async () => {
 	// The E2B live run: E2B's template build left the helper -rwxrwxrwx at run time, though the recipe chmods it 0755
 	// and the build's own check passed. Root restores owner and mode first; the sha256 then proves it is the package's
