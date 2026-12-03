@@ -490,3 +490,23 @@ test("a pinned endpoint's call over the run's cap parks the run on its cap, the 
   assert.equal(run.row.state, "parked", JSON.stringify(run.row));
   assert.deepEqual(sent(), [], "never sent");
 });
+
+test("a run launched with a monid allowance pays its pinned endpoint's calls from it: the first call is sent and booked charged by monid, the second, past monid's allowance with no pool, parks the run unsent", async (t) => {
+  const sent = callLog(t);
+  const call = { call: "monid__apollo__people__match", args: ARGS };
+  // A $1.03 cap that is all allowances: monid's $0.03 and anthropic's $1, no pool. One $0.026 call fits monid's alone.
+  const limits = { time_usd: 0, other_usd: 0, allowances: [{ provider: "monid", usd: 0.03 }, { provider: "anthropic", usd: 1 }] };
+  const run = await monidRun(t, { tools: [MATCH], pin: { [MATCH]: PIN[MATCH] }, toolSettings: { [MATCH]: { permission: "allow" } }, launch: { max_cost_usd: 1.03, limits }, script: [call, call, { say: "done" }] });
+  assert.equal(run.row.state, "parked", JSON.stringify(run.row));
+  assert.deepEqual(sent().map((one) => one.path), ["/v1/run"], "the first sent, the second never");
+  const costs = paidBookings(run.records.entries).filter((row) => row.kind === "agentrun.tool_cost" && row.tool === MATCH).map((row) => [row.charged_by, row.usd]);
+  assert.deepEqual(costs, [["monid", 0.026]], JSON.stringify(costs));
+});
+
+test("a run launched with no monid allowance and no pool parks on its first pinned endpoint's call, unsent: monid's calls never draw another provider's allowance", async (t) => {
+  const sent = callLog(t);
+  const limits = { time_usd: 0, other_usd: 0, allowances: [{ provider: "anthropic", usd: 1 }] };
+  const run = await monidRun(t, { tools: [MATCH], pin: { [MATCH]: PIN[MATCH] }, toolSettings: { [MATCH]: { permission: "allow" } }, launch: { max_cost_usd: 1, limits }, script: [{ call: "monid__apollo__people__match", args: ARGS }, { say: "done" }] });
+  assert.equal(run.row.state, "parked", JSON.stringify(run.row));
+  assert.deepEqual(sent(), [], "never sent");
+});
