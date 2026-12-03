@@ -10,7 +10,8 @@ import { boxE2bTemplate } from "./box-image.js";
 import { E2B } from "./descriptors/e2b.js";
 import { DEADLINE_LABEL, show } from "./drift.js";
 import { installedProxy, type ProxyEnv, proxyFor, proxyForDomain } from "./env-proxy.js";
-import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { createHash } from "node:crypto";
+import { type HostCall, HostError, type HostFacts, type Machine, type MachineBake, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { deadlineOf, HostedProvider, type HostedOptions, type HostedTimeouts, isoOf, MAX_LABEL, timeoutsOf } from "./hosted/provider.js";
 import { httpsBase } from "./hosted/rest.js";
 import { dialLaunch } from "./hosted/scripts.js";
@@ -270,6 +271,30 @@ class E2BHost implements MachineHost {
 			this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
 			this.upload = (id, path, bytes, ctx) => this.#upload(id, path, bytes, ctx);
 		}
+		// Snapshots where the SDK has them (e2b 2.x's Sandbox.createSnapshot and deleteSnapshot), scoped to the key's
+		// account: a hash of the API and the key, never the key itself.
+		const sdk = this.#Sandbox as Partial<Pick<SdkSandboxClass, "createSnapshot" | "deleteSnapshot">>;
+		if (connect === "exec" && typeof sdk.createSnapshot === "function" && typeof sdk.deleteSnapshot === "function") {
+			this.bake = {
+				scope: createHash("sha256").update(`e2b\n${connection.domain}\n${connection.apiUrl}\n${connection.apiKey}`).digest("hex"),
+				snapshot: (id, name, ctx) => this.#snapshot(id, name, ctx),
+				forget: async (image, ctx) => {
+					await this.#Sandbox.deleteSnapshot(image, this.#api(ctx.timeoutMs, ctx.signal));
+				},
+			};
+		}
+	}
+
+	readonly bake?: MachineBake;
+
+	/**
+	 * The seed as a snapshot (Sandbox.createSnapshot), which Sandbox.create takes as its template: full, memory and disk,
+	 * so a sandbox made from it resumes where the seed was (the daemon installed, nothing of ours running), where one from
+	 * a filesystem snapshot boots cold, seconds more. The name is the bake's own, so no other bake's build is replaced.
+	 */
+	async #snapshot(id: string, name: string, ctx: HostCall): Promise<{ image: string }> {
+		const info = await this.#Sandbox.createSnapshot(id, { ...this.#api(ctx.timeoutMs, ctx.signal), name, mode: "full" });
+		return { image: info.snapshotId };
 	}
 
 	errorCode(error: unknown): ComputerErrorCode {

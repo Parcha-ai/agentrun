@@ -78,6 +78,10 @@ import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
+import { BakeFailed, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS } from "./bake.js";
+
+/** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
+const SEED_MARGIN_MS = 20_000;
 
 /** The longest each kind of call may take, and the pauses between polls. */
 export interface HostedTimeouts {
@@ -165,6 +169,14 @@ export interface HostedOptions {
 	/** What a host whose facts.connect is "dial" needs: create refuses without it, before any call to the vendor, in words
 	 *  that name serve's one-process start (a runner apart from the server has none). */
 	dial?: HostedDial;
+	/**
+	 * Computers started from an image with the daemon baked in (./bake.ts), where the host has a bake hook
+	 * (MachineHost.bake) and runs commands (exec): on by default. An image is baked beside a create that installs the
+	 * daemon, from a seed machine made for that alone, and the creates after it start from it, the daemon read back
+	 * there and held to their sha256. prefix names the image and its seed, `<prefix>-<daemon's sha256, 12>-<8 hex>`:
+	 * default agentrun-seed. false: every computer installs the daemon. An Archil computer always does.
+	 */
+	bake?: false | { prefix?: string };
 }
 
 /** The server a dial host's machines reach, and what it holds of them (MachineHost facts.connect "dial"). */
@@ -334,6 +346,10 @@ interface Made {
 	commands: HostedCommands;
 	/** Who the daemon runs as, uid:gid: the provider's daemon user, or the spec's where the host takes one. */
 	user: string;
+	/** The baked image the machine was made from (./bake.ts), with its key; none: the spec's image, the daemon installed. */
+	baked?: { key: string; image: string };
+	/** The key to bake once this create answers, where its image is bakeable and none was there to start from. */
+	bake?: string;
 }
 
 type Extend = (ref: ComputerRef, ttlMs: number, context?: CallContext) => Promise<Result<{ deadline: Date }>>;
@@ -383,6 +399,8 @@ export class HostedProvider implements ComputerProvider {
 	readonly #dial: HostedDial | undefined;
 	/** The host's descriptor's mounts as its machines reach this server (mountsOf): a dial host's take no Archil mount. */
 	readonly #mounts: { mounts: MountKind[]; unmounted: Unmounted };
+	/** The bakes' name prefix; none: no computer of this provider's starts from a baked image (HostedOptions.bake). */
+	readonly #bakePrefix: string | undefined;
 
 	constructor(host: MachineHost, options: HostedOptions) {
 		const {
@@ -443,6 +461,12 @@ export class HostedProvider implements ComputerProvider {
 		this.#mounts = mountsOf(host.descriptor, () => false, host.facts.connect === "dial");
 		// Extend only where the end can follow it: the host moves its timer or its deadline label.
 		if (host.extend) this.extend = (ref, ttlMs, context) => this.#extendSerial(ref, ttlMs, context?.signal);
+		const { bake = {} } = options;
+		if (bake !== false && (typeof bake !== "object" || bake === null)) throw new Error(`bake is false or { prefix }, not ${JSON.stringify(bake)}`);
+		const prefix = bake === false ? undefined : (bake.prefix ?? "agentrun-seed");
+		if (prefix !== undefined && !/^[a-z][a-z0-9-]{0,40}$/.test(prefix)) throw new Error(`bake.prefix must be lowercase letters, digits and -, at most 41, starting with a letter, not ${JSON.stringify(prefix)}`);
+		// A dial machine fetches the daemon itself, and a host with no exec runs nothing to read it back.
+		this.#bakePrefix = host.bake !== undefined && host.exec !== undefined && host.facts.connect !== "dial" ? prefix : undefined;
 	}
 
 	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
@@ -782,6 +806,8 @@ export class HostedProvider implements ComputerProvider {
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
 		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
+		// Once this computer answers, never in its way: the image baked for the creates after it.
+		if (made.bake !== undefined) void this.#bake(made.bake, spec.image, made.daemon, made.sha256);
 		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
 	}
 
@@ -956,12 +982,15 @@ export class HostedProvider implements ComputerProvider {
 			windowManager,
 		});
 		const backstopAt = new Date(now + this.#maxLifetimeMs + BACKSTOP_MARGIN_MS).toISOString();
+		// An image with this daemon baked in, where one is made: the machine starts from it, and nothing is installed.
+		const key = this.#bakeKeyOf(spec, sha256);
+		const image = key === undefined ? undefined : bakedOf(key);
 		const run = spec.labels?.[RUN_LABEL];
 		const boot = this.#dialing ? await this.#boot(name, backstopAt, { deadline, user, maxDeadline, network: formOf(spec.network), windowManager, publicEgress: this.#publicEgress }, sha256, typeof run === "string" ? run : undefined) : undefined;
 		if (boot !== undefined && !boot.ok) return boot;
 		const request: MachineRequest = {
 			name,
-			image: spec.image,
+			image: image ?? spec.image,
 			labels: stored.labels,
 			lifetimeMs,
 			backstopAt,
@@ -989,6 +1018,8 @@ export class HostedProvider implements ComputerProvider {
 			// A machine of this create's that lands after this never dials: its token goes with the create.
 			await this.#revoke(name);
 			const { code, message } = created.error;
+			// A baked image the vendor no longer has (dropped, or deleted by another's hand): the next create installs.
+			if (key !== undefined && image !== undefined && (code === "not_found" || code === "invalid")) evict(key, image);
 			if (code === "aborted" || code === "timeout") {
 				this.#end(name);
 				return this.#fail(code, `${message}; a machine it makes after this is deleted as it lands, and ${this.#label} ends it by ${deadline} either way`);
@@ -999,7 +1030,101 @@ export class HostedProvider implements ComputerProvider {
 			return this.#fail(code, `${this.#label} did not create the machine: ${message}${swept}`);
 		}
 		this.#requests.made(name);
-		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon, sha256, commands, user } });
+		const bakes = key === undefined ? {} : image === undefined ? { bake: key } : { baked: { key, image } };
+		return ok({ ref: { id: created.value.id, name }, made: { deadline, maxDeadline, labels, daemon, sha256, commands, user, ...bakes } });
+	}
+
+	/**
+	 * The bake key of a computer of spec with this daemon (./bake.ts), where it may start from a baked image: the host's
+	 * account (bake.scope), the host, the image, the daemon's sha256 and the paths the seed makes root's alone. None for an
+	 * Archil computer, whose mount is its own step before init, or where the provider bakes nothing.
+	 */
+	#bakeKeyOf(spec: ComputerSpec, sha256: string): string | undefined {
+		const bake = this.host.bake;
+		if (this.#bakePrefix === undefined || bake === undefined || spec.mount?.kind === "archil") return undefined;
+		return bakeKey([bake.scope, this.id, this.host.facts.daemon, spec.image, sha256, ...(this.host.facts.rootOnly ?? [])]);
+	}
+
+	/**
+	 * The image of image with the daemon at daemonPath baked in, made once in this process for every provider over this
+	 * host's account (./bake.ts): an image made already, a bake in flight, or a new bake from a seed machine made for it
+	 * alone, which is deleted once the image is made. A failure is said on onNote once, and answered again until
+	 * BAKE_RETRY_MS has passed. unsupported where the provider bakes nothing (HostedOptions.bake).
+	 */
+	async bakeImage(image: string): Promise<Result<string>> {
+		let daemon: Buffer;
+		try {
+			daemon = readFileSync(this.#daemonPath);
+		} catch {
+			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
+		}
+		const sha256 = createHash("sha256").update(daemon).digest("hex");
+		const key = this.#bakeKeyOf({ image, lifetimeMs: 0, network: "none" }, sha256);
+		if (key === undefined) return this.#fail("unsupported", `${this.#label} computers here install the daemon in each machine: no image is baked`);
+		const baked = await this.#bake(key, image, daemon, sha256);
+		return baked.ok ? ok(baked.image) : this.#fail(baked.error.code, baked.error.message);
+	}
+
+	/** bakeOnce of key, its failure said on onNote. */
+	#bake(key: string, image: string, daemon: Buffer, sha256: string) {
+		return bakeOnce(
+			key,
+			() => this.#seed(image, daemon, sha256),
+			(error) => this.#onNote?.({ computer: image, note: `baking the daemon (sha256 ${sha256.slice(0, 12)}) into ${image} failed, so computers install it as before: ${error.message}` }),
+		);
+	}
+
+	/**
+	 * A bake (./bake.ts): a seed machine from image, made for it alone (its one label SEED_LABEL, no computer's, no network,
+	 * no boot, at most SEED_LIFETIME_MS to live; a pid1 host's command a sleep, never the entrypoint), the daemon installed
+	 * as a create installs it and read back to sha256, init never started; then the host's snapshot of it, and the seed's
+	 * delete by its id whatever happened. Throws a step's failure (BakeFailed).
+	 */
+	async #seed(image: string, daemon: Buffer, sha256: string): Promise<{ image: string; expiresAt?: Date }> {
+		const bake = this.host.bake as NonNullable<MachineHost["bake"]>;
+		const name = `${this.#bakePrefix}-${sha256.slice(0, 12)}-${randomBytes(4).toString("hex")}`;
+		const pid1 = this.host.facts.daemon === "pid1";
+		const now = Date.now();
+		const ends = now + SEED_LIFETIME_MS;
+		const request: MachineRequest = {
+			name,
+			image,
+			labels: { [SEED_LABEL]: name },
+			lifetimeMs: SEED_LIFETIME_MS,
+			backstopAt: new Date(ends).toISOString(),
+			egress: false,
+			...(pid1 ? { command: ["sleep", String(SEED_LIFETIME_MS / 1000)] } : {}),
+		};
+		const created = await hostCall(this.host, `${this.#label}'s create of the seed ${name}`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs }), this.#timeouts.createMs, undefined, (made) =>
+			made.ok ? this.#kill(made.value.id) : undefined,
+		);
+		if (!created.ok) throw new BakeFailed(created.error);
+		const ref = { id: created.value.id, name };
+		try {
+			const running = await this.#running(ref);
+			if (!running.ok) throw new BakeFailed(running.error);
+			// Atomic on every host: the daemon is moved into place only once it reads sha256, so an image never holds another.
+			const commands = hostedCommands({ staging: `${STAGING}${randomBytes(8).toString("hex")}`, atomic: true, sha256, rootOnly: this.host.facts.rootOnly ?? [] });
+			const installed = await this.#install(ref, commands, daemon, sha256);
+			if (!installed.ok) throw new BakeFailed(installed.error);
+			const left = ends - Date.now() - SEED_MARGIN_MS;
+			if (left <= 0) throw new BakeFailed({ code: "timeout", message: `the seed ${name} had no time left for its snapshot` });
+			const snapshot = await this.#call(`the snapshot of the seed ${name}`, (ctx) => bake.snapshot(ref.id, name, ctx), Math.min(left, MAX_TIMEOUT_MS));
+			if (!snapshot.ok) throw new BakeFailed(snapshot.error);
+			return snapshot.value;
+		} finally {
+			await this.#kill(ref.id);
+		}
+	}
+
+	/**
+	 * A baked image whose daemon was not this create's: no create starts from it again, and the vendor's copy is deleted,
+	 * best effort (the vendor drops it at its end either way).
+	 */
+	async #forgetBaked({ key, image }: { key: string; image: string }): Promise<void> {
+		evict(key, image);
+		const bake = this.host.bake;
+		if (bake !== undefined) await this.#call(`the delete of the baked image ${image}`, (ctx) => bake.forget(image, ctx), this.#timeouts.requestMs);
 	}
 
 	/**
@@ -1121,8 +1246,8 @@ export class HostedProvider implements ComputerProvider {
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
 	 * recorded that does not refuse it (notes).
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
-		const { uploadMs, execMs } = this.#timeouts;
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user, baked }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+		const { execMs } = this.#timeouts;
 		let at = performance.now();
 		const running = await this.#running(ref, signal);
 		marked(mark, "running", at);
@@ -1135,34 +1260,10 @@ export class HostedProvider implements ComputerProvider {
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
 		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
-		// Before anything of this create's is in the machine: what root runs is root's alone (the Archil helper's sha256,
-		// read at the mount's preflight, is read after this).
-		if ((this.host.facts.rootOnly ?? []).length > 0) {
-			at = performance.now();
-			const closed = await runToExit(this.host, ref.id, commands.rootOnly, { ms: execMs, ...(signal ? { signal } : {}), what: `making system paths root's alone in ${ref.name}` });
-			marked(mark, "root_only", at);
-			if (!closed.ok) return closed;
-			if (closed.value.exitCode !== 0) return this.#fail("refused", `making system paths root's alone failed (exit ${closed.value.exitCode}): ${`${closed.value.stdout} ${closed.value.stderr}`.trim().slice(0, 300)}`);
-		}
-		const staging = commands.install[4] as string;
-		const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
-		const upload = this.host.upload?.bind(this.host);
-		at = performance.now();
-		const uploaded = upload
-			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
-			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
-		marked(mark, "upload", at);
-		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
-		at = performance.now();
-		const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
-		marked(mark, "install", at);
-		if (!install.ok) return install;
-		const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
-		if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
-		const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.stdout)?.[1];
-		if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
-		// Who installed it, for the create's notes: root, or the image's user through passwordless sudo.
-		const installer = installerOf(install.value.stdout);
+		if (baked !== undefined) return this.#fromBaked(spec, ref, commands, sha256, baked, want, signal, mark);
+		const installed = await this.#install(ref, commands, daemon, sha256, signal, mark);
+		if (!installed.ok) return installed;
+		const installer = installed.value;
 		// The run's folder, after the daemon is in place (serve runs it) and before init starts: no tool program runs before
 		// it is mounted. A folder mounted for a computer create then gives up on is let go before the delete, never signalled.
 		const started = async () => {
@@ -1188,11 +1289,82 @@ export class HostedProvider implements ComputerProvider {
 		return done;
 	}
 
-	/** The rest of #prepare from the daemon's install on: init started, its first connection checked, the listing waited for. */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	/**
+	 * The daemon put in a machine made from the spec's image, as root: the host's root-only paths made root's alone, the
+	 * upload, then the install, read back to sha256. Its value is who installed it (installerOf), for the create's notes.
+	 */
+	async #install(ref: ComputerRef, commands: HostedCommands, daemon: Buffer, sha256: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string | undefined>> {
+		const { uploadMs, execMs } = this.#timeouts;
+		let at = performance.now();
+		// Before anything of this create's is in the machine: what root runs is root's alone (the Archil helper's sha256,
+		// read at the mount's preflight, is read after this).
+		if ((this.host.facts.rootOnly ?? []).length > 0) {
+			const closed = await runToExit(this.host, ref.id, commands.rootOnly, { ms: execMs, ...(signal ? { signal } : {}), what: `making system paths root's alone in ${ref.name}` });
+			marked(mark, "root_only", at);
+			if (!closed.ok) return closed;
+			if (closed.value.exitCode !== 0) return this.#fail("refused", `making system paths root's alone failed (exit ${closed.value.exitCode}): ${`${closed.value.stdout} ${closed.value.stderr}`.trim().slice(0, 300)}`);
+		}
+		const staging = commands.install[4] as string;
+		const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
+		const upload = this.host.upload?.bind(this.host);
+		at = performance.now();
+		const uploaded = upload
+			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
+			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
+		marked(mark, "upload", at);
+		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
+		at = performance.now();
+		const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
+		marked(mark, "install", at);
+		if (!install.ok) return install;
+		const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
+		if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
+		const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.stdout)?.[1];
+		if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
+		// Who installed it: root, or the image's user through passwordless sudo.
+		return ok(installerOf(install.value.stdout));
+	}
+
+	/**
+	 * #prepare on a machine made from a baked image (./bake.ts): no upload, no install. One command reads the daemon there
+	 * back and holds it to this create's sha256 before anything starts it: a pid1 host's verify, which then writes the
+	 * marker its entrypoint waits for; a child host's ready, which makes the root-only paths root's alone first, then
+	 * closes the session buses and starts init. A daemon that reads another sha256, or none, refuses the create (the
+	 * machine is deleted by #createOnce) and the image is forgotten: the next create installs the daemon and bakes anew.
+	 * Loud, never a quiet install: an image whose daemon changed under its id is the vendor's fault or another's hand,
+	 * and this create's name is spent on it.
+	 */
+	async #fromBaked(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, sha256: string, baked: { key: string; image: string }, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+		const pid1 = this.host.facts.daemon === "pid1";
+		const at = performance.now();
+		const ran = await runToExit(this.host, ref.id, pid1 ? commands.verify : commands.ready, {
+			ms: this.#timeouts.execMs,
+			...(signal ? { signal } : {}),
+			what: `${pid1 ? "reading the daemon back" : "reading the daemon back and starting it"} in ${ref.name}`,
+		});
+		marked(mark, pid1 ? "verify" : "ready", at);
+		if (!ran.ok) return ran;
+		const printed = `${ran.value.stdout} ${ran.value.stderr}`.trim();
+		const read = /^sha256 ([0-9a-f]{64})$/m.exec(ran.value.stdout)?.[1];
+		if (read !== sha256) {
+			await this.#forgetBaked(baked);
+			const why = read === undefined ? `reads back no sha256 (exit ${ran.value.exitCode}: ${printed.slice(0, 300)})` : `reads sha256 ${read}, not ${sha256}`;
+			return this.#fail("refused", `it did not match its spec: the daemon in the baked image ${baked.image} ${why}, so it was not started; the image is forgotten, and the next create installs the daemon`);
+		}
+		if (ran.value.exitCode !== 0) return this.#fail("refused", `${pid1 ? "readying" : "starting"} the daemon from the baked image ${baked.image} failed (exit ${ran.value.exitCode}): ${printed.slice(0, 500)}`);
+		const found = pid1 ? [] : closedSocketsOf(ran.value.stdout);
+		const started = await this.#start(spec, ref, commands, want, signal, mark, true);
+		return started.ok && found.length > 0 ? ok([`session buses in /tmp closed to the computer's user: ${found.join(", ")}`, ...started.value]) : started;
+	}
+
+	/**
+	 * The rest of #prepare from the daemon's install on: init started, its first connection checked, the listing waited
+	 * for. started: init was started already (a child's ready, #fromBaked).
+	 */
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, started = false): Promise<Result<string[]>> {
 		const closed: string[] = [];
 		let at = performance.now();
-		if (this.host.facts.daemon === "child" && !this.#dialing) {
+		if (this.host.facts.daemon === "child" && !this.#dialing && !started) {
 			// The session buses in /tmp, closed to the computer's user before any program of its runs.
 			const shut = await runToExit(this.host, ref.id, commands.sockets, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `closing the session buses in /tmp in ${ref.name}` });
 			if (!shut.ok) return shut;

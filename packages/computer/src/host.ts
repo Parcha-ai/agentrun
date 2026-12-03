@@ -142,6 +142,24 @@ export interface MachineHost {
 	 * spec is an object, as the caller gave it: its fields are not checked yet (an image may be a number).
 	 */
 	check?(spec: Partial<ComputerSpec>): Refusal[];
+	/**
+	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
+	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
+	 * Optional: a host without it installs the daemon in every machine.
+	 */
+	readonly bake?: MachineBake;
+}
+
+/**
+ * A vendor's image of a machine. snapshot makes one of a running machine's whole state as it is (the daemon installed,
+ * nothing started), named name where the vendor names them; it answers the image's ref, as create takes it, and when the
+ * vendor drops it, if it does. forget deletes one. scope is the account the images are of (a hash, never a key): one
+ * account's image is never named by another's create.
+ */
+export interface MachineBake {
+	readonly scope: string;
+	snapshot(id: string, name: string, ctx: HostCall): Promise<{ image: string; expiresAt?: Date }>;
+	forget(image: string, ctx: HostCall): Promise<void>;
 }
 
 /**

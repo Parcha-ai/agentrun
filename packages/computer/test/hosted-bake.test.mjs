@@ -139,7 +139,8 @@ test("a pid1 host's baked create: the entrypoint, then one verify command that r
 	const { fake, provider } = setup({ facts: { daemon: "pid1" } });
 	made(await provider.bakeImage("img"));
 	const [seed] = fake.seeds();
-	assert.equal(seed.request.command?.[2]?.startsWith("# agentrun-computer: entrypoint"), false, "the seed's command never starts init");
+	assert.equal(String(seed.request.command?.[2] ?? "").startsWith("# agentrun-computer: entrypoint"), false, "the seed's command never starts init");
+	assert.ok(Array.isArray(seed.request.command), "a pid1 host's machine has a command");
 	const ref = made(await create(provider));
 	const m = fake.machines.get(ref.id);
 	assert.match(m.request.command[2], /^# agentrun-computer: entrypoint\n/, "the computer's is the entrypoint");
@@ -182,8 +183,9 @@ test("a bake that fails: creates install the daemon as ever, onNote says why onc
 	const refused = await provider.bakeImage("img");
 	assert.equal(refused.ok, false);
 	assert.match(refused.error.message, /500: the snapshot could not be made/);
-	assert.equal(notes.length, 1, JSON.stringify(notes));
-	assert.match(notes[0].note, /^baking the daemon \(sha256 [0-9a-f]{12}\) into img failed, so computers install it as before: /);
+	const baking = notes.filter(({ note }) => note.startsWith("baking"));
+	assert.equal(baking.length, 1, JSON.stringify(notes));
+	assert.match(baking[0].note, /^baking the daemon \(sha256 [0-9a-f]{12}\) into img failed, so computers install it as before: /);
 	assert.equal(fake.seeds()[0].deleted, true, "the seed deleted");
 	const second = made(await create(provider));
 	assert.equal(uploadsOf(fake, second.id).length, 1);

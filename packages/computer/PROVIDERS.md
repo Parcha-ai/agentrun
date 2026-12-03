@@ -955,6 +955,17 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   proxy before it leaves the machine's network, and the probe also checks that init's relay answers and that the
   proxy serves the spec's form. If any step fails after the machine exists, it
   deletes the machine and waits until `get` answers none, twice running.
+- **A baked image, where your host has `bake`.** `bake` is `{ scope, snapshot(id, name, ctx), forget(image, ctx) }`.
+  `scope` is a hash of the account, never a key. `snapshot` makes an image of a running machine that `create` takes
+  as `MachineRequest.image`, and answers its ref and, where your API drops it, when. `forget` deletes the image.
+  After the first create of an image, AgentRun bakes once per scope, image and daemon build in the process
+  (`src/hosted/bake.ts`). It makes a seed machine for that alone: its one label `agentrun.seed`, no network, at most
+  300 s to live, a `sleep` as a `pid1` host's command. It installs the daemon in the seed, snapshots it and deletes it
+  by its id. The creates after that start a new machine from the image with no upload and no install. One command
+  (`verify` on `pid1`, `ready` on `child`) reads the daemon back and checks it against the create's sha256 before
+  init starts. If the daemon reads another sha256, the create is refused, its machine deleted and the image dropped.
+  Archil computers and dial machines always install. A failed bake is said once on `onNote` and tried again after
+  10 minutes; until then, creates install.
 - **The rest** covers `attach`, `list`, `connect`, `network` (fixed at create), `extend` (where your host has
   `extend`), `release` (delete, then the same wait; a stop is refused: a computer here is deleted, never stopped and
   kept), `watch` and `testConnection`.

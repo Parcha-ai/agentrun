@@ -232,6 +232,54 @@ export function closedSocketsOf(output: string): string[] {
 const LOG_SCRIPT = ["# agentrun-computer: log", "l=$1", ROOT, '$p tail -c 2000 "$l" 2>/dev/null || true'].join("\n");
 
 /**
+ * verify: [d, e, n, k, u]. A machine started from a baked image (one with the daemon already at d, put there by install
+ * in a seed: ./bake.ts) holds the daemon to this create's expected sha256 before anything starts it: the path root's
+ * alone (`held`), then the binary's sha256, printed as install prints it, and compared with e. A daemon that is not
+ * there, not root's alone, or reads another sha256 fails it with its words (exit 6, or 7 for the sha256), and nothing
+ * else is done. Then, as install does: k, when set, a synced folder's directory, made u's (uid:gid), 0700; n, when set,
+ * this create's nonce, written to the marker a pid1 entrypoint waits for, so the entrypoint starts the daemon only once
+ * it was read back here.
+ */
+const VERIFY_SCRIPT = [
+	"# agentrun-computer: verify",
+	// Not x: held() assigns x.
+	"d=$1; e=$2; n=${3-}; k=${4-}; u=${5-}",
+	ROOT,
+	HELD,
+	'held "$d" || exit 6',
+	'w=$(sha256sum "$d" | cut -c1-64)',
+	'echo "sha256 $w"',
+	'[ -n "$e" ] && [ "$w" = "$e" ] || { echo "the daemon at $d reads sha256 $w, not ${e:-none}, so it is not started"; exit 7; }',
+	'[ -z "$k" ] || { [ ! -L "$k" ] && $p mkdir -p "$k" && $p chown "$u" "$k" && $p chmod 0700 "$k"; } || { echo "the synced folder $k was not made the computer user\'s"; exit 8; }',
+	`[ -z "$n" ] || { printf '%s\\n' "$n" | $p tee "$d.installed" >/dev/null; } || { echo "the daemon at $d was read back, but its marker was not written"; exit 5; }`,
+].join("\n");
+
+/** What ready says when a session bus would not close: init is then never started. */
+export const READY_REFUSED = "init was not started: a session bus in /tmp was not closed";
+
+/**
+ * ready: a child's whole start from a baked image, one command: [r, r root-only paths, verify's five arguments, k, k
+ * socket patterns, then start's arguments]. The host's root-only paths made root's alone (when r is above 0), the daemon
+ * read back (verify), the session buses closed to others (sockets), then init started (start), each as its own script
+ * does it, each step only once the one before it passed: a daemon that reads another sha256 starts nothing. Each keeps
+ * its words (verify's `sha256` line, sockets' `closed` lines). One command where the upload path runs five: on a vendor
+ * whose command is a round trip, each is time before the computer answers. A path or a pattern holds no space.
+ */
+const READY_SCRIPT = [
+	"# agentrun-computer: ready",
+	'c=$1; shift; r=; while [ "$c" -gt 0 ]; do r="$r $1"; shift; c=$((c - 1)); done',
+	// Split on spaces alone, never expanded here: each script expands its own patterns.
+	"set -f",
+	`[ -z "$r" ] || sh -c ${quote(ROOT_ONLY_SCRIPT)} sh $r || exit $?`,
+	`sh -c ${quote(VERIFY_SCRIPT)} sh "$1" "$2" "$3" "$4" "$5" || exit $?`,
+	"shift 5",
+	'c=$1; shift; g=; while [ "$c" -gt 0 ]; do g="$g $1"; shift; c=$((c - 1)); done',
+	`[ -z "$g" ] || sh -c ${quote(SOCKETS_SCRIPT)} sh $g || { echo "${READY_REFUSED}"; exit 1; }`,
+	"set +f",
+	`exec sh -c ${quote(START_SCRIPT)} sh "$@"`,
+].join("\n");
+
+/**
  * A pid1 machine's main process: waits, bounded, for the daemon this create installed to be moved into place executable
  * (the marker beside it, `<daemon>.installed`, holds this create's nonce: a daemon the image had at the path, or one an
  * earlier install left, has none, or another, and is never started), then becomes it with exec, so init is the machine's main process and the machine ends when init does. It starts init as start does a
@@ -282,6 +330,10 @@ export interface HostedCommands {
 	log: string[];
 	/** pid1: the machine's command. */
 	entrypoint: string[];
+	/** pid1, from a baked image: the daemon there read back and held to sha256, then the marker the entrypoint waits for. */
+	verify: string[];
+	/** child, from a baked image: rootOnly, the daemon read back (verify, no marker), the session buses, then init: one command. */
+	ready: string[];
 }
 
 /**
@@ -313,9 +365,13 @@ export function hostedCommands({
 	const init = initScriptArgs({ deadline, user, display, maxDeadline, network, windowManager, publicEgress });
 	const initArgs = ["init", ...initFlags({ deadline, user, maxDeadline, network, windowManager, publicEgress })];
 	const atomicArgs = atomic ? ["1", sha256, nonce] : workspace ? ["", "", ""] : [];
+	const folder = workspace ? [WORKSPACE, user] : ["", ""];
+	const startArgs = [INIT_LOG, ...argvOf(INIT_SCRIPT, init)];
 	return {
 		install: argvOf(INSTALL_SCRIPT, [staging, DAEMON_IN_COMPUTER, WORK, SOCKET_DIR, ...atomicArgs, ...(workspace ? [WORKSPACE, user] : [])]),
-		start: argvOf(START_SCRIPT, [INIT_LOG, ...argvOf(INIT_SCRIPT, init)]),
+		verify: argvOf(VERIFY_SCRIPT, [DAEMON_IN_COMPUTER, sha256, nonce, ...folder]),
+		ready: argvOf(READY_SCRIPT, [String(rootOnly.length), ...rootOnly, DAEMON_IN_COMPUTER, sha256, "", ...folder, String(sockets.length), ...sockets, ...startArgs]),
+		start: argvOf(START_SCRIPT, startArgs),
 		stdio: argvOf(STDIO_SCRIPT, [DAEMON_IN_COMPUTER, SOCKET_DIR]),
 		log: argvOf(LOG_SCRIPT, [INIT_LOG]),
 		sockets: argvOf(SOCKETS_SCRIPT, sockets),
