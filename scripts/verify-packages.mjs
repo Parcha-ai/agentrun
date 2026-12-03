@@ -26,7 +26,8 @@ const exec = promisify(execFile);
 // `--console`: the server's packed dist must carry the console it answers at "/" (apps/console, built before the server's
 // build, which copies it in). Its files are scanned like every packed file either way.
 const requireConsole = process.argv.includes('--console');
-// The run in two halves, for the merge queue, which keeps the archives before anything from the registry runs. `--pack-only`
+// The run in two halves, for the merge queue, which keeps the archives before anything resolved fresh from the registry runs (the
+// clean consumer installs, which have no lockfile). `--pack-only`
 // packs and inspects every package, keeps the archives in .release/packages and lists them in .release/packed.json (status
 // 'packed'), and installs nothing. `--packed` takes those archives, each only at the sha256 packed.json lists, then installs and
 // smokes them and writes .release/verification.json, as one run with neither flag does.

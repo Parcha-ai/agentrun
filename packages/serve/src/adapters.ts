@@ -4,7 +4,7 @@
 // Claude Agent SDK and codex's Codex are installed on first use into the data's harnesses directory and loaded from there
 // alone (harness-install.ts); opencode's pinned CLI that is missing says so with the one line that installs it: an npm
 // install beside serve, or, when serve runs from npx, the npx line that runs it with the missing package.
-import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { calculateCost, type Model, type ModelCost, type Usage } from "@earendil-works/pi-ai";
@@ -12,7 +12,7 @@ import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parc
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { facts as openCodeFacts } from "./harness-opencode/facts.js";
-import { CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
+import { CLAUDE_SDK, claudeCliIn, codexBinaryIn, type HarnessPins, HarnessNotInstalled, harnessesOf, installDirOf, installLacking, installLine, installRoot, loadSdk, type LoadedSdk, runtimeFetchRefused, shellWord } from "./harness-install.js";
 import { commandData } from "./harness-owned.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
@@ -511,32 +511,141 @@ export const thinkingFor = (facts: AdapterFacts, level: string): SessionSpec["th
 /** codex's adapter, from `load` (the package; a test gives its own), on the Codex binary installed on first use into the
  *  data's harnesses directory, and from nowhere else (harness-install.ts): not installed there, or not its pinned build,
  *  it says the command that installs it by hand. A test's stand-in runs no Codex. */
+/** The Codex binary installed for the data `env` names, checked against its pins (off the event loop): the one codexOf
+ *  runs. Throws HarnessUnavailable, saying the command that installs it, when it is not installed there or not whole, or
+ *  is not its pinned build. */
+async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parcha/agentrun-harness-codex"), found?: string) {
+  const entry = harnessOf(env, codexFacts.id)!.installs!;
+  const dir = installDirOf(dataOf(env), codexFacts.id);
+  const pins = await codexPins();
+  // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
+  // data's link, so what was checked is what runs; the folder the claim's look found holding (`found`, a run's
+  // needs.installRoot), as it is.
+  const root = found ?? (await installRoot(entry, dir, pins).catch((error: Error) => {
+    throw new HarnessUnavailable(error.message, "install");
+  }));
+  const missing = entry.lacking(root, pins);
+  if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
+  const binary = codexBinaryIn(root, pins);
+  try {
+    // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
+    // check then answers from what this kept.
+    await codex.verifyCodexAsync(binary);
+  } catch (error) {
+    const line = installLine(dir, entry.lock);
+    const message = (error as Error).message.split(codex.CODEX_INSTALL).join(line);
+    throw new HarnessUnavailable(message.includes(line) ? message : `${message.replace(/\.$/, "")}. Install ${entry.package}@${pins.version} again with: ${line}`, fixOf(codexFacts, error));
+  }
+  return binary;
+}
+
+/** `root` (every version's seed under it) removed now, synchronously, when it is this process's user's: its files and
+ *  folders made writable first (a run of this user may have taken that away), links removed, never followed. One of
+ *  another user's stays, said. */
+function dropStateSeeds(root: string, log: (line: string) => void): void {
+  const st = lstatSync(root, { throwIfNoEntry: false });
+  if (!st) return;
+  if (st.uid !== process.getuid?.()) return log(`the Codex state seeds in ${root} are uid ${st.uid}'s, not this runner's: left as they are`);
+  const writable = (path: string): void => {
+    const at = lstatSync(path, { throwIfNoEntry: false });
+    if (!at || at.isSymbolicLink()) return;
+    chmodSync(path, at.isDirectory() ? 0o700 : 0o600);
+    if (at.isDirectory()) for (const name of readdirSync(path)) writable(join(path, name));
+  };
+  writable(root);
+  rmSync(root, { recursive: true, force: true });
+}
+
+/** Where a runner keeps the seed of Codex's state databases for the data `data` (state-seed.ts): beside the installs. */
+export const codexStateSeedRoot = (data: string): string => join(harnessesOf(data), "codex-state-seed");
+
+/** `<data>/harnesses`, which a run's process (a slot's user) crosses to reach the seed under it: traverse for every user
+ *  where it is not yet (writeChecked makes it 0700), and never more: no user but its owner lists it or writes in it. What
+ *  it holds beside the seed is its own: each install shared read-only (shareInstall), each check's note 0600. A folder
+ *  of another user's is left as it is; the runs' reads then find no seed and start as before. */
+export function reachableBySlots(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = statSync(dir);
+  if (st.uid === process.getuid?.() && (st.mode & 0o011) !== 0o011) chmodSync(dir, (st.mode & 0o7777) | 0o011);
+}
+
+/** What makeCodexStateSeed is given beside its data: the adapter's module (tests hand their own) and a stop. */
+export interface CodexStateSeedOptions {
+  /** How the runner's runs run (run-child-host.ts RunIsolation): only runs of a uid of their own (`uid`) are given a
+   *  seed, as only they can't write it; with `process` (every run as the runner's user) none is made. */
+  runsAs: "uid" | "process";
+  load?: () => Promise<typeof import("@parcha/agentrun-harness-codex")>;
+  signal?: AbortSignal;
+}
+
+/**
+ * The seed of Codex's state databases, made once by a runner for the binary its runs load (codexOf), in
+ * codexStateSeedRoot: the binary run once in an empty home of its own, with nothing of this process's environment but
+ * PATH (the adapter's makeStateSeed). Each Codex session then starts on a copy of it. Said in one line: made, found, or
+ * why there is none (a Codex not installed here says nothing: no run of it starts; a stop says nothing). Throws nothing.
+ */
+export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, { runsAs, load = () => import("@parcha/agentrun-harness-codex"), signal }: CodexStateSeedOptions): Promise<void> {
+  // The data its runs are given (DATA_ENV), so the binary and the seed's folder are the ones they look at.
+  const env: NodeJS.ProcessEnv = { ...given, [DATA_ENV]: data };
+  try {
+    // First, before anything is awaited (the claims start beside this): whatever seed is on the data is removed, never
+    // taken. A run of the data owner's uid (this runner's, or an earlier one's under AGENTRUN_RUN_USER=same) could have
+    // written it, rows and stamp; only a make of this start's own is given to runs.
+    dropStateSeeds(codexStateSeedRoot(dataOf(env)), log);
+    if (env[CODEX_STANDIN_ENV] || !harnessOf(env, codexFacts.id)?.installs) return;
+    const codex = await load();
+    let binary: { path: string } | undefined;
+    try {
+      binary = await checkedCodex(env, codex);
+    } catch {
+      // Not installed here, or not its build: its runs say so at their claims.
+      return;
+    }
+    if (!binary) return;
+    const sha256 = codex.CODEX_BINARY_SHA256[codex.codexTarget()?.target ?? ""];
+    if (!sha256) return;
+    // A seed is shared by every run after the one that reads it: a run of the data owner's own uid could rewrite it, so
+    // with every run as this runner's user there is none. Said only after the binary checks, so a runner with no Codex
+    // of its pinned build hears nothing of a seed.
+    if (runsAs !== "uid") return log(`no state seed for Codex ${codex.CODEX_VERSION}: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases`);
+    reachableBySlots(harnessesOf(dataOf(env)));
+    const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)), ...(signal ? { signal } : {}) });
+    if (signal?.aborted) return;
+    log("dir" in out ? `Codex ${codex.CODEX_VERSION}'s state seed ${out.made ? `made in ${out.ms} ms` : "made by another runner on this data"}: each Codex run starts on a copy of it` : `no state seed for Codex ${codex.CODEX_VERSION} (${out.why}): each Codex run makes its own databases`);
+  } catch (error) {
+    if (signal?.aborted) return;
+    log(`no state seed for Codex (${String((error as Error)?.message ?? error).slice(0, 200)}): each Codex run makes its own databases`);
+  }
+}
+
+/**
+ * makeCodexStateSeed started beside a runner's claims, never ahead of them: the runner claims at once, a Codex run it
+ * claims while the make is under way starts without a seed (Codex makes its own databases, as without one), and the runs
+ * after it start on copies. A make costs a Codex start and five migrations (about a third of a second, more on one core)
+ * and may wait up to 40 s on a Codex that hangs; no claim waits on it. `stop` (the runner's close) kills a make under way
+ * and waits for it, so nothing of it outlives the runner. `done` settles when the make ends; it never rejects.
+ */
+export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, options: Omit<CodexStateSeedOptions, "signal">): { readonly done: Promise<void>; stop(): Promise<void> } {
+  const stopping = new AbortController();
+  const done = makeCodexStateSeed(data, given, log, { ...options, signal: stopping.signal });
+  return {
+    done,
+    stop: async () => {
+      stopping.abort();
+      await done;
+    },
+  };
+}
+
 export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<AgentAdapter> {
   const codex = await load();
   const standIn = env[CODEX_STANDIN_ENV] ? (JSON.parse(env[CODEX_STANDIN_ENV]) as { command: string; args?: string[]; env?: Record<string, string> }) : undefined;
-  let binary: { path: string; packageVersion: string } | undefined;
-  if (!standIn) {
-    const entry = harnessOf(env, codexFacts.id)!.installs!;
-    const dir = installDirOf(dataOf(env), codexFacts.id);
-    const pins = await codexPins();
-    // From the folder installRoot names, looked at once: the image's own install when it holds one, never through the
-    // data's link, so what was checked is what runs; the folder the claim's look found holding (needs.installRoot), as it is.
-    const root = needs.installRoot ?? (await installRoot(entry, dir, pins).catch((error: Error) => {
-      throw new HarnessUnavailable(error.message, "install");
-    }));
-    const missing = entry.lacking(root, pins);
-    if (missing) throw new HarnessUnavailable(new HarnessNotInstalled(entry, dir, pins.version, existsSync(root) ? `Codex in ${dir} is not whole: it lacks ${missing}` : undefined).message, "install");
-    binary = codexBinaryIn(root, pins);
-    try {
-      // Off the event loop (the binary hashed and run as a child), so the server goes on answering; the adapter's own
-      // check then answers from what this kept.
-      await codex.verifyCodexAsync(binary);
-    } catch (error) {
-      const line = installLine(dir, entry.lock);
-      const message = (error as Error).message.split(codex.CODEX_INSTALL).join(line);
-      throw new HarnessUnavailable(message.includes(line) ? message : `${message.replace(/\.$/, "")}. Install ${entry.package}@${pins.version} again with: ${line}`, fixOf(codexFacts, error));
-    }
-  }
+  const binary = standIn ? undefined : await checkedCodex(env, codex, needs.installRoot);
+  // The runner's seed of Codex's state databases, given only to a run of another uid than the data owner's (a slot's),
+  // which can't write it; the adapter holds the same. A data folder not made yet holds no seed.
+  const runsAs = process.getuid?.();
+  const owner = binary && runsAs !== undefined ? statSync(dataOf(env), { throwIfNoEntry: false })?.uid : undefined;
+  const stateSeed = binary && owner !== undefined && runsAs !== owner ? { root: codexStateSeedRoot(dataOf(env)), owner } : undefined;
   // The id as the provider's endpoint names it (providerFor): a gateway's own name for the model as model.ts chose it,
   // whole (AGENT_MODEL_GATEWAY_IDS says whether it is provider-qualified), OpenAI's model id, which chooseModel has
   // already taken out of "openai/<id>", or OpenRouter's whole slug.
@@ -546,7 +655,7 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   // A model the route translates onto the wire (an Ollama model): both of its proxies forward with the route's own fetch,
   // Codex's live web search, which the translation cannot run, is not offered, and its window and output ceiling are the route's (routedLimits).
   // One on this machine says nothing while it loads or reads a long prompt, so Codex waits it out (claudeOf's streamIdleMs).
-  return codex.codexAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn } : binary ? { binary } : {}) });
+  return codex.codexAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn } : binary ? { binary } : {}), ...(stateSeed ? { stateSeed } : {}) });
 }
 
 /** Why an API-only server runs no OpenCode: each session's OpenCode installs its plugin package from npm when it starts,
