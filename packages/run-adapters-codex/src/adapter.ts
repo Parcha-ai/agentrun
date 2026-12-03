@@ -361,6 +361,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       };
       io.signal.addEventListener("abort", () => void closeHost(), { once: true });
       if (io.signal.aborted) await closeHost();
+      // A new session's Codex starts now (its machine, its app-server, initialized), while the host writes its first
+      // message: the drive its send begins takes it. Let go with the session, or when that drive stops before.
+      const letGo = state === "new" && !io.signal.aborted ? harness.warm(drive) : undefined;
       return {
         get state() { return state; },
         async send(text) {
@@ -404,6 +407,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           closed = true;
           drive.halt?.(new SessionHalt("closed"));
           await running?.catch(() => {});
+          await letGo?.();
           await closeHost();
         },
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
