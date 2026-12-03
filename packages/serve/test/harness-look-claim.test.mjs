@@ -28,7 +28,7 @@ const DIST = fileURLToPath(new URL("../dist/", import.meta.url));
 const BAKED = "AGENTRUN_BAKED_HARNESSES";
 const RUN = "run-look-claim";
 const CLAIM = { runId: RUN, runner: "runner-a", epoch: 3, until: Date.now() + 600_000, from: "queued", turn: 1, attempt: 1 };
-const KEY = `not-a-secret-${"gateway"}`;
+const KEY = "not-a-secret-gateway";
 /** A gateway address no request reaches: the claim is built, never run. */
 const GATEWAY = "http://127.0.0.1:9";
 const SEALED = "its files are not the ones its seal names";

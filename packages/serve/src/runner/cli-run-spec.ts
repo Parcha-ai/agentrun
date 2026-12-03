@@ -25,7 +25,7 @@ import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, t
 import { modelWire, routed } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
 import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
-import { type BakedFound, bakedCheck, bakeRefusal, claimSettled,claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
+import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook } from "./harness-look.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
