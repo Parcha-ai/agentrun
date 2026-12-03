@@ -1,7 +1,7 @@
 // A runner makes the seed of Codex's state databases once, at its start, for the binary its runs load, and each Codex run
 // is given it (the adapter's state-seed.ts says what a seed may hold and when a run reads one).
 import assert from "node:assert/strict";
-import { chmodSync, chownSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -183,9 +183,23 @@ test("a runner whose runs run as its own user, the data's owner, makes no seed, 
     assert.throws(() => statSync(codexStateSeedRoot(data)), { code: "ENOENT" }, String(runsAs));
     await seeding.done;
     assert.equal(lines.length, 1, String(runsAs));
-    assert.match(lines[0], /^no state seed for Codex: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases$/);
+    assert.match(lines[0], /^no state seed for Codex [\d.]+: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases$/);
     assert.throws(() => statSync(codexStateSeedRoot(data)), { code: "ENOENT" }, "nothing made");
   }
+});
+
+test("a runner whose runs run as its own user, with no Codex installed in the data, says nothing of a seed, and still removes one", async (t) => {
+  const data = mkdtempSync(join(tmpdir(), "agentrun-codex-seed-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  // A seed an earlier start left, with no install beside it.
+  const root = codexStateSeedRoot(data);
+  mkdirSync(join(root, "0.0.0"), { recursive: true });
+  for (const runsAs of ["process", undefined]) {
+    const lines = [];
+    await startCodexStateSeed(data, {}, (line) => lines.push(line), runsAs ? { runsAs } : undefined).done;
+    assert.deepEqual(lines, [], String(runsAs));
+  }
+  assert.throws(() => statSync(root), { code: "ENOENT" });
 });
 
 test("a seed a run of the data owner's uid wrote, rows and stamp, is never given to a slot's run: a start removes it before its claims, and makes its own", async (t) => {

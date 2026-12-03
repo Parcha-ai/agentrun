@@ -593,9 +593,6 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
     // written it, rows and stamp; only a make of this start's own is given to runs.
     dropStateSeeds(codexStateSeedRoot(dataOf(env)), log);
     if (env[CODEX_STANDIN_ENV] || !harnessOf(env, codexFacts.id)?.installs) return;
-    // A seed is shared by every run after the one that reads it: a run of the data owner's own uid could rewrite it, so
-    // with every run as this runner's user there is none, said once.
-    if (runsAs !== "uid") return log("no state seed for Codex: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases");
     const codex = await load();
     let binary: { path: string } | undefined;
     try {
@@ -607,6 +604,10 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
     if (!binary) return;
     const sha256 = codex.CODEX_BINARY_SHA256[codex.codexTarget()?.target ?? ""];
     if (!sha256) return;
+    // A seed is shared by every run after the one that reads it: a run of the data owner's own uid could rewrite it, so
+    // with every run as this runner's user there is none. Said only after the binary checks, so a runner with no Codex
+    // of its pinned build hears nothing of a seed.
+    if (runsAs !== "uid") return log(`no state seed for Codex ${codex.CODEX_VERSION}: this runner's runs run as its own user, the data's owner, so a run could rewrite it for the runs after it; each Codex run makes its own databases`);
     reachableBySlots(harnessesOf(dataOf(env)));
     const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)), ...(signal ? { signal } : {}) });
     if (signal?.aborted) return;
