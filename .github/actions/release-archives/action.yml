@@ -89,8 +89,9 @@ runs:
         path: ${{ runner.temp }}/queue-receipts
     # The queue's archives are the release's when its smoke passed and kept all four receipts, each as the release reads it, it and the pack list the same archives, every package the
     # release publishes among them at this version, each archive is the one they list (sha256), release-sign signed each one,
-    # packed.json and the tree (gh attestation verify against the queue run's own attestation, read once by its run id:
-    # release-archives.yml, at the tag's parent and the queue run's ref, on a GitHub-hosted runner), each packs this checkout's folded changelog, and the tree the queue cut is this one. The release
+    # packed.json and the tree (gh attestation verify against the queue run's own attestation, read once by its run id, one file at
+    # a time within 3 minutes in all, the count and time in the job summary: release-archives.yml, at the tag's parent and the
+    # queue run's ref, on a GitHub-hosted runner), each packs this checkout's folded changelog, and the tree the queue cut is this one. The release
     # publishes those bytes: nothing here is built, and the publish job checks each archive against the receipt again before it
     # uploads it.
     - name: Take the merge queue's archives if each is the one it packed, signed and smoked

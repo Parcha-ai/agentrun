@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import * as prebuilt from './release-prebuilt.mjs';
 
-const { adoptReceipts, artifactName, attestationArgs, attestedBy, checkArchive, findPrebuilt, JOB, queueBundle, RECEIPT_FILES, receiptName, SIGN_JOB, SMOKE_JOB, trustArchives, waitMinutes, WORKFLOW } = prebuilt;
+const { adoptReceipts, artifactName, attestationArgs, attestedBy, checkArchive, findPrebuilt, JOB, queueBundles, RECEIPT_FILES, receiptName, SIGN_JOB, SMOKE_JOB, signatureSummary, timedChecks, trustArchives, waitMinutes, WORKFLOW } = prebuilt;
 
 const PARENT = 'a'.repeat(40);
 const TREE = 'b'.repeat(40);
@@ -224,13 +224,38 @@ test('the queue\'s archives are taken before any build when its smoke passed on 
   assert.deepEqual(asked.sort(), [...SIGNED].sort(), 'packed.json, the tree and every archive it lists');
 });
 
-test('the first signature is checked alone, so gh fetches the trust root once, then the rest together', async t => {
+// One gh at a time: with sixteen at once, a different file failed in each of three releases (one of them the tree, with a single
+// attestation), while packed.json, checked alone first, never did. Against the bundle on disk each check is seconds.
+test('the signatures are checked one at a time, in order: never two gh at once', async t => {
   const { root, receipts } = checkout(t);
   let running = 0;
   const seen = [];
-  const attested = async () => { running += 1; seen.push(running); await new Promise(resolve => setTimeout(resolve, 5)); running -= 1; return true; };
+  const order = [];
+  const attested = async file => { running += 1; seen.push(running); order.push(file.slice(root.length + 1)); await new Promise(resolve => setTimeout(resolve, 5)); running -= 1; return true; };
   assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested }), { trusted: true });
-  assert.deepEqual(seen, [1, 1, 2, 3], 'one, then three at once');
+  assert.deepEqual(seen, [1, 1, 1, 1], 'one at a time');
+  assert.deepEqual(order, SIGNED, 'packed.json, the tree, then each archive as packed.json lists it');
+  // The first refusal ends it: nothing after it is asked.
+  const asked = [];
+  const refuses = async file => { asked.push(file.slice(root.length + 1)); return !file.endsWith('tree'); };
+  assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: refuses }), { trusted: false, reason: 'the queue\'s sign job signed no .release/tree' });
+  assert.deepEqual(asked, SIGNED.slice(0, 2));
+});
+
+// The job summary says how long the signature checks took, all of them, so a release's record can set it against a build.
+test('the job summary gives the signature checks\' count and total time, and how they ended', async t => {
+  const { root, receipts } = checkout(t);
+  let at = 1_000;
+  const { attested, stats } = timedChecks(async () => { at += 750; return true; }, () => at);
+  assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested }), { trusted: true });
+  assert.deepEqual(stats, { checked: 4, ms: 3_000 });
+  assert.equal(signatureSummary(stats, { trusted: true }), 'Queue signature checks: 4 files, one at a time, in 3.0 s; the release takes the queue\'s archives.\n');
+  assert.equal(signatureSummary({ checked: 2, ms: 1_234 }, { trusted: false, reason: 'the queue\'s sign job signed no .release/tree (gh: Error: x)' }), 'Queue signature checks: 2 files, one at a time, in 1.2 s; the queue\'s sign job signed no .release/tree (gh: Error: x): this job builds the tag.\n');
+  assert.equal(signatureSummary({ checked: 0, ms: 0 }, { trusted: false, reason: 'the queue\'s smoke kept no npm-audit.json' }), 'Queue signature checks: none ran; the queue\'s smoke kept no npm-audit.json: this job builds the tag.\n');
+  let then = 0;
+  const { attested: failing, stats: counted } = timedChecks(async () => { then += 500; throw new Error('gh: not found'); }, () => then);
+  await assert.rejects(failing('x'));
+  assert.deepEqual(counted, { checked: 1, ms: 500 }, 'a check that throws still counts, and its time');
 });
 
 // The merge queue run's other jobs hold the run's artifact token: one of them (release-smoke runs code from the registry) could upload
@@ -256,7 +281,7 @@ test('a signature is gh attestation verify\'s, by exactly release-archives.yml a
   const ref = `refs/heads/${QUEUE_BRANCH}`;
   assert.deepEqual(attestationArgs({ file: '/w/.release/tree', repository: 'Parcha-ai/agentrun', parent: PARENT, ref, bundle: '/t/bundle.json' }), [
     'attestation', 'verify', '/w/.release/tree',
-    // The queue run's one attestation (queueBundle), not every attestation of the digest: an archive that did not change is the
+    // The queue run's attestation (queueBundles), not every attestation of the digest: an archive that did not change is the
     // same bytes in every queue run, and so has one attestation per run.
     '--bundle', '/t/bundle.json',
     '--repo', 'Parcha-ai/agentrun',
@@ -271,36 +296,66 @@ test('a signature is gh attestation verify\'s, by exactly release-archives.yml a
   // commit, or none at all, exits 1.
   const ran = [];
   const run = code => async (command, args) => { ran.push([command, ...args]); if (code) throw Object.assign(new Error('Command failed'), { code, stderr: 'Loaded 1 attestation from /t/bundle.json\nError: verifying with issuer "sigstore.dev"\n' }); };
-  const by = extra => attestedBy({ repository: 'Parcha-ai/agentrun', parent: PARENT, ref, bundle: '/t/bundle.json', ...extra });
+  const by = extra => attestedBy({ repository: 'Parcha-ai/agentrun', parent: PARENT, ref, bundles: ['/t/bundle.json'], ...extra });
   assert.equal(await by({ run: run(0) })('/w/.release/tree'), true);
   assert.equal(await by({ run: run(1) })('/w/.release/tree'), 'gh: Error: verifying with issuer "sigstore.dev"', 'unsigned, or signed by another workflow: gh\'s last word, for the log');
   assert.deepEqual(ran.map(each => each.slice(0, 6)), [['gh', 'attestation', 'verify', '/w/.release/tree', '--bundle', '/t/bundle.json'], ['gh', 'attestation', 'verify', '/w/.release/tree', '--bundle', '/t/bundle.json']], 'once each: gh is not retried');
-  for (const missing of [{ parent: '' }, { ref: '' }, { repository: '' }, { bundle: '' }]) {
+  for (const missing of [{ parent: '' }, { ref: '' }, { repository: '' }, { bundles: [] }, { bundles: undefined }]) {
     ran.length = 0;
     assert.equal(await by({ run: run(0), ...missing })('/w/.release/tree'), false, `${Object.keys(missing)} unknown: nothing is signed`);
     assert.deepEqual(ran, []);
   }
 });
 
-// The queue run's attestation, read once (queueBundle): the bundle whose provenance names the run findPrebuilt chose. That field is
+// With more than one bundle naming the run, each is tried in turn, once, until gh verifies the file against one; the refusal said is
+// the last bundle's. gh gets the time left of the checks' budget, and none once it is spent: one at a time, sixteen gh hung for their
+// whole timeout would take longer than the build they save.
+test('each of the run\'s bundles is tried in turn, and gh runs only within the checks\' time budget', async () => {
+  const ref = `refs/heads/${QUEUE_BRANCH}`;
+  const ran = [];
+  const refusing = new Set(['/t/a.json']);
+  const run = async (command, args, options) => { ran.push([args[args.indexOf('--bundle') + 1], options.timeout]); if (refusing.has(args[args.indexOf('--bundle') + 1])) throw Object.assign(new Error('Command failed'), { code: 1, stderr: `Error: no ${args[args.indexOf('--bundle') + 1]}\n` }); };
+  let at = 1_000;
+  const check = attestedBy({ repository: REPO, parent: PARENT, ref, bundles: ['/t/a.json', '/t/b.json'], run, now: () => at, budget: 200_000 });
+  assert.equal(await check('/w/.release/tree'), true);
+  assert.deepEqual(ran, [['/t/a.json', 120_000], ['/t/b.json', 120_000]]);
+  refusing.add('/t/b.json'); ran.length = 0;
+  assert.equal(await check('/w/.release/tree'), 'gh: Error: no /t/b.json', 'the last refusal');
+  assert.equal(ran.length, 2, 'each bundle once');
+  ran.length = 0; at = 151_000;
+  await check('/w/.release/tree');
+  assert.deepEqual(ran.map(([, timeout]) => timeout), [50_000, 50_000], 'gh gets what is left of the budget');
+  ran.length = 0; at = 201_000;
+  assert.equal(await check('/w/.release/tree'), 'the signature checks used their 200 s', 'none once it is spent');
+  assert.deepEqual(ran, []);
+});
+
+// The queue run's attestation, read once (queueBundles): the bundle whose provenance names the run findPrebuilt chose. That field is
 // not one gh verifies, so it only picks which bundle gh checks: gh still requires the whole signer identity at the queue run's ref,
 // the tag's parent as signer and source commit, and a GitHub-hosted runner, from findPrebuilt and the tag, never from the bundle.
 const REPO = 'Parcha-ai/agentrun';
 const invocation = run => `https://github.com/${REPO}/actions/runs/${run}/attempts/1`;
 /** An attestation as the API lists it; `cert` stands for what its certificate says (who signed, at which ref and commit). */
-const attestation = (run, cert = { ref: `refs/heads/${QUEUE_BRANCH}`, commit: PARENT }) => ({
+const attestation = (run, cert = { ref: `refs/heads/${QUEUE_BRANCH}`, commit: PARENT }, invocationId = invocation(run)) => ({
   repository_id: 1,
-  bundle: { mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', cert, dsseEnvelope: { payload: Buffer.from(JSON.stringify({ predicate: { runDetails: { metadata: { invocationId: invocation(run) } } } })).toString('base64') } },
+  bundle: { mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', cert, dsseEnvelope: { payload: Buffer.from(JSON.stringify({ predicate: { runDetails: { metadata: { invocationId } } } })).toString('base64') } },
 });
 
-test('the bundle gh checks is the queue run\'s own, chosen by the run findPrebuilt took, from one read of the attestations', async () => {
+test('the bundles gh checks are the queue run\'s own, chosen by the run findPrebuilt took, from one read of the attestations', async () => {
   const asked = [];
   const listed = { attestations: [attestation(7), attestation(1), attestation(17)] };
   const api = async path => { asked.push(path); return listed; };
-  assert.deepEqual(await queueBundle({ repository: REPO, run: 1, digest: 'd'.repeat(64), api }), listed.attestations[1].bundle);
+  assert.deepEqual(await queueBundles({ repository: REPO, run: 1, digest: 'd'.repeat(64), api }), [listed.attestations[1].bundle]);
   assert.deepEqual(asked, [`attestations/sha256:${'d'.repeat(64)}?per_page=100`]);
-  for (const run of [2, 11, '1/attempts', '', undefined]) assert.equal(await queueBundle({ repository: REPO, run, digest: 'd'.repeat(64), api }), undefined, `run ${run}: no bundle of its own`);
-  assert.equal(await queueBundle({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: async () => ({ attestations: [{ bundle: { dsseEnvelope: { payload: 'not base64 json' } } }] }) }), undefined);
+  for (const run of [2, 11, '1/attempts', '', undefined]) assert.deepEqual(await queueBundles({ repository: REPO, run, digest: 'd'.repeat(64), api }), [], `run ${run}: no bundle of its own`);
+  assert.deepEqual(await queueBundles({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: async () => ({ attestations: [{ bundle: { dsseEnvelope: { payload: 'not base64 json' } } }] }) }), []);
+  // The run is digits, and the attempt after it too: a run 'x1' or '1x', or an attempt 'x', names none.
+  const odd = { attestations: [attestation('x1'), attestation('1x'), attestation(1, undefined, `https://github.com/${REPO}/actions/runs/1/attempts/x`), attestation(1, undefined, `https://github.com/${REPO}/actions/runs/1/attempts/`)] };
+  for (const run of ['x1', '1x', 1]) assert.deepEqual(await queueBundles({ repository: REPO, run, digest: 'd'.repeat(64), api: async () => odd }), [], `run ${run}`);
+  // Every bundle naming the run, as listed, up to three: one listed first that names the run but is not its signature (the field is
+  // not one gh checks) does not hide the run's own.
+  const many = { attestations: [attestation(1, { ref: 'refs/heads/other', commit: 'f'.repeat(40) }), attestation(7), attestation(1), attestation(1, undefined, invocation(1).replace(/1$/, '2')), attestation(1)] };
+  assert.deepEqual(await queueBundles({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: async () => many }), [many.attestations[0].bundle, many.attestations[2].bundle, many.attestations[3].bundle]);
 });
 
 test('the read of the attestations is retried once, and only once; gh is never retried', async () => {
@@ -308,10 +363,10 @@ test('the read of the attestations is retried once, and only once; gh is never r
   const waits = [];
   const flaky = failures => async () => { reads += 1; if (reads <= failures) throw new Error('GitHub answered 502'); return { attestations: [attestation(1)] }; };
   const wait = async () => { waits.push(reads); };
-  assert.deepEqual(await queueBundle({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: flaky(1), wait }), attestation(1).bundle);
+  assert.deepEqual(await queueBundles({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: flaky(1), wait }), [attestation(1).bundle]);
   assert.deepEqual([reads, waits], [2, [1]]);
   reads = 0; waits.length = 0;
-  await assert.rejects(queueBundle({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: flaky(2), wait }), /502/);
+  await assert.rejects(queueBundles({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: flaky(2), wait }), /502/);
   assert.deepEqual([reads, waits], [2, [1]], 'two reads at most');
 });
 
@@ -331,16 +386,19 @@ test('a bundle from another queue run, even one whose provenance names this run,
   const other = { ref: 'refs/heads/gh-readonly-queue/main/pr-2-' + 'e'.repeat(40), commit: 'f'.repeat(40) };
   for (const [name, listed] of [
     ['its own', [attestation(7, other), attestation(1)]],
+    ['its own, after one that names this run with another run\'s certificate', [attestation(1, other), attestation(1)]],
     ['another run\'s certificate under this run\'s provenance', [attestation(1, other)]],
     ['this ref, another commit', [attestation(1, { ref, commit: 'f'.repeat(40) })]],
   ]) {
     const { root, receipts } = checkout(t);
-    const bundle = await queueBundle({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: async () => ({ attestations: listed }) });
-    const file = join(root, 'bundle.json');
-    writeFileSync(file, JSON.stringify(bundle));
+    const bundles = (await queueBundles({ repository: REPO, run: 1, digest: 'd'.repeat(64), api: async () => ({ attestations: listed }) })).map((bundle, at) => {
+      const file = join(root, `bundle-${at}.json`);
+      writeFileSync(file, JSON.stringify(bundle));
+      return file;
+    });
     const seen = [];
-    const said = await trustArchives({ root, tree: TREE, packages, receipts, attested: attestedBy({ repository: REPO, parent: PARENT, ref, bundle: file, run: gh(seen) }) });
-    if (name === 'its own') { assert.deepEqual(said, { trusted: true }, name); assert.equal(seen.length, SIGNED.length); continue; }
+    const said = await trustArchives({ root, tree: TREE, packages, receipts, attested: attestedBy({ repository: REPO, parent: PARENT, ref, bundles, run: gh(seen) }) });
+    if (name.startsWith('its own')) { assert.deepEqual(said, { trusted: true }, name); assert.equal(seen.length, SIGNED.length * bundles.length, name); continue; }
     assert.deepEqual(said, { trusted: false, reason: 'the queue\'s sign job signed no .release/packed.json (gh: Error: verifying with issuer "sigstore.dev")' }, name);
     for (const args of seen) assert.deepEqual([args[args.indexOf('--cert-identity') + 1], args[args.indexOf('--signer-digest') + 1]], [`https://github.com/${REPO}/.github/workflows/release-archives.yml@${ref}`, PARENT], 'the identity is findPrebuilt\'s and the tag\'s, not the bundle\'s');
   }
@@ -404,6 +462,21 @@ test('the smoke\'s receipts are taken only as the release reads them: a malforme
   ]) {
     const { root, receipts } = checkout(t, { smoke });
     assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: signer(root).attested }), { trusted: false, reason }, JSON.stringify(smoke));
+  }
+  // Counts the preflight's checkReleaseAudit (as the release runs it, AGENTRUN_AUDIT=report) refuses, though both receipts agree:
+  // taken, they would fail the release with nothing built.
+  for (const vulnerabilities of [{}, { ...AUDIT, high: undefined }]) {
+    const { root, receipts } = checkout(t, { receipt: { status: 'passed', packages: checkout(t).entries, audit: { vulnerabilities } }, smoke: { 'npm-audit.json': JSON.stringify({ metadata: { vulnerabilities } }) } });
+    const said = await trustArchives({ root, tree: TREE, packages, receipts, attested: signer(root).attested });
+    assert.equal(said.trusted, false, JSON.stringify(vulnerabilities));
+    assert.match(said.reason, /^the release would refuse the queue's audit \(.*dependency advisories block publication/, JSON.stringify(vulnerabilities));
+  }
+  // A critical advisory no exception accepts: the release reports it and goes on (AGENTRUN_AUDIT=report), so the archives are taken.
+  {
+    const vulnerabilities = { info: 0, low: 0, moderate: 0, high: 0, critical: 1, total: 1 };
+    const advisory = { severity: 'critical', nodes: ['node_modules/brace-expansion'], via: [{ url: 'https://github.com/advisories/GHSA-qhr7-859c-m2p7', severity: 'critical' }] };
+    const { root, receipts } = checkout(t, { receipt: { status: 'passed', packages: checkout(t).entries, audit: { vulnerabilities } }, smoke: { 'npm-audit.json': JSON.stringify({ vulnerabilities: { 'brace-expansion': advisory }, metadata: { vulnerabilities } }) } });
+    assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: signer(root).attested }), { trusted: true }, 'reported, as the release does');
   }
   const { root, receipts } = checkout(t, { receipt: { status: 'passed', packages: checkout(t).entries, audit: undefined } });
   assert.deepEqual(await trustArchives({ root, tree: TREE, packages, receipts, attested: signer(root).attested }), { trusted: false, reason: 'the queue\'s smoke kept an npm-audit.json that is not its verification\'s audit' }, 'a verification with no audit counts');

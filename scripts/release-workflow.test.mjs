@@ -481,12 +481,16 @@ test('the merge queue\'s archives are made in a workflow of their own, where onl
   assert.deepEqual([...new Set(Object.values(queue.jobs).flatMap(job => job.steps.filter(step => step.uses?.startsWith('./')).map(step => step.uses)))], ['./.github/actions/release-archives'], 'the one local action, whose own actions are pinned (above)');
   assert.equal(queue.env.npm_config_fetch_retries, ci.env.npm_config_fetch_retries, 'its installs retry as ci.yml\'s do');
   assert.deepEqual(queue.env, ci.env);
+  // The workflow's env: reaches every job, release-sign's actions too (node, beside the OIDC token): registry retry settings only,
+  // so a NODE_OPTIONS or the like added to ci.yml's (which this one copies) can't load code there.
+  for (const key of Object.keys(queue.env)) assert.match(key, /^(npm|pnpm)_config_fetch_/, `${key} would reach release-sign`);
 });
 
 test('release-sign signs every archive, packed.json and the tree of each cut, as release-archives kept them, and runs nothing else', () => {
   const job = queue.jobs[SIGN_JOB];
-  // Exactly these keys: a container: or services: image would run beside the OIDC token, an env: or defaults: would reach the
-  // signing steps, and strategy: would sign more than once.
+  // Exactly these keys: a container: or services: image would run beside the OIDC token, an env: or defaults: of its own would
+  // reach the signing steps (the workflow's env: reaches them too, and holds registry retry settings only: above), and strategy:
+  // would sign more than once.
   assert.deepEqual(Object.keys(job).sort(), ['if', 'needs', 'permissions', 'runs-on', 'steps', 'timeout-minutes']);
   for (const step of job.steps) assert.deepEqual(Object.keys(step).filter(key => !['if', 'uses', 'with'].includes(key)), [], 'a step is an action, its inputs and when: no env:, run: or shell:');
   assert.equal(job.needs, JOB);
