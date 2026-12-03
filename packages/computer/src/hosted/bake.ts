@@ -24,19 +24,12 @@ export const BAKE_RETRY_MS = 600_000;
 /** An image the vendor drops within this is not started from: it is baked again. */
 export const BAKE_RENEW_MS = 3_600_000;
 
-/** A bake's answer: the image (whether it boots: BakedImage), or why there is none. */
-export type Baked = { ok: true; image: string; boots?: boolean } | { ok: false; error: Pick<ComputerError, "code" | "message"> };
-
-/** The image a create starts from: its ref, and whether it runs the create's ready itself (BakedImage.boots). */
-export interface BakedRef {
-	image: string;
-	boots?: boolean;
-}
+/** A bake's answer: the image, or why there is none. */
+export type Baked = { ok: true; image: string } | { ok: false; error: Pick<ComputerError, "code" | "message"> };
 
 /** What a key holds: the image made, the bake in flight, or the last failure. */
 interface Entry {
 	image?: string;
-	boots?: boolean;
 	/** When the vendor drops the image, in ms since the epoch: none, never. */
 	expiresAt?: number;
 	making?: Promise<Baked>;
@@ -50,11 +43,10 @@ const BAKES = new Map<string, Entry>();
 export const bakeKey = (parts: readonly string[]): string => createHash("sha256").update(parts.join("\n")).digest("hex");
 
 /** The image a create starts from: one made, which the vendor keeps past BAKE_RENEW_MS from now; else none. */
-export function bakedOf(key: string, now = Date.now()): BakedRef | undefined {
+export function bakedOf(key: string, now = Date.now()): string | undefined {
 	const entry = BAKES.get(key);
 	if (entry?.image === undefined) return undefined;
-	if (entry.expiresAt !== undefined && entry.expiresAt - now <= BAKE_RENEW_MS) return undefined;
-	return { image: entry.image, ...(entry.boots === true ? { boots: true } : {}) };
+	return entry.expiresAt === undefined || entry.expiresAt - now > BAKE_RENEW_MS ? entry.image : undefined;
 }
 
 /**
@@ -64,15 +56,14 @@ export function bakedOf(key: string, now = Date.now()): BakedRef | undefined {
  */
 export function bakeOnce(key: string, make: () => Promise<BakedImage>, failed: (error: Pick<ComputerError, "code" | "message">) => void): Promise<Baked> {
 	const entry = BAKES.get(key) ?? {};
-	const baked = bakedOf(key);
-	if (baked !== undefined) return Promise.resolve({ ok: true, ...baked });
+	const image = bakedOf(key);
+	if (image !== undefined) return Promise.resolve({ ok: true, image });
 	if (entry.making !== undefined) return entry.making;
 	if (entry.failure !== undefined && entry.failedAt !== undefined && Date.now() - entry.failedAt < BAKE_RETRY_MS) return Promise.resolve({ ok: false, error: entry.failure });
 	const making = make().then(
-		({ image: made, expiresAt, boots }): Baked => {
-			const booting = boots === true ? { boots: true } : {};
-			BAKES.set(key, { image: made, ...booting, ...(expiresAt === undefined ? {} : { expiresAt: expiresAt.getTime() }) });
-			return { ok: true, image: made, ...booting };
+		({ image: made, expiresAt }): Baked => {
+			BAKES.set(key, { image: made, ...(expiresAt === undefined ? {} : { expiresAt: expiresAt.getTime() }) });
+			return { ok: true, image: made };
 		},
 		(error: unknown): Baked => {
 			const failure = failureOf(error);

@@ -1588,21 +1588,10 @@ the sandbox from its default snapshot; the provider never guesses a snapshot's n
 `default` is reached by its id.) Create records the image it was asked for in the label `agentrun.computer.image`,
 beside the deadline's in the provider's own namespace, and attach reports that as `image`.
 
-After the first create of a snapshot on connect exec, the provider bakes it ([PROVIDERS.md](PROVIDERS.md), "A baked
-image") in two Daytona snapshots. First it commits the seed sandbox as a snapshot of its own,
-`<name>-fs` (`POST /sandbox/{id}/snapshot`). That copy keeps the seed image's entrypoint, so the image is a second
-snapshot, `<name>` (`POST /snapshots`), made from the first one's `ref` with its size and region and the baked
-entrypoint. Each later create of that snapshot makes a sandbox from `<name>` with `AGENTRUN_READY` in its env. As the
-sandbox starts, Daytona's daemon runs the entrypoint, which runs `ready` as root: the daemon read back and checked
-against the create's sha256, the session buses closed, then init. The provider runs no toolbox command before the
-daemon's bridge. If the daemon does not answer, the provider reads `ready`'s log (`/run/agentrun-ready.log`), and a
-daemon that read another sha256 refuses the create and drops the image. If Daytona refuses `<name>` or it fails (its
-pull of the first one's internal ref, say) or is not active in time, it is deleted by its id, `onNote` says so, and the
-image is `<name>-fs` alone: each create runs `ready` as one toolbox command. The names are the same in every process
-(`<prefix>-<account, image, 8 hex>-<daemon's sha256, 12>`), so a process that starts again reads `<name>` first, then
-`<name>-fs`, and uses the one active; one still building is waited for, and one that failed or is half made is deleted
-by its id. `forget` deletes both snapshots by id. A GPU computer is never baked: Daytona makes it from its GPU snapshot
-whatever the image.
+A Daytona computer is never baked ([PROVIDERS.md](PROVIDERS.md), "A baked image"): every create on connect exec
+uploads and installs the daemon. Daytona's hosted cloud refuses a snapshot over a sandbox's commit ("imageName may not
+reference an internal Daytona snapshot registry"), and a sandbox made from the commit alone took 2.4-4.5 s to create
+live, against 63-122 ms from Daytona's default pool.
 
 On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
 sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`

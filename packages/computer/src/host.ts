@@ -150,15 +150,10 @@ export interface MachineHost {
 	readonly bake?: MachineBake;
 }
 
-/**
- * An image a bake made or found: its ref, as create takes it; when the vendor drops it, if it does; boots, when a machine
- * made from it runs the create's ready itself as it starts (MachineRequest.ready), so the adapter runs no command before
- * the daemon's bridge.
- */
+/** An image a bake made or found: its ref, as create takes it, and when the vendor drops it, if it does. */
 export interface BakedImage {
 	image: string;
 	expiresAt?: Date;
-	boots?: boolean;
 }
 
 /**
@@ -237,12 +232,6 @@ export interface MachineRequest {
 	 * AGENTRUN_INIT_ARGS.
 	 */
 	boot?: { env: Record<string, string> };
-	/**
-	 * A machine made from a baked image that boots (BakedImage.boots) alone: ready's argv (scripts.ts), which
-	 * the image's entrypoint runs as root as the machine starts, its words to READY_LOG. No secret is in it: the daemon's
-	 * path and sha256, init's flags and the session buses' patterns.
-	 */
-	ready?: readonly string[];
 }
 
 /**

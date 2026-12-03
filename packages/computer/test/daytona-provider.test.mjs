@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { create, DaytonaProvider } from "../dist/daytona.js";
-import { bakedEntrypoint, dialLaunch, shellLine } from "../dist/hosted/scripts.js";
+import { dialLaunch } from "../dist/hosted/scripts.js";
 import { AttachHub, checkLifetime, DAYTONA, kindRefusals, MACHINE_TOKEN_SOURCE, MemoryMachineTokens, mountsOf, readFile } from "../dist/index.js";
 import { bootDial, desktopOverDial, dialServer } from "./fake-dial-host.mjs";
 import { fakeHost } from "./fake-host.mjs";
@@ -1444,147 +1444,14 @@ test("a Daytona computer never bakes (no bake hook, on exec or dial): every crea
 		const made = await provider.create(SPEC, { requestId });
 		assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
 		const runs = fake.events.filter(({ machine, what }) => machine === made.value.ref.id && what.startsWith("run ")).map(({ what }) => what);
-		assert.equal(runs[0], "run boot", `${requestId}: the daemon uploaded and installed, then init (${runs.join(", ")})`);
+		assert.equal(fake.uploads.filter(({ machine }) => machine === made.value.ref.id).length, 1, `${requestId}: the daemon uploaded`);
+		assert.equal(runs[0], "run boot", `${requestId}: then installed and init started (${runs.join(", ")})`);
 		assert.equal(fake.machines.get(made.value.ref.id).request.image, SPEC.image, `${requestId}: from the spec's image`);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
 	assert.deepEqual(fake.seeds(), [], "no seed machine");
 	assert.equal(fake.machines.size, 2, "one machine per create");
 	assert.deepEqual(fetched, [], "no request to Daytona");
-});
-
-// --- the baked snapshot (src/hosted/bake.ts): the seed committed, then a snapshot of that with an entrypoint of its own ---
-
-const SEED_ID = "sb-seed-0001";
-const BAKE_NAME = "agentrun-probe-r1-0123456789ab-89abcdef";
-const FS_REF = "registry.daytona.test/project-1/daytona-0f1e2d3c4b5a:daytona";
-
-/** The routes of one bake: the seed's commit (fs) read missing `missing` times, then active; the snapshot over it pending, then `last`. */
-function bakeRoutes({ missing = 1, pending = 1, last = { state: "active" }, seedAfter = "snapshotting" } = {}) {
-	let fsReads = 0;
-	let reads = 0;
-	return {
-		[`POST /api/sandbox/${SEED_ID}/snapshot`]: { body: sandbox({ id: SEED_ID, state: "snapshotting" }) },
-		[`GET /api/sandbox/${SEED_ID}`]: { body: sandbox({ id: SEED_ID, state: seedAfter }) },
-		[`GET /api/snapshots/${BAKE_NAME}-fs`]: () => (++fsReads <= missing ? { status: 404, body: { statusCode: 404, message: "Snapshot not found" } } : { body: { id: "snap-fs-1", name: `${BAKE_NAME}-fs`, state: "active", ref: FS_REF, cpu: 2, mem: 4, disk: 10, regionIds: ["eu"], sandboxClass: "container" } }),
-		"POST /api/snapshots": { body: { id: "snap-2", name: BAKE_NAME, state: "pending" } },
-		[`GET /api/snapshots/${BAKE_NAME}`]: () => (++reads <= pending ? { body: { id: "snap-2", name: BAKE_NAME, state: "pending" } } : { body: { id: "snap-2", name: BAKE_NAME, errorReason: null, ...last } }),
-	};
-}
-
-test("Daytona's bake hook (connect exec): the seed committed as a snapshot of its own (<name>-fs), then the image a snapshot over that one's ref with the baked entrypoint and its size and region; answered once active, by its name, as booting (MachineRequest.ready)", async () => {
-	const { rec, provider } = setup(bakeRoutes({ missing: 2, pending: 2 }));
-	const { bake } = provider.host;
-	const image = await bake.snapshot(SEED_ID, BAKE_NAME, { timeoutMs: 5_000 });
-	assert.deepEqual(image, { image: BAKE_NAME, boots: true }, "its image runs a create's ready as it starts");
-	const commit = rec.requests.find((r) => r.method === "POST" && r.path === `/api/sandbox/${SEED_ID}/snapshot`);
-	assert.deepEqual(commit.body, { name: `${BAKE_NAME}-fs` }, "the seed's filesystem, no memory");
-	const over = rec.requests.find((r) => r.method === "POST" && r.path === "/api/snapshots");
-	assert.deepEqual(over.body, { name: BAKE_NAME, imageName: FS_REF, entrypoint: bakedEntrypoint, cpu: 2, memory: 4, disk: 10, regionId: "eu", sandboxClass: "container" });
-	assert.equal(over.headers.Authorization, `Bearer ${KEY}`);
-	const order = rec.requests.map((r) => `${r.method} ${r.path}`);
-	assert.ok(order.indexOf("POST /api/snapshots") > order.lastIndexOf(`GET /api/snapshots/${BAKE_NAME}-fs`), "the second snapshot once the commit is there");
-});
-
-test("Daytona's bake: a commit that ends with no snapshot (the seed back to started, none of its name) throws in words, and the commit's wait never goes past its time", async () => {
-	const lost = setup(bakeRoutes({ missing: 1_000, seedAfter: "started" }));
-	await assert.rejects(lost.provider.host.bake.snapshot(SEED_ID, BAKE_NAME, { timeoutMs: 5_000 }), new RegExp(`the seed ${SEED_ID} was not committed: Daytona reads it started and has no snapshot ${BAKE_NAME}-fs`));
-	assert.equal(lost.rec.requests.some((r) => r.path === "/api/snapshots" && r.method === "POST"), false, "no second snapshot");
-	const slow = setup(bakeRoutes({ missing: 1_000_000 }));
-	const began = Date.now();
-	await assert.rejects(slow.provider.host.bake.snapshot(SEED_ID, BAKE_NAME, { timeoutMs: 200 }), /within 0\.2 s/);
-	assert.ok(Date.now() - began < 2_000, `${Date.now() - began} ms`);
-});
-
-test("Daytona's bake, step 2 refused or failed (the pull of the commit's internal ref, say): the image is the commit alone, which does not boot (ready by exec); the failed snapshot deleted by its id, and onNote says which path ran", async () => {
-	for (const [what, routes] of [
-		["reads error", bakeRoutes({ last: { state: "error", errorReason: "failed to pull image" } })],
-		["refused", { ...bakeRoutes(), "POST /api/snapshots": { status: 400, body: { statusCode: 400, message: "image registry.daytona.test/project-1 is not accessible" } } }],
-	]) {
-		const deleted = [];
-		const notes = [];
-		const { provider } = setup({ ...routes, "DELETE /api/snapshots/snap-2": () => (deleted.push("snap-2"), { status: 200 }) }, { onNote: (note) => notes.push(note) });
-		const image = await provider.host.bake.snapshot(SEED_ID, BAKE_NAME, { timeoutMs: 5_000 });
-		assert.deepEqual(image, { image: `${BAKE_NAME}-fs` }, `${what}: the commit, not booting`);
-		assert.deepEqual(deleted, what === "refused" ? [] : ["snap-2"], `${what}: the failed snapshot deleted, where there is one`);
-		assert.equal(notes.length, 1, JSON.stringify(notes));
-		assert.match(notes[0].note, new RegExp(`^the snapshot ${BAKE_NAME} over the seed's commit was not made \\(.+\\), so computers start from the commit ${BAKE_NAME}-fs and run ready by a command`));
-	}
-	const slow = setup({ ...bakeRoutes({ pending: 1_000_000 }), "DELETE /api/snapshots/snap-2": { status: 200 } });
-	assert.deepEqual(await slow.provider.host.bake.snapshot(SEED_ID, BAKE_NAME, { timeoutMs: 300 }), { image: `${BAKE_NAME}-fs` }, "not active in its time: the commit too");
-});
-
-test("Daytona's bake find (a process that starts again): the image by its name once active, booting; one still building waited for; else the commit alone, not booting, a failed image over it deleted; none: undefined, and what a bake left half made deleted by its id", async () => {
-	const missing = { status: 404, body: { statusCode: 404, message: "Snapshot not found" } };
-	const find = async (routes, timeoutMs = 2_000) => {
-		const deleted = [];
-		const { provider } = setup({ ...routes, "DELETE /api/snapshots/snap-2": () => (deleted.push("snap-2"), { status: 200 }), "DELETE /api/snapshots/snap-fs-1": () => (deleted.push("snap-fs-1"), { status: 200 }) });
-		return { found: await provider.host.bake.find(BAKE_NAME, { timeoutMs }), deleted };
-	};
-	const active = await find({ [`GET /api/snapshots/${BAKE_NAME}`]: { body: { id: "snap-2", name: BAKE_NAME, state: "active" } } });
-	assert.deepEqual(active, { found: { image: BAKE_NAME, boots: true }, deleted: [] });
-	let reads = 0;
-	const building = await find({ [`GET /api/snapshots/${BAKE_NAME}`]: () => ({ body: { id: "snap-2", name: BAKE_NAME, state: ++reads < 3 ? "pending" : "active" } }) });
-	assert.deepEqual(building, { found: { image: BAKE_NAME, boots: true }, deleted: [] }, "another process's bake, waited for");
-	const commit = await find({
-		[`GET /api/snapshots/${BAKE_NAME}`]: { body: { id: "snap-2", name: BAKE_NAME, state: "error", errorReason: "failed to pull image" } },
-		[`GET /api/snapshots/${BAKE_NAME}-fs`]: { body: { id: "snap-fs-1", name: `${BAKE_NAME}-fs`, state: "active" } },
-	});
-	assert.deepEqual(commit, { found: { image: `${BAKE_NAME}-fs` }, deleted: ["snap-2"] });
-	const none = await find({ [`GET /api/snapshots/${BAKE_NAME}`]: missing, [`GET /api/snapshots/${BAKE_NAME}-fs`]: missing });
-	assert.deepEqual(none, { found: undefined, deleted: [] });
-	const half = await find({ [`GET /api/snapshots/${BAKE_NAME}`]: missing, [`GET /api/snapshots/${BAKE_NAME}-fs`]: { body: { id: "snap-fs-1", name: `${BAKE_NAME}-fs`, state: "pending" } } });
-	assert.deepEqual(half, { found: undefined, deleted: ["snap-fs-1"] }, "a commit a bake left: deleted, so the bake's commit of that name is made");
-	const stuck = await find({ [`GET /api/snapshots/${BAKE_NAME}`]: { body: { id: "snap-2", name: BAKE_NAME, state: "pending" } }, [`GET /api/snapshots/${BAKE_NAME}-fs`]: missing }, 200);
-	assert.deepEqual(stuck, { found: undefined, deleted: ["snap-2"] }, "one not active in its time: deleted");
-});
-
-test("Daytona's bake forget: the image's snapshot and the commit under it deleted by their ids, read by name; one Daytona no longer has is skipped", async () => {
-	const deleted = [];
-	const routes = {
-		[`GET /api/snapshots/${BAKE_NAME}`]: { body: { id: "snap-2", name: BAKE_NAME, state: "active" } },
-		[`GET /api/snapshots/${BAKE_NAME}-fs`]: { status: 404, body: { statusCode: 404, message: "Snapshot not found" } },
-		"DELETE /api/snapshots/snap-2": () => (deleted.push("snap-2"), { status: 200 }),
-	};
-	const { provider } = setup(routes);
-	await provider.host.bake.forget(BAKE_NAME, { timeoutMs: 2_000 });
-	assert.deepEqual(deleted, ["snap-2"]);
-	const both = [];
-	const second = setup({
-		[`GET /api/snapshots/${BAKE_NAME}`]: { body: { id: "snap-2", name: BAKE_NAME } },
-		[`GET /api/snapshots/${BAKE_NAME}-fs`]: { body: { id: "snap-fs-1", name: `${BAKE_NAME}-fs` } },
-		"DELETE /api/snapshots/snap-2": () => (both.push("snap-2"), { status: 200 }),
-		"DELETE /api/snapshots/snap-fs-1": () => (both.push("snap-fs-1"), { status: 200 }),
-	});
-	await second.provider.host.bake.forget(BAKE_NAME, { timeoutMs: 2_000 });
-	assert.deepEqual(both, ["snap-2", "snap-fs-1"], "the image first, then the commit its ref may share");
-});
-
-test("Daytona's create of a booting image: ready's argv as one shell line in the sandbox's env (AGENTRUN_READY), which the baked entrypoint runs; none without it", async () => {
-	const rec = recorder({ "POST /api/sandbox": { body: sandbox() } });
-	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: rec.fetch, timeouts: TIMEOUTS });
-	const ready = ["sh", "-c", "# agentrun-computer: ready\nexit 0", "sh", "0", "/opt/agentrun/computerd", "f".repeat(64), "", "", "", "0", "/run/agentrun-init.log"];
-	const req = { name: REF.name, image: BAKE_NAME, labels: { [COMPUTER]: "1" }, lifetimeMs: 600_000, backstopAt: new Date(Date.now() + 700_000).toISOString(), egress: false };
-	await provider.host.create({ ...req, ready }, { timeoutMs: 2_000 });
-	const body = posted(rec);
-	assert.equal(body.snapshot, BAKE_NAME);
-	assert.deepEqual(body.env, { AGENTRUN_READY: shellLine(ready) });
-	assert.equal(JSON.stringify(body).includes(KEY), false, "the key is in no field Daytona keeps");
-	rec.requests.length = 0;
-	await provider.host.create(req, { timeoutMs: 2_000 });
-	assert.deepEqual(posted(rec).env, {}, "no ready, no AGENTRUN_READY");
-});
-
-test("Daytona's bake scope: a hash of the API, the target and the key, never the key; another of any is another scope; a dial provider has no bake hook", () => {
-	const scopeOf = (options = {}) => new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS, ...options }).host.bake?.scope;
-	const scope = scopeOf();
-	assert.match(scope, /^[0-9a-f]{64}$/);
-	assert.equal(scope.includes(KEY), false);
-	assert.equal(scopeOf(), scope, "the same account");
-	assert.notEqual(scopeOf({ apiKey: "daytona_fake_computer_key_other" }), scope, "another key");
-	assert.notEqual(scopeOf({ target: "us" }), scope, "another target");
-	assert.notEqual(scopeOf({ apiUrl: "https://daytona.example/api" }), scope, "another API");
-	assert.equal(new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: recorder().fetch, timeouts: TIMEOUTS, connect: "dial", dial: dialOf() }).host.bake, undefined);
 });
 
 test("the provider writes nowhere but its results, and reads no environment: its source has no console, no stdio and no process.env", () => {
