@@ -293,8 +293,9 @@ async function directQuote(deps: FalJobDeps, key: string, model: string, input: 
   };
   // A job fal bills by the length of its input media (a voice, a clip) has that media read first, through the same public
   // guard and save slots its outputs are fetched with (publicMedia, as the MCP route reads it). Only media on fal's own
-  // storage is priced (onlyFalMedia): this server pays fal on its own key, and a file elsewhere could be read short and
-  // fetched long by fal. With no guard, none is read and such a job is refused as unpriceable.
+  // storage is priced, at the length it plays (onlyFalMedia): this server pays fal on its own key, and a file elsewhere
+  // could be read short and fetched long by fal, a header state less than it plays. With no guard, none is read and such
+  // a job is refused as unpriceable.
   const guard = deps.guard;
   const media = guard ? publicMedia(async () => guard, deps.slots) : undefined;
   const quote = await falMeter({ ...(media ? { media } : {}), onlyFalMedia: true }).quote("run_model", { endpoint_id: model, input }, pricing, signal);

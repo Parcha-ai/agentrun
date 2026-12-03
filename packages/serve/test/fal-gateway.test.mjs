@@ -443,11 +443,30 @@ test("direct: a job fal bills by its input media's length is priced from that me
   assert.ok(near(book.admits[0]?.holdUsd, (2 / 60) * 0.03), `held at 2 s of audio: ${book.admits[0]?.holdUsd}`);
   assert.ok(near(book.settles[0]?.[1], (2 / 60) * 0.03), "booked at it");
 
+  // An MP3 whose Info header states 1 frame, uploaded to fal.media: whoever sends the job made the file, so its length
+  // is the 86 frames of 36 ms it plays, never the count its header states.
+  const forged = Uint8Array.from(SAMPLES.mp3Info.bytes);
+  const info = forged.findIndex((_, at) => String.fromCharCode(...forged.subarray(at, at + 4)) === "Info");
+  new DataView(forged.buffer).setUint32(info + 8, 1);
+  const FORGED = "https://v3.fal.media/files/forged.mp3";
+  const played = ledger();
+  const short = await run(played, { model: STT, input: { audio_url: FORGED } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: gateway(routes).fetch, work: work().ws, guard: network({ [FORGED]: () => new Response(forged, { status: 200, headers: { "content-type": "audio/mpeg" } }) }).guard }));
+  assert.equal(short.ok, true, JSON.stringify(short));
+  assert.ok(near(played.admits[0]?.holdUsd, ((86 * 0.036) / 60) * 0.03), `held at the 3.096 s it plays: ${played.admits[0]?.holdUsd}`);
+
+  // A file whose length only its header states (an mp4's movie header): unpriceable, refused unsent.
+  const CLIP = "https://v3.fal.media/files/clip.mp4";
+  const iso = gateway(routes);
+  const clip = await run(ledger(), { model: STT, input: { audio_url: CLIP } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: iso.fetch, work: work().ws, guard: network({ [CLIP]: () => new Response(SAMPLES.mp4.bytes, { status: 200, headers: { "content-type": "video/mp4" } }) }).guard }));
+  assert.equal(clip.ok, false);
+  assert.match(clip.refused, /clip\.mp4 plays could not be read .*Nothing was sent\.$/, clip.refused);
+  assert.ok(iso.calls.every((c) => c.method === "GET" && c.url.startsWith(FAL_PRICING)), "no job sent");
+
   // Audio that isn't there: its length can't be read, so the job is refused and never sent.
   const lost = gateway(routes);
   const refused = await run(ledger(), { model: STT, input: { audio_url: "https://v3.fal.media/files/gone.wav" } }, deps({ models: { ...MODELS, [STT]: 0.01 }, route: "direct", base: DIRECT, key: () => FAL_KEY, fetch: lost.fetch, work: work().ws, guard: network({}).guard }));
   assert.equal(refused.ok, false);
-  assert.match(refused.refused, /could not be worked out: .*gone\.wav could not be read/, refused.refused);
+  assert.match(refused.refused, /could not be worked out: .*gone\.wav plays could not be read/, refused.refused);
   assert.ok(lost.calls.every((c) => c.method === "GET" && c.url.startsWith(FAL_PRICING)), "no job sent");
 
   // Audio on a host of the caller's choosing: it could be read short here and fetched long by fal, on this server's key.

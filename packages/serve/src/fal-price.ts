@@ -651,8 +651,9 @@ export const falResults: McpResults = {
 /** A fal server's meter: fal's unit prices read through the gateway's `ask`, kept per endpoint for PRICE_TTL_MS.
  *  `media` reads an input media file (none: such a job is unpriceable); `now`, the clock. `onlyFalMedia`: a job fal
  *  bills by its input media's length is priced only when every such file is on fal's own media (onFalMedia), read with
- *  FAL_MEDIA_READ, as a talking head's voice always is: for a payer who can't take the difference when a file read short
- *  is fetched long by fal (a server's own fal key). */
+ *  FAL_MEDIA_READ and measured as it plays (voiceSeconds: an MP3 or a PCM WAV, never a header's length), as a talking
+ *  head's voice always is: for a payer who can't take the difference when a file read short is processed long by fal
+ *  (a server's own fal key). */
 export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { media?: MediaReader; now?: () => number; onlyFalMedia?: boolean } = {}): McpMeter {
   type Read = { unitPrice: number; unit: string; at: number } | { why: string };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
@@ -720,8 +721,13 @@ export function falMeter({ media, now = Date.now, onlyFalMedia = false }: { medi
     if ("media" in units) {
       const elsewhere = onlyFalMedia ? units.media.find((url) => onFalMedia(url) === undefined) : undefined;
       if (elsewhere !== undefined) return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and ${elsewhere.slice(0, 200)} is not an https URL on fal.media, written as fal answered it (media fal made, or a file uploaded to fal): its length is read before the call and fal fetches it again, and only fal's own media is known to serve the same file both times` };
-      const seconds = await longest(units.media, signal, onlyFalMedia ? FAL_MEDIA_READ : undefined);
-      if (typeof seconds !== "number") return { job, why: `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and the length of ${seconds.unread.slice(0, 200)} could not be read` };
+      // Where only fal's own media is priced, the length it plays (voiceSeconds), never one its header states: whoever
+      // sends the job made the file, and a header can state less than fal processes.
+      const seconds = onlyFalMedia ? await longest(units.media, signal, FAL_MEDIA_READ, voiceSeconds) : await longest(units.media, signal);
+      if (typeof seconds !== "number") {
+        const unread = seconds.unread.slice(0, 200);
+        return { job, why: onlyFalMedia ? `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and the length ${unread} plays could not be read (an MP3's frames or a PCM WAV's samples are counted; a length only a file's header states, as an mp4's, is not trusted)` : `fal bills ${job.endpoint} per ${oneOf(price.unit)} of its input media, and the length of ${unread} could not be read` };
+      }
       units = { units: seconds / (price.unit === "minutes" ? 60 : 1), from: units.media.length > 1 ? "the longest of its input media, read before the call" : "its input media's length, read before the call" };
     }
     if ("voice" in units) {
