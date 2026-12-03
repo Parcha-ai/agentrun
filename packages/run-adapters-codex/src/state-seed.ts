@@ -40,6 +40,16 @@ export const STATE_SEED_ROWS: Readonly<Record<(typeof STATE_SEED_FILES)[number],
   'state_5.sqlite': { _sqlx_migrations: undefined, backfill_state: 1, thread_sections: 1 },
 });
 
+/** The triggers the pinned binary makes itself, by file: they keep a queue's revision and a thread's times in step. A
+ *  seed holds no other trigger and no view, either of which would act on what a run's Codex writes or reads in its copy. */
+export const STATE_SEED_TRIGGERS: Readonly<Record<(typeof STATE_SEED_FILES)[number], readonly string[]>> = Object.freeze({
+  'goals_1.sqlite': [],
+  'logs_2.sqlite': [],
+  'memories_1.sqlite': [],
+  'queue_1.sqlite': ['queued_items_revision_after_delete', 'queued_items_revision_after_insert', 'queued_items_revision_after_update'],
+  'state_5.sqlite': ['threads_created_at_ms_after_insert', 'threads_created_at_ms_after_update', 'threads_recency_at_after_insert', 'threads_updated_at_ms_after_insert', 'threads_updated_at_ms_after_update'],
+});
+
 /** Why the databases in `dir` are not a seed's (a row of a table STATE_SEED_ROWS keeps empty, another count where it
  *  names one, a sequence that says a row was ever inserted), or undefined. Each opened read-only. */
 export function seedRowsWhy(dir: string): string | undefined {
@@ -48,7 +58,11 @@ export function seedRowsWhy(dir: string): string | undefined {
     const file = join(dir, name);
     const db = new DatabaseSync(file, { readOnly: true });
     try {
-      const tables = (db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all() as { name: string }[]).map((r) => r.name);
+      const objects = db.prepare('SELECT type, name FROM sqlite_schema ORDER BY name').all() as { type: string; name: string }[];
+      // Tables, their indexes, and the binary's own triggers (STATE_SEED_TRIGGERS) alone.
+      const other = objects.find((o) => o.type !== 'table' && o.type !== 'index' && !(o.type === 'trigger' && STATE_SEED_TRIGGERS[name].includes(o.name)));
+      if (other) return `${name}: it holds the ${other.type} ${other.name}, which the binary does not make`;
+      const tables = objects.filter((o) => o.type === 'table').map((o) => o.name);
       for (const table of tables) {
         const quoted = table.replaceAll('"', '""');
         const n = Number((db.prepare(`SELECT count(*) AS n FROM "${quoted}"`).get() as { n: number }).n);
@@ -170,8 +184,8 @@ async function initializeOnce(command: string, env: Record<string, string>, cwd:
 }
 
 /**
- * The seed for `binary` in `<root>/<version>`, made there unless one this host may read is there already: the binary run
- * once in an empty CODEX_HOME of its own (stateSeedEnv) until it answers `initialize`, its five databases checked and
+ * The seed for `binary` in `<root>/<version>`, made there afresh (one already there is removed first, never taken): the
+ * binary run once in an empty CODEX_HOME of its own (stateSeedEnv) until it answers `initialize`, its five databases checked and
  * vacuumed into the seed, with the stamp, read-only, put in place by one rename. Resolves with the seed's folder and
  * whether this call made it, or why there is none (the sessions then run as without one). Throws nothing. `signal` stops it: its Codex is killed, and nothing of the make is left.
  */
@@ -181,11 +195,15 @@ export async function makeStateSeed(options: StateSeedBinary & { root: string; s
   const { root, command, version, sha256: binarySha, signal } = options;
   const dir = join(root, version);
   const owner = process.getuid?.() ?? -1;
-  // What an earlier make left (its process killed mid-make), swept first: a seed in place keeps nothing beside it.
+  // What an earlier make left (its process killed mid-make), swept first.
   await sweepLeft(root);
-  if ('files' in readStateSeed(root, { version, sha256: binarySha, owner })) return { dir, made: false, ms: ms() };
   let work: string | undefined;
   try {
+    // A seed already there is never taken as it is: removed first, then made again. A run of the owner's uid (under
+    // AGENTRUN_RUN_USER=same, or a build that ran as one) could have written it, stamp included, and nothing short of a
+    // fresh make tells what the binary would have made. Runs that read it meanwhile start as without one.
+    const left = await removeOwn(dir, owner);
+    if (left) return { why: left };
     await mkdir(root, { recursive: true, mode: 0o755 });
     // Read by every user (a run's process is a user of its own), written by this one alone.
     await chmod(root, 0o755);
@@ -231,7 +249,14 @@ export async function makeStateSeed(options: StateSeedBinary & { root: string; s
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'EEXIST' && code !== 'ENOTEMPTY') throw error;
       const theirs = readStateSeed(root, { version, sha256: binarySha, owner });
-      return 'files' in theirs ? { dir, made: false, ms: ms() } : { why: theirs.why };
+      if (!('files' in theirs)) return { why: theirs.why };
+      // Checked as a make of this call's own is: one with a row, a trigger or a view is removed, not given to runs.
+      const rows = seedRowsWhy(dir);
+      if (rows) {
+        await removeOwn(dir, owner);
+        return { why: `${rows} (the seed another make put there, removed)` };
+      }
+      return { dir, made: false, ms: ms() };
     }
     const read = readStateSeed(root, { version, sha256: binarySha, owner });
     return 'files' in read ? { dir, made: true, ms: ms() } : { why: read.why };
@@ -243,6 +268,16 @@ export async function makeStateSeed(options: StateSeedBinary & { root: string; s
       await rm(work, { recursive: true, force: true }).catch(() => undefined);
     }
   }
+}
+
+/** `path` removed whole, if it is there and `owner`'s; why not, if it is another user's. */
+async function removeOwn(path: string, owner: number): Promise<string | undefined> {
+  const there = await lstat(path).catch(() => undefined);
+  if (!there) return undefined;
+  if (there.uid !== owner) return `${path} is there, owned by uid ${there.uid}, not this process's ${owner}`;
+  await writableTree(path);
+  await rm(path, { recursive: true, force: true });
+  return undefined;
 }
 
 /** The work folders of makes a host was killed in (`.make-*` in `root`, this user's, untouched for LEFT_MS): removed. A make

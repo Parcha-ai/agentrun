@@ -58,10 +58,12 @@ const runNode = createHarnessRunner(
   (`test/developer-messages.test.mjs`). Codex's environment is an allowlist (`PATH`, `LANG`, `TZ`, its own homes and the proxy key); nothing else of the host's
   reaches it, and its process group ends with the session.
 - **A state seed, copied in.** Codex creates and migrates five SQLite databases in an empty `CODEX_HOME` before it answers
-  `initialize`. `makeStateSeed({ command, version, sha256, root })` makes them once: the pinned binary answers
+  `initialize`. `makeStateSeed({ command, version, sha256, root })` makes them afresh: a seed already in `<root>/<version>`
+  is removed first, never taken, since its stamp proves only that someone wrote it. The pinned binary answers
   `initialize` in an empty home, with an environment that holds no key, no auth and no proxy setting. Each database
   passes `PRAGMA integrity_check` and is compacted with `VACUUM INTO`, so no `-wal` or `-shm` file is kept, and a make
-  whose databases hold any row but the ones the binary writes itself (state-seed.ts `STATE_SEED_ROWS`) is refused. The files
+  whose databases hold any row but the ones the binary writes itself (state-seed.ts `STATE_SEED_ROWS`), any trigger
+  but the binary's own (`STATE_SEED_TRIGGERS`), or any view, is refused. The files
   and a stamp (Codex's version, the binary's sha256, each file's sha256) are left read-only under `<root>/<version>`.
   `codexAdapter({ stateSeed: { root, owner } })` gives each session a copy: new files of its own, mode 0600, written
   into its `CODEX_HOME`, never linked. The session uses the seed only if `readStateSeed` finds the folder and files
@@ -70,8 +72,9 @@ const runNode = createHarnessRunner(
   naming this binary, and every file's hash matching. Anything else gives a session today's start, where Codex makes
   its own databases, with one log line. A seed is shared by every run after the one that reads it, so a session in a
   process of `owner`'s own uid (or one that can't name its uid) is given none: it could rewrite it. The server's runner
-  makes one only when each run runs as a user of its own, and starts the make when it starts, beside its claims: a run
-  it claims before the seed is there starts without one. `makeStateSeed({ ..., signal })` stops a make under way.
+  makes one at every start when each run runs as a user of its own, beside its claims: it removes the seed on the data
+  before its first claim, so a run it claims before the new one is there starts without one. A start whose runs run as
+  its own user removes the seed and makes none. `makeStateSeed({ ..., signal })` stops a make under way.
 - **The host's skills, and no others.** `codexAdapter({ skills: [{ name, files }] })`: Codex lists each skill to the model
   by its name and description, and the model reads its `SKILL.md` and the files it names with `read_skill_file` (it has
   no shell). The skills are written into the session's `CODEX_HOME` at the start of every drive, where Codex lists a

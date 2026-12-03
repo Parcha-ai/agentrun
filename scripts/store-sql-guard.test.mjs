@@ -32,7 +32,7 @@ const COPIES = [
 ];
 /** The statements a copier may run: SQLite's check of a file, the copy into a new one, and three reads of what the copy
  *  holds (its tables, a table's row count by its quoted name, its AUTOINCREMENT counters). */
-const COPY_SQL = /^(?:PRAGMA integrity_check|VACUUM INTO \?|SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name|SELECT count\(\*\) AS n FROM "\$\{…\}"|SELECT seq FROM sqlite_sequence)$/;
+const COPY_SQL = /^(?:PRAGMA integrity_check|VACUUM INTO \?|SELECT type, name FROM sqlite_schema ORDER BY name|SELECT count\(\*\) AS n FROM "\$\{…\}"|SELECT seq FROM sqlite_sequence)$/;
 /** A SQL string that changes a database or its connection. */
 const WRITES = /\b(?:INSERT|REPLACE|UPDATE|DELETE|CREATE|ALTER|DROP|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|BEGIN|COMMIT|SAVEPOINT)\b/i;
 /** The one statement a read-only reader may run that is no SELECT: how long its connection waits on a lock (bun:sqlite's
