@@ -8,6 +8,7 @@ import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { JEV_PUBLISHED_PRICING, jevProvider } from "@parcha/agentrun-jev";
 import { createWeb, destinationsWords, type FetchProvider, type Guard, JEV_MODEL, jevWebDecider, type KeyedProvider, providerOf, type Receipt, type SearchProvider, type Web, type WebClient, type WebDecider } from "@parcha/agentrun-web";
 import { FAUX_JEV_ENV, FAUX_PARALLEL_ENV, fauxFetch, gatewayJevProvider, handedKeyOf, JEV_KEY_ENV, jevGatewayBase, jevRunKeyOf } from "./decisions.js";
+import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import { webJevOff } from "./env-switch.js";
 import { hostedSearched, type SearchModels } from "./hosted-search.js";
 import { FAUX_ENV } from "./model.js";
@@ -15,15 +16,18 @@ import { paidRequest } from "./paid-calls.js";
 import { logLine } from "./print.js";
 import { fetchChainOf, planeOf, searchChainOf } from "./tool-plane.js";
 import { activeHolds, type HeldView, heldViewOf, holdsFromEnv, reportHold } from "./web-holds.js";
+import { admitFetchOf, fetchRunOf } from "./fetch-budget.js";
+import { type Robots, robotsFor } from "./fetch-robots.js";
 
-/** pi-browser's guard and reader, loaded at the first fetch, so a run that never fetches never loads pi-browser. */
+/** pi-browser's guard and reader, loaded at the first fetch, so a run that never fetches never loads pi-browser. Its
+ *  fetch sends serve's User-Agent (FETCH_USER_AGENT). */
 export const GUARD: Guard = {
-  fetch: async (url, options) => (await import("@parcha/pi-browser")).publicFetch(url, options),
+  fetch: async (url, options) => (await import("@parcha/pi-browser")).publicFetch(url, { ...options, userAgent: FETCH_USER_AGENT }),
   check: async (url, options) => (await import("@parcha/pi-browser")).publicCheck(url, options),
   html: async (html, url, options) => (await import("@parcha/pi-browser")).readPage(html, url, options),
 };
 
-export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Parallel key in Settings → API Keys to search with a key.";
+export const RATE_LIMITED = "Free web search is rate-limited right now. Try again in a minute; add the free Parallel Search server in Settings → MCP servers and grant the agent its web_search; or add a Firecrawl key (or a Parallel key) in Settings → API Keys to search with a key.";
 
 /** Under `--faux` only: a module whose default export gives `{ lookup, fetchImpl }` for the fetch. */
 export const FAUX_WEB_ENV = "AGENTRUN_SERVE_FAUX_WEB";
@@ -32,6 +36,9 @@ export const FAUX_EXA_ENV = "AGENTRUN_SERVE_FAUX_EXA";
 /** Under `--faux` only: the URL of a fake MCP server asked in place of keyless Firecrawl. With none named, Firecrawl is
  *  never asked. */
 export const FAUX_FIRECRAWL_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL";
+/** Under `--faux` only: a module whose default export is the fetch Firecrawl on its key (its /v2/search and /v2/scrape)
+ *  goes through, as AGENTRUN_SERVE_FAUX_PARALLEL is Parallel's. */
+export const FAUX_FIRECRAWL_KEYED_ENV = "AGENTRUN_SERVE_FAUX_FIRECRAWL_KEYED";
 
 /** The fetch's resolver and transport: the faux module's under `--faux` with one named, else none. */
 export async function fetchOptions(env: NodeJS.ProcessEnv, fauxEnv: string): Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">> {
@@ -142,13 +149,31 @@ export function jevWebOf(env: NodeJS.ProcessEnv): { decider: WebDecider | (() =>
 /** One Web for each environment a run's calls are given (main's run process hands process.env; the runner hands each
  *  claim its own), so one run's key, client, pages and breakers never serve another. */
 const webs = new WeakMap<NodeJS.ProcessEnv, Web>();
+/** One Robots for each run's environment, as its Web: web_fetch and web_save count a host's first pages together and
+ *  share its robots.txt. */
+const robotsKept = new WeakMap<NodeJS.ProcessEnv, Robots>();
+
+/** The run's robots.txt check (fetch-robots.ts): robots.txt fetched through GUARD, so with AgentRun's User-Agent; a
+ *  page it refuses logged as web_robots_refused once an origin while its robots.txt is kept, under the run its claim
+ *  names (never the host or the URL). */
+export function robotsOf(env: NodeJS.ProcessEnv): Robots {
+  let robots = robotsKept.get(env);
+  if (!robots) {
+    robots = robotsFor({ fetch: GUARD.fetch, refused: () => serverLog(logLine("web_robots_refused", { run: fetchRunOf(env) ?? "none" })) });
+    robotsKept.set(env, robots);
+  }
+  return robots;
+}
 
 /** The run's Web. Each keyed provider either web tool asks has its key read here, once, from the variable its registry
  *  entry names. It starts with the server's keyless holds (web-holds.ts: its spawn environment's, and the server's own
- *  where it runs in the server), and hands each hold it meets back (reportHold), each logged as web_provider_held. Made,
- *  it writes the run's one start line, web_destinations: each tool's order, keyed or keyless, any hold known then,
- *  and its classifier (Jev's model and policy, or off); never a key. A search's deadlines are its call's
- *  (web-search.ts), never the Web's. */
+ *  where it runs in the server), and hands each hold it meets back (reportHold), each logged as web_provider_held. Each
+ *  page web_fetch would send for is first checked against its host's robots.txt, past the run's first pages of the host
+ *  (robotsOf), then counted against web_fetch's budget for its host (fetch-budget.ts: the run's and its workspace's,
+ *  kept by its runner; where the run's tools run in the server, by the server, for the run its claim named,
+ *  fetchRunOf); a page robots.txt refuses is never counted. Made, it writes the run's one start line, web_destinations: each tool's order, keyed or
+ *  keyless, any hold known then, and its classifier (Jev's model and policy, or off); never a key. A search's deadlines
+ *  are its call's (web-search.ts), never the Web's. */
 export function webOf(env: NodeJS.ProcessEnv): Web {
   const made = webs.get(env);
   if (made) return made;
@@ -161,6 +186,8 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
   }
   const fakeFirecrawl = env[FAUX_ENV] ? env[FAUX_FIRECRAWL_ENV] : undefined;
   const jev = jevWebOf(env);
+  const robots = robotsOf(env);
+  const budget = admitFetchOf(fetchRunOf(env) ?? randomUUID());
   const web = createWeb({
     order,
     ...(jev ? { decider: jev.decider, policy: jev.policy } : {}),
@@ -172,10 +199,15 @@ export function webOf(env: NodeJS.ProcessEnv): Web {
     ...(fakeFirecrawl ? { endpoints: { "firecrawl-keyless": fakeFirecrawl } } : {}),
     send: {
       parallel: async (...args) => ((await fauxFetch(env, FAUX_PARALLEL_ENV)) ?? fetch)(...args),
+      firecrawl: async (...args) => ((await fauxFetch(env, FAUX_FIRECRAWL_KEYED_ENV)) ?? fetch)(...args),
       ...(env[FAUX_ENV] && env[FAUX_EXA_ENV] ? { "exa-keyless": async (...args: Parameters<typeof fetch>) => (await fauxFetch(env, FAUX_EXA_ENV))!(...args) } : {}),
     },
     words: { rateLimited: RATE_LIMITED },
     log: (event, fields) => serverLog(logLine(event, fields)),
+    // robots.txt first, its fetch on the run's network (the faux one under --faux); then the budget, counted, and a
+    // refusal logged, under the run its claim names (fetchRunOf), an id of this Web's own where no claim made the
+    // environment.
+    admit: async (host, url) => (await robots.check(url, await fetchOptions(env, FAUX_ENV))) ?? budget(host),
     holds: [...holdsFromEnv(env), ...activeHolds()],
     onHold: (hold) => {
       serverLog(logLine("web_provider_held", { provider: hold.provider, tool: hold.tool, kind: hold.kind, until: Number.isFinite(hold.until) ? new Date(hold.until).toISOString() : "run" }));

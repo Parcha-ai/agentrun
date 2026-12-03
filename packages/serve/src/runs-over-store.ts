@@ -20,6 +20,7 @@ import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { capOfBody, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { toolQuotasOf } from "./tool-quotas.js";
 import { heldRefused, holdOf } from "./computer-held.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
@@ -47,6 +48,7 @@ import { toolingOf } from "./tools.js";
 import { type Plane, planeFor, type ToolSettingsMap } from "./tool-plane.js";
 import { declaredKeys, undeclaredKeys, withCarried } from "./run-keys.js";
 import type { RunTrigger } from "./triggers.js";
+import { callerNow, triggerCaller } from "./run-caller.js";
 import { clip } from "@parcha/agentrun-web";
 import { isObject, type Json } from "./validate.js";
 
@@ -493,6 +495,11 @@ export interface StartDeps {
    *  name) read as one the host holds. `held`: the run holds its computer (hold: true), so a refusal for its model alone
    *  is returned for its launch instead of thrown (computer-held.ts). */
   runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; agent?: string }): Promise<HeldRefusal | undefined>;
+  /** Why an agentic revision's run cannot start under `capUsd` (and its own model key's budget under `limits`, when it
+   *  brings one) with `input`: its
+   *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
+   *  shareShortOf); undefined when it can, or when that cannot be said. */
+  shareShort?(revision: Revision, capUsd: number, limits: RunLimits | undefined, input: Json): Promise<string | undefined>;
   /** The revision a run starts on, its MCP tools pinned: one that grants an MCP tool and was saved with no pin (before
    *  pins were made at save, or an inline agent's version stored then) is pinned once, at its first run (server.ts
    *  pinFirst), from the servers its agent's (`agent`) workspace reaches; any other as it is. */
@@ -575,6 +582,9 @@ export interface StartOptions {
   readonly from?: MessageOrigin;
   /** The names of the tool keys the run carries (`keys`, run-keys.ts; their values go only into `sealed`). */
   readonly keys?: readonly string[];
+  /** The start hands the run its own model key (model_key): a gateway's, whose budget under the run's limits is what its
+   *  models may spend there (run-limits.ts modelKeyUsdOf), so the start's check reads that budget beside the cap. */
+  readonly ownModelKey?: boolean;
   /** The firing the run starts, in the run's own write (store.runs.create `firing`): a launch hook's host's start. */
   readonly firing?: { triggerId: string; key: string };
 }
@@ -720,7 +730,7 @@ async function reserveRunId(store: Pick<Store, "settings" | "runs" | "runOfOrigi
  *  (store.runs.create), which a runner reads at its claim. No process, no door, no setup file: where the run runs is the
  *  runner's. Under `origin`, a key that already started a run gets that run (the store's one-run-per-key), so a retry never
  *  starts a second. */
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, capped = false, from, title, sealed, keys, firing }: StartOptions = {}): Promise<RunRow> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, capped = false, from, title, sealed, keys, firing, ownModelKey }: StartOptions = {}): Promise<RunRow> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -737,7 +747,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   }
   if ((entry.revision?.body as {cli_learning?:unknown})?.cli_learning) throw new ApiError("agent_not_runnable", "Start the next prompt in your existing CLI session. AgentRun records its learning; it does not launch this connection.");
   if ((entry.revision?.body as {sdk?:unknown})?.sdk) throw new ApiError("agent_not_runnable", "This agent runs in your backend SDK. Start it through its SDK learning wrapper; AgentRun does not launch its tools or credentials.");
-  const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), capped, ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}) });
+  const { launch, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), capped, ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -916,7 +926,7 @@ export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "a
 /** The agent id each reference's first starts in progress share, and a failed first start's kept (startInline). */
 const tentativeAgents = new Map<string, { readonly id: string; starts: number }>();
 
-async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys }: Pick<StartOptions, "origin" | "sealed" | "keys">, newAgentId: string): Promise<RunRow> {
+async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey">, newAgentId: string): Promise<RunRow> {
   const { external, revision, stored: storedRevision } = inline;
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
@@ -938,7 +948,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
       };
   // A store revision is the revision the run path reads as a pi Revision (its body is the revision body), as pinnedOf hands
   // one across.
-  const { launch } = await prepareLaunch(deps, entry, body, { revision: (storedRevision ?? revision) as unknown as Revision, ...(keys ? { keys } : {}) });
+  const { launch } = await prepareLaunch(deps, entry, body, { revision: (storedRevision ?? revision) as unknown as Revision, ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}) });
   const target = keyTargetOf(launch, storedRevision ?? revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -970,7 +980,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, capped = false, from, title: given, revision: onRevision, keys }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, capped = false, from, title: given, revision: onRevision, keys, ownModelKey }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -993,6 +1003,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const native = nativeOf(revision.body);
   if (native && !nativeOf(entry.revision?.body)?.connected) throw new ApiError("agent_not_runnable", "This native connection is disconnected. Reconnect its source project before starting any revision.");
   if (native && nativeRunOverrides(body).length) throw new ApiError("input_invalid", NATIVE_RUN_OVERRIDES_UNSUPPORTED);
+  // A native job's tool calls are its source's own, past this server's gate: its quotas could be kept by nothing.
+  if (native && body.tool_quotas !== undefined) throw invalid([{ field: "tool_quotas", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_quotas.", fix: "Remove tool_quotas." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
   const rbody = revision.body as StartBody;
   const input = body.input as Json;
@@ -1006,6 +1018,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Its budgets, when it names them, split that cap: without a max_cost_usd of its own, the cap is their sum (capOfBody).
   const cap = capOfBody(body) ?? rbody.maxCostUsd;
   const limits = runLimitsOf(body.limits);
+  // The run's tool quotas (tool-quotas.ts), checked with the body's fields (runBodyIssues): kept in its launch for its gate.
+  const toolQuotas = toolQuotasOf(body.tool_quotas);
   if (capped && cap === undefined) throw invalid([{ field: "max_cost_usd", reason: "missing", message: "Every run a trigger starts is capped: give the trigger's target a max_cost_usd or set the agent's." }]);
   // A run no runner here can claim is never taken to wait for good: refused in the runners' words, once the request reads
   // right and before anything is pinned or made for it (runner/presence.ts).
@@ -1021,6 +1035,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Checked as pinned: an earlier revision with no pin is pinned now, once (StartDeps.pinFirst); one that could not be, as
   // its server could not be listed, is refused with the rest (runnable). A held run kept from running by its model alone
   // is not refused: those words ride its hold, for its start to answer (computer-held.ts).
+  // A run whose model budget (its cap, and no more than its own model key holds under its limits) cannot pay for one of its
+  // harness's requests at the least output it is sent with: refused at its start, never at its first step.
+  const short = cap !== undefined && revision.kind === "agentic" ? await deps.shareShort?.(revision, cap, ownModelKey ? limits : undefined, input) : undefined;
+  if (short !== undefined) throw invalid([{ field: body.limits === undefined ? "max_cost_usd" : "limits", reason: "invalid", message: short }]);
   const modelRefused = await deps.runnable(deps.pinFirst ? await deps.pinFirst(revision, entry.agent.id) : revision, place, { capped: cap !== undefined, carried, held: hold !== undefined, agent: entry.agent.id });
   // The title shows on the run's page, the runs list and Mission Control: built from its input as shown, each held value
   // redacted before a long one is cut (a cut key could no longer be found). Read whole first (redactedOutputWhole): an input
@@ -1059,6 +1077,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (trigger && namedRepo !== undefined) throw invalid([{ field: "repo", reason: "not_allowed", message: "A run a trigger starts takes its repository from the event that fired it.", fix: "Remove repo." }]);
   const picked = trigger ? {} : repoOf(await (deps.boundRepos?.(entry.agent.id) ?? { repos: [], open: false }), namedRepo, githubTargetOf(typeof input.content === "string" ? input.content : undefined) !== undefined);
   if (picked.refused) throw invalid([{ field: "repo", reason: "not_allowed", message: picked.refused }]);
+  // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
+  const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
+  const caller = startedFor !== undefined ? { caller: startedFor } : {};
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     input,
@@ -1069,6 +1090,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(effort !== undefined ? { effort } : {}),
     ...(cap !== undefined ? { maxCostUsd: cap } : {}),
     ...(limits ? { limits } : {}),
+    // Its host never raises it (RunCreate `raises`, checked with the body's fields): a paid tool call its cap refuses for
+    // room answers the agent, and the run goes on.
+    ...(body.raises === "never" ? { raises: "never" as const } : {}),
     ...(Object.keys(plane).length ? { plane } : {}),
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
@@ -1078,10 +1102,12 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(learning ? { learning } : {}),
     ...(body.workflow_first === false ? { workflowFirst: false as const } : {}),
     ...(trigger ? { trigger } : {}),
+    ...caller,
     ...(from ? { inputOrigin: from } : {}),
     ...(model ? { model } : {}),
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold: modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
+    ...(toolQuotas ? { toolQuotas } : {}),
   };
   return { launch, revision };
 }

@@ -10,7 +10,7 @@
 // - the server's run-facing names: every one the server held at its last start (it keeps their names, never their values,
 //   in the store: RUN_ENV_KEY), the runner holds too. These are what a run's claim reads from its runner's environment:
 //   model, tool and box keys, the Archil settings, each box provider's settings, the tiers' models (AGENT_MODEL,
-//   AGENT_MODEL_FAST, AGENT_MODEL_STRONG, AGENT_MODEL_CODEX) and each one's *_PRICE, AGENTRUN_BOX_ALLOW and the upstreams a model or a tool is sent to
+//   AGENT_MODEL_FAST, AGENT_MODEL_STRONG, AGENT_MODEL_CODEX, AGENT_MODEL_PI) and each one's *_PRICE, AGENTRUN_BOX_ALLOW and the upstreams a model or a tool is sent to
 //   (*_BASE_URL, *_API_URL). A server older than this release says none: then that part is skipped, said, and fails
 //   nothing;
 // - forwarder targets: each upstream the runner holds that names this machine's loopback (a forwarder beside the runner,
@@ -63,7 +63,7 @@ const FIXED: ReadonlySet<string> = new Set([
   "AGENT_MODEL",
   "AGENT_MODEL_FAST",
   "AGENT_MODEL_STRONG",
-  // And a harness's own default (harness.ts HARNESS_MODEL_ENV: AGENT_MODEL_CODEX).
+  // And a harness's own default (harness.ts HARNESS_MODEL_ENV: AGENT_MODEL_CODEX, AGENT_MODEL_PI).
   ...Object.values(HARNESS_MODEL_ENV),
   // And each one's price (model.ts gatewayPrices): a runner prices its runs from its own environment, so one without the
   // server's price would bill and cap them at another.

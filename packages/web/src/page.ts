@@ -6,13 +6,15 @@ import { linksOf } from "./text-urls.js";
  *  while more of it follows this part, and `next_offset` where that begins; `offset` where this part begins, when not 0;
  *  `original_chars` the whole text's length in characters, when it is known and this part is not all of it;
  *  `beyond_read` on the last part a read reaches of a page that goes on past PAGE_READ_MAX_CHARS; `links_omitted`, with the
- *  first part, how many of the page's links its caps left out. `html_chars`, on every part of a page whose HTML readPage
+ *  first part, how many of the page's links its caps left out; `links_truncated`, with the first part, when the page's reader
+ *  stopped resolving its links at its own caps (an HTML page fetched directly), so links and links_omitted count only its
+ *  first ones. `html_chars`, on every part of a page whose HTML readPage
  *  cut before it was read: the page's whole length in characters. Its text, all its parts together, is then the start of
  *  the page's, so no part gives original_chars, and the last part (no truncated: no part follows) still says the page was
  *  cut. `cut_bytes`, on every part of a page whose body ran past PAGE_MAX_BYTES: the bytes of it that were read, its
  *  first; its text, all its parts together, is the start of the page's, and the last part says the rest was not read.
  *  `converted: "text"` when the text is the page's plain text, its conversion to markdown having run out of time. */
-export type Page = { ok: boolean; url: string; status: number; title: string; text: string; chars?: number; truncated?: true; original_chars?: number; beyond_read?: true; offset?: number; next_offset?: number; html_chars?: number; cut_bytes?: number; converted?: "text"; links: string[]; links_omitted?: number; refused?: string; error?: string };
+export type Page = { ok: boolean; url: string; status: number; title: string; text: string; chars?: number; truncated?: true; original_chars?: number; beyond_read?: true; offset?: number; next_offset?: number; html_chars?: number; cut_bytes?: number; converted?: "text"; links: string[]; links_omitted?: number; links_truncated?: true; refused?: string; error?: string };
 
 /** The most of a page's text one answer holds (max_chars at most), what it holds when max_chars is not given, and the
  *  least max_chars a tool's call may ask for (a smaller one is refused, saying so). */
@@ -160,7 +162,7 @@ export function linksWithin(links: Iterable<string>): Pick<Page, "links" | "link
  *  fetch read only the body's first bytes. `written`, where its text writes
  *  every link it holds (a reading service's markdown, writtenRead): each link the service's whole answer writes, before
  *  any cap or cut, from which its first part lists only those its own text does not write (unwrittenLinks). */
-export type Read = { ok: true; url: string; status: number; title: string; links: string[]; links_omitted?: number; html_chars?: number; cut_bytes?: number; converted?: "text"; written?: readonly string[] } & Text;
+export type Read = { ok: true; url: string; status: number; title: string; links: string[]; links_omitted?: number; links_truncated?: true; html_chars?: number; cut_bytes?: number; converted?: "text"; written?: readonly string[] } & Text;
 /** A Page that was not read, saying why. */
 export type Unread = Page & { ok: false };
 
@@ -173,10 +175,10 @@ export function unwrittenLinks(written: readonly string[], text: string): Pick<P
 
 /** The part `part` names of a page read once, as a Page: the links with its first part only, and of a read whose text
  *  writes them (`written`) only those the part's own text does not write (unwrittenLinks). */
-export function partOfRead({ text, beyond, length, links, links_omitted, html_chars, converted, written, ...page }: Read, part: Part = {}): Page {
+export function partOfRead({ text, beyond, length, links, links_omitted, links_truncated, html_chars, converted, written, ...page }: Read, part: Part = {}): Page {
   const first = partOf(part).offset === 0;
   const held = pageText({ text, beyond, length }, part);
-  const listed = !first ? { links: [] } : written ? unwrittenLinks(written, held.text) : { links, ...(links_omitted ? { links_omitted } : {}) };
+  const listed = !first ? { links: [] } : { ...(written ? unwrittenLinks(written, held.text) : { links, ...(links_omitted ? { links_omitted } : {}) }), ...(links_truncated ? { links_truncated } : {}) };
   return { ...page, ...held, ...(html_chars === undefined ? {} : { html_chars }), ...(converted ? { converted } : {}), ...listed };
 }
 

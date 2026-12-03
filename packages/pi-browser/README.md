@@ -268,15 +268,18 @@ The pi peers are `@earendil-works/pi-durable` and `chord` `1.5.2` exactly. CI te
 - `@parcha/pi-browser`: the host-neutral core. The model contract (tool names, descriptions, JSON schemas, effect and
   replay classes, the `browser` and `web` prompt sections), the typed failure envelope, the redactor, the screenshot
   budget, the repeat guard, evidence and decision-hook types, usage and prices, `find` (chunking and ranking a long page),
-  `browser_downloads`, the opt-in request observer, and the provider interface. The public-host guard is here too: `publicFetch(url, { lookup?, fetchImpl?, signal?, maxBytes?, cut? })` (a text body over `maxBytes` refused, or with `cut` answered as its first `maxBytes`, `cut: true`, the rest never read), its bytes
-  variant `publicDownload(url, { lookup?, fetchImpl?, signal?, maxBytes? })` (one file of any type, `{ url, status,
+  `browser_downloads`, the opt-in request observer, and the provider interface. The public-host guard is here too: `publicFetch(url, { lookup?, fetchImpl?, signal?, maxBytes?, cut?, beforeRedirect? })` (a text body over `maxBytes` refused, or with `cut` answered as its first `maxBytes`, `cut: true`, the rest never read; `beforeRedirect(url)` asked with each redirect's target once its checks pass, before it is dialled, what it throws ending the fetch there), its bytes
+  variant `publicDownload(url, { lookup?, fetchImpl?, signal?, maxBytes?, beforeRedirect? })` (one file of any type, `{ url, status,
   contentType, bytes }`, `bytes` null for a status that is not 2xx; the same hops, checks and pinned dial as
   `publicFetch`, a declared length over `maxBytes` refused before the body is read and a body over it refused as it is
-  read), and `readPage(html, url, { deadlineMs?, signal? })`, with `isPrivateAddress` (which also counts the ranges in `CLUSTER_INTERNAL_CIDRS` as private, GKE's Service range
+  read), and `readPage(html, url, { deadlineMs?, heapMb?, signal? })`, with `isPrivateAddress` (which also counts the ranges in `CLUSTER_INTERNAL_CIDRS` as private, GKE's Service range
   `34.118.224.0/20` when it is unset or blank) and `pinnedLookup`. `readPage` never holds
   the event loop: it drops a page's script, style, svg, noscript and template blocks, cuts what is left at
   `READ_MAX_CHARS` (`truncated`, with the page's length in `html_chars`), and converts it to markdown in a worker thread
-  within `READ_DEADLINE_MS`, falling back to the page's plain text (`converted: "text"`). `browser_read`'s markdown goes
+  within `READ_DEADLINE_MS`, falling back to the page's plain text (`converted: "text"`). A worker that runs out of its
+  heap (`heapMb`, default `READ_WORKER_HEAP_MB`) is not followed by that fallback: the read rejects with
+  `PageReadOutOfMemory`. Its links stop at `READ_LINKS_MAX`, or once `READ_LINKS_MAX_CHARS` characters of hrefs and
+  their base are resolved (`links_truncated`). `browser_read`'s markdown goes
   the same way (of the page's first article, else main, else body, with the browser's own text as its fallback), and
   its frame scan reads the page's first 2,000,000 characters in steps that yield the loop. Outside Node's builtins and
   undici it loads only node-html-parser and node-html-markdown, on demand and in that worker thread.

@@ -57,7 +57,9 @@ async function childClaim(t, handed, asked) {
   for (const folder of [runFolder(data, "agent-1", "run-1"), recordingsFolder(data, "agent-1", "run-1"), join(scratchFolder(data, "agent-1", "run-1"), "tmp")]) mkdirSync(folder, { recursive: true });
   chmodSync(join(data, MACHINE_ID_FILE), 0o000);
   chmodSync(data, 0o111);
-  const answers = { claudeLogin: async () => (asked.push("claudeLogin"), handed()) };
+  // The runner's look for this claim, as it hands one where the image holds no install (harness-look.ts
+  // runnerHarnessLook): a run's own process refuses a claim it gets no look for.
+  const answers = { claudeLogin: async () => (asked.push("claudeLogin"), handed()), harnessLook: async () => ({ claim: { runId: claim.runId, epoch: claim.epoch } }) };
   setHeld(new Proxy(answers, { get: (target, name) => (name in target ? target[name] : name === "then" || typeof name !== "string" ? undefined : async () => void asked.push(name)) }));
   const registry = createRegistry();
   let models = createModels();

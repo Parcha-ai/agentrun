@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import sys
+import time
 
 PR_SET_PDEATHSIG = 1
 PR_SET_DUMPABLE = 4
@@ -20,6 +21,8 @@ def say(line):
 
 
 def ask(key):
+    """The answer's status, and when (epoch ms) its head, its body's first byte and its end came. A chunked body is read
+    to its last chunk, so the next request on the connection reads only its own answer."""
     body = b"{}"
     sock.sendall(
         b"POST /v1/test HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\nauthorization: Bearer "
@@ -29,25 +32,35 @@ def ask(key):
         + b"\r\n\r\n"
         + body
     )
+    now = lambda: int(time.time() * 1000)
     data = b""
     while b"\r\n\r\n" not in data:
         chunk = sock.recv(65536)
         if not chunk:
             break
         data += chunk
+    head_at = now()
     head, _, rest = data.partition(b"\r\n\r\n")
     lines = head.decode("latin-1").split("\r\n")
     length = 0
+    chunked = False
     for line in lines[1:]:
         name, _, value = line.partition(":")
         if name.strip().lower() == "content-length":
             length = int(value.strip())
-    while len(rest) < length:
+        if name.strip().lower() == "transfer-encoding" and "chunked" in value.lower():
+            chunked = True
+    first_at = head_at if rest else None
+    done = (lambda: rest.endswith(b"0\r\n\r\n")) if chunked else (lambda: len(rest) >= length)
+    while not done():
         chunk = sock.recv(65536)
         if not chunk:
             break
+        if first_at is None:
+            first_at = now()
         rest += chunk
-    return lines[0].split(" ")[1] if lines and len(lines[0].split(" ")) > 1 else "none"
+    status = lines[0].split(" ")[1] if lines and len(lines[0].split(" ")) > 1 else "none"
+    return status, head_at, first_at if first_at is not None else head_at, now()
 
 
 for raw in sys.stdin:
@@ -65,7 +78,10 @@ for raw in sys.stdin:
             sock.connect(("127.0.0.1", int(args[0])))
             say("PORT %d" % sock.getsockname()[1])
         elif cmd == "request":
-            say("STATUS " + ask(args[0]))
+            say("STATUS " + ask(args[0])[0])
+        elif cmd == "timed":
+            # timed <key>: the status, then when (epoch ms) the head, the body's first byte and its end came.
+            say("TIMED %s %d %d %d" % ask(args[0]))
         elif cmd == "nodump":
             if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
                 raise OSError(ctypes.get_errno(), "prctl")
@@ -78,6 +94,34 @@ for raw in sys.stdin:
                 sys.stdin.close()
                 while True:
                     signal.pause()
+            say("CHILD %d" % pid)
+        elif cmd == "spawn":
+            # spawn <ms>: a child started the way a CLI starts a tool: forked holding a copy of every descriptor (the
+            # socket's too, close-on-exec), then, <ms> later, exec'd into a program that keeps running, which closes it.
+            pid = os.fork()
+            if pid == 0:
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+                time.sleep(int(args[0]) / 1000)
+                os.execv("/bin/sleep", ["sleep", "120"])
+            say("CHILD %d" % pid)
+        elif cmd == "exec-keep":
+            # exec-keep <ms>: a child that execs at once into a program that keeps the socket (made inheritable, as fd 9),
+            # then lets go of it <ms> later and keeps running: another program's code with the pin's connection.
+            pid = os.fork()
+            if pid == 0:
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+                os.dup2(sock.fileno(), 9)
+                os.execv("/bin/sh", ["sh", "-c", "sleep %s 9>&-; exec sleep 120 9>&-" % (int(args[0]) / 1000)])
+            say("CHILD %d" % pid)
+        elif cmd == "exec-keep-cloexec":
+            # exec-keep-cloexec <ms>: as exec-keep, but the program it execs marks the kept socket close-on-exec again at
+            # once, as a child's copy is marked in the middle of its exec: another program's code, not a child mid-exec.
+            pid = os.fork()
+            if pid == 0:
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+                os.dup2(sock.fileno(), 9)
+                code = "import os, time; os.set_inheritable(9, False); time.sleep(%f); os.close(9); time.sleep(120)"
+                os.execv(sys.executable, ["python3", "-c", code % (int(args[0]) / 1000)])
             say("CHILD %d" % pid)
         elif cmd == "give":
             # give <unix path>: hand this socket to whoever connects there, and keep it too.

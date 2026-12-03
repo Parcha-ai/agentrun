@@ -6,7 +6,8 @@
 // LINKS_CHARS), title (TITLE_CAP) and URL (URL_MAX) at theirs, and Parallel's failure said beside it; web_search's
 // RESULTS_MAX results with SNIPPET_MAX snippets; monid's answer past CLIP; pi's read and bash past their 2,000 lines or
 // 50 KB (host-tools' MAX_LINES and MAX_BYTES, as pi's own descriptions state them), with their notes; write and edit with
-// the longest file name; the email tools' searches and threads with every field and text past its cut (email/answer.ts).
+// the longest file name; the email tools' searches and threads with every field and text past its cut (email/answer.ts); fal's job with the
+// most outputs at the longest URLs and a result past what its answer shows.
 // Text that the answer must escape (quotes, backslashes) is used wherever it can grow a result.
 // Three-byte text (CJK) is used wherever a result's bytes can grow past its characters. Each largest result is measured
 // in characters (the bound; the Claude Agent CLI's estimate, a quarter of a token a character) and as Codex counts it,
@@ -26,6 +27,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import * as pages from "@parcha/agentrun-web";
 import * as save from "../dist/web-save.js";
+import * as fal from "../dist/fal-gateway.js";
 import * as hosts from "../dist/host-tools.js";
 import { hostToolNames } from "../dist/tool-list.js";
 import { CLIP, monidText } from "../dist/monid.js";
@@ -162,6 +164,32 @@ test("every host tool's largest result is within the host's result bound, which 
   }
   keep("web_save", ...saves);
 
+  // fal: a job's answer made by its own code (falJob, collecting a job by its request id, no charge) at every cap: the
+  // longest model id and request id, the most outputs (FAL_FILES_MAX), each at URL_MAX, saved, refused by the guard or
+  // not media, and a result far past what an answer shows, in quotes and in three-byte text.
+  const falAnswers = [];
+  const falModel = `fal-ai/${"m".repeat(193)}`;
+  const falRequest = `a${"b".repeat(63)}`;
+  for (const fill of ['"', wide]) {
+    for (const kind of ["saved", "refused", "other"]) {
+      const outputs = Array.from({ length: 2 * fal.FAL_FILES_MAX }, (_, i) => ({ url: `https://cdn.example/${fill.repeat(pages.URL_MAX - 40)}-${i}.${kind === "other" ? "glb" : "png"}`, content_type: kind === "other" ? `model/${fill.repeat(10_000)}` : "image/png", file_name: fill.repeat(10_000) }));
+      const result = { images: outputs, prompt: fill.repeat(100_000), seeds: Array.from({ length: 5_000 }, () => fill.repeat(50)) };
+      const gateway = async (url) => new Response(JSON.stringify(String(url).endsWith("/status") ? { status: "COMPLETED" } : result), { status: 200, headers: { "content-type": "application/json" } });
+      await mkdir(join(dir, `fal-${kind}-${fill === wide ? "wide" : "quote"}`));
+      const falWork = localWorkspace(join(dir, `fal-${kind}-${fill === wide ? "wide" : "quote"}`));
+      const guard = {
+        lookup: async () => [kind === "refused" ? PRIVATE_HOST : "93.184.216.34"],
+        fetchImpl: async () => new Response(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), { status: 200, headers: { "content-type": "image/png" } }),
+      };
+      const answer = await fal.falJob({ model: falModel, request_id: falRequest }, { base: "https://gw.example", key: () => "sk-k", models: { [falModel]: 100 }, work: falWork, guard, fetch: gateway });
+      assert.equal(answer.ok, true, JSON.stringify(answer).slice(0, 500));
+      assert.equal(answer.files.length + (answer.unsaved?.length ?? 0), fal.FAL_FILES_MAX, "the most outputs");
+      assert.equal(kind === "saved" ? answer.files.length : answer.unsaved.length, fal.FAL_FILES_MAX, kind);
+      falAnswers.push(fal.falText(answer));
+    }
+  }
+  keep("fal", ...falAnswers);
+
   // A monid endpoint (one host tool per pinned endpoint, runner/monid-run.ts): one answer far past CLIP, the whole filed
   // under work/, by the longest run id it files by.
   const work = join(dir, "work");
@@ -220,7 +248,7 @@ test("every host tool's largest result is within the host's result bound, which 
   // client), carries the bound as its result size; the CLI takes one up to 500,000.
   // learned_workflow is the run's own tool, given beside the table's when its pin names a learned workflow.
   const learned = learnedWorkflowTool({ workflows: [{ name: "answer", description: "Answers a question", workflow: "{}" }], granted: [], env: {}, work, models: { getModel: () => undefined, getModels: () => [], completeSimple: async () => ({}) }, policy: () => "allow", denyFrom: () => "default" });
-  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), learned, askPerson, ...emailRegistrations({}), ...calendarRegistrations({})];
+  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, ...emailRegistrations({}), ...calendarRegistrations({})];
   const endpoints = monidForClaim({ [MONID_ENDPOINT]: { description: "Enrich a person.", input: { type: "object", properties: {} }, usd: 0.003 } }, {}, () => ws).tools;
   const all = [...hostToolsOf(run, HOSTED, ctx, new Map(), registrations), ...endpoints];
   assert.deepEqual(all.map((tool) => tool.name).sort(), [...HOSTED, "monid__faux__person__enrich"].sort(), "every host tool, and a monid endpoint, under its wire name");

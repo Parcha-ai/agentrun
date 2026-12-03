@@ -17,7 +17,7 @@ const reporterFlow = () => ({
 });
 
 test("a rejected run input says which schema path and why, and never echoes the input", async (t) => {
-  const { api } = await serve(t, { allowCodeNodes: true });
+  const { api } = await serve(t);
   assert.equal((await api("POST", "/agents", flowAgent("echo", reporterFlow()))).status, 201);
   const secretish = "the-input-value-that-must-not-come-back";
   const refused = await api("POST", "/agents/echo/runs", { input: { a: secretish, b: "" } });
@@ -32,7 +32,7 @@ test("a rejected run input says which schema path and why, and never echoes the 
 });
 
 test("an input that is no JSON object says so in words, not as a code", async (t) => {
-  const { api } = await serve(t, { allowCodeNodes: true });
+  const { api } = await serve(t);
   assert.equal((await api("POST", "/agents", flowAgent("echo", reporterFlow()))).status, 201);
   const refused = await api("POST", "/agents/echo/runs", { input: ["not", "an", "object"] });
   assert.equal(refused.status, 422, JSON.stringify(refused.body));

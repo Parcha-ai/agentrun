@@ -21,9 +21,10 @@ test("the template runs the image the release tags beta, from the repository ren
   const render = /^\s+url: (\S+):(v\S+)$/m.exec(await read("render.yaml"));
   assert.equal(repo, render[1]);
   assert.equal(tag, "beta");
-  // release.yml's image-release job moves :beta to each release it tags; Railway can't change a published template's
-  // image, so the template follows the release by its moving tag rather than a pinned one.
-  assert.match(await read(".github/workflows/release.yml"), /imagetools create --tag "\$IMAGE:\$RELEASE_TAG" --tag "\$IMAGE:beta"/);
+  // release.yml's image-release job moves :beta to the newer of the release it tags and npm's latest serve, never back
+  // (scripts/image-beta.mjs); Railway can't change a published template's image, so the template follows the release by its
+  // moving tag rather than a pinned one.
+  assert.match(await read(".github/workflows/release.yml"), /imagetools create --tag "\$IMAGE:beta" "\$IMAGE:\$target"/);
 });
 
 test("render.yaml and the Helm chart pin this release's image (the tag a release bumps)", async () => {

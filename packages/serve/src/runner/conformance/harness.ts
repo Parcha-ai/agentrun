@@ -33,6 +33,7 @@ import { STOPPED_WHILE_WAITING } from "../../refusal-words.js";
 const STOPPED_BY_YOU = "Stopped by you";
 import { startRunner, type Runner } from "../runner.js";
 import type { ConformanceCase, ConformanceSetup, ConformanceSubject, KernelHooks, MetaToolName, ScriptStep, SuiteTool, ToolName } from "./subject.js";
+import { serveFile } from "../../serve-file.js";
 
 /** node:test's test(), as the suite registers its cases with it. */
 export type TestFunction = (name: string, options: { skip?: string | boolean; timeout?: number }, fn: (t: { after(fn: () => unknown): void }) => Promise<void>) => unknown;
@@ -550,7 +551,7 @@ export function processStopped(
 }
 
 /** The runner process the process cases start (child.ts), and its environment: never a test runner's own. */
-const CHILD = fileURLToPath(new URL("./child.js", import.meta.url));
+const CHILD = fileURLToPath(serveFile("dist/runner/conformance/child.js"));
 
 /** How a process case starts its runner process: its config (`config`) on argv, and the store's URL, which may hold a
  *  password, on stdin, never argv or the environment, which another process of the user reads (ps, /proc). */

@@ -34,6 +34,12 @@ export const ACP_CODES = Object.freeze({
   authUnlisted: "ACP_AUTH_UNLISTED",
   /** The agent refused the recipe's sign-in method (ACP authenticate failed): no session was opened. */
   authFailed: "ACP_AUTH_FAILED",
+  /** Under ownTools "refused", the agent ran something of its own: a call with effects it reported completed, or a
+   *  process that is not our MCP bridge. The run ends, and so does the agent's process group. */
+  ownToolRan: "ACP_OWN_TOOL_RAN",
+  /** Under work "fresh", the session's directory is not this user's own, or others can write it: the agent was not
+   *  started. */
+  workNotPrivate: "ACP_WORK_NOT_PRIVATE",
 } as const);
 
 export interface AcpFacts {

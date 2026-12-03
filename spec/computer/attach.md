@@ -259,6 +259,7 @@ A person's installed app updates on its own schedule, so it can lag the server. 
 | `1000` | Closed on purpose. | Dials again. |
 | `1001` | The server is restarting, or the driver is quitting. | Dials again. |
 | `1003`, `1009` | A binary frame; a frame over the limit. | Dials again. |
+| `1008` | The server's relay to a runner held more than 16 MiB for one side that was not reading. | Dials again. |
 | `4400` | Its `hello` is not what it paired as: another kind, os or arch. | Stops: the person pairs it again. |
 | `4401` | Its token is unknown or revoked. | Stops: the person pairs it again. |
 | `4408` | Nothing heard for 60 s. | Dials again. |

@@ -20,11 +20,15 @@ them to paste the secret there and save.
 ## How to ask
 
 Reuse choices and permissions already given in this conversation; ask only for what is missing. For a new choice,
-use your host's question tool. Call the tool; don't write the choices as chat text when the tool is available.
+use a callable question tool. If you end the turn while a choice is unanswered, your final reply must contain
+the question and every option. This applies even if the options already appeared in a tool or progress update.
 
 - Claude Code: `AskUserQuestion`. If it is listed but not loaded yet, load it, then call it.
-- Codex: `request_user_input_async` when available; otherwise `request_user_input` in Plan mode. If neither is
-  available, use the fallback below. An open asynchronous question is not permission to start its dependent step.
+- Codex: use `request_user_input_async` when available. Set each question's `title` to the question and its
+  `options` to an array with one string per choice. If only `request_user_input` is available in Plan mode, set
+  `id`, `header`, and `question`, then pass the choices as `options` with a `label` and `description` for each.
+  In normal Codex mode, if a question tool is missing or returns without a selection, finish the turn with
+  the numbered question in your final reply.
 - Cursor: `AskQuestion` ("Ask questions"). OpenCode: `question`.
 - pi: `question` or `questionnaire` if an extension added one. Otherwise use the fallback.
 - Any other host: its own ask tool (Gemini CLI and Copilot: `ask_user`; Hermes: `clarify`).
@@ -34,12 +38,29 @@ Each question is one sentence with a header of 12 characters or less and 2 or 3 
 its label with "(Recommended)". Don't add an "Other" or "Skip" option; the tool adds a free-text answer. Ask one
 question per call. Put two questions in one call only when neither answer changes the other.
 
-After you ask, stop and wait. Don't start the step while the question is open. If the answer is free text, map it to
-an option; if it doesn't match one, answer it and ask again.
+When `request_user_input_async` is available in Codex, use this payload for the destination choice. Keep all
+three options visible to the user. A call with only a title asks for free text.
 
-No question tool, or the call fails: send the same question as one short message, options numbered, recommended
-first, and end with "Reply with a number." Then stop. A reply that doesn't pick an option is not a yes for anything
-that installs, deploys or spends. Never answer a question for the person, and never pass a flag that answers one.
+```json
+{
+  "questions": [{
+    "title": "Where should AgentRun run?",
+    "options": [
+      "AgentRun Cloud (Recommended) — AgentRun hosts it with usage billing.",
+      "Deploy locally — Run the free software on this computer.",
+      "Self host — Run it on a machine or hosting provider you choose."
+    ]
+  }]
+}
+```
+
+**Text fallback.** Return the complete question and all options as your final answer and finish the turn.
+Put each option on its own numbered line, recommended first. End with "Reply with a number." Then stop.
+For the destination choice, use the exact final answer in step 2.
+
+After a question tool call, wait for the person's answer. If they answer in free text, map it to a choice. If it
+doesn't match one, answer it and ask again. Start the next step only after they choose.
+Never answer a question for the person, and never pass a flag that answers one.
 
 ## 1. Look at this session
 
@@ -74,6 +95,19 @@ server to maintain.
 - AgentRun Cloud (Recommended): choose your harness, model and compute; no keys required. Managed hosting with usage billing.
 - Deploy locally: free software on this computer; model usage follows the model account you connect.
 - Self host: run your own server on an always-on machine or a hosting provider you choose.
+
+If using the text fallback, finish this turn with the following final reply and wait for a new user message.
+Place any note about the current environment above the question in the same reply.
+
+```markdown
+Where should AgentRun run?
+
+1. **AgentRun Cloud (Recommended)** — AgentRun hosts it with usage billing.
+2. **Deploy locally** — Run the free software on this computer.
+3. **Self host** — Run it on a machine or hosting provider you choose.
+
+Reply with a number.
+```
 
 On **AgentRun Cloud**, continue with the Cloud section in step 3. Do not scan schedules or start a local server.
 On **Self host**:

@@ -1280,3 +1280,40 @@ test("the conformance module's daemon: an option's path, and the drifted twin up
 	assert.equal(drifted.ok, false);
 	assert.match(drifted.error.message, /no daemon binary at \/nonexistent\/untangle-drift\/computerd/);
 });
+
+test("Modal's bake hook: the seed's snapshotFilesystem with a day's TTL, answered as the image's id and its end; images.delete forgets one; its scope is the server's, the token id's and the app's, never the secret; no hook without a token in the client's profile, or on dial", async () => {
+	const calls = [];
+	const seed = {
+		sandboxId: "sb-seed",
+		snapshotFilesystem: async (params) => {
+			calls.push(["snapshotFilesystem", params]);
+			return { imageId: "im-baked1" };
+		},
+	};
+	const sdkOf = (tokenId, serverUrl = "https://api.modal.com") => {
+		const { sdk } = recorder();
+		return {
+			...sdk,
+			profile: { serverUrl, tokenId, tokenSecret: "not-a-secret" },
+			sandboxes: { ...sdk.sandboxes, fromId: async (id) => (calls.push(["sandboxes.fromId", id]), seed) },
+			images: { ...sdk.images, delete: async (id) => void calls.push(["images.delete", id]) },
+		};
+	};
+	const made = (options) => new ModalProvider({ app: APP, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, ...options });
+	const { bake } = made({ sdk: sdkOf("ak-fake-test-1") }).host;
+	const before = Date.now();
+	const image = await bake.snapshot("sb-seed", "agentrun-seed-0123456789ab-01234567", { timeoutMs: 120_000 });
+	assert.equal(image.image, "im-baked1");
+	assert.deepEqual(calls.find(([name]) => name === "snapshotFilesystem")[1], { timeoutMs: 120_000, ttlMs: DAY_MS });
+	assert.ok(image.expiresAt.getTime() >= before + DAY_MS && image.expiresAt.getTime() <= Date.now() + DAY_MS, "it ends when Modal drops it");
+	await bake.forget("im-baked1", { timeoutMs: 1_000 });
+	assert.deepEqual(calls.at(-1), ["images.delete", "im-baked1"]);
+	assert.match(bake.scope, /^[0-9a-f]{64}$/);
+	const scopeOf = (options) => made(options).host.bake.scope;
+	assert.equal(scopeOf({ sdk: sdkOf("ak-fake-test-1") }), bake.scope, "the same account and app");
+	assert.notEqual(scopeOf({ sdk: sdkOf("ak-fake-test-2") }), bake.scope, "another token");
+	assert.notEqual(scopeOf({ sdk: sdkOf("ak-fake-test-1"), app: "other" }), bake.scope, "another app");
+	assert.notEqual(scopeOf({ sdk: sdkOf("ak-fake-test-1", "https://modal.example") }), bake.scope, "another server");
+	assert.equal(setup().provider.host.bake, undefined, "a client whose profile holds no token id");
+	assert.equal(made({ sdk: sdkOf("ak-fake-test-1"), connect: "dial" }).host.bake, undefined, "a dial machine fetches its daemon itself");
+});

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.1.0-beta.83 (2026-12-02)
+
+- `readPage` now bounds the links it resolves, and a read whose worker runs out of memory is refused instead of being read again on the caller's thread. A page's links stop at `READ_LINKS_MAX` (20,000) or once `READ_LINKS_MAX_CHARS` (4,000,000) characters of hrefs and their base have been resolved, duplicates included; the read then carries `links_truncated: true` and its first links, and its title and text are unchanged. Before, a page under the 1,000,000-character read cap with a long `<base href>` and many short relative anchors resolved to billions of characters: the worker ran out of its heap, and the plain-text fallback then resolved them again on the event loop, holding it for minutes and filling the process's heap. A worker that runs out of memory now rejects the read with `PageReadOutOfMemory` (`code` `PAGE_READ_OUT_OF_MEMORY`), which `web_fetch` answers as a failed fetch; a worker that times out or fails any other way still falls back to the plain-text read, which the same link caps now bound. `web_fetch`'s first part of a page whose links were cut says `links_truncated: true`, so a model knows its `links` and `links_omitted` cover only the page's first links. `ReadPageOptions.heapMb` sets the worker's heap (default `READ_WORKER_HEAP_MB`, 1024, at least 16). Pages within the caps read exactly as before. <!-- changes/read-page-link-caps.md -->
+
+## 0.1.0-beta.82 (2026-12-02)
+
+- A run's own process no longer chooses where the server connects for its browser viewer. The runner makes the viewer's listening socket (on loopback, or on its `AGENTRUN_RUNNER_LIVE_HOST` address) and hands it to the run's process on fd 5 (`AGENTRUN_VIEWER_FD`); each hand-over names that socket's port and the runner's own host, and the process supplies only the session's tag, the viewer's path id and its token. Before, the process named the port and host itself, so code in a run could point the server's viewer check and WebSocket proxy at another service on the runner's loopback or at another listed host. <!-- changes/viewer-listener-from-runner.md -->
+  - The server still dials only loopback, or the hosts and IPv4 blocks in `AGENTRUN_RUNNER_HOSTS`. A row that names any other host is now refused in words on the server's log (`live_host_refused`), once per host, instead of reading as a viewer that does not answer.
+  - pi-browser's `createLiveView` takes `listen: { fd, host }`: it serves on a listening socket its parent made and handed down, and the viewer's link names `host` and that socket's port. The process listens on that socket once: a later live view given the same `fd` (a run's pass rebuilt after a fault) takes it over, on the same port, and the earlier view's links answer 404.
+  - Live view of browser and desktop computers works as before, on one machine and with runners on other hosts. Desktop and phone viewers were already registered by the runner's own listener.
+
 ## 0.1.0-beta.80 (2026-12-01)
 
 **Breaking:**

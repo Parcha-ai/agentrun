@@ -1,6 +1,6 @@
 // A Docker sandbox on a fresh host, through the composer (workspace/computer-deps.ts computerDepsFrom): the run's image is
 // the computer package's recipe (DOCKER_RECIPE), which no registry has, so it is BUILT here (`docker build -`, tagged
-// agentrun-computer:<hash>) when Docker lacks it, never pulled; an image the owner names (AGENTRUN_DOCKER_IMAGE) is pulled.
+// agentrun-computer:<hash>) when Docker lacks it, at the run's first tool call that uses the sandbox, never pulled; an image the owner names (AGENTRUN_DOCKER_IMAGE) is pulled.
 // The real Docker provider (providerFor("docker")) runs over a host that keeps its images (docker-host-fake.mjs, first on
 // PATH, over the computer package's fake docker), as Docker does: the recipe's tag is in no registry, so a pull of it, or a
 // run of it unbuilt, is refused.
@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { DOCKER_RECIPE, providerFor, recipeTag } from "@parcha/agentrun-computer";
+import { bookedIn } from "../dist/paid-calls.js";
 import { computerDepsFrom, localWorkspace } from "../dist/workspace/index.js";
 import { dockerHost, NAMED_PREFIX } from "./docker-host-fake.mjs";
 
@@ -38,7 +39,13 @@ async function dockerSandbox(t, env = {}, waits = []) {
   const load = (id, options) => providerFor(id, { ...options, daemonPath: host.fake.daemonPath, daemonCache: host.fake.cache });
   // The server's environment holds the PATH the fake is first on: the provider hands docker that PATH, never this process's.
   const { computerForClaim, computerDeps } = computerDepsFrom({ env: { ...env, PATH: process.env.PATH }, store, sealKey, load });
-  const claim = () => computerForClaim({ runId: "run-1", epoch: 1, computer: { kind: "sandbox", provider: "docker" } }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey, onImageWait: (making, tag) => void waits.push([making, tag]) });
+  // The claim makes no sandbox: it starts at the run's first tool call that uses it, made here as that call makes it.
+  const claim = async () => {
+    const answer = await computerForClaim({ runId: "run-1", epoch: 1, computer: { kind: "sandbox", provider: "docker" } }, store, { ...computerDeps, mode: 1, workspace: localWorkspace(root), sealKey, onImageWait: (making, tag) => void waits.push([making, tag]) });
+    assert.equal(await answer.computer.lazy.made(), false, "the claim made no sandbox");
+    await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
+    return answer;
+  };
   return { host, claim };
 }
 

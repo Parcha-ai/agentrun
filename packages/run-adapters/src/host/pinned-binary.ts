@@ -127,6 +127,19 @@ function identityOf(path: string, pins: string): string | undefined {
   }
 }
 
+/** What the file at `path` is for `pins` (any text that names them), as a check that passed is kept by: its path, device,
+ *  inode, size and modification and change times, with the pins. Undefined when it cannot be read. */
+export const binaryIdentity = (path: string, pins: string): string | undefined => identityOf(path, pins);
+
+/** A pass of a check another process ran (a runner, for a run's own process) on the binary at `path` against `pins`,
+ *  found while it was `identity` (binaryIdentity's), kept here with its result `result` as checkedOnce keeps its own: only
+ *  when the binary at `path` is that same file, unchanged, now. True when it was kept. */
+export function keepPassed<T>(path: string, pins: string, identity: string, result: T): boolean {
+  if (identityOf(path, pins) !== identity) return false;
+  passed.set(identity, result);
+  return true;
+}
+
 /** What each check that passed answered, by the binary's identity. */
 const passed = new Map<string, unknown>();
 /** Each check running without holding the loop, by the binary's identity: a second asks for the same answer. */

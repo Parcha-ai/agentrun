@@ -14,7 +14,7 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { LEFT_MS, leftOf } = await import("../dist/workspace/computer-left.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
-const { RUN, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
+const { firstToolCall, RUN, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
 const { until } = await import("./runner-support.mjs");
 
 const BUILDERS = [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI spec (opencode)", "opencode", cliRunSpecFromLaunch]];
@@ -34,13 +34,15 @@ async function settle() {
   await new Promise((resolve) => setTimeout(resolve, 50));
 }
 
-/** Claim 1 of the run, by runner-a under INCARNATION, then its loss while the runner goes on: the fence says lost, the
- *  claim's signal aborts, and the loop lets its spec go. */
+/** Claim 1 of the run, by runner-a under INCARNATION, its sandbox made by its first tool call, then its loss while the
+ *  runner goes on: the fence says lost, the claim's signal aborts, and the loop lets its spec go. */
 async function lostClaim(t, run, build) {
   const loss = new AbortController();
   let lost = false;
   const first = await run.claimNext(build, { stillHolds: () => !lost, run: { signal: loss.signal, incarnation: INCARNATION, claimLost: () => lost } });
   assert.equal(first.claim.epoch, 1);
+  assert.equal(run.mounts.length, 0, "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+  await firstToolCall(first.spec);
   assert.equal(run.mounts.length, 1, "the sandbox mounted the run's folder");
   assert.deepEqual(credentials(run), [`agentrun:${RUN}:1`], "its mount's credential, minted by claim 1");
   lost = true;

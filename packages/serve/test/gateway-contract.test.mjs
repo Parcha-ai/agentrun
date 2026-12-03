@@ -80,7 +80,7 @@ async function onGateway(t, harness, base, { model = "openai/gpt-6.1-sol", price
   const { api } = await serve(t, { faux: undefined });
   // max_concurrent_runs follows the host's memory: admission.test.mjs checks it.
   const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === harness);
-  assert.deepEqual(offer, { id: harness, available: true, steer: harness === "pi", default_model: `agent-model/${model}`, run_memory_mib: { pi: 128, codex: 192, "claude-agent": 288 }[harness] });
+  assert.deepEqual(offer, { id: harness, available: true, steer: harness === "pi", default_model: `agent-model/${model}`, run_memory_mib: { pi: 128, codex: 256, "claude-agent": 288 }[harness] });
   assert.equal((await api("POST", "/agents", agent(`${harness}-gw`, harness === "pi" ? {} : { harness }))).status, 201);
   const { run, usage } = await runOf(api, `${harness}-gw`, deadlineMs);
   return { gw, run, usage, ...sent(gw) };
@@ -210,7 +210,7 @@ for (const [harness, model] of [["claude-agent", CLAUDE_OR_MODEL], ["codex", COD
     const { api } = await serve(t, { faux: undefined });
     // How many fit at once is this host's memory (admission.test.mjs); the memory a run takes is the harness's own.
     const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === harness);
-    assert.deepEqual(offer, { id: harness, available: true, steer: harness === "claude-agent", default_model: model, run_memory_mib: { "claude-agent": 288, codex: 192 }[harness] });
+    assert.deepEqual(offer, { id: harness, available: true, steer: harness === "claude-agent", default_model: model, run_memory_mib: { "claude-agent": 288, codex: 256 }[harness] });
     assert.deepEqual(gw.requests, [], "no request reached the loopback gateway");
   });
 }

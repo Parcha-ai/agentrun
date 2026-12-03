@@ -56,6 +56,7 @@ On a box with a local key broker that holds the model key, point the gateway row
 out of every process: `AGENT_MODEL_BASE_URL=<broker>/v1` and `AGENT_MODEL_API_KEY=<dummy>` for pi and codex (the
 gateway form, with `AGENT_MODEL=<model>`), and `ANTHROPIC_BASE_URL=<broker>` and `ANTHROPIC_API_KEY=<dummy>` for
 claude-agent. `<dummy>` is a random string, never a word (see [Model and key caveats](#model-and-key-caveats): a word as a key stops learning).
+How the broker takes model ids is `AGENT_MODEL_GATEWAY_IDS`: unset, a revision's `agent-model/<id>` (the advertised `default_model` among them) goes to the broker as `<id>` and a namespaced id (`fireworks/kimi-k3`) goes whole; `AGENT_MODEL_GATEWAY_IDS=bare` also sends `<provider>/<id>` as `<id>`. QA states which it ran.
 Through a broker, the OpenRouter-native forms (codex managed through OpenRouter, pi's `openrouter/<vendor>/<model>`)
 are not covered; QA reports them as a gap.
 
@@ -296,8 +297,8 @@ land (native and picked web search and tool settings, monid on every harness, th
    crash comes back interrupted, never re-run.
 5. A monid endpoint's call (`monid:<provider>/<endpoint>`) is sent once and never retried; a wallet refusal (402) or a workspace control (`BLOCKED`) comes back
    by name; an answer over 60,000 characters is filed under `work/evidence/monid/`.
-6. On pi with no native search, `web_search` searches through Parallel where the server holds a Parallel key (its fee a
-   `Tool cost` line), else Firecrawl's keyless endpoint with no key and no header of ours (only `{query, limit}` leaves
+6. On pi with no native search, `web_search` searches through Firecrawl where the server holds a Firecrawl key, else
+   Parallel where it holds a Parallel key (either fee a `Tool cost` line), else Firecrawl's keyless endpoint with no key and no header of ours (only `{query, limit}` leaves
    the server), with Exa's keyless endpoint behind it (only `{query, numResults}`, over IPv4). Firecrawl's free limit
    spent turns it off for the run and Exa answers the same call; both off, `web_search` answers `search is unavailable
    for the rest of this run`. A rate limit is a tool error in our words (`Free web search is rate-limited right now…`), never Firecrawl's
@@ -318,7 +319,9 @@ run's claim from the kernel. It gives back:
 - The run's computer at the claim (`computerForClaim` in `workspace/computer-for-claim.ts`): the setting is resolved in the
   server's mode against the computer package's kind registry (`resolve-computer.ts`), started for the run under its
   claim (labels `agentrun.run` and `agentrun.epoch`; the run's folder mounted only where the provider mounts it), and
-  released once at the run's end. A computer that cannot be had is refused in words with `computer_unavailable`; kind
+  released once at the run's end. A sandbox starts at the run's first tool call that uses it, not at the claim, so a
+  run whose model never calls it rents none; a held run, a checkout, `computer.needs`, a persistent setting, a paired
+  computer and one kept at a park start at the claim, as a desktop or a phone does. A computer that cannot be had is refused in words with `computer_unavailable`; kind
   `none` is no computer. Providers are made from `@parcha/agentrun-computer` with the keys the store holds
   (`workspace/computer-providers.ts`). A desktop or phone has a hold on who drives it, the agent or its owner
   (`workspace/computer-hold.ts`).

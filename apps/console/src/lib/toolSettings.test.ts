@@ -48,7 +48,11 @@ describe("tool settings", () => {
   it("describes each known provider in a line, native as never a third party; an unknown one has its id and no line", () => {
     expect(providerHelp("native")).toMatch(/never a third party/);
     expect(providerHelp("auto")).toMatch(/else keyless Firecrawl, with keyless Exa behind it/);
-    expect(providerHelp("auto", "web_fetch")).toMatch(/keyless Firecrawl, which is sent each URL read/);
+    expect(providerHelp("auto")).toMatch(/^Firecrawl on its key where this server holds one; else Parallel/);
+    expect(providerHelp("auto", "web_fetch")).toMatch(/^Firecrawl on its key where this server holds one; else Parallel where it holds that key; else keyless Firecrawl\. Firecrawl is sent each URL read/);
+    expect(providerHelp("firecrawl")).toMatch(/needs the Firecrawl key/);
+    expect(providerHelp("firecrawl", "web_fetch")).toMatch(/sent each URL read \(never a private or local one\)/);
+    expect(providerLabel("firecrawl")).toBe("Firecrawl");
     expect(providerHelp("firecrawl-keyless", "web_fetch")).toMatch(/never a private or local one/);
     expect(providerLabel("firecrawl-keyless")).toBe("Firecrawl keyless");
     expect([providerLabel("brave-beta"), providerHelp("brave-beta")]).toEqual(["brave-beta", undefined]);

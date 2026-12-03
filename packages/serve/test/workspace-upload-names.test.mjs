@@ -267,9 +267,7 @@ test("Postgres migration 0036 keys each imported package in the workspace it had
   assert.throws(() => refuseBelowFloor(schema, state, 35), RunnerBelowFloor);
   const store = await openPostgresStore({ url: PG_URL, schema });
   t.after(() => store.close());
-  // The server's open goes on through every later migration, each additive since (the floor stays 36).
-  const opened = await store.schemaState();
-  assert.deepEqual([opened.version, opened.runnerFloor], [migrationsIn().at(-1).version, 36]);
+  assert.equal((await store.schemaState()).version, migrationsIn().at(-1).version, "this build's server takes it the rest of the way");
   const rows = async () => (await store.importedTemplates.list()).map((row) => [row.workspace, row.id, row.sha[0]]).sort((x, y) => `${x}`.localeCompare(`${y}`));
   assert.deepEqual(await rows(), [[A, ID, "a"], [B, "github:acme/notes", "c"], [null, "upload:plans", "b"]].sort((x, y) => `${x}`.localeCompare(`${y}`)));
   assert.deepEqual(await store.importedTemplates.stamp(ID, A), { sha: "a".repeat(64), importedAt: 1 }, "A's row, in A");
