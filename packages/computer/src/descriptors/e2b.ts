@@ -31,7 +31,9 @@ export const E2B = defineProvider({
 	// no internet access. Open and a list: the sandbox gets internet access, and its programs' one way out is init's egress
 	// proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX, LINUX_DESKTOP],
+	// Each configuration names the kind its create() options build: the provider's default is a desktop, so a sandbox
+	// without it would start the X display and be checked as one.
+	capabilities: [{ ...SANDBOX, options: { kind: "linux" } }, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
 	// No default image: every computer, sandbox or desktop, starts from the template its prepareImage() answers, the box
 	// one or the operator's.
 	prepareImage: true,

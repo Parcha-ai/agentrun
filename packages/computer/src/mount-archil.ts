@@ -14,6 +14,7 @@ import { unanswered } from "./client.js";
 import { WORK } from "./drift.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, WORKSPACE } from "./mount.js";
+import type { CallOptions } from "./client.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
 import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
@@ -233,12 +234,16 @@ export interface ArchilMountOptions {
 	timeoutMs: number;
 	/** The egress gateway the archil client reaches Archil through; none, and it reaches Archil as the computer's network allows. */
 	egress?: ArchilEgress;
+	/** computerd's install, when it runs beside these steps: the helper runs computerd for the relay (with `egress`) and
+	 *  for serve, so each waits for it, and its failure stops them. Unset: computerd is installed already. */
+	installed?: Promise<Result<void>>;
 	signal?: AbortSignal;
 }
 
 /**
- * The run's folder mounted at /workspace in a computer that exists and has computerd installed, before init starts: no
- * tool program runs before it. Each step runs as root through the provider's own exec, and each failure stops the next:
+ * The run's folder mounted at /workspace in a computer that exists, before init starts: no tool program runs before it.
+ * computerd is installed, or its install is `installed`, which the steps that run it wait for (the relay, serve). Each
+ * step runs as root through the provider's own exec, and each failure stops the next:
  *   1. preflight: the image is as the package's recipe makes it (root exec, the helper's sha256 and mode, archil's
  *      version, the tool user, no sudo);
  *   2. the takeover: every computer of the run with a lower epoch is released; one that could not be (or a higher epoch,
@@ -252,7 +257,9 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, installed, signal }: ArchilMountOptions): Promise<Result<void>> {
+	// computerd in place, for a step of the helper's that runs it: the relay, which only a mount through `egress` starts, and serve.
+	const daemon = async (): Promise<Result<void>> => (installed === undefined ? ok(undefined) : installed);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
 		const ran = await root.run(argv, { timeoutMs, ...(stdin === undefined ? {} : { stdin }), ...(signal ? { signal } : {}) });
 		if (!ran.ok) return failAs(ran.error, `archil ${what} in the computer could not run: ${scrub(ran.error.message, mount.token)}`);
@@ -287,6 +294,10 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		const checked = await beforeForce();
 		if (!checked.ok) return checked;
 	}
+	if (egress !== undefined) {
+		const relay = await daemon();
+		if (!relay.ok) return relay;
+	}
 	let verb: "mount" | "revoke" = force ? "revoke" : "mount";
 	let took = await step(helper(verb, mount, egress), verb, `${mount.token}\n`);
 	if (!took.ok) return took;
@@ -302,6 +313,8 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	}
 	if (took.value.exitCode !== 0) return failed(verb, took.value);
 
+	const serving = await daemon();
+	if (!serving.ok) return serving;
 	const served = await step(helper("serve"), "serve");
 	if (!served.ok) return served;
 	if (served.value.exitCode !== 0) return failed("serve", served.value);
@@ -367,12 +380,25 @@ export function syncingClient(client: ComputerClient, once: () => Promise<Result
 		return follower.promise;
 	};
 	return {
-		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }) {
+		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: CallOptions) {
+			// mount.sync asks for the folder durable now: the shared sync (one in flight is waited for, then one more), as a
+			// call that changes the folder waits for, through `sync`, which for a synced folder is its delta, not computerd's.
+			if (method === "mount.sync") {
+				const synced = await sync();
+				return (synced.ok ? ok({ exitCode: 0 }) : synced) as Result<DaemonMethods[M]["result"]>;
+			}
 			const result = await client.call(method, params, options);
-			const ended = method === "process.read" && result.ok && (result.value as DaemonMethods["process.read"]["result"]).exited;
+			const read = method === "process.read" && result.ok ? (result.value as DaemonMethods["process.read"]["result"]) : undefined;
+			const ended = read?.exited === true;
 			// A push write that failed has ended the push (the daemon drops it once its extraction stops): no tar.push.end
 			// will come to sync what it wrote before.
 			const pushEnded = method === "tar.push.write" && !result.ok;
+			// The caller does not wait (CallOptions.sync): the sync it would have waited for is started, and so is one after a
+			// read that brought the process's output, its answer to what it was asked. Shared, coalesced, never refused here.
+			if (options?.sync === "background") {
+				if (MUTATING.has(method) || ended || pushEnded || (read !== undefined && read.data !== "")) void sync();
+				return result;
+			}
 			if (!MUTATING.has(method) && !ended && !pushEnded) return result;
 			// The sync is shared and goes on whatever this caller does; a caller whose signal fires stops waiting for it.
 			const shared = sync();

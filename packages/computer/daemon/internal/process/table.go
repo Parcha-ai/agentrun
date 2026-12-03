@@ -149,6 +149,40 @@ func (p *proc) hasEnded() bool {
 }
 
 func (t *Table) Start(ctx context.Context, params StartParams) (StartResult, error) {
+	if params.WaitMs < 0 || params.WaitMs > MaxWaitMs {
+		return StartResult{}, rpc.Errorf(rpc.KindInvalid, "waitMs is from 0 to %d", MaxWaitMs)
+	}
+	res, err := t.start(ctx, params)
+	if err != nil || params.WaitMs == 0 {
+		return res, err
+	}
+	// The process runs whatever comes of the wait: a wait cut short, or a read that fails, answers the start alone.
+	wait := int64(params.WaitMs)
+	exit, err := t.Wait(ctx, WaitParams{ID: res.ID, TimeoutMs: &wait})
+	if err != nil || exit.Running {
+		return res, nil
+	}
+	p, err := t.get(res.ID)
+	if err != nil {
+		return res, nil
+	}
+	ended := &Ended{Exit: exit, Output: map[string]ReadResult{}}
+	for name := range p.streams {
+		page, err := t.Read(ctx, ReadParams{ID: res.ID, Stream: name, Offset: new(int64), WaitMs: endedReadMs})
+		if err != nil {
+			return res, nil
+		}
+		ended.Output[name] = page
+	}
+	res.Ended = ended
+	return res, nil
+}
+
+// endedReadMs bounds how long a start that saw its program end waits for each stream's end: a program's own output
+// ends with it, but a process it left running may hold the stream open, and that one is read on.
+const endedReadMs = 100
+
+func (t *Table) start(ctx context.Context, params StartParams) (StartResult, error) {
 	if params.Pty != nil {
 		if err := checkSize(*params.Pty); err != nil {
 			return StartResult{}, err
@@ -517,6 +551,10 @@ func (t *Table) get(id string) (*proc, error) {
 	return nil, rpc.Errorf(rpc.KindNotFound, "no process %q: it never started, or ended and was dropped from the table", id)
 }
 
+// SettleWait is how long a waiting read holds output that came while the program still ran, for the program's end: a
+// caller far from the computer pays a round trip per read, and a short command's output and end then come in one.
+const SettleWait = 20 * time.Millisecond
+
 func (t *Table) Read(ctx context.Context, params ReadParams) (ReadResult, error) {
 	p, err := t.get(params.ID)
 	if err != nil {
@@ -555,6 +593,8 @@ func (t *Table) Read(ctx context.Context, params ReadParams) (ReadResult, error)
 	if s == nil {
 		return p.readLog(ctx, offset, max, waiting, timer)
 	}
+	var settle <-chan time.Time
+	settled := false
 	for {
 		p.mu.Lock()
 		if offset > s.total {
@@ -563,7 +603,8 @@ func (t *Table) Read(ctx context.Context, params ReadParams) (ReadResult, error)
 			return ReadResult{}, rpc.Errorf(rpc.KindInvalid, "offset %d is past the end of %s's %s, %d bytes so far", offset, p.id, params.Stream, total)
 		}
 		done := s.eof && p.hasEnded()
-		if !waiting || offset < s.total || done {
+		ready := offset < s.total
+		if !waiting || done || (ready && (settled || s.total-offset >= int64(max))) {
 			data, next, dropped := s.read(offset, max)
 			res := ReadResult{Data: data, NextOffset: next, Dropped: dropped, Exited: done && next == s.total, Size: s.total}
 			p.mu.Unlock()
@@ -571,8 +612,15 @@ func (t *Table) Read(ctx context.Context, params ReadParams) (ReadResult, error)
 		}
 		changed := p.changed
 		p.mu.Unlock()
+		if ready && settle == nil {
+			hold := time.NewTimer(SettleWait)
+			defer hold.Stop()
+			settle = hold.C
+		}
 		select {
 		case <-changed:
+		case <-settle:
+			settled = true
 		case <-timer.C:
 			waiting = false
 		case <-ctx.Done():

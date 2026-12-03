@@ -630,8 +630,11 @@ export const E2B = defineProvider({
 	metered: true,
 	mounts: ["archil"],
 	network: ["none", "open", "allow"],
-	capabilities: [SANDBOX, LINUX_DESKTOP],
+	// Each configuration's create() options name the kind it builds: E2B's default is a desktop, so a sandbox without
+	// { kind: "linux" } would start the X display and be checked as one.
+	capabilities: [{ ...SANDBOX, options: { kind: "linux" } }, { ...LINUX_DESKTOP, options: { kind: "desktop" } }],
 	prepareImage: true,
+	imageEnv: "AGENTRUN_E2B_TEMPLATE",
 	load: () => import("../e2b.js"),
 });
 ```

@@ -143,6 +143,27 @@ export const readStage = (uid: string, gid: string, path: string, copy: string, 
 /** The read-unstage argv: copy removed. */
 export const readUnstage = (copy: string): string[] => argvOf(READ_UNSTAGE_SCRIPT, [copy]);
 
+/** Where a template made for AgentRun carries computerd, as computerd-<sha256> (serve/scripts/build-e2b-codex.mjs bakes it):
+ *  apart from the folder install puts the daemon in (drift.ts DAEMON_IN_COMPUTER), which install makes root's alone. */
+export const BAKED_DAEMON_DIR = "/opt/agentrun-baked";
+
+/** The daemon a template carries, copied to the upload's staging path when its bytes read back as the sha256 this create
+ *  installs; prints `staged` then. Otherwise it changes nothing and exits 0, and the daemon is uploaded as ever. Install
+ *  holds the copy to the same sha256 as an upload, so a stale or changed file is never run. */
+const STAGE_BAKED_SCRIPT = [
+	"# agentrun-computer: stage-baked",
+	'f="$1/computerd-$2"',
+	'[ -f "$f" ] && [ ! -L "$f" ] || exit 0',
+	'[ "$(sha256sum "$f" | cut -c1-64)" = "$2" ] || exit 0',
+	'cp "$f" "$3" && echo staged',
+].join("\n");
+
+/** The command that stages the daemon `dir` carries as computerd-`sha256` at `staging` (STAGE_BAKED_SCRIPT). */
+export const stageBaked = (dir: string, sha256: string, staging: string): string[] => argvOf(STAGE_BAKED_SCRIPT, [dir, sha256, staging]);
+
+/** Whether stageBaked's output says it staged the daemon. */
+export const bakedStaged = (stdout: string): boolean => /^staged$/m.test(stdout);
+
 /**
  * tree-stage: [uid, gid, path, copy, blocks]. Writes to copy the tar computerd's tar.pull gives of path, made as uid:gid
  * with no supplementary groups (setpriv), so it holds only what the daemon's user can read: a directory's entries named
@@ -431,7 +452,17 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 	// childCommands starts init with --own-network: hello must say which fence holds its programs.
 	const found = helloDrift(connection.hello, { version: expected.version, kind: expected.kind, groups: expected.groups, arch: expected.arch, fence: true });
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
-	const status = await connection.client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() });
+	// Independent reads of one connection: asked at once (one round trip, not four), then judged in this order.
+	const links = [
+		["/proc/self/cwd", WORK, "working directory"],
+		["/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
+	] as const;
+	const [status, net, ...stats] = await Promise.all([
+		connection.client.call("files.read", { path: "/proc/self/status" }, { signal: bounded() }),
+		// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe).
+		readOwnNetwork(connection.client, timeoutMs, bounded()),
+		...links.map(([path]) => connection.client.call("files.stat", { path }, { signal: bounded() })),
+	]);
 	if (!status.ok) return fail(status.error.code === "aborted" && !signal?.aborted ? "timeout" : status.error.code, `reading the daemon's /proc/self/status: ${status.error.message}`);
 	const fields = new Map<string, string>();
 	for (const line of Buffer.from(status.value.data, "base64").toString("utf8").split("\n")) {
@@ -453,15 +484,10 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 		if (value === undefined || !/^0+$/.test(value)) found.push(`daemon ${set}: declared no capabilities, read back ${show(value)}`);
 	}
 	if (fields.get("Seccomp") !== "2") found.push(`daemon seccomp: declared 2 (the filter that refuses vsock and io_uring), read back ${show(fields.get("Seccomp"))}`);
-	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe).
-	const net = await readOwnNetwork(connection.client, timeoutMs, bounded());
 	if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
 	found.push(...net.value);
-	for (const [path, want, what] of [
-		["/proc/self/cwd", WORK, "working directory"],
-		["/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
-	] as const) {
-		const stat = await connection.client.call("files.stat", { path }, { signal: bounded() });
+	for (const [i, [path, want, what]] of links.entries()) {
+		const stat = stats[i]!;
 		if (!stat.ok) return fail(stat.error.code === "aborted" && !signal?.aborted ? "timeout" : stat.error.code, `reading the daemon's ${path}: ${stat.error.message}`);
 		if (stat.value.target !== want) found.push(`daemon ${what}: declared ${want}, read back ${show(stat.value.target)}`);
 	}

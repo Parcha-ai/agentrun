@@ -25,8 +25,16 @@ export interface DaemonStream {
 	writable: Writable;
 }
 
+/**
+ * A call's options. `signal` stops the caller's wait. `sync: "background"`, for a client that makes a folder durable after
+ * each call that may change it (mount-archil.ts syncingClient), answers the call once the daemon does: the sync it would
+ * have waited for is started and goes on, shared, as do the ones a process.read that brought output starts. For a caller
+ * whose calls only carry a program's input and output (a bridge to a process's stdio): what that program does to the
+ * folder is done when its answer comes, not when its input lands. Any other client ignores it.
+ */
 export interface CallOptions {
 	signal?: AbortSignal;
+	sync?: "background";
 }
 
 type ReplyError = { code?: unknown; message?: unknown; data?: { kind?: unknown } };
@@ -91,6 +99,7 @@ export class DaemonClient implements ComputerClient {
 	#chunks: Buffer[] = [];
 	#buffered = 0;
 	#gone: ComputerError | undefined;
+	#corked = false;
 
 	constructor({ readable, writable }: DaemonStream) {
 		this.#readable = readable;
@@ -140,7 +149,7 @@ export class DaemonClient implements ComputerClient {
 				// The stream holds the process while a call waits on it; the bound alone never does.
 				timer.unref?.();
 			}
-			this.#writable.write(line);
+			this.#send(line);
 		});
 	}
 
@@ -152,7 +161,25 @@ export class DaemonClient implements ComputerClient {
 	}
 
 	#write(message: unknown): void {
-		if (!this.#gone && this.#writable.writable) this.#writable.write(`${JSON.stringify(message)}\n`);
+		if (!this.#gone && this.#writable.writable) this.#send(`${JSON.stringify(message)}\n`);
+	}
+
+	/**
+	 * Writes `line`, with every other line written in the same turn of the event loop: the turn's first write corks the
+	 * stream and the turn's end uncorks it, so the requests a caller makes at once (a command's reads and its wait) reach
+	 * the stream in one write. Over a transport whose each write is a round trip (E2B's sendStdin is an HTTP request to
+	 * envd) that is one round trip, not one for the first and another for the rest.
+	 */
+	#send(line: string): void {
+		if (!this.#corked) {
+			this.#corked = true;
+			this.#writable.cork();
+			setImmediate(() => {
+				this.#corked = false;
+				this.#writable.uncork();
+			});
+		}
+		this.#writable.write(line);
 	}
 
 	#read(chunk: Buffer): void {

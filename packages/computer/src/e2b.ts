@@ -505,6 +505,12 @@ export class E2BProvider extends HostedProvider {
 		return ok(this.#template ?? boxE2bTemplate());
 	}
 
+	/** A template the operator names in place of the box template (AGENTRUN_E2B_TEMPLATE) may carry the daemon, as one
+	 *  serve's build-e2b-codex.mjs makes does: create stages that copy instead of uploading one. The box template does not. */
+	protected override bakedDaemon(spec: ComputerSpec): boolean {
+		return spec.image !== boxE2bTemplate();
+	}
+
 	constructor(options: E2BProviderOptions) {
 		// A caller who still names the option is told it is gone, whatever its value: it once let public traffic in.
 		if (typeof options === "object" && options !== null && Object.hasOwn(options, "publicStream")) throw new Error(PUBLIC);

@@ -290,7 +290,7 @@ Its whole tree ends when the program ends or is signalled to its end. Ids are `p
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `process.start` | `argv, cwd?, env?, user?, pty?: {cols, rows}, stdin?, log?, waitGroup?, orphans?: "keep"` | `{id, pid}`: `pid` is the program's. `cwd`, `env` and `user` are as for `exec.run`. Without `stdin` (and without a pty) stdin is /dev/null. `log`, `waitGroup` and `orphans` are below |
+| `process.start` | `argv, cwd?, env?, user?, pty?: {cols, rows}, stdin?, log?, waitGroup?, orphans?: "keep", waitMs?` | `{id, pid, ended?}`: `pid` is the program's. `cwd`, `env` and `user` are as for `exec.run`. Without `stdin` (and without a pty) stdin is /dev/null. `log`, `waitGroup`, `orphans` and `waitMs` are below |
 | `process.read` | `id, stream, offset, maxBytes?, waitMs?` | `{data, nextOffset, dropped, exited, size, capped?, logError?}`: `stream` is `stdout` or `stderr`, or `pty`, or `log`; at most 512 KiB a call (more is `limit`); `size` is the stream's bytes so far, kept or dropped |
 | `process.write` | `id, data?, close?` | `{}`: to stdin, or the terminal; `close` closes stdin after the data |
 | `process.signal` | `id, signal` | `{}`: `TERM`, `INT`, `KILL` or `HUP`, to the program's process group, except `INT` with a pty (below); to a process that has ended it does nothing |
@@ -302,7 +302,15 @@ Its whole tree ends when the program ends or is signalled to its end. Ids are `p
   next read starts. A read below the ring's start begins at its start, and `dropped` says how many bytes were lost; an
   offset past the end is `invalid`. `exited` is true once the process has ended and nothing is left past `nextOffset`.
 - `waitMs` (at most 30 000) makes a read wait, when nothing past `offset` has come yet, until bytes come, the process
-  ends, or the time is up. So a client follows a process with one call in flight and no busy loop.
+  ends, or the time is up. So a client follows a process with one call in flight and no busy loop. Bytes that came
+  while the process still runs are held up to 20 ms for its end (not when they fill `maxBytes`), so a short command's
+  output and `exited` come in one read, one round trip for a caller far from the computer.
+- `waitMs` on `process.start` (at most 30 000, on a computer whose hello lists `process.startWait`) makes the start's
+  answer wait for the program's end: one that ends in time is answered with `ended`, its exit (as `process.wait`
+  answers it) and each stream's first page from offset 0 (as `process.read` answers it, keyed by stream), so a short
+  program is one call. A page that does not say `exited` is read on from its `nextOffset`. One still running is
+  answered at the wait's end with its id alone, as a start that does not wait is. The caller has no id to signal the
+  process by until the answer, so it keeps the wait short.
 - A process whose guard was killed reports the guard's end; one whose guard init's shutdown reaped first reports `KILL`.
 - A listing holds at most 64 KiB of each argv, in JSON. A longer one is listed by its first arguments that fit, with
   `argvClipped` set; the caller that started it has the whole of it.
@@ -4002,7 +4010,7 @@ fills, and whether it is required), `settings` (a setting that is no key but fil
 `metered`, `mounts`, `network` (the network forms its computers make, at least one of none, open and allow),
 `capabilities` (the kind and groups of each configuration), `defaultImage` (by setting kind),
 `prepareImage` (a provider whose `prepareImage()` answers its image before a run: it builds, pulls or names it), `imageEnv` (the server's environment variable
-that, when set, names the image of every computer of the provider, as Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`), `connect`
+that, when set, names the image of every computer of the provider, as Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`, in place of `prepareImage()`'s too, as E2B's `AGENTRUN_E2B_TEMPLATE`), `connect`
 (whether its machines dial the server: `dial` always, as Fly Machines' and Cloudflare's; `either`, as its `connect`
 option says, which one of its settings fills, as E2B's, Daytona's and Modal's; absent, never), `local`
 (a computer on this host), and

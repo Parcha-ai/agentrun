@@ -154,6 +154,7 @@ export interface Features {
  */
 export const FEATURES = {
 	"screen.capture": "screen.shot and screen.watch capture the whole screen; a computer of the screen group that does not list it captures it, and one that lists it off refuses both with its reason (a Mac whose owner has not granted the server it is paired with the screen)",
+	"process.startWait": "process.start takes waitMs: a program that ends within it is answered with its exit and output, so a short program is one call, not a start and then its reads",
 	"screen.ahead": "screen.watch takes an after one past the newest frame, an ask ahead that waits for the frame after the one the ask before it answers: a caller keeps two asks in flight, and frames come at the computer's pace, not one each round trip",
 	"apps.background": "apps.launch with background: true opens an app without bringing it to the front",
 	"ui.tree": "ui.observe reads the window's elements; off, it answers the window's image with no nodes (ui.image on) or is refused",
@@ -391,6 +392,12 @@ export interface ProcessStartParams {
 	waitGroup?: boolean;
 	/** "keep": when the process ends, what it started outside it runs on, to the computer's end, instead of being ended. */
 	orphans?: "keep";
+	/**
+	 * On a computer whose hello lists process.startWait: the answer waits up to this long (at most MAX_READ_WAIT_MS, as a read's)
+	 * for the program's end, and one that ended in it is answered whole (`ended`), so a short program is one call. Until
+	 * the answer the caller has no id to signal the process by.
+	 */
+	waitMs?: number;
 }
 
 export interface ProcessStartResult {
@@ -398,6 +405,25 @@ export interface ProcessStartResult {
 	id: string;
 	/** The program's pid in the computer. */
 	pid: number;
+	/** The program ended within the start's waitMs. Absent: it still runs, or the start did not wait. */
+	ended?: ProcessStartEnded;
+}
+
+/**
+ * A program that ended within its start's wait: its exit, and each of its streams' first page from offset 0 (stdout and
+ * stderr, or pty), as process.read gives it. A page that does not say `exited` is read on from its `nextOffset`: a
+ * process the program left running holds the stream open.
+ */
+export interface ProcessStartEnded {
+	exit: ProcessExit;
+	output: ProcessStartOutput;
+}
+
+/** A started program's first pages, by stream: stdout and stderr, or pty for one started with a pty. */
+export interface ProcessStartOutput {
+	stdout?: ProcessReadResult;
+	stderr?: ProcessReadResult;
+	pty?: ProcessReadResult;
 }
 
 export type ProcessStream = "stdout" | "stderr" | "pty" | "log";
@@ -1003,7 +1029,7 @@ export const DAEMON_METHODS = {
  * process. Callers and the conformance suite see one surface.
  */
 export interface ComputerClient {
-	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>>;
+	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal; sync?: "background" }): Promise<Result<DaemonMethods[M]["result"]>>;
 	/** Ends the connection: pending and later calls fail with `gone`. */
 	close(): void;
 }

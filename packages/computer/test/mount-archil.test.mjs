@@ -134,6 +134,33 @@ test("archilMount with an egress gateway hands the helper's mount egress=<gatewa
 	assert.deepEqual(root.calls[2].argv, [ARCHIL_HELPER, "serve"]);
 });
 
+test("archilMount with computerd's install beside it: the mount goes on before the install ends, serve waits for it, and its failure stops serve; through an egress gateway the mount waits too", async () => {
+	let finish;
+	const installed = new Promise((resolve) => (finish = resolve));
+	const root = fakeRoot();
+	const done = archilMount({ root, mount: MOUNT, releaseOlder: released(), timeoutMs: 1000, installed });
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(root.verbs(), ["preflight", "mount"], "mounted while the install is still going; serve not yet");
+	finish(ok(undefined));
+	assert.deepEqual(await done, ok(undefined));
+	assert.deepEqual(root.verbs(), ["preflight", "mount", "serve"]);
+
+	const refused = fail("refused", "installing the daemon failed (exit 5)");
+	const failing = fakeRoot();
+	assert.deepEqual(await archilMount({ root: failing, mount: MOUNT, releaseOlder: released(), timeoutMs: 1000, installed: Promise.resolve(refused) }), refused);
+	assert.deepEqual(failing.verbs(), ["preflight", "mount"], "no serve without computerd");
+
+	let relayed;
+	const relayInstall = new Promise((resolve) => (relayed = resolve));
+	const egressRoot = fakeRoot();
+	const egressDone = archilMount({ root: egressRoot, mount: MOUNT, releaseOlder: released(), timeoutMs: 1000, egress: { gateway: "192.0.2.40", mountLane: 18100, dataLane: 42050 }, installed: relayInstall });
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.deepEqual(egressRoot.verbs(), ["preflight"], "the relay is computerd: no mount before it is in place");
+	relayed(ok(undefined));
+	assert.deepEqual(await egressDone, ok(undefined));
+	assert.deepEqual(egressRoot.verbs(), ["preflight", "mount", "serve"]);
+});
+
 test("archilEgressOf reads <IPv4 gateway>:<mount lane>:<data lane> as the helper does, and refuses every other shape in words", () => {
 	assert.deepEqual(archilEgressOf("192.0.2.40:18100:42050"), { gateway: "192.0.2.40", mountLane: 18100, dataLane: 42050 });
 	for (const text of ["", "192.0.2.40", "192.0.2.40:18100", "192.0.2.40:18100:18100", "192.0.2.40:8100:42050", "192.0.2.40:18100:32050", "192.0.2.40:0:42050", "192.0.2.40:65536:42050", "192.0.2.400:18100:42050", "proxy.internal:18100:42050", "192.0.2.40:18100:42050:1", "192.0.2.40:018100:42050", " 192.0.2.40:18100:42050"]) {
@@ -268,8 +295,9 @@ test("archilMount: a failure's words hold the token in no form: not as written, 
 	}
 });
 
-/** A computerd client that answers every call, mount.sync with `syncs` in order (default exit 0), and records each. */
-function fakeClient({ syncs = [], answer = () => ok({}), syncDelay = 0 } = {}) {
+/** A computerd client that answers every call, mount.sync with `syncs` in order (default exit 0, once `syncHeld` settles
+ *  where one is given), and records each. */
+function fakeClient({ syncs = [], answer = () => ok({}), syncDelay = 0, syncHeld } = {}) {
 	const calls = [];
 	let at = 0;
 	return {
@@ -279,6 +307,7 @@ function fakeClient({ syncs = [], answer = () => ok({}), syncDelay = 0 } = {}) {
 			calls.push([method, params]);
 			if (method === "mount.sync") {
 				if (syncDelay) await new Promise((resolve) => setTimeout(resolve, syncDelay));
+				if (syncHeld) await syncHeld;
 				const next = syncs[at++] ?? ok({ exitCode: 0 });
 				return next;
 			}
@@ -326,6 +355,53 @@ test("syncingClient: every call that may change the folder syncs before it answe
 		await archilSyncing(client).call("process.read", { id: "p" });
 		assert.deepEqual(client.methods(), expected, `process.read, exited ${exited}`);
 	}
+});
+
+test("syncingClient: mount.sync is the shared sync (a synced folder's delta, not computerd's): with one in flight it waits for it, then for one more that sees every change before it", async () => {
+	const client = fakeClient();
+	const held = [];
+	const syncing = syncingClient(client, () => new Promise((resolve) => held.push(() => resolve(ok(undefined)))));
+	await syncing.call("files.write", { path: "/workspace/a", data: "" }, { sync: "background" });
+	assert.equal(held.length, 1, "the write's sync is in flight");
+	let synced;
+	const barrier = syncing.call("mount.sync", {}).then((result) => { synced = result; });
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	held.shift()();
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	assert.equal(synced, undefined, "the sync in flight may have begun before the write it was asked for: one more is waited for");
+	assert.equal(held.length, 1);
+	held.shift()();
+	await barrier;
+	assert.deepEqual(synced, ok({ exitCode: 0 }));
+	assert.deepEqual(client.methods(), ["files.write"], "mount.sync never reached the client beneath");
+	const failing = syncingClient(fakeClient(), async () => fail("refused", "archil sync exited 1"));
+	const refused = await failing.call("mount.sync", {});
+	assert.deepEqual([refused.ok, refused.error?.message], [false, "archil sync exited 1"]);
+});
+
+test("syncingClient: a call made with sync \"background\" answers without waiting for the folder's sync it starts; a read that brought output starts one too; the sync is still shared and still runs", async () => {
+	let finish;
+	const held = new Promise((resolve) => (finish = resolve));
+	const answer = (method) => (method === "process.read" ? ok({ data: "eyJpZCI6MX0K", nextOffset: 9, dropped: 0, exited: false, size: 9 }) : ok({}));
+	const inner = fakeClient({ answer, syncHeld: held });
+	const syncing = archilSyncing(inner);
+	const soon = (promise) => Promise.race([promise, new Promise((resolve) => setTimeout(resolve, 200, "still waiting"))]);
+	const wrote = await soon(syncing.call("process.write", { id: "p", data: "" }, { sync: "background" }));
+	assert.equal(wrote.ok, true, "the write answered while its sync was still going");
+	assert.deepEqual(inner.methods(), ["process.write", "mount.sync"], "and that sync was started");
+	const read = await soon(syncing.call("process.read", { id: "p", stream: "stdout", offset: 0 }, { sync: "background" }));
+	assert.equal(read.ok, true);
+	// One sync in flight: the read's joins as its follower, run once the first ends.
+	assert.deepEqual(inner.methods(), ["process.write", "mount.sync", "process.read"]);
+	const waited = syncing.call("process.write", { id: "p", data: "" });
+	assert.equal(await soon(waited), "still waiting", "a call without the option still waits for its sync");
+	finish();
+	assert.equal((await waited).ok, true);
+	assert.deepEqual(inner.methods(), ["process.write", "mount.sync", "process.read", "process.write", "mount.sync"], "the follower sync ran once for both");
+	// A read with no output, under the option, starts none.
+	const quiet = fakeClient({ answer: () => ok({ data: "", nextOffset: 0, dropped: 0, exited: false, size: 0 }) });
+	await archilSyncing(quiet).call("process.read", { id: "p", stream: "stdout", offset: 0 }, { sync: "background" });
+	assert.deepEqual(quiet.methods(), ["process.read"]);
 });
 
 test("syncingClient: tar.push.begin syncs the folders it made, so a push begun and never ended leaves none unsynced; a whole push syncs at its begin and its end, never at a write", async () => {

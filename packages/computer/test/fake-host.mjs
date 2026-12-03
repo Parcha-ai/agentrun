@@ -189,6 +189,7 @@ export function fakeHost({
 	idle,
 	backstop = false,
 	onBoot = () => {},
+	baked = {},
 } = {}) {
 	const machines = new Map();
 	const held = [];
@@ -224,7 +225,8 @@ export function fakeHost({
 			state,
 			startingReads,
 			endsAt: new Date(Date.now() + lifetimeMs),
-			files: new Map(),
+			// What the image carries (baked: path to bytes), as a template built for AgentRun carries the daemon.
+			files: new Map(Object.entries(baked)),
 			processes: [],
 			deleted: false,
 			hidden: 0,
@@ -503,6 +505,19 @@ export function fakeHost({
 			queueMicrotask(() => {
 				m.files.set(argv[4], Buffer.alloc(0));
 				if (m.pid1 && m.files.has(m.pid1.gate ?? "")) maybeEntry(m);
+				proc.exit(0);
+			});
+			return proc;
+		}
+		if (kind === "stage-baked") {
+			// The daemon the image carries, copied to staging when its bytes read back as the sha256 asked: `staged`.
+			const [dir, sha256, staging] = script.args;
+			queueMicrotask(() => {
+				const bytes = m.files.get(`${dir}/computerd-${sha256}`);
+				if (bytes !== undefined && createHash("sha256").update(bytes).digest("hex") === sha256) {
+					m.files.set(staging, Buffer.from(bytes));
+					proc.out.push("staged\n");
+				}
 				proc.exit(0);
 			});
 			return proc;

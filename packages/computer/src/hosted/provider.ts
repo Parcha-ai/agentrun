@@ -18,7 +18,7 @@ import { type DesktopOptions, desktopOf, startDisplay } from "../desktop.js";
 import { COMPUTER_LABEL, DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type ProbeReport, probeNetworkDrift, probeNotes, probeReportOf, show, WORK } from "../drift.js";
 import { BACKSTOP_MARGIN_MS, type HostCall, type HostFacts, type Machine, type MachineHost, type MachineRequest } from "../host.js";
 import { readOwnNetwork, TOOL_USER } from "../isolation.js";
-import { releaseOlder } from "../janitor.js";
+import { type ReleasedOlder, releaseOlder } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL } from "../labels.js";
 import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
@@ -77,7 +77,7 @@ import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootO
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
-import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf } from "./scripts.js";
+import { ARCHIL_GATE, BAKED_DAEMON_DIR, bakedStaged, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf, stageBaked } from "./scripts.js";
 
 /** The longest each kind of call may take, and the pauses between polls. */
 export interface HostedTimeouts {
@@ -209,6 +209,11 @@ const DEFAULTS: HostedTimeouts = {
 	listedStableMs: 1_000,
 	mountMs: 120_000,
 };
+/** create's listing wait begun beside its steps inside the machine (#listedBeside). */
+type ListedBeside = { stop(): void; settle(): Promise<Result<string[]>> };
+
+/** What a create's steps end with: the read-back's notes, and what it read back of the mount from inside (none unmounted). */
+type Prepared = Result<string[]> & { mount?: MountReadBack };
 /** The adapter's timeouts, the caller's over its defaults: what a host reads for its own requestMs or pollMs. */
 export const timeoutsOf = (timeouts: Partial<HostedTimeouts> = {}): HostedTimeouts => ({ ...DEFAULTS, ...timeouts });
 /** The user an Archil computer's tools run as: the image's agentrun-tool, with no sudo and no capability. */
@@ -440,6 +445,12 @@ export class HostedProvider implements ComputerProvider {
 		this.#mounts = mountsOf(host.descriptor, () => false, host.facts.connect === "dial");
 		// Extend only where the end can follow it: the host moves its timer or its deadline label.
 		if (host.extend) this.extend = (ref, ttlMs, context) => this.#extendSerial(ref, ttlMs, context?.signal);
+	}
+
+	/** Whether a computer of `spec` may carry the daemon in its image (BAKED_DAEMON_DIR): then create stages that copy, held
+	 *  to the daemon's sha256, before it uploads one. None by default, so no vendor pays the look. */
+	protected bakedDaemon(_spec: ComputerSpec): boolean {
+		return false;
 	}
 
 	/** The computer's facts, from the descriptor, the host's facts and the adapter's options alone. */
@@ -751,11 +762,13 @@ export class HostedProvider implements ComputerProvider {
 		// first look may narrow by this spec's run and epoch (nameAsk: Render's one page by the whole name, not every page of
 		// the workspace). It only stops a create early: a machine of the request under another run or epoch is settled by
 		// the reads below, which never narrow, as each racing create makes them.
+		// Its own read (#running) goes on beside that listing: both only read the vendor, and one kept elsewhere drops it.
+		const running = this.#running(ref, signal);
 		at = performance.now();
 		const first = await this.#converge(name, ref.id, signal, nameAsk(this.host, spec));
 		marked(mark, "converge", at);
 		if (first.ok && first.value !== undefined && first.value.id !== ref.id) return this.#again(spec, name, first.value, signal);
-		const prepared = await this.#prepare(spec, ref, made, signal, mark);
+		const prepared = await this.#prepare(spec, ref, made, running, signal, mark);
 		const given = this.#given.get(ref.id);
 		this.#given.delete(ref.id);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
@@ -775,7 +788,7 @@ export class HostedProvider implements ComputerProvider {
 		marked(mark, "converge.last", at);
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
-		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }) });
+		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(prepared.mount ? { mount: prepared.mount } : {}), ...(given === undefined ? {} : { resources: given }) });
 	}
 
 	/**
@@ -808,7 +821,12 @@ export class HostedProvider implements ComputerProvider {
 	 * either can be the kept machine's own. So a dial request must be created by one process (#inTurn).
 	 */
 	async #converge(name: string, mine: string, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<Machine | undefined>> {
-		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal, also);
+		const listing = await listedBy(this.host, "the listing by the request's name", byName(name), this.#timeouts.listMs, signal, also);
+		if (!listing.ok) return listing;
+		// The reads below only drop what the listing names, never add: a listing of this create's machine alone, or of
+		// none, has no other holder, so nothing is read.
+		if (listing.value.every((machine) => machine.id === mine)) return ok(undefined);
+		const listed = await readListed(this.host, listing.value, byName(name), this.#timeouts.requestMs, signal);
 		if (!listed.ok) return listed;
 		const holders = listed.value.filter((machine) => ours(machine.labels, name) && alive(machine.state));
 		if (!holders.some((machine) => machine.id !== mine)) return ok(undefined);
@@ -849,7 +867,7 @@ export class HostedProvider implements ComputerProvider {
 				if (drift.length > 0) return this.#fail("exists", otherSpecWords(name, "was made", drift));
 				// What the vendor gave it, from this read of it running, as a fresh create answers it (#prepare): a retry, or
 				// another instance's computer adopted, is priced by the same figures.
-				if (attached.ok) return ok({ id: attached.value.id, name: attached.value.name, ...(attached.value.notes ? { notes: attached.value.notes } : {}), ...(machine.resources ? { resources: machine.resources } : {}) });
+				if (attached.ok) return ok({ id: attached.value.id, name: attached.value.name, ...(attached.value.notes ? { notes: attached.value.notes } : {}), ...(attached.value.spec.mount ? { mount: attached.value.spec.mount } : {}), ...(machine.resources ? { resources: machine.resources } : {}) });
 				if (attached.error.code === "aborted") return attached;
 				// Its daemon is not up yet, or not yet as declared (a desktop whose display the first create is still
 				// starting): the first create is still making it. A refusal that holds past createMs is exists.
@@ -1095,12 +1113,24 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
-	 * recorded that does not refuse it (notes).
+	 * recorded that does not refuse it (notes), and `mount` what it read back of the mount from inside.
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, made: Made, running: Promise<Result<Machine>>, signal?: AbortSignal, mark?: CreateMark): Promise<Prepared> {
+		// The listing's wait (#waitListed) begins now, beside the steps inside the machine, which take seconds: #start
+		// settles it once they are done. Whatever ends these steps ends it.
+		const listed = this.#listedBeside(ref, signal, nameAsk(this.host, spec));
+		try {
+			return await this.#prepareSteps(spec, ref, made, listed, running, signal, mark);
+		} finally {
+			listed.stop();
+		}
+	}
+
+	async #prepareSteps(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, listed: ListedBeside, read: Promise<Result<Machine>>, signal?: AbortSignal, mark?: CreateMark): Promise<Prepared> {
 		const { uploadMs, execMs } = this.#timeouts;
+		// The machine's own read began beside the first listing (#createOnce): this is what is left of its wait.
 		let at = performance.now();
-		const running = await this.#running(ref, signal);
+		const running = await read;
 		marked(mark, "running", at);
 		if (!running.ok) return running;
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);
@@ -1110,7 +1140,15 @@ export class HostedProvider implements ComputerProvider {
 		const want: Expected = { user, isolation: (gpu ? this.#configuration.gpu?.isolation : undefined) ?? this.host.facts.isolation, gpu };
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
-		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
+		if (this.#dialing) return this.#start(spec, ref, commands, want, listed, signal, mark);
+		// The mount's release of the run's lower epochs is a vendor listing (and their deletes), nothing in the machine: it
+		// starts now, beside the steps below, and the mount waits for it (its first releaseOlder). A twin it could not see
+		// yet is still found: the listing is read again right before any force (archilMount's beforeForce).
+		// The run and its claim epoch, which check() holds an Archil spec's labels to (claimEpoch throws on any other).
+		const archil = spec.mount?.kind === "archil" ? { run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels) } : undefined;
+		const older = archil
+			? releaseOlder(this, archil.run, archil.epoch, signal ? { signal } : {}).catch((error: unknown) => this.#fail("vendor", `the release of the run's lower epochs failed: ${error instanceof Error ? error.message : String(error)}`))
+			: undefined;
 		// Before anything of this create's is in the machine: what root runs is root's alone (the Archil helper's sha256,
 		// read at the mount's preflight, is read after this).
 		if ((this.host.facts.rootOnly ?? []).length > 0) {
@@ -1122,34 +1160,54 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const staging = commands.install[4] as string;
 		const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
-		const upload = this.host.upload?.bind(this.host);
-		at = performance.now();
-		const uploaded = upload
-			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
-			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
-		marked(mark, "upload", at);
-		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
-		at = performance.now();
-		const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
-		marked(mark, "install", at);
-		if (!install.ok) return install;
-		const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
-		if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
-		const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.stdout)?.[1];
-		if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
-		// Who installed it, for the create's notes: root, or the image's user through passwordless sudo.
-		const installer = installerOf(install.value.stdout);
-		// The run's folder, after the daemon is in place (serve runs it) and before init starts: no tool program runs before
-		// it is mounted. A folder mounted for a computer create then gives up on is let go before the delete, never signalled.
-		const started = async () => {
-			const done = await this.#start(spec, ref, commands, want, signal, mark);
-			return done.ok && installer !== undefined ? ok([installer, ...done.value]) : done;
+		// The daemon put in place: staged and installed, read back by its sha256. Who installed it, for the create's notes:
+		// root, or the image's user through passwordless sudo. An Archil folder's mount runs beside it (below), so its steps
+		// keep marks of their own.
+		const installing = (async (): Promise<Result<string | undefined>> => {
+			const upAt = performance.now();
+			// A template that carries this daemon (bakedDaemon) has it copied into staging in the machine: no upload.
+			const baked = this.bakedDaemon(spec) ? await runToExit(this.host, ref.id, stageBaked(BAKED_DAEMON_DIR, sha256, staging), { ms: execMs, ...(signal ? { signal } : {}), what: `staging the daemon ${ref.name} carries` }) : undefined;
+			if (baked !== undefined && !baked.ok && baked.error.code === "aborted") return baked;
+			const upload = this.host.upload?.bind(this.host);
+			const uploaded = baked?.ok && baked.value.exitCode === 0 && bakedStaged(baked.value.stdout)
+				? ok(undefined)
+				: upload
+				? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
+				: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
+			marked(mark, "upload", upAt);
+			if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
+			const installAt = performance.now();
+			const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
+			marked(mark, "install", installAt);
+			if (!install.ok) return install;
+			const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
+			if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
+			const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.stdout)?.[1];
+			if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
+			return ok(installerOf(install.value.stdout));
+		})();
+		const started = async (installer: string | undefined) => {
+			const done = await this.#start(spec, ref, commands, want, listed, signal, mark);
+			return done.ok && installer !== undefined ? { ...done, ...ok([installer, ...done.value]) } : done;
 		};
-		if (spec.mount?.kind !== "archil") return started();
+		if (spec.mount?.kind !== "archil" || archil === undefined) {
+			const installed = await installing;
+			return installed.ok ? started(installed.value) : installed;
+		}
+		// The run's folder, beside the daemon's install and before init starts: no tool program runs before it is mounted.
+		// The mount's own steps need no daemon; the helper's that run it (the relay, serve) wait for the install, and its
+		// failure is the create's, as it was when the install came first. A folder mounted for a computer create then gives
+		// up on is let go before the delete, never signalled.
 		const root = rootOf(this.host, ref.id, ref.name);
 		at = performance.now();
-		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels) }, signal);
+		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, ...archil, ...(older ? { older } : {}), installed: installing.then((installed) => (installed.ok ? ok(undefined) : installed)) }, signal);
 		marked(mark, "mount", at);
+		const installed = await installing;
+		if (!installed.ok) {
+			// Whether the mount got as far as the folder or not: with nothing mounted, the release lets go of nothing.
+			await archilRelease({ root, client: undefined, timeoutMs: this.#timeouts.mountMs });
+			return installed;
+		}
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
 			// The entrypoint waits for this gate as well as the daemon: init starts once the folder is there.
@@ -1159,13 +1217,13 @@ export class HostedProvider implements ComputerProvider {
 				return gated.ok ? this.#fail("refused", `the Archil gate was not made (exit ${gated.value.exitCode}): ${gated.value.output.trim().slice(0, 300)}`) : gated;
 			}
 		}
-		const done = await started();
+		const done = await started(installed.value);
 		if (!done.ok || signal?.aborted) await archilRelease({ root, client: undefined, timeoutMs: this.#timeouts.mountMs });
 		return done;
 	}
 
 	/** The rest of #prepare from the daemon's install on: init started, its first connection checked, the listing waited for. */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, listed: ListedBeside, signal?: AbortSignal, mark?: CreateMark): Promise<Prepared> {
 		const closed: string[] = [];
 		let at = performance.now();
 		if (this.host.facts.daemon === "child" && !this.#dialing) {
@@ -1191,6 +1249,7 @@ export class HostedProvider implements ComputerProvider {
 			return this.#fail(opened.error.code, `the daemon did not answer: ${opened.error.message}${why ? `; init wrote: ${why}` : ""}`);
 		}
 		let notes: string[];
+		let readBack: MountReadBack | undefined;
 		try {
 			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
@@ -1199,13 +1258,14 @@ export class HostedProvider implements ComputerProvider {
 			marked(mark, "inside", at);
 			if (!inside.ok) return inside;
 			notes = inside.value;
+			readBack = inside.mount;
 		} finally {
 			await opened.value.close();
 		}
 		at = performance.now();
-		const listed = await this.#waitListed(ref, signal, nameAsk(this.host, spec));
+		const shown = await listed.settle();
 		marked(mark, "listed", at);
-		return listed.ok ? ok([...closed, ...dialNotes, ...notes, ...listed.value]) : listed;
+		return shown.ok ? { ...ok([...closed, ...dialNotes, ...notes, ...shown.value]), ...(readBack ? { mount: readBack } : {}) } : shown;
 	}
 
 	/** What init wrote to its log (child) or the vendor's words of the machine (pid1): the end of it, or nothing. */
@@ -1245,40 +1305,52 @@ export class HostedProvider implements ComputerProvider {
 			if (!hello.ok) return hello.error.code === "aborted" && !signal?.aborted ? this.#fail("timeout", `the daemon in ${name} did not answer hello within ${seconds(this.#timeouts.helloMs)}`) : hello;
 			current = { ...connection, hello: hello.value };
 		}
-		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal);
+		// The daemon's report, the network's read and the mount's are independent reads of one connection: asked at once.
+		const probed = typeof network === "string" || !("other" in network) ? network : undefined;
+		const [found, networkRead, mountRead] = await Promise.all([
+			daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal),
+			probed === undefined ? undefined : this.#networkDrift(current, name, probed, signal),
+			folder === undefined ? undefined : readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) }),
+		]);
 		if (!found.ok) return found;
 		const drift = [...found.value];
 		const notes: string[] = [];
 		let user: string | undefined;
-		if (typeof network === "string" || !("other" in network)) {
-			const read = await this.#networkDrift(current, name, network, signal);
-			if (!read.ok) return read;
-			user = `${read.value.probe.uid}:${read.value.probe.gid}`;
-			drift.push(...read.value.drift, ...runtimeDrift(want, read.value.probe.kernel));
-			notes.push(...probeNotes(read.value.probe, network));
+		if (networkRead !== undefined) {
+			if (!networkRead.ok) return networkRead;
+			const { probe } = networkRead.value;
+			user = `${probe.uid}:${probe.gid}`;
+			drift.push(...networkRead.value.drift, ...runtimeDrift(want, probe.kernel));
+			notes.push(...probeNotes(probe, network));
 		}
 		// Which way init fenced its programs, as hello read it back: said once a way other than the plain one was taken.
 		if (starting && current.hello.fence === "userns-netns") {
 			notes.push(`fence: userns-netns: init made its programs' network namespace inside a user namespace of its own, as root on ${want.isolation ?? "this machine"} may not make one itself`);
 		}
 		const said = user === undefined ? {} : { user };
-		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
-		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
-		if (!mount.ok) return mount;
-		drift.push(...mountDrift(folder.expected, mount.value));
-		const read = mount.value === undefined ? {} : { mount: mount.value };
+		if (folder === undefined || mountRead === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
+		if (!mountRead.ok) return mountRead;
+		drift.push(...mountDrift(folder.expected, mountRead.value));
+		const read = mountRead.value === undefined ? {} : { mount: mountRead.value };
 		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
-	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch }: { mount: ArchilMount; run: string; epoch: number }, signal?: AbortSignal): Promise<Result<void>> {
+	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, older, installed }: { mount: ArchilMount; run: string; epoch: number; older?: Promise<Result<ReleasedOlder>>; installed?: Promise<Result<void>> }, signal?: AbortSignal): Promise<Result<void>> {
+		// `older`: the release already started beside the create's steps, its first releaseOlder; every later one lists anew.
+		let first = older;
 		return archilMount({
 			root,
 			mount,
 			self: computer,
-			releaseOlder: () => releaseOlder(this, run, epoch, signal ? { signal } : {}),
+			releaseOlder: () => {
+				const early = first;
+				first = undefined;
+				return early ?? releaseOlder(this, run, epoch, signal ? { signal } : {});
+			},
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#archilEgress ? { egress: this.#archilEgress } : {}),
+			...(installed ? { installed } : {}),
 			...(signal ? { signal } : {}),
 		});
 	}
@@ -1496,7 +1568,7 @@ export class HostedProvider implements ComputerProvider {
 	 * The polls are 150 ms apart at first, the pause doubling up to pollMs, so a vendor slow to list costs a few calls.
 	 * A listing that has not settled by listedMs is no failure alone (#unlisted): the computer is read by its id.
 	 */
-	async #waitListed(ref: ComputerRef, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<string[]>> {
+	async #waitListed(ref: ComputerRef, signal?: AbortSignal, also?: Record<string, string>, beside = false): Promise<Result<string[]>> {
 		const { listedMs, listMs, pollMs, listedStableMs } = this.#timeouts;
 		const began = Date.now();
 		const until = began + listedMs;
@@ -1512,10 +1584,33 @@ export class HostedProvider implements ComputerProvider {
 				since ??= Date.now();
 			} else [hits, since] = [0, undefined];
 			if (hits >= LISTED_ROUNDS && since !== undefined && Date.now() - since >= listedStableMs) return ok([]);
-			if (Date.now() >= until) return this.#unlisted(ref, { ...seen, ms: Date.now() - began }, signal);
+			if (Date.now() >= until) return beside ? this.#fail("timeout", "the listing did not settle beside the steps") : this.#unlisted(ref, { ...seen, ms: Date.now() - began }, signal);
 			await pause(Math.min(delay, until - Date.now()), signal);
 			if (signal?.aborted) return this.#fail("aborted", "create was aborted while it waited for the listing");
 		}
+	}
+
+	/**
+	 * #waitListed begun beside create's steps inside the machine (#prepare), so its stability window passes while they
+	 * run. settle(), once they are done: a wait that ended with the listing settled stands when one more listing still
+	 * shows the computer; any other end (the listing not settled by listedMs, a listing that failed, or not shown at the
+	 * last) is no answer, and the wait runs again from the start, as it would have without this. stop() ends its polls.
+	 */
+	#listedBeside(ref: ComputerRef, signal: AbortSignal | undefined, also: Record<string, string> | undefined): ListedBeside {
+		const stopped = new AbortController();
+		const early = this.#waitListed(ref, signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal, also, true);
+		return {
+			stop: () => stopped.abort(),
+			settle: async () => {
+				const first = await early;
+				if (signal?.aborted) return this.#fail("aborted", "create was aborted while it waited for the listing");
+				if (first.ok && first.value.length === 0) {
+					const last = await listedBy(this.host, "the listing by name", byName(ref.name), this.#timeouts.listMs, signal, also);
+					if (last.ok && last.value.some((machine) => machine.id === ref.id)) return first;
+				}
+				return this.#waitListed(ref, signal, also);
+			},
+		};
 	}
 
 	/**
@@ -1934,7 +2029,12 @@ const carries = (machine: Machine, labels: Record<string, string>) => Object.ent
 export async function foundBy(host: MachineHost, what: string, labels: Record<string, string>, { listMs, requestMs }: Pick<HostedTimeouts, "listMs" | "requestMs">, signal?: AbortSignal, also?: Record<string, string>): Promise<Result<Machine[]>> {
 	const listed = await listedBy(host, what, labels, listMs, signal, also);
 	if (!listed.ok) return listed;
-	const reads = await Promise.all(listed.value.map(({ id }) => readMachine(host, id, requestMs, signal)));
+	return readListed(host, listed.value, labels, requestMs, signal);
+}
+
+/** The machines a listing named, each read now by readMachine, within requestMs, as foundBy reads them. */
+async function readListed(host: MachineHost, listed: readonly Machine[], labels: Record<string, string>, requestMs: number, signal?: AbortSignal): Promise<Result<Machine[]>> {
+	const reads = await Promise.all(listed.map(({ id }) => readMachine(host, id, requestMs, signal)));
 	const found: Machine[] = [];
 	for (const read of reads) {
 		if (!read.ok) return read;

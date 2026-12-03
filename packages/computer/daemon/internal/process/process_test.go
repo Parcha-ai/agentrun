@@ -385,6 +385,107 @@ func TestALongPollReturnsWhenBytesCome(t *testing.T) {
 	}
 }
 
+// A program that prints and ends at once answers its output and its end in one read, so a short command is one long
+// poll after its start rather than two: the read holds output that came while the program still ran a moment for its end.
+func TestAShortProgramsOutputAndEndComeInOneRead(t *testing.T) {
+	tbl := table(t, process.Options{})
+	for i := range 20 {
+		p := start(t, tbl, process.StartParams{Argv: []string{"sh", "-c", "printf hi"}})
+		res, err := tbl.Read(context.Background(), process.ReadParams{ID: p.ID, Stream: "stdout", Offset: off(0), WaitMs: process.MaxWaitMs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(res.Data) != "hi" || !res.Exited {
+			t.Fatalf("run %d: one read answered %q, exited %v", i, res.Data, res.Exited)
+		}
+	}
+}
+
+// A program that prints and keeps running still has its output answered while it runs, not at its end.
+func TestOutputOfAProgramStillRunningIsAnsweredWhileItRuns(t *testing.T) {
+	tbl := table(t, process.Options{})
+	p := start(t, tbl, process.StartParams{Argv: []string{"sh", "-c", "printf hi; exec sleep 30"}})
+	res, err := tbl.Read(context.Background(), process.ReadParams{ID: p.ID, Stream: "stdout", Offset: off(0), WaitMs: process.MaxWaitMs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(res.Data) != "hi" || res.Exited {
+		t.Fatalf("read %+v", res)
+	}
+}
+
+// A start that waits answers a program that ended in its wait whole: its exit and each stream's output, so a short
+// program is one call.
+func TestAStartThatWaitsAnswersAShortProgramWhole(t *testing.T) {
+	tbl := table(t, process.Options{})
+	p := start(t, tbl, process.StartParams{Argv: []string{"sh", "-c", "printf out; printf err >&2; exit 3"}, WaitMs: 10_000})
+	if p.Ended == nil {
+		t.Fatalf("start answered no end: %+v", p)
+	}
+	if p.Ended.Exit.Running || p.Ended.Exit.ExitCode == nil || *p.Ended.Exit.ExitCode != 3 {
+		t.Fatalf("exit %+v", p.Ended.Exit)
+	}
+	out, errs := p.Ended.Output["stdout"], p.Ended.Output["stderr"]
+	if string(out.Data) != "out" || !out.Exited || out.NextOffset != 3 || string(errs.Data) != "err" || !errs.Exited {
+		t.Fatalf("output %+v", p.Ended.Output)
+	}
+}
+
+// A program still running when a start's wait is over is answered as a start that does not wait is, at the wait's
+// end: its id, for the reads and waits that follow.
+func TestAStartThatWaitsAnswersALongProgramAtItsWaitsEnd(t *testing.T) {
+	tbl := table(t, process.Options{})
+	began := time.Now()
+	p := start(t, tbl, process.StartParams{Argv: []string{"sleep", "30"}, WaitMs: 200})
+	if took := time.Since(began); p.Ended != nil || took < 200*time.Millisecond {
+		t.Fatalf("answered %+v after %v", p, took)
+	}
+	exit, err := tbl.Wait(context.Background(), process.WaitParams{ID: p.ID, TimeoutMs: ms(0)})
+	if err != nil || !exit.Running {
+		t.Fatalf("wait %+v %v", exit, err)
+	}
+}
+
+// A start's wait holds no other start back: the start slot is let go once the program runs, so a short program started
+// while another start still waits is answered whole before that one.
+func TestAStartThatWaitsHoldsNoOtherStartBack(t *testing.T) {
+	tbl := table(t, process.Options{})
+	long := make(chan struct{})
+	go func() {
+		defer close(long)
+		_, _ = tbl.Start(context.Background(), process.StartParams{Argv: []string{"sleep", "3"}, WaitMs: 10_000})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		list, err := tbl.List(process.ListParams{})
+		if err == nil && len(list.Processes) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the long program never started: %+v %v", list, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	p := start(t, tbl, process.StartParams{Argv: []string{"true"}, WaitMs: 10_000})
+	if p.Ended == nil {
+		t.Fatalf("the short program's start answered no end: %+v", p)
+	}
+	select {
+	case <-long:
+		t.Fatal("the short program's start was answered only after the long one's")
+	default:
+	}
+}
+
+func TestAStartsWaitIsBounded(t *testing.T) {
+	tbl := table(t, process.Options{})
+	for _, wait := range []int{-1, process.MaxWaitMs + 1} {
+		if _, err := tbl.Start(context.Background(), process.StartParams{Argv: []string{"true"}, WaitMs: wait}); err == nil || !strings.Contains(err.Error(), "waitMs") {
+			t.Fatalf("waitMs %d: %v", wait, err)
+		}
+	}
+}
+
 func TestEachSignalReachesTheProgramsGroup(t *testing.T) {
 	tbl := table(t, process.Options{})
 	for _, c := range []struct {

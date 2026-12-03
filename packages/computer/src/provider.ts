@@ -389,6 +389,10 @@ export interface ComputerResources {
 export interface CreatedComputer extends ComputerRef {
 	notes?: ReadBackNotes;
 	resources?: ComputerResources;
+	/** What create read back of the mount at /workspace from inside the computer, as attach's spec.mount reads it; absent
+	 *  when nothing is mounted or the provider does not say. The caller that made the computer may take it for its read-back
+	 *  instead of attaching again. */
+	mount?: MountReadBack;
 }
 
 /** A computer attach found: its ref, and the spec read back from it, so a caller sees what it attached to (root, open). */

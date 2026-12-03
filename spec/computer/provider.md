@@ -33,7 +33,7 @@ such as a refusal, a computer that is gone or a vendor that said no, is a result
 | `id`, `version` | The provider's id (its registry name) and its own version. A computer whose daemon reports another version is never handed out. |
 | `capabilities()` | What its computers are and can do, before any is made (below). |
 | `check(spec)` | Every way a spec is beyond what it declares, in words, field by field, with no vendor call. `create` refuses the same. |
-| `create(spec, { requestId })` | Makes one computer for `spec`, with a deadline, and answers its ref. A run's computer needs a lifetime: one with no deadline is refused. Once per request id ([below](#idempotent-create)). |
+| `create(spec, { requestId })` | Makes one computer for `spec`, with a deadline, and answers its ref. A run's computer needs a lifetime: one with no deadline is refused. Once per request id ([below](#idempotent-create)). A provider that read the mount back from inside while making it may answer that read-back as `mount`, the value `attach` would give as `spec.mount`; the caller that made the computer takes it for its read-back instead of attaching again. |
 | `attach(ref)` | Finds one computer this provider made, by id or by labels, with its spec read back from it. None or several is an error in words. |
 | `list(labels)` | Every computer this provider made that carries all of these labels: the janitor's view. |
 | `network(ref, policy?)` | Reads the network back; with a policy, sets it, or refuses in words. Never wider than asked. A remote computer's network is fixed at create: a change is refused `refused`, and asking for the network it has answers ok. |
@@ -152,7 +152,7 @@ that the server, Settings and the conformance suite all read the same declaratio
 | `unserved?` | Setting kinds its capabilities don't serve though a caller would ask for one, keyed by kind, each with why in words; never `none`. A server refuses a setting of that kind on it in these words, in place of the generic ones (serve's entry for a paired computer: each kind its driver's hello serves not, with why). |
 | `defaultImage?` | The image a computer of each setting kind starts from when its setting names none. A kind with no entry has no default, and the caller refuses the setting in words. |
 | `prepareImage?` | Its providers have `prepareImage()`, which makes the image ready before the first create ([below](#prepareimage)). |
-| `imageEnv?` | The server's environment variable that, when set, names the image every computer of the provider starts from in place of `defaultImage` (Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`). The provider's `check()` still judges it. |
+| `imageEnv?` | The server's environment variable that, when set, names the image every computer of the provider starts from in place of `defaultImage` (Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`), or in place of the image a `prepareImage` provider's `prepareImage()` answers, which is then never called (E2B's `AGENTRUN_E2B_TEMPLATE`). A blank value is unset. The provider's `check()` still judges it. |
 | `local?` | Its computers run on this machine's container engine, so the server passes it its local host options. |
 | `defaultBox?` | `true`: its sandbox is the box a server gives a new agent that names no place and needs a shell (Docker's). One provider at most sets it; where its box is not available, a server gives such an agent no other box. |
 | `ledger?` | `{ option }`: `create()` takes a ledger the server keeps for it in that option (the phone harness's sessions). |

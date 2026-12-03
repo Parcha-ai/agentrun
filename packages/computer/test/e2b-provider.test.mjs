@@ -654,6 +654,12 @@ test("E2B's descriptor says it prepares its image and names no default image: ev
 	assert.equal(boxE2bTemplate(), BOX_TEMPLATE);
 });
 
+test("a template the operator names may carry the daemon, so create looks for it before uploading one; the box template carries none, so create never looks there", () => {
+	const { provider } = setup();
+	assert.equal(provider.bakedDaemon({ ...SPEC, image: "team/agentrun-codex-1" }), true, "an operator's template");
+	assert.equal(provider.bakedDaemon({ ...SPEC, image: BOX_TEMPLATE }), false, "the box template");
+});
+
 test("prepareImage answers the public box template with no SDK call and no wait told, the same for a desktop and a sandbox, and create starts from it", async () => {
 	for (const kind of ["desktop", "linux"]) {
 		const { provider, rec } = setup({ kind });

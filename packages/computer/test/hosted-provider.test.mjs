@@ -13,11 +13,12 @@ import test from "node:test";
 import { checkLifetime, computerNameFor as nameOf, pullTar, readFile } from "../dist/index.js";
 import { TREE_COPY_BYTES } from "../dist/hosted/download.js";
 import { HostError } from "../dist/host.js";
+import { openBridge } from "../dist/hosted/process.js";
 import { MAX_READ_BYTES } from "../dist/surface/index.js";
 import { DAEMON, DESKTOP_GROUPS, deferred, FAKE_DESCRIPTOR, fakeHost, gpuDescriptor, LINUX_GROUPS, NETWORK_DESCRIPTOR, NotFound, tarOfPath, VERSION } from "./fake-host.mjs";
 
 const { HostedProvider } = await import("../dist/hosted/provider.js");
-const { AGENTRUN_DIAL, dialLaunch, hostedCommands, initFlags, quote } = await import("../dist/hosted/scripts.js");
+const { AGENTRUN_DIAL, BAKED_DAEMON_DIR, dialLaunch, hostedCommands, initFlags, quote } = await import("../dist/hosted/scripts.js");
 const VALUES = await import("../dist/hosted/values.js");
 
 const COMPUTER = "agentrun.computer";
@@ -189,6 +190,33 @@ test("create names the computer from its request id, makes the machine with the 
 	assert.ok(runs.includes("daemon process.start"), "the X server started through the daemon");
 	assert.ok(runs.includes("daemon exec.run"), "the probe ran");
 	assert.deepEqual(fake.uploads.map(({ through }) => through), ["upload"], "the daemon went in through the host's file API");
+});
+
+test("a computer whose image carries this daemon (bakedDaemon) has that copy staged and installed, with no upload; a copy that is not this daemon's, or none, is uploaded as ever", async () => {
+	class Baking extends HostedProvider {
+		bakedDaemon() {
+			return true;
+		}
+	}
+	const sha = createHash("sha256").update(DAEMON_BYTES).digest("hex");
+	const at = `${BAKED_DAEMON_DIR}/computerd-${sha}`;
+	for (const [what, baked, through] of [
+		["this daemon", { [at]: DAEMON_BYTES }, []],
+		["another's bytes under its name", { [at]: Buffer.from("not the daemon") }, ["upload"]],
+		["none", {}, ["upload"]],
+	]) {
+		const fake = fakeHost({ baked });
+		const provider = new Baking(fake.host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+		made(await create(provider));
+		const m = only(fake);
+		assert.deepEqual(m.daemon.bytes, DAEMON_BYTES, `${what}: the daemon installed is this one`);
+		assert.deepEqual(fake.uploads.map((one) => one.through), through, `${what}: uploads`);
+		const runs = runsOf(fake, m.id);
+		assert.ok(runs.indexOf("run stage-baked") < runs.indexOf("run install"), `${what}: staged before the install`);
+	}
+	const plain = setup();
+	made(await create(plain.provider));
+	assert.ok(!runsOf(plain.fake, only(plain.fake).id).includes("run stage-baked"), "a provider that bakes nothing never looks");
 });
 
 test("every child host's session buses in /tmp (D-Bus, /tmp/dbus-*) are closed to the computer's user before init starts, with no fact naming them, and said in the notes; one that will not close refuses the computer", async () => {
@@ -469,6 +497,22 @@ test("create's listing wait backs off from 150 ms to the host's pollMs: a vendor
 	assert.ok(lists <= 14,`the wait backed off to pollMs (${lists} listings in ${waited / 1000} s)`);
 });
 
+test("create's listing wait runs beside its steps inside the machine: a listing that shows the machine at once adds no stability window after them, only a listing that still shows it", async () => {
+	const fake = fakeHost();
+	// The daemon's install takes 1.5 s, as an upload, an Archil mount and the checks inside a real machine do.
+	const exec = fake.host.exec.bind(fake.host);
+	let slow = true;
+	const host = { ...fake.host, exec: async (...args) => { if (slow) { slow = false; await new Promise((done) => setTimeout(done, 1_500)); } return exec(...args); } };
+	let lists = 0;
+	const listed = { ...host, list: async (labels, ctx) => (++lists, fake.host.list(labels, ctx)) };
+	const provider = new HostedProvider(listed, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, pollMs: 200, listedMs: 15_000, listedStableMs: 1_000 } });
+	const began = Date.now();
+	made(await create(provider));
+	const took = Date.now() - began;
+	assert.ok(took < 2_200, `create took ${took} ms: the 1 s window passed during the 1.5 s inside the machine, not after it`);
+	assert.ok(lists >= 4, `the listing was polled during the steps and once after them (${lists})`);
+});
+
 // A vendor's listing may trail its create past listedMs: Daytona's GET /sandbox is eventually consistent (an index the
 // API never writes itself), and on a hosted deployment it left new sandboxes unlisted for 15 s, each started,
 // dialed and checked from inside, and each deleted for it ("the computer was not listed within 15 s of its creation").
@@ -522,8 +566,9 @@ test("a retry whose read of the computer create kept unlisted fails answers that
 test("a computer the listing never shows within listedMs, which a read by its id finds not running, fails create as a timeout naming the labels, the machine, the polls and the wait, and is deleted", async () => {
 	const fake = fakeHost();
 	let lists = 0;
-	// The name's listing and the convergence read come first; from the wait's own polls on, the vendor reads it stopped.
-	const host = { ...fake.host, list: async () => (++lists, []), get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return lists > 2 && got ? { ...got, state: "stopped" } : got; } };
+	// Once its daemon has answered create's checks from inside (the steps done), the vendor reads it stopped.
+	const checked = (id) => fake.events.some((event) => event.machine === id && event.what.startsWith("daemon "));
+	const host = { ...fake.host, list: async () => (++lists, []), get: async (id, ctx) => { const got = await fake.host.get(id, ctx); return checked(id) && got ? { ...got, state: "stopped" } : got; } };
 	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: { ...TIMEOUTS, listedMs: 200 } });
 	const failed = await create(provider);
 	assert.equal(failed.ok, false);
@@ -941,6 +986,22 @@ test("a janitor host's extend moves its deadline label, and init takes the deadl
 		"the end is read back by get after the host's extend",
 	);
 	assert.equal(made(await provider.list({}))[0].deadline.toISOString(), moved.deadline.toISOString(), "list reads the label");
+});
+
+test("a create whose listing names its own machine alone reads that machine once (its start), beside the listing: a second holder is what the reads are for", async () => {
+	const order = [];
+	const { provider, fake } = setup({}, {
+		onStep: async (step) => {
+			if (step === "create" || step === "get") order.push(step);
+			if (step !== "list") return;
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			order.push("listed");
+		},
+	});
+	const ref = made(await create(provider, SPEC, { requestId: "one-read" }));
+	assert.equal(fake.calls.filter(([name, id]) => name === "get" && id === ref.id).length, 1, `one read of the machine: ${fake.calls.map(([name]) => name).join(", ")}`);
+	const after = order.slice(order.indexOf("create"));
+	assert.ok(after.indexOf("get") < after.indexOf("listed"), `its read began before the listing after the vendor's answer was back: ${after.join(", ")}`);
 });
 
 test("the listing finds and get answers: a listing that keeps a deleted machine and shows create's end after an extend changes nothing list, release or a create answers", async () => {
@@ -1911,14 +1972,14 @@ const MOUNT = { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-ea
 const ARCHIL_SPEC = { image: "agentrun-archil", lifetimeMs: 600_000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "3" }, mount: MOUNT };
 const noToken = (value, what) => assert.ok(!JSON.stringify(value ?? null).includes(TOKEN), `${what} holds the token`);
 
-test("Archil: install, then preflight, mount with the token on stdin alone, and serve, as root, before init starts; the mount read back; list reports it", async () => {
+test("Archil: preflight and mount (the token on stdin alone) beside the install, then serve, as root, before init starts; the mount read back; list reports it", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	const m = only(fake);
 	assert.equal(m.request.egress, true, "egress: the vendor's network is root's, to reach Archil");
 	const runs = runsOf(fake, m.id);
 	const at = (what) => runs.indexOf(what);
-	assert.ok(at("run install") < at("run preflight") && at("run preflight") < at("run mount") && at("run mount") < at("run serve") && at("run serve") < at("run start"), runs.join(", "));
+	assert.ok(at("run install") < at("run serve") && at("run preflight") < at("run mount") && at("run mount") < at("run serve") && at("run serve") < at("run start"), runs.join(", "));
 	const mount = fake.rootRuns.find(({ verb }) => verb === "mount");
 	assert.equal(mount.stdin.trim(), TOKEN, "the token on stdin");
 	noToken(mount.argv, "the mount's argv");
@@ -1940,6 +2001,15 @@ test("Archil: the mount's label records the folder's agent alone, since agentrun
 	const attached = made(await provider.attach({ id: ref.id }));
 	assert.equal(attached.spec.mount.folder, MOUNT.folder);
 	noToken(attached.spec.mount, "the attached spec's mount");
+});
+
+test("Archil: create answers the mount it read back from inside, the one attach reads back, so its caller need not attach again", async () => {
+	const { provider } = setup({}, { box: { reached: [] } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	assert.ok(ref.mount, "create says what it read back of the mount");
+	noToken(ref.mount, "the create's mount");
+	const attached = made(await provider.attach({ id: ref.id }));
+	assert.deepEqual(ref.mount, attached.spec.mount);
 });
 
 /** The adapter's own labels at their longest: a name of its making, and a deadline and its cap as ISO times. */
@@ -2121,6 +2191,28 @@ test("Archil: a higher epoch fences the create: nothing mounted, init never star
 	const newest = [...fake.machines.values()].at(-1);
 	assert.equal(newest.init, undefined, "init never started");
 	assert.equal(newest.deleted, true);
+});
+
+test("Archil: the mount does not wait for the daemon's install; serve, which runs computerd, does, and an install that never ends fails the create, the folder let go, init never started", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] }, hang: "install", killHangs: true });
+	const failed = await create(provider, ARCHIL_SPEC);
+	assert.equal(failed.ok, false);
+	const verbs = fake.rootRuns.map(({ verb }) => verb);
+	assert.ok(verbs.includes("preflight") && verbs.includes("mount"), `the mount went on beside the install: ${verbs.join(", ")}`);
+	assert.ok(!verbs.includes("serve"), "serve waited for computerd, which never came");
+	assert.ok(verbs.indexOf("checkin") > verbs.indexOf("mount"), "the folder mounted for the create given up on is let go");
+	await nothingLeft(fake, "an install that never ended");
+	assert.equal([...fake.machines.values()][0].init, undefined);
+});
+
+test("Archil: through an egress gateway the mount waits for the daemon's install too, since the helper's relay is computerd", async () => {
+	const { provider, fake } = setup({ archilEgress: "192.0.2.40:18100:42050" }, { box: { reached: [] }, hang: "install", killHangs: true });
+	const failed = await create(provider, ARCHIL_SPEC);
+	assert.equal(failed.ok, false);
+	const verbs = fake.rootRuns.map(({ verb }) => verb);
+	assert.ok(verbs.includes("preflight"), `the preflight went on beside the install: ${verbs.join(", ")}`);
+	assert.ok(!verbs.includes("mount") && !verbs.includes("revoke"), `no mount before computerd is in place: ${verbs.join(", ")}`);
+	await nothingLeft(fake, "an egress mount whose install never ended");
 });
 
 test("Archil: a failed root step refuses in words that never hold the token, init never starts, and the machine is deleted", async () => {
@@ -2702,4 +2794,71 @@ test("facts.labels.packed.unpacked: a listing by name asked both ways keeps to o
 	assert.ok(took < ms + 150, `the listing took ${took} ms, past its bound of ${ms}`);
 	assert.equal(host.budgets[0], ms);
 	assert.ok(host.budgets[1] <= ms * 0.25 + 20, `the second ask was given ${host.budgets[1]} ms, more than what the first left of ${ms}`);
+});
+
+test("the stdio bridge sends the daemon the requests that came while a write was on its way in one write, in their order", async () => {
+  // A write is a vendor round trip (E2B: an HTTP request to envd per sendStdin): requests made at once must not wait out
+  // one each. A stand-in process that answers each JSON-RPC request and takes 100 ms per write.
+  const { PassThrough } = await import("node:stream");
+  const stdout = new PassThrough();
+  const writes = [];
+  const proc = {
+    stdout,
+    stderr: new PassThrough(),
+    async write(bytes) {
+      const text = Buffer.from(bytes).toString("utf8");
+      writes.push(text);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      for (const line of text.split("\n").filter(Boolean)) {
+        const { id, method } = JSON.parse(line);
+        if (id !== undefined) stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: method === "hello" ? { daemon: "computerd", version: "0" } : { method } })}\n`);
+      }
+    },
+    end: async () => {},
+    wait: () => new Promise(() => {}),
+    kill: async () => void stdout.end(),
+  };
+  const host = { descriptor: { id: "fake", label: "Fake" }, errorCode: () => "vendor", exec: async () => proc };
+  const opened = await openBridge(host, "m1", { argv: ["computerd", "stdio"], name: "m1", version: "0", requestMs: 5_000, helloMs: 5_000 });
+  assert.ok(opened.ok, JSON.stringify(opened.error));
+  const before = writes.length;
+  const answers = await Promise.all(["one", "two", "three", "four"].map((method) => opened.value.client.call(method, {})));
+  assert.deepEqual(answers.map((a) => a.ok && a.value.method), ["one", "two", "three", "four"]);
+  const sent = writes.slice(before);
+  assert.deepEqual(sent.join("").split("\n").filter(Boolean).map((line) => JSON.parse(line).method), ["one", "two", "three", "four"], "each request once, in order");
+  assert.ok(sent.length <= 2, `${sent.length} writes for 4 requests made at once`);
+  await opened.value.close();
+});
+
+test("Archil: create's release of the run's lower epochs, a vendor listing, runs beside its steps inside the machine, and the mount still waits for it", async () => {
+	// The listing by the run takes 1 s (a vendor's API, as E2B's) and the first step inside the machine 1 s: one after
+	// the other they take 2 s, side by side 1 s.
+	const fake = fakeHost({ box: { reached: [] } });
+	const exec = fake.host.exec.bind(fake.host);
+	let slow = true;
+	const order = [];
+	const host = {
+		...fake.host,
+		exec: async (...args) => {
+			if (slow) {
+				slow = false;
+				await new Promise((done) => setTimeout(done, 1_000));
+			}
+			return exec(...args);
+		},
+		list: async (labels, ctx) => {
+			if (!("agentrun.run" in labels)) return fake.host.list(labels, ctx);
+			await new Promise((done) => setTimeout(done, 1_000));
+			order.push("released older");
+			return fake.host.list(labels, ctx);
+		},
+	};
+	const provider = new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const began = Date.now();
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	const took = Date.now() - began;
+	const runs = runsOf(fake, ref.id);
+	assert.ok(runs.includes("run mount"), runs.join(", "));
+	assert.ok(order.length >= 1, "the run's lower epochs were listed");
+	assert.ok(took < 1_800, `create took ${took} ms: the 1 s listing ran beside the 1 s step, not after it`);
 });
