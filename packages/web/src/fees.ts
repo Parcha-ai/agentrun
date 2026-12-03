@@ -217,6 +217,27 @@ export function firecrawlChargeOf(fee: Fee, path: string, json: unknown, status 
   return { usd: charged, basis: `Firecrawl reported ${plural(reported)} (hold ${plural(hold)}), at the key's plan price` };
 }
 
+/** Where a Firecrawl request on the run owner's own key is paid: Firecrawl bills that account, never the workspace. */
+export const OWNER_PAID = "paid on the run owner's Firecrawl account";
+
+/** The fee of a request to Firecrawl's `path` with `body` on the run owner's own key (WebConfig.ownerPaid): $0, booked
+ *  `by` firecrawl, its basis naming what Firecrawl's most for it would be in credits; no `least`, so no cap fits it
+ *  smaller. Undefined where firecrawlFeeOf is: an endpoint or proxy priced nowhere here is still never sent. */
+export function firecrawlOwnerFeeOf(path: string, body: unknown): Fee | undefined {
+  const fee = firecrawlFeeOf(path, body);
+  if (!fee) return undefined;
+  const credits = Math.round(fee.usd / FIRECRAWL_CREDIT_USD);
+  return { name: fee.name, by: "firecrawl", usd: 0, basis: `${OWNER_PAID}: up to ${credits} credit${credits === 1 ? "" : "s"}` };
+}
+
+/** What an answer to `path` on the run owner's own key is charged: $0, saying the credits Firecrawl reported (none
+ *  where it reported no count) and that they are paid on the run owner's Firecrawl account. */
+export function firecrawlOwnerChargeOf(_fee: Fee, path: string, json: unknown, status = 200): { usd: number; basis: string } {
+  const reported = firecrawlCreditsOf(path, json);
+  const said = reported === undefined ? `Firecrawl answered ${status} and reported no credit count` : `Firecrawl reported ${reported} credit${reported === 1 ? "" : "s"}`;
+  return { usd: 0, basis: `${said}, ${OWNER_PAID}` };
+}
+
 /** The words a Pay's `charged` carries for the receipt's line (chargedSaying): what a request was charged, and why. */
 const chargedWords = new WeakMap<() => number, () => string | undefined>();
 /** `charged`, carrying `said`, the receipt's words for its charge (undefined until there is one). */
