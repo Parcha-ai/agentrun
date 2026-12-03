@@ -50,7 +50,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `react`, `
 | @anthropic-ai/claude-agent-sdk-win32-x64 | 0.3.286 | SEE LICENSE IN LICENSE.md | agentrun, run-adapters-claude-agent, serve | yes | 1 |
 | @anthropic-ai/claude-agent-sdk | 0.3.286 | SEE LICENSE IN README.md | agentrun, run-adapters-claude-agent, serve | no | 1 |
 | @anthropic-ai/sdk | 0.129.0 | MIT | agentrun, import, pi-browser, run-adapters-claude-agent, serve | no | 1 |
-| @archildata/api-types | 0.0.81 | MIT | agentrun, computer, serve | no | 1 |
+| @archildata/api-types | 0.0.111 | MIT | agentrun, computer, serve | no | 1 |
 | @aws-sdk/client-bedrock-runtime | 3.1127.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
 | @aws-sdk/core | 3.978.0 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
 | @aws-sdk/credential-provider-env | 3.972.71 | Apache-2.0 | agentrun, import, pi-browser, serve | no | 1 |
@@ -247,7 +247,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `react`, `
 | depd | 2.0.0 | MIT | agentrun, client, eve, run-adapters-claude-agent, serve | no | 1 |
 | detect-libc | 2.1.2 | Apache-2.0 | agentrun, computer, serve | yes | 1 |
 | diff | 8.0.4 | BSD-3-Clause | agentrun, pi-browser, serve | no | 1 |
-| disk | 1.12.0 | MIT | agentrun, computer, serve | no | 1 |
+| disk | 1.17.0 | MIT | agentrun, computer, serve | no | 1 |
 | dom-serializer | 2.0.0 | MIT | agentrun, pi-browser, serve | no | 1 |
 | domelementtype | 2.3.0 | BSD-2-Clause | agentrun, pi-browser, serve | no | 1 |
 | domhandler | 5.0.3 | BSD-2-Clause | agentrun, pi-browser, serve | no | 1 |
