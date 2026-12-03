@@ -1763,6 +1763,11 @@ export class HostedProvider implements ComputerProvider {
 				await opened.value.close();
 			}
 			kind = opened.value.hello.kind;
+		} else if (folder !== undefined && machine.state === "stopped" && found.length === 0) {
+			// Stopped otherwise than by a run's park (its vendor's stop, or a park this provider cannot resume): the run's
+			// processes and its folder's mount ended with it, and attach never starts it again. Gone, so a run's claim
+			// takes it as lost and starts a new one, the folder kept on its disk.
+			return this.#fail("gone", `the computer ${name} is stopped: its processes and its folder's mount ended with it, and attach does not start it again`);
 		} else if (folder !== undefined) found.push(`mount: ${name} is ${machine.state}, so its mount cannot be read back from inside`);
 		if (found.length > 0) return this.#fail("refused", `the computer ${name} does not match this provider, so attach refuses it and it is left as it is: ${found.join("; ")}`);
 		return ok({

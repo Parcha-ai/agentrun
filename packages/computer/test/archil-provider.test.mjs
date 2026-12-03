@@ -532,15 +532,30 @@ test("a paused Archil sandbox past its deadline is not resumed by attach: refuse
 	made(await provider.release(computer, "delete"));
 });
 
-test("a stopped Archil sandbox (stopped, not paused: its processes and mount are gone) is still refused by attach, and left as it is", async () => {
+test("a stopped Archil sandbox (stopped, not paused: its processes and mount are gone) is gone to attach, so a run's claim takes it as lost; nothing starts, resumes or deletes it", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const computer = made(await create(provider, archilSpec()));
 	await provider.host.stop(computer.id, CTX);
-	const refused = await provider.attach({ id: computer.id });
-	assert.equal(refused.ok, false);
-	assert.equal(refused.error.code, "refused");
-	assert.match(refused.error.message, /is stopped/);
+	const gone = await provider.attach({ id: computer.id });
+	assert.equal(gone.ok, false);
+	assert.equal(gone.error.code, "gone", "gone, as serve's lost-sandbox rule reads it, never refused");
+	assert.match(gone.error.message, /is stopped/);
 	assert.deepEqual(vendor.calls.filter(([name, id]) => ["resume", "start", "delete"].includes(name) && id === computer.id), [], "nothing resumed, started or deleted it");
+	made(await provider.release(computer, "delete"));
+});
+
+test("a live connection to an Archil sandbox its vendor stops mid-run: the next call answers gone, and attach of it answers gone, so the run's claim starts a new one", async () => {
+	const { provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	const live = made(await provider.connect(computer));
+	await provider.host.stop(computer.id, CTX);
+	const call = await live.client.call("exec.run", { argv: ["true"] });
+	assert.equal(call.ok, false, "the call fails");
+	assert.equal(call.error.code, "gone");
+	const read = await provider.attach({ id: computer.id });
+	assert.equal(read.ok, false);
+	assert.equal(read.error.code, "gone");
+	await live.close();
 	made(await provider.release(computer, "delete"));
 });
 
