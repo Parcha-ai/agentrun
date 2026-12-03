@@ -123,7 +123,7 @@ test("agentrun codex attaches within a moment of the session coming up, and read
   assert.ok(seen.reads <= 3, `the run read ${seen.reads} times in 2.3 s`);
 });
 
-test("agentrun codex --run attaches again at the session's latest conversation; flags are checked before any request", { timeout: 60_000 }, async (t) => {
+test("agentrun codex --run attaches again, in a new conversation as codex opens one; flags are checked before any request", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-run");
   const { seen, base } = await standIn(t, { readyAfter: 0 });
   const codex = join(dir, "codex");
@@ -133,7 +133,7 @@ test("agentrun codex --run attaches again at the session's latest conversation; 
   const kept = await run(["--run", "run-7"]);
   assert.equal(kept.code, 0, kept.err);
   assert.deepEqual([seen.creates.length, seen.other.length], [0, 0]);
-  assert.deepEqual(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).args.slice(2), ["-C", "/workspace", "resume", "--last"], "an attach again opens the session's latest conversation");
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")).args.slice(2), ["-C", "/workspace"], "an attach again opens a new conversation, as codex does");
 
   for (const args of [["--agent", "a", "--run", "b"], ["--run", "run-7", "--keep"], ["--agent", "coder", "--hold-minutes", "5"], ["--run", "bad id"], ["--agent", "coder", "--effort", "xhigh"]]) {
     const refused = await run(args);
@@ -146,8 +146,7 @@ test("the TUI starts in the box's folder unless told another, and gets no sandbo
   const { tuiArgs } = await import("../lib/codex.mjs");
   assert.deepEqual(tuiArgs([]), ["-C", "/workspace"]);
   assert.deepEqual(tuiArgs(["--cd=/workspace/x", "fix it"]), ["--cd=/workspace/x", "fix it"]);
-  assert.deepEqual(tuiArgs([], true), ["-C", "/workspace", "resume", "--last"], "an attach again resumes the latest conversation");
-  assert.deepEqual(tuiArgs(["resume", "abc"], true), ["-C", "/workspace", "resume", "abc"], "unless told what to open");
+  assert.deepEqual(tuiArgs(["resume", "abc"]), ["-C", "/workspace", "resume", "abc"], "resume opens an earlier conversation");
 });
 
 test("with no --agent the CLI runs the agent named codex (AGENTRUN_CODEX_AGENT names another), at the effort of the person's own Codex config", { timeout: 60_000 }, async (t) => {
@@ -335,7 +334,7 @@ test("in a GitHub checkout with no agent bound to its repo, agentrun codex makes
   assert.deepEqual(bare.seen.agents, [{ definition: { id: "gadget", name: "acme/gadget", instructions: "You work on the GitHub repository acme/gadget, checked out in /workspace.", harness: "codex", computer: { kind: "sandbox", provider: "e2b" }, repo: "acme/gadget" } }]);
 });
 
-test("a pane start the server answers with the agent's live pane (existing: true) attaches to it again, at its latest conversation", { timeout: 60_000 }, async (t) => {
+test("a pane start the server answers with the agent's live pane (existing: true) joins its session in a new conversation, beside any other open", { timeout: 60_000 }, async (t) => {
   const { dir, env: base0 } = scratch("codex-again");
   const cwd = checkout(dir, "https://github.com/acme/widget", base0);
   const { seen, base } = await projectServer(t, { agents: [{ agent_id: "widget", definition: { id: "widget", repo: "acme/widget" } }], existing: true });
@@ -343,9 +342,9 @@ test("a pane start the server answers with the agent's live pane (existing: true
   const out = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.requests, ["GET /v2/agents?limit=100", "POST /v2/agents/widget/runs"]);
-  assert.match(out.err, /agentrun codex: reattaching to run run-7, the agent's live pane\n/);
+  assert.match(out.err, /agentrun codex: joining run run-7, the agent's live session \(`agentrun codex resume` opens an earlier conversation\)\n/);
   assert.doesNotMatch(out.err, /agentrun codex: run run-7\n/);
-  assert.deepEqual(saw().args.slice(2), ["-C", "/workspace", "resume", "--last"], "the session's latest conversation, as --run opens it");
+  assert.deepEqual(saw().args.slice(2), ["-C", "/workspace"], "a new conversation, as codex opens one");
   assert.match(saw().got, /^HTTP\/1\.1 101 /);
 });
 
