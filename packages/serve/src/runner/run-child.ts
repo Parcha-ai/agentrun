@@ -7,6 +7,8 @@
 // claim (bound to it by the runner), and what the seal key opens for the claim (held.ts). It holds no seal key, no store
 // connection and no other run's anything. It ends when its loop ended and the runner closed the channel, or at once when
 // the channel closes under it (its runner gone).
+// First, undici 8 under fetch and WebSocket: the run's model proxy and its web tools call out from here (undici-dispatcher.ts).
+import "../undici-dispatcher.js";
 import { Socket } from "node:net";
 import { setHeld, type Held } from "./held.js";
 import { createDispatchLoop } from "./dispatch.js";

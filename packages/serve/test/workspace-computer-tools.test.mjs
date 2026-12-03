@@ -7,7 +7,7 @@
 // the computer's shell, files, apps and raw input through it); the hand-over. A browser brings none (the run's browser
 // tool drives it). Every computer here is a loopback fake: nothing leaves this process.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -142,6 +142,25 @@ test("a sandbox: today's computer list, attached; no computer tools", async () =
   assert.equal(run.hands.computer, undefined);
 });
 
+test("in a computer that mounts the folder, the file tools reach the computer's own files, unless a folder is filed: then they stay in the run's folder", async () => {
+  const root = scratch();
+  const box = join(root, "..", "box");
+  mkdirSync(join(box, "app"), { recursive: true });
+  writeFileSync(join(box, "app", "main.py"), "print(1)\n");
+  writeFileSync(join(root, "notes.md"), "kept\n");
+  const filed = { "mcp:links": { file: { folder: "LINKS" } } };
+  for (const [settings, reaches] of [[undefined, true], [{}, true], [filed, false]]) {
+    const run = await runTools(localWorkspace(root), { kind: "sandbox", computer: fakeComputer(root, { box }), check: { readBackOf } }, { mode: 1, context: ctx, ...(settings ? { toolSettings: settings } : {}) });
+    const tools = run.hostTools(["read"]);
+    const outside = await call(tools, "read", { path: "/app/main.py" });
+    assert.equal(outside.isError === true, !reaches, `${JSON.stringify(settings)}: ${outside.text}`);
+    if (reaches) assert.match(outside.text, /print\(1\)/);
+    else assert.match(outside.text, /outside the workspace/);
+    const inside = await call(tools, "read", { path: "/workspace/notes.md" });
+    assert.match(inside.text, /kept/, JSON.stringify(settings));
+  }
+});
+
 test("a phone with the ui group: observe is the outline of its window, act its steps by ref, each with its route; the state goes with a step at a point", async () => {
   const root = scratch();
   const phone = fakeScreen(root, { ui: true });
@@ -267,7 +286,7 @@ test("a script's processes.start runs through computer_op, held as bash_backgrou
 test("under a bash policy a script's shell carries the policy's git lock-down as the bash tool's does, and no option of the script overrides it", async () => {
   const root = scratch();
   const computer = fakeScreen(root);
-  const run = await runTools(localWorkspace(root), { kind: "desktop", computer, hello: helloOf("desktop", DESKTOP_GROUPS), check: { readBackOf } }, { mode: 1, context: ctx, bashPolicy: "read-only" });
+  const run = await runTools(localWorkspace(root), { kind: "desktop", computer, hello: helloOf("desktop", DESKTOP_GROUPS), check: { readBackOf } }, { mode: 1, context: ctx, toolSettings: { bash: { policy: "read-only" } } });
   const tools = run.hostTools(run.kindTools);
   await op(tools, "shell.run", { command: "git status", env: { GIT_CONFIG_COUNT: "0", MINE: "1" } });
   const [, sent] = computer.calls.filter(([method]) => method === "exec.run").at(-1);

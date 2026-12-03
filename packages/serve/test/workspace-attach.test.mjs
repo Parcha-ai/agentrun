@@ -7,7 +7,7 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { readBackOf } from "@parcha/agentrun-computer";
+import { readBackOf, syncingClient } from "@parcha/agentrun-computer";
 import { attachedWorkspace, checkReadBack, COMPUTER_CHUNK, localWorkspace, NO_COMPUTER } from "../dist/workspace/index.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
@@ -190,6 +190,111 @@ test("attached: exec is the computer's process.start in /workspace/<cwd>, read a
   const unread = await workspace.exec(["sh", "-c", "exit 4"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000, stdin: Buffer.from("never read\n") });
   assert.equal(unread.code, 4);
   await refused(workspace.exec(["no-such-program-here"], { env: {}, timeoutMs: 1000 }), "NOT_FOUND");
+});
+
+test("attached to a computer whose start waits (process.startWait): a short program is its start alone; a longer one is read on after the start's answer; with stdin the start never waits", async () => {
+  const { root, computer, workspace } = await attached();
+  realProcesses(computer, root);
+  computer.hello = { features: { "process.startWait": true } };
+  const chunks = [];
+  const short = await workspace.exec(["sh", "-c", "echo out; echo err >&2; exit 3"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000, onOutput: (chunk) => chunks.push([chunk.stream, Buffer.from(chunk.data).toString()]) });
+  assert.deepEqual(computer.methods(), ["process.start"], "one round trip: no read and no wait after the start");
+  assert.equal(computer.calls[0][1].waitMs, 500);
+  assert.deepEqual([Buffer.from(short.stdout).toString(), short.stderr, short.code, short.signal, short.timedOut], ["out\n", "err\n", 3, null, false]);
+  assert.deepEqual(chunks.sort(), [["stderr", "err\n"], ["stdout", "out\n"]]);
+  computer.clear();
+  const long = await workspace.exec(["sh", "-c", "echo a; sleep 0.8; echo b"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000 });
+  assert.equal(Buffer.from(long.stdout).toString(), "a\nb\n");
+  assert.ok(computer.methods().includes("process.read") && computer.methods().includes("process.wait"), String(computer.methods()));
+  computer.clear();
+  await workspace.exec(["true"], { env: {}, timeoutMs: 120 });
+  assert.equal(computer.calls[0][1].waitMs, 120, "never past the call's own deadline");
+  computer.clear();
+  // The deadline counts from the call, the start's wait in it: a program that outlives it is killed at it, not a wait later.
+  const begun = Date.now();
+  const late = await workspace.exec(["sh", "-c", "sleep 5"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 600 });
+  assert.equal(late.timedOut, true);
+  assert.ok(Date.now() - begun < 1000, `killed ${Date.now() - begun} ms after the call, its deadline 600 ms and the start's wait 500 ms`);
+  computer.clear();
+  const fed = await workspace.exec(["sh", "-c", "cat"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000, stdin: Buffer.from("in") });
+  assert.equal(Buffer.from(fed.stdout).toString(), "in");
+  assert.equal(computer.calls[0][1].waitMs, undefined);
+});
+
+test("attached: a read of a file one computerd read holds is one round trip, its stat and its read asked together; a bigger one still checks its version around its pieces; a link still refuses", async () => {
+  const { root, computer, workspace } = await attached();
+  writeFileSync(join(root, "small.txt"), "hello");
+  writeFileSync(join(root, "big.bin"), Buffer.alloc(COMPUTER_CHUNK + 10, 7));
+  const inner = computer.client;
+  let open = 0;
+  let most = 0;
+  // Each call answers a little later, so calls asked one after another are never open together.
+  computer.client = { ...inner, async call(method, params, options) {
+    most = Math.max(most, ++open);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    try { return await inner.call(method, params, options); } finally { open--; }
+  } };
+  assert.equal(Buffer.from(await workspace.read("small.txt")).toString(), "hello");
+  assert.deepEqual([computer.methods(), most], [["files.stat", "files.read"], 2]);
+  computer.clear();
+  most = 0;
+  assert.equal((await workspace.read("big.bin")).length, COMPUTER_CHUNK + 10);
+  assert.deepEqual(computer.methods(), ["files.stat", "files.read", "files.stat", "files.read", "files.read", "files.stat"], "a piece read with the stat is never joined to pieces read after it");
+  computer.clear();
+  symlinkSync("small.txt", join(root, "link.txt"));
+  await refused(workspace.read("link.txt"), "ESCAPE");
+  await refused(workspace.read("none.txt"), "NOT_FOUND");
+  mkdirSync(join(root, "dir"));
+  await refused(workspace.read("dir"), "REFUSED");
+  assert.equal((await workspace.read("small.txt", { offset: 1, length: 0 })).length, 0);
+  assert.equal(Buffer.from(await workspace.read("small.txt", { offset: 1, length: 3 })).toString(), "ell");
+});
+
+test("attached: a write asks what is at every folder on its way and at its path at once, one round trip to the computer and not one a folder; each answer is still read in order", async () => {
+  const { root, computer, workspace } = await attached();
+  mkdirSync(join(root, "a", "b", "c"), { recursive: true });
+  const inner = computer.client;
+  let open = 0;
+  let most = 0;
+  // Each stat answers a little later, so stats asked one after another are never open together.
+  computer.client = { ...inner, async call(method, params, options) {
+    if (method !== "files.stat") return inner.call(method, params, options);
+    most = Math.max(most, ++open);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    try { return await inner.call(method, params, options); } finally { open--; }
+  } };
+  await workspace.write("a/b/c/d.txt", "x");
+  assert.equal(readFileSync(join(root, "a", "b", "c", "d.txt"), "utf8"), "x");
+  assert.equal(most, 4, "a, a/b and a/b/c, and the path itself, asked together");
+  // A link on the way still refuses before anything changes, whatever comes back past it.
+  computer.plant.link("/workspace/a/l");
+  await refused(workspace.write("a/l/c/e.txt", "x"), "ESCAPE", /"a\/l" is a symbolic link/);
+});
+
+test("attached, on a client that syncs the folder after each call that may change it (Archil): exec and a write answer with their syncs still in flight; grep, which reads the folder where it is kept, waits for one", async () => {
+  const root = scratch();
+  const local = localWorkspace(root);
+  // The Archil Workspace's own shape: its folder kept elsewhere (an Archil mount), its grep that folder's.
+  const base = { ...local, mountSpec: async () => ({ kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: "f", token: "" }), grep: (pattern, options) => local.grep(pattern, options) };
+  const computer = fakeComputer(root);
+  // Every sync is held until the test lets it go: a call that waits on one stops there.
+  const held = [];
+  computer.client = syncingClient(computer.client, () => new Promise((resolve) => held.push(() => resolve({ ok: true, value: undefined }))));
+  const workspace = attachedWorkspace(base, computer);
+  const exec = await workspace.exec(["true"], { env: {}, timeoutMs: 5000 });
+  assert.equal(exec.code, 0);
+  await workspace.write("a.txt", "needle\n");
+  assert.ok(held.length > 0, "the changes' syncs were started");
+  let found;
+  const grep = workspace.grep("needle").then((result) => { found = result; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(found, undefined, "grep answered before the folder's sync landed");
+  for (let i = 0; i < 100 && found === undefined; i++) {
+    for (const release of held.splice(0)) release();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await grep;
+  assert.match(JSON.stringify(found), /a\.txt/);
 });
 
 test("attached: exec's stdin, a write computerd refuses: a program that closed its input (invalid) answers as it ended; any other failure (a write it did not read in time) fails the call at once, naming the cause, and kills the process", async () => {

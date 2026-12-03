@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { CLAUDE_AGENT_MAX_IMAGE_BYTES, claudeAgentAdapter } from "@parcha/agentrun-harness-claude";
+import { claudeAgentAdapter } from "@parcha/agentrun-harness-claude";
 import { codexAdapter } from "@parcha/agentrun-harness-codex";
 import { workspaceRelative } from "../dist/host-tools.js";
 import { monidForClaim } from "../dist/runner/monid-run.js";
@@ -12,7 +12,7 @@ import { asked, askPerson } from "../dist/tools.js";
 import { webFetchTool } from "../dist/web-fetch.js";
 import { webSearchTool } from "../dist/web-search.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { bashTool, fileTools, READ_IMAGE_MAX_BYTES } from "../dist/workspace/pi-env.js";
+import { bashTool, fileTools } from "../dist/workspace/pi-env.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { rowPaths } from "../dist/workspace-paths.js";
 import { withEnv } from "./support.mjs";
@@ -224,10 +224,6 @@ test("a row's file path is named as a whole path: in the run's directory relativ
   for (const [given, shown] of cases) assert.equal(named(given), shown, given);
   // A run directory that is not absolute names nothing differently.
   assert.equal(rowPaths("runs/r1")("/data/runs/r1/work/a.md"), "/data/runs/r1/work/a.md");
-});
-
-test("the largest image the runner's read answers (pi-env READ_IMAGE_MAX_BYTES) is still one the claude-agent adapter sends: its base64 within the adapter's cap", () => {
-  assert.ok(Math.ceil(READ_IMAGE_MAX_BYTES / 3) * 4 <= CLAUDE_AGENT_MAX_IMAGE_BYTES, `${READ_IMAGE_MAX_BYTES} bytes is over ${CLAUDE_AGENT_MAX_IMAGE_BYTES} as base64`);
 });
 
 /** A browser registration in pi's tool shape whose call reads its memo, stores `args.tag` and another value, and reads

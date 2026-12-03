@@ -109,6 +109,9 @@ export interface ClaimLaunch {
    *  keeps a computer only this runner can reach again (computer-kept.ts pinnedOf) names both on its row, so the claim
    *  rule gives the run back to this runner while it is there. Absent: nothing kept is pinned. */
   readonly holder?: KeptHolder;
+  /** Which of the claim's computers this is, past its first: a pane makes one each time its session needs one and lets it
+   *  go when idle (runner/pane-loop.ts), each its own create request. Absent: the claim's one. */
+  readonly again?: number;
 }
 
 /** What of the run a computer's spec is made from, besides its kind and provider: what it may reach, and whether the
@@ -368,8 +371,9 @@ const noop = async (): Promise<void> => {};
 
 /** A claim's create request: the run and its claim epoch, so a retry of the claim's create finds the computer it made.
  *  Each claim takes the run's next epoch, so two claims of one run never share a request, and so never a computer's
- *  name: a dial machine's token and hub socket go by that name (the computer package's hosted/provider.ts). */
-export const claimRequestId = (claim: { readonly runId: string; readonly epoch: number }) => `${claim.runId}#${claim.epoch}`;
+ *  name: a dial machine's token and hub socket go by that name (the computer package's hosted/provider.ts). A pane's
+ *  later sandboxes of one claim (ClaimLaunch.again) each take a request of their own after it. */
+export const claimRequestId = (claim: { readonly runId: string; readonly epoch: number; readonly again?: number }) => `${claim.runId}#${claim.epoch}${claim.again ? `#again-${claim.again}` : ""}`;
 
 /** The create request of the claim's `times`th sandbox made after a loss: the claim's own, then the count. */
 export const lostRequestId = (claim: { readonly runId: string; readonly epoch: number }, times: number) => `${claimRequestId(claim)}#lost-${times}`;
@@ -651,7 +655,7 @@ type ProviderComputer = LaunchedComputer & { readonly client: ComputerClient; re
 
 /** The run's computer `ref` of `provider`, connected (`connection`), as the claim holds it (ProviderComputer). `ended`:
  *  told once its delete answered ok (its interval's end, computer-intervals.ts). */
-function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>): ProviderComputer {
+function providerComputer(provider: ComputerProvider, ref: { readonly id: string; readonly name: string }, connection: ComputerConnection, ended?: () => Promise<void>, made?: MountReadBack): ProviderComputer {
   const { client, hello } = connection;
   const watch = watchOf(provider, ref);
   const close = async () => {
@@ -666,6 +670,8 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
     hello,
     client,
     async readBack(options: { readonly signal?: AbortSignal } = {}): Promise<Result<MountReadBack>> {
+      // The read-back create just took from inside, for the claim that made it (CreatedComputer.mount): no second attach.
+      if (made !== undefined) return { ok: true, value: made };
       const attached = await provider.attach({ id: ref.id }, options.signal ? { signal: options.signal } : {});
       if (!attached.ok) return attached;
       return attached.value.spec.mount ? { ok: true, value: attached.value.spec.mount } : { ok: false, error: { code: "not_found", message: "nothing is mounted in this computer" } };
@@ -690,7 +696,7 @@ function providerComputer(provider: ComputerProvider, ref: { readonly id: string
  *  claim released the older ones already (a sandbox made at the run's first call of it, lazyLaunch), so none are here. */
 async function providerLaunch(
   provider: ComputerProvider,
-  claim: { readonly runId: string; readonly epoch: number },
+  claim: { readonly runId: string; readonly epoch: number; readonly again?: number },
   spec: ComputerSpec,
   signal: AbortSignal | undefined,
   interval: { readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true },
@@ -733,7 +739,7 @@ async function providerLaunch(
     if (released?.ok) await ended();
     throw failed(connected.error);
   }
-  return { ...providerComputer(provider, ref, connected.value, ended), releasedOlder };
+  return { ...providerComputer(provider, ref, connected.value, ended, created.value.mount), releasedOlder };
 }
 
 /** The words a hosted provider's connection answers every call in once its vendor deleted the machine (the computer
@@ -1374,12 +1380,12 @@ export async function computerForClaim(
         if (released?.ok) await ended();
         throw failed(connected.error);
       }
-      const again = providerComputer(provider, ref, connected.value, ended);
+      const again = providerComputer(provider, ref, connected.value, ended, created.value.mount);
       if (mount) {
         try {
           if (store && stored) folderHeld.folder = await holdSynced(store, own(again), stored, deps.signal);
           // Its read-back cut by the claim's signal, as the create and the synced folder above are.
-          await deps.workspace.attach({ id: ref.id, client: again.client, readBack: () => again.readBack(deps.signal ? { signal: deps.signal } : {}) }, { ...deps.check, epoch: deps.check.epoch ?? launch.epoch, ...(store ? { sync: true as const } : {}) });
+          await deps.workspace.attach({ id: ref.id, client: again.client, readBack: () => again.readBack(deps.signal ? { signal: deps.signal } : {}), hello: again.hello }, { ...deps.check, epoch: deps.check.epoch ?? launch.epoch, ...(store ? { sync: true as const } : {}) });
         } catch (error) {
           await again.release().catch(() => undefined);
           throw error;

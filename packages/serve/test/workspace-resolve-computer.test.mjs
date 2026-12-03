@@ -15,8 +15,9 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { mountsOf, readBackOf } from "@parcha/agentrun-computer";
 import { computerToolsFor } from "@parcha/agentrun-kernel/kernel";
 import { localWorkspace, resolveComputer, runShellOf, runTools } from "../dist/workspace/index.js";
-import { runHands } from "../dist/workspace/run-tools.js";
+import { attachedIn, runHands } from "../dist/workspace/run-tools.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { realProcesses } from "./workspace-fake-processes.mjs";
 import { GPU_ARCHIL_KINDS, KINDS, PROVIDERS } from "./workspace-kinds-fixture.mjs";
 
 /** A kind's computer tools, as the kernel registry lists them for its provider's groups (the desktop's and the phone's
@@ -207,6 +208,28 @@ test("the run's folder comes from the provider and the kind registry alone: a se
   for (const provider of ["daytona", "e2b", "modal"]) {
     assert.deepEqual(folderOf(await resolve({ kind: "desktop", provider, ...CLAIMS, exec: false }, 2)), folderOf(await resolve({ kind: "desktop", provider }, 2)), provider);
   }
+});
+
+test("start: a sandbox whose computerd's hello lists process.startWait runs the run's programs as starts that wait: a short one is its start alone", async () => {
+  const root = scratch();
+  const computer = fakeComputer(root);
+  realProcesses(computer, root);
+  const side = {
+    keysOf: async () => ({}),
+    launch: async (entry) => {
+      const groups = entry.capabilities.find((one) => one.kind === "linux").groups;
+      const hello = { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups, features: { "process.startWait": true } };
+      return { id: computer.id, client: computer.client, readBack: () => computer.readBack(), groups, hello, release: async () => {} };
+    },
+  };
+  const started = await (await resolveComputer({ kind: "sandbox", provider: "docker" }, 1, KIND_REGISTRY, side)).start({ workspace: localWorkspace(root), check: { readBackOf } });
+  const workspace = await attachedIn(localWorkspace(root), started.computer);
+  computer.calls.length = 0;
+  const ran = await workspace.exec(["sh", "-c", "echo hi"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5000 });
+  assert.equal(Buffer.from(ran.stdout).toString(), "hi\n");
+  assert.deepEqual(computer.calls.map(([method]) => method), ["process.start"]);
+  assert.equal(computer.calls[0][1].waitMs, 500);
+  await started.release();
 });
 
 test("a sandbox's GPUs: held to its provider's declared GPUs with the mode's folder as their mount, in checkGpu's words, and handed to the launch", async () => {

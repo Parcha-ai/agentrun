@@ -1,7 +1,6 @@
 // A pi run's system prompt through the dispatch: the environment line first (environment.ts environmentLine), then the revision's instructions with its skills and what the agent
-// learned folded in (skills.ts promptOf over learning.ts withLearned), then the effort guidance (effort-guidance.ts), each
-// non-empty part in that order. The runner builds it from the launch and the revision, never from this process's
-// environment: the effort is the launch's.
+// learned folded in (skills.ts promptOf over learning.ts withLearned), each non-empty part in that order. The runner builds
+// it from the launch and the revision, never from this process's environment; the launch's effort adds nothing to it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
@@ -9,11 +8,10 @@ import { specFor } from "./runner-spec-support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const { environmentLine } = await import("../dist/environment.js");
-const { effortGuidance } = await import("../dist/effort-guidance.js");
 
-test("the system prompt is the environment line, the revision's instructions, then the effort guidance (the launch's)", async (t) => {
+test("the system prompt is the environment line and the revision's instructions: the launch's effort adds nothing", async (t) => {
   const { spec } = await specFor(t, { body: { instructions: "Follow the plan.", tools: ["web_search"] }, launch: { effort: "high" } });
-  assert.deepEqual(spec.session.system, [environmentLine(), "Follow the plan.", effortGuidance("high")]);
+  assert.deepEqual(spec.session.system, [environmentLine(), "Follow the plan."]);
 });
 
 test("a run on a computer is told its folder by its absolute name, since the computer's home is not the folder; a local run is not", async (t) => {

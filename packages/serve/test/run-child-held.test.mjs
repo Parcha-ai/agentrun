@@ -1103,3 +1103,26 @@ test("a run in the runner that sends no model key (held, on a --faux runner, fau
     assert.deepEqual(reads, [], `a run ${what} never reads the login's setting`);
   }
 });
+
+test("a Mode 2 claim's computer is handed to the run's process without waiting on the runner's own read-back of its mount (the one its MCP files through), which goes on beside the process's own", async (t) => {
+  const { store } = await storeOn(t);
+  const DISK = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+  await saveArchilSettings(store, DISK);
+  await storeAgentDisk(store, "agent-own", { diskId: DISK.diskId });
+  await store.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key-api-0001"));
+  const control = archilControlFetch();
+  let answer;
+  const asked = [];
+  const readBack = () => (asked.push("readBack"), new Promise((resolve) => (answer = resolve)));
+  const sandbox = { kind: "sandbox", computer: { id: "c1", client: {}, readBack }, check: { readBackOf: async () => ({ other: "not this run's" }), epoch: 1 } };
+  const released = [];
+  const deps = { store, sealKey: KEY, env: {}, data: "/nonexistent-data", makeArchilDisk: () => new FakeArchilDisk(), mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, computerForClaim: async () => ({ computer: sandbox, release: async (why) => void released.push(why ?? "released") }) };
+  const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: {} }, claimed: {} };
+  const side = host.heldFor(deps, reads, heldRedactor((text) => text), () => {});
+  t.after(async () => { answer?.({ ok: false, error: { code: "gone", message: "test over" } }); await side.release(); });
+  const handed = side.held.computer({ hadComputer: async () => false });
+  const first = await Promise.race([handed.then(() => "handed"), new Promise((resolve) => setTimeout(() => resolve("waited"), 2_000))]);
+  assert.deepEqual(asked, ["readBack"], "the runner's own read-back was asked");
+  assert.equal(first, "handed", "the computer was handed while the runner's read-back was still unanswered");
+  assert.equal((await handed).computer, sandbox);
+});

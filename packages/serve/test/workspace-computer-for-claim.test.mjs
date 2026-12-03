@@ -63,7 +63,7 @@ function fakeProvider(root, record, groups, machine = "linux") {
     async create(spec, context) {
       record.created.push(spec);
       (record.requests ??= []).push(context?.requestId);
-      return { ok: true, value: { id: "c1", name: "c1" } };
+      return { ok: true, value: { id: "c1", name: "c1", ...(record.createMount ? { mount: record.createMount } : {}) } };
     },
     async connect() {
       // A phone says its OS and the OS's release (an Android's getprop); a Linux computer names no version.
@@ -71,6 +71,7 @@ function fakeProvider(root, record, groups, machine = "linux") {
       return { ok: true, value: { client: computer.client, hello: { version: "0", ...os, kind: machine, arch: "amd64", groups }, close: async () => {} } };
     },
     async attach() {
+      record.attached = (record.attached ?? 0) + 1;
       const read = await computer.readBack();
       return { ok: true, value: { id: "c1", name: "c1", spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
     },
@@ -110,12 +111,12 @@ function views(refusal) {
  *  lazyLaunch): `run` makes it as such a call does (its `lazy.make()` inside a tool call of the run's) before it answers,
  *  so what these tests read of a made sandbox is there, unless `lazy`, which leaves it as the claim answered it. Each
  *  kind the claim tells the run's journal of (onMade) is in `made`. `startNow`: the claim's own (a held run's). */
-async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false } = {}) {
+async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", "processes"], existing, view, machine, unprepared = false, kinds = KINDS, onConnected, onStarting, hostWhy, hadComputer, epoch = 3, list, spec = SPEC, workspaceExec, networks, boxAllow, lazy = false, startNow = false, createMount } = {}) {
   const root = scratch();
   const store = memoryStore();
   const sealKey = randomBytes(32);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(store, sealKey, name, value);
-  const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}) };
+  const record = { created: [], released: [], options: [], ...(existing ? { existing } : {}), ...(createMount ? { createMount } : {}) };
   const made = [];
   const providers = Object.fromEntries(["docker", "e2b", "daytona", "modal", "agent37", "phone-harness"].map((id) => [id, (options, extras) => (record.options.push([id, options, typeof extras.ledger.put]), { ...fakeProvider(root, record, groups, machine), ...(unprepared ? { prepareImage: undefined } : {}), ...(list ? { list } : {}), ...(networks ? { capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000, network: networks }) } : {}) })]));
   record.revoked = 0;
@@ -226,6 +227,35 @@ test("a Mode 2 E2B sandbox and desktop start from the template its prepareImage(
   }
 });
 
+test("a computer the claim made reads its mount back as its create read it from inside, with no second attach; without one, it attaches", async () => {
+  const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+  const mount = { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: "agents/a1/runs/run-1/work", exclusive: true, epoch: 3 };
+  const said = await claim({ kind: "sandbox", provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, spec, createMount: mount });
+  const answer = await said.run();
+  const attachedAtStart = said.record.attached ?? 0;
+  assert.deepEqual(await answer.computer.computer.readBack(), { ok: true, value: mount });
+  assert.equal(said.record.attached ?? 0, attachedAtStart, "no attach for the read-back create already took");
+  await answer.release();
+  const unsaid = await claim({ kind: "sandbox", provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, spec });
+  const other = await unsaid.run();
+  const before = unsaid.record.attached ?? 0;
+  await other.computer.computer.readBack();
+  assert.equal(unsaid.record.attached, before + 1, "a create that says no mount: read back through attach");
+  await other.release();
+});
+
+test("an E2B sandbox's provider is made as kind linux (no X display started) and an E2B desktop's as kind desktop: E2B's own default is a desktop", async () => {
+  for (const [kind, groups, want] of [["sandbox", ["exec", "files", "processes"], "linux"], ["desktop", ["exec", "files", "processes", "screen", "input.pointer", "input.keys"], "desktop"]]) {
+    const spec = () => ({ lifetimeMs: 60_000, network: "none" });
+    const { record, run } = await claim({ kind, provider: "e2b" }, { mode: 2, keys: { E2B_API_KEY: "fake-test-key" }, groups, spec });
+    const answer = await run();
+    const made = record.options.filter(([id]) => id === "e2b");
+    assert.ok(made.length > 0, `${kind}: an E2B provider was made`);
+    for (const [, options] of made) assert.equal(options.kind, want, `${kind}: made as kind ${want}`);
+    await answer.release();
+  }
+});
+
 test("a desktop opens one proxied live view under the claim with its hold, and on release closes the view 'released' and ends the hold", async () => {
   const view = views();
   const { record, run } = await claim({ kind: "desktop", provider: "e2b" }, { keys: { E2B_API_KEY: "ek-test" }, groups: ["screen", "input.pointer", "input.keys"], view });
@@ -233,7 +263,7 @@ test("a desktop opens one proxied live view under the claim with its hold, and o
   assert.equal(answer.computer.kind, "desktop");
   assert.deepEqual(answer.computer.hello, { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["screen", "input.pointer", "input.keys"] }, "the run's computer carries the hello it was connected with, for its ports");
   assert.equal(record.created[0].mount, undefined, "E2B mounts nothing in Mode 1");
-  assert.deepEqual(record.options[0].slice(0, 2), ["e2b", { apiKey: "ek-test" }], "made with its key, by the option it fills");
+  assert.deepEqual(record.options[0].slice(0, 2), ["e2b", { apiKey: "ek-test", kind: "desktop" }], "made with its key, by the option it fills, as the desktop its configuration names");
   assert.deepEqual(view.opened, [{ kind: "desktop", input: "desktop", tag: "c1", claim: { runId: "run-1", epoch: 3 }, sealKey: true, hold: "function", watched: true }], "one view, tagged with the computer's ref id, fed by the provider's watch");
   assert.deepEqual(record.watched, [["c1", "function", true]], "the provider's watch, on the computer's ref, with the viewer's handlers and signal");
   assert.equal(typeof answer.hold, "function", "the person's hold on its ports, for runTools");

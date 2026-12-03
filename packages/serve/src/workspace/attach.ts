@@ -57,7 +57,14 @@
 // "..", no empty segment), and a read may follow a link inside /workspace, as the computer's own programs do; a call that
 // changes the folder refuses a link on its way (ESCAPE) before it changes anything, as the local backend does. grep is
 // not a computerd call: it runs through the Workspace the computer mounts (its folder, or the disk's own search),
-// which is current because D syncs after every call that changes the folder.
+// which is made current first: grep waits for one sync of every change so far.
+//
+// Durable at checkpoints, with Archil or a synced folder: a call that changes the folder starts its sync (shared,
+// coalesced: CallOptions.sync "background") and answers without waiting for it. Inside the computer every change is
+// there at once; the sync only makes it durable where the folder is kept. Waiting at each call held every command and
+// file write behind a round trip and an Archil flush (about 260 ms measured); the next model call takes seconds, so the
+// sync lands long before the agent's next step. A sync is waited for where it is read: grep, and the release's final
+// sync. A computer lost between a change and its sync loses that change, as a release whose final sync fails says.
 //
 // Durable on return, with a bind (lead, 11-08): a bind mount syncs nothing in the computer, so after each delegated
 // file call that changes the folder (write, append, mkdir, remove) the local backend fsyncs the target and every
@@ -66,18 +73,21 @@
 // if neither can, the call fails in words. exec's own writes are not covered, the same as with no computer.
 import { randomBytes } from "node:crypto";
 import type {
-  ComputerClient, DaemonMethod, DaemonMethods, Empty, FileStat, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
+  CallOptions, ComputerClient, DaemonMethod, DaemonMethods, Empty, FileStat, HelloResult, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
   ProcessReadParams, ProcessReadResult, ProcessSignalParams, ProcessSignalResult, ProcessStartParams, ProcessStartResult, ProcessWaitParams,
   ProcessWriteParams, Result, WORKSPACE,
 } from "@parcha/agentrun-computer";
 import { relativeSegments } from "./paths.js";
 import {
-  abortError, type Entry, EXEC_OUTPUT_MAX, type ExecOptions, type ExecResult, type GrepOptions, type GrepResult, READ_MAX, type Stat,
+  abortError, type Entry, EXEC_OUTPUT_MAX, type ExecOptions, type ExecResult, type FilePort, type GrepOptions, type GrepResult, READ_MAX, type Stat,
   type Workspace, WorkspaceError, type WorkspaceErrorCode,
 } from "./workspace.js";
 
 /** Where every computer mounts a run's folder: D's WORKSPACE, checked against its type, so a change there fails here. */
 const MOUNT_AT: typeof WORKSPACE = "/workspace";
+
+/** A call that starts the folder's sync and does not wait for it (CallOptions.sync). */
+const BACKGROUND: CallOptions = { sync: "background" };
 
 /** What attach runs of D, passed in (the cutover passes D's own): the read-back a mount made as `spec` asks gives, and
  *  the claim's epoch it is read back under (D reads an Archil mount back with the computer's claim epoch; a bind takes
@@ -86,11 +96,13 @@ const MOUNT_AT: typeof WORKSPACE = "/workspace";
  *  the runner's Workspace across the run channel, where a function is a handle whose call is answered later. */
 export type MountCheck = { readonly readBackOf: (spec: MountSpec, epoch?: number) => MountReadBack | Promise<MountReadBack>; readonly epoch?: number; readonly sync?: true };
 
-/** A computer as attach takes it: its ref, its computerd client, and D's read-back of what it mounts at /workspace (the
- *  provider's read of the machine; `signal` cuts it: the claim's, so a provider that never answers holds no close). */
+/** A computer as attach takes it: its ref, its computerd client, what its hello said it can do (features), and D's
+ *  read-back of what it mounts at /workspace (the provider's read of the machine; `signal` cuts it: the claim's, so a
+ *  provider that never answers holds no close). */
 export interface AttachableComputer {
   readonly id: string;
   readonly client: ComputerClient;
+  readonly hello?: Pick<HelloResult, "features">;
   readBack(options?: { readonly signal?: AbortSignal }): Promise<Result<MountReadBack>>;
 }
 
@@ -125,6 +137,9 @@ const SYNC_TIMEOUT_MS = 60_000;
 const EXEC_READ_WAIT_MS = 10_000;
 /** How long exec waits for the process's exit once both its streams have ended. */
 const EXEC_EXIT_WAIT_MS = 10_000;
+/** How long exec's start waits for a short program's end (process.startWait), so its answer is one round trip. A longer
+ *  one's output and its kill wait this long for the start's answer, so it stays short. */
+const EXEC_START_WAIT_MS = 500;
 
 const CODES: Record<string, WorkspaceErrorCode> = {
   not_found: "NOT_FOUND", exists: "EXISTS", limit: "TOO_LARGE", timeout: "TIMEOUT",
@@ -146,6 +161,94 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
   return out.length === 0 ? [bytes] : out;
 };
 
+/** A computerd call, as a Workspace in the computer makes it: its folder's sync left in the background (BACKGROUND). */
+type FileCall = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]) => Promise<Result<DaemonMethods[M]["result"]>>;
+
+/** `stat`, the file at `shown` to read: a link (ESCAPE: a Workspace follows none), nothing (NOT_FOUND) and anything
+ *  but a file (REFUSED) are refused. */
+function fileToRead(stat: FileStat | undefined, shown: string): FileStat {
+  if (stat?.type === "symlink") throw new WorkspaceError("ESCAPE", `${JSON.stringify(shown)} is a symbolic link, and a workspace follows none`, { path: shown });
+  if (stat === undefined) throw new WorkspaceError("NOT_FOUND", `${JSON.stringify(shown)} is not there`, { path: shown });
+  if (stat.type !== "file") throw new WorkspaceError("REFUSED", `${JSON.stringify(shown)} is ${stat.type === "dir" ? "a directory" : "not a file"}`, { path: shown });
+  return stat;
+}
+
+/**
+ * The bytes of the computer's file at `abs` in `range` (all of it with none, READ_MAX at most), by computerd's
+ * files.read in COMPUTER_CHUNK pieces. `opened` answers the file there now (fileToRead), and its refusal wins over any
+ * piece's, so a read of no bytes still says a missing path or a folder. `shown`: the path as an error names it.
+ *
+ * One computerd read is one version of the file, so the first piece is asked with `opened`, in the same round trip, and a
+ * file it reads whole is answered from it. A read of more pieces than one starts again with `opened` first: it checks
+ * the file's size and time before and after, and starts again when a write replaced it in between, so it never joins
+ * two versions. (files.read opens a FIFO or a device without waiting and refuses it, so asking before `opened` answers
+ * reads nothing it would not.) The limit:
+ * computerd's stat has no inode or ctime, so a replacement of the same size within the same millisecond of mtime goes
+ * unseen.
+ */
+async function readFileOf(call: FileCall, abs: string, shown: string, range: Parameters<Workspace["read"]>[1], opened: () => Promise<FileStat>): Promise<Uint8Array> {
+  const offset = range?.offset ?? 0;
+  const length = range?.length;
+  if (!Number.isSafeInteger(offset) || offset < 0 || (length !== undefined && (!Number.isSafeInteger(length) || length < 0))) {
+    throw new WorkspaceError("REFUSED", "a read's offset and length are whole numbers, 0 or more", { path: shown });
+  }
+  if (length !== undefined && length > READ_MAX) throw new WorkspaceError("TOO_LARGE", `a read returns at most ${READ_MAX} bytes`, { path: shown });
+  const tooLarge = (size: number): void => {
+    if (length === undefined && size - offset > READ_MAX) throw new WorkspaceError("TOO_LARGE", `${JSON.stringify(shown)} is ${size} bytes; a read returns at most ${READ_MAX} (read it in ranges)`, { path: shown });
+  };
+  const firstWant = length === undefined ? COMPUTER_CHUNK : Math.min(COMPUTER_CHUNK, length);
+  const checked = opened();
+  const first = firstWant === 0 ? undefined : call("files.read", { path: abs, offset, length: firstWant });
+  try {
+    await checked;
+  } catch (error) {
+    first?.catch(() => undefined);
+    throw error;
+  }
+  if (first === undefined) return new Uint8Array();
+  const chunk = await value(first, shown);
+  tooLarge(chunk.size);
+  const data = Buffer.from(chunk.data, "base64");
+  if (chunk.eof || data.length === 0 || data.length === length) return data;
+  for (let attempt = 1; ; attempt++) {
+    const before = await opened();
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    let calls = 0;
+    for (let next = offset; ;) {
+      const want = length === undefined ? COMPUTER_CHUNK : Math.min(COMPUTER_CHUNK, length - got);
+      if (want === 0) break;
+      const chunk = await value(call("files.read", { path: abs, offset: next, length: want }), shown);
+      calls++;
+      tooLarge(chunk.size);
+      const data = Buffer.from(chunk.data, "base64");
+      parts.push(data);
+      got += data.length;
+      next += data.length;
+      if (chunk.eof || data.length === 0) break;
+    }
+    if (calls <= 1) return Buffer.concat(parts);
+    const after = await opened();
+    if (after.size === before.size && after.mtimeMs === before.mtimeMs) return Buffer.concat(parts);
+    if (attempt === READ_ATTEMPTS) throw new WorkspaceError("UNAVAILABLE", `${JSON.stringify(shown)} kept changing while it was read (${READ_ATTEMPTS} tries)`, { path: shown });
+  }
+}
+
+/** The files and folders in the computer's folder `abs`, by name, by computerd's files.list page by page. */
+async function listOf(call: FileCall, abs: string, shown: string): Promise<Entry[]> {
+  const entries: Entry[] = [];
+  for (let offset = 0; ;) {
+    const page = await value(call("files.list", { path: abs, depth: 1, offset }), shown);
+    for (const entry of page.entries) {
+      const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
+      if (entry.type === "file" || entry.type === "dir") entries.push({ name, kind: entry.type, size: entry.type === "dir" ? 0 : entry.size, mtimeMs: entry.mtimeMs });
+    }
+    if (!page.truncated || page.entries.length === 0) break;
+    offset += page.entries.length;
+  }
+  return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 /**
  * The attached Workspace: `base` (the run's folder, as the computer mounts it) reached inside `computer`. File calls
  * and exec go to its computerd client at /workspace/<path>; grep goes to `base`; `process` is the computer's.
@@ -157,7 +260,9 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
  * whose change cannot be made durable either way fails in words, never silently.
  */
 export function attachedWorkspace(base: Workspace, computer: AttachableComputer, options: { readonly synced?: (path: string, only?: "file") => Promise<boolean> } = {}): Workspace {
-  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"]): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params);
+  // Every call leaves the folder's sync in the background (BACKGROUND): see "Durable at checkpoints" above. A call that
+  // needs the folder durable where it is kept asks for it (mount.sync, grep's).
+  const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: CallOptions): Promise<Result<DaemonMethods[M]["result"]>> => computer.client.call(method, params, options ?? BACKGROUND);
   const synced = async (rel: string, only?: "file"): Promise<void> => {
     if (options.synced === undefined || (await options.synced(rel, only))) return;
     const ran = await call("exec.run", { argv: ["sync", `${MOUNT_AT}/${rel}`], timeoutMs: SYNC_TIMEOUT_MS });
@@ -190,14 +295,20 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
    *  that changes the folder is refused before it changes anything, as a bind's host sync would refuse it after. A
    *  folder not there yet ends the walk (the call makes it). Reads follow links inside the computer, its mount the
    *  boundary. */
-  const noLinkOnTheWay = async (segments: readonly string[], count: number, rel: string): Promise<void> => {
-    for (let i = 1; i <= count; i++) {
-      const part = segments.slice(0, i).join("/");
-      const stat = await statOf(`${MOUNT_AT}/${part}`, rel);
-      if (stat === undefined) return;
-      if (stat.type === "symlink") throw new WorkspaceError("ESCAPE", `${JSON.stringify(part)} is a symbolic link, and a workspace follows none`, { path: rel });
-      if (stat.type !== "dir") return;
+  const noLinkOnTheWay = async (segments: readonly string[], count: number, rel: string, target = false): Promise<FileStat | undefined> => {
+    // Every stat is asked at once, one round trip to the computer rather than one a folder, and read in order as a walk
+    // reads them: an answer past where the walk ends (a folder not there, a file on the way) changes nothing, nor does
+    // its error. With `target`, what is at the path itself (statOf's answer) is asked with them and answered.
+    const stats = await Promise.all(Array.from({ length: count + (target ? 1 : 0) }, (_, i) => statOf(`${MOUNT_AT}/${segments.slice(0, i + 1).join("/")}`, rel).then((stat) => ({ stat }), (error: unknown) => ({ error }))));
+    for (const [i, entry] of stats.slice(0, count).entries()) {
+      if ("error" in entry) throw entry.error;
+      if (entry.stat === undefined) break;
+      if (entry.stat.type === "symlink") throw new WorkspaceError("ESCAPE", `${JSON.stringify(segments.slice(0, i + 1).join("/"))} is a symbolic link, and a workspace follows none`, { path: rel });
+      if (entry.stat.type !== "dir") break;
     }
+    const last = target ? stats[count] : undefined;
+    if (last !== undefined && "error" in last) throw last.error;
+    return last?.stat;
   };
 
   /** `bytes` in a temporary file beside the file at `segments`, durable, its path in the computer; removed on a
@@ -244,49 +355,13 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 
     async read(path, range) {
       const { rel, abs } = below(path, "a file");
-      const offset = range?.offset ?? 0;
-      const length = range?.length;
-      if (!Number.isSafeInteger(offset) || offset < 0 || (length !== undefined && (!Number.isSafeInteger(length) || length < 0))) {
-        throw new WorkspaceError("REFUSED", "a read's offset and length are whole numbers, 0 or more", { path: rel });
-      }
-      if (length !== undefined && length > READ_MAX) throw new WorkspaceError("TOO_LARGE", `a read returns at most ${READ_MAX} bytes`, { path: rel });
-      // One computerd read is one version of the file. A read of more chunks than one checks the file's size and time
-      // before and after, and starts again when a write replaced it in between, so it never joins two versions. The
-      // limit: computerd's stat has no inode or ctime, so a replacement of the same size within the same millisecond
-      // of mtime goes unseen.
-      for (let attempt = 1; ; attempt++) {
-        const before = await statOf(abs, rel);
-        noLink(before, rel);
-        // What is there is checked before any chunk, so a read of no bytes still says a missing path or a folder.
-        if (before === undefined) throw new WorkspaceError("NOT_FOUND", `${JSON.stringify(rel)} is not there`, { path: rel });
-        if (before.type !== "file") throw new WorkspaceError("REFUSED", `${JSON.stringify(rel)} is ${before.type === "dir" ? "a directory" : "not a file"}`, { path: rel });
-        const parts: Uint8Array[] = [];
-        let got = 0;
-        let calls = 0;
-        for (let next = offset; ;) {
-          const want = length === undefined ? COMPUTER_CHUNK : Math.min(COMPUTER_CHUNK, length - got);
-          if (want === 0) break;
-          const chunk = await value(call("files.read", { path: abs, offset: next, length: want }), rel);
-          calls++;
-          if (length === undefined && chunk.size - offset > READ_MAX) throw new WorkspaceError("TOO_LARGE", `${JSON.stringify(rel)} is ${chunk.size} bytes; a read returns at most ${READ_MAX} (read it in ranges)`, { path: rel });
-          const data = Buffer.from(chunk.data, "base64");
-          parts.push(data);
-          got += data.length;
-          next += data.length;
-          if (chunk.eof || data.length === 0) break;
-        }
-        if (calls <= 1) return Buffer.concat(parts);
-        const after = await statOf(abs, rel);
-        if (after !== undefined && before !== undefined && after.size === before.size && after.mtimeMs === before.mtimeMs) return Buffer.concat(parts);
-        if (attempt === READ_ATTEMPTS) throw new WorkspaceError("UNAVAILABLE", `${JSON.stringify(rel)} kept changing while it was read (${READ_ATTEMPTS} tries)`, { path: rel });
-      }
+      return readFileOf(call, abs, rel, range, async () => fileToRead(await statOf(abs, rel), rel));
     },
 
     async write(path, data) {
       const { rel, abs, segments } = below(path, "a file");
       const bytes = bytesOf(data);
-      await noLinkOnTheWay(segments, segments.length - 1, rel);
-      const existing = await statOf(abs, rel);
+      const existing = await noLinkOnTheWay(segments, segments.length - 1, rel, true);
       noLink(existing, rel);
       if (existing !== undefined && existing.type !== "file") throw new WorkspaceError("REFUSED", `${JSON.stringify(rel)} is not a file`, { path: rel });
       const temp = await tempOf(segments, rel, bytes, existing === undefined ? undefined : existing.mode & 0o777);
@@ -302,9 +377,8 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
     async writeNew(path, data) {
       const { rel, abs, segments } = below(path, "a file");
       const bytes = bytesOf(data);
-      await noLinkOnTheWay(segments, segments.length - 1, rel);
       // Whatever is at the path (a file, a folder, a link) is kept, and a link there is never followed.
-      if ((await statOf(abs, rel)) !== undefined) return false;
+      if ((await noLinkOnTheWay(segments, segments.length - 1, rel, true)) !== undefined) return false;
       const temp = await tempOf(segments, rel, bytes, undefined);
       // A move without overwrite never replaces (computerd renames with RENAME_NOREPLACE, or links a file where it
       // cannot): a file that lands at the path after the check answers "exists", and is kept.
@@ -323,8 +397,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 
     async append(path, data) {
       const { rel, abs, segments } = below(path, "a file");
-      await noLinkOnTheWay(segments, segments.length - 1, rel);
-      noLink(await statOf(abs, rel), rel);
+      noLink(await noLinkOnTheWay(segments, segments.length - 1, rel, true), rel);
       for (const part of chunks(bytesOf(data))) await value(call("files.write", { path: abs, data: base64(part), append: true, parents: true }), rel);
       await synced(rel);
     },
@@ -345,18 +418,7 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 
     async list(dir) {
       const { rel, abs } = at(dir);
-      const entries: Entry[] = [];
-      for (let offset = 0; ;) {
-        const page = await value(call("files.list", { path: abs, depth: 1, offset }), rel);
-        for (const entry of page.entries) {
-          const name = entry.path.slice(entry.path.lastIndexOf("/") + 1);
-          if (entry.type === "file") entries.push({ name, kind: "file", size: entry.size, mtimeMs: entry.mtimeMs });
-          else if (entry.type === "dir") entries.push({ name, kind: "dir", size: 0, mtimeMs: entry.mtimeMs });
-        }
-        if (!page.truncated || page.entries.length === 0) break;
-        offset += page.entries.length;
-      }
-      return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return listOf(call, abs, rel);
     },
 
     async mkdir(dir) {
@@ -367,15 +429,17 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       await synced(rel);
     },
 
-    grep(pattern: string, options?: GrepOptions): Promise<GrepResult> {
+    async grep(pattern: string, options?: GrepOptions): Promise<GrepResult> {
+      // grep reads the folder where it is kept (the disk's own search, or the host's copy), not through the computer:
+      // every change so far is made durable there first. A bind is the host's own folder, with nothing to wait for.
+      if ((await base.mountSpec()).kind !== "bind") await value(call("mount.sync", {}), "");
       return base.grep(pattern, options);
     },
 
     async remove(path, options = {}) {
       const where = at(path);
       if (where.segments.length === 0) throw new WorkspaceError("REFUSED", "the workspace's root is never removed", { path: "" });
-      await noLinkOnTheWay(where.segments, where.segments.length - 1, where.rel);
-      const existing = await statOf(where.abs, where.rel);
+      const existing = await noLinkOnTheWay(where.segments, where.segments.length - 1, where.rel, true);
       if (existing === undefined) {
         if (options.force) return;
         throw new WorkspaceError("NOT_FOUND", `${JSON.stringify(where.rel)} is not there`, { path: where.rel });
@@ -403,7 +467,12 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       if (signal?.aborted) throw abortError(signal);
       const { abs, rel } = at(options.cwd ?? "");
       const { stdin } = options;
-      const { id } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }), rel);
+      // A computer whose start waits answers a short program whole (ended): no read or wait follows. Not with stdin, which
+      // the program waits for and only a write after the start can give.
+      const waits = stdin === undefined && computer.hello?.features?.["process.startWait"] === true;
+      // The deadline counts from here, so a start that waited is inside it.
+      const deadline = Date.now() + timeoutMs;
+      const { id, ended } = await value(call("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}), ...(waits ? { waitMs: Math.min(EXEC_START_WAIT_MS, Math.ceil(timeoutMs)) } : {}) }), rel);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
@@ -428,36 +497,43 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
       let aborted = false;
       let truncated = false;
       const kill = (): void => void call("process.signal", { id, signal: "KILL" }).catch(() => undefined);
-      const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
+      const timer = setTimeout(() => { timedOut = true; kill(); }, Math.max(0, deadline - Date.now()));
       const onAbort = (): void => { aborted = true; kill(); };
       signal?.addEventListener("abort", onAbort, { once: true });
       const kept = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
+      const have = { stdout: 0, stderr: 0 };
+      const take = (stream: "stdout" | "stderr", page: ProcessReadResult): void => {
+        const data = Buffer.from(page.data, "base64");
+        if (page.dropped > 0) truncated = true;
+        if (data.length === 0) return;
+        if (options.onOutput) {
+          try { options.onOutput({ stream, data }); } catch { /* the caller's callback; its error is not the call's */ }
+        }
+        const room = cap - have[stream];
+        if (data.length > room) truncated = true;
+        if (room > 0) {
+          const part = data.length > room ? data.subarray(0, room) : data;
+          kept[stream].push(part);
+          have[stream] += part.length;
+        }
+      };
+      // Each stream from the start's own page when it answered one (ended), else from its first byte.
       const readAll = async (stream: "stdout" | "stderr"): Promise<void> => {
-        let have = 0;
-        for (let offset = 0; ;) {
-          const page = await value(call("process.read", { id, stream, offset, waitMs: EXEC_READ_WAIT_MS }), rel);
-          const data = Buffer.from(page.data, "base64");
-          if (page.dropped > 0) truncated = true;
-          if (data.length > 0) {
-            if (options.onOutput) {
-              try { options.onOutput({ stream, data }); } catch { /* the caller's callback; its error is not the call's */ }
-            }
-            const room = cap - have;
-            if (data.length > room) truncated = true;
-            if (room > 0) {
-              const part = data.length > room ? data.subarray(0, room) : data;
-              kept[stream].push(part);
-              have += part.length;
-            }
-          }
-          offset = page.nextOffset;
-          if (page.exited) return;
+        let page = ended?.output[stream];
+        if (page !== undefined) take(stream, page);
+        for (let offset = page?.nextOffset ?? 0; page?.exited !== true; offset = page.nextOffset) {
+          page = await value(call("process.read", { id, stream, offset, waitMs: EXEC_READ_WAIT_MS }), rel);
+          take(stream, page);
         }
       };
       let exit: ProcessExit;
       try {
+        // The wait goes with the reads, not after them, so a short command's answer is two round trips: its start, then
+        // its output and its end together. A wait that ran out while the process still ran is asked again once it ended.
+        const waited = ended ? Promise.resolve({ ok: true as const, value: ended.exit }) : call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS });
         await Promise.all([readAll("stdout"), readAll("stderr"), ...(stdin !== undefined ? [feed(stdin)] : [])]);
-        exit = await value(call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel);
+        exit = await value(waited, rel);
+        if (exit.running) exit = await value(call("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel);
       } catch (error) {
         kill();
         throw error;
@@ -477,6 +553,41 @@ export function attachedWorkspace(base: Workspace, computer: AttachableComputer,
 
     async attach() {
       throw new WorkspaceError("REFUSED", "this workspace is already attached to a computer");
+    },
+  };
+}
+
+/** The computer's own files, every path relative to its root ("/"), as a FilePort's is to its own: what pi's file tools
+ *  reach a path outside the run's folder by in a computer (pi-env.ts box), as native pi's reach any file of their
+ *  machine. A link is followed, as the computer's programs follow it; a write keeps the file's mode and makes its
+ *  folders. Its calls leave the folder's sync in the background, as the attached Workspace's do. */
+export function boxFiles(computer: Pick<AttachableComputer, "client">): FilePort {
+  const call: FileCall = (method, params) => computer.client.call(method, params, BACKGROUND);
+  const abs = (path: string): string => `/${relativeSegments(path).join("/")}`;
+  const statOf = async (at: string): Promise<FileStat | undefined> => {
+    const result = await call("files.stat", { path: at, follow: true });
+    if (result.ok) return result.value;
+    return result.error.code === "not_found" || result.error.code === "not_dir" ? undefined : value(Promise.resolve(result), at);
+  };
+  const writeAll = async (at: string, data: Uint8Array | string, append: boolean): Promise<void> => {
+    for (const [i, part] of chunks(bytesOf(data)).entries()) await value(call("files.write", { path: at, data: base64(part), parents: true, ...(append || i > 0 ? { append: true } : {}) }), at);
+  };
+  return {
+    async stat(path) {
+      const found = await statOf(abs(path));
+      return found === undefined ? undefined : { kind: found.type === "dir" ? "dir" : found.type === "file" ? "file" : "other", size: found.type === "dir" ? 0 : found.size, mtimeMs: found.mtimeMs };
+    },
+    read: (path, range) => {
+      const at = abs(path);
+      return readFileOf(call, at, at, range, async () => fileToRead(await statOf(at), at));
+    },
+    write: (path, data) => writeAll(abs(path), data, false),
+    append: (path, data) => writeAll(abs(path), data, true),
+    list: (dir) => listOf(call, abs(dir), abs(dir)),
+    mkdir: async (dir) => { await value(call("files.mkdir", { path: abs(dir), parents: true }), abs(dir)); },
+    remove: async (path, options = {}) => {
+      const removed = await call("files.remove", { path: abs(path), ...(options.recursive ? { recursive: true } : {}) });
+      if (!removed.ok && !(options.force && removed.error.code === "not_found")) await value(Promise.resolve(removed), abs(path));
     },
   };
 }

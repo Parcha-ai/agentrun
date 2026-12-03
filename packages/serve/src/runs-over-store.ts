@@ -1055,8 +1055,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // reads the seed again once it ends, so a correction that merges a moment after this start is the run's too.
   const learning = await learningStartFor(deps, entry, revision, rbody, { use: body.learning === RUN_LEARNING_USE, ...(isObject(body.learning) ? { settings: runLearningSettingsOf(body.learning) } : {}), disk: archilDisk ? learningDiskOf({ archilDisk }) : null, rounds: true });
   // The run's effort: its own, else its revision's saved thinking, else the host's AGENT_THINKING (each a thinking level,
-  // else none). Nothing set: none, so the run gets no effort note and its harness's own default. Kept in its launch, so
-  // its harness's thinking, its guidance and its metrics all read the one value.
+  // else none). Nothing set: none, so the run gets its harness's own default. Kept in its launch, so its harness's
+  // thinking and its metrics read the one value.
   const effort = native ? undefined : typeof body.effort === "string" ? body.effort : (thinkingLevel(rbody.thinking) ?? thinkingLevel(deps.planeEnv().AGENT_THINKING));
   const nativeLaunch = native?.remote ? native : native ? await launchNative(native) : undefined;
   // The repository a person's run reaches (run-repo.ts): the one the body names when the agent is bound to it, else the

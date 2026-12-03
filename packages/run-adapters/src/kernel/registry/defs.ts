@@ -1,8 +1,8 @@
 // Every model-visible host tool's definition: its name, words, schema and replay, as main shows them today. read, write,
-// edit and bash are pi's (pi 1.5.0's coding tools, MIT), with serve's additions: bash's timeout words and read's image
-// sentence on a computer. The five background tools are serve's (background.ts). A test holds every one of them, in
-// order, to serve's own on main. A desktop or a phone adds the computer's tools after them (computer.ts
-// computerToolDefs).
+// edit and bash are pi's (pi 1.5.0's coding tools, MIT), with serve's addition: bash's timeout words. On a computer that
+// mounts the run's folder they reach its whole filesystem, as native pi's reach its machine's, so pi's own words hold
+// there unchanged. The five background tools are serve's (background.ts). A test holds every one of them, in order, to
+// serve's own on main. A desktop or a phone adds the computer's tools after them (computer.ts computerToolDefs).
 import type { CapabilityKind } from "./hands.js";
 import { BACKGROUND_INPUT_BYTES, BACKGROUND_LIST_MAX, BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, BACKGROUND_SIGNALS, BASH_DEFAULT_TIMEOUT_S } from "./limits.js";
 
@@ -28,8 +28,6 @@ export type ToolDef = {
 };
 
 const READ_WORDS = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
-/** read's sentence on a computer: it opens an image anywhere in the computer. */
-const READ_IMAGE_SENTENCE = " It also opens an image (png, jpg, gif, webp) at any path in the run's box, such as one rendered to /tmp, and returns it as an image; any other file only inside work/.";
 const READ_PARAMETERS = {
   type: "object",
   properties: {
@@ -142,7 +140,7 @@ const host = (name: string, toolkit: "fs" | "shell", description: string, parame
 export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace }): readonly ToolDef[] {
   const { maxExecS, shell } = options;
   const defs: ToolDef[] = [
-    host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true),
+    host("read", "fs", READ_WORDS, READ_PARAMETERS, true),
     host("write", "fs", WRITE_WORDS, WRITE_PARAMETERS, false),
     host("edit", "fs", EDIT_WORDS, EDIT_PARAMETERS, false),
   ];

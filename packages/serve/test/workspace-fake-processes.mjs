@@ -3,7 +3,7 @@
 // kept whole and read by offset, a read waiting up to waitMs for bytes or the end; a signal to the program's group;
 // and, as computerd's guard does, every process the program left killed once it ends, so nothing it started outlives
 // it. Only what the attached Workspace's exec calls: start, write (stdin, for a process started with `stdin`), read,
-// signal, wait.
+// signal, wait. A start with waitMs answers a program that ended in it whole (ended), as computerd's process.startWait.
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { readBackOf } from "@parcha/agentrun-computer";
@@ -27,7 +27,16 @@ export function realProcesses(computer, root) {
     waiters.add(done);
   });
 
-  computer.overrides["process.start"] = ({ argv, cwd = "/workspace", env = {}, stdin = false }) => new Promise((resolve, reject) => {
+  computer.overrides["process.start"] = async ({ waitMs = 0, ...params }) => {
+    const started = await start(params);
+    const entry = table.get(started.id);
+    await until(() => entry.exit !== undefined && entry.closed, waitMs);
+    if (waitMs === 0 || entry.exit === undefined || !entry.closed) return started;
+    const output = {};
+    for (const stream of ["stdout", "stderr"]) output[stream] = await computer.overrides["process.read"]({ id: started.id, stream, offset: 0 });
+    return { ...started, ended: { exit: { running: false, ...entry.exit }, output } };
+  };
+  const start = ({ argv, cwd = "/workspace", env = {}, stdin = false }) => new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), { cwd: host(cwd), env: { ...BASE_ENV, ...env }, detached: true, stdio: [stdin ? "pipe" : "ignore", "pipe", "pipe"] });
     child.stdin?.on("error", () => {});
     const id = `p${next++}`;

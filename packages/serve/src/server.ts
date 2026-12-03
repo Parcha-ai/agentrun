@@ -6816,7 +6816,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const run = await needRun(id);
         // A held run's agent on a harness this server does not offer (harness-allow.ts) is not started.
         if (found.name === "startRun") await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-        return send(res, 200, await heldRoute(found.name, run.id, await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
+        // A start's and a release's body is optional (the spec's): one sent with none reads as `{}` would, whatever its type.
+        const none = found.name !== "callRunComputer" && req.headers["transfer-encoding"] === undefined && Number(req.headers["content-length"] ?? 0) === 0;
+        return send(res, 200, await heldRoute(found.name, run.id, none ? undefined : await bodyOf(req), store, { context: ctx }), { "cache-control": "no-store" });
       }
       case "createPairing":
         return send(res, 201, await attach.createPairing(), { "cache-control": "no-store" });

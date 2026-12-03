@@ -4,7 +4,7 @@
 // scripts; process calls answer ok (realProcesses, in workspace-fake-processes.mjs, runs them for real). A handler
 // may answer a promise. It records every call, in order, as [method, params], so a test can show what an
 // attached Workspace asked the computer for, without the computer module's daemon.
-import { appendFileSync, closeSync, fchmodSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, fchmodSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { untar } from "@parcha/agentrun-computer";
@@ -21,14 +21,17 @@ const b64 = (bytes) => Buffer.from(bytes).toString("base64");
  * options.exec: (params) => the exec.run value with stdout and stderr as bytes, default an exit 0 with no output.
  * options.onRead: called after each files.read (a test replaces the file between chunks there).
  * options.onMove: called with each files.move's params before it moves (a test lands a file at its target there).
+ * options.box: a host folder that stands for the rest of the computer's own files: /app/x is <box>/app/x. Without it, a
+ * path outside /workspace is refused.
  */
 export function fakeComputer(root, options = {}) {
   const calls = [];
   const pushes = new Map();
   const chunk = options.chunk ?? 512 * 1024;
   const host = (path) => {
-    if (path !== "/workspace" && !path.startsWith("/workspace/")) throw new Error(`the fake computer was asked for ${path}, outside /workspace`);
-    return join(root, path.slice("/workspace".length));
+    if (path === "/workspace" || path.startsWith("/workspace/")) return join(root, path.slice("/workspace".length));
+    if (options.box !== undefined && path.startsWith("/")) return join(options.box, path);
+    throw new Error(`the fake computer was asked for ${path}, outside /workspace`);
   };
   const statOf = (stats) => ({ type: stats.isSymbolicLink() ? "symlink" : stats.isFile() ? "file" : stats.isDirectory() ? "dir" : "other", size: stats.size, mode: stats.mode & 0o7777, mtimeMs: stats.mtimeMs, uid: stats.uid, gid: stats.gid });
   const methods = {
@@ -83,7 +86,7 @@ export function fakeComputer(root, options = {}) {
       else rmdirSync(host(path));
       return {};
     },
-    "files.stat": ({ path }) => statOf(lstatSync(host(path))),
+    "files.stat": ({ path, follow }) => statOf((follow ? statSync : lstatSync)(host(path))),
     // A tar push, held whole and extracted at its end by the system's tar, which keeps each file's mode and mtime and
     // makes dirs and links, as computerd's extraction does.
     "tar.push.begin": ({ path }) => {

@@ -37,11 +37,12 @@ const E2B_KEY = `fake-test-key-e2b-${"0001"}`;
 const ARCHIL_KEY = "fake-test-key-archil-account-0001";
 const PREPARED_IMAGE = "agentrun/computer:prepared";
 const SETTINGS = { diskId: "dsk-00000000000fa4e0", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
-/** Each remote sandbox's saved keys, and the options providerFor is given from them (computer-keys.ts). */
+/** Each remote sandbox's saved keys, and the options providerFor is given from them (computer-keys.ts) and from its
+ *  sandbox configuration (E2B's names kind linux: its provider's default is a desktop). */
 const PROVIDER_KEYS = {
   daytona: { keys: { DAYTONA_API_KEY: DAYTONA_KEY }, options: { apiKey: DAYTONA_KEY } },
   modal: { keys: { MODAL_TOKEN_ID: MODAL_ID, MODAL_TOKEN_SECRET: MODAL_SECRET }, options: { tokenId: MODAL_ID, tokenSecret: MODAL_SECRET, app: "agentrun" } },
-  e2b: { keys: { E2B_API_KEY: E2B_KEY }, options: { apiKey: E2B_KEY } },
+  e2b: { keys: { E2B_API_KEY: E2B_KEY }, options: { apiKey: E2B_KEY, kind: "linux" } },
 };
 /** A self-hosted Daytona target's Archil egress relay (a documentation address, RFC 5737), saved as DAYTONA_ARCHIL_EGRESS. */
 const EGRESS = "192.0.2.40:18100:42050";

@@ -1,6 +1,6 @@
 // A run's system prompt, in the one order every harness's spec lays it (adapter-run-spec.ts, cli-run-spec.ts): the
 // environment line, the checkout's note, the revision's instructions with its skills, the output schema it answers in
-// (answer-json.ts outputContract), what it learned (learning.ts learnedBlock), then the effort guidance. # Learned comes
+// (answer-json.ts outputContract), and last what it learned (learning.ts learnedBlock). # Learned comes
 // after the contract, so its owner's corrections are the last of the run's own words and are read as covering the whole
 // answer, not as overruled by the contract's "end with the json block".
 import { outputContract } from "../answer-json.js";
@@ -14,9 +14,8 @@ export interface SystemParts {
   instructions: string;
   outputSchema?: unknown;
   learned?: { section: string | undefined } | undefined;
-  guidance?: string | undefined;
 }
 
 /** The run's system prompt, one entry per section, in order (see the file's head). */
 export const systemPrompt = (parts: SystemParts): string[] =>
-  [parts.environment, parts.note, parts.instructions, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section), parts.guidance].filter((line): line is string => Boolean(line));
+  [parts.environment, parts.note, parts.instructions, outputContract(parts.outputSchema), parts.learned && learnedBlock(parts.learned.section)].filter((line): line is string => Boolean(line));

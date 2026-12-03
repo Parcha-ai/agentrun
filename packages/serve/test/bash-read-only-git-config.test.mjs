@@ -32,7 +32,7 @@ function scratch() {
 async function hands(root, bashPolicy) {
   const computer = realProcesses(fakeComputer(root), root);
   const check = { readBackOf };
-  return runHands(localWorkspace(root), { kind: "sandbox", computer, check }, { mode: 1, context: ctx, ...(bashPolicy === undefined ? {} : { bashPolicy }) });
+  return runHands(localWorkspace(root), { kind: "sandbox", computer, check }, { mode: 1, context: ctx, ...(bashPolicy === undefined ? {} : { toolSettings: { bash: { policy: bashPolicy } } }) });
 }
 const bash = async (run, command) => answerText(await run.executors.bash({ command }, {}));
 const gitVars = (text) => text.split("\n").filter((line) => /^(GIT_|PAGER=)/.test(line)).sort();

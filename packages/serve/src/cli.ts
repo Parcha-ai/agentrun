@@ -6,6 +6,8 @@ import { secret } from "./secrets.js";
 import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 // Then, before anything loads node:sqlite, the filter for its ExperimentalWarning (quiet-sqlite-warning.ts).
 import "./quiet-sqlite-warning.js";
+// Then undici 8 under fetch and WebSocket, before anything calls out (undici-dispatcher.ts).
+import "./undici-dispatcher.js";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
 import { accessSync, chmodSync, constants as fsConstants, statSync, writeFileSync, writeSync } from "node:fs";

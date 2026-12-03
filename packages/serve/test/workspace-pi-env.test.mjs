@@ -1,19 +1,19 @@
 // pi's read, write and edit on a Workspace (serve/src/workspace/pi-env.ts), as a model reads them: a path named by the
-// folder's own path, a link refused, an image opened anywhere in a computer. And bash on the Workspace: its output streams, a long one is spilled whole
+// folder's own path, a link refused, and in a computer its own files outside the folder. And bash on the Workspace: its output streams, a long one is spilled whole
 // to .agentrun/output/ in the run's folder (read can open it), a signal is 128 + n, the environment is only what it is
 // given, and a timeout, an abort and a cwd outside are said as pi's own environment says them.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "../dist/workspace/pi-env.js";
+import { bashTool, fileTools, OUTPUT_DIR, piEnv } from "../dist/workspace/pi-env.js";
+import { boxFiles } from "../dist/workspace/attach.js";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
-import { realProcesses } from "./workspace-fake-processes.mjs";
 
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
@@ -66,26 +66,104 @@ test("a link in the run's folder is refused by read, write and edit, in words, a
   assert.equal(readFileSync(outside, "utf8"), "secret");
 });
 
-test("in a computer read opens an image at any path there (a render in /tmp), read through the computer; anything else outside stays refused, and with no computer an image outside is refused too", async () => {
+test("in a computer read opens an image at any path there (a render in /tmp) through the computer's files; with no computer an image outside is refused", async () => {
   const root = scratch();
-  const elsewhere = scratch();
-  writeFileSync(join(elsewhere, "render.png"), PNG);
-  writeFileSync(join(elsewhere, "fake.png"), "not an image");
-  writeFileSync(join(elsewhere, "notes.txt"), "text");
-  const computer = realProcesses(fakeComputer(root), root);
+  const box = scratch();
+  mkdirSync(join(box, "tmp"));
+  writeFileSync(join(box, "tmp", "render.png"), PNG);
+  const computer = fakeComputer(root, { box });
   const attached = await localWorkspace(root).attach(computer, { readBackOf });
-  const names = ["/workspace"];
-  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120 });
-  const read = readAnywhereInComputer(fileTools().find((tool) => tool.name === "read"), attached, names, { PATH: "/usr/bin:/bin" });
-  const [tool] = hostToolsOf({ env: async () => env }, ["read"], ctx, new Map(), [read]);
-  const image = await call([tool], "read", { path: join(elsewhere, "render.png") });
-  assert.deepEqual([image.text, image.isError, image.images], [`${join(elsewhere, "render.png")}: image/png, ${PNG.length} bytes`, false, [{ mimeType: "image/png", data: PNG.toString("base64") }]]);
-  assert.ok(computer.methods().includes("process.start"), "read through the computer");
-  assert.deepEqual(await call([tool], "read", { path: join(elsewhere, "fake.png") }), { text: `${join(elsewhere, "fake.png")} is not an image`, isError: true });
-  assert.deepEqual(await call([tool], "read", { path: join(elsewhere, "missing.png") }), { text: `${join(elsewhere, "missing.png")} could not be read in the box`, isError: true });
-  assert.deepEqual(await call([tool], "read", { path: join(elsewhere, "notes.txt") }), { text: `${join(elsewhere, "notes.txt")}: outside the workspace`, isError: true });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120, box: boxFiles(computer) });
+  // A run whose model is none pi resolves: pi's read takes it as one that sees images.
+  const harness = { conversation: async () => ({ agent: async () => ({}) }) };
+  const tools = hostToolsOf({ env: async () => env, harness }, ["read"], ctx, new Map(), fileTools());
+  const image = await call(tools, "read", { path: "/tmp/render.png" });
+  assert.equal(image.isError, false, image.text);
+  assert.equal(image.images?.[0]?.mimeType, "image/png");
+  assert.deepEqual(await call(onWorkspace(root), "read", { path: "/tmp/render.png" }), { text: "/tmp/render.png: outside the workspace", isError: true }, "with no computer, read never opens a path outside");
+});
+
+test("in a computer, read, write and edit reach the computer's own files outside the run's folder, as native pi's reach its machine's: a file there is read, edited and written in place (its mode kept, a link followed, a new folder made), a `..` path from /workspace too; `~` stays refused, and with no computer a path outside is refused", async () => {
+  const root = scratch();
+  const box = scratch();
+  mkdirSync(join(box, "app"));
+  writeFileSync(join(box, "app", "main.py"), "print(1)\n");
+  chmodSync(join(box, "app", "main.py"), 0o755);
+  symlinkSync(join(box, "app", "main.py"), join(box, "app", "linked.py"));
+  const computer = fakeComputer(root, { box });
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120, box: boxFiles(computer) });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const read = await call(tools, "read", { path: "/app/main.py" });
+  assert.equal(read.isError, false, read.text);
+  assert.match(read.text, /print\(1\)/);
+  const edited = await call(tools, "edit", { path: "/app/main.py", edits: [{ oldText: "print(1)", newText: "print(2)" }] });
+  assert.equal(edited.isError, false, edited.text);
+  assert.equal(readFileSync(join(box, "app", "main.py"), "utf8"), "print(2)\n");
+  assert.equal(statSync(join(box, "app", "main.py")).mode & 0o777, 0o755, "the file keeps its mode");
+  assert.match((await call(tools, "read", { path: "/app/linked.py" })).text, /print\(2\)/, "a link in the computer is followed, as its programs follow it");
+  assert.match((await call(tools, "read", { path: "../app/main.py" })).text, /print\(2\)/, "a path that leaves /workspace by .. is the computer's file");
+  assert.equal((await call(tools, "write", { path: "/app/out/result.txt", content: "done" })).isError, false);
+  assert.equal(readFileSync(join(box, "app", "out", "result.txt"), "utf8"), "done");
+  assert.deepEqual(await call(tools, "read", { path: "~/notes.txt" }), { text: "~/notes.txt: outside the workspace", isError: true });
   const none = onWorkspace(root);
-  assert.deepEqual(await call(none, "read", { path: join(elsewhere, "render.png") }), { text: `${join(elsewhere, "render.png")}: outside the workspace`, isError: true }, "with no computer, read never opens a path outside");
+  assert.deepEqual(await call(none, "read", { path: "/app/main.py" }), { text: "/app/main.py: outside the workspace", isError: true }, "with no computer, a path outside is this machine's, and refused");
+});
+
+test("in a computer, pi's read asks it for the file's bytes once, however many ranges it reads (its image check, its line scan, its head) and however often it asks the size: in the run's folder and outside it", async () => {
+  const root = scratch();
+  const box = scratch();
+  mkdirSync(join(box, "app"));
+  writeFileSync(join(box, "app", "data.ttl"), Array.from({ length: 300 }, (_, i) => `<s${i}> <p> "o${i}" .`).join("\n"));
+  writeFileSync(join(root, "notes.md"), "# notes\none\ntwo\n");
+  const computer = fakeComputer(root, { box });
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120, box: boxFiles(computer) });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  for (const [path, text] of [["/app/data.ttl", /<s299> <p> "o299"/], ["notes.md", /two/]]) {
+    computer.clear();
+    const read = await call(tools, "read", { path });
+    assert.equal(read.isError, false, read.text);
+    assert.match(read.text, text);
+    assert.equal(computer.methods().filter((method) => method === "files.read").length, 1, `${path}: ${computer.methods().join(", ")}`);
+  }
+});
+
+test("in a computer, pi's read of a file one computerd read holds is its own exists and then one round trip, what is there and its bytes asked together, in the run's folder and outside it; a link, a folder and a missing file are still refused as pi's", async () => {
+  const root = scratch();
+  const box = scratch();
+  mkdirSync(join(box, "app"));
+  writeFileSync(join(box, "app", "small.py"), "print(1)\n");
+  writeFileSync(join(root, "notes.md"), "one\ntwo\n");
+  symlinkSync("notes.md", join(root, "link.md"));
+  mkdirSync(join(root, "dir"));
+  const computer = fakeComputer(root, { box });
+  const attached = await localWorkspace(root).attach(computer, { readBackOf });
+  const env = piEnv(attached, { cwd: "/workspace", env: {}, defaultTimeoutS: 120, box: boxFiles(computer) });
+  const tools = hostToolsOf({ env: async () => env }, NAMES, ctx, new Map(), fileTools());
+  const inner = computer.client;
+  let open = 0;
+  let rounds = 0;
+  // Each call answers a little later, so a call asked after another's answer starts a round of its own.
+  computer.client = { ...inner, async call(method, params, options) {
+    if (open++ === 0) rounds++;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    try { return await inner.call(method, params, options); } finally { open--; }
+  } };
+  for (const [path, text] of [["/app/small.py", /print\(1\)/], ["notes.md", /two/]]) {
+    rounds = 0;
+    computer.clear();
+    const read = await call(tools, "read", { path });
+    assert.equal(read.isError, false, read.text);
+    assert.match(read.text, text);
+    // pi's read asks whether its path exists (one round trip), then opens it: the open is the second and last.
+    assert.equal(rounds, 2, `${path}: ${computer.methods().join(", ")}`);
+  }
+  for (const [path, words] of [["link.md", /a link/], ["dir", /EISDIR/], ["none.md", /ENOENT/]]) {
+    const read = await call(tools, "read", { path });
+    assert.equal(read.isError, true, path);
+    assert.match(read.text, words);
+  }
 });
 
 /** pi's bash on the Workspace, through a host tool: the answer a model reads. */

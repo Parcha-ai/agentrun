@@ -19,7 +19,7 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
-import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
+import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, ModelPort, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
 import { factsOf } from "../harness-table.js";
 import { decisionProvidersIn } from "../decisions.js";
 import type { Approvals } from "../approvals.js";
@@ -47,7 +47,6 @@ import { type HostToolCtx, hostToolOf, RUNS_ONCE } from "../host-tools.js";
 import { WEB_FETCH_TOOL } from "../web-fetch.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
 import { environmentLine, runZone } from "../environment.js";
-import { effortGuidance } from "../effort-guidance.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
@@ -108,7 +107,6 @@ import { githubAppAccess } from "./github-app.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
-import { bashPolicyOf } from "../bash-read-only.js";
 import { type MonidFake, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
@@ -852,6 +850,43 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   mark("child.mcp", at);
   at = stepNow();
 
+  // The run's model route: its model through routeOf (NEVER re-resolved — the launch's model, pinned at start), the catalog
+  // price with tiers for the cap, and the proxy's price (pi-ai calculateCost, tiered).
+  // pi speaks both of main's wires: an OpenAI-family model's route is OpenAI's Responses itself.
+  // The runner's one redactor (run.redact) goes to the route's translation and to the session's model proxy: a provider's
+  // error that echoes a secret reaches pi's record with none in it, on any route.
+  // The run's secrets for this claim, read from the one store (never this process's environment or a pipe): the keys its
+  // tools unlock and its model needs, scoped to the run as the old per-run environment was, so one run's keys never reach
+  // another's on this runner (claim-secrets.ts). MCP credentials are the other per-claim secret and come through mcp-claim.
+  at = stepNow();
+  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, revisionRow as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  // The run's own model key, when its caller handed one (model_key, sealed in its launch): opened at every claim, a reclaim
+  // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
+  // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
+  const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId);
+  const keyed = keyedAtClaim(runKey);
+  if (keyed) withoutModelKeys(toolEnv);
+  if (runKey) holdRunKey(cut, runKey);
+  // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
+  layJevRunKey(toolEnv, runKey);
+  // A host tool that sends to the model gateway itself (fal) runs on this key alone too (claim-secrets.ts layGatewayRunKey).
+  layGatewayRunKey(toolEnv, runKey);
+  // The keys it opened join the run's one redactor before any tool or model request can echo one.
+  holdClaimed(cut, toolEnv);
+  // The route reads its model's key from the runner's environment, else the one the claim opened from the store: a key
+  // saved in Settings → Model keys runs the next run with no restart (withModelKeys). A run with its own key: that key.
+  const modelEnv = claimModelEnv(deps.env, [toolEnv], runKey, claim);
+  // Its tools' and model's keys (the runner's answer, in a run's own process): names counted, never a value.
+  mark("child.secrets", at, { count: Object.keys(toolEnv).length });
+  at = stepNow();
+  // A held run its model kept from running at its create is never routed (heldRefusedRoute): its model's route chooses no
+  // model and reads no key, so a key saved since runs a new run, never this one. Its claim lays only the keys any claim
+  // of the run lays (its tools', a key handed with it: claimSecrets lays it no model key), routes no subagent tier and
+  // takes no learning step (below).
+  const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
+  await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
+  mark("child.route", at);
+  at = stepNow();
   // The run's computer, from the one shared claim-time function (the CLI spec takes the same): none for a runner place, a
   // Docker container for a sandbox, under the claim's epoch (the one fence). It throws computer_unavailable (nothing made)
   // when the computer cannot be had: the run fails in its words.
@@ -890,12 +925,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   leaves = computer.keeps !== undefined;
   const loopComputer = loopComputerOf(computer.computer, computer.held);
   const heldComputer = heldSpecOf(launch, loopComputer);
-  // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv).
-  const bashPolicy = bashPolicyOf(body.toolSettings);
   // The computer's tools are the run's own host tools, as on every harness: the host's codemode (meta-tools.ts) calls them
   // as `tools.<name>`, each a nested call, gated and recorded as the model's own call is. A computer that replaced an
   // earlier claim's holds its acts to what it showed. Its read answers a path under .agents/skills/ from the claim's skills.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), toolSettings: body.toolSettings, ...(computer.replaced ? { replaced: true } : {}) });
   mark("child.tools", at);
   filedIn = tools.filed;
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
@@ -913,43 +946,6 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     holds.hold({ checkout });
   }
 
-  // The run's model route: its model through routeOf (NEVER re-resolved — the launch's model, pinned at start), the catalog
-  // price with tiers for the cap, and the proxy's price (pi-ai calculateCost, tiered).
-  // pi speaks both of main's wires: an OpenAI-family model's route is OpenAI's Responses itself.
-  // The runner's one redactor (run.redact) goes to the route's translation and to the session's model proxy: a provider's
-  // error that echoes a secret reaches pi's record with none in it, on any route.
-  // The run's secrets for this claim, read from the one store (never this process's environment or a pipe): the keys its
-  // tools unlock and its model needs, scoped to the run as the old per-run environment was, so one run's keys never reach
-  // another's on this runner (claim-secrets.ts). MCP credentials are the other per-claim secret and come through mcp-claim.
-  at = stepNow();
-  const toolEnv = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, revisionRow as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
-  // The run's own model key, when its caller handed one (model_key, sealed in its launch): opened at every claim, a reclaim
-  // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
-  // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
-  const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId);
-  const keyed = keyedAtClaim(runKey);
-  if (keyed) withoutModelKeys(toolEnv);
-  if (runKey) holdRunKey(cut, runKey);
-  // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
-  layJevRunKey(toolEnv, runKey);
-  // A host tool that sends to the model gateway itself (fal) runs on this key alone too (claim-secrets.ts layGatewayRunKey).
-  layGatewayRunKey(toolEnv, runKey);
-  // The keys it opened join the run's one redactor before any tool or model request can echo one.
-  holdClaimed(cut, toolEnv);
-  // The route reads its model's key from the runner's environment, else the one the claim opened from the store: a key
-  // saved in Settings → Model keys runs the next run with no restart (withModelKeys). A run with its own key: that key.
-  const modelEnv = claimModelEnv(deps.env, [toolEnv], runKey, claim);
-  // Its tools' and model's keys (the runner's answer, in a run's own process): names counted, never a value.
-  mark("child.secrets", at, { count: Object.keys(toolEnv).length });
-  at = stepNow();
-  // A held run its model kept from running at its create is never routed (heldRefusedRoute): its model's route chooses no
-  // model and reads no key, so a key saved since runs a new run, never this one. Its claim lays only the keys any claim
-  // of the run lays (its tools', a key handed with it: claimSecrets lays it no model key), routes no subagent tier and
-  // takes no learning step (below).
-  const route = heldRefusal !== undefined ? heldRefusedRoute(heldModelOf(body.model), heldRefusal) : await deps.routeOf(modelAskOf(launch.model, body.model), modelEnv, "default", PI_WIRES, undefined, cut);
-  await planBeforeRun(modelEnv, route.provider.plan ? { provider: PLAN_PROVIDER } : undefined);
-  mark("child.route", at);
-  at = stepNow();
   // The run's models of other tiers, for its learned workflows' nodes of a tier (learnedTierRoutes, filled once the seed's
   // lay chose the workflows, below): read when the session opens (pi.ts options.tiers), each on a proxy of its own.
   const tierRoutes = new Map<string, ModelRoute>();
@@ -1175,14 +1171,13 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // environment line first (environment.ts, as pi installs it before every other section), then the revision's
   // instructions with its own skills through skills.ts promptOf, the output schema it answers in (answer-json.ts
   // outputContract), what the agent learned (learning.ts learnedBlock, from the launch's learning start — the # Learned
-  // section decided once at launch, so the runner reads no learning rows), then the effort guidance (the launch's effort,
-  // never this process's environment). The one path for every harness.
+  // section decided once at launch, so the runner reads no learning rows), the launch's effort its thinking level alone (it
+  // adds nothing to the prompt). The one path for every harness.
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it).
   const seeded = start && !seedFailed(start) ? { section: start.section } : undefined;
   // A computer the claim did not start (every tool of it set to deny: ClaimComputer.off) has its kind's skill named to no one.
   const skills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const instructions = promptOf((body.instructions ?? "").trim(), skills, skillTexts, { onDemand: movedProject || readsSkills(granted) });
-  const guidance = effortGuidance(launch.effort);
   // The run's clock: a template eval case's (EvalFakes.now), else the real one.
   const now = fakes?.now;
   // A run's own process reads no trigger's row: its runner answers the zone (held.ts runZone).
@@ -1191,7 +1186,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // The folder is named by its absolute name in a computer (/workspace), whose shell's home is the computer's own: a local
   // folder's shell has the folder as its home, and its path, one per run, would split the prompt's cache across runs.
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
-  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, outputSchema: body.outputSchema, learned: seeded, guidance });
+  const system = systemPrompt({ environment: environmentLine(now, zone, folder), note: checkout?.note, instructions, outputSchema: body.outputSchema, learned: seeded });
 
   // The subagent tool, one of the session's own tools (no extension of its own): a child's tools are a subset of the
   // revision's grants (each by its session name: an MCP tool's wire name, the browser's registrations), its model the

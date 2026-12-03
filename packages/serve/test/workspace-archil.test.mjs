@@ -345,7 +345,7 @@ test("archil: a run's shell under a bash policy runs each command with no networ
   const shellNetworks = async (bashPolicy) => {
     const disk = new FakeArchilDisk();
     const workspace = archilWorkspace(disk, ROOT);
-    const run = await runHands(workspace, undefined, { mode: 2, context: BACKGROUND_CONTEXT, ...(bashPolicy === undefined ? {} : { bashPolicy }) });
+    const run = await runHands(workspace, undefined, { mode: 2, context: BACKGROUND_CONTEXT, ...(bashPolicy === undefined ? {} : { toolSettings: { bash: { policy: bashPolicy } } }) });
     await run.hands.exec("true", { timeoutS: 10 });
     await run.executors.bash({ command: "true" }, {});
     // The server's own exec on the folder (a checkout's fetch): the run's Workspace itself, not the shell's.

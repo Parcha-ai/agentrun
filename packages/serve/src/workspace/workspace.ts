@@ -166,6 +166,10 @@ export const GREP_LINE_MAX = 500;
 /** exec's default cap on stdout, and on stderr, each. */
 export const EXEC_OUTPUT_MAX = 16 * 1024 * 1024;
 
+/** A Workspace's file calls alone: what pi's file tools reach a place's files by (pi-env.ts), the run's folder or, in a
+ *  computer, the computer's own files at their absolute paths (attach.ts boxFiles). */
+export type FilePort = Pick<Workspace, "read" | "write" | "append" | "stat" | "list" | "mkdir" | "remove">;
+
 /** A run's folder: every path is relative to its root. */
 export interface Workspace {
   /** The bytes of file `path`, or `length` of them from `offset` (a range past the end gives what is there). */
