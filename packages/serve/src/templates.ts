@@ -1227,7 +1227,7 @@ export function applyBodyOf(p: Package, body: Json): { parameters: Json; grants:
  *  (gatewayUnserved), else it is not used and a warning says why. With no `prefer`, or one skipped there, the server's model for its tier (hostModel: AGENT_MODEL_FAST, AGENT_MODEL
  *  or AGENT_MODEL_STRONG, else the default of a model key it holds), unless that is a gateway's own id with no provider,
  *  which no definition can name: then no model, and the agent runs on its harness's default (hostModel with no tier:
- *  AGENT_MODEL_PI for pi, else AGENT_MODEL), with a warning only when the tier's model is not that default. No model
+ *  AGENT_MODEL_PI for pi, AGENT_MODEL_CODEX for codex, else AGENT_MODEL), with a warning only when the tier's model is not that default. No model
  *  either when the package names none or the server has none. */
 export async function packageModel(env: NodeJS.ProcessEnv, model: Package["model"], harness: string): Promise<{ model?: string; warning?: string; refused?: { why: string; fix: string } }> {
   if (!model) return {};
