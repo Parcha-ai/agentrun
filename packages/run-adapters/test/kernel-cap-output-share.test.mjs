@@ -67,13 +67,28 @@ test("under a model key that holds less than the cap, a share is sized on the ke
   assert.equal((await judge(3)).outputTokensMax, 65_535, "the whole $3 for model requests buys the ceiling");
 });
 
-test("a key with less left than the floor costs refuses the request for room, though the cap has room", async () => {
+test("a key with less left than the floor costs, and nothing out, refuses the request for good, though the cap has room", async () => {
   // $3 cap, its key $1.50, $1 already spent on model requests: the key has $0.50, the cap $2. 32,768 tokens cost $0.54
-  // at the gateway, so the request is refused here, never sent to be refused there.
+  // at the gateway, so the request is refused here, never sent to be refused there; no raise of the cap adds to the key.
   const verdict = await judge(3, { spentUsd: 1 }, { modelKeyUsd: () => 1.5 });
   assert.ok("refuse" in verdict, JSON.stringify(verdict));
   assert.match(verdict.refuse, /budget for model requests \(\$1\.50\) has \$0\.50 left/);
-  assert.notEqual(verdict.forGood, true, "for room: a raise lets it go on");
+  assert.equal(verdict.forGood, true);
+});
+
+test("a key another request holds part of refuses for room with its figures, so the run waits for that request", async () => {
+  // $3 cap, its key $1: one request out holds ~$0.61 of it, so a second does not fit the key though the cap has room.
+  // Refused for room with figures (run-cap.ts roomOf asks again once the first settles), never for good.
+  const first = await judge(3, {}, { modelKeyUsd: () => 1 });
+  const second = await judge(3, { inFlight: [{ model: NEON.id, holdUsd: first.holdUsd, inputTokensMax: INPUT, outputTokensMax: first.outputTokensMax }] }, { modelKeyUsd: () => 1 });
+  assert.ok("refuse" in second, JSON.stringify(second));
+  assert.equal(second.forGood, false);
+  assert.ok(second.figures && second.figures.heldUsd > 0, JSON.stringify(second));
+});
+
+test("a decision is billed on its own provider, never judged against the run's model key", async () => {
+  const verdict = await judge(3, { model: "decision:d1", spentUsd: 1.5 }, { modelKeyUsd: () => 1.5, modelOf: (id) => (id === "decision:d1" ? NEON : NEON) });
+  assert.ok(!("refuse" in verdict), JSON.stringify(verdict));
 });
 
 test("what the run spent on its own tools and time is no key spend: it shrinks no share sized on the key", async () => {

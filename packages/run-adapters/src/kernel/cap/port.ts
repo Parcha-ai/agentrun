@@ -13,6 +13,9 @@ import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 
 /** The cap's refusal as the runner takes it: its words, its code, and what the run's end is decided from (parkOf): for
  *  good, or for room with its figures. */
+/** The model id a decision is booked under (run-cap.ts decisions): `decision:<id>`, priced by its own model there. */
+export const DECISION_KEY = "decision:";
+
 const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.code, forGood: error.forGood, ...(error.figures ? { figures: error.figures } : {}) });
 
 export interface BeforeRequestOptions {
@@ -156,7 +159,8 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // What it sizes from is what the run has not spent (its requests in flight are its share's other parts), and no more
     // than its model key has left (modelKeyUsd: the key's spend is the runner's, its model requests'). Any model request
     // is judged against that key as well as the cap.
-    const keyUsd = options.modelKeyUsd?.();
+    // A decision (DECISION_KEY) or paid call is billed on its own provider's credentials, never on the run's model key.
+    const keyUsd = request.model.startsWith(DECISION_KEY) ? undefined : options.modelKeyUsd?.();
     const keySpent = isFigure(request.spentUsd) ? request.spentUsd - absorbedUsd : null;
     const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: keySpent, heldUsd: inFlight } : undefined;
     const unspent = Math.min(room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0), key ? key.capUsd - key.spentUsd : Infinity);
@@ -195,8 +199,9 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
 }
 
 /** `sized`, admitted by the cap as `capped`, judged against the run's model key (`key`: what it holds, what its model
- *  requests spent and hold): the cap's verdict when the key holds it, else the key's lower output and its hold. Refused
- *  for room, in words that name the key's budget, when the key cannot hold its least. */
+ *  requests spent and hold): the cap's verdict when the key holds it, else the key's lower output and its hold. When the
+ *  key cannot hold its least, refused in words that name the key's budget: for room while other requests hold part of
+ *  it, else for good. */
 function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.judge>, key: { capUsd: number; spentUsd: number; heldUsd: number }): ReturnType<typeof capRule.judge> {
   let keyed: ReturnType<typeof capRule.judge>;
   try {
@@ -204,7 +209,11 @@ function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.jud
   } catch (error) {
     if (!(error instanceof CapRefused)) throw error;
     const left = Math.max(0, key.capUsd - key.spentUsd - key.heldUsd);
-    throw new CapRefused(`The run's budget for model requests (${money(key.capUsd)}) has ${money(left)} left, less than one more request on ${sized.model.id} needs. Raise the run's budget for model requests to continue.`, { forGood: false, spentUsd: key.spentUsd });
+    const words = `The run's budget for model requests (${money(key.capUsd)}) has ${money(left)} left, less than one more request on ${sized.model.id} needs`;
+    // With its other requests out, for room with the key's figures: the run waits for them to settle and asks again
+    // (run-cap.ts roomOf). With none out, for good: the key is minted once and no raise of the cap adds to it.
+    if (key.heldUsd > 0 && error.figures) throw new CapRefused(`${words}. It goes on once the requests in flight settle.`, { forGood: false, spentUsd: key.spentUsd, figures: { ...error.figures, heldUsd: key.heldUsd } });
+    throw new CapRefused(`${words}, and raising the run's cap does not add to it.`, { forGood: true, spentUsd: key.spentUsd });
   }
   return keyed.outputTokensMax !== undefined && (capped.outputTokensMax === undefined || keyed.outputTokensMax < capped.outputTokensMax) ? { ...capped, outputTokensMax: keyed.outputTokensMax, heldUsd: keyed.heldUsd } : capped;
 }

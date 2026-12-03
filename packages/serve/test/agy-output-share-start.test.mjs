@@ -104,3 +104,14 @@ test("under limits, the time budget is no model budget, but a model allowance is
   // A key of other_usd $0.50 and a $1 Google allowance: $1.50 for model requests.
   assert.equal(modelKeyUsdOf({ timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "google", usd: 1 }, { provider: "daytona", usd: 3 }] }, new Set(["daytona"])), 1.5);
 });
+
+test("the key's budget holds only while the run holds its own key: a key a message hands it later counts from then", async () => {
+  const { launchAllowancesOf } = await import("../dist/run-limits.js");
+  let holds = false;
+  const launch = { limits: { timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "google", usd: 1 }, { provider: "daytona", usd: 3 }] } };
+  const { modelKeyUsd } = launchAllowancesOf(launch, new Set(["daytona"]), () => holds);
+  assert.equal(modelKeyUsd(), undefined, "on the server's keys: the cap alone");
+  holds = true;
+  assert.equal(modelKeyUsd(), 1.5, "on its own key: other_usd and the model allowances");
+  assert.equal(launchAllowancesOf({}, new Set(), () => true).modelKeyUsd, undefined, "no limits: no key budget");
+});
