@@ -8087,6 +8087,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateInlineToolQuotasItem]
+    pane: Literal["codex"]
 
 
 class ExternalRef(TypedDict):
@@ -8598,6 +8599,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold_minutes: int
     run_id: str
     tool_quotas: list[RunCreateToolQuotasItem]
+    pane: Literal["codex"]
     trigger_firing: RunCreateTriggerFiring
 
 

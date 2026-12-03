@@ -1,5 +1,7 @@
 import { decidingNow, decisionPlaces, modelsInFlight } from "./in-flight.js";
 import { driverPin } from "./graph-view.js";
+import { paneAttach, proxyAgentAttach } from "./agent-attach.js";
+import { CODEX_TUI_FLAG, paneIssues } from "./attach-clis.js";
 import { CALLS_PAGE_ROWS } from "./timeline/index.js";
 import { prepareProjectSkillEdit } from "./source-sync/skill-edits.js";
 import { sourceSyncOf } from "./source-sync/types.js";
@@ -317,7 +319,7 @@ const MAX_WAIT_MS = 25_000;
 const FILE_LIST_BATCH = 64;
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane"] as const;
 /** How often the server fails the runs still queued while no runner here can take them (runner/presence.ts). */
 const REFUSED_SWEEP_MS = 2_000;
 /** How long the server's stop waits for a ChatGPT sign-in it cancelled to end (ChatGPTPlan.close): one past its code's
@@ -5377,8 +5379,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"]);
-    issues.push(...holdIssues(body));
+    const issues = unknownFields(body, ["input", "revision", "file_ids", "effort", "max_cost_usd", "limits", "quote_id", "learning", "archil_disk", "repo", "workflow_first", "hold", "hold_minutes", "pane", "labels", "run_id", "tool_quotas", "raises", "cap_pricing", "ceiling_usd"]);
+    issues.push(...holdIssues(body), ...paneIssues(body));
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
     if (body.archil_disk !== undefined) {
@@ -8111,6 +8113,27 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (names && !names.has(hostName(req.headers.host) ?? "")) return deny("403 Forbidden");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (options.shareHost) return deny("404 Not Found");
+    // EXPERIMENTAL (agent-attach.ts): the owner's own Codex TUI attaching to a pane's live Codex session (a launch's
+    // pane), on the server's token: the run's runner handed the session over in the store, its token sealed. The socket
+    // ends with the session's claim.
+    const agentAttach = /^\/v2\/runs\/([^/]+)\/attach\/(codex)$/.exec(raw);
+    if (agentAttach && process.env[CODEX_TUI_FLAG] === "1") {
+      if (!ID.test(agentAttach[1]!)) return deny("404 Not Found");
+      if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
+      const runId = agentAttach[1]!;
+      let piping = false;
+      void (async () => {
+        // A parked pane is woken, and its session waited for, while the socket stays open.
+        const gone = new AbortController();
+        socket.once("close", () => gone.abort());
+        const handover = await paneAttach(store, sealKey, runId, "codex", { signal: gone.signal });
+        if (!handover) return deny("404 Not Found");
+        if (socket.destroyed || closing) return void socket.destroy();
+        viewers.watch(socket, async () => !(await runOver(store, runId)));
+        proxyAgentAttach(req, socket, head, handover, reachForRun(reach, runId), () => { piping = true; });
+      })().catch(() => (piping ? void socket.destroy() : deny("500 Internal Server Error")));
+      return;
+    }
     // API-only: paired computers are the console's (Settings), and refused with it, whose tokens the attach socket takes as
     // unknown there (machinesOnly). A run's hosted machine that dials still reaches it, and a run's computer live view takes
     // its viewer credential (below); a browser's live view stays the console's.

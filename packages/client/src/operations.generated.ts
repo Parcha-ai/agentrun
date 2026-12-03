@@ -1036,6 +1036,7 @@ export type RunCreateInline = {
     ask?: boolean;
     reason?: string;
   }>;
+  pane?: "codex";
 };
 
 export type ExternalRef = {
@@ -1140,6 +1141,7 @@ export type RunCreate = {
     ask?: boolean;
     reason?: string;
   }>;
+  pane?: "codex";
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;

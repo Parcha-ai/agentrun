@@ -1616,7 +1616,7 @@ export interface SealedKeyRow {
 }
 
 /** The tables the store keeps a sealed value in: each a plane of the server's secrets. */
-export type SealedPlane = "sealed_keys" | "mcp_servers" | "mcp_oauth_pending" | "trigger_settings" | "sign_ins" | "sign_in_tombstones" | "computer_viewers" | "run_launch";
+export type SealedPlane = "sealed_keys" | "mcp_servers" | "mcp_oauth_pending" | "trigger_settings" | "sign_ins" | "sign_in_tombstones" | "computer_viewers" | "agent_attaches" | "run_launch";
 
 /** One sealed value the store keeps: its plane, where in it (its row's key, by column), the AAD it was sealed under (the
  *  store's documented one for that table: store/seal.ts aadOf, or trigger_settings|<adapter>|<scope>|<field>), and its
@@ -2108,6 +2108,25 @@ export interface LiveViewers {
   of(runId: string): Promise<LiveViewerRow[]>;
 }
 
+/** The agent CLIs whose own TUI may attach to a held run's live session (EXPERIMENTAL, agent-attach.ts). */
+export type AttachCli = "codex";
+
+/** A held run's live agent session as the store keeps it: one row per (run, CLI), its token sealed
+ *  (sealedAt.agentAttach), `host` where it answers on a runner on another host than the server (none: the server's own
+ *  machine), `at` the store's clock when it was put, `runner` the claim's holder. */
+export type AgentAttachRow = { cli: AttachCli; host?: string; port: number; sealed: Uint8Array; at: number; runner: string };
+
+/** The live agent sessions' hand-overs (agent-attach.ts): the runner puts and drops them under its claim, the server
+ *  reads them. Fenced as LiveViewers are: gone with the run's end, a take or reclaim, and the run's delete. */
+export interface AgentAttaches {
+  /** The runner's put under its claim, upsert on (run_id, cli): false when the claim is stale, nothing written. */
+  put(claim: Claim, row: { cli: AttachCli; host?: string; port: number; sealed: Uint8Array }): Promise<boolean>;
+  /** The runner's drop of `cli`'s row (every row with none), fenced by its claim's epoch. */
+  drop(claim: Claim, cli?: AttachCli): Promise<void>;
+  /** The server's read: the run's rows of its epoch, under a live claim, by its runner. */
+  of(runId: string): Promise<AgentAttachRow[]>;
+}
+
 /** Who opens the store. The server sets the schema up at its start and holds the store's owner lock (one server per
  *  store); a runner never sets anything up, and refuses a schema version it does not know. */
 export type StoreRole = "server" | "runner";
@@ -2139,6 +2158,7 @@ export interface Store {
   readonly mcp: Mcp;
   readonly live: Live;
   readonly liveViewers: LiveViewers;
+  readonly agentAttaches: AgentAttaches;
   readonly learning: Learning;
   /** The server's tool settings and any other server setting it keeps (design 2.1): one JSON value per key. */
   readonly settings: Settings;

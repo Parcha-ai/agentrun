@@ -363,6 +363,24 @@ export const LEARNING_ROWS: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS learning_records_run ON learning_records (run_id)",
 ];
 
+/** A held run's live agent session a person's own agent CLI attaches to (EXPERIMENTAL, agent-attach.ts): one row per
+ *  run and CLI (`cli`: "codex"), where the session answers (`host`, a runner's live host, none for the server's own
+ *  machine, live-reach.ts; `port`) and its token sealed (sealedAt.agentAttach), written under the claim of `runner` at
+ *  `epoch`. Gone with the run's end, a take or reclaim at a newer epoch, the session's stop, and the run. A table no
+ *  earlier build reads: in STORE_DDL, and made at a server open on a store an earlier build of this version made, as
+ *  HAND_BACKS is; a runner that finds none hands over no session (the attach is refused, the run goes on). */
+export const AGENT_ATTACHES = `CREATE TABLE IF NOT EXISTS agent_attaches (
+    run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,
+    cli TEXT NOT NULL CHECK (cli IN ('codex')),
+    host TEXT,
+    port INTEGER NOT NULL,
+    sealed BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    runner TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    PRIMARY KEY (run_id, cli)
+  ) STRICT`;
+
 /** Each claim of a run (store.runAttempts, RunAttemptRow): the turn it works and its attempt at it, why the attempt before
  *  was cut (`cause`: drain, crash, lease_lapse, retry; null on a turn's first), why this one let the run go unfinished
  *  (`cut`), its runner, the run's state it took the run from, the first journal entry id it could write
@@ -959,6 +977,7 @@ export const STORE_DDL: readonly string[] = [
   HAND_BACKS,
   HAND_BACKS_AT,
   HAND_BACKS_RUN,
+  AGENT_ATTACHES,
   COMPUTER_INTERVALS,
   COMPUTER_INTERVALS_RUN,
   RUN_ATTEMPTS,

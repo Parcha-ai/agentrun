@@ -1,0 +1,40 @@
+#!/usr/bin/env node
+// A stand-in for `codex app-server` (pane-loop.test.mjs), as far as a pane reads one: it says where it listens as Codex's
+// does, takes WebSocket clients, and keeps one thread file in its home's sessions/. At start it writes a line saying how
+// many lines the file had (a restored home has the earlier claims' lines), connects once to its environment (the
+// environments.toml url) with an initialize, and sends one model request through the provider config.toml names.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { WebSocket, WebSocketServer } from "ws";
+
+const home = process.env.CODEX_HOME;
+const thread = join(home, "sessions", "2026", "11", "30", "rollout-pane.jsonl");
+mkdirSync(join(home, "sessions", "2026", "11", "30"), { recursive: true });
+const seen = existsSync(thread) ? readFileSync(thread, "utf8").split("\n").filter(Boolean).length : 0;
+appendFileSync(thread, `${JSON.stringify({ seen })}\n`);
+const report = (what) => appendFileSync(join(home, "stand-in.log"), `${what}\n`);
+
+const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+server.on("connection", (ws) => ws.on("message", (data) => ws.send(data.toString())));
+server.on("listening", () => console.error(`codex app-server listening on: ws://127.0.0.1:${server.address().port}`));
+
+const url = /url = "([^"]+)"/.exec(readFileSync(join(home, "environments.toml"), "utf8"))[1];
+const env = new WebSocket(url);
+env.on("open", () => env.send(JSON.stringify({ id: 1, method: "initialize", params: { clientName: "codex-environment", resumeSessionId: null } })));
+env.on("message", (data) => {
+  report(`environment answered ${data.toString()}`);
+  env.close();
+});
+env.on("error", (error) => report(`environment error ${error.message}`));
+
+const config = readFileSync(join(home, "config.toml"), "utf8");
+const base = /base_url = "([^"]+)"/.exec(config)[1];
+const model = /^model = "([^"]+)"/m.exec(config)[1];
+const key = process.env[/env_key = "([^"]+)"/.exec(config)[1]];
+const answer = await fetch(`${base}/responses`, {
+  method: "POST",
+  headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+  body: JSON.stringify({ model, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], stream: true }),
+}).then(async (r) => `${r.status} ${(await r.text()).length}`, (error) => `failed ${error.message}`);
+report(`model answered ${answer}`);
+writeFileSync(join(home, "stand-in.ready"), "1");

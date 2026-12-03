@@ -22,6 +22,7 @@ import { CAP_TOLERANCE, money } from "./cap.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, raisedLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { heldRefused, holdOf } from "./computer-held.js";
+import { paneOf } from "./attach-clis.js";
 import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
@@ -209,6 +210,7 @@ export async function message(
   if (isObject(launchBody) && launchBody.cli_learning) throw new ApiError("not_continuable", "Continue in the original CLI session.");
   if (isObject(launchBody) && launchBody.sdk) throw new ApiError("not_continuable", "Backend SDK runs are single-task sessions. Start a new SDK call for another task.");
   if (nativeOf(launchBody)) throw new ApiError("input_invalid", "Native jobs do not support in-session steering or follow-up messages. Start a new native run.");
+  if (isObject(launchBody) && launchBody.pane !== undefined) throw new ApiError("not_continuable", "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`.");
   // A held run its model kept from running at its create never runs its agent: a message would be its first turn (taken at
   // a start, or opening it again once it ended), so it is refused as its start is (computer-held.ts).
   const heldModel = readLaunchBody(launchBody)?.hold?.refused;
@@ -1043,6 +1045,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (hold !== undefined && "field" in hold) throw invalid([hold]);
   // A workflow's loop opens no held computer and takes no start or release: its run holds nothing.
   if (hold !== undefined && revision.kind === "workflow") throw invalid([{ field: "hold", reason: "not_an_option", message: "hold is for an agent's run: a workflow run does not hold its computer for its owner." }]);
+  // A pane (attach-clis.ts): an agent's run whose computer is a sandbox, every command of its session run there.
+  const pane = paneOf(body, (settingOfDefinition(rbody as { computer?: unknown; place?: unknown })?.computer ?? computerOfPlace(place)).kind);
+  if (pane !== undefined && typeof pane !== "string") throw invalid([pane]);
+  if (pane !== undefined && revision.kind === "workflow") throw invalid([{ field: "pane", reason: "not_an_option", message: "pane is for an agent's run: a workflow run is no CLI session." }]);
   // Checked as pinned: an earlier revision with no pin is pinned now, once (StartDeps.pinFirst); one that could not be, as
   // its server could not be listed, is refused with the rest (runnable). A held run kept from running by its model alone
   // is not refused: those words ride its hold, for its start to answer (computer-held.ts).
@@ -1124,6 +1130,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(archilDisk ? { archilDisk } : {}),
     ...(hold ? { hold: modelRefused ? { ...hold, refused: modelRefused } : hold } : {}),
     ...(toolQuotas ? { toolQuotas } : {}),
+    ...(pane ? { pane } : {}),
   };
   return { launch, revision };
 }
