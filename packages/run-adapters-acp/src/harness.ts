@@ -174,10 +174,11 @@ interface Runtime {
   counted: Set<string>;
   /** The permission call ids this agent process's requests took: each request of the open turn takes one of its own. */
   claimed: Set<string>;
-  /** Under ownTools "refused": the launch's way down to the agent's own process, once found (agentWay), and one look at
-   *  the processes below the launch (the watch's tick). */
+  /** Under ownTools "refused": the launch's way down to the agent's own process, once found (agentWay) by ownFind after
+   *  the agent answered initialize, one look at the processes below the launch (the watch's tick), and the find. */
   ownWay?: ReadonlySet<number>;
   ownLook?: () => void;
+  ownFind?: () => void;
   ownIds: Set<string>;
   /** The calls an update named under another server than ours, by the recipe's server field (otherServer): the server
    *  it named, which the host gate's question about the call says. */
@@ -875,14 +876,19 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
           const layers = agent.layers;
           const look = () => {
             const below = ownProcesses(pid);
-            rt.ownWay ??= agentWay(pid, argvOf(pid), below, layers, own);
-            const way = rt.ownWay;
+            // Kept only once the start has found it (rt.ownFind, after initialize): until then it is read afresh on
+            // each look. A launcher script read before it execs another program (`/bin/sh launch.sh`) has the shape of
+            // an agent run by its #! line, and a way kept from that look would let what it runs pass for the agent.
+            const way = rt.ownWay ?? agentWay(pid, argvOf(pid), below, layers, own);
             if (!way) return;
             const stray = strayOf(below, way, bridge);
             // Named by the file it runs alone: its arguments can carry anything, a key among them, and never reach the run.
             if (stray) trip(rt, `${recipe.label ?? recipe.id} started a process of its own (${JSON.stringify(stray.exe ? basename(stray.exe).slice(0, 80) : `pid ${stray.pid}`)}) though its own tools are refused`, { pid: stray.pid });
           };
           rt.ownLook = look;
+          rt.ownFind = () => {
+            rt.ownWay = agentWay(pid, argvOf(pid), ownProcesses(pid), layers, own);
+          };
           const watch = setInterval(look, OWN_WATCH_MS);
           watch.unref();
           const stop = () => clearInterval(watch);
@@ -911,8 +917,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       // The agent answered, so its own process runs: under ownTools "refused" it is found now, or never. A command that
       // runs another program (a launcher script) leaves no process the launch can name as the agent's, and what that
       // starts could not be told from the agent: the start is refused before any session opens.
-      if (rt.ownLook) {
+      // It is read from the processes as they are now that it answered, never from a look taken while its launch was
+      // still starting.
+      if (rt.ownLook && rt.ownFind) {
         for (let tries = 0; !rt.ownWay && !tripped && tries < OWN_FIND_TRIES; tries += 1) {
+          rt.ownFind();
           rt.ownLook();
           if (!rt.ownWay) await new Promise((resolve) => setTimeout(resolve, OWN_WATCH_MS));
         }

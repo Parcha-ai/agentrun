@@ -4,13 +4,55 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 
 /** One process the agent started (a child, or a child's child): its pid, its parent's, the file it runs
- *  (/proc/<pid>/exe) and its arguments. A process that ended while it was read is left out. */
+ *  (/proc/<pid>/exe), its arguments, and whether what it runs cannot be read yet (`pending`). A process that ended
+ *  while it was read is left out. */
 export interface OwnProcess {
   readonly pid: number;
   readonly parent: number;
   readonly exe: string | undefined;
   readonly argv: readonly string[];
+  /** What it runs cannot be read yet: forked and not yet exec'd (the kernel's PF_FORKNOEXEC), so its exe and arguments
+   *  are still its parent's, or in its exec with no arguments set yet. Optional: a process read without it is taken
+   *  as read. */
+  readonly pending?: boolean;
+  /** How long ago it started, in ms (/proc/<pid>/stat's start time against /proc/uptime); undefined when unreadable. */
+  readonly ageMs?: number;
 }
+
+/** The kernel's per-task flag for a process forked that has not yet exec'd (include/linux/sched.h): set by fork, cleared
+ *  by exec. Field 9 of /proc/<pid>/stat. */
+const PF_FORKNOEXEC = 0x40;
+/** The unit of /proc/<pid>/stat's start time (field 22): USER_HZ, 100 on Linux, fixed for userspace. */
+const USER_HZ = 100;
+/** How long a process whose program cannot be read yet (pending) is let be: a fork reaches its exec in far less, even on
+ *  a loaded host. One still pending after this is judged as it reads (strayOf), so a forked copy of the agent that never
+ *  execs, and works on its own, is found. */
+export const EXEC_GRACE_MS = 1_000;
+
+/** /proc/<pid>/stat's flags and start time; undefined when it cannot be read. */
+const statOf = (read: (path: string) => string, proc: string, pid: number): { forked: boolean; start: number } | undefined => {
+  let stat: string;
+  try {
+    stat = read(join(proc, String(pid), "stat"));
+  } catch {
+    return undefined;
+  }
+  // The name (field 2) is in parentheses and may hold spaces or parentheses: the fields after the last ")" are 3 on.
+  const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+  const flags = Number(fields[6]);
+  return { forked: Number.isInteger(flags) && (flags & PF_FORKNOEXEC) !== 0, start: Number(fields[19]) };
+};
+
+const uptimeMs = (read: (path: string) => string, proc: string): number | undefined => {
+  try {
+    const seconds = Number(read(join(proc, "uptime")).split(/\s+/)[0]);
+    return Number.isFinite(seconds) ? seconds * 1000 : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const readText = (path: string) => readFileSync(path, "utf8");
 
 /** Whether this host's /proc lists a process's children (Linux with CONFIG_PROC_CHILDREN): only then are an agent's
  *  processes read. */
@@ -44,14 +86,18 @@ const childrenOf = (proc: string, pid: number): number[] => {
 };
 
 /** Every process below `pid` (its children, theirs, and so on; not `pid` itself), at most `cap` of them. */
-export function ownProcesses(pid: number, { proc = "/proc", cap = 256 }: { proc?: string; cap?: number } = {}): OwnProcess[] {
+export function ownProcesses(pid: number, { proc = "/proc", cap = 256, read = readText }: { proc?: string; cap?: number; read?: (path: string) => string } = {}): OwnProcess[] {
   const seen = new Set<number>([pid]);
   const queue: [number, number][] = childrenOf(proc, pid).map((child) => [child, pid]);
   const out: OwnProcess[] = [];
+  const now = uptimeMs(read, proc);
   while (queue.length && out.length < cap) {
     const [child, parent] = queue.shift()!;
     if (seen.has(child)) continue;
     seen.add(child);
+    // Its flags are read before and after its file and arguments: a process that exec'd between those reads, read
+    // with only one of them, would pair its parent's arguments with a cleared fork flag.
+    const before = statOf(read, proc, child);
     let exe: string | undefined;
     try {
       exe = readlinkSync(join(proc, String(child), "exe"));
@@ -60,11 +106,15 @@ export function ownProcesses(pid: number, { proc = "/proc", cap = 256 }: { proc?
     }
     let argv: string[] = [];
     try {
-      argv = readFileSync(join(proc, String(child), "cmdline"), "utf8").split("\0").filter((arg, i, all) => i < all.length - 1 || arg !== "");
+      argv = read(join(proc, String(child), "cmdline")).split("\0").filter((arg, i, all) => i < all.length - 1 || arg !== "");
     } catch {
       continue;
     }
-    out.push({ pid: child, parent, exe, argv });
+    const after = statOf(read, proc, child);
+    const pending = Boolean(before?.forked || after?.forked) || argv.length === 0;
+    const start = after?.start ?? before?.start;
+    const ageMs = now !== undefined && start !== undefined && Number.isFinite(start) ? Math.max(0, now - (start * 1000) / USER_HZ) : undefined;
+    out.push({ pid: child, parent, exe, argv, pending, ...(ageMs !== undefined ? { ageMs } : {}) });
     queue.push(...childrenOf(proc, child).map((grandchild): [number, number] => [grandchild, child]));
   }
   return out;
@@ -111,7 +161,11 @@ export function agentWay(root: number, rootArgv: readonly string[], below: reado
 
 /** The first process below the launch that is neither on the way down to the agent (agentWay: the launch's own layers
  *  and the agent) nor `allowed` (our MCP bridge, for a recipe on MCP over stdio): one the agent started. A layer of the
- *  launch that forks is on the way, and never a stray; anything else below is, whatever it runs. */
-export function strayOf(below: readonly OwnProcess[], way: ReadonlySet<number>, allowed: (p: OwnProcess) => boolean): OwnProcess | undefined {
-  return below.find((p) => !way.has(p.pid) && !allowed(p));
+ *  launch that forks is on the way, and never a stray; anything else below is, whatever it runs.
+ *  A process whose program cannot be read yet (pending: forked and not exec'd, or in its exec) is let be for its first
+ *  `graceMs`: until it execs it shows its parent's file and arguments, so our bridge, read between its fork and its
+ *  exec, would show the agent's. Past that, or with no age read, it is judged as it reads, so a copy that never execs is
+ *  still found. */
+export function strayOf(below: readonly OwnProcess[], way: ReadonlySet<number>, allowed: (p: OwnProcess) => boolean, graceMs = EXEC_GRACE_MS): OwnProcess | undefined {
+  return below.find((p) => !way.has(p.pid) && !(p.pending && p.ageMs !== undefined && p.ageMs < graceMs) && !allowed(p));
 }
