@@ -75,23 +75,31 @@ const policy = {
   usageOf: () => undefined,
 };
 
-/** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on. */
-async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers } = {}) {
+/** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
+ *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
+ *  the test's. */
+async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy } = {}) {
   const sent = [];
   const logs = [];
+  const peerAt = [];
+  const credentialAt = [];
   const p = await startModelProxy({
-    policy, model: 'session-model', origin: 'https://provider.invalid', credential: () => PROVIDER, price: () => 0,
-    log: (message, detail) => logs.push(JSON.stringify([message, detail ?? null])),
+    policy: own, model: 'session-model', origin: 'https://provider.invalid', price: () => 0,
+    credential: () => (credentialAt.push(Date.now()), PROVIDER),
+    log: (message, detail) => {
+      logs.push(JSON.stringify([message, detail ?? null]));
+      if (detail?.event === 'model_proxy.peer') peerAt.push(Date.now());
+    },
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
-    fetch: async () => {
-      sent.push(1);
-      return Response.json({ ok: true });
+    fetch: async (url, init) => {
+      sent.push({ at: Date.now(), url: String(url), headers: { ...(init?.headers ?? {}) } });
+      return Response.json({ ok: true, tokens: 1 });
     },
     ...(peers === null ? {} : { peers: peers ?? { mode, session } }),
   }, key);
   t.after(() => p.close());
   const peerLines = () => logs.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line));
-  return { p, sent, logs, peerLines, port: Number(new URL(p.url).port) };
+  return { p, sent, logs, peerLines, peerAt, credentialAt, port: Number(new URL(p.url).port) };
 }
 
 /** A node caller: waits for a line on stdin, then asks the proxy with `key` and prints the status. With `depth` it starts a
@@ -357,6 +365,78 @@ test("the check admits a socket the pin's child holds between fork and exec only
   assert.notEqual(exeOf(child), exeOf(harness.pid), 'the child had exec\'d by the time it was admitted');
 });
 
+/** Waits (at most 10 s) until `ready()` says so. */
+const until = async (ready, what) => {
+  for (const end = Date.now() + 10_000; !ready(); await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, what);
+};
+
+/** The test's policy, with a provider count (sent with the provider's credential headers, as Anthropic's is) and `seen`
+ *  told when the body is applied and when the credential's headers are laid. */
+const countingPolicy = (seen) => ({
+  ...policy,
+  countInput: { origin: 'https://provider.invalid', path: '/v1/count', body: (body) => body, headers: (sent) => sent, tokensOf: (answer) => answer.tokens },
+  apply: (body) => (seen.applied?.(), { ...body, model: 'session-model' }),
+  authHeaders: (credential) => (seen.laid?.(), { authorization: `Bearer ${credential}` }),
+});
+
+test("log-only, a request does not wait for the check: a verdict that takes its waits lands after the request was sent on and answered, and is logged then, once", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines, peerAt } = await proxyFor(t, { mode: 'log' });
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  // Its forked child holds the socket too and never execs: the check looks again every time it may (about 1.2 s in all)
+  // before it would refuse.
+  const child = Number((await harness.run('fork')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  assert.equal(await status(harness), '200');
+  assert.equal(sent.length, 1, 'sent on');
+  assert.deepEqual(peerLines(), [], 'answered before the verdict landed');
+  await until(() => peerLines().length > 0, 'the verdict lands');
+  const [, detail] = peerLines()[0];
+  assert.deepEqual([detail.verdict, detail.reason, detail.rescans], ['would_refuse', 'pid-chain', 10]);
+  assert.ok(sent[0].at < peerAt[0], `sent on (${sent[0].at}) before the verdict (${peerAt[0]})`);
+  assert.equal(await status(harness), '200', 'the same connection again');
+  assert.equal(peerLines().length, 1, 'one line for the connection');
+});
+
+test("enforced, a verdict that refuses is awaited before the provider's credential is read: nothing is sent, not even its token count, though the body was read and applied while the check ran", { skip: skipPy }, async (t) => {
+  const seen = { applied: [], laid: [] };
+  const own = countingPolicy({ applied: () => seen.applied.push(Date.now()), laid: () => seen.laid.push(Date.now()) });
+  const { p, port, sent, peerLines, peerAt, credentialAt } = await proxyFor(t, { policy: own });
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  const child = Number((await harness.run('fork')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  assert.equal(await status(harness), '403');
+  assert.deepEqual(sent, [], 'no request and no count reached the provider');
+  assert.deepEqual([credentialAt, seen.laid], [[], []], 'the credential was never read, and no header of it laid');
+  const [, detail] = peerLines()[0];
+  assert.deepEqual([detail.verdict, detail.reason, detail.rescans], ['refused', 'pid-chain', 10]);
+  assert.equal(seen.applied.length, 1, 'the body was read and applied');
+  assert.ok(seen.applied[0] < peerAt[0], `applied (${seen.applied[0]}) before the verdict (${peerAt[0]})`);
+});
+
+test("enforced, a verdict that admits after its waits: the body is applied while the check still waits, the credential is laid only once it admitted, and the count and the request carry it", { skip: skipPy }, async (t) => {
+  let child;
+  let parent;
+  const seen = { applied: [], laid: [] };
+  const own = countingPolicy({ applied: () => seen.applied.push(exeOf(child) === parent), laid: () => seen.laid.push(exeOf(child) === parent) });
+  const { p, port, sent, peerLines } = await proxyFor(t, { policy: own });
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  parent = exeOf(harness.pid);
+  // Its child holds the socket until it execs, 600 ms on: the check admits only after it looked again then.
+  child = Number((await harness.run('spawn 600')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  assert.equal(await status(harness), '200');
+  assert.deepEqual(seen.applied, [true], 'applied while the child had not exec\'d: before the verdict');
+  assert.equal(seen.laid[0], false, 'the credential laid after the child exec\'d: after the verdict');
+  assert.deepEqual(sent.map((s) => [new URL(s.url).pathname, s.headers.authorization]), [['/v1/count', `Bearer ${PROVIDER}`], ['/v1/test', `Bearer ${PROVIDER}`]]);
+  assert.deepEqual(peerLines(), []);
+});
+
 test("a socket the pinned process's child keeps across exec is refused at the first look, though the child lets go of it later: only a child that has not exec'd is waited for", { skip: skipPy }, async (t) => {
   const { p, port, sent, peerLines } = await proxyFor(t);
   const harness = proc(t);
@@ -599,6 +679,8 @@ test("log-only (the default) admits every connection enforce refuses, and logs e
     const outsider = await connected(t, port);
     await harness.run(`connect ${port}`);
     const statuses = [await status(harness), await status(outsider), (await caller(p.url, KEY, 1).go())];
+    // Log-only, a verdict is logged when it lands, which may be after its request was answered.
+    if (mode === 'log') await until(() => peerLines().length >= seen.enforce.lines.length, 'the verdicts land');
     seen[mode] = { statuses, sent: sent.length, lines: peerLines().map(([, d]) => [d.verdict, d.reason, d.holders.length]) };
     noKeyIn(logs);
   }
