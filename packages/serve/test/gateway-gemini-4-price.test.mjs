@@ -38,7 +38,7 @@ test("every Gemini 4 model through the gateway, bare and under agent-model/, is 
     const what = ref ?? id;
     const { models, model, unpriced } = await runModels({ ...GATEWAY, ...env }, ref);
     const cost = models.getModel(model.provider, model.modelId)?.cost;
-    assert.equal(model.modelId, what);
+    assert.equal(model.modelId, id, `${what}: the gateway's id, never the route prefix`);
     assert.deepEqual(cost, PRICES[id].vertex, what);
     assert.deepEqual([...unpriced], [], `${what}: priced`);
     assert.deepEqual(await unpricedModels({ ...GATEWAY, ...env }, ref), [], `${what}: the launch check has its price`);
@@ -78,7 +78,7 @@ test("a capped pi run on a Gemini 4 model through the gateway is accepted and co
       const run = (await api("GET", `/runs/${started.body.run_id}`)).body;
       assert.equal(run.status, "completed", JSON.stringify(run.error ?? run.pending));
       const posts = gw.requests.filter((r) => r.method === "POST");
-      assert.deepEqual([...new Set(posts.map((r) => r.body?.model))], [what], `${what}: the gateway was asked for ${what}`);
+      assert.deepEqual([...new Set(posts.map((r) => r.body?.model))], [id], `${what}: the gateway was asked for ${id}`);
       assert.ok(run.cost.usd > 0, `${what}: its cost is known: ${JSON.stringify(run.cost)}`);
     });
   }
