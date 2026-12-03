@@ -26,7 +26,7 @@ import { type BoundTimer, REAL_TIMER } from "./loop.js";
 import { type Claim, ClaimRefused, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
 import { FrameTooLarge } from "./run-channel.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
-import { FINAL_STATES, type Fenced, RunFinal, type RunPatch, type RunState } from "../store/store.js";
+import { FINAL_STATES, type Fenced, RunFinal, type RunAttemptRow, type RunPatch, type RunState } from "../store/store.js";
 import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
@@ -143,6 +143,31 @@ export const END_RETRY_AT_CAP = 11;
  *  over the run's Workspace (an Archil disk's included). Past it the end goes on without one. */
 export const CENSUS_MS = 60_000;
 
+/** How many times in a row a run's turn may lose its runner before the next claim ends it failed (RunnerOptions
+ *  maxLostRunners). Three: one lost runner is a crash, two a coincidence; a third on the same turn is the turn. */
+export const MAX_LOST_RUNNERS = 3;
+
+/** How many claims in a row, ending with `claim`'s own (run_attempts rows by epoch), took `claim`'s turn over from a
+ *  runner that was lost: cause `crash` (its runner died) or `lease_lapse` (it could not renew). A cut it handed back
+ *  (`drain`, a deploy; `retry`) ends the count, as does another turn. 0 for a claim with no turn (a store keeping no
+ *  rows) or no row of its own. */
+export function lostInARow(rows: readonly RunAttemptRow[], claim: Pick<Claim, "epoch" | "turn">): number {
+  if (claim.turn === undefined) return 0;
+  const upTo = rows.filter((row) => row.epoch <= claim.epoch).sort((a, b) => a.epoch - b.epoch);
+  if (upTo.at(-1)?.epoch !== claim.epoch) return 0;
+  let lost = 0;
+  for (let i = upTo.length - 1; i >= 0; i--) {
+    const row = upTo[i]!;
+    if (row.turn !== claim.turn || (row.cause !== "crash" && row.cause !== "lease_lapse")) break;
+    lost += 1;
+  }
+  return lost;
+}
+
+/** The failed run's summary when its turn lost its runner `lost` times in a row (lostInARow). */
+export const lostTooOftenWords = (lost: number): string =>
+  `This run's turn lost its runner ${lost} times in a row (each runner stopped, or could not renew its hold, while working it), so it was not resumed again: something in the turn may take a runner down, such as running out of memory. Start the run again to retry.`;
+
 export interface RunnerOptions {
   store: RunnerStore;
   createLoop: LoopFactory;
@@ -190,6 +215,9 @@ export interface RunnerOptions {
    *  run's own process drained on the server's stop) before it stops the rest for a shutdown, to resume. Its commands
    *  still reach it meanwhile (a person's stop ends it at once). Default 0: every loop stopped at once. */
   drainMs?: number;
+  /** How many times in a row a run's turn may lose its runner before the claim that takes it over next ends it failed
+   *  instead of resuming it (lostInARow; default MAX_LOST_RUNNERS; 0: never). */
+  maxLostRunners?: number;
   /** A computer provider's own cleanup bound (its cleanupMs; default the providers' RECOVER_MS): each loop waits that and
    *  a margin for its tool hosts to let its run go (releaseBoundMs), and close() gives the loops' stop that long. */
   cleanupMs?: number;
@@ -284,6 +312,9 @@ export type RunnerEvent =
   | { type: "refusing"; reason: string | null }
   /** A learning child (a check's replay run, an audit's shadow run) held at its deadline: its cancel is written. */
   | { type: "learning-deadline"; runId: string }
+  /** A claim that took over a turn which had lost its runner `lost` times in a row (lostInARow): the run ended failed,
+   *  its loop never started. */
+  | { type: "lost-too-often"; runId: string; epoch: number; lost: number }
   /** A run's end made no census (RunnerOptions.census failed, or none came within censusMs): its end writes "unscanned",
    *  and the run's files are withheld from a cut read after it. `cause`: the error's code or name, or "timeout". Said
    *  beside the error event (step "census"), as its metric line (runner-metrics.ts): a runner whose every end fails it
@@ -413,6 +444,7 @@ export function startRunner(options: RunnerOptions): Runner {
     unknownBackoffMs = 200,
     endWaitMs = 5_000,
     drainMs = 0,
+    maxLostRunners = MAX_LOST_RUNNERS,
     cleanupMs,
     releaseMarginMs = RELEASE_MARGIN_MS,
     memory,
@@ -1523,6 +1555,25 @@ export function startRunner(options: RunnerOptions): Runner {
             endingClaims.delete(key);
           });
           continue;
+        }
+        // A turn that lost its runner maxLostRunners times in a row (each died, or could not renew, while it held the
+        // run) is not resumed again: what in it takes a runner down (a turn that fills the runner's memory) would take
+        // this one down too, and every run held beside it. The run fails here, its loop never started, as a loop that
+        // could not be made fails below, so no runner claims it again.
+        if (claim.lost && maxLostRunners > 0 && store.runAttempts?.forRun && !liveHold(runs.get(claim.runId))) {
+          let lost = 0;
+          try {
+            lost = lostInARow(await store.runAttempts.forRun(claim.runId), claim);
+          } catch (error) {
+            emit({ type: "error", runId: claim.runId, step: "lost runners", message: message(error) });
+          }
+          if (lost >= maxLostRunners) {
+            emit({ type: "lost-too-often", runId: claim.runId, epoch: claim.epoch, lost });
+            await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...(await censusFor(claim.runId)) }).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "lost runners", message: message(error) }));
+            await store.flush().catch(() => {});
+            await release(claim, {}).catch(() => {});
+            continue;
+          }
         }
         const before = runs.get(claim.runId);
         // A hold whose end landed holds nothing: that end commit released the run, and a message may have reopened it since.
