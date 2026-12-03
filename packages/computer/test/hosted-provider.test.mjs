@@ -1071,6 +1071,40 @@ test("two provider instances racing one request while the vendor's listing trail
 	}
 });
 
+test("a listing check whose settling of a request's two machines fails polls on, never ending with both listed, and settles them once the vendor's delete answers", async () => {
+	const fake = fakeHost({ create: "hold", born: (n) => new Date(Date.UTC(2026, 0, 1) - n * 1_000) });
+	let shown = false;
+	let refusing = true;
+	let refused = 0;
+	const host = {
+		...fake.host,
+		list: async (labels, ctx) => (shown ? fake.host.list(labels, ctx) : []),
+		delete: async (id, ctx) => {
+			if (refusing) throw (refused++, new HostError("vendor", "503 from the vendor"));
+			return fake.host.delete(id, ctx);
+		},
+	};
+	const timeouts = { ...TIMEOUTS, pollMs: 20, listedMs: 10_000, listedStableMs: 50 };
+	const sides = [noted(), noted()];
+	const [one, two] = sides.map(({ onNote }) => new HostedProvider(host, { daemonPath: DAEMON_PATH, timeouts, onNote }));
+	const pending = [one.create(SPEC, { requestId: "late-refused" }), two.create(SPEC, { requestId: "late-refused" })];
+	for (let i = 0; i < 100 && fake.creates() < 2; i++) await new Promise((done) => setImmediate(done));
+	await fake.release();
+	const answers = (await Promise.all(pending)).map(made);
+	const kept = [...fake.machines.values()][1];
+	const loser = answers.findIndex(({ id }) => id !== kept.id);
+	shown = true;
+	// Long past the window two polls that show a computer need (50 ms), with every delete refused.
+	const began = Date.now();
+	while (refused < 6 || Date.now() - began < 400) await new Promise((done) => setTimeout(done, 20));
+	assert.equal(fake.live().length, 2, "nothing was deleted while the vendor refused");
+	refusing = false;
+	const said = await Promise.race([sides[loser].told, new Promise((done) => setTimeout(() => done(undefined), 3_000))]);
+	await listingQuiet(fake);
+	assert.deepEqual(fake.live().map((m) => m.id), [kept.id], "once the delete answers, the oldest alone is left");
+	assert.match(said?.note ?? "", new RegExp(`shows ${kept.id}, another machine of this request, which convergence keeps \\(the oldest\\), so ${answers[loser].name} \\(machine ${answers[loser].id}\\) was deleted$`));
+});
+
 test("two provider instances racing one request with different epochs, on a host that looks a name up whole (facts.labels.named, as Render's names carry the run and epoch): convergence lists by the request's name alone, so each sees the other's machine; one is kept, and the other create is refused as exists", async () => {
 	for (const [what, born] of [
 		["by creation time", (n) => new Date(Date.UTC(2026, 0, 1) - n * 1_000)],
