@@ -224,9 +224,9 @@ RUN rm -rf node_modules/@anthropic-ai/claude-agent-sdk node_modules/@anthropic-a
 # by root alone.
 FROM runtime-deps AS layout
 COPY --from=packed / /tmp/packed/
-COPY packages/serve/docker/lay-packages.mjs /tmp/lay/
+COPY packages/serve/docker/lay-packages.mjs /tmp/lay/packages/serve/docker/
 COPY scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/
-RUN node /tmp/lay/lay-packages.mjs /tmp/packed /src \
+RUN node /tmp/lay/packages/serve/docker/lay-packages.mjs /tmp/packed /src \
       $(node --input-type=module -e 'console.log((await import("/tmp/lay/scripts/pack-packages.mjs")).PACKED_DIRECTORIES.join(" "))') \
  && rm -rf /tmp/packed /tmp/lay
 COPY packages/serve/docker packages/serve/docker

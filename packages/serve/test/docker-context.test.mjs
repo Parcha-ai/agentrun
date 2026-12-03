@@ -327,9 +327,9 @@ test("the image's packages are laid from the archives the release packs: packed 
   assert.match(dockerfile, /^FROM runtime-deps AS layout$/m);
   const layout = stageOf(dockerfile, "layout");
   assert.match(layout, /^COPY --from=packed \/ \/tmp\/packed\/$/m, "it takes the stage packed, whichever stands for it");
-  assert.match(runs(layout)[0], /^RUN node \/tmp\/lay\/lay-packages\.mjs \/tmp\/packed \/src \\\n +\$\(node --input-type=module -e '[^']*PACKED_DIRECTORIES[^']*'\) \\\n && rm -rf \/tmp\/packed \/tmp\/lay$/, "lay-packages.mjs lays the list pack-packages.mjs packs, then the archives go");
+  assert.match(runs(layout)[0], /^RUN node \/tmp\/lay\/packages\/serve\/docker\/lay-packages\.mjs \/tmp\/packed \/src \\\n +\$\(node --input-type=module -e '[^']*PACKED_DIRECTORIES[^']*'\) \\\n && rm -rf \/tmp\/packed \/tmp\/lay$/, "lay-packages.mjs lays the list pack-packages.mjs packs, then the archives go");
   assert.deepEqual(contextCopies(layout), [
-    "packages/serve/docker/lay-packages.mjs /tmp/lay/",
+    "packages/serve/docker/lay-packages.mjs /tmp/lay/packages/serve/docker/",
     "scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/",
     "packages/serve/docker packages/serve/docker",
     "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/",

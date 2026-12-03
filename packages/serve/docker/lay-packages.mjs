@@ -10,7 +10,7 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMain } from "../../../scripts/is-main.mjs";
 
 const tar = (args) => execFileSync("tar", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 
@@ -48,7 +48,7 @@ export function layPackages(packed, root, directories) {
   return { laid, removed };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (isMain(import.meta)) {
   const [packed, root, ...directories] = process.argv.slice(2);
   if (!packed || !root || directories.length === 0) {
     console.error("usage: node lay-packages.mjs PACKED ROOT DIRECTORY...");
