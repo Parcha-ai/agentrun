@@ -41,6 +41,7 @@ const { fakeAnthropic } = await import("@parcha/agentrun-harness-claude/testing"
 const main = await import("../dist/runner/main.js");
 const { SCHEMA_VERSION } = await import("../dist/store/schema.js");
 const { hostMemory, runsMemoryMib } = await import("../dist/host.js");
+const { WARM_CHILD_MIB } = await import("../dist/runner/memory-claim.js");
 
 const LAUNCHER = fileURLToPath(new URL("../launcher/agentrun-serve", import.meta.url));
 const MODEL = { provider: "anthropic", modelId: "claude-sonnet-5-5" };
@@ -246,9 +247,10 @@ test("on the server's store the runner says it is ready in one line, then its me
   const ready = (await child.line(READY)).match(READY);
   assert.deepEqual(ready.slice(1), ["runner-solo", String(SCHEMA_VERSION), "3"]);
   // What its runs may hold: this host's memory (its container's limit, where it has one; the child shares this process's
-  // cgroup) less the server's own, as memory-claim.ts budgets it. The line after the ready line, never in it.
+  // cgroup) less the server's own and the one run process it keeps spawned ahead of a claim (its runs are processes of
+  // their own; AGENTRUN_WARM_CHILDREN unset), as memory-claim.ts budgets it. The line after the ready line, never in it.
   const memory = await child.line(/^Runner runner-solo memory: /);
-  assert.equal(memory, `Runner runner-solo memory: ${runsMemoryMib(hostMemory())} MiB for runs, each weighed by its harness`);
+  assert.equal(memory, `Runner runner-solo memory: ${runsMemoryMib(hostMemory()) - WARM_CHILD_MIB} MiB for runs, each weighed by its harness`);
   assert.equal(child.out.indexOf(memory), child.out.findIndex((line) => READY.test(line)) + 1, "right after the ready line");
   child.child.kill("SIGTERM");
   assert.deepEqual(await child.exited, { code: 0, signal: null });

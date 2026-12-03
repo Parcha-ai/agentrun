@@ -1454,6 +1454,8 @@ export class WarmChildren {
     await Promise.all(ends);
     // Spawns under way end as they land (#landed, closed).
     while (this.#filling > 0) await new Promise((resolve) => setTimeout(resolve, 10));
+    // Those ended as they landed, and any that died before the close, are over too.
+    await Promise.all([...this.#ending]);
   }
 
   #taken(child: WarmChild): WarmChild {
@@ -1585,6 +1587,9 @@ export class WarmChildren {
     const { isolation, log } = this.#options;
     child.socket.destroy();
     child.keyPipe.destroy();
+    // Its exit is waited for below: the runner's process stays up for it (unref'd while it waited for a claim, it would
+    // let a runner that is closing end with this wait unsettled).
+    child.child.ref();
     if (isolation.kind === "uid" && child.slot !== undefined) {
       // A reap that did not hold may have left the process alive: its slot is retired, and its exit not waited for.
       if (!(await reapSlot(isolation, child.slot, [], log))) return this.#slots?.retire(child.slot);
