@@ -765,7 +765,7 @@ test("stdin: a write is never sent again where the line may have reached the com
  * A toolbox whose command cmd-1 the test drives: its log stream (send a frame, close it), its exit code in the session
  * (exitCode, unset while it runs), and every input, session read and delete recorded.
  */
-function liveCommand({ sessionRead } = {}) {
+function liveCommand({ sessionRead, deleteAnswer, pause, timeouts = TIMEOUTS } = {}) {
 	const seen = { inputs: [], reads: 0, deleted: [], closedByClient: false };
 	const command = { exitCode: undefined };
 	const rec = recorder({ [`GET /api/sandbox/${REF.id}`]: { body: sandbox() }, [`POST /toolbox/${REF.id}/process/session`]: { body: {} } });
@@ -783,6 +783,7 @@ function liveCommand({ sessionRead } = {}) {
 		}
 		if (init.method === "DELETE") {
 			seen.deleted.push(at.pathname);
+			if (deleteAnswer) return deleteAnswer();
 			return new Response(null, { status: 204 });
 		}
 		return rec.fetch(url, init);
@@ -805,7 +806,7 @@ function liveCommand({ sessionRead } = {}) {
 			},
 		};
 	};
-	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, webSocket, timeouts: TIMEOUTS });
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch, webSocket, timeouts, ...(pause ? { pause } : {}) });
 	return {
 		provider,
 		seen,
@@ -873,6 +874,73 @@ test("exec: a failed read of the command's exit code ends the run with that fail
 	assert.equal(live.seen.reads, 1, "a 403 is never sent again");
 	assert.equal(live.seen.deleted.length, 1, "the session is removed");
 	assert.match(live.seen.deleted[0], /\/process\/session\/agentrun-[0-9a-f]{16}$/);
+});
+
+test("exec: an exit code the first read misses is read again at once, the pauses short and doubling up to pollMs: no fixed pause of pollMs", async () => {
+	const pauses = [];
+	// pollMs at its default (1 s); the pause is injected and records alone, so nothing waits on a clock.
+	const { pollMs: _pollMs, ...timeouts } = TIMEOUTS;
+	let reads = 0;
+	const live = liveCommand({
+		timeouts,
+		pause: async (ms) => void pauses.push(ms),
+		// The exit code shows on the fourth read: Daytona's session listing trails the log stream's end.
+		sessionRead: () => new Response(JSON.stringify({ commands: [{ id: "cmd-1", ...(++reads >= 4 ? { exitCode: 0 } : {}) }] }), { status: 200 }),
+	});
+	const { runToExit } = await import("../dist/hosted/process.js");
+	const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 5_000, what: "a command" });
+	await live.opened;
+	live.end(0);
+	const ran = await running;
+	assert.equal(ran.ok, true, ran.ok ? "" : ran.error.message);
+	assert.equal(ran.value.exitCode, 0);
+	assert.equal(live.seen.reads, 4);
+	assert.equal(pauses.length, 3, "one pause between two reads");
+	assert.ok(pauses[0] <= 50, `the first pause is short, not pollMs: ${pauses}`);
+	assert.deepEqual(pauses, [pauses[0], pauses[0] * 2, pauses[0] * 4], "each pause twice the one before");
+});
+
+test("exec: an exit code never read ends the command within the log grace, polled with bounded pauses that add up to it; the run reads no exit (-1)", async () => {
+	const pauses = [];
+	const { pollMs: _pollMs, ...timeouts } = TIMEOUTS;
+	const live = liveCommand({ timeouts, pause: async (ms) => void pauses.push(ms), sessionRead: () => new Response(JSON.stringify({ commands: [{ id: "cmd-1" }] }), { status: 200 }) });
+	const { runToExit } = await import("../dist/hosted/process.js");
+	const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 5_000, what: "a command" });
+	await live.opened;
+	live.end(0);
+	const ran = await running;
+	assert.equal(ran.ok, true, ran.ok ? "" : ran.error.message);
+	assert.equal(ran.value.exitCode, -1, "no exit code was read");
+	const total = pauses.reduce((sum, ms) => sum + ms, 0);
+	assert.ok(total <= 5_000, `the pauses add up to the 5 s grace at most: ${total}`);
+	assert.ok(total >= 4_000, `and close to it: ${total}`);
+	assert.ok(Math.max(...pauses) <= 1_000, "none past pollMs");
+	assert.equal(live.seen.reads, pauses.length + 1, "a read after each pause");
+	assert.equal(live.seen.deleted.length, 1, "the session is removed");
+});
+
+test("exec: once the exit code is read, the command ends without waiting for its session's removal; the DELETE is still sent", async () => {
+	let answer;
+	const live = liveCommand({ deleteAnswer: () => new Promise((done) => (answer = done)) });
+	const { runToExit } = await import("../dist/hosted/process.js");
+	const running = runToExit(live.provider.host, REF.id, ["true"], { ms: 1_000, what: "a command" });
+	await live.opened;
+	live.end(0);
+	const ran = await running;
+	assert.equal(ran.ok, true, ran.ok ? "" : `${ran.error.code}: ${ran.error.message}`);
+	assert.equal(ran.value.exitCode, 0, "the exit, with the session's DELETE still unanswered");
+	assert.equal(live.seen.deleted.length, 1, "the session's removal was sent");
+	answer?.(new Response(null, { status: 204 }));
+});
+
+test("a Daytona create runs one command between the daemon's install and the bridge: /tmp's session buses closed and init started together", async () => {
+	const provider = new DaytonaProvider({ apiKey: KEY, apiUrl: API, daemonPath: DAEMON, fetch: async () => assert.fail("no request to Daytona"), timeouts: { ...TIMEOUTS, listedStableMs: 0 } });
+	const { fake } = fakeHostFor(provider, { sockets: ["/tmp/dbus-Y8OW6E3FDx"] });
+	const made = await provider.create(SPEC, { requestId: "r-one-start" });
+	assert.equal(made.ok, true, made.ok ? "" : `${made.error.code}: ${made.error.message}`);
+	const runs = fake.events.filter(({ what }) => what.startsWith("run ")).map(({ what }) => what);
+	assert.deepEqual(runs.slice(0, 3), ["run install", "run start", "run stdio"], "one command, not two");
+	assert.ok(made.value.notes.includes("session buses in /tmp closed to the computer's user: /tmp/dbus-Y8OW6E3FDx"), made.value.notes.join("\n"));
 });
 
 test("exec is a session command of its own: argv as one shell line, async, no input echo, and Daytona adds no word of its own", async () => {

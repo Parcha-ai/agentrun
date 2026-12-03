@@ -21,6 +21,8 @@ export const LINUX_GROUPS = ["exec", "files", "processes"];
 export const DESKTOP_GROUPS = ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "apps"];
 const NO_CAPS = "0000000000000000";
 const STDIN_VERBS = new Set(["mount", "revoke"]);
+/** What start says, as its script does, when a session bus would not close: init is then never started. */
+const START_REFUSED = "init was not started: a session bus in /tmp was not closed";
 
 /** The fake's descriptor, as a vendor's (src/descriptors/*): its network, mounts and configurations. */
 export const FAKE_DESCRIPTOR = {
@@ -145,8 +147,9 @@ const START = Date.now();
  *  - onStep(step, machine): at the start of every host call and daemon request, so a test can abort a signal there;
  *  - hang: a script's kind ("install", ...) whose process never ends; killHangs: a process's kill that never settles;
  *  - archil: root verbs' answers, as fake-archil.mjs's;
- *  - sockets: the path sockets every machine holds, which the sockets script closes where a pattern names them;
- *    socketsFail: a path among them whose chmod fails;
+ *  - sockets: the path sockets every machine holds, which the sockets script, and start before init, close where a
+ *    pattern names them; socketsFail: a path among them whose chmod fails (start then says so and starts nothing);
+ *    startFails: words start writes as it exits 1 with every bus closed, init never started;
  *  - stale: the listing reads each machine as its create made it, running, forever: it keeps a deleted machine, and
  *    shows create's end and labels after a timer moved (E2B's Sandbox.list, read live 11-14). get stays current.
  *  - clock ({ now() }) with the vendor's own timers on it: idle, the ms after which it ends a machine no exec reached;
@@ -182,6 +185,7 @@ export function fakeHost({
 	killHangs = false,
 	sockets = [],
 	socketsFail,
+	startFails,
 	rootOnlyFail,
 	stale = false,
 	descriptor = FAKE_DESCRIPTOR,
@@ -453,6 +457,20 @@ export function fakeHost({
 		return { state: "running" };
 	}
 
+	/**
+	 * The session buses the patterns name closed, as the sockets script closes them (a pattern matched as a shell's: *
+	 * any characters but "/", the rest as written), each said on proc's stdout: true where one failed (socketsFail).
+	 */
+	function closeSockets(proc, patterns) {
+		const named = (path) => patterns.some((pattern) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*")}$`).test(path));
+		let failed = false;
+		for (const path of sockets.filter(named).sort()) {
+			if (path === socketsFail) failed = true;
+			proc.out.push(`${path === socketsFail ? "failed" : "closed"} ${path}\n`);
+		}
+		return failed;
+	}
+
 	/** Runs one argv as the machine's root shell would. */
 	function run(m, argv) {
 		const script = scriptOfWords(argv);
@@ -526,25 +544,25 @@ export function fakeHost({
 			return proc;
 		}
 		if (kind === "start") {
-			// start: [log, "sh", "-c", INIT, "sh", d, t, w, h, r, v?, m?, n?, g?, e?]
-			const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = script.args;
+			// start: [k, k patterns, log, "sh", "-c", INIT, "sh", d, t, w, h, r, v?, m?, n?, g?, e?]: the session buses the
+			// patterns name closed, as the sockets script closes them, then init started, only once every one closed.
+			const count = Number(script.args[0]);
+			const patterns = script.args.slice(1, 1 + count);
+			const [, , , , , , deadline, user, , , shown = "", max = "", network = "", manager = "", publicEgress = ""] = script.args.slice(1 + count);
 			queueMicrotask(() => {
+				const failed = closeSockets(proc, patterns);
+				if (failed) {
+					proc.out.push(`${START_REFUSED}\n`);
+					return proc.exit(1);
+				}
+				if (startFails !== undefined) return proc.exit(1, startFails);
 				startInit(m, { deadline, user, display: shown, max, network, windowManager: manager !== "", publicEgress });
 				proc.exit(0);
 			});
 			return proc;
 		}
 		if (kind === "sockets") {
-			// The script's patterns, matched as a shell's: * any characters but "/", the rest as written.
-			const named = (path) => script.args.some((pattern) => new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*")}$`).test(path));
-			queueMicrotask(() => {
-				let failed = 0;
-				for (const path of sockets.filter(named).sort()) {
-					if (path === socketsFail) failed = 1;
-					proc.out.push(`${path === socketsFail ? "failed" : "closed"} ${path}\n`);
-				}
-				proc.exit(failed);
-			});
+			queueMicrotask(() => proc.exit(closeSockets(proc, script.args) ? 1 : 0));
 			return proc;
 		}
 		if (kind === "root-only") {

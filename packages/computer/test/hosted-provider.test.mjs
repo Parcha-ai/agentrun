@@ -185,7 +185,7 @@ test("create names the computer from its request id, makes the machine with the 
 	assert.equal(m.init.display, ":0");
 	assert.equal(m.init.max, request.labels[MAX]);
 	const runs = runsOf(fake, m.id);
-	assert.deepEqual(runs.slice(0, 4), ["run install", "run sockets", "run start", "run stdio"], "the daemon installed, /tmp's session buses closed, init started detached, then the bridge");
+	assert.deepEqual(runs.slice(0, 3), ["run install", "run start", "run stdio"], "the daemon installed, then one command that closes /tmp's session buses and starts init detached, then the bridge");
 	assert.ok(runs.includes("daemon process.start"), "the X server started through the daemon");
 	assert.ok(runs.includes("daemon exec.run"), "the probe ran");
 	assert.deepEqual(fake.uploads.map(({ through }) => through), ["upload"], "the daemon went in through the host's file API");
@@ -198,20 +198,46 @@ test("every child host's session buses in /tmp (D-Bus, /tmp/dbus-*) are closed t
 	const ref = made(await create(provider));
 	assert.deepEqual(ref.notes, [INSTALLER_NOTE, "session buses in /tmp closed to the computer's user: /tmp/dbus-AAAAAAAAAA, /tmp/dbus-Y8OW6E3FDx", ACCEPTED_NOTE]);
 	const runs = runsOf(fake, only(fake).id);
-	assert.deepEqual(runs.slice(0, 4), ["run install", "run sockets", "run start", "run stdio"], "closed after the install, before init starts");
+	assert.deepEqual(runs.slice(0, 3), ["run install", "run start", "run stdio"], "closed after the install, in the command that starts init: no command of their own");
+	assert.ok(!runs.includes("run sockets"), "no sockets command of its own");
 	assert.deepEqual(hostedCommands().sockets?.slice(4), ["/tmp/dbus-*"], "each pattern one argument");
+	assert.deepEqual(hostedCommands().start.slice(4, 7), ["1", "/tmp/dbus-*", hostedCommands().log[4]], "start: the patterns' count, each pattern one argument, then init's log");
 	const none = setup();
 	assert.deepEqual(made(await create(none.provider)).notes, [INSTALLER_NOTE, ACCEPTED_NOTE], "none found: nothing said");
-	assert.ok(runsOf(none.fake, only(none.fake).id).includes("run sockets"), "run all the same");
 	const failing = setup({}, { sockets, socketsFail: "/tmp/dbus-Y8OW6E3FDx" });
 	const refused = await create(failing.provider);
 	assert.equal(refused.error?.code, "refused");
-	assert.match(refused.error.message, /closing the session buses in \/tmp to the computer's user failed \(exit 1\): closed \/tmp\/dbus-AAAAAAAAAA\nfailed \/tmp\/dbus-Y8OW6E3FDx/);
-	assert.ok(!failing.fake.events.some(({ what }) => what === "run start"), "init never started");
+	assert.match(refused.error.message, /closing the session buses in \/tmp to the computer's user failed \(exit 1\): closed \/tmp\/dbus-AAAAAAAAAA\nfailed \/tmp\/dbus-Y8OW6E3FDx$/);
+	assert.doesNotMatch(refused.error.message, /init was not started|starting the daemon/, "the buses' words alone");
+	assert.equal(only(failing.fake).init, undefined, "init never started");
 	await nothingLeft(failing.fake, "a computer whose session buses would not close");
 	const pid1 = setup({}, { facts: USER_FACTS, sockets });
 	made(await create(pid1.provider));
-	assert.ok(!runsOf(pid1.fake, only(pid1.fake).id).includes("run sockets"), "a pid1 host's init is its main process: no sockets script");
+	const pid1Runs = runsOf(pid1.fake, only(pid1.fake).id);
+	assert.ok(!pid1Runs.includes("run sockets") && !pid1Runs.includes("run start"), "a pid1 host's init is its main process: no sockets script, no start");
+});
+
+test("a child's start fails in its own words: init refused, a start that never ends, a machine gone under it; nothing is left", async () => {
+	const refused = setup({}, { startFails: "sudo: a password is required\n" });
+	const failed = await create(refused.provider);
+	assert.equal(failed.error?.code, "refused", failed.error?.message);
+	assert.match(failed.error.message, /starting the daemon failed \(exit 1\): sudo: a password is required/);
+	assert.doesNotMatch(failed.error.message, /session buses/, "the start's words alone");
+	await nothingLeft(refused.fake, "a start that failed");
+
+	const hung = setup({ timeouts: { ...TIMEOUTS, execMs: 200 } }, { hang: "start" });
+	const late = await create(hung.provider);
+	assert.equal(late.error?.code, "timeout", late.error?.message);
+	assert.match(late.error.message, /closing the session buses in \/tmp and starting the daemon in computer-[0-9a-f]{12} did not end within 0\.2 s/);
+	await nothingLeft(hung.fake, "a start that never ended");
+
+	let lost;
+	const vanished = setup({}, { onStep: (name, m) => (name === "exec start" && m ? ((m.deleted = true), (lost = m.id)) : undefined) });
+	const gone = await create(vanished.provider);
+	assert.ok(lost, "the machine went under the start");
+	assert.equal(gone.ok, false);
+	assert.match(gone.error.message, new RegExp(`closing the session buses in /tmp and starting the daemon in computer-[0-9a-f]{12} failed: machine ${lost} not found`));
+	await nothingLeft(vanished.fake, "a machine gone under the start");
 });
 
 test("the sockets script, run by sh: each socket a pattern names loses others' access (owner and group keep theirs), a link or a file is left alone, and it says each", () => {
@@ -248,7 +274,7 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	const paths = ["/usr/local", "/usr/bin/envd"];
 	const { provider, fake } = setup({}, { facts: { rootOnly: paths } });
 	const ref = made(await create(provider));
-	assert.deepEqual(runsOf(fake, only(fake).id).slice(0, 5), ["run root-only", "run install", "run sockets", "run start", "run stdio"], "first, before the install and init");
+	assert.deepEqual(runsOf(fake, only(fake).id).slice(0, 4), ["run root-only", "run install", "run start", "run stdio"], "first, before the install and init");
 	assert.deepEqual(fake.uploads.map(({ rootOnly }) => rootOnly), [paths], "made root's alone before the daemon's upload");
 	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE], "nothing said");
 	assert.deepEqual(hostedCommands({ rootOnly: paths }).rootOnly.slice(4), paths, "each path one argument");
@@ -320,9 +346,56 @@ test("start, run by sh under umask 022: init's log is root's alone, 0600", () =>
 		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
 		const log = join(root, "init.log");
 		const [, , script, name] = hostedCommands().start;
-		const ran = spawnSync("sh", ["-c", 'umask 022; exec sh -c "$@"', "sh", script, name, log, "true"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+		const ran = spawnSync("sh", ["-c", 'umask 022; exec sh -c "$@"', "sh", script, name, "1", `${root}/absent-*`, log, "true"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
 		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
 		assert.equal(statSync(log).mode & 0o777, 0o600);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("start, run by sh: one command closes the session buses its patterns name, then starts init detached; a bus that will not close starts nothing, and says so", () => {
+	const root = mkdtempSync(join(tmpdir(), "computer-start-buses-"));
+	try {
+		// Not root here: start reaches root through sudo -n, which this stand-in runs as it is.
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n', { mode: 0o755 });
+		const bus = join(root, "dbus-Y8OW6E3FDx");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", bus]);
+		const other = join(root, "agentrun.sock");
+		execFileSync("python3", ["-I", "-c", "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])", other]);
+		// init stands in as a program that writes its words to the log start gives it, then a file once it ran.
+		const started = join(root, "init-ran");
+		const init = join(root, "init");
+		writeFileSync(init, `#!/bin/sh\necho "init $*"\n: > ${quote(started)}\n`, { mode: 0o755 });
+		const log = join(root, "init.log");
+		const [, , script, name] = hostedCommands().start;
+		const run = (path) => {
+			for (const open of [bus, other]) chmodSync(open, 0o777);
+			rmSync(started, { force: true });
+			rmSync(log, { force: true });
+			return spawnSync("sh", ["-c", script, name, "2", `${root}/dbus-*`, `${root}/absent-*`, log, init, "--deadline", "t"], { env: { PATH: `${path}:${process.env.PATH}` }, encoding: "utf8" });
+		};
+		const ran = run(bin);
+		assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+		assert.equal(ran.stdout, `closed ${bus}\n`, "the bus closed, said once; start writes nothing else of its own");
+		assert.equal(statSync(bus).mode & 0o777, 0o770, "others lose read, write and search");
+		assert.equal(statSync(other).mode & 0o777, 0o777, "a socket no pattern names is left alone");
+		for (let i = 0; i < 200 && !existsSync(started); i++) execFileSync("sleep", ["0.01"]);
+		assert.ok(existsSync(started), "init ran, detached");
+		assert.equal(readFileSync(log, "utf8"), "init --deadline t\n", "its words to the log");
+
+		// A chmod that fails: the bus is said failed, then why init was not started, and it never runs.
+		const failing = join(root, "failing");
+		mkdirSync(failing);
+		writeFileSync(join(failing, "chmod"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+		const shut = run(`${failing}:${bin}`);
+		assert.equal(shut.status, 1, shut.stdout + shut.stderr);
+		assert.equal(shut.stdout, `failed ${bus}\ninit was not started: a session bus in /tmp was not closed\n`);
+		execFileSync("sleep", ["0.1"]);
+		assert.ok(!existsSync(started), "init never ran");
+		assert.ok(!existsSync(log), "no log: start never ran");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
