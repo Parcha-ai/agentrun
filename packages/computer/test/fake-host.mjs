@@ -89,10 +89,11 @@ function opened(m, path) {
 /** The file computerd's files.read opens for path in m: the path cleaned (filepath.Clean), then opened. */
 const daemonOpens = (m, path) => (path.startsWith("/") ? opened(m, posix.normalize(path)) : path);
 
-/** A stream an exec'd process writes, read as an async iterable until it ends. */
+/** A stream an exec'd process writes, read as an async iterable until it ends, or fails with an error (fail). */
 function feed() {
 	const queue = [];
 	let ended = false;
+	let failed;
 	let wake;
 	return {
 		push(text) {
@@ -104,10 +105,16 @@ function feed() {
 			ended = true;
 			wake?.();
 		},
+		fail(error) {
+			failed ??= error;
+			ended = true;
+			wake?.();
+		},
 		iterable: {
 			async *[Symbol.asyncIterator]() {
 				for (;;) {
 					if (queue.length > 0) yield queue.shift();
+					else if (failed) throw failed;
 					else if (ended) return;
 					else await new Promise((done) => (wake = done));
 				}
@@ -455,6 +462,15 @@ export function fakeHost({
 				out.end();
 				err.end();
 				done.resolve(code);
+			},
+			/** Its stdout fails with error (a vendor's exec stream that broke), and it ends with code 255. */
+			break(error) {
+				if (exitCode !== undefined) return;
+				exitCode = 255;
+				m.open--;
+				out.fail(error);
+				err.end();
+				done.resolve(255);
 			},
 			api: {
 				stdout: out.iterable,
@@ -1036,14 +1052,16 @@ export function fakeHost({
 	};
 	/**
 	 * A machine deleted out from under the adapter, by the vendor's own API: get reads it gone and the listing leaves it
-	 * out. stream "end": every bridge into it ends, as a VM that died closes its exec streams; "hang": the bridges stay
-	 * open and nothing answers, as a dead tunnel nobody has noticed yet.
+	 * out. stream "end": every bridge into it ends, as a VM that died closes its exec streams; "error": every bridge's
+	 * stream fails with an error, as a vendor's exec stream that broke; "hang": the bridges stay open and nothing answers,
+	 * as a dead tunnel nobody has noticed yet.
 	 */
 	fake.vanish = (id, stream = "end") => {
 		const m = machines.get(id);
 		m.deleted = true;
 		fake.events.push({ machine: id, what: `vanish (${stream})` });
 		if (stream === "hang") m.hung = true;
+		else if (stream === "error") for (const bridge of m.bridges ?? []) bridge.break(new Error("the exec stream broke"));
 		else for (const bridge of m.bridges ?? []) bridge.exit(255);
 	};
 	/** Lets every held snapshot go on. */
