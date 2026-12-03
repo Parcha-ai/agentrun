@@ -36,8 +36,9 @@ const { runEndComputers } = await import("../dist/workspace/run-end-computers.js
 
 const run$ = promisify(execFile);
 const SEAL_KEY = Buffer.alloc(32, 7);
-/** A lease short enough that a killed runner's claim runs out within the test. */
-const TIMING = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 800, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+/** A lease short enough that a killed runner's claim runs out within the test, and long enough that a live runner's
+ *  renews keep it on a loaded host (at 2 s, a load of 100 let live claims lapse: three in a row fail the run). */
+const TIMING = { leaseMs: 5_000, renewEveryMs: 1_000, stopMarginMs: 2_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
 after(closeOpenSessions);
 /** A model turn that runs a bash through codemode: the run's first tool call that uses its sandbox, which makes it. */
 const BASH = { call: "codemode", args: { script: "return await tools.bash({ command: 'true' });" } };
@@ -131,8 +132,12 @@ function wrapper(dir, docker) {
     heldPids,
     /** Whether any held run still waits. */
     waiting: () => existsSync(hold) && heldPids().some(alive),
+    /** Whether every held run is over: killed, or let go and its docker call answered. */
+    settled: () => !heldPids().some(alive),
     /** The next docker rm fails (exit 1, a daemon's error) without reaching Docker; the ones after it go through. */
     failNextRm: () => writeFileSync(failRm, ""),
+    /** Whether the rm failNextRm asked to fail has failed. */
+    rmFailed: () => !existsSync(failRm),
     /** The next `count` leftover sweeps' lists fail (exit 1, a daemon's error); `sweepsLeft()`: how many are still to fail. */
     failSweeps: (count) => writeFileSync(failSweeps, String(count)),
     sweepsLeft: () => Number(readFileSync(failSweeps, "utf8")),
@@ -226,14 +231,25 @@ const provided = (options, prepare = "ok") => {
   });
 };
 
-/** `store` whose renews throw while `cut.on`, as a store that stops answering one runner: its claims run out. */
+/** `store` whose renews and claims throw while `cut.on`, as a store that stops answering one runner: its claims run
+ *  out, and it takes no run again (a claim it could make would lapse too, one more lost runner on the run's turn). */
 const renewsCut = (store, cut) =>
   new Proxy(store, {
     get(target, key) {
-      if (key === "renewMany") return async (...args) => {
-        if (cut.on) throw new Error("the store did not answer the renew");
-        return target.renewMany(...args);
+      if (key === "renewMany" || key === "claim") return async (...args) => {
+        if (cut.on) throw new Error(`the store did not answer the ${key === "claim" ? "claim" : "renew"}`);
+        return target[key](...args);
       };
+      if (key === "runs") return new Proxy(target.runs, {
+        get(runs, at) {
+          if (at === "claimMany") return async (...args) => {
+            if (cut.on) throw new Error("the store did not answer the claim");
+            return runs.claimMany(...args);
+          };
+          const value = Reflect.get(runs, at, runs);
+          return typeof value === "function" ? value.bind(runs) : value;
+        },
+      });
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -311,7 +327,8 @@ async function opened(t, hostOf) {
   /** The run's end as the runners said it: its status, and what carried the run's label then. */
   const theEnd = async () => {
     const end = await until(() => ended[0], "the runner says the run ended");
-    return { ...end, left: await end.left };
+    const { summary } = await server.runs.get(runId);
+    return { ...end, left: await end.left, summary };
   };
   /** The run's proxies left now, by epoch. */
   const proxies = async () => (await host.left()).filter((one) => !one.includes("(volume)")).map((one) => one.split("@")[1]).sort();
@@ -346,7 +363,7 @@ for (const { name: hostName, make, skip } of HOSTS) {
     assert.deepEqual(await run.proxies(), ["1"], "the killed claim left its proxy with no computer");
     await run.start("runner-b", { fetch: DONE() });
     const end = await run.theEnd();
-    assert.equal(end.status, "ended");
+    assert.equal(end.status, "ended", `its summary: ${end.summary}`);
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
     await run.teardown("completed");
   });
@@ -359,6 +376,20 @@ for (const { name: hostName, make, skip } of HOSTS) {
     assert.equal(end.status, "failed");
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
     await run.teardown("failed");
+  });
+
+  test(`${hostName}: a run failed by the claim after a runner killed mid-create (its start's sweep of that claim's parts failed) leaves no container once its end is said`, opts, async (t) => {
+    const run = await opened(t, make);
+    await run.lose("runner-a");
+    // The next claim's start lets go of the earlier claims' computers and parts: its sweep fails once, so the claim fails
+    // the run, and the run's end is the one left to remove them.
+    run.host.front.failSweeps(1);
+    await run.start("runner-b", { fetch: DONE() });
+    const end = await run.theEnd();
+    assert.equal(end.status, "failed");
+    assert.equal(run.host.front.sweepsLeft(), 0, "the claim's sweep failed");
+    assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
+    await run.teardown("failed (its claim's sweep failed)");
   });
 
   test(`${hostName}: a run cancelled through its loop after a runner killed mid-create leaves no container`, opts, async (t) => {
@@ -397,10 +428,10 @@ for (const { name: hostName, make, skip } of HOSTS) {
     cut.on = true;
     await run.start("runner-b", { fetch: DONE() });
     const end = await run.theEnd();
-    assert.equal(end.status, "ended");
+    assert.equal(end.status, "ended", `its summary: ${end.summary}`);
     // runner-a's create goes on to Docker now, its claim long lost: whatever it makes is gone once it is done.
     run.host.front.letGo();
-    await until(() => !run.host.front.waiting(), "runner-a's held create went on");
+    await until(() => run.host.front.settled(), "runner-a's held create went on");
     await wait(3_000);
     assert.deepEqual(await run.host.left(), [], `logged: ${JSON.stringify(run.logged)}`);
     await run.teardown("lease lost");
@@ -413,10 +444,10 @@ for (const { name: hostName, make, skip } of HOSTS) {
     // runner-a's claim runs out and its create is cut off; its own removal of its proxy is the rm that fails.
     run.host.front.failNextRm();
     cut.on = true;
-    await until(() => !run.host.front.waiting(), "runner-a's lost claim cut off its held create");
+    await until(() => run.host.front.settled() && run.host.front.rmFailed(), "runner-a's lost claim cut off its held create, and its removal of its proxy failed");
     await run.start("runner-b", { fetch: DONE() });
     const end = await run.theEnd();
-    assert.equal(end.status, "ended");
+    assert.equal(end.status, "ended", `its summary: ${end.summary}`);
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
     await run.teardown("lease lost (its create's removal failed)");
   });
@@ -433,13 +464,13 @@ for (const { name: hostName, make, skip } of HOSTS) {
     await until(() => asked, "runner-b's claim began and asked its model");
     // runner-a's docker run lands now: Docker makes its computer, and a volume for its mount where none is left.
     run.host.front.letGo();
-    await until(() => !run.host.front.waiting(), "runner-a's docker run landed");
+    await until(() => run.host.front.settled(), "runner-a's docker run landed");
     const computer = (await run.host.left()).map((one) => one.split("@")[0]).find((name) => /^computer-[0-9a-f]{12}$/.test(name));
     assert.ok(computer, `runner-a's computer was made: ${JSON.stringify(await run.host.left())}`);
     assert.equal(await run.host.volume(`${computer}-egress`), true, "Docker made a volume of its proxy's name for the computer's mount");
     open();
     const end = await run.theEnd();
-    assert.equal(end.status, "ended");
+    assert.equal(end.status, "ended", `its summary: ${end.summary}`);
     assert.deepEqual(end.left, [], `logged: ${JSON.stringify(run.logged)}`);
     assert.equal(await run.host.volume(`${computer}-egress`), false, "no volume of the computer's proxy's name is left, labelled or not");
     await run.teardown("killed mid-create, its docker run landing late");
