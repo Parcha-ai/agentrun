@@ -77,8 +77,8 @@ const policy = {
 
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
  *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
- *  the test's. */
-async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy } = {}) {
+ *  the test's. `answerMs`: how long the provider takes to answer. */
+async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0 } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
@@ -93,6 +93,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
     hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
     fetch: async (url, init) => {
       sent.push({ at: Date.now(), url: String(url), headers: { ...(init?.headers ?? {}) } });
+      if (answerMs > 0) await new Promise((resolve) => setTimeout(resolve, answerMs));
       return Response.json({ ok: true, tokens: 1 });
     },
     ...(peers === null ? {} : { peers: peers ?? { mode, session } }),
@@ -673,7 +674,8 @@ test("log-only (the default) admits every connection enforce refuses, and logs e
   assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'ENFORCE' }), 'log', 'only the exact word enforces');
   const seen = {};
   for (const mode of ['enforce', 'log']) {
-    const { p, port, sent, logs, peerLines } = await proxyFor(t, { mode });
+    // The provider answers as a real one does, not at once: log-only, each check runs while its client still waits.
+    const { p, port, sent, logs, peerLines } = await proxyFor(t, { mode, answerMs: 500 });
     const harness = proc(t);
     p.admitProcess(harness.pid);
     const outsider = await connected(t, port);
