@@ -129,8 +129,13 @@ test("each inside read keeps its own refusal, in its words: create fails, the co
 	}
 });
 
-test("two inside reads that fail at once answer in the words the reads gave one by one: the status's before the gate's, the gate's before the binary's", async () => {
+test("two inside reads that fail at once answer in the words the reads gave one by one: the status's before the gate's, the gate's before the working directory's, the working directory's before the binary's", async () => {
 	const cases = [
+		// Two that fail: the first in the order read answers.
+		["the status and the gate never answered", { never: ["status", "gate"] }, "timeout", /reading the daemon's \/proc\/self\/status/, /computerd probe/],
+		["the gate and the working directory never answered", { never: ["gate", "cwd"] }, "timeout", /computerd probe/, /\/proc\/self\/cwd/],
+		["the working directory and the binary never answered", { never: ["cwd", "exe"] }, "timeout", /reading the daemon's \/proc\/self\/cwd/, /\/proc\/self\/exe/],
+		// One that fails beside one that drifted: the failure answers, wherever it was read.
 		["the status never answered, the gate reading an interface brought up", { never: ["status"], box: { raised: ["eth0"] } }, "timeout", /reading the daemon's \/proc\/self\/status/, /eth0/],
 		["the gate never answered, the binary another", { never: ["gate"], box: { exe: "/tmp/computerd" } }, "timeout", /computerd probe/, /daemon binary/],
 		["the working directory never answered, the status read back with no_new_privs off", { never: ["cwd"], box: { status: { NoNewPrivs: "0" } } }, "timeout", /reading the daemon's \/proc\/self\/cwd/, /no_new_privs/],
