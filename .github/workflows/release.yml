@@ -120,7 +120,7 @@ jobs:
         run: node scripts/release-ci-gate.mjs
       # The archives: first the merge queue's of this tree, waiting a little for the queue's job, which may still run (find-prebuilt).
       # When each one is the archive the queue verified (sha256 against its receipt) and the queue cut this tree, the release
-      # publishes those bytes and nothing is built here (queue-verified). Otherwise, an artifact that is missing or gone (a re-run
+      # publishes those bytes and nothing is built here (queue-verified); the dependencies are still installed, for the preflight. Otherwise, an artifact that is missing or gone (a re-run
       # after its retention) included, they go and this job builds, checks and verifies the tag, never a failure. Either way
       # .release/ then holds the archives, their receipts and the tree, and the checkout holds the fold.
       - name: Take the queue's verified archives, or build and verify them

@@ -64,8 +64,9 @@ runs:
       if: steps.trust.outputs.trusted != 'true'
       shell: bash
       run: rm -rf .release
+    # Always: the preflight reads pnpm-lock.yaml with yaml, a root devDependency (scripts/pnpm-lock.mjs), whichever archives the
+    # release has.
     - shell: bash
-      if: steps.trust.outputs.trusted != 'true'
       run: pnpm install --frozen-lockfile --ignore-scripts
     - shell: bash
       if: steps.trust.outputs.trusted != 'true'

@@ -374,7 +374,7 @@ test('before anything is built, the action looks for the queue\'s archives, and 
   assert.equal(trust['continue-on-error'], undefined, 'it never fails: archives it can\'t check are trusted=false');
   const untrusted = "steps.trust.outputs.trusted != 'true'";
   assert.equal(archives.runs.steps[archiveStep(/^rm -rf \.release$/)].if, untrusted, 'whatever is not trusted goes, a partial download too');
-  const building = [/^pnpm install /, /^pnpm run build$/, /^actions\/setup-go@/, /build:daemon$/];
+  const building = [/^pnpm run build$/, /^actions\/setup-go@/, /build:daemon$/];
   const verifying = [
     /^node scripts\/generate-author-contract\.mjs --check$/,
     /^node scripts\/check-typescript-floor\.mjs$/,
@@ -386,6 +386,8 @@ test('before anything is built, the action looks for the queue\'s archives, and 
     /^pnpm run verify:source$/,
   ];
   for (const pattern of [...building, ...verifying]) assert.equal(archives.runs.steps[archiveStep(pattern)].if, untrusted, `${pattern} runs unless the queue's archives are trusted`);
+  // The preflight reads pnpm-lock.yaml with yaml, a root devDependency (scripts/pnpm-lock.mjs), whichever archives the release has.
+  assert.equal(archives.runs.steps[archiveStep(/^pnpm install /)].if, undefined, 'the install always runs: the preflight needs it with the queue\'s archives too');
   for (const pattern of [/--fold/, /\.release\/tree/]) assert.equal(archives.runs.steps[archiveStep(pattern)].if, undefined, `${pattern} always runs`);
   assert.equal(archives.runs.steps.filter(step => step.if !== undefined).length, building.length + verifying.length + 4, 'nothing else is conditional');
 });
