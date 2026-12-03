@@ -52,8 +52,10 @@ export type CodexAttachModel = {
   readonly headers?: Readonly<Record<string, string>>;
 };
 
-/** A sandbox the session uses, made for it: its protocol client, and its release (it is deleted). */
-export type CodexBox = { readonly client: ComputerClient; release(): Promise<void> };
+/** A sandbox the session uses, made for it: its protocol client, and its release (it is deleted). One that can be
+ *  suspended (a pause whose processes live on, its client waking it at its next call) is suspended when idle instead of
+ *  let go, so Codex's exec-server, and Codex's connection to it, outlive an idle pane. */
+export type CodexBox = { readonly client: ComputerClient; release(): Promise<void>; suspend?(): Promise<void> };
 
 /** The pane's activity count: something started that keeps the pane up (a TUI connected, a request in flight to the
  *  sandbox, a person's command), and it ended, at its time. */
@@ -180,14 +182,15 @@ async function boxCodex(client: ComputerClient, version: string, integrity: Read
   return unb64(r.stdout).trim();
 }
 
-/** A sandbox the session holds now, with its Codex. */
-type Held = { readonly client: ComputerClient; readonly codex: string };
+/** A sandbox the session holds now, with its Codex, and its suspend when it has one. */
+type Held = { readonly client: ComputerClient; readonly codex: string; suspend?(): Promise<void> };
 
 /** The session's sandbox: one at a time, made on the first need and shared by every need until it is let go, once nothing
  *  has been asked of it for `idleMs` (`busy` and `idle` count what is in flight). Each user names what it does when the
  *  sandbox goes (its exec-server went with it). A make that fails is the need's to hear; the next need makes one again.
  *  A need that comes while the last sandbox is being let go waits for that release before a new one is made: both would
- *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused. */
+ *  be the claim's, at its one epoch, and a create finding the folder held by a computer of its own epoch is refused.
+ *  A sandbox that can be suspended is suspended at its idle time instead: kept, with its users, until the drop. */
 export type SharedBox = {
   get(gone: () => void): Promise<Held>;
   busy(): void;
@@ -206,7 +209,19 @@ export function sharedBox(make: () => Promise<Held & { release(): Promise<void> 
     clearTimeout(timer);
     timer = undefined;
     if (inFlight > 0 || !current) return;
-    timer = setTimeout(() => void box.drop(`nothing asked of it for ${Math.round(idleMs / 1000)} s`), idleMs);
+    const held = current;
+    timer = setTimeout(() => {
+      const why = `nothing asked of it for ${Math.round(idleMs / 1000)} s`;
+      void held.then(
+        (made) => {
+          if (current !== held) return;
+          if (!made.suspend) return void box.drop(why);
+          log?.(`codex-attach: the sandbox is suspended (${why})`);
+          made.suspend().catch((error: unknown) => log?.(`codex-attach: the sandbox's suspend failed: ${(error as Error)?.message ?? String(error)}`));
+        },
+        () => undefined,
+      );
+    }, idleMs);
     timer.unref?.();
   };
   const box: SharedBox = {
@@ -493,7 +508,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       try {
         const found = opts.boxBinary ?? (await boxCodex(made.client, version, ATTACH_CODEX_INTEGRITY));
         log?.(`codex-attach: Codex ${version} in the sandbox at ${found}`);
-        return { client: made.client, codex: found, release: () => made.release() };
+        return { client: made.client, codex: found, release: () => made.release(), ...(made.suspend ? { suspend: () => made.suspend!() } : {}) };
       } catch (error) {
         await made.release().catch(() => undefined);
         throw error;

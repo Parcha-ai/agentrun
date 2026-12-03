@@ -2,7 +2,9 @@
 // pane. One persistent microVM per agent, in its disk's region (Archil requires it), the agent's workspace folder mounted
 // at /workspace: every command is next to the disk, not a region away. Found by its labels (this server's, the agent's,
 // the disk's); a paused one is resumed, a stopped one started, none made. Let go by a pause, which keeps its memory and
-// processes and bills no compute; never deleted here.
+// processes and bills no compute; never deleted here. While the pane is idle it is suspended the same way (a pause), and
+// its processes (Codex's exec-server) live on: the next call resumes it and attaches each of them
+// again from the last byte received, so nothing Codex holds is lost to the pause.
 //
 // Archil's process API is the computer (sandboxClient): a ComputerClient answering what a pane asks of one, exec.run and
 // process.start/read/write/signal; any other call is unsupported. Every program runs as the tool user (ARCHIL_TOOL_UID,
@@ -36,6 +38,8 @@ export type SandboxLike = {
   readonly status: string;
   exec(command: string, options?: { cwd?: string; timeoutSeconds?: number }): Promise<{ status: string; exitCode?: number; stdout: string; stderr: string }>;
   run(command: string, options?: { cwd?: string; terminal?: boolean | { cols?: number; rows?: number } }): Promise<SandboxProcessLike>;
+  /** A process's connection again, its output from `offset` (a pause closes every connection; the process runs on). */
+  attach(processId: string, options: { offset: number }): Promise<SandboxProcessLike>;
   pause(): Promise<unknown>;
   resume(): Promise<SandboxLike | unknown>;
   start(): Promise<SandboxLike | unknown>;
@@ -43,7 +47,8 @@ export type SandboxLike = {
 };
 export type SandboxProcessLike = {
   readonly id: string;
-  readonly output: AsyncIterable<{ stream: string; data: Uint8Array }>;
+  /** Each chunk's `offset` is where it starts in the process's output, both streams counted together. */
+  readonly output: AsyncIterable<{ stream: string; offset: number; data: Uint8Array }>;
   sendInput(data: string | Uint8Array): Promise<void>;
   closeStdin(): Promise<void>;
   kill(): Promise<void>;
@@ -70,7 +75,9 @@ export type AgentSandboxOptions = {
   readonly revokeOrphans?: () => Promise<number>;
   readonly log?: (line: string) => void;
 };
-export type AgentSandbox = { readonly id: string; readonly client: ComputerClient; release(): Promise<void> };
+/** The agent's sandbox: its client; suspend, a pause its client wakes from at its next call (an idle pane); release, the
+ *  same pause at the pane's end. */
+export type AgentSandbox = SandboxComputer & { readonly id: string; release(): Promise<void> };
 
 const isSandbox = (value: unknown): value is SandboxLike => value !== null && typeof value === "object" && typeof (value as { exec?: unknown }).exec === "function";
 
@@ -117,15 +124,8 @@ export async function agentSandbox(o: AgentSandboxOptions): Promise<AgentSandbox
   }
   const setup = await sbx.exec(SETUP, { timeoutSeconds: 60 });
   if (setup.exitCode !== 0) throw new Error(`the agent's Archil sandbox ${sbx.id} could not be set up: ${(setup.stderr || setup.stdout).trim().slice(-300)}`);
-  return {
-    id: sbx.id,
-    client: sandboxClient(sbx),
-    release: async () => {
-      const t = Date.now();
-      await sbx.pause();
-      o.log?.(`archil-sandbox: paused ${sbx.id} (${Date.now() - t} ms)`);
-    },
-  };
+  const computer = sandboxComputer(sbx, o.log);
+  return { id: sbx.id, client: computer.client, suspend: computer.suspend, release: computer.suspend };
 }
 
 const quote = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`;
@@ -162,27 +162,108 @@ class Stream {
   }
 }
 
-type Running = { proc: SandboxProcessLike; streams: Record<string, Stream>; ended: boolean; changed: Promise<void>; wake: () => void };
+/** A process of the client's: its connection now, its output so far, and the offset after the last byte received (where
+ *  an attach picks it up). `cut` while its connection is gone and the process is not known to have exited. */
+type Running = { proc: SandboxProcessLike; streams: Record<string, Stream>; next: number; ended: boolean; cut: boolean; changed: Promise<void>; wake: () => void };
 
 const failed = (code: ComputerErrorCode, message: string): Result<never> => (code === "vendor" ? { ok: false, error: { code, vendor: "archil", message } } : { ok: false, error: { code, message } });
 
+/** A sandbox's computer: its client, and a suspend (a pause) that the client's next call that needs the sandbox wakes
+ *  from. Asked twice, or while one is under way, it pauses once. */
+export type SandboxComputer = { readonly client: ComputerClient; suspend(): Promise<void> };
+
 /** A ComputerClient over an Archil sandbox's process API: exec.run and process.start/read/write/signal. */
 export function sandboxClient(sbx: SandboxLike): ComputerClient {
+  return sandboxComputer(sbx).client;
+}
+
+const message = (error: unknown) => (error as Error)?.message ?? String(error);
+
+export function sandboxComputer(sbx: SandboxLike, log?: (line: string) => void): SandboxComputer {
   const procs = new Map<string, Running>();
   let closed = false;
+  // Whether the sandbox is paused (by suspend) and the pause or resume under way, which every change waits for.
+  let paused = false;
+  let turn: Promise<void> = Promise.resolve();
+  // Calls to the sandbox under way, counted from their wake: a pause waits for them (a drop's kill, then its release).
+  let active = 0;
+  let quiet: (() => void) | undefined;
+  const inTurn = <T>(step: () => Promise<T>): Promise<T> => {
+    const done = turn.then(step);
+    turn = done.then(() => undefined, () => undefined);
+    return done;
+  };
+
+  // A process's connection again, from the last byte received. Failing, the process is let go as exited: its reader is
+  // told so, as for any lost process.
+  const attach = async (r: Running) => {
+    try {
+      r.proc = await sbx.attach(r.proc.id, { offset: r.next });
+      r.cut = false;
+      pump(r);
+    } catch (error) {
+      log?.(`archil-sandbox: process ${r.proc.id} not attached again: ${message(error)}`);
+      r.cut = false;
+      r.ended = true;
+      r.wake();
+    }
+  };
+
+  // The sandbox running, and every process whose connection was cut attached again, before a call that needs it.
+  const awake = () =>
+    inTurn(async () => {
+      if (paused) {
+        const t = Date.now();
+        await sbx.resume();
+        paused = false;
+        log?.(`archil-sandbox: resumed ${sbx.id} (${Date.now() - t} ms)`);
+      }
+      await Promise.all([...procs.values()].filter((r) => r.cut).map(attach));
+      active += 1;
+    });
+  const done = () => {
+    active -= 1;
+    if (active === 0) quiet?.();
+  };
+
+  const suspend = () =>
+    inTurn(async () => {
+      if (paused || closed) return;
+      while (active > 0) await new Promise<void>((resolve) => (quiet = resolve));
+      quiet = undefined;
+      const t = Date.now();
+      // Paused first: its connections close as it pauses, and their pumps see `paused` and wait for the next wake.
+      paused = true;
+      try {
+        await sbx.pause();
+      } catch (error) {
+        paused = false;
+        throw error;
+      }
+      log?.(`archil-sandbox: paused ${sbx.id} (${Date.now() - t} ms)`);
+    });
 
   const pump = (r: Running) => {
+    const proc = r.proc;
     void (async () => {
       try {
-        for await (const chunk of r.proc.output) {
+        for await (const chunk of proc.output) {
           (r.streams[chunk.stream] ?? r.streams.stdout)!.push(chunk.data);
+          r.next = chunk.offset + chunk.data.length;
           r.wake();
         }
-        await r.proc.wait().catch(() => undefined);
-      } catch {
-        // A lost connection ends the process as far as its reader is concerned.
-      } finally {
+        await proc.wait().catch(() => undefined);
         r.ended = true;
+      } catch (error) {
+        if (closed || r.ended) return;
+        // The connection went and the process runs on (Archil closes every connection at a pause). Paused by suspend, it
+        // waits for the next wake; otherwise it is attached again now.
+        r.cut = true;
+        if (!paused) {
+          log?.(`archil-sandbox: process ${proc.id} lost its connection (${message(error)}); attaching again`);
+          void awake().then(done, () => undefined);
+        }
+      } finally {
         r.wake();
       }
     })();
@@ -206,7 +287,7 @@ export function sandboxClient(sbx: SandboxLike): ComputerClient {
     "process.start": async (p: { argv: string[]; cwd?: string; env?: Record<string, string>; stdin?: boolean; pty?: { cols: number; rows: number } }) => {
       const proc = await sbx.run(asTool(p.argv, p.env), { ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.pty ? { terminal: { cols: p.pty.cols, rows: p.pty.rows } } : {}) });
       let wake = () => {};
-      const r: Running = { proc, streams: { stdout: new Stream(), stderr: new Stream() }, ended: false, changed: Promise.resolve(), wake: () => wake() };
+      const r: Running = { proc, streams: { stdout: new Stream(), stderr: new Stream() }, next: 0, ended: false, cut: false, changed: Promise.resolve(), wake: () => wake() };
       const arm = () => {
         r.changed = new Promise<void>((resolve) => {
           wake = () => {
@@ -254,15 +335,22 @@ export function sandboxClient(sbx: SandboxLike): ComputerClient {
     },
   };
 
-  return {
+  const client = {
     async call(method: string, params: unknown) {
       if (closed) return failed("gone", "this sandbox's connection is closed");
       const handler = calls[method];
       if (!handler) return failed("unsupported", `an Archil sandbox answers ${Object.keys(calls).join(", ")}; not ${method}`);
       try {
-        return await handler(params as never);
+        // A read is of what was received, here: it never wakes the sandbox. Every other call needs it running.
+        if (method === "process.read") return await handler(params as never);
+        await awake();
+        try {
+          return await handler(params as never);
+        } finally {
+          done();
+        }
       } catch (error) {
-        return failed("vendor", `archil ${method}: ${(error as Error)?.message ?? String(error)}`);
+        return failed("vendor", `archil ${method}: ${message(error)}`);
       }
     },
     close() {
@@ -271,4 +359,5 @@ export function sandboxClient(sbx: SandboxLike): ComputerClient {
       procs.clear();
     },
   } as ComputerClient;
+  return { client, suspend };
 }

@@ -216,7 +216,7 @@ export function createPaneLoop(launch: RunLaunch, host: AdapterSpecDeps & { read
                   ...(archil.disk.revokeOrphans ? { revokeOrphans: () => archil.disk.revokeOrphans!() } : {}),
                   log: (line) => host.log?.(`pane ${claim.runId}: ${line}`),
                 });
-                return { client: own.client, release: own.release };
+                return { client: own.client, release: own.release, suspend: own.suspend };
               }
               const { box, release } = await claimBox();
               return { client: box.computer.client, release };
