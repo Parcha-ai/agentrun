@@ -566,6 +566,43 @@ test('--pins fails, naming the pin, when npm lists it but never serves its tarba
   assert.ok(waited <= 20 * 60_000 && waited > 20 * 60_000 - LISTING_POLL_MS - 1, `waited ${waited} ms`);
 }));
 
+// A 200 whose body breaks off: the connection dropped after npm answered.
+const brokenBody = () => new Response(new ReadableStream({ start(controller) { controller.error(new Error('socket hang up')); } }));
+
+test('--pins asks again, with the backoff, when npm answers 200 and the body breaks off, for the version document and the tarball', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  let waited = 0;
+  const delays = [];
+  let documents = 0;
+  let tarballs = 0;
+  const served = serving(async () => packument(serve, true));
+  const listed = await waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { delays.push(ms); waited += ms; },
+    fetchImpl: async (url, init) => {
+      const at = String(url);
+      if (at === `${registry}${encodeURIComponent(serve.name)}/${serve.version}` && documents++ < 1) return brokenBody();
+      if (at === tarballUrl(serve) && tarballs++ < 2) return brokenBody();
+      return served(url, init);
+    },
+  });
+  assert.deepEqual(listed, [`${serve.name}@${serve.version}`]);
+  assert.deepEqual(delays, [5000, 5000, 7500], 'each broken body is a registry in trouble, asked again with the backoff');
+}));
+
+test('--pins fails within the budget, naming the tarball, when every body npm sends for it breaks off', () => fixture(async root => {
+  await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
+  await manifest(root, 'serve', {});
+  let waited = 0;
+  await assert.rejects(waitForPins(root, 'agentrun', {
+    now: () => waited,
+    wait: async ms => { waited += ms; },
+    fetchImpl: serving(async () => packument(serve, true), async () => brokenBody()),
+  }), error => /body of the tarball of @parcha\/agentrun-serve@0\.1\.0-beta\.1 broke off: socket hang up/.test(error.message));
+  assert.ok(waited <= 20 * 60_000, `waited ${waited} ms`);
+}));
+
 test('--pins fails at once when the tarball npm serves is not the archive the release verified', () => fixture(async root => {
   await manifest(root, 'agentrun', { dependencies: { [serve.name]: serve.version } });
   await manifest(root, 'serve', {});

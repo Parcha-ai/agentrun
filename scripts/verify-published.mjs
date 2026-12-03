@@ -126,21 +126,38 @@ export async function waitForPins(root, selected, { self = false, fetchImpl = fe
  *  list can still answer 404 for its tarball: beta.151's launcher moved to latest at 13:33:12Z, once npm listed every pin, and an
  *  install of it at 13:33:18Z failed with E404 on pi-browser's tarball, 26 s after npm listed pi-browser. Each package's version
  *  document names its tarball; a 404 for either is npm still processing, asked again every LISTING_POLL_MS, and a registry in trouble
- *  is asked with the backoff, all within one wall budget. The packages are asked one after another: npm serves them in its own
+ *  is asked with the backoff (a body that breaks off included), all within one wall budget. The packages are asked one after another: npm serves them in its own
  *  time, so a tarball served while an earlier one was waited for answers at once. */
 export async function waitForTarballs(registry, packages, { fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = REGISTRY_WAIT_MS } = {}) {
   const started = now();
   const left = () => Math.max(0, budgetMs - (now() - started));
   for (const pkg of packages) {
-    const documentResponse = await registryResponse(`${registry}${encodeURIComponent(pkg.name)}/${pkg.version}`, { fetchImpl, wait, now, retryNotFound: true, budgetMs: left() });
-    assert.ok(documentResponse.ok, `Registry never served the version document of ${pkg.name}@${pkg.version}: HTTP ${documentResponse.status}`);
-    const { dist } = await documentResponse.json();
-    const url = new URL(dist.tarball);
-    assert.equal(url.origin, new URL(registry).origin, `${pkg.name}@${pkg.version}'s tarball is not on the registry: ${url}`);
-    const response = await registryResponse(url, { fetchImpl, wait, now, retryNotFound: true, timeoutMs: 30_000, budgetMs: left() });
-    assert.ok(response.ok, `Registry never served the tarball of ${pkg.name}@${pkg.version}: HTTP ${response.status}`);
-    const bytes = Buffer.from(await response.arrayBuffer());
-    assert.equal(createHash('sha256').update(bytes).digest('hex'), pkg.sha256, `The tarball npm serves for ${pkg.name}@${pkg.version} differs from the verified archive`);
+    const spec = `${pkg.name}@${pkg.version}`;
+    const document = await servedBody(`${registry}${encodeURIComponent(pkg.name)}/${pkg.version}`, `the version document of ${spec}`, response => response.json(), { fetchImpl, wait, now, timeoutMs: 10_000, budgetMs: left() });
+    assert.ok(document.response.ok, `Registry never served the version document of ${spec}: HTTP ${document.response.status}`);
+    const url = new URL(document.body.dist.tarball);
+    assert.equal(url.origin, new URL(registry).origin, `${spec}'s tarball is not on the registry: ${url}`);
+    const tarball = await servedBody(url, `the tarball of ${spec}`, async response => Buffer.from(await response.arrayBuffer()), { fetchImpl, wait, now, timeoutMs: 30_000, budgetMs: left() });
+    assert.ok(tarball.response.ok, `Registry never served the tarball of ${spec}: HTTP ${tarball.response.status}`);
+    assert.equal(createHash('sha256').update(tarball.body).digest('hex'), pkg.sha256, `The tarball npm serves for ${spec} differs from the verified archive`);
+  }
+}
+
+// A 200 whose body breaks off (the connection dropped, or the request's timeout ran out mid-download) is a registry in trouble like a
+// 5xx: asked again with the backoff, within the same budget. What the body says is the caller's to check, and a wrong one fails at once.
+async function servedBody(url, what, read, { fetchImpl, wait, now, timeoutMs, budgetMs }) {
+  const started = now();
+  let waited = 0;
+  const left = () => budgetMs - Math.max(waited, now() - started);
+  for (let troubled = 0; ; troubled++) {
+    const response = await registryResponse(url, { fetchImpl, wait, now, retryNotFound: true, timeoutMs, budgetMs: Math.max(0, left()) });
+    if (!response.ok) return { response };
+    try { return { response, body: await read(response) }; }
+    catch (error) {
+      const delay = registryBackoffMs(troubled);
+      if (delay > left()) throw new Error(`Registry's body of ${what} broke off: ${error.message}`, { cause: error });
+      await wait(delay); waited += delay;
+    }
   }
 }
 
