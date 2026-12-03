@@ -77,7 +77,7 @@ import { bounded, CALL_SLACK_MS, hostCall, type Opened, openBridge, pause, rootO
 import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
-import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, installerOf, START_REFUSED } from "./scripts.js";
+import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, INSTALL_LINE, INSTALL_REFUSED, installerOf, START_REFUSED } from "./scripts.js";
 
 /** The longest each kind of call may take, and the pauses between polls. */
 export interface HostedTimeouts {
@@ -1129,16 +1129,15 @@ export class HostedProvider implements ComputerProvider {
 			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
 		marked(mark, "upload", at);
 		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
+		// A child with no Archil folder to mount between them installs the daemon and starts init in one command (boot).
+		if (this.host.facts.daemon === "child" && spec.mount?.kind !== "archil") return this.#start(spec, ref, commands, want, signal, mark, sha256);
 		at = performance.now();
 		const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
 		marked(mark, "install", at);
 		if (!install.ok) return install;
-		const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
-		if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
-		const read = /^sha256 ([0-9a-f]{64})$/m.exec(install.value.stdout)?.[1];
-		if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
-		// Who installed it, for the create's notes: root, or the image's user through passwordless sudo.
-		const installer = installerOf(install.value.stdout);
+		const installed = this.#installed(install.value, sha256, install.value.exitCode !== 0, `${install.value.stdout} ${install.value.stderr}`.trim());
+		if (!installed.ok) return installed;
+		const installer = installed.value;
 		// The run's folder, after the daemon is in place (serve runs it) and before init starts: no tool program runs before
 		// it is mounted. A folder mounted for a computer create then gives up on is let go before the delete, never signalled.
 		const started = async () => {
@@ -1164,17 +1163,46 @@ export class HostedProvider implements ComputerProvider {
 		return done;
 	}
 
-	/** The rest of #prepare from the daemon's install on: init started, its first connection checked, the listing waited for. */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
-		const closed: string[] = [];
+	/**
+	 * What an install printed, read: who installed the daemon (installerOf), for the create's notes; or a refusal, in the
+	 * checksum's words when the binary it wrote reads back another sha256 than the upload's, else in its own when it
+	 * failed (said, its output).
+	 */
+	#installed({ exitCode, stdout }: { exitCode: number; stdout: string }, sha256: string, failed: boolean, said: string): Result<string | undefined> {
+		const read = /^sha256 ([0-9a-f]{64})$/m.exec(stdout)?.[1];
+		// An atomic install that reads another sha256 says it and fails before the move (exit 7): nothing is in place.
+		if (read !== undefined && read !== sha256 && exitCode !== 0) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the binary written reads back ${read}, so it was not moved into place`);
+		if (failed) return this.#fail("refused", `installing the daemon failed (exit ${exitCode}): ${said.slice(0, 500)}`);
+		if (read !== sha256) return this.#fail("refused", `it did not match its spec: daemon: uploaded sha256 ${sha256}, the installed binary reads back ${show(read)}`);
+		return ok(installerOf(stdout));
+	}
+
+	/**
+	 * The rest of #prepare from the daemon's upload on (sha256 given: boot installs it) or its install on: init started,
+	 * its first connection checked, the listing waited for.
+	 */
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark, sha256?: string): Promise<Result<string[]>> {
+		/** What the start said, for the create's notes: who installed the daemon (boot), the session buses closed. */
+		const started: string[] = [];
 		let at = performance.now();
 		if (this.host.facts.daemon === "child" && !this.#dialing) {
 			// One command: the session buses in /tmp closed to the computer's user, then init started, so no program of its
-			// runs before they are closed; a bus that will not close starts nothing (START_REFUSED).
-			const init = await runToExit(this.host, ref.id, commands.start, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `closing the session buses in /tmp and starting the daemon in ${ref.name}` });
+			// runs before they are closed; a bus that will not close starts nothing (START_REFUSED). With sha256, the daemon's
+			// install first, in the same command (boot); an install that fails starts nothing (INSTALL_REFUSED).
+			const folded = sha256 !== undefined;
+			const what = folded ? `installing the daemon, closing the session buses in /tmp and starting it in ${ref.name}` : `closing the session buses in /tmp and starting the daemon in ${ref.name}`;
+			const init = await runToExit(this.host, ref.id, folded ? commands.boot : commands.start, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what });
 			if (!init.ok) return init;
 			const { exitCode, stdout, stderr } = init.value;
-			const lines = stdout.split("\n");
+			if (folded) {
+				const all = stdout.split("\n");
+				const installed = this.#installed(init.value, sha256, exitCode !== 0 && all.includes(INSTALL_REFUSED), `${all.filter((line) => line !== INSTALL_REFUSED).join("\n")} ${stderr}`.trim());
+				if (!installed.ok) return installed;
+				// Who installed it, first in the create's notes.
+				if (installed.value !== undefined) started.push(installed.value);
+			}
+			// Start's own lines: install's (who installed it, what it reads) are not its words.
+			const lines = stdout.split("\n").filter((line) => !INSTALL_LINE.test(line));
 			if (exitCode !== 0 && lines.includes(START_REFUSED)) {
 				const said = `${lines.filter((line) => line !== START_REFUSED).join("\n")} ${stderr}`.trim();
 				return this.#fail("refused", `closing the session buses in /tmp to the computer's user failed (exit ${exitCode}): ${said.slice(0, 300)}`);
@@ -1184,7 +1212,7 @@ export class HostedProvider implements ComputerProvider {
 				return this.#fail("refused", `starting the daemon failed (exit ${exitCode}): ${said.slice(0, 500)}`);
 			}
 			const found = closedSocketsOf(stdout);
-			if (found.length > 0) closed.push(`session buses in /tmp closed to the computer's user: ${found.join(", ")}`);
+			if (found.length > 0) started.push(`session buses in /tmp closed to the computer's user: ${found.join(", ")}`);
 			marked(mark, "init", at);
 			at = performance.now();
 		}
@@ -1212,7 +1240,7 @@ export class HostedProvider implements ComputerProvider {
 		at = performance.now();
 		const listed = await this.#waitListed(ref, signal, nameAsk(this.host, spec));
 		marked(mark, "listed", at);
-		return listed.ok ? ok([...closed, ...dialNotes, ...notes, ...listed.value]) : listed;
+		return listed.ok ? ok([...started, ...dialNotes, ...notes, ...listed.value]) : listed;
 	}
 
 	/** What init wrote to its log (child) or the vendor's words of the machine (pid1): the end of it, or nothing. */

@@ -1576,7 +1576,8 @@ of its own (`runAsync`, `suppressInputEcho`), its argv one shell line, its outpu
 its exit code from the session once that stream ends (the toolbox ends it once the command's exit code is written,
 `apps/daemon/internal/util/log_reader.go`), so a command that runs for hours costs no call while it runs. These are
 `framedExec`'s pieces (`src/hosted/framed-exec.ts`). The session is deleted once the command ends, or when the
-provider ends it:
+provider ends it. A command whose exit code was read answers without waiting for that DELETE. A DELETE that fails is
+reported through `onNote`, and the sandbox's delete waits for those still in flight:
 
 1. Upload the static binary through the toolbox's file upload, to `/tmp/agentrun-computerd-<random>`:
    `/files/upload-v2`, or `/files/upload` when the toolbox answers 404 for it. An older toolbox, as a self-hosted
@@ -1584,7 +1585,10 @@ provider ends it:
    on the older route.
 2. Install it with the shared install script: root-owned, mode 755, at
    `/opt/agentrun/computerd`, and make `/work` (its home) and `/run/agentrun` (its socket's directory). As root, or
-   through passwordless `sudo`; a sandbox with neither is refused in the script's words. The script prints the
+   through passwordless `sudo`; a sandbox with neither is refused in the script's words. Steps 2 and 3 are one session
+   command after the upload (an Archil computer's are two, its folder mounted between them). The binary is written
+   beside its path and moved into place only once it reads the uploaded sha256; one that reads another is removed and
+   refused, and init is never started. The script prints the
    installed binary's sha256 (`sha256sum`, BusyBox's or coreutils'), which must be the uploaded one's. It makes
    `/opt/agentrun` root's, mode 755, even when the snapshot already had it, removes whatever was at the daemon's path
    first, and then holds the whole path to one rule: the binary, `/opt/agentrun`, `/opt` and `/` each owned by root
@@ -2081,8 +2085,9 @@ E2B's envd is the sandbox's first process, a systemd service with `Restart=alway
    taken off group and other users. It fails create if any entry is still not root's alone. It runs before anything of create's is in the
    sandbox, so the daemon's install and the Archil helper's sha256 check read what only root can change. Then
    `files.write` uploads the daemon as root to `/tmp/agentrun-computerd-<random>` (`index.mjs:2332-2435`), and the
-   same install command as Daytona's (`src/hosted/scripts.ts`) moves it to `/opt/agentrun/computerd`, root-owned, and
-   prints its sha256, which must be the uploaded one's, and who installed it (a create note).
+   same install as Daytona's (`src/hosted/scripts.ts`) moves it to `/opt/agentrun/computerd`, root-owned, and
+   prints its sha256, which must be the uploaded one's, and who installed it (a create note). As on Daytona, the
+   install and step 4 are one command (two for an Archil computer).
 4. The adapter's start command, a background command as root, starts `computerd init --deadline <time> --user
    2510:2510 --own-network --max-deadline <create's time plus the cap>` with `DISPLAY=:0`, in a clean environment,
    detached: in a session of its own (`setsid`), its output to `/run/agentrun-init.log`, so the command ends at once
