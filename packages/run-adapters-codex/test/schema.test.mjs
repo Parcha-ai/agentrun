@@ -42,8 +42,8 @@ test('each structural shape Codex drops or retypes is refused, by tool, JSON poi
   }
 });
 
-/** monid's exa/answer and exa/contents input, as the pin holds it (monid.ts inputSchema): `body.outputSchema` is a JSON
- *  Schema the caller hands Exa, a record of any keys, which monid lists as `propertyNames` beside `additionalProperties`. */
+/** An input shaped as monid's exa/answer pin (monid.ts inputSchema): `body.outputSchema`, the JSON Schema the caller
+ *  hands Exa, is a record of any keys, `propertyNames` beside `additionalProperties` (the pointer staging refused). */
 const EXA = { type: 'object', additionalProperties: false, properties: { body: { type: 'object', properties: { query: { type: 'string', minLength: 1 }, outputSchema: { type: 'object', propertyNames: { type: 'string' }, additionalProperties: {} } }, required: ['query'] } }, required: ['body'] };
 
 test('propertyNames, contains (with minContains, maxContains) and dependentRequired are only dropped by Codex (the codex-probe rows): accepted, described in words, and the node keeps its type', () => {
@@ -62,8 +62,8 @@ test('propertyNames, contains (with minContains, maxContains) and dependentRequi
     'a rule every name meets (a record of any keys) says nothing': [EXA, ['body.query: string, at least 1 characters']],
     'contains': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' } }), ['p: array, at least 1 item matches {"const":"a"}']],
     'contains, counted': [P({ type: 'array', items: { type: 'number' }, contains: { type: 'number', const: 1 }, minContains: 2, maxContains: 3 }), ['p: array, at least 2 and at most 3 items match {"type":"number","const":1}']],
-    'contains, at most': [P({ type: 'array', contains: { const: 'a' }, minContains: 0, maxContains: 1 }), ['p: array, at most 1 item matches {"const":"a"}']],
-    'contains, of none': [P({ type: 'array', contains: { const: 'a' }, minContains: 0 }), []],
+    'contains, at most': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0, maxContains: 1 }), ['p: array, at most 1 item matches {"const":"a"}']],
+    'contains, of none': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0 }), []],
     'dependentRequired': [{ type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' }, c: { type: 'string' } }, dependentRequired: { a: ['b', 'c'], b: ['c'] } }, ['(the whole value): object, when a is given, b and c are required too; when b is given, c is required too']],
   };
   for (const [name, [schema, lines]] of Object.entries(shapes)) {
@@ -72,7 +72,7 @@ test('propertyNames, contains (with minContains, maxContains) and dependentRequi
   }
   // Their schemas are dropped whole, so nothing inside one is refused or described on its own: a `not` or an untyped
   // number const in a contains never reaches the model.
-  assert.deepEqual(codexSchemaProblems('t', P({ type: 'array', contains: { not: { const: 1 } } })), []);
+  assert.deepEqual(codexSchemaProblems('t', P({ type: 'array', items: { type: 'number' }, contains: { not: { const: 1 } } })), []);
   assert.deepEqual(codexSchemaProblems('t', P({ type: 'array', items: { type: 'number' }, contains: { const: 1 } })), []);
   assert.deepEqual(describeDropped(P({ type: 'object', propertyNames: { pattern: '^a', maxLength: 3 } })), ['p: object, property names match {"pattern":"^a","maxLength":3}'], 'one line, at the parent');
   // The node keeps its type: typed, it is forwarded typed; untyped, it is forwarded {} (measured on the pinned binary).
@@ -91,20 +91,22 @@ test('a call to a tool whose schema Codex drops part of whole is checked against
   const refused = await named.call({ p: { zz: 1 } }, context);
   assert.equal(refused.isError, true);
   assert.match(refused.text, /^named was not run: its arguments break its schema .*\/p \(the property name "zz"\): must match pattern "\^a"/);
-  const counted = argumentsChecked(tool('counted', P({ type: 'array', contains: { const: 'a' }, minContains: 2 })));
+  const counted = argumentsChecked(tool('counted', P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 2 })));
   assert.equal((await counted.call({ p: ['a', 'b'] }, context)).isError, true);
   assert.deepEqual(await counted.call({ p: ['a', 'a'] }, context), { text: 'ran' });
   const paired = argumentsChecked(tool('paired', { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, dependentRequired: { a: ['b'] } }));
   assert.match((await paired.call({ a: 'x' }, context)).text, /^paired was not run: .*: must have property b when property a is present/);
   assert.deepEqual(await paired.call({ a: 'x', b: 'y' }, context), { text: 'ran' });
-  // monid's exa input: an outputSchema of any keys passes; the rest of the original schema is held too.
-  const exa = argumentsChecked(tool('exa', EXA));
-  assert.deepEqual(await exa.call({ body: { query: 'q', outputSchema: { type: 'object', properties: { a: { type: 'string' } } } } }, context), { text: 'ran' });
-  assert.match((await exa.call({ body: { outputSchema: {} } }, context)).text, /^exa was not run: .*\/body: must have required property 'query'/);
-  assert.deepEqual(ran.map(([name]) => name), ['named', 'counted', 'paired', 'exa']);
-  // A tool whose schema Codex carries (or only strips a bound of) is handed on as it is: its server checks it, as before.
-  const plain = tool('plain', P({ type: 'string', minLength: 2 }));
-  assert.equal(argumentsChecked(plain), plain);
+  assert.deepEqual(ran.map(([name]) => name), ['named', 'counted', 'paired'], 'only the calls that meet the original schema ran');
+  // A tool whose schema Codex carries (or only strips a bound of), or whose dropped rule says nothing (monid's exa input:
+  // an outputSchema of any keys), is handed on as it is: its server checks it, as on any harness.
+  for (const schema of [P({ type: 'string', minLength: 2 }), EXA, P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0 })]) {
+    const plain = tool('plain', schema);
+    assert.equal(argumentsChecked(plain), plain, JSON.stringify(schema).slice(0, 80));
+  }
+  // A schema the check cannot compile is refused when the session is checked, not at each call.
+  assert.match(codexSchemaProblems('t', { type: 'object', properties: { a: { $ref: '#/$defs/Missing' }, m: { type: 'object', propertyNames: { pattern: '^a' } } } })[0], /^t: \/: the tool's schema could not be compiled to check its calls .*only that check holds$/);
+  assert.deepEqual(codexSchemaProblems('t', { type: 'object', properties: { a: { $ref: '#/$defs/Missing' } } }), [], 'no dropped rule: no check, so nothing to compile');
 });
 
 test('every schema position is walked: $defs, union branches, items, additionalProperties, and the submit tool', () => {

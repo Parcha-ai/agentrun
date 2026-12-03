@@ -3,12 +3,15 @@
 // keywords and it drops or retypes a few shapes. So that no difference is silent:
 //  - a shape Codex drops or retypes is REFUSED when the session is checked, by tool, JSON pointer and keyword;
 //  - a keyword Codex only strips (a bound, a pattern, a format, a title, a default) is DESCRIBED, in plain words, in the
-//    tool's description, which Codex forwards whole. The host and the DSL still validate against the original schema;
-//    only the model's copy is described.
+//    tool's description, which Codex forwards whole. The tool's own server checks its arguments, as on any harness, and
+//    the DSL checks a submit against the original schema; only the model's copy is described.
 //  - `propertyNames`, `contains` (with `minContains` and `maxContains`) and `dependentRequired` are stripped too, whole,
 //    and the node keeps its type (test/fixtures/schema-column.json, the codex-probe rows): they are DESCRIBED, their value
-//    written out, and a call to a tool whose schema holds one is checked against the original schema by the adapter
-//    before it runs (needsArgumentCheck), so a call that breaks what the model was not shown is refused, unrun.
+//    written out, and a call to a tool whose schema holds one that says anything is checked against the original schema
+//    by the adapter before it runs (needsArgumentCheck), so a call that breaks what the model was not shown is refused,
+//    unrun. A schema that check cannot compile is refused with the shapes above.
+
+import { toolArgumentCheckProblem } from "@parcha/agentrun-kernel";
 
 /** The keywords Codex strips and the adapter describes, with the words for each (`node`: the position they are at). */
 const DESCRIBED: Readonly<Record<string, (value: unknown, node: Record<string, unknown>) => string | undefined>> = Object.freeze({
@@ -43,9 +46,11 @@ const DESCRIBED: Readonly<Record<string, (value: unknown, node: Record<string, u
     return rules.length ? rules.map(([name, needs]) => `when ${name} is given, ${needs.join(" and ")} ${needs.length > 1 ? "are" : "is"} required too`).join("; ") : undefined;
   },
 });
-/** The keywords above whose value is a schema or a rule Codex drops whole: a call to a tool with one is checked by the
- *  adapter (needsArgumentCheck). */
+/** The keywords above whose value is a schema or a rule Codex drops whole: a call to a tool with one that says
+ *  anything is checked by the adapter (needsArgumentCheck). */
 const DROPPED_WHOLE: readonly string[] = Object.freeze(["propertyNames", "contains", "minContains", "maxContains", "dependentRequired"]);
+/** Of those, the ones that carry a rule (minContains and maxContains are said with contains). */
+const DROPPED_RULES: readonly string[] = Object.freeze(["propertyNames", "contains", "dependentRequired"]);
 /** Keywords Codex strips that mean nothing to a model: a comment for people, the dialect marker `$schema` (Codex drops it
  *  whatever it names, and the shared check has already refused one that names no dialect the harnesses take), and the
  *  DSL's own `criteria`, which the DSL removes from the model's copy itself. Dropped without a word. */
@@ -145,6 +150,9 @@ export function codexSchemaProblems(tool: string, schema: unknown): string[] {
     if (node.items === true || node.items === false) refuse(`${pointer}/items`, "items (a boolean)");
     if (Array.isArray(node.allOf) && node.allOf.some((member) => isObject(member) && positions(member).some((p) => CODEX_DESCRIBED_KEYWORDS.some((k) => k !== "title" && k !== "default" && p.node[k] !== undefined)))) refuse(`${pointer}/allOf`, "allOf with constraints in its members");
   }
+  // A dropped rule is held by the adapter's check of each call: a schema that check cannot compile is refused here.
+  const unchecked = !problems.length && needsArgumentCheck(schema) ? toolArgumentCheckProblem(schema) : undefined;
+  if (unchecked) problems.push(`${tool}: /: ${unchecked}, and Codex 0.164.0 drops a rule of it that only that check holds`);
   return problems;
 }
 
@@ -186,7 +194,8 @@ export function stripDescribed(schema: unknown): unknown {
 }
 
 /** Whether a call to a tool with `schema` is checked against it by the adapter before it runs: when the schema holds a
- *  keyword Codex drops whole (DROPPED_WHOLE), which the model is told in words but not given in its schema. */
+ *  rule Codex drops whole (DROPPED_RULES) that a call can break, which the model is told in words but not given in its
+ *  schema. A rule that says nothing (`propertyNames: { "type": "string" }`, a record of any keys) needs no check. */
 export function needsArgumentCheck(schema: unknown): boolean {
-  return positions(schema).some(({ node }) => DROPPED_WHOLE.some((key) => node[key] !== undefined));
+  return positions(schema).some(({ node }) => DROPPED_RULES.some((key) => node[key] !== undefined && DESCRIBED[key]!(node[key], node) !== undefined));
 }

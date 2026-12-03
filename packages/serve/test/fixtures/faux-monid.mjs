@@ -53,15 +53,15 @@ export const LISTING = [
   { provider: "tagger", endpoint: "/tag", price: PRICE },
   // Its body's schema holds a tuple (`items` an array), which Codex refuses (TUPLE_INPUT).
   { provider: "tupler", endpoint: "/pair", price: PRICE },
-  // Its body's outputSchema is a record of any keys, with propertyNames, which Codex drops and the adapter describes
-  // (EXA_INPUT, as monid lists exa/answer).
+  // Its body's outputSchema holds propertyNames (EXA_INPUT), as monid's exa/answer does: a keyword Codex only drops.
   { provider: "exa", endpoint: "/answer", price: PRICE },
 ];
 /** tagger /tag's input: a body of tags by any name, as patternProperties (a shape Codex refuses, schema.ts). */
 const TAGGED_INPUT = { body: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } };
 /** tupler /pair's input: a body whose `a` is a tuple, `items` an array of schemas (a shape Codex refuses, schema.ts). */
 const TUPLE_INPUT = { body: { type: "object", properties: { a: { type: "array", items: [{ type: "string" }] } } } };
-/** exa /answer's input: a query, and an outputSchema of any keys (`propertyNames` beside `additionalProperties`). */
+/** exa /answer's input here: a query, and an outputSchema of any keys (`propertyNames` beside `additionalProperties`, the
+ *  shape a JSON Schema generator writes for a record); the pointer is the one staging refused on codex. */
 const EXA_INPUT = { body: { type: "object", required: ["query"], properties: { query: { type: "string", minLength: 1 }, outputSchema: { type: "object", propertyNames: { type: "string" }, additionalProperties: {} } } } };
 const PAGE = 2;
 /** The second of the clock AGENTRUN_TEST_FAUX_MONID_RATE counts calls in, and how many it has answered. */

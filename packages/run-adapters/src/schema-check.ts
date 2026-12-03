@@ -82,28 +82,40 @@ export function toolSchemaProblems(tool: string, schema: unknown): string[] {
   return problems;
 }
 
-let argumentChecker: Ajv2020 | undefined;
-/** Each schema's compiled check, or why it could not be compiled; compiled once per schema object. */
+/** Each schema's compiled check, or why it could not be compiled; compiled once per schema object, each in an Ajv of its
+ *  own (one shared instance would keep every schema it compiled, and refuse a second schema with the same `$id`). */
 const compiled = new WeakMap<object, ((args: unknown) => boolean) & { errors?: unknown } | Error>();
-
-/** Where the arguments `args` of a call break `schema`, the tool's input schema: one line each, `<JSON pointer>: <why>`,
- *  at most five; empty when they meet it. For a harness that does not show its model the whole schema, so a call that
- *  breaks what the model was not shown is refused by the host, unrun. `format` is not checked (a name, not a rule here);
- *  `$schema` is read as 2020-12, as toolSchemaProblems reads it. A schema that cannot be compiled refuses every call. */
-export function toolArgumentProblems(schema: unknown, args: unknown): string[] {
-  if (!isPlain(schema)) return [`/: the tool's schema is not an object`];
+const checkOf = (schema: Record<string, unknown>) => {
   let check = compiled.get(schema);
   if (!check) {
-    argumentChecker ??= new Ajv2020({ strict: false, allErrors: true, validateFormats: false, logger: false });
     const { $schema: _dialect, ...body } = schema;
     try {
-      check = argumentChecker.compile(body);
+      check = new Ajv2020({ strict: false, allErrors: true, validateFormats: false, logger: false }).compile(body);
     } catch (error) {
       check = new Error(String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 120));
     }
     compiled.set(schema, check);
   }
-  if (check instanceof Error) return [`/: the tool's schema could not be compiled to check the call (${check.message})`];
+  return check;
+};
+
+/** Why `schema`, a tool's input schema, cannot be compiled to check a call's arguments (toolArgumentProblems), or
+ *  undefined when it can: a local `$ref` that names nothing, say, which the metaschema does not catch. */
+export function toolArgumentCheckProblem(schema: unknown): string | undefined {
+  if (!isPlain(schema)) return "the tool's schema is not an object";
+  const check = checkOf(schema);
+  return check instanceof Error ? `the tool's schema could not be compiled to check its calls (${check.message})` : undefined;
+}
+
+/** Where the arguments `args` of a call break `schema`, the tool's input schema: one line each, `<JSON pointer>: <why>`,
+ *  at most five; empty when they meet it. For a harness that does not show its model the whole schema, so a call that
+ *  breaks what the model was not shown is refused by the host, unrun. `format` is not checked (a name, not a rule here);
+ *  `$schema` is read as 2020-12, as toolSchemaProblems reads it. A schema that cannot be compiled refuses every call
+ *  (toolArgumentCheckProblem says so before a session starts). */
+export function toolArgumentProblems(schema: unknown, args: unknown): string[] {
+  const unchecked = toolArgumentCheckProblem(schema);
+  if (unchecked) return [`/: ${unchecked}`];
+  const check = checkOf(schema as Record<string, unknown>) as ((args: unknown) => boolean) & { errors?: unknown };
   if (check(args)) return [];
   const lines: string[] = [];
   for (const error of (check.errors ?? []) as { instancePath: string; keyword: string; message?: string; propertyName?: string }[]) {

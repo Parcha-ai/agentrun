@@ -2,7 +2,7 @@
 // name and JSON pointer. The cases are SCHEMA_CHECK_CASES, which each adapter's own check() test runs too.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { toolArgumentProblems, toolSchemaProblems } from '@parcha/agentrun-kernel';
+import { toolArgumentCheckProblem, toolArgumentProblems, toolSchemaProblems } from '@parcha/agentrun-kernel';
 import { SCHEMA_CHECK_CASES } from '@parcha/agentrun-kernel/testing';
 
 /** The JSON pointers a problem list names (`<tool>: <pointer>: <why>`). */
@@ -42,5 +42,12 @@ test("toolArgumentProblems: where a call's arguments break the tool's own schema
   assert.deepEqual(toolArgumentProblems(schema, { m: { zz: 1, ay: 2 } }), ['/m (the property name "zz"): must match pattern "^a"']);
   assert.deepEqual(toolArgumentProblems(schema, {}), ["/: must have required property 'm'"]);
   assert.equal(toolArgumentProblems(schema, { m: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`z${i}`, i])) }).length, 5, "at most five");
-  assert.match(toolArgumentProblems({ type: "object", properties: { a: { $ref: "#/$defs/Missing" } } }, {})[0], /^\/: the tool's schema could not be compiled to check the call/);
+  const missing = { type: "object", properties: { a: { $ref: "#/$defs/Missing" } } };
+  assert.match(toolArgumentCheckProblem(missing), /^the tool's schema could not be compiled to check its calls/);
+  assert.match(toolArgumentProblems(missing, {})[0], /^\/: the tool's schema could not be compiled to check its calls/);
+  assert.equal(toolArgumentCheckProblem(schema), undefined);
+  // Two schemas with the same $id each compile (no shared instance holds the first).
+  const a = { $id: "https://example.com/same", type: "object", properties: { x: { type: "string" } } };
+  const b = { $id: "https://example.com/same", type: "object", properties: { x: { type: "number" } } };
+  assert.deepEqual([toolArgumentProblems(a, { x: "s" }), toolArgumentProblems(b, { x: 1 })], [[], []]);
 });

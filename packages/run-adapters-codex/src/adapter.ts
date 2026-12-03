@@ -218,7 +218,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         tools: tools.map((tool) => bridgeTool(argumentsChecked(tool), {
           name: codexToolName(tool.name),
           // Codex strips some keywords from the schema its model is given: they are said in plain words in the
-          // description (the schema itself is the host's, and every call is checked against it).
+          // description (the schema itself is the host's). A rule Codex drops whole is also checked on each call here
+          // (argumentsChecked); the others are the tool's own server's to check, as on any harness.
           description: describedDescription(tool.description, tool.inputSchema),
           // A tool that nests calls (tools_call) names them by the host's names: the bridge holds them by Codex's.
           nestedName: codexToolName,
