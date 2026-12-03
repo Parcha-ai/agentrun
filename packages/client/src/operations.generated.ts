@@ -219,12 +219,12 @@ export type DefinitionInput = {
       permission?: "allow" | "deny";
     };
     web_fetch?: {
-      provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+      provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "kernel" | "parallel";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
     web_search?: {
-      provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+      provider?: "auto" | "native" | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
       permission?: "allow" | "ask" | "deny";
       jev?: "off";
     };
@@ -1365,7 +1365,7 @@ export type Capabilities = {
     default_permission: "allow" | "ask" | "deny";
     permissions: Array<"allow" | "ask" | "deny">;
     ask_needs?: "password";
-    key?: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    key?: "parallel" | "firecrawl" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
   }>;
   workflows?: {
     nodes: Array<string>;
@@ -6512,7 +6512,7 @@ export type ListTemplatesResponse = {
 /** The tool keys a person may save, and which are set: names only, never a value (GET /settings/tool-keys). */
 export type ListToolKeysResponse = {
   keys: Array<{
-    id: "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
+    id: "parallel" | "firecrawl" | "monid" | "browserbase" | "kernel" | "typesafe" | "anthropic" | "openai" | "particle" | "openrouter";
     kind: "tool" | "model";
     label: string;
     unlocks: Array<string>;
@@ -6558,11 +6558,11 @@ export type SaveToolKeyBody = {
 /** The server's tool settings (GET /settings/tools). */
 export type GetToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider: "auto" | "native" | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "kernel" | "parallel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {
@@ -6590,11 +6590,11 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "deny";
   };
   web_fetch?: {
-    provider?: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "kernel" | "parallel";
     permission?: "allow" | "ask" | "deny";
   };
   web_search?: {
-    provider?: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider?: "auto" | "native" | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
@@ -6653,11 +6653,11 @@ export type PutToolSettingsBody = {
 };
 export type PutToolSettingsResponse = {
   web_search: {
-    provider: "auto" | "native" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
+    provider: "auto" | "native" | "firecrawl" | "firecrawl-keyless" | "exa-keyless" | "parallel" | "off";
     permission?: "allow" | "ask" | "deny";
   };
   web_fetch: {
-    provider: "auto" | "firecrawl-keyless" | "kernel" | "parallel";
+    provider: "auto" | "firecrawl" | "firecrawl-keyless" | "kernel" | "parallel";
     permission?: "allow" | "ask" | "deny";
   };
   browser: {

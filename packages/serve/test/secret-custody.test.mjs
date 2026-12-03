@@ -58,7 +58,7 @@ const DECISION_KEYS = ["TYPESAFE_API_KEY", "PARALLEL_API_KEY"];
  *  too, the run's plane picking the vendor. */
 const BROWSERBASE = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID"];
 const BROWSER = [...BROWSERBASE, "KERNEL_API_KEY"];
-const TOOL_KEYS = ["MONID_API_KEY", ...BROWSER];
+const TOOL_KEYS = ["MONID_API_KEY", "FIRECRAWL_API_KEY", ...BROWSER];
 /** A harness's own key (harness-table.ts ownKeys): handed to that harness's runs alone, never another's. */
 const OWN_KEYS = ["CURSOR_API_KEY"];
 /** The model keys: every key of pi-ai's providers and the gateway's. A run's process gets those its model needs and no
@@ -544,16 +544,16 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   for (const name of BROWSER) assert.ok(!RUN_SECRETS.includes(name), `${name} is no run's secret`);
 
   // A monid endpoint, or a provider's every endpoint, is unlocked by monid's key (its row's monid:*).
-  assert.deepEqual(await secretsOf(agentic(["monid:faux/person/enrich"])), without(...BROWSER));
-  assert.deepEqual(await secretsOf(agentic(["read", "browser"])), without("MONID_API_KEY"));
-  assert.deepEqual(await secretsOf(agentic(["monid:apollo/*", "browser"])), without());
+  assert.deepEqual(await secretsOf(agentic(["monid:faux/person/enrich"])), without("FIRECRAWL_API_KEY", ...BROWSER));
+  assert.deepEqual(await secretsOf(agentic(["read", "browser"])), without("MONID_API_KEY", "FIRECRAWL_API_KEY"));
+  assert.deepEqual(await secretsOf(agentic(["monid:apollo/*", "browser"])), without("FIRECRAWL_API_KEY"));
   assert.deepEqual(await secretsOf(agentic(["monid.run", "monidx:faux/x"])), without(...TOOL_KEYS), "a name only like monid's unlocks nothing");
-  assert.deepEqual(await secretsOf(agentic(["read", "web_fetch", "ask_person"])), without(...TOOL_KEYS));
+  assert.deepEqual(await secretsOf(agentic(["read", "web_fetch", "ask_person"])), without("MONID_API_KEY", ...BROWSER));
   assert.deepEqual(await secretsOf(agentic([])), without(...TOOL_KEYS));
   // Only a `tool` row's fields are scoped by the tools: a row of another kind (a model's) leaves its field to the model,
   // so a run on OpenAI's model gets OpenAI's key, unless the same row is a tool key's that unlocks none of its tools.
   const { TOOL_KEYS: ROWS } = await import("../dist/tool-keys.js");
-  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["parallel", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"]]);
+  assert.deepEqual(ROWS.map((row) => [row.id, row.kind]), [["parallel", "tool"], ["firecrawl", "tool"], ["monid", "tool"], ["browserbase", "tool"], ["kernel", "tool"], ["typesafe", "tool"], ["anthropic", "model"], ["openai", "model"], ["particle", "model"], ["openrouter", "model"]]);
   const onOpenai = revision("agentic", { instructions: "Answer.", tools: [], model: "openai/gpt-6.1-sol" });
   assert.deepEqual(await secretsOf(onOpenai, ROWS), [...without(...TOOL_KEYS), "OPENAI_API_KEY"].sort((a, b) => RUN_SECRETS.indexOf(a) - RUN_SECRETS.indexOf(b)), "OPENAI_API_KEY with them, the tool keys still not");
   assert.deepEqual(await secretsOf(onOpenai, ROWS.map((row) => (row.id === "openai" ? { ...row, kind: "tool" } : row))), without(...TOOL_KEYS), "the same row as a tool key is scoped");
@@ -562,10 +562,10 @@ test("secretsFor: a tool key's fields only for a revision naming a tool its row 
   // definition lists, nor data shaped like a node.
   const browsing = answerFlow();
   browsing.root.steps[0].tools = ["browser"];
-  assert.deepEqual(await secretsOf(workflow(browsing, ["browser", "monid:faux/person/enrich"])), without("MONID_API_KEY"));
+  assert.deepEqual(await secretsOf(workflow(browsing, ["browser", "monid:faux/person/enrich"])), without("MONID_API_KEY", "FIRECRAWL_API_KEY"));
   const calling = answerFlow();
   calling.root.steps.unshift({ node: "map", label: "each", itemsPath: "question", as: "found", resultPath: "found", maxConcurrency: 1, body: { node: "call", label: "find", via: "tool", tool: "monid:faux/person/enrich", args: { body: { name: "{item}" } }, out: "Answer", as: "answer", deadline_s: 20 } });
-  assert.deepEqual(await secretsOf(workflow(calling)), without(...BROWSER));
+  assert.deepEqual(await secretsOf(workflow(calling)), without("FIRECRAWL_API_KEY", ...BROWSER));
   const shaped = answerFlow();
   shaped.root.steps[0].state = { example: { node: "extract", tools: ["browser"] } };
   assert.deepEqual(await secretsOf(workflow(shaped, ["browser"])), without(...TOOL_KEYS));
