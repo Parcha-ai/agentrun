@@ -39,7 +39,7 @@ import type { PublicFetchOptions } from "@parcha/pi-browser";
 import { clip, URL_MAX } from "@parcha/agentrun-web";
 import { extensionOf, typeOf } from "./file-types.js";
 import { FAL_TOOL, falModelIdIssue, falModelsOf } from "./fal-gateway-models.js";
-import { falMeter } from "./fal-price.js";
+import { falMeter, publicMedia } from "./fal-price.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
 import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
 import { gatewayBase } from "./provider.js";
@@ -273,7 +273,8 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
 }
 
 /** A direct job's price: fal's list price for `input` (fal-price.ts falMeter, as the MCP route prices a fal job), its unit
- *  price read from fal's pricing API on the server's key, its units from the input. fal's answer states no cost, so the
+ *  price read from fal's pricing API on the server's key, its units from the input (and the length of its input media,
+ *  read through the job's download guard, where fal bills by that). fal's answer states no cost, so the
  *  job is booked at it. A job whose price can't be worked out (an input that leaves its size or length to the model's
  *  default, a unit this server can't count, no price read) is refused: this server pays fal on its own key, and nothing
  *  is sent unpriced. */
@@ -290,7 +291,12 @@ async function directQuote(deps: FalJobDeps, key: string, model: string, input: 
       return undefined;
     }
   };
-  const quote = await falMeter().quote("run_model", { endpoint_id: model, input }, pricing, signal);
+  // A job fal bills by the length of its input media (a voice, a clip) has that media read first, through the same public
+  // guard and save slots its outputs are fetched with (publicMedia, as the MCP route reads it). With no guard, none is read
+  // and such a job is refused as unpriceable.
+  const guard = deps.guard;
+  const media = guard ? publicMedia(async () => guard, deps.slots) : undefined;
+  const quote = await falMeter(media ? { media } : {}).quote("run_model", { endpoint_id: model, input }, pricing, signal);
   if (quote.unpriceable !== undefined) return { refused: scrub(`refused: fal's price for this ${model} job could not be worked out: ${quote.unpriceable}. This server pays fal for it on its own key, so it sends no job unpriced. Nothing was sent.`, key) };
   return { holdUsd: quote.holdUsd, basis: `${quote.basis} (fal's pricing API), on this server's own fal key` };
 }
