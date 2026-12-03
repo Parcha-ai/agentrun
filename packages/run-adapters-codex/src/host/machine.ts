@@ -256,13 +256,13 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         writeFileSync(path, file.bytes, { mode: file.mode ?? 0o600 });
       }
     };
-    // Read in a CODEX_HOME of its own, not the session's, before anything else of the session starts.
+    // Read in a CODEX_HOME of its own, not the session's, before Codex starts: while the model proxy starts (below).
     const own = join(dirs.cache, "codex-catalog");
     if (options.catalog) mkdirSync(own, { recursive: true, mode: 0o700 });
-    const read = options.catalog ? await patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
-    const catalog = read?.bytes;
-    // A catalog that could not be read is never silent: the run is told why apply_patch stays listed (the machine's notes).
-    const notes = read?.why ? [read.why] : [];
+    const reading = options.catalog ? patchlessCatalog((spawnOptions) => start(spawnOptions, from, root, ceiling, options.confine, options.parentWatch), options.catalog, { home: dirs.home, tmp: dirs.tmp, own }, ctx.signal) : undefined;
+    // Whatever else fails first, the read is waited for: nothing it started is left running.
+    const settled = () => (reading ?? Promise.resolve()).then(() => {}, () => {});
+    let catalog: Uint8Array | undefined;
     // The state databases, read once for the session; never through a link, and only if they are the host's alone.
     const state = options.stateSeed ? readStateSeed(options.stateSeed.root, options.stateSeed) : undefined;
     if (state && "why" in state) options.stateSeed?.log?.(`codex: no state seed (${state.why}); Codex makes its own databases`, { root: options.stateSeed.root, version: options.stateSeed.version });
@@ -274,7 +274,12 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       if (stateFiles.length) upload("codex-home", stateFiles);
     };
     // Before the proxy starts: a seed that cannot be written is refused with nothing left running.
-    seed();
+    try {
+      seed();
+    } catch (err) {
+      await settled();
+      throw err;
+    }
 
     const key = randomBytes(32).toString("base64url");
     const route = model.options;
@@ -335,7 +340,22 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       // from a process this machine spawned (app-server), never from that process's children (its code-mode host, a
       // tool). Logged only, unless the host's environment asks to enforce it (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(from), session: ctx.runId },
-    }, key);
+    }, key).catch(async (err: unknown) => {
+      await settled();
+      throw err;
+    });
+    // The read and the catalog's write, after the proxy started: either failing closes the proxy.
+    let read: Awaited<NonNullable<typeof reading>> | undefined;
+    try {
+      read = await reading;
+      catalog = read?.bytes;
+      if (catalog) upload("codex-home", [{ path: MODEL_CATALOG_FILE, bytes: catalog }]);
+    } catch (err) {
+      await proxy.close().catch(() => {});
+      throw err;
+    }
+    // A catalog that could not be read is never silent: the run is told why apply_patch stays listed (the machine's notes).
+    const notes = read?.why ? [read.why] : [];
     const lost = new AbortController();
     const children = new Set<SessionProcess>();
     let closed = false;

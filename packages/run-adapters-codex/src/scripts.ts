@@ -4,8 +4,9 @@
 // (`exec-<uuid>`) that carries no parent, no cell and no `exec` id, and the rollout holds no line for it until after it is
 // answered. So the call is tied to the one script that can be running, and that is read from two places that cannot be
 // ahead of Codex:
-//  - the rollout: an `exec` call line opens a script, and it stays open until an output says it finished: its own, or, when
-//    that says "Script running with cell ID N" (it yielded and went on), the output of the `wait` that finishes cell N;
+//  - the rollout: an `exec` call line opens a script, and it stays open until Codex's answer says it finished: its own, or,
+//    when that says "Script running with cell ID N" (it yielded and went on), the output of the `wait` that finishes cell N.
+//    What the script's `notify()` puts under the exec's call id (NOTIFIED) is the script's own words, never Codex's answer;
 //  - the model proxy: the `exec` the latest answer carried, which it read before Codex had that part of the answer, so
 //    before the `exec`'s line could be in the rollout.
 // The proxy offers no `exec` while a cell runs and no parallel calls, so one script is live at a time. A model that writes an
@@ -39,6 +40,15 @@ export type ScriptEvent =
 /** Codex's status header of an exec's or a wait's output: the text it starts with (its first part), never what the script printed after it. */
 const statusOf = (output: unknown): string =>
   typeof output === "string" ? output : Array.isArray(output) && typeof (output[0] as { text?: unknown } | undefined)?.text === "string" ? (output[0] as { text: string }).text : "";
+/**
+ * Whether a rollout payload is what a script's `notify()` injected: one more `custom_tool_call_output` under its `exec`'s call
+ * id, holding only the value the script passed, which Codex 0.164.0 names `exec`. Codex's own answer to an `exec` (its
+ * status header, or its words when the host did not run the script) never carries a name. A script that notifies while it
+ * runs past its yield puts these after the exec's "Script running" answer and after each `wait`'s, up to the one that
+ * finishes it and past it; one that ends inside its yield puts them after its answer. Either way they say nothing of how the script went.
+ * test/code-mode-host-down.test.mjs runs such scripts on the pinned binary.
+ */
+const NOTIFIED = (p: { type?: unknown; name?: unknown }): boolean => p.type === "custom_tool_call_output" && p.name === "exec";
 /** A cell that yielded and still runs, as its status header says. */
 const RUNNING = /^Script running with cell ID (\S+)/;
 /** A script that failed (it threw, or its cell was gone), as its status header says. The rollout's output line has no
@@ -47,9 +57,9 @@ const FAILED = /^Script failed\b/;
 /**
  * The status headers Codex 0.164.0 puts first on an exec's or a wait's output when its code-mode host ran the script and
  * said how it went: it completed, failed (threw, or its cell was gone), was terminated (a `wait` with `terminate`), or still
- * runs (RUNNING). Each is followed by a line of its own ("Wall time ..."). An output that starts with none of them is Codex's
- * own words, not the script's: the host never ran it to an end it could report (it was not there, did not start, answered
- * outside its protocol, or died with the script in it). Codex hands those words to the model and ends the turn completed; the
+ * runs (RUNNING). Each is followed by a line of its own ("Wall time ..."). An answer of Codex's (never what the script
+ * notified, NOTIFIED) that starts with none of them is Codex's own words, not the script's: the host never ran it to an end
+ * it could report (it was not there, did not start, answered outside its protocol, or died with the script in it). Codex hands those words to the model and ends the turn completed; the
  * session fails the turn instead (CodeModeDeps.hostFailed), a nested call of that script run first or not. Only the first text
  * of an output is read: what a script prints comes after Codex's header, never before it. test/code-mode-host-down.test.mjs,
  * which CI runs on the pinned binary under AGENTRUN_CODEX_REQUIRE_BINARY=1, finds each header in the pinned binary (Codex
@@ -108,7 +118,7 @@ export class Scripts {
   private readonly waitsOn = new Map<string, string>();
 
   /** Reads one rollout line: what it says of a script, if anything. A script opened (its `exec` line, with its input, the
-   *  script) or finished (the output that ended it: its own, or the `wait`'s on its cell). */
+   *  script) or finished (Codex's answer that ended it: its own, or the `wait`'s on its cell). What it notified says nothing. */
   note(line: string): ScriptEvent | undefined {
     if (!line.includes("call_id")) return undefined;
     const p = parseLine(line)?.payload;
@@ -121,6 +131,7 @@ export class Scripts {
       this.open.push({ exec: id, input });
       return { kind: "opened", exec: id, input, yieldMs: execYieldMs(input) };
     } else if (p.type === "custom_tool_call_output") {
+      if (NOTIFIED(p)) return undefined;
       const at = this.open.findIndex((x) => x.exec === id);
       if (at < 0) return undefined;
       if (!running) return this.finish(at, p.output);
