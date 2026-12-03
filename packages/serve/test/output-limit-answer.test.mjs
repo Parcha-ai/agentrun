@@ -37,6 +37,9 @@ test("a run cut at the model's output limit reads completed on the text it wrote
   assert.equal(endpoint.bodies.length, 1, "one request: a cut answer is not asked again");
   // 10 tokens in and 10 out at $1 a million each: booked once, never failed and never again for the cut.
   assert.equal(run.cost?.usd, 20 / 1e6, JSON.stringify(run.cost));
+  // Its timeline shows the cut text as the run's answer (what audits, learning and the console read), with no error row.
+  const { rows } = (await api("GET", `/runs/${run.run_id}/timeline`)).body;
+  assert.deepEqual(rows.filter((row) => ["final_answer", "text_block", "error"].includes(row.kind)).map((row) => [row.kind, row.text]), [["final_answer", "The report so far: revenue rose 12%, and"]]);
 });
 
 test("a cut answer that misses the agent's output schema reads completed with why beside its cut, never asked again", async (t) => {
@@ -47,6 +50,16 @@ test("a cut answer that misses the agent's output schema reads completed with wh
   assert.equal(typeof run.result?.output_error, "string", JSON.stringify(run.result));
   assert.deepEqual(run.result?.cut, CUT(10));
   assert.equal(endpoint.bodies.length, 1, "the schema's one retry is not spent on a cut answer: it would be cut again");
+});
+
+test("a cut answer whose json block was finished before the cut serves that block as its output, with its cut", async (t) => {
+  const { api, endpoint } = await cutGateway(t, "```json\n{\"verdict\": \"clear\"}\n```\nThe reasons, in order: first");
+  const run = await ended(api, "cut-schema-done", { output_schema: { type: "object", required: ["verdict"], properties: { verdict: { type: "string" } } } });
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  assert.deepEqual(run.result?.output, { verdict: "clear" }, JSON.stringify(run.result));
+  assert.ok(!("output_error" in run.result), JSON.stringify(run.result));
+  assert.deepEqual(run.result?.cut, CUT(10));
+  assert.equal(endpoint.bodies.length, 1);
 });
 
 test("an answer the provider stopped for its content filter still fails the run, with no cut said", async (t) => {

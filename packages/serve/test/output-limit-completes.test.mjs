@@ -12,6 +12,8 @@ const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { viewOverStore } = await import("../dist/store-view.js");
+const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 after(async () => {
   await closeClaude();
   await closeCodex();
@@ -33,7 +35,8 @@ async function runOnce(t, spec) {
     const now = await opened.server.runs.get("run-1");
     return ["ended", "failed"].includes(now.state) && now.runner === null && now;
   }, "the run settled and released", 30_000);
-  return { row, view: await viewOverStore(opened.server, "run-1", { origin: "https://run.test", serverSecrets: () => [] }) };
+  const rows = await runTimeline(opened.server, "run-1", BACKGROUND_CONTEXT);
+  return { row, rows, view: await viewOverStore(opened.server, "run-1", { origin: "https://run.test", serverSecrets: () => [] }) };
 }
 
 const setup = (script) => ({ script, tools: {}, hooks: quiet });
@@ -54,8 +57,10 @@ test("claude-agent: a final answer cut at the model's output limit once the CLI'
   // The CLI resumes a cut answer itself up to 3 times in its turn (its facts' recoversCutAnswers): the 4th cut is the turn's
   // last answer, and its turn_end says stopReason "length".
   const script = ["One.", "Two.", "Three.", "The answer is"].map((say) => ({ say, cut: true }));
-  const { row, view } = await runOnce(t, claudeAgentSpec(setup(script)));
+  const { row, rows, view } = await runOnce(t, claudeAgentSpec(setup(script)));
   assertCompletedCut(row, view, "The answer is");
+  // The fragments the CLI went on from are its turn's texts; the last, the one the run ended on, is its answer row.
+  assert.deepEqual(rows.filter((one) => one.kind === "final_answer" || one.kind === "text_block").map((one) => [one.kind, one.text]), [["text_block", "One."], ["text_block", "Two."], ["text_block", "Three."], ["final_answer", "The answer is"]]);
 });
 
 test("codex: a final answer cut at the model's output limit ends the run completed on it, its request booked once", async (t) => {
@@ -74,4 +79,25 @@ test("pi: an answer that was not cut ends completed with no cut said", async (t)
   const { row, view } = await runOnce(t, piAdapterSpec(setup([{ say: "Done." }]), { price: () => PER_REQUEST }));
   assert.deepEqual([row.state, view.status, view.result?.final_answer], ["ended", "completed", "Done."]);
   assert.ok(!("cut" in view.result), JSON.stringify(view.result));
+});
+
+test("a grade's feedback round on a run that ended on a cut answer keeps the cut with the end it keeps", async () => {
+  const { openFeedbackRound } = await import("../dist/runner/feedback-round.js");
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const run = { id: "run-cut", agentId: "agent-1", state: "ended", summary: null, outcome: null, endedAt: 1_000, archivedAt: null };
+  const launch = { input: { content: "Write the report." }, title: "run-cut", place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, learning: { seed: null, section: "" }, workflow_first: false };
+  const reopened = [];
+  const ends = [{ kind: KINDS.end, data: { state: "ended", stop: "output_limit", outputTokens: 7 } }, { kind: "pi.assistant", data: {} }];
+  const store = {
+    runs: { get: async () => run, launch: async () => ({ body: launch }), reopen: async (id, command, at) => (reopened.push({ id, command, at }), { id: 9 }) },
+    agents: { get: async () => ({ archivedAt: null }) },
+    readJournal: () => ({
+      scanConversations: async () => ({ items: [{ id: "root" }] }),
+      scanEntries: async () => ({ items: [...ends].reverse(), next: undefined }),
+    }),
+  };
+  const grade = { run: "run-cut", correct: false, expected: { answer: 42 }, source: "eval", at: new Date(0).toISOString(), path: "agent" };
+  const opened = await openFeedbackRound(store, grade, "Review: finish the report.");
+  assert.equal(opened?.round, "correction", JSON.stringify(opened));
+  assert.deepEqual(reopened[0].command.body.feedback.kept, { state: "ended", stop: "output_limit", outputTokens: 7, endedAt: 1_000 }, "the round's kept end is the run's, its cut with it");
 });

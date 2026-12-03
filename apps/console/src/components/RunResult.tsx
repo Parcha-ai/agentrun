@@ -73,5 +73,6 @@ export function RunResult({ run, rows, files = [], onOpen, schema, shared = fals
       </div>
     );
   }
-  return null;
+  // A cut with nothing shown before it (the limit was spent before any text): the line alone says why there is no answer.
+  return cutNote;
 }

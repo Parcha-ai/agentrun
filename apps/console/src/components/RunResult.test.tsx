@@ -98,6 +98,10 @@ describe("RunResult, an answer cut at the model's output limit", () => {
     expect(html).toContain("The answer did not match the output schema");
     expect(html).toContain("was cut at the model");
   });
+  it("says it alone when the cut left no text to show", () => {
+    const run = { kind: "agentic", status: "completed", result: { output: null, final_answer: "", cut } } as unknown as Run;
+    expect(renderToStaticMarkup(<RunResult run={run} rows={[]} />)).toContain("was cut at the model");
+  });
   it("says nothing of a cut on an answer that was not cut", () => {
     const run = { kind: "agentic", status: "completed", result: { output: null, final_answer: "Done." } } as unknown as Run;
     expect(renderToStaticMarkup(<RunResult run={run} rows={[]} />)).not.toContain("output limit");
