@@ -2,29 +2,35 @@
 // agent's folder mounted; let go by a pause; its process API answering the calls a Codex pane makes of a computer.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agentSandbox, sandboxClient } from "../dist/workspace/archil-sandbox.js";
+import { agentSandbox, sandboxClient, sandboxComputer } from "../dist/workspace/archil-sandbox.js";
 
 const b64 = (s) => Buffer.from(s).toString("base64");
 const unb64 = (s) => Buffer.from(s, "base64").toString();
 
 /** A process of the fake: output pushed by the test, input recorded. */
-function fakeProcess(id) {
+function fakeProcess(id, offset = 0) {
   const chunks = [];
   let wake;
   let ended = false;
+  let cut = false;
   let exit;
   const proc = {
     id,
     input: [],
     stdinClosed: false,
     killed: false,
-    push(stream, text) { chunks.push({ stream, data: new TextEncoder().encode(text) }); wake?.(); },
+    // Each chunk carries its offset in the process's output, as Archil's do.
+    push(stream, text) { const data = new TextEncoder().encode(text); chunks.push({ stream, offset, data }); offset += data.length; wake?.(); },
     end(code) { ended = true; exit = code; wake?.(); },
+    // The connection goes (a pause, a network blip): the process runs on, its iterator throws as Archil's does.
+    disconnect() { cut = true; wake?.(); },
+    get ended() { return ended; },
     output: {
       async *[Symbol.asyncIterator]() {
         for (;;) {
           if (chunks.length) { yield chunks.shift(); continue; }
           if (ended) return;
+          if (cut) throw new Error("Process connection closed before exit");
           await new Promise((r) => (wake = r));
           wake = undefined;
         }
@@ -52,7 +58,13 @@ function fakeSandbox(id, status) {
       sbx.procs.push(p);
       return p;
     },
-    async pause() { sbx.calls.push(["pause"]); sbx.status = "paused"; return sbx; },
+    async pause() { sbx.calls.push(["pause"]); sbx.status = "paused"; for (const p of sbx.procs) if (!p.ended) p.disconnect(); return sbx; },
+    async attach(id, options) {
+      sbx.calls.push(["attach", id, options?.offset]);
+      const p = fakeProcess(id, options?.offset ?? 0);
+      sbx.procs.push(p);
+      return p;
+    },
     async resume() { sbx.calls.push(["resume"]); sbx.status = "running"; return sbx; },
     async start() { sbx.calls.push(["start"]); sbx.status = "running"; return sbx; },
     async delete() { sbx.calls.push(["delete"]); sbx.status = "deleted"; },
@@ -217,4 +229,86 @@ test("archil-sandbox: the agent's failed sandboxes are deleted, and a new one ma
   const got = await agentSandbox({ ...base, sandboxes });
   assert.deepEqual(dead.calls.map(([k]) => k), ["delete"]);
   assert.equal(got.id, "sbx-2");
+});
+
+test("archil-sandbox client: a suspend pauses the sandbox and its processes live on; a read never wakes it; the next call resumes it and picks each process up from the last byte received", async () => {
+  const sbx = fakeSandbox("s", "running");
+  const computer = sandboxComputer(sbx);
+  const { client } = computer;
+  const { value: { id } } = await client.call("process.start", { argv: ["codex", "exec-server", "--listen", "stdio"], stdin: true });
+  const first = sbx.procs[0];
+  first.push("stdout", "one\n");
+  const a = await client.call("process.read", { id, stream: "stdout", offset: 0, waitMs: 1000 });
+  assert.equal(unb64(a.value.data), "one\n");
+
+  await computer.suspend();
+  await computer.suspend();
+  assert.deepEqual(sbx.calls.filter(([k]) => k === "pause").length, 1, "one pause, however often it is asked");
+  const quiet = await client.call("process.read", { id, stream: "stdout", offset: 4, waitMs: 50 });
+  assert.equal(quiet.value.exited, false, "a stream cut by the pause is not the process's exit");
+  assert.equal(quiet.value.data, "");
+  assert.deepEqual(sbx.calls.filter(([k]) => k === "resume"), [], "a read does not wake the sandbox");
+
+  assert.equal((await client.call("process.write", { id, data: b64("two\n") })).ok, true);
+  const kinds = sbx.calls.map(([k]) => k).filter((k) => k !== "run");
+  assert.deepEqual(kinds, ["pause", "resume", "attach"], "resumed, then the process attached again, before the write");
+  assert.deepEqual(sbx.calls.find(([k]) => k === "attach").slice(1), [id, 4], "from the byte after the last one received");
+  const second = sbx.procs[1];
+  assert.deepEqual(second.input, ["two\n"], "the write went to the new connection");
+  assert.deepEqual(first.input, []);
+  second.push("stdout", "three\n");
+  const b = await client.call("process.read", { id, stream: "stdout", offset: 4, waitMs: 1000 });
+  assert.equal(unb64(b.value.data), "three\n");
+  assert.equal(b.value.nextOffset, 10);
+});
+
+test("archil-sandbox client: a process's connection lost while the sandbox runs is attached again at once, from the last byte received", async () => {
+  const sbx = fakeSandbox("s", "running");
+  const client = sandboxClient(sbx);
+  const { value: { id } } = await client.call("process.start", { argv: ["x"], stdin: true });
+  sbx.procs[0].push("stdout", "ab");
+  await client.call("process.read", { id, stream: "stdout", offset: 0, waitMs: 1000 });
+  sbx.procs[0].disconnect();
+  for (let i = 0; i < 200 && sbx.procs.length < 2; i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(sbx.calls.filter(([k]) => k === "attach").map((c) => c.slice(1)), [[id, 2]]);
+  assert.deepEqual(sbx.calls.filter(([k]) => k === "resume"), [], "a running sandbox is not resumed");
+  sbx.procs[1].push("stdout", "c");
+  const r = await client.call("process.read", { id, stream: "stdout", offset: 2, waitMs: 1000 });
+  assert.equal(unb64(r.value.data), "c");
+  assert.equal(r.value.exited, false);
+});
+
+test("archil-sandbox: release after a suspend does not pause twice; a process that exited stays exited across a suspend", async () => {
+  const sandboxes = fakeSandboxes();
+  const got = await agentSandbox({ ...base, sandboxes });
+  const sbx = sandboxes.all[0];
+  const { value: { id } } = await got.client.call("process.start", { argv: ["x"] });
+  sbx.procs[0].end(0);
+  await got.suspend();
+  await got.release();
+  assert.equal(sbx.calls.filter(([k]) => k === "pause").length, 1);
+  const r = await got.client.call("process.read", { id, stream: "stdout", offset: 0, waitMs: 0 });
+  assert.equal(r.value.exited, true);
+  assert.deepEqual(sbx.calls.filter(([k]) => k === "attach"), [], "an exited process is not attached again");
+});
+
+test("archil-sandbox client: a suspend waits for a call to the sandbox under way (a drop's kill, then its release), so the kill is not cut off by the pause", async () => {
+  const sbx = fakeSandbox("s", "running");
+  const computer = sandboxComputer(sbx);
+  const { value: { id } } = await computer.client.call("process.start", { argv: ["codex", "exec-server"], stdin: true });
+  const proc = sbx.procs[0];
+  let finish;
+  const order = [];
+  proc.kill = () => new Promise((resolve) => (finish = () => { order.push("killed"); proc.end(137); resolve(); }));
+  const pause = sbx.pause;
+  sbx.pause = async () => { order.push("pause"); return pause(); };
+  const killing = computer.client.call("process.signal", { id, signal: "KILL" });
+  const suspending = computer.suspend();
+  for (let i = 0; i < 100 && !finish; i += 1) await new Promise((r) => setTimeout(r, 2));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(order, [], "no pause while the kill is under way");
+  finish();
+  await killing;
+  await suspending;
+  assert.deepEqual(order, ["killed", "pause"]);
 });

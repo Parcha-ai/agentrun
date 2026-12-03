@@ -11,6 +11,8 @@ EXPERIMENTAL (a Codex pane, `AGENTRUN_PANE_SANDBOX=archil`, a server that keeps 
 
 The sandbox is found by its labels (the server, the agent and the disk). A paused one is resumed, a stopped one started, and none is made. It is let go by a pause, which keeps its memory and processes and bills no compute; it is never deleted. A sandbox that failed is deleted, and a new one made. Programs run as the tool user (uid 2510) with the protocol's minimal environment. The launch's box allow list is the sandbox's Archil firewall, so no egress relay is involved. The pinned Codex is fetched once into the sandbox's own root filesystem, which the sandbox keeps.
 
+When the pane is idle, the sandbox is suspended (paused) instead of let go. Codex's exec-server lives on through the pause, and so does Codex's connection to it. The next call that needs the sandbox resumes it and attaches each process again, from the byte after the last one received, so no output is lost. Before, an idle pane killed exec-server, and Codex showed "Reconnecting to server…" until its next command. A read never wakes the sandbox, and a pause waits for any call to the sandbox that is under way. A connection lost while the sandbox runs is attached again at once.
+
 Before a sandbox is made or started, every delegation on the agent's disk held by a client that is no longer connected is revoked. Archil never lets one go on its own, and a mount it blocks fails at boot (for example, a disk left held by a sandbox that was killed). A resume never revokes anything. A new sandbox's mount waits up to 60 s for a live holder, such as a server command on the disk.
 
 The `disk` SDK moves from 1.12.0 to 1.17.0, the first version with sandboxes that clears the release-age gate. Its client is given `maxThrottleWait` (the SDK's own default, 10 s).
@@ -18,4 +20,5 @@ The `disk` SDK moves from 1.12.0 to 1.17.0, the first version with sandboxes tha
 Failure behavior and limits:
 - While the sandbox exists, it holds the disk. A server command on the disk sees it read-only, and sees the sandbox's writes only once the sandbox pauses. `push_branch` therefore reads what the last pause left.
 - The sandbox answers only `exec.run` and `process.start`, `read`, `write` and `signal`. Any other computer call answers `unsupported`.
+- A process that can't be attached again after a resume is reported as exited to its reader.
 - The SDK reads `ARCHIL_MAX_THROTTLE_WAIT` from the environment in its constructor even when the option is given. If that variable is set to something that is not a number, the client throws.
