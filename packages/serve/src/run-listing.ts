@@ -26,6 +26,7 @@ import type { ItemStatus } from "./learning.js";
 import type { RunListing, Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { LISTING_RETRY_MS, listingOverStore, type ViewDeps } from "./store-view.js";
+import { loopDoing } from "./loop-doing.js";
 
 /** Most rows one read of a pass reads. */
 const PASS_ROWS = 32;
@@ -184,7 +185,8 @@ export function createLister(
     const read = new Map<string, unknown>();
     const statuses = deps.statuses;
     const buildDeps: ViewDeps = statuses ? { ...deps, statuses: async (agentId) => { const seen = await statuses(agentId); if (!read.has(agentId)) read.set(agentId, seen); return seen; } } : deps;
-    const listing = await listingOverStore(store, id, buildDeps);
+    // Under way while it builds, for a stall's line (loop-doing.ts): a long run's build is one long hold of the loop.
+    const listing = await loopDoing.around(`listing ${id}`, () => listingOverStore(store, id, buildDeps));
     const agentId = listing ? String(listing.item.agent_id) : "";
     if (listing && listing.flags & LISTING_HELD && !folders.has(agentId)) {
       // Kept before the listing is written: a start after a stop between the two still finds the agent named, so it
