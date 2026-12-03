@@ -429,7 +429,8 @@ test("a booting bake's entrypoint, run by sh: with no AGENTRUN_READY it does not
 		assert.match(readFileSync(log, "utf8"), new RegExp(`reads sha256 ${SHA256}, not ${"0".repeat(64)}, so it is not started`));
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		assert.equal(existsSync(started), false, "init never started");
-		// Under umask 022, which would leave the log readable by all: the entrypoint's own umask makes it 0600.
+		// A new log under umask 022, which would leave it readable by all: the entrypoint's own umask makes it 0600.
+		rmSync(log);
 		const good = sh(["sh", "-c", 'umask 022; exec "$@"', "sh", ...entry], { AGENTRUN_READY: shellLine(readyOf(SHA256)) });
 		assert.equal(good.code, 0, good.out);
 		assert.match(readFileSync(log, "utf8"), new RegExp(`^sha256 ${SHA256}$`, "m"));
