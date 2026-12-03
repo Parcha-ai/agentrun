@@ -8,7 +8,7 @@ export { ENV_NAME, KEY_NAME, LAUNCH_ENV, LAUNCH_ENV_PREFIXES, launchEnv } from "
 export { READ_SKILL_FILE, readSkillFileTool, SKILL_BYTES, skillProblems } from "./skill-files.js";
 export type { HostSkill, SkillFileList } from "./skill-files.js";
 export type { HarnessRunReason } from "./errors.js";
-export { CONTENT_FILTERED, HOST_RESULT_MAX_CHARS, hostedTool, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "./types.js";
+export { CONTENT_FILTERED, HOST_RESULT_MAX_CHARS, hostedTool, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, PROVIDER_REFUSAL_CODES } from "./types.js";
 export { bookRequest, isConnectCode, isGatewayTimeout, rejectionCode } from "./booking.js";
 export type { Booked, Ended, Priced } from "./booking.js";
 export type {
