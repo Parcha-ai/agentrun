@@ -158,7 +158,8 @@ const START = Date.now();
  *  - timer: "ok" (extend moves the end and the deadline label: the vendor's timer, or with lifetime janitor the label
  *    alone, rounded up to a whole second), "limit" (extend throws a HostError limit, nothing moves), or "none" (a host
  *    with no extend);
- *  - onStep(step, machine): at the start of every host call and daemon request, so a test can abort a signal there;
+ *  - onStep(step, machine): at the start of every host call and daemon request, so a test can abort a signal there; a
+ *    daemon request it holds (a promise) holds that request's answer alone, as computerd answers each on its own;
  *  - hang: a script's kind ("install", ...) whose process never ends; killHangs: a process's kill that never settles;
  *  - archil: root verbs' answers, as fake-archil.mjs's;
  *  - sockets: the path sockets every machine holds, which the sockets script, and start before init, close where a
@@ -764,10 +765,12 @@ export function fakeHost({
 					if (typeof request.id !== "number") continue;
 					fake.requests.push({ machine: m.id, method: request.method, params: request.params });
 					fake.events.push({ machine: m.id, what: `daemon ${request.method}` });
-					await onStep(request.method, m);
-					const reply = answer(m, request);
-					if (reply === undefined) continue;
-					proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+					// Each request answered on its own (computerd's rpc serves each in a goroutine): a request onStep holds
+					// never holds the requests sent after it on the same connection.
+					void Promise.resolve(onStep(request.method, m)).then(() => {
+						const reply = answer(m, request);
+						if (reply !== undefined) proc.out.push(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...reply })}\n`);
+					});
 				}
 			};
 			return proc;
