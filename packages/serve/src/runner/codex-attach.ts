@@ -166,7 +166,7 @@ export function boxCodexScript(version: string, integrity: Readonly<Record<strin
 }
 
 /** The pinned Codex on the runner, fetched and checked as the box's is, kept under `cache` across sessions. */
-async function runnerCodex(cache: string): Promise<string> {
+export async function runnerCodex(cache: string): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile("bash", ["-c", boxCodexScript(ATTACH_CODEX_VERSION, ATTACH_CODEX_INTEGRITY, JSON.stringify(cache))], { timeout: 300_000, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
       if (error) reject(new Error(`Codex ${ATTACH_CODEX_VERSION} on the runner: ${String(stderr).trim().slice(-400) || error.message}`));
