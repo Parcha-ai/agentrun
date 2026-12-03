@@ -26,6 +26,7 @@
 //   say so, held or not), it is refused, never sent.
 import { type ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
+import type { Workspace } from "./workspace.js";
 
 /** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
 export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"; readonly size: number };
@@ -290,6 +291,58 @@ export async function recordMeta(store: FolderStore, client: ComputerClient): Pr
 /** The most a recordMeta waits on the computer's listing and the sync.json write, so a computer that stops answering
  *  still goes at release. */
 const RECORD_MS = 60_000;
+
+/**
+ * recordMeta's record read on the disk itself: one command on the folder (`folder`, the run's Archil workspace, whose
+ * exec is the disk's serverless exec, run as root beside the disk) lists it, and its modes and links are written to
+ * sync.json as recordMeta writes them. Only once no computer holds the folder (after its release), since the exec takes
+ * the folder's hold. Over the network a computer's listing paid a round trip per entry: a repository of 8,027 entries
+ * did not list within RECORD_MS, and the release recorded nothing; the same walk on the disk took under 2 s. The caps
+ * and the path rule are the listing's: a folder over a cap records nothing and is no failure, and a path no sink keeps
+ * fails in the listing's words.
+ */
+export async function recordMetaOnDisk(store: FolderStore, folder: Pick<Workspace, "exec">, signal?: AbortSignal): Promise<Result<void>> {
+  try {
+    const bound = AbortSignal.timeout(RECORD_MS);
+    // Each entry as two NUL-ended fields, "<type> <octal mode> <size> <path>" and the link's target (empty for none);
+    // one past the cap read, never the rest.
+    const listed = await folder.exec(["sh", "-c", LIST_SCRIPT, "sh", String(2 * (SYNC_MAX_ENTRIES + 1))], {
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, timeoutMs: RECORD_MS, maxOutput: LIST_OUTPUT_MAX,
+      signal: signal ? AbortSignal.any([signal, bound]) : bound,
+    });
+    if (listed.code !== 0 || listed.timedOut || listed.truncated) {
+      return fail("refused", `the folder's listing on the disk ${listed.timedOut ? "ran out of time" : listed.truncated ? "said more than it may" : `exited ${listed.code ?? listed.signal}`}${listed.stderr.trim() ? `: ${listed.stderr.trim().slice(-300)}` : ""}`);
+    }
+    const fields = Buffer.from(listed.stdout).toString("utf8").split("\0");
+    fields.pop();
+    if (fields.length > 2 * SYNC_MAX_ENTRIES) return ok(undefined);
+    const modes: [string, number][] = [];
+    const links: [string, string][] = [];
+    let bytes = 0;
+    for (let at = 0; at + 1 < fields.length; at += 2) {
+      const head = /^([fdl]) ([0-7]+) (\d+) (.*)$/s.exec(fields[at]!);
+      if (head === null) return fail("refused", `the folder's listing on the disk gave ${JSON.stringify(fields[at])}, which is no entry`);
+      const [, type, octal, size, path] = head;
+      const problem = folderPathProblem(path!);
+      if (problem !== undefined) return fail("refused", `the run's folder holds ${JSON.stringify(path)}, which ${problem}, so no sink can keep it: rename or remove it`);
+      const mode = Number.parseInt(octal!, 8) & 0o777;
+      if (type === "l") links.push([path!, fields[at + 1]!]);
+      else if (mode !== (type === "d" ? DIR_MODE : FILE_MODE)) modes.push([path!, mode]);
+      if (type === "f") bytes += Number(size);
+    }
+    if (bytes > SYNC_MAX_BYTES) return ok(undefined);
+    const byPath = <T>(entries: [string, T][]) => Object.fromEntries(entries.sort(([a], [b]) => (a < b ? -1 : 1)));
+    const wrote = await store.meta({ modes: byPath(modes), links: byPath(links) }).catch((error: unknown) => fail("refused", message(error)));
+    return wrote.ok ? wrote : fail(wrote.error.code, `the folder's modes and links: ${wrote.error.message}`);
+  } catch (error) {
+    return fail("refused", message(error));
+  }
+}
+
+/** The folder's files, folders and links (sockets, pipes and devices are none of a synced folder's), at most $1 fields. */
+const LIST_SCRIPT = `find . -mindepth 1 \\( -type f -o -type d -o -type l \\) -printf '%y %m %s %P\\0%l\\0' | head -z -n "$1"`;
+/** The most bytes the listing may say: the cap's entries at paths of a few hundred bytes each. */
+const LIST_OUTPUT_MAX = 16 * 1024 * 1024;
 
 /** A failed recordMeta at release, in words. */
 export const recordWords = (why: string): string => `the run's folder's modes and links were not recorded in its sync.json (${why}), so a later claim that syncs the folder may not have them`;
