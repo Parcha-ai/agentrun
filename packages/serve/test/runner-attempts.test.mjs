@@ -289,8 +289,8 @@ test("a lapse said while the claim taking the run over is between its read and i
  *  then its runner dies (killed, no release) and the next takes the run over once its lease runs out. The last runner's
  *  claim is left to the run, holding it on `last` options (a long lease, say). Returns the loops and the last runner's
  *  events. */
-async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store) {
-  const { server, runners } = await stores({ runners: names.length });
+async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastStore = (store) => store, spare = 0) {
+  const { server, runners } = await stores({ runners: names.length + spare });
   await queue(server, RUN);
   const loops = bookingLoops(names.map(() => ({ usd: [0.01], unfinished: true })));
   const short = { leaseMs: 400, renewEveryMs: 100, stopMarginMs: 100, ...extra };
@@ -302,7 +302,7 @@ async function lostOneAfterAnother(t, names, extra = {}, lastOptions = {}, lastS
     await until(() => loops.state.booked === i + 1, `claim ${i + 1} booked`);
     runner.kill();
   }
-  return { server, loops, events };
+  return { server, loops, events, runners, short };
 }
 
 const failedRun = (server) => until(async () => {
@@ -313,9 +313,13 @@ const failedRun = (server) => until(async () => {
 test("a turn that lost its runner three times in a row is not resumed a fourth time: the run fails at that claim, its loop never started, in words that say so", async (t) => {
   assert.equal(MAX_LOST_RUNNERS, 3);
   // runner-d holds its claim on a lease far longer than the wait below: the run is let go by its release, not a lapse.
-  const held = { leaseMs: 120_000, renewEveryMs: 30_000, stopMarginMs: 10_000 };
+  const ended = [];
+  const held = { leaseMs: 120_000, renewEveryMs: 30_000, stopMarginMs: 10_000, runEnded: async (claim) => void ended.push(claim.runId) };
   const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, held);
   const row = await failedRun(server);
+  await until(() => ended.length === 1, "its end was said");
+  assert.deepEqual(ended, [RUN], "what earlier claims left is ended with the run (runEnded)");
+  assert.deepEqual(events.filter((event) => event.type === "ended").map((event) => [event.runId, event.status]), [[RUN, "failed"]]);
   assert.deepEqual(loops.claims.map((claim) => claim.runner), ["runner-a", "runner-b", "runner-c"], "runner-d started no loop");
   assert.equal(row.summary, lostTooOftenWords(3));
   assert.match(row.summary, /lost its runner 3 times in a row/);
@@ -343,16 +347,25 @@ const failedWriteRefused = (store) => {
   return new Proxy(store, { get: (target, key) => (key === "runs" ? runs : bound(target, key)) });
 };
 
-test("a turn the guard ends whose failed write is not taken is still given back at once, never held to its lease", async (t) => {
-  const held = { leaseMs: 120_000, renewEveryMs: 30_000, stopMarginMs: 10_000 };
-  const { server, loops, events } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, held, failedWriteRefused);
+test("a turn the guard ends whose failed write is not taken is never resumed: the claim lapses, and the next takeover ends it as one more lost runner", async (t) => {
+  const { server, loops, events, runners, short } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, {}, failedWriteRefused, 1);
   await until(() => events.some((event) => event.type === "lost-too-often"), "the guard ended the turn");
-  const row = await until(async () => {
-    const run = await server.runs.get(RUN);
-    return run.runner === null && run;
-  }, "runner-d gave the run back", 10_000);
-  assert.notEqual(row.state, "failed", "its failed write was refused");
-  assert.equal(loops.claims.length, 3, "runner-d started no loop");
+  // runner-d gave nothing back: a release would leave the run running with no cut, for a new turn to start on it.
+  runnerOn(t, runners[4], loops, "runner-e", short);
+  const row = await failedRun(server);
+  // runner-d, still up, may take the lapsed claim again first, its write refused each time: each is one more lost runner.
+  const lost = Number(/lost its runner (\d+) times/.exec(row.summary)?.[1]);
+  assert.ok(lost >= 4, row.summary);
+  assert.equal(row.summary, lostTooOftenWords(lost));
+  assert.equal(loops.claims.length, 3, "neither runner-d nor runner-e started a loop");
+});
+
+test("a turn the guard ends whose census outlasts its lease still ends failed: its claim is renewed until the end lands", async (t) => {
+  const slow = { census: async () => { await new Promise((resolve) => setTimeout(resolve, 1_500)); return undefined; }, censusMs: 5_000 };
+  const { server, loops } = await lostOneAfterAnother(t, ["runner-a", "runner-b", "runner-c", "runner-d"], {}, slow);
+  const row = await failedRun(server);
+  assert.equal(row.summary, lostTooOftenWords(3));
+  assert.equal(loops.claims.length, 3);
 });
 
 test("a turn that lost its runner twice is resumed by the third: the guard counts lost runners, not claims", async (t) => {

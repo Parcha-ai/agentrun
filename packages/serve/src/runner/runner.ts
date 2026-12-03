@@ -1131,6 +1131,27 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  /** A claim of a turn that lost its runner `lost` times in a row (lostInARow): it only ends the run failed, with no loop,
+   *  renewed with the held claims (renewAll) while its end waits for the run's census. Its end is said (announceEnd), so
+   *  what its earlier claims left (a computer, a browser session) is ended with it (runEnded). A failed write that does
+   *  not land gives nothing back: a release would leave the run running with no cut, and the next claim would start it as
+   *  a new turn. The claim lapses instead, and the runner that takes the run over next is one more lost runner, so it ends
+   *  the run again. */
+  const lostEnded = async (claim: Claim, lost: number) => {
+    const only: EndOnly = { claim, landed: false, renewing: false };
+    endOnly.add(only);
+    try {
+      await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...(await censusFor(claim.runId)) });
+      only.landed = true;
+      await store.flush();
+      await announceEnd(claim);
+    } catch (error) {
+      emit({ type: "error", runId: claim.runId, step: isFenced(error) ? "lost runners (fenced)" : "lost runners", message: message(error) });
+    } finally {
+      endOnly.delete(only);
+    }
+  };
+
   const finish = async (held: Held, end: LoopEnd, threw: boolean) => {
     // Whether the runner asked the loop to stop before it ended (only stopLoop sets this).
     const stoppedBefore = held.stopping;
@@ -1567,11 +1588,16 @@ export function startRunner(options: RunnerOptions): Runner {
           } catch (error) {
             emit({ type: "error", runId: claim.runId, step: "lost runners", message: message(error) });
           }
-          if (lost >= maxLostRunners) {
+          if (lost >= maxLostRunners && !closed && !killed) {
             emit({ type: "lost-too-often", runId: claim.runId, epoch: claim.epoch, lost });
-            await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...(await censusFor(claim.runId)) }).catch((error: unknown) => emit({ type: "error", runId: claim.runId, step: "lost runners", message: message(error) }));
-            await store.flush().catch(() => {});
-            await release(claim, {}).catch(() => {});
+            const key = `${claim.runId}:${claim.epoch}`;
+            endingClaims.add(key);
+            const ending = lostEnded(claim, lost);
+            endings.add(ending);
+            void ending.finally(() => {
+              endings.delete(ending);
+              endingClaims.delete(key);
+            });
             continue;
           }
         }
