@@ -7,6 +7,7 @@
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { calculateCost, type Model, type ModelCost, type Usage } from "@earendil-works/pi-ai";
 import type { AdapterFacts, AgentAdapter, HarnessWire, SessionSpec } from "@parcha/agentrun-kernel";
 import { facts as claudeFacts } from "@parcha/agentrun-harness-claude/facts";
 import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
@@ -284,7 +285,6 @@ function unavailable(facts: AdapterFacts, error: unknown, npx: boolean, env: Nod
   return new HarnessUnavailable(hinted, hinted === said ? fixOf(facts, error) : undefined);
 }
 
-type ModelCost = { input: number; output: number; cacheRead: number; cacheWrite: number };
 /** A child's command under the run's confinement (noNewPrivsPrefix): only added in front. */
 export type ConfineChild = (child: Readonly<{ command: string; args: string[] }>) => { command: string; args: string[] };
 /** What a run's adapter needs of serve: its model, the catalog that prices it as it prices pi's runs, the run's
@@ -362,15 +362,20 @@ export function harnessModelKeys(harness: string, env: NodeJS.ProcessEnv, model?
   return key ? [key.field] : [];
 }
 
-/** A response's price in USD, from the same catalog that prices pi's runs; null when the model has no price. The
- *  usage's input is net of the cached tokens, which are priced at their own rate. */
+/** A response's price in USD, from the same catalog that prices pi's runs and by pi-ai's own rule (calculateCost), so a
+ *  harness's request and pi's are priced alike: a request whose prompt (its input, cache reads and cache writes) is past
+ *  one of its model's long-context tiers is priced wholly at that tier. Null when the model has no price. The usage's
+ *  input is net of the cached tokens, which are priced at their own rate; a price that names no cache rate prices them
+ *  at none. On a gateway, this is what a streamed answer is booked at: its cost header is written before it is priced. */
 export function priceOf(needs: AdapterNeeds) {
   return (_model: string, usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }): number | null => {
     // A model serve has no price for (runModels' `unpriced`) carries a placeholder cost of zeros: unknown, never $0.
     if (needs.unpriced?.has(needs.model.modelId)) return null;
     const cost = needs.models.getModel(needs.model.provider, needs.model.modelId)?.cost;
     if (!cost || typeof cost.input !== "number" || typeof cost.output !== "number") return null;
-    return (usage.input * cost.input + usage.output * cost.output + (usage.cacheRead ?? 0) * (cost.cacheRead ?? 0) + (usage.cacheWrite ?? 0) * (cost.cacheWrite ?? 0)) / 1e6;
+    const rates: ModelCost = { input: cost.input, output: cost.output, cacheRead: cost.cacheRead ?? 0, cacheWrite: cost.cacheWrite ?? 0, ...(cost.tiers?.length ? { tiers: cost.tiers } : {}) };
+    const counted: Usage = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead ?? 0, cacheWrite: usage.cacheWrite ?? 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    return calculateCost({ cost: rates } as Model<never>, counted).total;
   };
 }
 
