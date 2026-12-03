@@ -130,9 +130,12 @@ test("(h) served runs over v2 read like any run: the answer text, documented tim
     for (const row of rows) assert.deepEqual(schemaProblems(doc, { $ref: "#/components/schemas/TimelineRow" }, row), [], JSON.stringify(row));
     // Its row sequence, as openapi's learned_nodes and llms.txt say: the message, the learned_workflow call and its result,
     // then the answer and the usage; a hand-back puts a phase row and the agent's own rows between the two.
-    const kinds = rows.map((row) => row.kind);
+    // First the row naming the runner that claimed it (llms.txt, "Which runner worked a run").
+    assert.match(rows[0].kind === "phase" ? rows[0].summary : JSON.stringify(rows[0]), /^Run by runner \S+ \(agentrun [^)]+\)$/, "it opens with the row naming its runner");
+    const after = rows.slice(1);
+    const kinds = after.map((row) => row.kind);
     assert.deepEqual(kinds.slice(0, 3), ["user_message", "tool_use", "tool_result"], JSON.stringify(kinds));
-    assert.deepEqual(rows.slice(1, 3).map((row) => row.tool_name), ["learned_workflow", "learned_workflow"]);
+    assert.deepEqual(after.slice(1, 3).map((row) => row.tool_name), ["learned_workflow", "learned_workflow"]);
     assert.deepEqual(kinds.slice(-2), ["final_answer", "usage"], JSON.stringify(kinds));
     if (path === "workflow") assert.equal(kinds.length, 5, `served alone, nothing else: ${JSON.stringify(kinds)}`);
     else assert.equal(kinds[3], "phase", `a hand-back opens with a phase row: ${JSON.stringify(kinds)}`);

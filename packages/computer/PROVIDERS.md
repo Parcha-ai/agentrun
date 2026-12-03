@@ -971,6 +971,8 @@ The package README's [Conformance](README.md#conformance) section has the JSON s
   by its id. The creates after that start a new machine from the image with no upload and no install. One command
   (`verify` on `pid1`, `ready` on `child`) reads the daemon back and checks it against the create's sha256 before
   init starts. If the daemon reads another sha256, the create is refused, its machine deleted and the image dropped.
+  The process never takes that image again, even when `forget` failed and `find` still answers it: the next bake
+  snapshots the same name anew, over it.
   Archil computers, GPU computers and dial machines always install. A failed bake is said once on `onNote` and tried
   again after 10 minutes; until then, creates install. Where your API keeps images until they are deleted, give
   `images`: the scope's images whose names start with a prefix, each `{ image, name, lastUsedAt? }`, its id as your

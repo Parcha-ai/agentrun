@@ -444,7 +444,7 @@ Deploy an agent's package to another AgentRun: upload, plan, apply, lock (deploy
 
 Route: `POST /templates/import`, `POST /templates/{template}/apply`.
 
-- `--to URL` (string, this CLI's own): where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud)
+- `--to URL` (string, this CLI's own): where: cloud (the hosted AgentRun; AGENTRUN_CLOUD_URL overrides its address), or an AgentRun's address; left out after the first deploy, the lock's target (a folder's, only where this CLI deployed it, or cloud); left out on a folder's first, the server agentrun login signed this CLI in to
 - `--yes` (boolean, this CLI's own): apply without asking (needed off a terminal)
 - `--force` (boolean, this CLI's own): replace an agent edited on the target since the last deploy; apply an up-to-date package again
 - `--params FILE` (string, this CLI's own): the package's parameters, a JSON object

@@ -183,6 +183,8 @@ const START = Date.now();
  *    hook has images (MachineBake.images), which answers the held images whose names start with the prefix, with their
  *    lastUsedAt (a Date) where they have one, or throws when listImages is "fail"; each prefix asked is in fake.listings.
  *    fake.bakes[i].ran lists the commands run on the seed before its snapshot, and .open its processes still open then.
+ *    idByName: the snapshot's id is its name's (`team/<name>:default`), as E2B answers it, so a bake of a name made
+ *    before builds over it: the same id, now the new build's.
  * fake.events records every exec by script or verb, every daemon method and every delete, per machine.
  */
 export function fakeHost({
@@ -225,6 +227,7 @@ export function fakeHost({
 	find = false,
 	images = [],
 	listImages = false,
+	idByName = false,
 } = {}) {
 	const machines = new Map();
 	const held = [];
@@ -1006,7 +1009,7 @@ export function fakeHost({
 								await wait.promise;
 							}
 							if (bake === "fail") throw new Error("500: the snapshot could not be made");
-							const image = `baked-${++counter}`;
+							const image = idByName ? `team/${name}:default` : `baked-${++counter}`;
 							fake.images.set(image, { daemon: { ...m.daemon }, rootOnly: m.rootOnly, from: id, name });
 							return { image, ...(expiresIn === undefined ? {} : { expiresAt: new Date(Date.now() + expiresIn) }) };
 						},

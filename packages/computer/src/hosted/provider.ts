@@ -78,7 +78,7 @@ import { downloadingConnection } from "./download.js";
 import { isPackedKey, isWhole, PACKED_NAME, packLabels, unpackLabels } from "./values.js";
 import { EGRESS_POLICY, EGRESS_PROXY_USER, EGRESS_RELAY, HOSTED_ALLOW, NETWORK_LABEL, networkFormOf, networkOfForm, networkRefusal, publicEgressOf, throughProxy } from "./network.js";
 import { ARCHIL_GATE, closedSocketsOf, type DaemonExpected, daemonDrift, type HostedCommands, hostedCommands, initFlags, INSTALL_LINE, INSTALL_REFUSED, installerOf, START_REFUSED } from "./scripts.js";
-import { BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
+import { BAKE_KEEP_MS, BakeFailed, bakedOf, bakeKey, bakeOnce, evict, refuse, refused, SEED_LABEL, SEED_LIFETIME_MS, staleBakes } from "./bake.js";
 
 /** What a seed keeps of its lifetime for its delete: the snapshot is bounded by the rest. */
 const SEED_MARGIN_MS = 20_000;
@@ -448,7 +448,16 @@ export class HostedProvider implements ComputerProvider {
 		this.#configuration = configuration;
 		this.#label = label;
 		this.#fail = failFor(id);
-		this.#onNote = onNote;
+		// A note callback that throws is dropped: it never changes a create's, a bake's or a release's result, and never
+		// rejects work running after create answered.
+		this.#onNote =
+			onNote === undefined
+				? undefined
+				: (note) => {
+						try {
+							onNote(note);
+						} catch {}
+					};
 		this.#archilEgress = archilEgress === undefined || archilEgress === "" ? undefined : archilEgressOf(archilEgress);
 		this.#attachEgress = attachEgress === undefined || attachEgress === "" ? undefined : attachEgressOf(attachEgress);
 		this.#publicEgress = publicEgress === undefined || publicEgress === "" ? "" : publicEgressOf(publicEgress);
@@ -836,7 +845,8 @@ export class HostedProvider implements ComputerProvider {
 		this.#checkListed(ref, made.labels, signal, nameAsk(this.host, spec));
 		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
 		// Once this computer answers, never in its way: the image baked for the creates after it.
-		if (made.bake !== undefined) void this.#bake(made.bake, spec.image, made.daemon, made.sha256);
+		// Nothing of the bake's is create's failure, which has answered: a throw ends the bake there.
+		if (made.bake !== undefined) void this.#bake(made.bake, spec.image, made.daemon, made.sha256).catch(() => {});
 		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
 	}
 
@@ -1102,7 +1112,7 @@ export class HostedProvider implements ComputerProvider {
 		return bakeOnce(
 			key,
 			async () => {
-				const baked = await this.#seed(image, daemon, sha256);
+				const baked = await this.#seed(key, image, daemon, sha256);
 				await this.#sweepBakes(image, this.#bakeName(image, sha256), baked.image);
 				return baked;
 			},
@@ -1128,16 +1138,18 @@ export class HostedProvider implements ComputerProvider {
 	 * label SEED_LABEL, no computer's, no network, no boot, at most SEED_LIFETIME_MS to live; a pid1 host's command a
 	 * sleep, never the entrypoint), the daemon installed as a create installs it and read back to sha256, init never
 	 * started; then the host's snapshot of it, and the seed's delete by its id whatever happened. A found image is held to
-	 * the create's sha256 as a made one is (#fromBaked). Throws a step's failure (BakeFailed).
+	 * the create's sha256 as a made one is (#fromBaked). One this process refused for key (bake.ts refuse) is never the
+	 * answer, though its delete failed: a new build is made under the same name, which E2B, whose image id is the name's,
+	 * makes over it. Throws a step's failure (BakeFailed).
 	 */
-	async #seed(image: string, daemon: Buffer, sha256: string): Promise<BakedImage> {
+	async #seed(key: string, image: string, daemon: Buffer, sha256: string): Promise<BakedImage> {
 		const bake = this.host.bake as NonNullable<MachineHost["bake"]>;
 		const name = this.#bakeName(image, sha256);
 		if (bake.find !== undefined) {
 			const find = bake.find.bind(bake);
 			const found = await this.#call(`the lookup of the baked image ${name}`, (ctx) => find(name, ctx), this.#timeouts.createMs);
 			if (!found.ok) throw new BakeFailed(found.error);
-			if (found.value !== undefined) return found.value;
+			if (found.value !== undefined && !refused(key, found.value.image)) return found.value;
 		}
 		const pid1 = this.host.facts.daemon === "pid1";
 		const now = Date.now();
@@ -1195,11 +1207,12 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/**
-	 * A baked image whose daemon was not this create's: no create starts from it again, and the vendor's copy is deleted,
-	 * best effort (the vendor drops it at its end either way).
+	 * A baked image whose daemon was not this create's: no create starts from it again, nor a find in this process
+	 * (bake.ts refuse), and the vendor's copy is deleted, best effort (a vendor that keeps images until deleted keeps
+	 * one whose delete failed, under its name, until a bake of that name builds over it).
 	 */
 	async #forgetBaked({ key, image }: { key: string; image: string }): Promise<void> {
-		evict(key, image);
+		refuse(key, image);
 		const bake = this.host.bake;
 		if (bake !== undefined) await this.#call(`the delete of the baked image ${image}`, (ctx) => bake.forget(image, ctx), this.#timeouts.requestMs);
 	}
@@ -1868,7 +1881,7 @@ export class HostedProvider implements ComputerProvider {
 		this.#listing.set(ref.id, stop);
 		const stopped = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
 		void this.#untilListed(ref, stopped, also)
-			// An onNote that throws is no failure of create's, which has answered: the check ends there.
+			// Nothing of the check's is create's failure, which has answered: a throw ends the check there.
 			.catch(() => {})
 			.finally(() => {
 				if (this.#listing.get(ref.id) === stop) this.#listing.delete(ref.id);
