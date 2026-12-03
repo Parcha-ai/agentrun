@@ -482,6 +482,7 @@ export class ArchilHost implements MachineHost {
 			id: sandbox.id,
 			labels: { ...(sandbox.labels ?? {}) },
 			state: state ?? "stopped",
+			...(sandbox.status === "paused" || sandbox.status === "pausing" ? { parked: true as const } : {}),
 			...(why === undefined ? {} : { why }),
 			...(created ? { createdAt: created } : {}),
 			...(Object.keys(resources).length > 0 ? { resources } : {}),

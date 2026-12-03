@@ -496,6 +496,40 @@ test("pause, then resume: the sandbox reads stopped while paused, its processes 
 	made(await provider.release(ref, "delete"));
 });
 
+test("a run's park: release stop pauses an Archil sandbox, its processes and mount kept; attach resumes it and reads it back running with its mount; capabilities say it parks by pause", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	assert.equal(provider.capabilities().parks, "pause", "the provider says a stop parks by pause");
+	const computer = made(await create(provider, archilSpec()));
+	const first = made(await provider.connect(computer));
+	const started = made(await first.client.call("process.start", { argv: ["sleep", "600"] }));
+	await first.close();
+	made(await provider.release(computer, "stop"));
+	assert.deepEqual(vendor.calls.filter(([name, id]) => ["pause", "stop", "delete"].includes(name) && id === computer.id).map(([name]) => name), ["pause"], "stop paused it, and neither stopped nor deleted it");
+	assert.equal((await provider.host.get(computer.id, CTX)).state, "stopped", "paused, read as stopped");
+	assert.equal((await provider.connect(computer)).ok, false, "no connection while parked");
+	const back = made(await provider.attach({ id: computer.id }));
+	assert.equal(back.id, computer.id, "the same sandbox");
+	assert.equal(back.spec.mount?.kind, "archil", "its mount read back from inside, as at create");
+	noToken(back, "the attach's answer");
+	assert.deepEqual(vendor.calls.filter(([name, id]) => ["pause", "resume"].includes(name) && id === computer.id).map(([name]) => name), ["pause", "resume"], "attach resumed it");
+	const again = made(await provider.connect(computer));
+	assert.equal(made(await again.client.call("process.wait", { id: started.id })).running, true, "the process started before the park still runs");
+	await again.close();
+	made(await provider.release(computer, "delete"));
+});
+
+test("a stopped Archil sandbox (stopped, not paused: its processes and mount are gone) is still refused by attach, and left as it is", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	await provider.host.stop(computer.id, CTX);
+	const refused = await provider.attach({ id: computer.id });
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "refused");
+	assert.match(refused.error.message, /is stopped/);
+	assert.deepEqual(vendor.calls.filter(([name, id]) => ["resume", "start", "delete"].includes(name) && id === computer.id), [], "nothing resumed, started or deleted it");
+	made(await provider.release(computer, "delete"));
+});
+
 test("stop, then start: the sandbox's files are kept, its processes are gone, and start names no mounts", async () => {
 	const { vendor, provider } = await setup();
 	const computer = made(await create(provider, { ...SPEC }));
