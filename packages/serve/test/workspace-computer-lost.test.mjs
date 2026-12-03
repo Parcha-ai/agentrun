@@ -103,7 +103,9 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
   const vendor = synced ? "daytona" : "modal";
   for (const [name, value] of Object.entries(saved ?? (synced ? { DAYTONA_API_KEY: "fake-test-key" } : { MODAL_TOKEN_ID: "mi", MODAL_TOKEN_SECRET: "ms" }))) await putSealedKey(store, sealKey, name, value);
   // `gate`: a promise each create waits on before it answers (a create held open). `sent`: each call with its params.
-  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, attachOf: undefined, refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
+  // `mountOf(spec)`, when set: the mount each create answers it read back (CreatedComputer.mount). `attached`: the id of
+  // each machine the provider's attach was asked to read.
+  const record = { created: [], requests: [], released: [], revoked: 0, minted: 0, inherited: 0, notes: [], lines: [], said: [], made: [], calls: [], sent: [], gate: undefined, lose: () => false, attachOf: undefined, mountOf: undefined, attached: [], refuse: 0, refusal: { code: "vendor", vendor: "modal", message: "Modal answered 503" }, lostAnswer: GONE };
   const held = new Map();
   if (kept) {
     held.set("c0", fakeComputer(root));
@@ -126,7 +128,8 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
       record.created.push(spec);
       const id = `c${record.created.length}`;
       held.set(id, synced ? syncedComputer() : fakeComputer(root));
-      return { ok: true, value: { id, name: id } };
+      const mount = record.mountOf?.(spec);
+      return { ok: true, value: { id, name: id, ...(mount ? { mount } : {}) } };
     },
     async connect(ref) {
       const client = {
@@ -145,6 +148,7 @@ async function claim({ recreates, kept = false, synced, archil, keys: saved, laz
       return { ok: true, value: { client, hello: HELLO, close: async () => {} } };
     },
     async attach(ref) {
+      record.attached.push(ref.id);
       if (record.attachOf) return record.attachOf(ref);
       const one = held.get(ref.id);
       if (!one) return { ok: false, error: { code: "not_found", message: `no fake computer has the id ${ref.id}` } };
@@ -228,6 +232,18 @@ test("a lost Mode 2 sandbox: the next tool call's computer call starts a new one
   assert.deepEqual(record.released, [["c1", "delete"], ["c2", "delete"]], "the run's end lets the new one go");
   assert.deepEqual(await intervals(), [["modal", "c1", "sandbox", true], ["modal", "c2", "sandbox", true]]);
   assert.equal(record.revoked, 2);
+});
+
+test("a lost Mode 2 sandbox's replacement whose create read back the run's folder is held to it with no attach asked of the provider, then serves the call", async () => {
+  const { record, answer, inCall } = await claim({ lazy: true });
+  record.mountOf = (spec) => readBackOf(spec.mount, 3);
+  assert.equal((await inCall(...STAT)).ok, true, "the first call made c1 and ran on it");
+  record.lose = (id, method) => id === "c1" && method === "files.stat";
+  assert.deepEqual(await inCall(...STAT), LOST("c1"));
+  assert.equal((await inCall(...STAT)).ok, true, "the next call ran on the new sandbox");
+  assert.deepEqual(record.created.map((spec) => spec.mount !== undefined), [true, true], "the run's folder mounted in each");
+  assert.deepEqual(record.attached.filter((id) => id === "c2"), [], "the new one's read-back is its create's: no attach of it asked");
+  await answer.release();
 });
 
 test("an Archil-mounted sandbox lost and replaced, then released: the release records the folder's modes and links through the new one, never the lost one, so it neither fails nor leaves sync.json unwritten", async () => {
