@@ -15,7 +15,9 @@ process.stdin.once('data', () => {
     return;
   }
   fetch(`${url}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, accept: 'text/event-stream' }, body })
-    .then((res) => {
+    .then(async (res) => {
+      // The whole answer, then out at once, as Codex after its last answer.
+      await res.text();
       process.stdout.write(`${res.status}\n`);
       process.exit(0);
     }, (error) => {
