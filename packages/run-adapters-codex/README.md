@@ -66,7 +66,8 @@ const runNode = createHarnessRunner(
   into its `CODEX_HOME`, never linked. The session uses the seed only if `readStateSeed` finds the folder and files
   owned by `owner`, nothing writable by group or others, no link, exactly the five files and the stamp, the stamp
   naming this binary, and every file's hash matching. Anything else gives a session today's start, where Codex makes
-  its own databases, with one log line. The server's runner makes the seed at its start.
+  its own databases, with one log line. The server's runner starts the make when it starts, beside its claims: a run it
+  claims before the seed is there starts without one. `makeStateSeed({ ..., signal })` stops a make under way.
 - **The host's skills, and no others.** `codexAdapter({ skills: [{ name, files }] })`: Codex lists each skill to the model
   by its name and description, and the model reads its `SKILL.md` and the files it names with `read_skill_file` (it has
   no shell). The skills are written into the session's `CODEX_HOME` at the start of every drive, where Codex lists a

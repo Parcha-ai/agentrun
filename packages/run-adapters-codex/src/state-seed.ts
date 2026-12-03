@@ -31,6 +31,8 @@ export const STATE_SEED_STAMP = 'seed.json';
 const MAKE_MS = 20_000;
 /** How long it may take to exit once its input ends, before it is killed. */
 const EXIT_MS = 5_000;
+/** A make's work folder older than this is one a host killed mid-make left: the next make removes it. */
+const LEFT_MS = 10 * 60_000;
 
 /** The binary a seed is for: its command, the version and sha256 it was checked against. */
 export interface StateSeedBinary {
@@ -71,7 +73,9 @@ export function compactInto(from: string, into: string, names: readonly string[]
   for (const name of names) {
     let db: DatabaseSync | undefined;
     try {
-      db = new DatabaseSync(join(from, name));
+      // Read-only: the check and the copy change nothing of the file Codex wrote (VACUUM INTO writes a new one).
+      const file = join(from, name);
+      db = new DatabaseSync(file, { readOnly: true });
       const checked = db.prepare('PRAGMA integrity_check').all() as { integrity_check?: unknown }[];
       if (checked.length !== 1 || checked[0]?.integrity_check !== 'ok') throw new Error(`its integrity check says ${JSON.stringify(checked.slice(0, 3))}`);
       db.prepare('VACUUM INTO ?').run(join(into, name));
@@ -84,15 +88,16 @@ export function compactInto(from: string, into: string, names: readonly string[]
 }
 
 /** `command --version`'s output, trimmed; undefined when it can't be run. */
-const versionOf = (command: string, env: Record<string, string>) =>
+const versionOf = (command: string, env: Record<string, string>, signal?: AbortSignal) =>
   new Promise<string | undefined>((resolve) => {
-    execFile(command, ['--version'], { env, timeout: MAKE_MS }, (error, stdout) => resolve(error ? undefined : String(stdout).trim()));
+    execFile(command, ['--version'], { env, timeout: MAKE_MS, ...(signal ? { signal } : {}) }, (error, stdout) => resolve(error ? undefined : String(stdout).trim()));
   });
 
 /** app-server started in `env`'s CODEX_HOME until it answers `initialize`, then its input ended and its exit waited on
- *  (killed after EXIT_MS). Resolves with why it failed, or undefined. */
-async function initializeOnce(command: string, env: Record<string, string>, cwd: string): Promise<string | undefined> {
-  const child = spawn(command, ['app-server', '--stdio'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+ *  (killed after EXIT_MS, or at once when `signal` aborts). Resolves with why it failed, or undefined. */
+async function initializeOnce(command: string, env: Record<string, string>, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+  if (signal?.aborted) return 'stopped before it started';
+  const child = spawn(command, ['app-server', '--stdio'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], ...(signal ? { signal, killSignal: 'SIGKILL' as const } : {}) });
   const exited = new Promise<number | null>((resolve) => {
     child.once('error', () => resolve(null));
     child.once('close', (code) => resolve(code));
@@ -119,6 +124,7 @@ async function initializeOnce(command: string, env: Record<string, string>, cwd:
     child.kill('SIGKILL');
     await exited;
   }
+  if (signal?.aborted) return 'stopped';
   return ok ? undefined : `app-server gave no answer to initialize in ${MAKE_MS / 1000} s`;
 }
 
@@ -126,12 +132,12 @@ async function initializeOnce(command: string, env: Record<string, string>, cwd:
  * The seed for `binary` in `<root>/<version>`, made there unless one this host may read is there already: the binary run
  * once in an empty CODEX_HOME of its own (stateSeedEnv) until it answers `initialize`, its five databases checked and
  * vacuumed into the seed, with the stamp, read-only, put in place by one rename. Resolves with the seed's folder and
- * whether this call made it, or why there is none (the sessions then run as without one). Throws nothing.
+ * whether this call made it, or why there is none (the sessions then run as without one). Throws nothing. `signal` stops it: its Codex is killed, and nothing of the make is left.
  */
-export async function makeStateSeed(options: StateSeedBinary & { root: string }): Promise<{ dir: string; made: boolean; ms: number } | { why: string }> {
+export async function makeStateSeed(options: StateSeedBinary & { root: string; signal?: AbortSignal }): Promise<{ dir: string; made: boolean; ms: number } | { why: string }> {
   const started = performance.now();
   const ms = () => Math.round(performance.now() - started);
-  const { root, command, version, sha256: binarySha } = options;
+  const { root, command, version, sha256: binarySha, signal } = options;
   const dir = join(root, version);
   const owner = process.getuid?.() ?? -1;
   if ('files' in readStateSeed(root, { version, sha256: binarySha, owner })) return { dir, made: false, ms: ms() };
@@ -140,14 +146,16 @@ export async function makeStateSeed(options: StateSeedBinary & { root: string })
     await mkdir(root, { recursive: true, mode: 0o755 });
     // Read by every user (a run's process is a user of its own), written by this one alone.
     await chmod(root, 0o755);
+    await sweepLeft(root);
     work = await mkdtemp(join(root, '.make-'));
     const dirs = { home: join(work, 'home'), codexHome: join(work, 'codex-home'), tmp: join(work, 'tmp') };
     const out = join(work, 'seed');
     for (const d of [...Object.values(dirs), out]) await mkdir(d, { mode: 0o700 });
     const env = stateSeedEnv(dirs);
-    const said = await versionOf(command, env);
+    const said = await versionOf(command, env, signal);
+    if (signal?.aborted) return { why: 'stopped' };
     if (said !== `codex-cli ${version}`) return { why: `the binary says ${JSON.stringify(said?.slice(0, 60) ?? 'nothing')} to --version, not codex-cli ${version}` };
-    const failed = await initializeOnce(command, env, dirs.home);
+    const failed = await initializeOnce(command, env, dirs.home, signal);
     if (failed) return { why: failed };
     const made = (await readdir(dirs.codexHome)).filter((f) => f.endsWith('.sqlite')).sort();
     if (made.join() !== [...STATE_SEED_FILES].sort().join()) return { why: `Codex ${version} made the databases ${made.join(', ') || 'none'}, not the seed's ${STATE_SEED_FILES.join(', ')}` };
@@ -189,6 +197,20 @@ export async function makeStateSeed(options: StateSeedBinary & { root: string })
       await writableTree(work).catch(() => undefined);
       await rm(work, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+}
+
+/** The work folders of makes a host was killed in (`.make-*` in `root`, this user's, untouched for LEFT_MS): removed. A make
+ *  under way in another runner on the same data touches its folder well within that. */
+async function sweepLeft(root: string): Promise<void> {
+  const owner = process.getuid?.() ?? -1;
+  for (const name of await readdir(root).catch(() => [] as string[])) {
+    if (!name.startsWith('.make-')) continue;
+    const at = join(root, name);
+    const st = await lstat(at).catch(() => undefined);
+    if (!st?.isDirectory() || st.uid !== owner || Date.now() - st.mtimeMs < LEFT_MS) continue;
+    await writableTree(at).catch(() => undefined);
+    await rm(at, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 

@@ -542,13 +542,19 @@ async function checkedCodex(env: NodeJS.ProcessEnv, codex: typeof import("@parch
 /** Where a runner keeps the seed of Codex's state databases for the data `data` (state-seed.ts): beside the installs. */
 export const codexStateSeedRoot = (data: string): string => join(harnessesOf(data), "codex-state-seed");
 
+/** What makeCodexStateSeed is given beside its data: the adapter's module (tests hand their own) and a stop. */
+export interface CodexStateSeedOptions {
+  load?: () => Promise<typeof import("@parcha/agentrun-harness-codex")>;
+  signal?: AbortSignal;
+}
+
 /**
- * The seed of Codex's state databases, made once by a runner at its start for the binary its runs load (codexOf), in
+ * The seed of Codex's state databases, made once by a runner for the binary its runs load (codexOf), in
  * codexStateSeedRoot: the binary run once in an empty home of its own, with nothing of this process's environment but
- * PATH, before any run (the adapter's makeStateSeed). Each Codex session then starts on a copy of it. Said in one line:
- * made, found, or why there is none (a Codex not installed here says nothing: no run of it starts). Throws nothing.
+ * PATH (the adapter's makeStateSeed). Each Codex session then starts on a copy of it. Said in one line: made, found, or
+ * why there is none (a Codex not installed here says nothing: no run of it starts; a stop says nothing). Throws nothing.
  */
-export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<void> {
+export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, { load = () => import("@parcha/agentrun-harness-codex"), signal }: CodexStateSeedOptions = {}): Promise<void> {
   // The data its runs are given (DATA_ENV), so the binary and the seed's folder are the ones they look at.
   const env: NodeJS.ProcessEnv = { ...given, [DATA_ENV]: data };
   try {
@@ -564,11 +570,32 @@ export async function makeCodexStateSeed(data: string, given: NodeJS.ProcessEnv,
     if (!binary) return;
     const sha256 = codex.CODEX_BINARY_SHA256[codex.codexTarget()?.target ?? ""];
     if (!sha256) return;
-    const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)) });
+    const out = await codex.makeStateSeed({ command: binary.path, version: codex.CODEX_VERSION, sha256, root: codexStateSeedRoot(dataOf(env)), ...(signal ? { signal } : {}) });
+    if (signal?.aborted) return;
     log("dir" in out ? `Codex ${codex.CODEX_VERSION}'s state seed ${out.made ? `made in ${out.ms} ms` : "is in place"}: each Codex run starts on a copy of it` : `no state seed for Codex ${codex.CODEX_VERSION} (${out.why}): each Codex run makes its own databases`);
   } catch (error) {
+    if (signal?.aborted) return;
     log(`no state seed for Codex (${String((error as Error)?.message ?? error).slice(0, 200)}): each Codex run makes its own databases`);
   }
+}
+
+/**
+ * makeCodexStateSeed started beside a runner's claims, never ahead of them: the runner claims at once, a Codex run it
+ * claims while the make is under way starts without a seed (Codex makes its own databases, as without one), and the runs
+ * after it start on copies. A make costs a Codex start and five migrations (about a third of a second, more on one core)
+ * and may wait up to 40 s on a Codex that hangs; no claim waits on it. `stop` (the runner's close) kills a make under way
+ * and waits for it, so nothing of it outlives the runner. `done` settles when the make ends; it never rejects.
+ */
+export function startCodexStateSeed(data: string, given: NodeJS.ProcessEnv, log: (line: string) => void, options: Omit<CodexStateSeedOptions, "signal"> = {}): { readonly done: Promise<void>; stop(): Promise<void> } {
+  const stopping = new AbortController();
+  const done = makeCodexStateSeed(data, given, log, { ...options, signal: stopping.signal });
+  return {
+    done,
+    stop: async () => {
+      stopping.abort();
+      await done;
+    },
+  };
 }
 
 export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load: () => Promise<typeof import("@parcha/agentrun-harness-codex")> = () => import("@parcha/agentrun-harness-codex")): Promise<AgentAdapter> {

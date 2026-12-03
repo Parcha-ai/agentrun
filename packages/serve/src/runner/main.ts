@@ -341,6 +341,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   let janitor: ReturnType<typeof startJanitor> | undefined;
   let relay: RunnerRelay | undefined;
   let presence: Presence | undefined;
+  let seeding: { stop(): Promise<void> } | undefined;
   try {
     // The server's seal key, booted the one way the server boots it (seal-key.ts): the one handed over, else the one in
     // this data directory, checked against what the store records. A runner on a store whose secrets another key sealed
@@ -369,9 +370,10 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     if (options.janitor && typeof parts !== "function") janitor = startJanitor({ store, computers: parts.computers, env: parts.env, sealKey: seal.key, log: warn, self: { runner: name, incarnation } });
     // Before it claims: the scratch folders of runs that ended after their runner died (scratch-sweep.ts), said as warnings.
     await sweepEndedScratch(store, options.dataDir, { log: warn });
-    // Before it claims: the seed of Codex's state databases, made once for the binary its Codex runs load (adapters.ts),
-    // so each starts on a copy instead of making its own.
-    await (await import("../adapters.js")).makeCodexStateSeed(options.dataDir, env, warn);
+    // Beside its claims, never ahead of them: the seed of Codex's state databases, made once for the binary its Codex runs
+    // load, so each starts on a copy instead of making its own (adapters.ts startCodexStateSeed). A Codex run claimed
+    // before it is made starts without it, as without one.
+    seeding = (await import("../adapters.js")).startCodexStateSeed(options.dataDir, env, warn);
     // A run's end lets go of what its earlier claims' computers left, with the same computers (run-end-computers.ts),
     // and with the janitor's environment and seal key, so a machine kept on Archil it deletes has its mount credential
     // removed.
@@ -394,6 +396,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
     });
   } catch (error) {
+    await seeding?.stop();
     await janitor?.close();
     await relay?.close();
     await presence?.close();
@@ -405,6 +408,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   const held = seal;
   const relayed = relay;
   const kept = presence;
+  const seeded = seeding;
   const floor = watchFloor(store, schema, options.floorEveryMs ?? RUNNER_RENEW_EVERY_MS);
   const close = () =>
     (closing ??= (async () => {
@@ -418,7 +422,8 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
       await closeStoreAfter(async () => {
         // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
-        await Promise.all([janitor?.close(), runner.close(stopRenewing)]);
+        // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
+        await Promise.all([janitor?.close(), runner.close(stopRenewing), seeded?.stop()]);
         // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
         // there: it claims no more.
         await relayed?.close();

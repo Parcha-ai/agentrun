@@ -5,7 +5,7 @@
 // own: a seed is shared by every run of the runner that made it, so nothing of any run may reach it.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -124,6 +124,27 @@ test('the seed is read-only and made once: a second make finds it and changes no
   assert.ok('dir' in (await makeStateSeed({ ...real, root: own })));
   rmSync(own, { recursive: true });
   assert.equal(existsSync(own), false);
+});
+
+test('a stop kills a make under way: no seed, nothing of the make left; a make a killed host left is removed by the next', { skip: noBinary }, async () => {
+  const root = join(scratch(), 'seed');
+  const stopping = new AbortController();
+  const making = makeStateSeed({ ...real, root, signal: stopping.signal });
+  setTimeout(() => stopping.abort(), 30);
+  const out = await making;
+  assert.match(out.why ?? '', /stopped/);
+  assert.deepEqual(readdirSync(root), []);
+  // Stopped before it starts: nothing runs.
+  assert.match((await makeStateSeed({ ...real, root, signal: AbortSignal.abort() })).why, /stopped/);
+  // A make's folder a killed host left (untouched for over ten minutes) goes; one under way in another runner stays.
+  const left = join(root, '.make-left');
+  const live = join(root, '.make-live');
+  mkdirSync(join(left, 'codex-home'), { recursive: true });
+  mkdirSync(live);
+  const old = new Date(Date.now() - 11 * 60_000);
+  utimesSync(left, old, old);
+  assert.ok('dir' in (await makeStateSeed({ ...real, root })));
+  assert.deepEqual(readdirSync(root).sort(), ['.make-live', CODEX_VERSION]);
 });
 
 test('a database left with its schema in the write-ahead log is copied whole: checked, then vacuumed into one file', () => {
