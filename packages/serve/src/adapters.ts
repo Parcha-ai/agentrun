@@ -24,9 +24,10 @@ import { runKeyOf } from "./key-refusal.js";
 import type { SkillCheck, SkillFiles } from "./skills.js";
 import { planeOf } from "./tool-plane.js";
 import { NATIVE_SEARCH_ALLOWANCE_TOKENS } from "./cap.js";
+import { serveFile } from "./serve-file.js";
 
 /** This server's version: an npx line names it, so the server it runs is the one that said what was missing. */
-const SERVE_VERSION: string = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const SERVE_VERSION: string = JSON.parse(readFileSync(serveFile("package.json"), "utf8")).version;
 
 /** Whether this server runs from npx's cache (`npx @parcha/agentrun-serve`), where there is no project to install a
  *  package into: npm keeps what npx runs under `<npm cache>/_npx/<hash>/node_modules`. Read from where this file is, not

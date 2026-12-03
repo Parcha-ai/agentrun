@@ -30,6 +30,7 @@ import { keyValues, otlpHeaderCut } from "../secrets.js";
 import { capturedValue, claimContent, contentOn, held, MESSAGES_MAX } from "./content.js";
 import { agentAttributes, chatAttributes, contentEvent, spanName, toolAttributes, tracedAgent, written, type AgentOfRun, type RouteTrace, type TraceEvent, type TracedRun } from "./genai.js";
 import { otelEnv } from "./sentry-env.js";
+import { serveFile } from "../serve-file.js";
 
 /** The most often a collector that keeps failing is said in the log: the failures between are counted in the next line. */
 export const FAILURE_LINE_MS = 60_000;
@@ -339,7 +340,7 @@ export async function flushTraces(): Promise<void> {
 /** A trace id for `runId`: the same for every claim of the run. */
 export const traceIdOf = (runId: string): string => createHash("sha256").update(`agentrun-run:${runId}`).digest("hex").slice(0, 32);
 
-export const serveVersion = (): string => (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+export const serveVersion = (): string => (JSON.parse(readFileSync(serveFile("package.json"), "utf8")) as { version: string }).version;
 
 /** The tracing's log (`given`, else the runner's console): each `[otel]` line cut first by the runner's redactor over
  *  `env` (runner/redact.ts runnerSecrets: its OTLP header values among them), since an exporter's error may quote a

@@ -6,6 +6,7 @@
 import { FeedUnreadable, type ListPointers, type ParsedFeed } from "./parse.js";
 import type { ParseJob, ParseReply } from "./parse-worker.js";
 import { WorkerPool } from "../worker-pool.js";
+import { serveFile } from "../serve-file.js";
 
 /** How long a feed's parse may take, its wait for the worker included. */
 export const PARSE_MS = 10_000;
@@ -19,7 +20,7 @@ export class FeedParseUnserved extends Error {
 
 type Parsed = { feed: ParsedFeed } | { unreadable: string };
 
-const pool = new WorkerPool<Omit<ParseJob, "id">, Parsed>(new URL("./parse-worker.js", import.meta.url), {
+const pool = new WorkerPool<Omit<ParseJob, "id">, Parsed>(serveFile("dist/feed/parse-worker.js"), {
   noun: "parse",
   unserved: (why) => new FeedParseUnserved(why),
   answer: (reply) => {
