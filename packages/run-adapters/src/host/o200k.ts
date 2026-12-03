@@ -71,7 +71,8 @@ const UNICODE_16 = process.versions.unicode === "17.0" ? {
 /** Each token's bytes (one char a byte, latin1) to its rank. */
 type Ranks = Map<string, number>;
 let loaded: Promise<Ranks> | undefined;
-/** The vocabulary, read the first time a text is counted (a session that never counts never reads it). */
+/** The vocabulary, read the first time a text is counted or o200kLoad asks for it (a session that never counts, and
+ *  never asks, never reads it). A read that failed stays failed: each count meets it. */
 const ranks = (): Promise<Ranks> => (loaded ??= readFile(O200K_VOCABULARY, "latin1").then((text) => {
   const out: Ranks = new Map();
   for (const line of text.split("\n")) {
@@ -80,6 +81,13 @@ const ranks = (): Promise<Ranks> => (loaded ??= readFile(O200K_VOCABULARY, "lati
   }
   return out;
 }));
+
+/** Starts reading the vocabulary now, for a count to come (a model proxy's start: ProviderPolicy.prepare), so the first
+ *  count finds it read, or waits on the read under way, instead of reading it then. Never awaited: a read that fails is
+ *  left for that count, which fails on it as it would on its own read. */
+export function o200kLoad(): void {
+  ranks().catch(() => {});
+}
 
 /** The tokens of each piece counted, by its text: bounded, and emptied when full. */
 const counted = new Map<string, number>();
