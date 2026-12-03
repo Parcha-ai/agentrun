@@ -272,6 +272,20 @@ test("a computer whose provider parks by pause is paused at the run's park (rele
   assert.deepEqual(plain.account.calls.filter(([verb, , how]) => verb === "release" && how === "stop"), [], "a provider that does not park by pause is never stopped at a park");
 });
 
+test("a paused computer its vendor stopped meanwhile (attach reads it gone, though there): the resume says it could not be taken back, in the provider's words, and goes on on a new one, said replaced", async () => {
+  const one = await server({ parks: "pause" });
+  assert.equal(await (await one.claim(3)).park(), true, "kept");
+  const attach = one.account.provider.attach;
+  one.account.provider.attach = async (ref, ...rest) => (ref.id === "c1" ? { ok: false, error: { code: "gone", message: "the computer c1 is stopped: its processes and its folder's mount ended with it" } } : attach(ref, ...rest));
+  one.clock.now = T0 + KEEP_MS - 1;
+  const logged = [];
+  const resumed = await one.claim(5, { hadComputer: async () => true, log: (line) => void logged.push(line) });
+  assert.ok(logged.some((line) => /could not be taken back, so the claim goes on on a new one: the computer c1 is stopped/.test(line)), logged.join("\n"));
+  assert.deepEqual(creates(one.account), ["c1", "c2"], "a new one");
+  assert.equal(resumed.replaced?.refused, true, "said replaced, as a refused one is");
+  await resumed.release();
+});
+
 test("Mode 2, a resume of a run whose desktop an earlier claim's deny turned off: the desktop its park kept is deleted and its mount revoked at once, so the run's folder is its own again, and the claim goes on with none", async () => {
   const one = await server({ mode: 2 });
   await (await one.claim(3)).park();
