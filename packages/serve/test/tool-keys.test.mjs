@@ -181,7 +181,7 @@ test("before any model key is saved, a model key's row names every harness the k
     // Codex not installed yet installs on first use too; its binary off its pins: no key runs it.
     ["codex not installed yet", ROOMY_MIB, {}, OWN, { codex: false }],
     ["codex's binary off its pins", ROOMY_MIB, {}, { anthropic: ["pi", "claude-agent"], openai: ["pi", "opencode"], openrouter: ["pi", "claude-agent", "opencode"] }, { codexBin: unpinned }],
-    // 384 MiB holds the server's 128 and one codex run (192), never a claude-agent run (288) or an opencode run (704): no
+    // 384 MiB holds the server's 128 and one codex run (256), never a claude-agent run (288) or an opencode run (704): no
     // key would run them.
     ["a host too small for a claude-agent run", 384, { AGENTRUN_SERVE_CODEX_STANDIN: standIn }, { anthropic: ["pi"], openai: ["pi", "codex"], openrouter: ["pi", "codex"] }],
     // An endpoint the host names for claude-agent takes Anthropic's key alone, never OpenRouter's.
@@ -598,7 +598,7 @@ test("TypeSafe's key unlocks Jev's decisions: saved, the jev provider is availab
   const { api } = await serve(t);
   const jev = async () => (await api("GET", "/capabilities")).body.workflows.decisions.providers.find((provider) => provider.id === "jev").available;
   const row = async () => (await api("GET", "/settings/tool-keys")).body.keys.find((key) => key.id === "typesafe");
-  assert.deepEqual(await row(), { id: "typesafe", kind: "tool", label: "TypeSafe (Jev)", unlocks: ["decisions.jev"], harnesses: [], fields: [{ name: "TYPESAFE_API_KEY", ...UNSET }], secrets: [{ name: "tool:TYPESAFE_API_KEY", set: false, source: null, changed_at: null }], check: null });
+  assert.deepEqual(await row(), { id: "typesafe", kind: "tool", label: "TypeSafe (Jev)", unlocks: ["decisions.jev"], harnesses: [], fields: [{ name: "TYPESAFE_API_KEY", ...UNSET }], secrets: [{ name: "tool:TYPESAFE_API_KEY", set: false, source: null, changed_at: null }], check: null, run_refusal: null });
   assert.equal(await jev(), false);
   assert.equal((await api("PUT", "/settings/tool-keys/typesafe", { values: { TYPESAFE_API_KEY: made() } })).status, 204);
   assert.deepEqual([await jev(), (await row()).fields], [true, [{ name: "TYPESAFE_API_KEY", ...STORED }]], "no restart");

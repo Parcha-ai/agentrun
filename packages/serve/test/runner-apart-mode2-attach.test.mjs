@@ -4,8 +4,8 @@
 // mount check its process builds (computerHere: the computer package's readBackOf, under the claim's epoch) reaches the
 // runner's Archil Workspace across the run channel, where its readBackOf is a handle whose call answers as a promise.
 // The computer is an E2B sandbox on a fake provider in the runner, over a local folder; the disk is the Archil fake.
-// A computer whose read-back is exact is attached: the run's attached Workspace makes its scratch through the computer
-// and the run completes (v0.1.0-beta.46 refused every Mode 2 run, its readBackOf unawaited). A refusal's words over the
+// A computer whose read-back is exact is attached at the run's first tool call that uses it (a read): the run's attached
+// Workspace makes its scratch through the computer and the run completes (v0.1.0-beta.46 refused every Mode 2 run, its readBackOf unawaited). A refusal's words over the
 // run channel are workspace-archil-mount.test.mjs's.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
@@ -89,7 +89,8 @@ async function apart(t) {
   const runOf = async (id) => {
     const saved = await whenFree(() => api("POST", "/agents", agent(id, { tools: ["read", "write"], computer: { kind: "sandbox", provider: "e2b" } })));
     assert.equal(saved.status, 201, JSON.stringify(saved.body));
-    const started = await whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: "Answer." } }));
+    // A read (faux-model.mjs "Read these paths"): the run's first tool call that uses its sandbox, which makes it.
+    const started = await whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: 'Read these paths: ["notes.md"]' } }));
     assert.equal(started.status, 202, JSON.stringify(started.body));
     const runId = started.body.run_id;
     await follow(api, runId, ["completed", "failed"], { deadlineMs: 90_000 });

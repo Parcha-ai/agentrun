@@ -97,9 +97,10 @@ export interface MachineHost {
 	 * output is slow has it (Daytona's: its toolbox's files/download, where exec's stdout is a log read at about 0.3 MB/s).
 	 * A files.read past one chunk then takes its first chunk from the daemon and the rest from one copy of the file the
 	 * adapter makes as the daemon's user (./hosted/download.ts), so root's read never shows what that user cannot read. A
-	 * path that is not there throws.
+	 * path that is not there throws. maxBytes is the most the file may hold: one past it throws a HostError of code
+	 * limit, and no more of it than maxBytes and the piece that crossed it is ever held in memory.
 	 */
-	download?(id: string, path: string, ctx: HostCall): Promise<Uint8Array>;
+	download?(id: string, path: string, ctx: HostCall, maxBytes: number): Promise<Uint8Array>;
 	/**
 	 * What agentrun-dial wrote in a dial machine, for a create whose machine never dialed: the adapter adds its last lines
 	 * to the timeout's words. undefined when agentrun-dial never started there. A host that started agentrun-dial itself

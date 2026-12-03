@@ -1,11 +1,12 @@
 // What the image's build sees: the repository's .dockerignore over a context with a file of every kind, copied by
-// BuildKit as the Dockerfile's `COPY . .` copies it. A secret (.env, .env.*, .npmrc) stays out wherever it is, and so do
-// installed dependencies and build output. Skipped where Docker's buildx is missing. And what the image is built from.
+// BuildKit as a Dockerfile's COPY copies it. A secret (.env, .env.*, .npmrc) stays out wherever it is, and so do
+// installed dependencies, build output and the packages' and scripts' test files. Skipped where Docker's buildx is
+// missing. And what the image is built from, in stages cut so an edit rebuilds only the stages that read what it changed.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { scratch } from "./support.mjs";
@@ -13,10 +14,14 @@ import { scratch } from "./support.mjs";
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const buildx = spawnSync("docker", ["buildx", "version"], { stdio: "ignore" }).status === 0;
 
-test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules or dist", { skip: !buildx && "docker buildx is not installed", timeout: 120_000 }, async (t) => {
+test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules, dist or a test file of a package's test folder or of the scripts", { skip: !buildx && "docker buildx is not installed", timeout: 120_000 }, async (t) => {
   const dir = await scratch(t);
   const context = join(dir, "context");
-  const kept = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages/serve/src/server.ts", "packages/serve/docker/Dockerfile", "packages/serve/scripts/dial-conformance.mjs", "scripts/build-workspaces.mjs", "apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml", "apps/console/index.html", "apps/console/src/main.tsx"];
+  const kept = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages/serve/src/server.ts", "packages/serve/docker/Dockerfile", "packages/serve/scripts/dial-conformance.mjs", "packages/serve/docker/build-inputs.mjs", "packages/serve/test/fixtures/run-export/golden.json", "packages/serve/test/support.mjs", "packages/computer/test-fixture-free.ts", "scripts/build-workspaces.mjs", "scripts/test-helpers.mjs", "apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml", "apps/console/index.html", "apps/console/src/main.tsx",
+    // The console's own test files: its build type-checks them and Tailwind reads class names from them.
+    "apps/console/src/App.test.tsx", "apps/console/src/components/ui/tokens.test.ts", "apps/console/credential-gate.test.mjs",
+    // A file named like a test outside a test folder stays, as the published package holds it: only the test folders' go.
+    "packages/serve/templates/starter/workflow.test.mjs", "packages/dsl/skills/author/example.test.ts", "packages/serve/src/thing.test.ts", "packages/computer/src/view.test.tsx"];
   const dropped = [
     ".env", ".env.local", ".env.production", ".npmrc",
     "packages/serve/.env", "packages/serve/.env.test", "packages/serve/.npmrc", "packages/serve/src/.env",
@@ -24,6 +29,10 @@ test("the image's build context holds the workspace and the console's sources, a
     "node_modules/zod/index.js", "packages/serve/node_modules/x/index.js", "packages/serve/dist/cli.js", "packages/serve/tsconfig.tsbuildinfo",
     "apps/console/node_modules/vite/index.js", "apps/console/dist/index.html", "apps/viewer/index.html",
     ".git/config", "docs/releasing.md", "examples/starter/index.ts", "examples/typed-research.ts", "render.yaml", "changes/x.md",
+    // The packages' and the scripts' test files and the console's e2e folder: a change to them alone leaves every layer
+    // of the image's build cached.
+    "packages/serve/test/server.test.mjs", "packages/serve/test/e2e/deep/flow.test.mjs", "packages/computer/test/view.test.mjs",
+    "scripts/changes.test.mjs", "scripts/lib/pick.test.mjs", "apps/console/e2e/run.mjs", "apps/console/e2e/flows/sign-in.mjs",
   ];
   for (const path of [...kept, ...dropped]) {
     await mkdir(dirname(join(context, path)), { recursive: true });
@@ -41,16 +50,20 @@ test("the image's build context holds the workspace and the console's sources, a
 test("every stage builds on one digest-pinned debian trixie base, its Node the verified 24.22.3 alone, and the runtime has git 2.40 or newer", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stages = [...dockerfile.matchAll(/^FROM (?:--platform=\S+ )?(\S+)(?: AS (\S+))?$/gm)].map(([, image, name]) => ({ image, name }));
-  assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "build", "adb", "docker", "ffmpeg", undefined], "a node stage, the Android SDK's stage, a build stage, the adb stage, the Docker client's stage, the ffmpeg stage and a runtime stage");
+  assert.deepEqual(stages.map((stage) => stage.name), ["node", "android", "inputs", "computerd", "runas", "phoned", "deps", "console", "build", "runtime-deps", "adb", "docker", "ffmpeg", undefined], "a node stage, the Android SDK's stage, the build inputs' stage, the daemon's, the run helper's and phoned's stages, the dependencies' stage, the console's, the build's and the runtime dependencies' stages, the adb stage, the Docker client's stage, the ffmpeg stage and a runtime stage");
   assert.match(stages[0].image, /^debian:trixie-slim@sha256:[0-9a-f]{64}$/, "plain Debian, pinned by digest: no other Node in any layer");
-  for (const stage of stages) assert.equal(stage.image, stages[0].image, "one base for every stage");
+  // The three stages that start from the installed dependencies build on the deps stage, which builds on that base.
+  const onDeps = ["console", "build", "runtime-deps"];
+  for (const stage of stages) assert.equal(stage.image, onDeps.includes(stage.name) ? "deps" : stages[0].image, `one base for every stage: ${stage.name ?? "runtime"}`);
   // The node stage installs the release through install-node.sh, which verifies it against the pinned signer.
   const [, node] = dockerfile.split(/^FROM /m);
   assert.match(node, /^ARG NODE_VERSION=24\.22\.3$/m, "Node 24.22.3, the November 2026 security release");
   assert.match(node, /^ARG NODE_SIGNER=[0-9A-F]{40}$/m, "the signer pinned by its full fingerprint");
   assert.match(node, /^ARG NODE_RELEASE_KEYS=[0-9a-f]{40}$/m, "nodejs/release-keys pinned by commit");
   assert.match(node, /sh \/usr\/local\/sbin\/install-node\.sh "\$NODE_VERSION" "\$NODE_SIGNER" "\$NODE_RELEASE_KEYS" \/opt\/node/, "installed by the verifying script");
-  assert.equal(dockerfile.match(/^COPY --from=node \/opt\/node\/ \/usr\/local\/$/gm)?.length, 2, "the build and runtime stages take that Node, and only it");
+  const takers = dockerfile.split(/^FROM /m).slice(1).filter((stage) => /^COPY --from=node \/opt\/node\/ \/usr\/local\/$/m.test(stage)).map((stage) => /^\S+(?: AS (\S+))?/.exec(stage)?.[1] ?? "runtime");
+  assert.deepEqual(takers, ["inputs", "computerd", "phoned", "deps", "runtime"], "each stage that runs node takes that Node, or starts from the deps stage, which has");
+  assert.equal(dockerfile.match(/^COPY --from=node /gm)?.length, takers.length, "and only it");
   const runtimeNode = /^RUN \[ "\$\(node --version\)" = v24\.22\.3 \][^\n]*\\\n[^\n]*find \/ -xdev -type f -name node ! -path \/usr\/local\/bin\/node/m;
   assert.match(dockerfile.slice(dockerfile.lastIndexOf("\nFROM ")), runtimeNode, "the runtime fails on any other node binary");
   // A source project's capture needs git (source-sync/capture-git.ts); the image holds itself to 2.40 by its own choice, and
@@ -98,7 +111,9 @@ test("the image's Docker client is Docker's static 29.10.1, each architecture's 
 test("the image's Go builds use Go 1.26.11, the version both go.mod files name, and its npm is 11.21.3 from a tarball pinned by sha256", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   assert.match(dockerfile, /^COPY --from=golang:1\.26\.11-trixie@sha256:[0-9a-f]{64} \/usr\/local\/go \/usr\/local\/go$/m, "Go 1.26.11, pinned by digest");
-  assert.equal(dockerfile.match(/^COPY --from=golang:/gm)?.length, 1, "one Go toolchain");
+  const toolchains = dockerfile.match(/^COPY --from=golang:\S+ /gm) ?? [];
+  assert.equal(toolchains.length, 2, "the daemon's stage and the run helper's stage each take Go");
+  assert.equal(new Set(toolchains).size, 1, "one Go toolchain");
   for (const mod of ["packages/computer/daemon/go.mod", "packages/serve/runas/go.mod"])
     assert.match(await readFile(join(ROOT, mod), "utf8"), /^go 1\.26\.11$/m, `${mod} names the image's Go, which CI's setup-go installs`);
   const [, node] = dockerfile.split(/^FROM /m);
@@ -122,35 +137,199 @@ test("the image's ffmpeg is the recorder's alone: built from FFmpeg, x264 and zl
   assert.ok(copy >= 0 && check > copy && check > runtime.indexOf("COPY --from=build"), "the runtime runs the recorder on the ffmpeg it copied, once the server's files are in");
 });
 
-test("the build stage builds phoned after the daemon, with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
-  const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
-  const stage = /^FROM \S+ AS android\n([\s\S]*?)\n\nFROM /m.exec(dockerfile)?.[1] ?? "";
+
+const DOCKERFILE = join(ROOT, "packages/serve/docker/Dockerfile");
+/** A named stage's instructions: from its FROM to the next one, past the blank line and the comments that introduce that. */
+const stageOf = (dockerfile, name) => new RegExp(`^FROM \\S+ AS ${name}\\n([\\s\\S]*?)\\n\\n(?:#[^\\n]*\\n)*FROM `, "m").exec(dockerfile)?.[1] ?? "";
+/** Each RUN of a stage, its continuation lines included. */
+const runs = (stage) => [...stage.matchAll(/^RUN (?:[^\n]*\\\n)*[^\n]*/gm)].map(([run]) => run);
+/** The arguments of each COPY a stage makes from the build context. */
+const contextCopies = (stage) => [...stage.matchAll(/^COPY (?!--from=)(.*)$/gm)].map(([, args]) => args);
+/** The context paths those COPYs name (each one's last argument is where it goes). */
+const copiedPaths = (stage) => contextCopies(stage).flatMap((args) => args.split(" ").slice(0, -1));
+/** The entries .dockerignore lets into the context, the console aside. */
+const allowlist = async () => (await readFile(join(ROOT, ".dockerignore"), "utf8")).split("\n").filter((line) => line.startsWith("!")).map((line) => line.slice(1).replace(/\/$/, "")).filter((entry) => !entry.startsWith("apps/console"));
+
+const RELATIVE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*)["'](\.{1,2}\/[^"']+)["']/g;
+
+/** A script and every file it imports by a relative path, followed through, as paths from the repository's root. */
+async function withImports(entry) {
+  const seen = new Set();
+  const walk = async (path) => {
+    if (seen.has(path)) return;
+    seen.add(path);
+    for (const [, spec] of (await readFile(join(ROOT, path), "utf8")).matchAll(RELATIVE_IMPORT)) await walk(relative(ROOT, resolve(ROOT, dirname(path), spec)));
+  };
+  await walk(entry);
+  return [...seen].sort();
+}
+
+/** The paths outside apps/console that the console's own files import by a relative path. A test's `?raw` read aside: Vite
+ *  hands that file to the test's run, and the build's type-check takes its type from vite/client without reading it. */
+async function consoleImportsOutside() {
+  const app = join(ROOT, "apps/console");
+  const outside = new Set();
+  for (const entry of await readdir(app, { recursive: true, withFileTypes: true })) {
+    const file = join(entry.parentPath, entry.name);
+    const inApp = relative(app, file);
+    if (!entry.isFile() || !/\.(ts|tsx|mjs|js)$/.test(entry.name) || /^(node_modules|dist|e2e)\//.test(inApp)) continue;
+    for (const [, spec] of (await readFile(file, "utf8")).matchAll(RELATIVE_IMPORT)) {
+      if (spec.includes("?") && /\.test\.tsx?$/.test(entry.name)) continue;
+      const target = resolve(dirname(file), spec.replace(/\?.*$/, ""));
+      if (relative(app, target).startsWith("..")) outside.add(relative(ROOT, target));
+    }
+  }
+  return [...outside].sort();
+}
+
+test("phoned, the daemon and the run helper build in stages of their own, from their own folders and the computer package's version alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
+  const dockerfile = await readFile(DOCKERFILE, "utf8");
+  const stage = stageOf(dockerfile, "android");
   assert.match(stage, /^COPY --from=eclipse-temurin:17\.\S+@sha256:[0-9a-f]{64} \/opt\/java\/openjdk \/opt\/jdk-17$/m, "Temurin 17, pinned by digest");
   assert.match(stage, /^ADD --checksum=sha256:[0-9a-f]{64} https:\/\/dl\.google\.com\/android\/repository\/platform-35_r02\.zip \/tmp\/platform\.zip$/m, "platforms;android-35, from Google, by sha256");
   assert.match(stage, /^ADD --checksum=sha256:[0-9a-f]{64} https:\/\/dl\.google\.com\/android\/repository\/build-tools_r35_linux\.zip \/tmp\/build-tools\.zip$/m, "build-tools;35.0.0, from Google, by sha256");
-  const build = /^FROM \S+ AS build\n([\s\S]*?)\n\nFROM /m.exec(dockerfile)?.[1] ?? "";
-  assert.match(build, /^COPY --from=android \/opt\/jdk-17 \/opt\/jdk-17$/m);
-  assert.match(build, /^COPY --from=android \/opt\/android-sdk \/opt\/android-sdk$/m);
-  const at = (text) => build.indexOf(text);
-  const daemon = at("pnpm --filter @parcha/agentrun-computer run build:daemon");
-  const phoned = at("JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk pnpm --filter @parcha/agentrun-computer run build:phoned");
-  const check = at("pnpm --filter @parcha/agentrun-computer run check:phoned");
-  assert.ok(daemon >= 0 && phoned >= 0 && check >= 0, `the stage builds the daemon, builds phoned and checks it (${daemon}, ${phoned}, ${check})`);
-  assert.ok(phoned > daemon, "phoned builds after the daemon");
-  assert.ok(check > phoned, "the build fails without phoned's dex jar, stamped with the package version");
+  const phoned = stageOf(dockerfile, "phoned");
+  assert.match(phoned, /^COPY --from=android \/opt\/jdk-17 \/opt\/jdk-17$/m);
+  assert.match(phoned, /^COPY --from=android \/opt\/android-sdk \/opt\/android-sdk$/m);
+  const at = (text) => phoned.indexOf(text);
+  const built = at("JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk node scripts/build-phoned.mjs");
+  assert.ok(built >= 0 && at("node scripts/check-phoned-jar.mjs") > built, "the build fails without phoned's dex jar, stamped with the package version");
+  const daemon = stageOf(dockerfile, "computerd");
+  assert.match(daemon, /node scripts\/build-daemon\.mjs \\\n && test -x dist\/computerd-linux-amd64 && test -x dist\/computerd-linux-arm64 /, "the daemon's script builds both architectures, and the build fails without either");
+  assert.match(daemon, /-o \.\.\/dist\/computerd-fixture-linux-amd64 \.\/cmd\/fixture/, "and the fixture daemon");
+  // Each copies its own folder and the scripts it runs, never the checkout, so an edit elsewhere leaves it cached.
+  for (const [name, text] of [["phoned", phoned], ["computerd", daemon], ["runas", stageOf(dockerfile, "runas")]]) {
+    const copies = contextCopies(text);
+    assert.ok(copies.length > 0, `${name} copies its inputs`);
+    for (const args of copies) assert.match(args, /^(packages\/computer\/(scripts\/\S+\.mjs|daemon|daemon-android)\b|packages\/serve\/runas\/)/, `${name} copies only its own inputs: ${args}`);
+  }
+  for (const [name, text] of [["phoned", phoned], ["computerd", daemon]]) {
+    // Of the package's manifest each reads the version it stamps: the inputs stage cuts the manifest to it, so no other
+    // edit to package.json rebuilds either.
+    assert.match(text, /^COPY --from=inputs \/out\/computer\/package\.json \.\/$/m, `${name} takes the package's version from the inputs stage`);
+    // The runtime copies each one's dist as its stage leaves it: readable by all, writable by root alone.
+    assert.match(runs(text).at(-1) ?? "", / && chmod -R a\+rX,go-w dist$/, `${name}'s dist ends a+rX,go-w`);
+  }
+  // Neither stage holds pnpm or the manifest's scripts, so each runs its package script's command itself. The two are held
+  // equal here, and each stage copies every script its command imports.
+  const { scripts } = JSON.parse(await readFile(join(ROOT, "packages/computer/package.json"), "utf8"));
+  for (const [name, text, script] of [["computerd", daemon, "build:daemon"], ["phoned", phoned, "build:phoned"], ["phoned", phoned, "check:phoned"]]) {
+    assert.match(scripts[script] ?? "", /^node scripts\/[\w-]+\.mjs$/, `${script} is one node command: when it changes, change the ${name} stage with it`);
+    assert.ok(text.includes(` ${scripts[script]} \\\n`), `the ${name} stage runs ${script}'s command, ${scripts[script]}`);
+    for (const file of await withImports(scripts[script].replace(/^node /, "packages/computer/"))) assert.ok(copiedPaths(text).includes(file), `the ${name} stage copies ${file}, which ${script} runs`);
+  }
+  const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
+  assert.match(runtime, /^COPY --from=computerd --chown=root:root \/src\/packages\/computer\/dist\/ \/opt\/agentrun\/packages\/computer\/dist\/$/m, "the runtime takes the daemon into the computer package's dist");
+  assert.match(runtime, /^COPY --from=phoned --chown=root:root \/src\/packages\/computer\/dist\/phoned\.jar \/opt\/agentrun\/packages\/computer\/dist\/phoned\.jar$/m, "and phoned beside it");
   // CI's phoned job lays out the same SDK files from the same zips: one pair of pins.
   const action = await readFile(join(ROOT, ".github/actions/android-toolchain/action.yml"), "utf8");
   const pins = (text) => [...new Set(text.match(/\b[0-9a-f]{64}\b/g))].sort();
   assert.deepEqual(pins(action), pins(stage.split("\n").filter((line) => line.startsWith("ADD ")).join("\n")), "the action's zips are the Dockerfile's");
 });
 
-test("the build stage builds the console before the server, so the server's dist carries it, and keeps none of its sources", async () => {
-  const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
-  const build = dockerfile.slice(0, dockerfile.lastIndexOf("\nFROM "));
+test("the deps stage installs the pinned pnpm and then the workspace, each from the inputs stage alone, with pnpm's store beside the tree and never on a cache mount", async () => {
+  const dockerfile = await readFile(DOCKERFILE, "utf8");
+  const inputs = stageOf(dockerfile, "inputs");
+  assert.match(inputs, /^RUN --mount=type=bind,target=\/ctx node \/ctx\/packages\/serve\/docker\/build-inputs\.mjs \/ctx \/out$/m, "the inputs stage cuts them from the context");
+  assert.deepEqual(contextCopies(inputs), [], "and copies none of it into a layer");
+  const deps = stageOf(dockerfile, "deps");
+  assert.deepEqual(contextCopies(deps), [], "the deps stage reads nothing from the context, so only a change to an install input rebuilds it");
+  const steps = [
+    "\nCOPY --from=inputs /out/pnpm-version /tmp/pnpm-version\n",
+    '\nRUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(cat /tmp/pnpm-version)" \\\n && [ "$(pnpm --version)" = "$(cat /tmp/pnpm-version)" ]\n',
+    "\nCOPY --from=inputs /out/workspace/ ./\n",
+    "\nRUN pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \\\n && rm -rf /tmp/pnpm-store",
+  ];
+  const places = steps.map((step) => deps.indexOf(step));
+  for (const [index, place] of places.entries()) assert.ok(place >= 0 && (index === 0 || place > places[index - 1]), `in order, step ${index + 1}: ${steps[index].trim().split("\n")[0]}`);
+  // pnpm links each file from a store on the tree's own filesystem, so files of one content are one inode in the image. A
+  // cache mount is another filesystem, where every file is a copy: about 250 MB more in the image. So each install's store
+  // sits beside its tree and leaves in the same RUN, and no layer holds it.
+  const installs = dockerfile.split(/^FROM /m).flatMap(runs).filter((run) => /\bpnpm install\b/.test(run));
+  assert.equal(installs.length, 2, "the workspace's install and the console's");
+  for (const run of installs) {
+    assert.doesNotMatch(run, /--mount=type=cache/, "pnpm's store is on no cache mount");
+    assert.doesNotMatch(run, /--package-import-method/, "pnpm links from its store, its default");
+    assert.match(run, / --store-dir \/tmp\/pnpm-store \\\n && rm -rf \/tmp\/pnpm-store$/, "the store leaves in the install's own RUN");
+  }
+});
+
+test("the console builds in a stage of its own, from its own inputs alone, so an edit to anything else leaves its build cached", async () => {
+  const dockerfile = await readFile(DOCKERFILE, "utf8");
+  assert.match(dockerfile, /^FROM deps AS console$/m, "on the installed workspace");
+  const stage = stageOf(dockerfile, "console");
+  const at = (text) => stage.indexOf(text);
+  const inputs = at("COPY --from=inputs /out/console/ ./\n");
+  const installed = at("\nRUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \\\n");
+  const built = at("\nRUN cd apps/console && pnpm run build");
+  assert.ok(inputs >= 0 && installed > inputs && stage.search(/^COPY (?!--from=)/m) > installed, "its install inputs, then its install, before any of its sources: an edit to a source installs nothing again");
+  assert.ok(built > stage.lastIndexOf("\nCOPY "), "then its build, once every source is in");
+  // What its build reads outside its folder: the aliases its tsconfig maps there, the inputs its own build script names
+  // (scripts/build-console.mjs hashes them to tell whether a build is current), and what its files import by a relative path.
+  const { paths } = JSON.parse(await readFile(join(ROOT, "apps/console/tsconfig.json"), "utf8")).compilerOptions;
+  const aliased = Object.values(paths).flat().filter((target) => target.startsWith("../../")).map((target) => target.slice("../../".length).replace(/\/\*$/, ""));
+  const named = [.../^const INPUTS = \[([^\n]*)\];$/m.exec(await readFile(join(ROOT, "scripts/build-console.mjs"), "utf8"))[1].matchAll(/'([^']+)'/g)].map(([, path]) => path);
+  const imported = await consoleImportsOutside();
+  assert.ok(aliased.length >= 5 && named.includes("apps/console/src") && imported.includes("packages/serve/test/fixtures/run-export/golden.json"), "the three lists are read");
+  const needed = new Set([...aliased, ...named.filter((path) => !path.startsWith("apps/console/")), ...imported]);
+  const sources = copiedPaths(stage);
+  assert.ok(sources.includes("apps/console"), "the stage copies the console's folder");
+  for (const path of needed) assert.ok(sources.some((source) => path === source || path.startsWith(`${source}/`)), `the stage copies ${path}, which the console's build reads`);
+  // And nothing more: a path its build does not read would rebuild the console for an edit that cannot change it.
+  for (const source of sources.filter((path) => path !== "apps/console" && !path.startsWith("scripts/"))) assert.ok(needed.has(source), `the console's build reads ${source}`);
+  // Tailwind reads class names by a glob, and a glob over a folder the stage lacks matches nothing in silence, where an
+  // import fails the build: every path it reads is inside the console's folder, which the stage copies whole.
+  const content = [.../^\s*content: \[([^\]]*)\],$/m.exec(await readFile(join(ROOT, "apps/console/tailwind.config.ts"), "utf8"))[1].matchAll(/["']([^"']+)["']/g)].map(([, path]) => path);
+  assert.ok(content.length >= 2 && content.every((path) => path.startsWith("./") && !path.includes("..")), `Tailwind's content stays inside apps/console: ${content.join(", ")}`);
+  const { scripts } = JSON.parse(await readFile(join(ROOT, "apps/console/package.json"), "utf8"));
+  assert.match(scripts.build, / && node \.\.\/\.\.\/scripts\/build-console\.mjs --stamp$/, "its build ends by running the root's build-console.mjs");
+  assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), await withImports("scripts/build-console.mjs"), "so the stage copies that script and what it imports, and no other");
+});
+
+test("the build stage builds the workspace from the checkout without the console, then takes the console its stage built into the server's dist", async () => {
+  const dockerfile = await readFile(DOCKERFILE, "utf8");
+  assert.match(dockerfile, /^FROM deps AS build$/m, "on the installed workspace");
+  const build = stageOf(dockerfile, "build");
+  // The context's allowlist, the console aside. The deps stage holds the three manifests; this stage copies the rest. An
+  // entry added to the allowlist has to be given to a stage here, and to the runtime below.
+  assert.deepEqual(await allowlist(), ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages", "scripts"], "the allowlist, less apps/console");
+  assert.deepEqual(contextCopies(build), ["tsconfig.base.json ./", "scripts scripts", "packages packages"], "the stage copies the allowlist's entries the deps stage does not hold, and not the console");
+  // The root's build script, less the console's step: the console's stage ran that.
+  assert.equal(JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")).scripts.build, "node scripts/check-node.mjs && node scripts/build-workspaces.mjs --console", "the root's build: when it changes, change the build stage with it");
   const at = (text) => build.indexOf(text);
-  const built = at("(cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store && pnpm run build)");
-  assert.ok(built > at("pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \\") && built < at(" && pnpm run build &&"), "the console builds after the workspace's install and before its build");
-  assert.ok(at("test -f packages/serve/dist/console/index.html") > at(" && pnpm run build &&"), "the build fails without the console in the server's dist");
-  assert.ok(at("rm -rf /tmp/pnpm-store") > built && at("rm -rf /tmp/pnpm-store") < at(" && pnpm run build &&"), "pnpm's store leaves the layer once both installs are done");
-  assert.ok(at("rm -rf apps") > at("test -f packages/serve/dist/console/index.html"), "the console's sources and dependencies leave the image");
+  const built = at("\nRUN node scripts/check-node.mjs && node scripts/build-workspaces.mjs \\\n");
+  const consoleIn = at("\nCOPY --from=console /src/apps/console/dist apps/console/dist\n");
+  const paged = at("\nRUN node packages/serve/scripts/copy-page.mjs && test -f packages/serve/dist/console/index.html && rm -rf apps \\\n");
+  assert.ok(built > at("\nCOPY packages packages\n") && at("\nCOPY packages packages\n") >= 0, "the workspace builds once its sources are in");
+  assert.ok(consoleIn > built, "the console comes in after the workspace's build, so an edit to the console leaves that build cached");
+  assert.ok(paged > consoleIn, "then the server's dist takes it, the build fails without it there, and the console's own files leave the image");
+  assert.equal(build.match(/^COPY --from=console /gm)?.length, 1, "of the console's stage, the build takes its built files alone");
+  for (const run of runs(build)) assert.doesNotMatch(run, /build-console|pnpm run build/, "no RUN of this stage builds the console");
+  assert.match(runs(build).find((run) => run.includes("copy-page.mjs")) ?? "", / && find \/src ! -type l [^\n]* -exec chmod a\+rX,go-w \{\} \+$/, "the tree ends readable by all and writable by root alone");
+});
+
+test("the runtime lays what changes least first: the tools, then the dependencies from a stage that reads no source, then the build's tree without them", async () => {
+  const dockerfile = await readFile(DOCKERFILE, "utf8");
+  assert.match(dockerfile, /^FROM deps AS runtime-deps$/m, "the runtime's dependencies start from the installed workspace");
+  assert.equal(stageOf(dockerfile, "runtime-deps").match(/^(COPY|ADD) /gm), null, "and read nothing else: only a change to an install input rebuilds them");
+  const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
+  const at = (text) => runtime.indexOf(text);
+  const deps = at("\nCOPY --from=runtime-deps --chown=root:root /src/node_modules /opt/agentrun/node_modules\n");
+  assert.ok(deps >= 0, "the runtime takes node_modules from the runtime's dependencies");
+  // One COPY of it: within one, the files pnpm linked to one inode stay one.
+  assert.equal(runtime.match(/^COPY --from=runtime-deps /gm)?.length, 1, "in one COPY");
+  for (const copy of ["COPY --from=adb ", "COPY --from=docker ", "COPY --from=ffmpeg ", "COPY --from=runas ", "setcap cap_chown,cap_setuid,cap_setgid,cap_setpcap+ep"]) assert.ok(at(copy) >= 0 && at(copy) < deps, `${copy.trim()} comes before the dependencies`);
+  assert.equal(runtime.slice(deps).match(/^COPY --from=(adb|docker|ffmpeg|runas) /gm), null, "and none of them after");
+  // The build's tree, entry by entry, node_modules aside: a source edit replaces these layers alone.
+  const tree = [...runtime.matchAll(/^COPY --from=build (.*)$/gm)].map(([, args]) => args);
+  assert.deepEqual(tree, [
+    "--chown=root:root /src/package.json /src/pnpm-lock.yaml /src/pnpm-workspace.yaml /src/tsconfig.base.json /opt/agentrun/",
+    "--chown=root:root /src/scripts /opt/agentrun/scripts",
+    "--chown=root:root /src/packages /opt/agentrun/packages",
+    "--chown=root:root /opt/harnesses /opt/harnesses",
+  ], "the build's tree without node_modules, then the baked harnesses");
+  assert.ok(at("\nCOPY --from=build ") > deps, "after the dependencies, by far the image's largest layer");
+  for (const entry of await allowlist()) assert.ok(tree.some((args) => args.split(" ").includes(`/src/${entry}`)), `the runtime takes ${entry}, which the context's allowlist lets in`);
+  const packages = at("\nCOPY --from=build --chown=root:root /src/packages /opt/agentrun/packages\n");
+  for (const stage of ["computerd", "phoned"]) assert.ok(at(`\nCOPY --from=${stage} `) > packages, `${stage}'s output goes into the computer package's dist once the packages are in`);
 });

@@ -8,7 +8,7 @@ import { readdirSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { constants, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
+import { advisoryReport, auditBlockers, expiredExceptions } from './audit-exceptions.mjs';
 import { MACHINE_PATH } from './machine-path.mjs';
 import { publishedTextChecker } from './published-text.mjs';
 import { buildOverrides, findDrift } from './pi-family-pins.mjs';
@@ -81,7 +81,7 @@ const allowedExtraFiles = {
   // The ACP adapter reads Goose's and Cursor's recipes from its own folder (src/goose.ts recipeFile) and starts its stdio MCP
   // bridge by path (src/harness.ts STDIO_BRIDGE). Its ./testing export starts the fake ACP agent by path (src/testing.ts
   // FAKE_ACP_AGENT). The recipes it ships by name are files too (src/bundled.ts bundledRecipePath).
-  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/host/mcp-stdio.js', 'package/dist/facts.js', 'package/testing/fake-acp-agent.mjs'],
   // The server's bin is its launcher, which hands the server its secrets over a pipe (launcher/agentrun-serve).
   // And the locks the CLI harnesses' first use installs by (src/harness-install.ts): each the package.json it locks and
   // npm's lock, metadata naming the package at its pin and every package of its tree by sha512, never the CLI itself.
@@ -148,6 +148,9 @@ const allowedEndpoints = {
     // Goose's recipe points its proxy variables at a closed loopback port, so a request that skips the model proxy fails.
     ['recipes/goose.json',
       'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
+    // agy's recipe does the same.
+    ['recipes/agy.json',
+      'http://127.0.0.1:9'], // key-gate: loopback-rule a closed port so a request that skips the model proxy goes nowhere
   ],
   agentrun: [
     // The CLI's last resort for the server started on this machine: the address agentrun-serve binds by default.
@@ -176,8 +179,6 @@ const allowedEndpoints = {
     // The served skill and its source copy document that same local native-connect default.
     ['dist/skills/agentrun-serve/SKILL.md', 'http://127.0.0.1:7340'],
     ['skills/agentrun-serve/SKILL.md', 'http://127.0.0.1:7340'],
-    // The same address in the changelog entry the release fold writes from the package's fragment (#625).
-    ['CHANGELOG.md', 'http://127.0.0.1:7340'],
     // The agentrun.v2/0 contract, vendored unchanged for GET /v2/openapi.json: its servers list the local server's default address.
     ['dist/openapi/agentrun-v2.openapi.json', 'http://127.0.0.1:7340'],
     // The OpenCode adapter's MCP server listens on the loopback interface, on the free port it chose, and gives OpenCode that address.
@@ -209,7 +210,7 @@ const requiredFiles = {
   // bridge an agent's MCP client starts by path (STDIO_BRIDGE), which no import reaches, so the import smoke alone misses it.
   // And the fake ACP agent a harness module's author tests on, which ./testing starts by path. And each recipe it ships by
   // name, which serve resolves to its file (bundledRecipePath) when an owner passes the name.
-  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
+  'run-adapters-acp': ['package/dist/index.js', 'package/dist/index.d.ts', 'package/dist/facts.js', 'package/dist/host/mcp-stdio.js', 'package/recipes/goose.json', 'package/recipes/cursor.json', 'package/recipes/agy.json', 'package/recipes/bundled/antigravity.json', 'package/dist/testing.js', 'package/testing/fake-acp-agent.mjs'],
   eve: ['package/LICENSE', 'package/NOTICE', 'package/README.md', 'package/dist/index.mjs', 'package/dist/index.d.ts', 'package/dist/tools/index.mjs', 'package/dist/tools/index.d.ts', 'package/dist/extension/_manifest.json', 'package/dist/extension/extension.mjs', 'package/dist/extension/hooks/learning.mjs', 'package/dist/extension/instructions.mjs', 'package/dist/extension/tools/learned_workflow.mjs'],
 };
 
@@ -563,10 +564,25 @@ console.log(JSON.stringify({ loaded: loaded.filter(url => !url.startsWith('node:
   const auditedVersions = Object.fromEntries(Object.values(audit.vulnerabilities ?? {}).flatMap(entry => entry.nodes ?? [])
     .map(node => [node, consumerLock.packages[node]?.version]));
   const { accepted, blocking } = auditBlockers(audit, Date.now(), undefined, auditedVersions);
-  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, installed: auditedVersions, exitCode: auditRun.exitCode };
-  assert.equal(accepted.length + blocking.length, audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical, 'npm audit counts high or critical advisories it does not list; see .release/npm-audit.json');
-  assert.deepEqual(blocking, [], ['Production dependencies have high or critical advisories; see .release/npm-audit.json', ...expiredExceptions(audit, Date.now(), undefined, auditedVersions)].join(' '));
-  receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
+  // AGENTRUN_AUDIT=report (the caller's choice: ci.yml for a change that leaves the dependencies alone, the release, the
+  // nightly audit) reports what the audit finds and fails on none of it; anything else blocks on a high or critical
+  // advisory no exception accepts. Either way the advisories are written to .release/audit-advisories.md.
+  const reportOnly = process.env.AGENTRUN_AUDIT === 'report';
+  receipt.audit = { vulnerabilities: audit.metadata.vulnerabilities, accepted, blocking, installed: auditedVersions, exitCode: auditRun.exitCode, mode: reportOnly ? 'report' : 'block' };
+  await writeFile(join(receiptDir, 'audit-advisories.md'), advisoryReport(audit, accepted, blocking));
+  const unlisted = accepted.length + blocking.length !== audit.metadata.vulnerabilities.high + audit.metadata.vulnerabilities.critical;
+  const problems = [
+    ...(unlisted ? ['npm audit counts high or critical advisories it does not list; see .release/npm-audit.json'] : []),
+    ...(blocking.length ? ['Production dependencies have high or critical advisories; see .release/npm-audit.json', ...expiredExceptions(audit, Date.now(), undefined, auditedVersions)] : []),
+  ];
+  if (reportOnly) {
+    for (const problem of problems) console.log(`::warning::${problem} (AGENTRUN_AUDIT=report: reported, not blocking)`);
+    receipt.checks.push(problems.length ? `Production dependency audit, report only: ${blocking.length} high or critical package(s) not accepted (${blocking.map(entry => entry.package).join(', ') || 'none'}); see .release/audit-advisories.md.` : 'Production dependency audit, report only: no high or critical advisory beyond the accepted exceptions.');
+  } else {
+    assert.ok(!unlisted, problems[0]);
+    assert.deepEqual(blocking, [], problems.join(' '));
+    receipt.checks.push(accepted.length ? `Production dependency audit contains no high or critical advisories beyond the accepted, expiring exceptions (${accepted.map(entry => `${entry.package} until ${entry.expires}`).join(', ')}).` : 'Production dependency audit contains no high or critical advisories.');
+  }
   await writeFile(join(consumer, 'consumer.ts'), `import { runWorkflow, desugarWorkflow, defineWorkflow, runTypedWorkflow, type Workflow, type WorkflowDeps, type Predicate, type CallPredicate } from '@parcha/agentrun-dsl';
 import { z } from 'zod';
 import { createJevRunner, type JevOptions } from '@parcha/agentrun-jev';

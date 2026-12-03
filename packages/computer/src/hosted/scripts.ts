@@ -5,8 +5,8 @@
 // connection runs stdio. Each is one argv, `sh -c '<script>' sh <args>`; shellCommand gives it as one string for a
 // vendor whose exec takes a shell line.
 import { PassThrough } from "node:stream";
-import { DAEMON_IN_COMPUTER, helloDrift, SOCKET_DIR, WORK } from "../drift.js";
-import { readOwnNetwork, TOOL_USER } from "../isolation.js";
+import { DAEMON_IN_COMPUTER, helloDrift, type ProbeReport, SOCKET_DIR, WORK } from "../drift.js";
+import { readNetworkNone, readOwnNetwork, TOOL_USER } from "../isolation.js";
 import { WORKSPACE } from "../mount.js";
 import type { ComputerCapabilities, ComputerConnection } from "../provider.js";
 import { fail, ok, type Result } from "../result.js";
@@ -118,22 +118,27 @@ const START_SCRIPT = ["# agentrun-computer: start", "l=$1; shift", ROOT, `exec $
 export const READ_COPIES = `${SOCKET_DIR}-read`;
 
 /**
- * read-stage: [uid, gid, path, copy]. Copies path to copy, the file opened as uid:gid with no supplementary groups, as
- * the daemon opens it (setpriv, util-linux), so the copy holds only what the daemon's user can read; root writes the copy
- * under umask 077 in its directory, READ_COPIES. A copy that fails is removed, and the script fails: where setpriv is
- * missing or takes no --reuid, every copy fails, and the daemon reads the file.
+ * read-stage: [uid, gid, path, copy, max]. Copies at most max bytes of path to copy (head -c, in coreutils and busybox),
+ * the file opened as uid:gid with no supplementary groups, as the daemon opens it (setpriv, util-linux), so the copy
+ * holds only what the daemon's user can read; root writes the copy under umask 077 in its directory, READ_COPIES. The
+ * cap holds the copy, and the time and room it takes, to the size the caller expects, however large the file has grown
+ * since. A copy that fails is removed, and the script fails: where setpriv is missing or takes no --reuid, every copy
+ * fails, and the daemon reads the file.
  */
 const READ_STAGE_SCRIPT = [
 	"# agentrun-computer: read-stage",
 	ROOT,
-	`exec $p sh -c 'umask 077; mkdir -p "\${3%/*}" && chmod 0700 "\${3%/*}" && setpriv --reuid="$0" --regid="$1" --clear-groups -- cat -- "$2" >"$3" || { rm -f -- "$3"; exit 1; }' "$@"`,
+	`exec $p sh -c 'umask 077; mkdir -p "\${3%/*}" && chmod 0700 "\${3%/*}" && setpriv --reuid="$0" --regid="$1" --clear-groups -- head -c "$4" -- "$2" >"$3" || { rm -f -- "$3"; exit 1; }' "$@"`,
 ].join("\n");
 
 /** read-unstage: [copy]. Removes a copy read-stage made. */
 const READ_UNSTAGE_SCRIPT = ["# agentrun-computer: read-unstage", ROOT, 'exec $p rm -f -- "$1"'].join("\n");
 
-/** The read-stage argv: path copied to copy, read as uid:gid. */
-export const readStage = (uid: string, gid: string, path: string, copy: string): string[] => argvOf(READ_STAGE_SCRIPT, [uid, gid, path, copy]);
+/** The read-stage argv: at most max bytes of path copied to copy, read as uid:gid. max is a whole number above 0. */
+export const readStage = (uid: string, gid: string, path: string, copy: string, max: number): string[] => {
+	if (!Number.isSafeInteger(max) || max < 1) throw new RangeError(`read-stage's cap is a whole number of bytes above 0: ${max}`);
+	return argvOf(READ_STAGE_SCRIPT, [uid, gid, path, copy, String(max)]);
+};
 
 /** The read-unstage argv: copy removed. */
 export const readUnstage = (copy: string): string[] => argvOf(READ_UNSTAGE_SCRIPT, [copy]);
@@ -420,9 +425,11 @@ const show = (value: unknown) => (value === undefined ? "nothing" : JSON.stringi
 /**
  * What the daemon reports of itself, read back through it: hello, its credentials (no capability in any set,
  * no_new_privs, no groups, a seccomp filter), its network (its own loopback alone, from its /proc/self/net/dev), its
- * working directory and binary. Each read is bounded by timeoutMs and the caller's signal.
+ * working directory and binary. Each read is bounded by timeoutMs and the caller's signal. `gate`: a computer with
+ * network none just started, whose probe is network none's gate too (isolation.ts readNetworkNone: no route out, no
+ * resolver it can reach), its report the value's `probe`, so the first call never goes out before it passed.
  */
-export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal): Promise<Result<string[]>> {
+export async function daemonDrift(connection: ComputerConnection, expected: DaemonExpected, timeoutMs: number, signal?: AbortSignal, gate = false): Promise<Result<string[]> & { probe?: ProbeReport }> {
 	// childCommands starts init with --own-network: hello must say which fence holds its programs.
 	const found = helloDrift(connection.hello, { version: expected.version, kind: expected.kind, groups: expected.groups, arch: expected.arch, fence: true });
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
@@ -449,9 +456,17 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 	}
 	if (fields.get("Seccomp") !== "2") found.push(`daemon seccomp: declared 2 (the filter that refuses vsock and io_uring), read back ${show(fields.get("Seccomp"))}`);
 	// Its own network, as its user sees it: the live interfaces lo alone, and none it could bring up (computerd probe).
-	const net = await readOwnNetwork(connection.client, timeoutMs, bounded());
-	if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
-	found.push(...net.value);
+	let probe: ProbeReport | undefined;
+	if (gate) {
+		const net = await readNetworkNone(connection.client, timeoutMs, bounded());
+		if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
+		found.push(...net.value.drift);
+		probe = net.value.report;
+	} else {
+		const net = await readOwnNetwork(connection.client, timeoutMs, bounded());
+		if (!net.ok) return fail(net.error.code === "aborted" && !signal?.aborted ? "timeout" : net.error.code, net.error.message);
+		found.push(...net.value);
+	}
 	for (const [path, want, what] of [
 		["/proc/self/cwd", WORK, "working directory"],
 		["/proc/self/exe", DAEMON_IN_COMPUTER, "binary"],
@@ -460,7 +475,7 @@ export async function daemonDrift(connection: ComputerConnection, expected: Daem
 		if (!stat.ok) return fail(stat.error.code === "aborted" && !signal?.aborted ? "timeout" : stat.error.code, `reading the daemon's ${path}: ${stat.error.message}`);
 		if (stat.value.target !== want) found.push(`daemon ${what}: declared ${want}, read back ${show(stat.value.target)}`);
 	}
-	return ok(found);
+	return probe === undefined ? ok(found) : { ...ok(found), probe };
 }
 
 /** The echo of the running sh's pid and start time: PID_WRAPPER's line on stderr, and Groundbox's pid record in a file. */

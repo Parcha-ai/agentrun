@@ -100,6 +100,27 @@ export function allowanceRefusal(cap: number, spent: number, held: number, room:
   return { text: `${code}${text}`, figures };
 }
 
+/** A paid call refused for room (`figures`, a paid call's: paidRefusal's or allowanceRefusal's with its `step`) on a run
+ *  its host never raises while it is paused at its cap (a run started with `raises: "never"`): the words the agent reads
+ *  as the call's answer, where a run that may be raised pauses in the cap's words instead. They name the call and what it
+ *  could cost, what the run has left for it where its allowances say (its provider's allowance and the pool), that nothing
+ *  was sent or charged, and that the run goes on without the call. No raise is named: none will come. They begin with the
+ *  code, as paidRefusal's do. */
+export function unraisedRefusal(figures: RefusalFigures & { readonly step: NonNullable<RefusalFigures["step"]> }): string {
+  const { name, holdUsd, basis } = figures.step;
+  const room = figures.allowance;
+  // Left amounts below a cent say so (spentMoney), where the cap's own pause words round them to $0.
+  const pool = room ? spentMoney(Math.max(0, room.poolLeftUsd)) : undefined;
+  const left = !room
+    ? ""
+    : room.provider === null
+      ? ` (the run's remaining budget has ${pool} left)`
+      : room.allowanceLeftUsd === null
+        ? ` (${room.provider} has no allowance on this run, and the run's remaining budget has ${pool} left)`
+        : ` (${room.provider}'s allowance has ${spentMoney(Math.max(0, room.allowanceLeftUsd))} left and the run's remaining budget ${pool})`;
+  return `${SPEND_CAP_REACHED}: Not sent: ${name} could cost up to ${money(holdUsd)} (${basis}), more than this run has left for it${left}. Nothing was sent or charged, and this run's budget will not be raised: go on without ${name}.`;
+}
+
 /** An amount rounded up to the cent, so "at most" holds. */
 const centsUp = (usd: number): string => money(Math.ceil(usd * 100 - 1e-9) / 100);
 

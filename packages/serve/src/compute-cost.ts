@@ -145,7 +145,11 @@ const microUsd = (usd: number) => Math.ceil(Math.round(usd * 1e12) / 1e6) / 1e6;
  *  judge a step now (`judges`, RunLedger.judges: false while the run's spec, whose cap it is, is still built). `judged`
  *  (RunLedger.judged) settles once `judges` is true: the meter never reads it; a run's own process hands it to its
  *  runner, whose meter can't ask `judges` across the channel at once (run-child-host.ts heldComputeLedger). */
-export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void> };
+/** `holdsAhead`: false while nothing is held before a computer's create (`before`), the rest metered as ever: a runner's
+ *  own ledger beside a run's process whose cap cannot judge yet (its spec still built), whose own meter holds nothing
+ *  ahead then either. The computer is made, its first stretch held owed once it is (madeFirstStretch), and the run
+ *  pauses at its cap rather than failing. */
+export type ComputeLedger = { readonly paid?: PaidBooking; readonly pause?: (refusal: Refusal) => Promise<void>; readonly judges?: () => boolean; readonly judged?: () => Promise<void>; readonly holdsAhead?: () => boolean };
 
 /** A hold-only step on the ledger, given back by `drop` (answered once the ledger has it back). */
 type Hold = { drop(): Promise<void> };
@@ -298,7 +302,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       const usd = stretchUsd(priced);
       // A cap that can't judge yet (the claim's first computer, made while the run's spec is built) holds nothing ahead:
       // the computer's first stretch is held, owed, once it can (start), before the run's first request is judged.
-      if (!ledger.paid || usd === 0 || ledger.judges?.() === false) return undefined;
+      if (!ledger.paid || usd === 0 || ledger.judges?.() === false || ledger.holdsAhead?.() === false) return undefined;
       const held = await holdOf(provider, usd, basisOf(provider, priced));
       if ("refused" in held) throw new ComputeRefused(held.refused);
       return held.hold;
@@ -340,5 +344,37 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
     async stopAll() {
       await Promise.all([...held.values()].map((one) => stop(one.provider, one.providerId)));
     },
+  };
+}
+
+/** Two meters of one claim's computers as one: `own`, the runner's own (on a ledger it keeps itself, which judges at
+ *  once: runner/runner-ledger.ts), and `run`, the run's process's (on the ledger the process handed, its bookings waiting
+ *  for its cap to judge). Each computer is asked of `own` first, so a computer whose first stretch the runner's ledger has
+ *  no room for is refused before the run's ledger is asked, and neither meter waits on the other: the runner's checks
+ *  and records never wait on the process, and the process's records are as they were. */
+export function teeMeter(own: ComputeMeter, run: ComputeMeter): ComputeMeter {
+  const parts = new WeakMap<Hold, { own?: Hold; run?: Hold }>();
+  return {
+    async before(provider, figures) {
+      const mine = await own.before(provider, figures);
+      let theirs: Hold | undefined;
+      try {
+        theirs = await run.before(provider, figures);
+      } catch (error) {
+        await mine?.drop();
+        throw error;
+      }
+      if (!mine && !theirs) return undefined;
+      const both: Hold = { drop: async () => void (await Promise.all([mine?.drop(), theirs?.drop()])) };
+      parts.set(both, { ...(mine ? { own: mine } : {}), ...(theirs ? { run: theirs } : {}) });
+      return both;
+    },
+    start(provider, providerId, figures, ahead) {
+      const held = ahead ? parts.get(ahead) : undefined;
+      own.start(provider, providerId, figures, held?.own);
+      run.start(provider, providerId, figures, held?.run);
+    },
+    stop: async (provider, providerId) => void (await Promise.all([own.stop(provider, providerId), run.stop(provider, providerId)])),
+    stopAll: async () => void (await Promise.all([own.stopAll(), run.stopAll()])),
   };
 }

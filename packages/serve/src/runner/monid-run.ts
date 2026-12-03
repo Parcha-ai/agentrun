@@ -55,7 +55,12 @@ export function monidForClaim(pin: MonidPinBody | undefined, env: NodeJS.Process
 
 /** One call of a pinned endpoint, by its catalog name, with the tool's input, inside the tool call `context` names (its
  *  ledger is the current one: paid-calls.ts paidLedger): monid's answer, or `{ error }` saying why it was not sent. */
-export type MonidCall = (name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string }) => Promise<MonidAnswer>;
+/** `sending`: run once, right before the first request that may run the call leaves (its estimate's read, which monid
+ *  runs at an estimate of $0, or the call itself), after it is held; a text it answers keeps the call from leaving, and
+ *  is the call's error (the runner's: a person's approval, spent only then). */
+/** `unsent`: told when `sending` ran but the call is known not to have run (its estimate's read refused unrun, then the
+ *  call refused for room): what `sending` spent may be given back. */
+export type MonidCall = (name: string, input: unknown, context: { readonly signal?: AbortSignal; readonly callId?: string; readonly sending?: () => Promise<string | undefined>; readonly unsent?: () => Promise<void> }) => Promise<MonidAnswer>;
 
 /** The claim's monid tools in the run's own process (run-child.ts): each call made by its runner, which holds the monid
  *  key and its own read of the pin (held.ts monidCall), and its answer filed here, in the run's own files, as
@@ -136,9 +141,12 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   // at what monid charged, a charge above $0 left to the run's cap as any charge above its hold is. One whose charge is unknown (no answer, FAILED with no
   // cost) stops a capped run too: its $0 hold bounds nothing, so the cap can't be kept. One its call's signal cut off is
   // left as a crash leaves it: the run is stopping or its claim is going.
-  const estimated = async (ledger: PaidBooking, callId: string | undefined, name: string, at: Endpoint, input: Json, signal: AbortSignal): Promise<Estimated> => {
+  const estimated = async (ledger: PaidBooking, callId: string | undefined, name: string, at: Endpoint, input: Json, signal: AbortSignal, going: () => Promise<string | undefined>): Promise<Estimated> => {
     const client = await clientOf();
-    const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: "monid", reported: true }, () => client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal), (outcome) => {
+    const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: "monid", reported: true }, async () => {
+      const refused = await going();
+      return refused === undefined ? client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal) : uncharged({ error: refused });
+    }, (outcome) => {
       if (!("result" in outcome)) return null;
       const usd = chargeOf(outcome.result);
       return usd === undefined ? GIVEN_BACK : usd;
@@ -159,18 +167,21 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
    *  (an inspect monid does not charge; one whose price cannot be read is not sent), then sent with that pinned price as
    *  maxCost, so monid refuses it unrun when it now estimates it higher, whether monid has raised its price or moved it
    *  to usage pricing since the save. */
-  const fixedThenRun = async (name: string, at: Endpoint, input: Json, usd: number, signal: AbortSignal): Promise<MonidAnswer> => {
+  const fixedThenRun = async (name: string, at: Endpoint, input: Json, usd: number, signal: AbortSignal, going: () => Promise<string | undefined> = async () => undefined): Promise<MonidAnswer> => {
     const client = await clientOf();
     const now = await client.inspect({ provider: at.provider, endpoint: `/${at.endpoint}` }, signal);
     if (now.error !== undefined) return uncharged({ error: `${name} was not sent: monid's price for it could not be read before the call (${String(now.error)}).` });
+    // Right before the call leaves, its price read: a call refused before this never spends what `going` spends.
+    const refused = await going();
+    if (refused !== undefined) return uncharged({ error: refused });
     return client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: usd }, signal);
   };
   /** What the call `callId` of the endpoint `at` (`name`) priced by usage with `input` is held at, and why: monid's
    *  estimate for its input. Or the call's answer when it is not sent again: its estimate could not be read, monid refused
    *  its estimate's read unrun (its input, the key, the wallet), or monid ran it at that read (an estimate of $0, a free
    *  run, which maxCost 0 lets through), booked there (estimated). */
-  const usageHeld = async (ledger: PaidBooking, name: string, at: Endpoint, input: Json, callId: string | undefined, signal: AbortSignal): Promise<Held | { answer: MonidAnswer }> => {
-    const read = await estimated(ledger, callId, name, at, input, signal);
+  const usageHeld = async (ledger: PaidBooking, name: string, at: Endpoint, input: Json, callId: string | undefined, signal: AbortSignal, going: () => Promise<string | undefined>): Promise<Held | { answer: MonidAnswer }> => {
+    const read = await estimated(ledger, callId, name, at, input, signal, going);
     if ("usd" in read) return { usd: read.usd, basis: "monid's estimate for this call's input (priced by usage: its charge can pass it)" };
     return { answer: read.answer };
   };
@@ -195,17 +206,32 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     const ledger = paidLedger();
     if (!ledger) return { error: unbookedRefusal(name) };
     const input = (args ?? {}) as Json;
+    // The caller's `sending`, run once, before the first request that may run the call.
+    let went: Promise<string | undefined> | undefined;
+    const going = () => (went ??= context.sending ? context.sending() : Promise.resolve(undefined));
     // monid unreachable (a template eval's fake): the call goes as a fixed price's does, its price read first, which
     // fails, so it is never sent; with nothing sent, nothing is held or booked.
     if (fake === "unavailable") return fixedThenRun(name, at, input, 0, signal);
     // A fixed price is held as pinned, the cap asked before monid is; one priced by usage at monid's estimate.
     const fixedUsd = pinned.usd;
-    const hold = fixedUsd !== null ? { usd: fixedUsd, basis: "the price monid listed for it when the agent was saved" } : await usageHeld(ledger, name, at, input, callId, signal);
+    const hold = fixedUsd !== null ? { usd: fixedUsd, basis: "the price monid listed for it when the agent was saved" } : await usageHeld(ledger, name, at, input, callId, signal, going);
     if ("answer" in hold) return hold.answer;
     // Sent with its hold as maxCost: monid refuses it unrun when it estimates it higher.
-    const send = async () => (fixedUsd !== null ? fixedThenRun(name, at, input, fixedUsd, signal) : (await clientOf()).run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: hold.usd }, signal));
+    const send = async () => {
+      // A fixed price's call spends at its run, once its price is read (fixedThenRun); one priced by usage spent at its
+      // estimate's read already (going runs once), so this answers that.
+      if (fixedUsd !== null) return fixedThenRun(name, at, input, fixedUsd, signal, going);
+      const refused = await going();
+      if (refused !== undefined) return uncharged({ error: refused });
+      return (await clientOf()).run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: hold.usd }, signal);
+    };
     const paid = await paidCall(ledger, callId, name, hold, send);
-    if ("refused" in paid) return { error: paid.refused };
+    if ("refused" in paid) {
+      // Refused unsent after its estimate's read, which monid refused unrun (it named an estimate): the call never ran,
+      // so what `sending` spent for it is given back. A fixed price's call refused here never ran `sending` at all.
+      if (fixedUsd === null && went !== undefined && (await went) === undefined) await context.unsent?.();
+      return { error: paid.refused };
+    }
     return paid.result;
   };
 }

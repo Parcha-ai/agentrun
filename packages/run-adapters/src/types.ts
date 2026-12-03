@@ -180,6 +180,12 @@ export interface SessionSpec {
 }
 
 /** A paid model request, as the session is about to send it. */
+/** A harness's output share (a model proxy's ProviderPolicy.outputShare): how many of a turn's requests on its session's
+ *  model it may have in flight at once (`inFlight`), the least output each is sent with so a turn can still finish
+ *  (`least`), and the most (`most`: its own clamp, which stands for its model's ceiling where the host lists a lower
+ *  one). The cap asks each such request for its share of what the run has left (kernel/cap port.ts sharedOutput). */
+export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number };
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
@@ -190,6 +196,8 @@ export interface ModelRequest {
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its
    *  provider takes when it thinks (the proxy's policy says). Absent: 1,024. */
   outputTokensLeast?: number;
+  /** Its harness's output share (OutputShare), on a request on the session's own model. Absent: none. */
+  outputShare?: OutputShare;
   /** What it charges beside its tokens (a decision's per-request and per-image prices), in USD: held with them. */
   feeUsd?: number;
   /** A paid tool call, no model request (a web search's request, a monid call): held at `feeUsd` alone by the cap's tool
@@ -211,10 +219,12 @@ export interface ModelRequest {
    *  cost after its calls, Codex starts a call with its response open), so the call never waits on it (runBooking).
    *  Not written on its record. `reported`: what it is settled at is the provider's own figure for the call (its answer
    *  says what it charged), not a price this server set; written on its record, so a read of the booking can say how a
-   *  charge's figure was reached. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
+   *  charge's figure was reached. `on_model_key`: it was sent on the run's own model key (a fal job through the model
+   *  gateway on model_key), whose gateway bills that key for it: written on its record, so the run's usage marks its line
+   *  and leaves it out of the paid tools' figure. `least`: the least it may be sent at (a scrape asking fewer pages) and why: a fee
    *  that does not fit is held at what the cap has left when that holds the least (its admission's fitUsd says what was
    *  held), and its sender asks no more than that buys. Not written on its record: the record's hold is the hold. */
-  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; least?: { usd: number; basis: string } };
+  paid?: { name: string; basis: string; call?: string; charged_by?: string; tool?: string; tag?: string; owed?: true; hold?: true; pending?: true; ref?: string; under?: string; reported?: true; on_model_key?: true; least?: { usd: number; basis: string } };
   /** A side call, never its turn's own: on another model than the session's (a client's title, a summary), or the
    *  host's own request beside the harness's (`host`). */
   side?: true;
@@ -302,6 +312,8 @@ export interface ModelPort {
   afterRequest(usage: ModelUsage, ticket?: ModelTicket, ended?: Ended): Promise<void>;
   /** Records the ids a paid request's response gave it, as its headers arrive and before its answer is read. */
   responded?(ids: Record<string, string>, ticket?: ModelTicket): Promise<void>;
+  /** Told once per request, as its stream first shows the model's output (ModelProxyHooks.began): a timing mark only. */
+  began?(ticket?: ModelTicket): void;
   /** A note its host has for the session's next main-model request (the spend cap's wrap-up), taken by this call; the
    *  session's model proxy adds it to that request's body (ModelProxyHooks.note). `request`: that request as its client
    *  sent it, measured before the note is placed (NoteRequest), so the host prices it as its admission will. */
@@ -490,10 +502,13 @@ export interface AdapterSession {
 
 /** The API a harness's model proxy speaks: what its provider, its keys and its catalog follow from. */
 export type Wire = "anthropic-messages" | "openai-responses";
-/** What a harness's facts say its model is reached on: a Wire of the host's proxy, or `plan`: none, its model is its
+/** A wire a harness's proxy speaks: a Wire, or `gemini-generate`, Google's Gemini API
+ *  (`/v1beta/models/<model>:streamGenerateContent`), which only a harness speaks, on serve's gateway alone. */
+export type ProxyWire = Wire | "gemini-generate";
+/** What a harness's facts say its model is reached on: a ProxyWire of the host's proxy, or `plan`: none, its model is its
  *  vendor's, billed to its owner's plan on the owner's own key (Cursor), so no request of it reaches a proxy of the host's
  *  and no provider, key or catalog of the host's is its. */
-export type HarnessWire = Wire | "plan";
+export type HarnessWire = ProxyWire | "plan";
 
 /** What a harness is, as its adapter states it: the host reads these and never branches on a harness's name. They
  *  describe the harness; none renames or reshapes what its model sees, and none turns its own built-ins, sandbox or

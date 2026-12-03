@@ -26,7 +26,11 @@ export const SUPERSEDED = 'superseded';
 export const DIST_TAGS_ATTEMPTS = 4;
 export const DIST_TAGS_RETRY_MS = [2_000, 4_000, 8_000];
 export const DIST_TAGS_TIMEOUT_MS = 10_000;
-const USAGE = 'Usage: node scripts/publish-dist-tag.mjs --package <directory> --tag <latest|next>';
+const USAGE = 'Usage: node scripts/publish-dist-tag.mjs --package <directory> --tag <latest|next> [--read-back [--resumed]]';
+// The read-back's wait for npm's dist-tags to show the publish: npm moves the tag when it lists the version, which the step's byte
+// check has already waited for, so this is the margin for the dist-tags document catching up.
+export const READ_BACK_MS = 5 * 60_000;
+export const READ_BACK_EVERY_MS = 5_000;
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 
 /** One read of npm's dist-tags document: `{ tags }` (empty when npm has no such package), or `{ why }` it could not be read. */
@@ -78,9 +82,43 @@ export function distTagVerdict({ name, version, tag, current }) {
   return { tag, line: `npm's ${tag} ${name} is ${current}, older than ${version}; ${version} is published as ${tag}.` };
 }
 
-/** `--package <directory> --tag <latest|next>`, in either order, or null. */
-function parseArgs(args) {
+/**
+ * After `version` of `name` went out under `tag`: npm's `tag` must name it or a newer version. Releases upload their launchers in
+ * order (release-cut.mjs, waitForOlderLaunchers), but this workflow can't move a dist-tag (a trusted publisher can only publish), so
+ * if an older version holds the tag anyway, it says so and names the command an npm owner runs. It polls the dist-tags every `everyMs`
+ * until they name `version` or newer, or `budgetMs` passes: `{ code: 0, line }`, or `{ code: 1, line }`.
+ * `resumed`: a re-run found `version` on npm already, from an earlier try of this release whose tag the re-run can't know (that try's
+ * files are gone, and hosted may answer otherwise now). It passed if another tag the publish step uses (next, superseded) names
+ * exactly `version`: that try published it there. Otherwise the earlier try published it as `tag`, and `tag` is read back as above, so
+ * a re-run after a failed read-back fails again until an npm owner moves the tag.
+ */
+export async function readBack({ name, version, tag, resumed = false, registry = REGISTRY, fetchImpl = fetch, wait = sleep, now = Date.now, budgetMs = READ_BACK_MS, everyMs = READ_BACK_EVERY_MS }) {
+  const started = now();
+  let last;
+  for (;;) {
+    const read = await readOnce(`${registry}-/package/${name.replace('/', '%2f')}/dist-tags`, tag, fetchImpl, DIST_TAGS_TIMEOUT_MS);
+    last = read;
+    const current = read.tags?.[tag];
+    const under = resumed && read.tags ? [...TAGS, SUPERSEDED].find(other => other !== tag && read.tags[other] === version) : undefined;
+    if (under) return { code: 0, line: `npm's ${under} ${name} is ${version}: an earlier try of this release published it under ${under}, not ${tag}.` };
+    if (current != null && compareVersions(current, version) >= 0) {
+      return { code: 0, line: `npm's ${tag} ${name} is ${current}${current === version ? ', the version this release published' : `, newer than ${version}`}.` };
+    }
+    if (now() - started + everyMs > budgetMs) break;
+    await wait(everyMs);
+  }
+  const held = last.tags ? `is ${last.tags[tag] ?? 'unset'}` : `could not be read (${last.why})`;
+  return { code: 1, line: `npm's ${tag} ${name} ${held} ${Math.round(budgetMs / 60_000)} minutes after ${version} went out as ${tag}, so an older version may hold ${tag}. This workflow can't move it (a trusted publisher can only publish); an npm owner runs: npm dist-tag add ${name}@${version} ${tag}` };
+}
+
+/** `--package <directory> --tag <latest|next>`, in either order, and `--read-back` (or `--read-back --resumed`) anywhere, or null. */
+function parseArgs(argv) {
   const options = {};
+  const args = argv.filter(arg => arg !== '--read-back' && arg !== '--resumed');
+  const count = flag => argv.filter(arg => arg === flag).length;
+  if (count('--read-back') > 1 || count('--resumed') > 1 || (count('--resumed') && !count('--read-back'))) return null;
+  if (count('--read-back')) options.readBack = true;
+  if (count('--resumed')) options.resumed = true;
   for (let i = 0; i < args.length; i += 2) {
     const [flag, value] = [args[i], args[i + 1]];
     const key = { '--package': 'directory', '--tag': 'tag' }[flag];
@@ -91,7 +129,7 @@ function parseArgs(args) {
 }
 
 /** The command (`argv` as process.argv) with packages/ under `root`: `{ code: 0, tag, line }`, or `{ code, line }` with no tag. */
-export async function main(argv, { root, registry, fetchImpl, wait } = {}) {
+export async function main(argv, { root, registry, fetchImpl, wait, now } = {}) {
   const options = parseArgs(argv.slice(2));
   if (!options) return { code: 2, line: USAGE };
   const { directory, tag } = options;
@@ -103,6 +141,7 @@ export async function main(argv, { root, registry, fetchImpl, wait } = {}) {
     return { code: 1, line: `${directory} was not published: its manifest could not be read (${error instanceof Error ? error.message : String(error)}).` };
   }
   const { name, version } = manifest;
+  if (options.readBack) return readBack({ name, version, tag, resumed: options.resumed, registry, fetchImpl, wait, now });
   const read = await readDistTags(name, tag, { registry, fetchImpl, wait });
   if (!read.tags) return { code: 1, line: `npm's dist-tags for ${name} could not be read (${read.why}), so ${version} was not published: without them it can't tell whether ${tag} is newer.` };
   return { code: 0, ...distTagVerdict({ name, version, tag, current: read.tags[tag] ?? null }) };

@@ -794,6 +794,26 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "capabilities",
+      "get-live"
+    ],
+    "operationId": "getLive",
+    "method": "GET",
+    "path": "/live",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Whether this server's process is up and its event loop turns"
+  },
+  {
+    "command": [
       "cli-learning",
       "complete"
     ],
@@ -3136,6 +3156,15 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "raises",
+        "type": "string",
+        "enum": [
+          "never"
+        ],
+        "required": false,
+        "description": "Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422)."
+      },
+      {
         "name": "model_key",
         "type": "string",
         "required": false,
@@ -3825,6 +3854,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
+      },
+      {
+        "name": "raises",
+        "type": "string",
+        "enum": [
+          "never"
+        ],
+        "required": false,
+        "description": "Whether the run's host raises its budget (`max_cost_usd`, `limits`) while it is paused at its cap. `never`: it never does (it ends such a run instead), so a paid tool call the run's cap or its provider's allowance refuses for room (a fal job, a priced MCP or monid call, a web or browser call) is answered to the agent with the refusal, in words that name no raise and say nothing was sent or charged, and the run goes on without it. Absent: such a call pauses the run, which parks at its next model request for a raise (`spend_cap_reached`, `pending.kind` budget), as before. A refused model request parks the run either way, and computer or browser time the cap no longer covers winds the run down either way; a refusal for good ends it either way. A raise (PATCH /runs/{run_id}) is still taken, as on any run. Served on the run read. A server whose `capabilities.budgets.raises` is not true refuses the field (422)."
       },
       {
         "name": "model_key",

@@ -58,8 +58,10 @@ import {
 	type ComputerSpec,
 	type CreateContext,
 	type CreatedComputer,
+	type CreateMark,
 	checkGpu,
 	checkTenure,
+	marked,
 	type NetworkPolicy,
 	type NetworkSpec,
 	type Refusal,
@@ -368,6 +370,9 @@ export class HostedProvider implements ComputerProvider {
 	/** What the vendor said a machine this create made was given (Machine.resources), by machine id, from its read once it
 	 *  ran (#prepare) until the create answers with it (#createOnce). */
 	readonly #given = new Map<string, ComputerResources>();
+	/** Network none's outside-address probe on a computer just started (#start), by machine id, from its start beside the
+	 *  listing's wait until the create answers with its tripwire (#createOnce). Never rejects. */
+	readonly #wires = new Map<string, Promise<Result<ProbeReport>>>();
 	/**
 	 * Each computer create kept while the vendor's listing still left it out (#unlisted), by name to machine id: a retry
 	 * of its request finds it here, read by its id, where the name's listing would not show it yet. An entry goes once
@@ -675,7 +680,7 @@ export class HostedProvider implements ComputerProvider {
 			// The checks #again makes of a computer listed already, made here of the spec in flight: what it gives is shared
 			// only with a create that asks the same.
 			userOf: (asked) => this.#userOf(asked),
-			make: (name) => (dialed === undefined ? this.#createOnce(spec, name, context.signal) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal))),
+			make: (name) => (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark))),
 		});
 	}
 
@@ -728,10 +733,12 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** taken: the vendor refused this create's name as one a machine has (exists), so the name's machine is read once more. */
-	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>): Promise<Result<CreatedComputer>> {
+	async #createOnce(spec: ComputerSpec, name: string, signal?: AbortSignal, taken?: Result<never>, mark?: CreateMark): Promise<Result<CreatedComputer>> {
 		// By the request's name alone, never narrowed by this spec's run and epoch (nameAsk): the request's computer made
 		// under another run or epoch is found, and refused as exists by #again, never made twice.
+		let at = performance.now();
 		const listed = await foundBy(this.host, "the listing by the request's name", byName(name), this.#timeouts, signal);
+		marked(mark, "list", at);
 		if (!listed.ok) return listed;
 		const found = listed.value.filter((machine) => ours(machine.labels, name));
 		if (found.length === 0) {
@@ -742,19 +749,24 @@ export class HostedProvider implements ComputerProvider {
 		if (found.length > 1) return this.#fail("exists", `${found.length} machines carry the name ${name} (${found.map((m) => m.id).join(", ")}): create with a new request id`);
 		if (found.length === 1) return this.#again(spec, name, found[0] as Machine, signal);
 		if (taken) return taken;
-		const launched = await this.#launch(spec, name, signal);
-		if (!launched.ok) return launched.error.code === "exists" ? this.#createOnce(spec, name, signal, launched) : launched;
+		const launched = await this.#launch(spec, name, signal, mark);
+		if (!launched.ok) return launched.error.code === "exists" ? this.#createOnce(spec, name, signal, launched, mark) : launched;
 		const { ref, made } = launched.value;
 		// From here the machine exists: every step takes the caller's signal, and a failure or an abort deletes it.
 		// Another provider instance's create of this request may have made one too (#converge): the oldest is kept. This
 		// first look may narrow by this spec's run and epoch (nameAsk: Render's one page by the whole name, not every page of
 		// the workspace). It only stops a create early: a machine of the request under another run or epoch is settled by
 		// the reads below, which never narrow, as each racing create makes them.
+		at = performance.now();
 		const first = await this.#converge(name, ref.id, signal, nameAsk(this.host, spec));
+		marked(mark, "converge", at);
 		if (first.ok && first.value !== undefined && first.value.id !== ref.id) return this.#again(spec, name, first.value, signal);
-		const prepared = await this.#prepare(spec, ref, made, signal);
+		const prepared = await this.#prepare(spec, ref, made, signal, mark);
 		const given = this.#given.get(ref.id);
 		this.#given.delete(ref.id);
+		// A create that fails from here deletes the machine: its tripwire's probe ends with it, its answer read by nobody.
+		const wire = this.#wires.get(ref.id);
+		this.#wires.delete(ref.id);
 		if (signal?.aborted) return this.#abandon(ref, { code: "aborted", message: "create was aborted" }, signal);
 		if (!prepared.ok) {
 			// A create of this request on another instance, whose machine is older, deletes this one under it: answer that one.
@@ -767,10 +779,30 @@ export class HostedProvider implements ComputerProvider {
 		}
 		// The last read of the name, once this machine is listed: one made by another instance and listed only now is
 		// settled here, the oldest kept and every other deleted.
+		at = performance.now();
 		const last = await this.#converge(name, ref.id, signal);
+		marked(mark, "converge.last", at);
 		if (!last.ok) return this.#abandon(ref, last.error, signal, true);
 		if (last.value !== undefined && last.value.id !== ref.id) return this.#again(spec, name, last.value, signal);
-		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }) });
+		const tripwire = wire === undefined ? undefined : this.#tripwire(ref, wire);
+		return ok({ ...ref, ...(prepared.value.length > 0 ? { notes: prepared.value } : {}), ...(given === undefined ? {} : { resources: given }), ...(tripwire === undefined ? {} : { tripwire }) });
+	}
+
+	/**
+	 * Network none's tripwire on a computer create made (CreatedComputer.tripwire): the outside addresses' probe started
+	 * beside the listing's wait (#start), read once it ends. An answer from any of them, or a probe that ended in no report
+	 * (it failed, exited non-zero, wrote no report or did not end within probeMs), deletes the computer and gives up its
+	 * request (no create of it makes another), and fails in words. An address that accepted and sent nothing back is said
+	 * on onNote, as the read-back's notes said it before: a firewall that accepts first and decides after looks so.
+	 */
+	async #tripwire(ref: ComputerRef, wire: Promise<Result<ProbeReport>>): Promise<Result<void>> {
+		const read = await wire;
+		const words = !read.ok ? `network none's tripwire could not try the outside addresses, so it proves nothing: ${read.error.message}` : probeNetworkDrift(read.value).join("; ");
+		if (read.ok) for (const note of probeNotes(read.value, "none")) this.#onNote?.({ computer: ref.name, note });
+		if (words === "") return ok(undefined);
+		this.#end(ref.name);
+		const killed = await this.#kill(ref.id);
+		return this.#fail("refused", `the computer ${ref.name} ${killed.ok ? "was deleted" : `could not be deleted (${killed.error.message}); it ends at its deadline`}: ${words}`);
 	}
 
 	/**
@@ -884,7 +916,8 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** Everything create does up to the vendor's answer: the daemon read, the machine made, by its request. */
-	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal): Promise<Result<{ ref: ComputerRef; made: Made }>> {
+	async #launch(spec: ComputerSpec, name: string, signal?: AbortSignal, mark?: CreateMark): Promise<Result<{ ref: ComputerRef; made: Made }>> {
+		const read = performance.now();
 		let daemon: Buffer;
 		try {
 			daemon = readFileSync(this.#daemonPath);
@@ -892,6 +925,7 @@ export class HostedProvider implements ComputerProvider {
 			return this.#fail("not_found", `no daemon binary at ${this.#daemonPath}: run pnpm --filter @parcha/agentrun-computer run build:daemon`);
 		}
 		const sha256 = createHash("sha256").update(daemon).digest("hex");
+		marked(mark, "daemon_read", read);
 		if (signal?.aborted) return this.#fail("aborted", `create was aborted before ${this.#label} was called`);
 		const now = Date.now();
 		const lifetimeMs = runLifetimeMs(spec);
@@ -948,11 +982,14 @@ export class HostedProvider implements ComputerProvider {
 			...(spec.mount?.kind === "disk" ? { disk: { disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } } : {}),
 		};
 		const { createMs } = this.#timeouts;
+		// The vendor's create request, sent to answered.
+		const sent = performance.now();
 		// Never signalled, only raced: an aborted call could leave a machine made whose id never came back. One that lands
 		// after this gave up is deleted by its id; one that fails after it, by its name where it may have made one.
 		const created = await hostCall(this.host, `${this.#label}'s create`, (ctx) => this.host.create(request, { timeoutMs: ctx.timeoutMs }), createMs, signal, (made) =>
 			made.ok ? this.#kill(made.value.id) : mayHaveMade(made.error.code) ? this.#deleteNamed(name, nameAsk(this.host, spec)) : undefined,
 		);
+		marked(mark, "create", sent);
 		if (!created.ok) {
 			// A machine of this create's that lands after this never dials: its token goes with the create.
 			await this.#revoke(name);
@@ -1089,9 +1126,11 @@ export class HostedProvider implements ComputerProvider {
 	 * Everything between the vendor's answer and a computer that passed the read-back, whose value is what the read-back
 	 * recorded that does not refuse it (notes).
 	 */
-	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, signal?: AbortSignal): Promise<Result<string[]>> {
+	async #prepare(spec: ComputerSpec, ref: ComputerRef, { labels, daemon, sha256, commands, user }: Made, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const { uploadMs, execMs } = this.#timeouts;
+		let at = performance.now();
 		const running = await this.#running(ref, signal);
+		marked(mark, "running", at);
 		if (!running.ok) return running;
 		if (running.value.resources !== undefined) this.#given.set(ref.id, running.value.resources);
 		const drift = this.#machineDrift(running.value, labels);
@@ -1100,22 +1139,28 @@ export class HostedProvider implements ComputerProvider {
 		const want: Expected = { user, isolation: (gpu ? this.#configuration.gpu?.isolation : undefined) ?? this.host.facts.isolation, gpu };
 		// A dial machine's agentrun-dial fetched the daemon, held it to AGENTRUN_DAEMON_SHA256 (this create's daemon's) and
 		// started init itself: the drift check holds by that sha, so nothing is installed or read back here.
-		if (this.#dialing) return this.#start(spec, ref, commands, want, signal);
+		if (this.#dialing) return this.#start(spec, ref, commands, want, signal, mark);
 		// Before anything of this create's is in the machine: what root runs is root's alone (the Archil helper's sha256,
 		// read at the mount's preflight, is read after this).
 		if ((this.host.facts.rootOnly ?? []).length > 0) {
+			at = performance.now();
 			const closed = await runToExit(this.host, ref.id, commands.rootOnly, { ms: execMs, ...(signal ? { signal } : {}), what: `making system paths root's alone in ${ref.name}` });
+			marked(mark, "root_only", at);
 			if (!closed.ok) return closed;
 			if (closed.value.exitCode !== 0) return this.#fail("refused", `making system paths root's alone failed (exit ${closed.value.exitCode}): ${`${closed.value.stdout} ${closed.value.stderr}`.trim().slice(0, 300)}`);
 		}
 		const staging = commands.install[4] as string;
 		const bytes = new Uint8Array(daemon.buffer, daemon.byteOffset, daemon.byteLength);
 		const upload = this.host.upload?.bind(this.host);
+		at = performance.now();
 		const uploaded = upload
 			? await this.#call(`the daemon's upload into ${ref.name}`, (ctx) => upload(ref.id, staging, bytes, ctx), uploadMs, signal)
 			: await uploadThroughExec(this.host, ref.id, staging, bytes, uploadMs, signal);
+		marked(mark, "upload", at);
 		if (!uploaded.ok) return this.#fail(uploaded.error.code, `the daemon's upload was refused: ${uploaded.error.message}`);
+		at = performance.now();
 		const install = await runToExit(this.host, ref.id, commands.install, { ms: execMs, ...(signal ? { signal } : {}), what: `the daemon's install in ${ref.name}` });
+		marked(mark, "install", at);
 		if (!install.ok) return install;
 		const printed = `${install.value.stdout} ${install.value.stderr}`.trim();
 		if (install.value.exitCode !== 0) return this.#fail("refused", `installing the daemon failed (exit ${install.value.exitCode}): ${printed.slice(0, 500)}`);
@@ -1126,12 +1171,14 @@ export class HostedProvider implements ComputerProvider {
 		// The run's folder, after the daemon is in place (serve runs it) and before init starts: no tool program runs before
 		// it is mounted. A folder mounted for a computer create then gives up on is let go before the delete, never signalled.
 		const started = async () => {
-			const done = await this.#start(spec, ref, commands, want, signal);
+			const done = await this.#start(spec, ref, commands, want, signal, mark);
 			return done.ok && installer !== undefined ? ok([installer, ...done.value]) : done;
 		};
 		if (spec.mount?.kind !== "archil") return started();
 		const root = rootOf(this.host, ref.id, ref.name);
+		at = performance.now();
 		const mounted = await this.#mountArchil(root, ref, { mount: spec.mount, run: spec.labels?.[RUN_LABEL] as string, epoch: claimEpoch(spec.labels) }, signal);
+		marked(mark, "mount", at);
 		if (!mounted.ok) return mounted;
 		if (this.host.facts.daemon === "pid1") {
 			// The entrypoint waits for this gate as well as the daemon: init starts once the folder is there.
@@ -1147,8 +1194,9 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The rest of #prepare from the daemon's install on: init started, its first connection checked, the listing waited for. */
-	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal): Promise<Result<string[]>> {
+	async #start(spec: ComputerSpec, ref: ComputerRef, commands: HostedCommands, want: Expected, signal?: AbortSignal, mark?: CreateMark): Promise<Result<string[]>> {
 		const closed: string[] = [];
+		let at = performance.now();
 		if (this.host.facts.daemon === "child" && !this.#dialing) {
 			// The session buses in /tmp, closed to the computer's user before any program of its runs.
 			const shut = await runToExit(this.host, ref.id, commands.sockets, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `closing the session buses in /tmp in ${ref.name}` });
@@ -1159,15 +1207,21 @@ export class HostedProvider implements ComputerProvider {
 			const init = await runToExit(this.host, ref.id, commands.start, { ms: this.#timeouts.execMs, ...(signal ? { signal } : {}), what: `starting the daemon in ${ref.name}` });
 			if (!init.ok) return init;
 			if (init.value.exitCode !== 0) return this.#fail("refused", `starting the daemon failed (exit ${init.value.exitCode}): ${`${init.value.stdout} ${init.value.stderr}`.trim().slice(0, 500)}`);
+			marked(mark, "init", at);
+			at = performance.now();
 		}
 		const dialNotes: string[] = [];
+		// To the daemon's hello: its first connection open (or its dial in), from init's start where it is not started here.
 		const opened = this.#dialing ? await this.#whenDialed(ref, dialNotes, signal) : await this.#openWhenListening(ref, signal);
+		marked(mark, "hello", at);
 		if (!opened.ok) {
 			if (opened.error.code === "aborted" || this.#dialing) return opened;
 			const why = await this.#initWords(ref);
 			return this.#fail(opened.error.code, `the daemon did not answer: ${opened.error.message}${why ? `; init wrote: ${why}` : ""}`);
 		}
 		let notes: string[];
+		const network = networkOfForm(formOf(spec.network));
+		let wire: Promise<Result<ProbeReport>> | undefined;
 		try {
 			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder } : spec.mount?.kind === "sync" || spec.mount?.kind === "disk" ? spec.mount : undefined;
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
@@ -1175,13 +1229,27 @@ export class HostedProvider implements ComputerProvider {
 			const machine = mount?.kind === "disk" ? await this.#get(ref.id) : undefined;
 			if (machine !== undefined && !machine.ok) return machine;
 			const vendor = machine === undefined ? undefined : this.#vendorMounts(machine.value);
-			const inside = await this.#checkInside(opened.value, ref.name, networkOfForm(formOf(spec.network)), true, want, signal, expected, vendor);
+			at = performance.now();
+			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, vendor);
+			marked(mark, "inside", at);
 			if (!inside.ok) return inside;
 			notes = inside.value;
+			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
+			// listing's wait and the caller's first call, never under create's signal; the connection closes once they end.
+			if (network === "none") {
+				const connection = opened.value;
+				wire = this.#probe(connection, ref.name).then(async (read) => {
+					await connection.close().catch(() => undefined);
+					return read;
+				});
+				this.#wires.set(ref.id, wire);
+			}
 		} finally {
-			await opened.value.close();
+			if (wire === undefined) await opened.value.close();
 		}
+		at = performance.now();
 		const listed = await this.#waitListed(ref, signal, nameAsk(this.host, spec));
+		marked(mark, "listed", at);
 		return listed.ok ? ok([...closed, ...dialNotes, ...notes, ...listed.value]) : listed;
 	}
 
@@ -1199,8 +1267,10 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * Inside the computer: for a desktop just made, the X server started through the daemon and hello declaring the
-	 * display; then the daemon's own report (hello, credentials, home, binary) and, for network none, the probe, which
-	 * refuses on an answer and records a silent accept in the notes it returns; and, for an Archil computer or a synced
+	 * display; then the daemon's own report (hello, credentials, home, binary) and, for network none, the probe: on a
+	 * computer just started (starting), network none's gate, read from inside with no outside address tried (its tripwire
+	 * tries them, #start); on one attached, the outside addresses, refused on an answer, a silent accept recorded in the
+	 * notes it returns; and, for an Archil computer or a synced
 	 * folder, the mount read back from inside, held to the one expected. want.user is the uid:gid the daemon runs as (undefined: read back,
 	 * never root), want.runtime the kernel the probe must report. Its value says what was read back of the mount (mount)
 	 * and, through the probe, the user the computer's programs run as (user).
@@ -1223,12 +1293,19 @@ export class HostedProvider implements ComputerProvider {
 			if (!hello.ok) return hello.error.code === "aborted" && !signal?.aborted ? this.#fail("timeout", `the daemon in ${name} did not answer hello within ${seconds(this.#timeouts.helloMs)}`) : hello;
 			current = { ...connection, hello: hello.value };
 		}
-		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal);
+		// A computer with network none just started: the daemon's own probe is network none's gate too (no route out, no
+		// resolver it can reach), and the outside addresses are left to its tripwire (#start), after create's read-back.
+		const gate = starting && network === "none";
+		const found = await daemonDrift(current, this.#daemonExpected(want.user), this.#timeouts.helloMs, signal, gate);
 		if (!found.ok) return found;
 		const drift = [...found.value];
 		const notes: string[] = [];
 		let user: string | undefined;
-		if (typeof network === "string" || !("other" in network)) {
+		if (gate) {
+			if (found.probe === undefined) return this.#fail("refused", `network none's gate in ${name} read no probe report`);
+			user = `${found.probe.uid}:${found.probe.gid}`;
+			drift.push(...runtimeDrift(want, found.probe.kernel));
+		} else if (typeof network === "string" || !("other" in network)) {
 			const read = await this.#networkDrift(current, name, network, signal);
 			if (!read.ok) return read;
 			user = `${read.value.probe.uid}:${read.value.probe.gid}`;

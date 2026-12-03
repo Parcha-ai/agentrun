@@ -115,6 +115,39 @@ test("a paid tool call is refused the same way: parallel, with no allowance and 
   assert.ok(Math.abs(held.heldUsd - 0.01) < TOL, JSON.stringify(held));
 });
 
+test("fal's allowance pays fal's jobs, then the pool: a job is held on what fal's allowance has left; spent, with no pool, the next is refused naming fal; with no fal allowance the pool pays it", async () => {
+  const job = (paid, id) => paid.admit({ id, name: "fal fal-ai/flux/schnell", holdUsd: 0.003, basis: "its price", chargedBy: "fal", tool: "fal", onModelKey: true });
+  // One $0.003 job spent of fal's $0.006 and no pool: the next is held on what fal's allowance has left.
+  const half = await (await capOn({ capUsd: 0.006, allowances: [allowance("fal", 0.006)], spent: [{ usd: 0.003, by: "fal" }] })).tools();
+  assert.ok(Math.abs((await job(half, "j2")).heldUsd - 0.003) < TOL, "held on fal's allowance");
+  // fal's allowance spent and no pool: refused before it is sent, naming fal, never paid by anthropic's allowance.
+  const spent = await (await capOn({ capUsd: 1.006, allowances: [allowance("fal", 0.006), allowance("anthropic", 1)], spent: [{ usd: 0.006, by: "fal" }] })).tools();
+  await assert.rejects(job(spent, "j3"), (error) => {
+    assert.equal(error.code, "spend_cap_reached");
+    assert.ok(error.message.startsWith(PAID_CODE), error.message);
+    assert.match(error.message, /fal's allowance and the run's remaining budget can't cover this request/);
+    assert.equal(error.forGood, false, "a raise can fix it: the run parks");
+    return true;
+  });
+  // Settled through the run's own booking: each job admitted and settled at its price draws fal's allowance, never the
+  // pool, so with fal's $0.006 spent the third is refused, and a model request still has anthropic's whole allowance.
+  const run = await capOn({ capUsd: 1.006, allowances: [allowance("fal", 0.006), allowance("anthropic", 1)], chargedBy: "anthropic" });
+  const booked = await run.tools();
+  for (const id of ["s1", "s2"]) {
+    await job(booked, id);
+    await booked.settle(id, 0.003);
+  }
+  await assert.rejects(job(booked, "s3"), /fal's allowance and the run's remaining budget can't cover this request/);
+  const model = await run.ask();
+  assert.ok(model && !("refuse" in model), `anthropic's request is admitted on its own allowance: ${JSON.stringify(model)}`);
+  assert.ok(model.holdUsd > 1 - TOL && model.holdUsd <= 1 + TOL, `held at anthropic's whole $1: fal's spend took none of it nor of the pool: ${model.holdUsd}`);
+  // With no fal allowance, the pool (other_usd: the workspace's cash) pays fal's job; spent, the next is refused.
+  const cash = await (await capOn({ capUsd: 1.003, allowances: [allowance("anthropic", 1)] })).tools();
+  assert.ok(Math.abs((await job(cash, "c1")).heldUsd - 0.003) < TOL, "the pool pays fal");
+  const drained = await (await capOn({ capUsd: 1.003, allowances: [allowance("anthropic", 1)], spent: [{ usd: 0.003, by: "fal" }] })).tools();
+  await assert.rejects(job(drained, "c2"), /fal has no allowance/);
+});
+
 test("concurrent holds can't overdraw one allowance: daytona's $1 takes one $0.60 hold, refuses the second, and openai's $5 still holds all of its own", async () => {
   const { tools } = await capOn({ capUsd: 6, allowances: [allowance("daytona", 1), allowance("openai", 5)] });
   const paid = await tools();

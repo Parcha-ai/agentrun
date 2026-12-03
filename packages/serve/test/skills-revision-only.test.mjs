@@ -21,7 +21,7 @@ import { adapterRunSpecFromLaunch } from "../dist/runner/adapter-run-spec.js";
 import { cliRunSpecFromLaunch } from "../dist/runner/cli-run-spec.js";
 import { OPENCODE_STANDIN_ENV } from "../dist/adapters.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
-import { mode2Run } from "./fixtures/mode2-mounted-run.mjs";
+import { firstToolCall, mode2Run } from "./fixtures/mode2-mounted-run.mjs";
 import { specFor } from "./runner-spec-support.mjs";
 
 const ORIGINAL = "---\nname: cite\ndescription: Cite from the revision.\n---\nORIGINAL-FROM-THE-REVISION: cite every source.\n";
@@ -182,6 +182,8 @@ for (const [name, given] of [["pi's spec", { build: adapterRunSpecFromLaunch }],
     const disk = new FakeArchilDisk();
     const run = await mode2Run(t, { harness: given.body?.harness, disk, body: { tools: ["read", "write", "web_save"] }, deps: { evalFakes } });
     const { spec } = await run.claimNext(given.build);
+    assert.deepEqual(run.mounts, [], "the claim mounted nothing: the sandbox starts at the run's first tool call that uses it");
+    await firstToolCall(spec);
     assert.equal(run.mounts.length, 1, "the run's computer mounts its folder");
     await refusedThenSaved(spec);
     assert.ok(!existsSync(join(run.scratch, ".agents", "skills", "extra")), "no skill folder made through the computer");

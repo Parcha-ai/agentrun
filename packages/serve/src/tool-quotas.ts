@@ -1,0 +1,147 @@
+// A run's tool quotas (RunCreate `tool_quotas`, toolquotas/1): an operator's limits on some of the run's tools, given at its
+// start and kept in its launch (run-launch.ts toolQuotas). Each quota names its tools by their settings keys (a tool's own,
+// `mcp:<server>/<tool>`, a server's `mcp:<server>/*`, a monid endpoint's or provider's) and holds every call of them to at
+// most `most` calls that run, to a person's approval of each (`ask`), or both. The run's gate keeps them
+// (runner/adapter-run-spec.ts adapterRunGate): a deny still refuses first; then a call past `most` is refused before it
+// runs, never parked; then an `ask` puts the call to a person whatever its setting and the agent's approvals say. A
+// workflow's nodes can neither count nor wait, so a node's call of a covered tool is refused (runner/workflow-spec.ts).
+// Nothing here names a tool: what a quota covers is the operator's.
+import type { InputIssue } from "./errors.js";
+import { DENIED_OPENING, NOT_RUN, RAN_UNKNOWN } from "./refusal-words.js";
+import { LONE_SURROGATE } from "./run-labels.js";
+import { permissionKeys, type ToolEffect } from "./tool-gate.js";
+import { isSettingsKey } from "./tool-plane.js";
+
+/** One quota as the run keeps it, its fields the wire's (RunCreate.tool_quotas[i]). */
+export type ToolQuota = {
+  /** The settings keys it covers: a call is covered when one of the keys its tool is set by (permissionKeys) is here. */
+  readonly tools: readonly string[];
+  /** Only the calls of an MCP tool its run's pin does not mark read-only (and every call of any other tool). */
+  readonly writes?: boolean;
+  /** At most this many covered calls run: the next is refused before it runs. */
+  readonly most?: number;
+  /** Every covered call needs a person's approval, which no setting and no `approvals: "never"` lifts. */
+  readonly ask?: boolean;
+  /** The operator's words for why: in a refusal, and on an asked call's card (`because`). */
+  readonly reason?: string;
+};
+
+/** At most this many quotas on a run. */
+export const MAX_TOOL_QUOTAS = 16;
+/** At most this many settings keys in one quota. */
+export const MAX_QUOTA_TOOLS = 64;
+/** The largest `most`. */
+export const MAX_QUOTA_CALLS = 100_000;
+/** A reason's length, in characters (Unicode code points, as JSON Schema's maxLength counts them). */
+export const MAX_QUOTA_REASON = 300;
+
+const QUOTA_FIELDS: readonly string[] = ["tools", "writes", "most", "ask", "reason"];
+/** No control character in a reason: it is said on one line, in a refusal and on a card. */
+const CONTROL = /[\u0000-\u001f\u007f]/;
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** A create body's `tool_quotas`, field by field (tool_quotas[i].<field>); absent is none. */
+export function toolQuotasIssues(value: unknown): InputIssue[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return [{ field: "tool_quotas", reason: "wrong_type", message: "tool_quotas is a list of quotas: [{\"tools\": [\"<settings key>\"], \"most\": 10}]" }];
+  if (value.length > MAX_TOOL_QUOTAS) return [{ field: "tool_quotas", reason: "too_many", message: `tool_quotas holds at most ${MAX_TOOL_QUOTAS} quotas; it holds ${value.length}.` }];
+  return value.flatMap((quota, i) => quotaIssues(quota, `tool_quotas[${i}]`));
+}
+
+function quotaIssues(quota: unknown, at: string): InputIssue[] {
+  if (!isObject(quota)) return [{ field: at, reason: "wrong_type", message: `${at} is an object: { tools, writes?, most?, ask?, reason? }` }];
+  const issues: InputIssue[] = Object.keys(quota).filter((key) => !QUOTA_FIELDS.includes(key)).map((key) => ({ field: `${at}.${key}`, reason: "not_allowed", message: `A quota takes ${QUOTA_FIELDS.join(", ")}; it takes no ${key}.`, fix: `Remove ${at}.${key}.` }));
+  issues.push(...toolsIssues(quota.tools, `${at}.tools`));
+  if (quota.writes !== undefined && typeof quota.writes !== "boolean") issues.push({ field: `${at}.writes`, reason: "wrong_type", message: `${at}.writes is true or false.` });
+  if (quota.ask !== undefined && typeof quota.ask !== "boolean") issues.push({ field: `${at}.ask`, reason: "wrong_type", message: `${at}.ask is true or false.` });
+  if (quota.most !== undefined && !(typeof quota.most === "number" && Number.isInteger(quota.most) && quota.most >= 0 && quota.most <= MAX_QUOTA_CALLS)) {
+    issues.push({ field: `${at}.most`, reason: typeof quota.most === "number" ? "invalid" : "wrong_type", message: `${at}.most is a whole number from 0 to ${MAX_QUOTA_CALLS}.` });
+  }
+  if (quota.most === undefined && quota.ask !== true) issues.push({ field: `${at}.most`, reason: "missing", message: `${at} limits its tools by most, by ask: true, or by both; it gives neither.`, fix: `Give ${at}.most, or ${at}.ask true.` });
+  if (quota.reason !== undefined) {
+    const problem = reasonProblem(quota.reason);
+    if (problem) issues.push({ field: `${at}.reason`, reason: typeof quota.reason !== "string" ? "wrong_type" : [...quota.reason].length < 1 ? "too_short" : [...quota.reason].length > MAX_QUOTA_REASON ? "too_long" : "bad_format", message: `${at}.reason ${problem}.` });
+  }
+  return issues;
+}
+
+function toolsIssues(tools: unknown, at: string): InputIssue[] {
+  if (tools === undefined) return [{ field: at, reason: "missing", message: `${at} names the settings keys the quota covers: a tool's own (bash, web_fetch), mcp:<server>/<tool>, mcp:<server>/*, monid:<provider>/<endpoint> or monid:<provider>/*.` }];
+  if (!Array.isArray(tools)) return [{ field: at, reason: "wrong_type", message: `${at} is a list of settings keys.` }];
+  if (tools.length === 0) return [{ field: at, reason: "too_few", message: `${at} names at least one settings key.` }];
+  if (tools.length > MAX_QUOTA_TOOLS) return [{ field: at, reason: "too_many", message: `${at} names at most ${MAX_QUOTA_TOOLS} settings keys; it names ${tools.length}.` }];
+  const seen = new Set<string>();
+  const issues: InputIssue[] = [];
+  tools.forEach((tool, j) => {
+    const field = `${at}[${j}]`;
+    if (typeof tool !== "string") issues.push({ field, reason: "wrong_type", message: `${field} is a settings key, as text.` });
+    else if (!isSettingsKey(tool)) issues.push({ field, reason: "bad_format", message: `${field}: ${JSON.stringify(tool)} is no settings key. A quota names a tool as its setting does: its own name, mcp:<server>/<tool>, mcp:<server>/*, monid:<provider>/<endpoint> or monid:<provider>/*.` });
+    else if (seen.has(tool)) issues.push({ field, reason: "duplicate", message: `${field}: ${tool} is named twice in ${at}.`, fix: `Remove ${field}.` });
+    else seen.add(tool);
+  });
+  return issues;
+}
+
+/** Why a value is not a quota's reason, or undefined when it is one. */
+function reasonProblem(value: unknown): string | undefined {
+  if (typeof value !== "string") return "is text";
+  const characters = [...value].length;
+  if (characters < 1 || characters > MAX_QUOTA_REASON) return `is text of 1 to ${MAX_QUOTA_REASON} characters`;
+  if (CONTROL.test(value)) return "holds no control character (a newline, a tab, NUL)";
+  if (LONE_SURROGATE.test(value)) return "is whole Unicode characters (no lone UTF-16 surrogate)";
+  return undefined;
+}
+
+/** A create body's quotas, once toolQuotasIssues found none: each with only the fields it gives, or undefined for none. */
+export function toolQuotasOf(value: unknown): readonly ToolQuota[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  return value.map((quota: Record<string, unknown>) => ({
+    tools: [...(quota.tools as string[])],
+    ...(quota.writes === true ? { writes: true } : {}),
+    ...(typeof quota.most === "number" ? { most: quota.most } : {}),
+    ...(quota.ask === true ? { ask: true } : {}),
+    ...(typeof quota.reason === "string" ? { reason: quota.reason } : {}),
+  }));
+}
+
+/** Every settings key that may set any of `names` (permissionKeys of each): what a quota's tools are matched against. */
+export function quotaKeysOf(names: readonly string[]): ReadonlySet<string> {
+  return new Set(names.flatMap((name) => permissionKeys(name)));
+}
+
+/** Whether `quota` covers a call whose tool is set by `keys` (quotaKeysOf), its effect as its run's pin marks it. */
+export function quotaCovers(quota: ToolQuota, keys: ReadonlySet<string>, effect: ToolEffect | undefined): boolean {
+  if (!quota.tools.some((tool) => keys.has(tool))) return false;
+  return !(quota.writes === true && effect === "read");
+}
+
+/** A quota's tools in words: the first few, then how many more. */
+function toolsWords(quota: ToolQuota): string {
+  const shown = quota.tools.slice(0, 5).join(", ");
+  return quota.tools.length > 5 ? `${shown} and ${quota.tools.length - 5} more` : shown;
+}
+const why = (quota: ToolQuota): string => (quota.reason === undefined ? "" : ` (${quota.reason})`);
+const calls = (n: number): string => `${n} ${n === 1 ? "call" : "calls"}`;
+
+/** The refusal of a call of `tool` past its quota's `most`: `used` covered calls have run or are running. `ran`: "unknown"
+ *  for a call an earlier attempt of which may have been sent. */
+export const quotaSpentText = (tool: string, quota: ToolQuota, used: number, ran: "no" | "unknown" = "no"): string =>
+  `${DENIED_OPENING}${tool} is past this run's tool quota of at most ${calls(quota.most ?? 0)} of ${toolsWords(quota)}${why(quota)}: ${used} ${used === 1 ? "has" : "have"} run. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} Don't retry it.`;
+
+/** The refusal of a call of `tool` its quota counts where the calls it ran can't be read: never let through uncounted. */
+export const quotaUncountedText = (tool: string, quota: ToolQuota): string =>
+  `${DENIED_OPENING}${tool} is held to this run's tool quota of at most ${calls(quota.most ?? 0)} of ${toolsWords(quota)}${why(quota)}, and this call could not be counted against it. ${NOT_RUN} Don't retry it.`;
+
+/** What an asked call's card says (`because`), and its refusal where no one can approve: the quota's reason, else that
+ *  the quota asks about every call of its tools. */
+export const quotaBecause = (quota: ToolQuota): string => quota.reason ?? `this run's tool quota asks a person about every call of ${toolsWords(quota)}`;
+
+/** A workflow node's call of `tool` a quota covers: a node counts no call and waits for no person, so none runs. */
+export const quotaNodeText = (tool: string, quota: ToolQuota, ran: "no" | "unknown" = "no"): string =>
+  `${DENIED_OPENING}${tool} is held to this run's tool quota on ${toolsWords(quota)}${why(quota)}, which a workflow's node cannot keep: it neither counts calls nor waits for a person's approval. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN} Don't retry it.`;
+
+/** The quotas as a run's read serves them (Run.tool_quotas), each with `used`: the covered calls its journal shows run to a
+ *  good end. */
+export function quotasView(quotas: readonly ToolQuota[], used: readonly number[]): Record<string, unknown>[] {
+  return quotas.map((quota, i) => ({ ...quota, tools: [...quota.tools], used: used[i] ?? 0 }));
+}

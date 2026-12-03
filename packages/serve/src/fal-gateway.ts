@@ -1,0 +1,406 @@
+// fal on the model gateway: a built-in tool that makes one fal job (an image, a video, audio) through the model gateway at
+// AGENT_MODEL_BASE_URL on the run's own model key (model_key), the way the run's model requests go. The gateway holds the
+// only fal key, prices the job on the key at its route's price (LiteLLM's pass-through `cost_per_request`), and bills the
+// key for it beside the run's model requests; this server holds no fal key and sends none.
+//
+// One call: the model's own route takes the submit (POST <gateway>/fal-queue/<model>, the input as given), its app's
+// request routes answer its status and its result (GET <gateway>/fal-queue/<app>/requests/<id>/status, then
+// .../requests/<id>, the app being the model's first two segments, as fal's queue serves them), built here from the model
+// and the request id, never from the URLs fal's answer names. Each output file the result names is saved into the run's
+// folder under media/ through web_save's public-host guard and its one write (web-save.ts webSave): fal's file host is
+// public, and the key never goes there. A job still running at the deadline answers its request id, and a call that names
+// it collects the job with no new submit and no new charge.
+//
+// The models and their prices are the agent's own (definition.tool_settings.fal.models, fal-gateway-models.ts): the
+// caller that owns the gateway sends its price list with the agent, so the run's cap holds exactly what the gateway
+// charges, and a model it lists no price for is never sent. Each id is checked so it reaches its own route alone
+// (falModelIdIssue): no `%`, no dot or empty segment, no query, no trailing slash.
+//
+// Booked once: the submit is a paid step on the run's one ledger (paid-calls.ts paidStep), admitted at the model's price
+// before it is sent (refused unsent in the cap's words where the cap does not hold it), settled when the submit answers
+// (its price when the gateway took it, nothing when it refused it, its hold when its answer was lost: it is never sent
+// again), and marked as sent on the run's own model key (`onModelKey`): its usage line says so and `tools_usd` leaves it
+// out (run-usage.ts withoutModelKeyed), as the gateway bills the key for it.
+import { setTimeout as sleep } from "node:timers/promises";
+import { extname } from "node:path";
+import type { JsonValue } from "@earendil-works/chord/json";
+import type { TSchema } from "typebox";
+import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
+import type { PublicFetchOptions } from "@parcha/pi-browser";
+import { clip, URL_MAX } from "@parcha/agentrun-web";
+import { extensionOf, typeOf } from "./file-types.js";
+import { FAL_TOOL, falModelIdIssue, falModelsOf } from "./fal-gateway-models.js";
+import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
+import { carriedLedger, paidStep, unbookedRefusal } from "./paid-calls.js";
+import { gatewayBase } from "./provider.js";
+import { forModel } from "./result.js";
+import { MEDIA_DIR, type SaveSlots, webSave, WORDS_MAX_CHARS } from "./web-save.js";
+import type { Workspace } from "./workspace/index.js";
+
+export { FAL_TOOL } from "./fal-gateway-models.js";
+
+/** The model gateway's fal queue route (LiteLLM's pass-through to queue.fal.run). */
+export const FAL_QUEUE_PATH = "/fal-queue";
+/** How long one call waits for its job: then it answers the request id, to collect the job later at no new charge. As
+ *  long as one web_save download may take (web-save.ts SAVE_TIMEOUT_MS). */
+export const FAL_DEADLINE_MS = 600_000;
+/** How long one request to the gateway may take. */
+export const FAL_REQUEST_MS = 60_000;
+/** The waits between status polls, the last repeated. */
+const POLL_MS = [500, 1_000, 1_000, 2_000, 2_000, 3_000, 5_000];
+/** The most output files one job saves. */
+export const FAL_FILES_MAX = 16;
+/** The extensions an output is saved under: images, audio and video alone, whose bytes web_save checks against their type.
+ *  Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for web_save to save where the agent says. */
+const SAVED_EXTENSIONS: ReadonlySet<string> = new Set(["png", "jpg", "jpeg", "gif", "webp", "wav", "mp3", "ogg", "mp4", "m4a", "webm"]);
+/** fal's request ids (UUIDs): nothing that could turn a path. */
+const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
+/** The most of one gateway answer the tool reads, in bytes: a submit's, a status's or a result's. A result names its
+ *  outputs by URL, so one past it is not read into memory shared with other runs: the answer says so, with the job's id. */
+export const FAL_ANSWER_MAX_BYTES = 4 * 1024 * 1024;
+/** The most characters of fal's result one answer shows, and of any one string in it (a data URI): the files are saved. */
+const RESULT_MAX_CHARS = 20_000;
+const STRING_MAX_CHARS = 2_000;
+/** The most characters of one output's URL, words and type an answer shows: with FAL_FILES_MAX outputs and the result, the
+ *  answer stays well within the host's result bound (HOST_RESULT_MAX_CHARS), escaped. The whole URL is in the result. */
+const URL_SHOWN_MAX = 1_000;
+const WORDS_SHOWN_MAX = 500;
+const TYPE_SHOWN_MAX = 100;
+
+/** What one call answers. */
+/** One output in the run's folder. `kept`: an earlier collection of the same job saved it there, and it is kept as is. */
+export type FalSaved = { path: string; bytes: number; content_type: string; duration_s?: number; url: string; kept?: true };
+export type FalAnswer =
+  | { ok: true; model: string; request_id: string; usd?: number; files: FalSaved[]; unsaved?: { url: string; refused?: string; error?: string }[]; result: unknown }
+  | { ok: false; model: string; request_id?: string; pending: true; status: string; words: string }
+  | { ok: false; model: string; request_id?: string; refused: string }
+  | { ok: false; model: string; request_id?: string; error: string };
+
+/** What a job runs on: the gateway's base (falGatewayBase), the run's own key, the agent's models, the run's folder and
+ *  web_save's guard for the outputs, and (tests) the gateway's fetch, the wait between polls, the deadline and the clock. */
+export type FalJobDeps = {
+  base: string | undefined;
+  key: GatewayRunKeyReader | undefined;
+  models: Readonly<Record<string, unknown>> | undefined;
+  work: Workspace;
+  guard?: Omit<PublicFetchOptions, "maxBytes" | "signal">;
+  slots?: SaveSlots;
+  fetch?: typeof fetch;
+  signal?: AbortSignal;
+  wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  deadlineMs?: number;
+  now?: () => number;
+};
+
+/** The model gateway's base at AGENT_MODEL_BASE_URL by the one rule a run's model key goes by (provider.ts gatewayBase:
+ *  https, or http on loopback; a trailing /v1 dropped), or undefined where none is named or it is not one a key may go to. */
+export function falGatewayBase(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.AGENT_MODEL_BASE_URL?.trim();
+  if (!value) return undefined;
+  try {
+    return gatewayBase("AGENT_MODEL_BASE_URL", value);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Why the tool makes no job for a run that holds no model key of its own: the server's key never pays for one. */
+export const falNoRunKey = `fal runs through the model gateway at AGENT_MODEL_BASE_URL on this run's own model key (model_key), and this run holds none: no job was made, and no key of this server's is used in its place.`;
+
+/** A price as the model reads it: dollars, at most four decimals. */
+const money = (usd: number): string => `$${Number(usd.toFixed(4))}`;
+
+/** The agent's valid models and their prices, in its own order (an id that falModelIdIssue refuses, or a price that is
+ *  not one, left out). */
+function priced(models: FalJobDeps["models"]): [string, number][] {
+  return Object.entries(models ?? {}).filter((entry): entry is [string, number] => falModelIdIssue(entry[0]) === undefined && typeof entry[1] === "number" && Number.isFinite(entry[1]) && entry[1] >= 0);
+}
+
+/** `words` with the run's key cut out wherever an answer echoed it, and clipped. */
+const scrub = (words: string, key: string): string => clip(key ? words.split(key).join("[the run's key]") : words, WORDS_MAX_CHARS);
+
+/** fal's words in an answer `text` (its `detail`, a gateway's `error.message`), else the text itself. */
+function detailOf(text: string): string {
+  try {
+    const body = JSON.parse(text) as { detail?: unknown; error?: { message?: unknown }; message?: unknown };
+    const said = body.detail ?? body.error?.message ?? body.message;
+    if (said !== undefined) return typeof said === "string" ? said : JSON.stringify(said);
+  } catch {
+    // Not JSON: the text as it came.
+  }
+  return text;
+}
+
+/** Whether a gateway's answer refuses the key for its spent budget, before any upstream call: a 4xx whose error type is
+ *  budget_exceeded or whose words say the budget has been exceeded (LiteLLM answers 400, 402, 422 or 429, by release
+ *  and route). */
+function budgetSpent(status: number, text: string): boolean {
+  if (status < 400 || status >= 500) return false;
+  try {
+    const body = JSON.parse(text) as { error?: { type?: unknown; message?: unknown } };
+    return body.error?.type === "budget_exceeded" || /budget has been exceeded/i.test(String(body.error?.message ?? ""));
+  } catch {
+    return /budget has been exceeded/i.test(text);
+  }
+}
+
+/** fal's app for `model`: its first two segments, under which fal's queue serves a request's status and result. */
+const appOf = (model: string): string => model.split("/").slice(0, 2).join("/");
+
+/** Every output file `result` names (an object with an http(s) `url`), in order, each once, at most FAL_FILES_MAX: fal's
+ *  `images`, `video`, `audio`, `audio_file` and the like. */
+function filesOf(result: unknown): { url: string; content_type?: string; file_name?: string }[] {
+  const found = new Map<string, { url: string; content_type?: string; file_name?: string }>();
+  const walk = (value: unknown, depth: number): void => {
+    if (found.size >= FAL_FILES_MAX || depth > 6 || value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) return value.forEach((item) => walk(item, depth + 1));
+    const one = value as { url?: unknown; content_type?: unknown; file_name?: unknown };
+    if (typeof one.url === "string" && /^https?:\/\//i.test(one.url) && one.url.length <= URL_MAX) {
+      if (!found.has(one.url)) found.set(one.url, { url: one.url, ...(typeof one.content_type === "string" ? { content_type: one.content_type } : {}), ...(typeof one.file_name === "string" ? { file_name: one.file_name } : {}) });
+      return;
+    }
+    for (const item of Object.values(value)) walk(item, depth + 1);
+  };
+  walk(result, 0);
+  return [...found.values()];
+}
+
+/** The extension an output is saved under: its declared type's, else its URL's or its file name's. */
+function extensionFor(file: { url: string; content_type?: string; file_name?: string }): string {
+  const declared = file.content_type ? extensionOf(file.content_type.split(";")[0]!.trim().toLowerCase()) : undefined;
+  if (declared) return declared.replace(/^\./, "");
+  // A URL that does not parse names no extension: web_save then refuses it in its own words, and the rest still save.
+  const named = [URL.canParse(file.url) ? new URL(file.url).pathname : "", file.file_name ?? ""].map((name) => extname(name).slice(1).toLowerCase()).find((ext) => /^[a-z0-9]{1,5}$/.test(ext));
+  return named ?? "bin";
+}
+
+/** fal's result as an answer shows it: each string at most STRING_MAX_CHARS, the whole at most RESULT_MAX_CHARS (past
+ *  that, its text clipped). */
+function shown(result: unknown): unknown {
+  const cut = (value: unknown, depth: number): unknown => {
+    if (typeof value === "string") return clip(value, STRING_MAX_CHARS);
+    if (value === null || typeof value !== "object" || depth > 8) return value;
+    if (Array.isArray(value)) return value.map((item) => cut(item, depth + 1));
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, cut(item, depth + 1)]));
+  };
+  const kept = cut(result, 0);
+  const text = JSON.stringify(kept) ?? "null";
+  // Past the most, its text clipped to half: the answer escapes it again, which at most doubles it.
+  return text.length <= RESULT_MAX_CHARS ? kept : clip(text, RESULT_MAX_CHARS / 2);
+}
+
+/** `response`'s text, read only to FAL_ANSWER_MAX_BYTES: past that (declared or read), none, and `over`. */
+async function boundedText(response: Response): Promise<{ text: string; over?: true }> {
+  const declared = Number(response.headers.get("content-length") ?? Number.NaN);
+  if (declared > FAL_ANSWER_MAX_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    return { text: "", over: true };
+  }
+  if (!response.body) return { text: "" };
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > FAL_ANSWER_MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return { text: "", over: true };
+    }
+    chunks.push(value);
+  }
+  return { text: new TextDecoder().decode(Buffer.concat(chunks)) };
+}
+
+/** Words for an answer past FAL_ANSWER_MAX_BYTES. */
+const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more than this tool reads`;
+
+/** One request to the gateway on the run's key: its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past
+ *  that). A redirect is an error, never followed with the key. */
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: unknown): Promise<{ status: number; text: string; over?: true }> {
+  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+  const response = await (deps.fetch ?? fetch)(url, {
+    method,
+    headers: { authorization: `Bearer ${key}`, accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    redirect: "error",
+    signal,
+  });
+  return { status: response.status, ...(await boundedText(response)) };
+}
+
+/** One fal job (`args`: { model, input } to make one, { model, request_id } to collect one made before), as the tool
+ *  answers it. Never throws. */
+export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer> {
+  const given = (args && typeof args === "object" && !Array.isArray(args) ? args : {}) as { model?: unknown; input?: unknown; request_id?: unknown };
+  const model = typeof given.model === "string" ? clip(given.model, 300) : "";
+  const idIssue = falModelIdIssue(given.model);
+  if (idIssue) return { ok: false, model, refused: `refused: ${JSON.stringify(model)} ${idIssue}. Nothing was sent.` };
+  const list = priced(deps.models);
+  const price = list.find(([id]) => id === model)?.[1];
+  if (price === undefined) {
+    const names = list.map(([id, usd]) => `${id} (${money(usd)})`).join(", ");
+    return { ok: false, model, refused: names ? `refused: ${model} is not one of this agent's fal models: ${names}. Nothing was sent.` : `refused: this agent lists no fal models (its tool settings' fal.models), so ${model} is not one. Nothing was sent.` };
+  }
+  if (deps.base === undefined) return { ok: false, model, refused: "refused: this server names no model gateway (AGENT_MODEL_BASE_URL), which fal runs through. Nothing was sent." };
+  const key = deps.key?.();
+  if (typeof key !== "string" || key.trim() === "") return { ok: false, model, refused: falNoRunKey };
+  const requestId = given.request_id;
+  if (requestId !== undefined) {
+    if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return { ok: false, model, refused: "refused: request_id is the id fal's answer gave a job of this run (letters, digits and dashes). Nothing was sent." };
+    return collect(deps, key, model, requestId, undefined);
+  }
+  const input = given.input;
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return { ok: false, model, refused: `refused: input is an object, the model's own input as fal documents it (such as {"prompt": "..."}). Nothing was sent.` };
+
+  const ledger = carriedLedger();
+  if (!ledger?.paid) return { ok: false, model, refused: unbookedRefusal(`fal ${model}`) };
+  let submitted: { status: number; text: string; over?: true };
+  try {
+    const stepped = await paidStep(
+      ledger.paid,
+      ledger.call,
+      { name: `fal ${model}`, holdUsd: price, basis: `this agent's price for one ${model} job, the model gateway's price for its route`, by: FAL_TOOL, tool: FAL_TOOL, onModelKey: true },
+      () => ask(deps, key, "POST", `${deps.base}${FAL_QUEUE_PATH}/${model}`, input),
+      // Taken: its price, as the gateway charges the key. Refused (a 4xx: the gateway's budget or route check, or fal's own
+      // check of the input): nothing, as the gateway charges a refused pass-through nothing. A 408 or a 5xx, or an answer
+      // lost after it was sent: its hold, since the job may have been made.
+      (outcome) => ("thrown" in outcome ? null : outcome.result.status >= 200 && outcome.result.status < 300 ? price : outcome.result.status === 408 || outcome.result.status >= 500 ? null : 0),
+      ledger.pause,
+      ledger.raises,
+    );
+    if ("refused" in stepped) return { ok: false, model, refused: stepped.refused };
+    submitted = stepped.result;
+  } catch (error) {
+    return { ok: false, model, error: scrub(`the submit's answer was lost (${String((error as Error)?.message ?? error)}): the job may have been made, and is booked at its price; it is not sent again. Call fal again only to make a new job.`, key) };
+  }
+  if (budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
+  if (submitted.status < 200 || submitted.status >= 300) return { ok: false, model, error: scrub(`the gateway answered ${submitted.status}: ${submitted.over ? `an answer ${overWords}` : detailOf(submitted.text)}`, key) };
+  if (submitted.over) return { ok: false, model, error: `the gateway took the job (it is charged) but its answer was ${overWords}, so no request id could be read from it to collect the job by.` };
+  let id: unknown;
+  try {
+    id = (JSON.parse(submitted.text) as { request_id?: unknown }).request_id;
+  } catch {
+    id = undefined;
+  }
+  if (typeof id !== "string" || !REQUEST_ID.test(id)) return { ok: false, model, error: "the gateway took the job (it is charged) but its answer named no request id to collect it by." };
+  return collect(deps, key, model, id, price);
+}
+
+/** Waits for job `id` of `model`, then saves its outputs: its answer. `usd`: what this call charged for it (none when it
+ *  collects a job made before). */
+async function collect(deps: FalJobDeps, key: string, model: string, id: string, usd: number | undefined): Promise<FalAnswer> {
+  const at = `${deps.base}${FAL_QUEUE_PATH}/${appOf(model)}/requests/${id}`;
+  const now = deps.now ?? Date.now;
+  const wait = deps.wait ?? ((ms: number, signal?: AbortSignal) => sleep(ms, undefined, signal ? { signal } : {}));
+  const deadline = now() + (deps.deadlineMs ?? FAL_DEADLINE_MS);
+  const charged = usd === undefined ? "" : ` It is charged ${money(usd)}.`;
+  for (let poll = 0; ; poll += 1) {
+    let status: { status: number; text: string; over?: true };
+    try {
+      status = await ask(deps, key, "GET", `${at}/status`);
+    } catch (error) {
+      return { ok: false, model, request_id: id, error: scrub(`its status could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+    }
+    if (status.status < 200 || status.status >= 300 || status.over) return { ok: false, model, request_id: id, error: scrub(`its status read ${status.status}: ${status.over ? `an answer ${overWords}` : detailOf(status.text)}.${charged}`, key) };
+    let state = "";
+    try {
+      state = String((JSON.parse(status.text) as { status?: unknown }).status ?? "");
+    } catch {
+      state = "";
+    }
+    if (state === "COMPLETED") break;
+    if (now() >= deadline) return { ok: false, model, request_id: id, pending: true, status: clip(state || "unknown", 40), words: `still running after ${Math.round((deps.deadlineMs ?? FAL_DEADLINE_MS) / 1000)} s: call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}` };
+    try {
+      await wait(POLL_MS[Math.min(poll, POLL_MS.length - 1)]!, deps.signal);
+    } catch {
+      return { ok: false, model, request_id: id, error: `stopped while it waited: call fal again with { model: "${model}", request_id: "${id}" } to collect it, at no new charge.${charged}` };
+    }
+  }
+  let answered: { status: number; text: string; over?: true };
+  try {
+    answered = await ask(deps, key, "GET", at);
+  } catch (error) {
+    return { ok: false, model, request_id: id, error: scrub(`its result could not be read (${String((error as Error)?.message ?? error)}): call fal again with { model, request_id: "${id}" } to collect it, at no new charge.${charged}`, key) };
+  }
+  if (answered.status < 200 || answered.status >= 300) return { ok: false, model, request_id: id, error: scrub(`fal answered ${answered.status} for its result: ${answered.over ? `an answer ${overWords}` : detailOf(answered.text)}.${charged}`, key) };
+  if (answered.over) return { ok: false, model, request_id: id, error: `its result is ${overWords}: the job is made and its outputs stay at fal, but this tool cannot read which they are.${charged}` };
+  let result: unknown;
+  try {
+    result = JSON.parse(answered.text);
+  } catch {
+    return { ok: false, model, request_id: id, error: `its result is not JSON.${charged}` };
+  }
+  const files: FalSaved[] = [];
+  const unsaved: { url: string; refused?: string; error?: string }[] = [];
+  // Each output's path is the job's whole id and its place among the outputs: the same on each collection of the job, and
+  // no other job's. A file there is one an earlier collection saved (web_save writes a file whole, never in part): kept.
+  const stem = `fal-${id}`;
+  for (const [n, file] of filesOf(result).entries()) {
+    try {
+      const extension = extensionFor(file);
+      if (!SAVED_EXTENSIONS.has(extension)) {
+        unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), refused: `not saved: fal says it is ${file.content_type ? clip(file.content_type, 80) : `a .${extension} file`}, and fal saves images, audio and video alone; web_save saves it where you say` });
+        continue;
+      }
+      const path = `${MEDIA_DIR}/${stem}-${n + 1}.${extension}`;
+      const before = await deps.work.stat(path);
+      if (before?.kind === "file") {
+        files.push({ path, bytes: before.size, content_type: clip(typeOf(path) ?? file.content_type ?? "application/octet-stream", TYPE_SHOWN_MAX), url: clip(file.url, URL_SHOWN_MAX), kept: true });
+        continue;
+      }
+      const saved = await webSave({ url: file.url, path }, deps.work, { ...(deps.guard ?? {}), ...(deps.signal ? { signal: deps.signal } : {}), ...(deps.slots ? { slots: deps.slots } : {}) });
+      if (saved.ok) files.push({ path: saved.path, bytes: saved.bytes, content_type: clip(saved.content_type, TYPE_SHOWN_MAX), ...(saved.duration_s === undefined ? {} : { duration_s: saved.duration_s }), url: clip(saved.url, URL_SHOWN_MAX) });
+      else unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), ...("refused" in saved ? { refused: clip(saved.refused, WORDS_SHOWN_MAX) } : { error: clip(saved.error, WORDS_SHOWN_MAX) }) });
+    } catch (error) {
+      // One output that cannot be saved never costs the answer its job's id or the outputs saved before it.
+      unsaved.push({ url: clip(file.url, URL_SHOWN_MAX), error: clip(`not saved: ${String((error as Error)?.message ?? error)}`, WORDS_SHOWN_MAX) });
+    }
+  }
+  return { ok: true, model, request_id: id, ...(usd === undefined ? {} : { usd }), files, ...(unsaved.length ? { unsaved } : {}), result: shown(result) };
+}
+
+/** An answer as the model reads it. */
+export const falText = (answer: FalAnswer): string => JSON.stringify(answer);
+
+/** What the tool tells the model, its models and their prices the agent's own. */
+export function falDescription(models: FalJobDeps["models"]): string {
+  const list = priced(models);
+  const names = list.length ? list.map(([id, usd]) => `${id} (${money(usd)})`).join(", ") : "none: this agent lists no fal models, so every call is refused";
+  return `Make one fal job (an image, a video, audio) through this server's model gateway, on the run's own model key: its price is charged to the run like a model request. { model, input } submits it, waits for it and saves each output file into the run's folder under ${MEDIA_DIR}/ (the run's Files show and play them): { ok: true, request_id, usd, files: [{ path, bytes, content_type, duration_s?, url }], result } (result: fal's answer). input is the model's own input as fal documents it (prompt, image_url, duration, ...); give input files as public URLs. A job still running after ${FAL_DEADLINE_MS / 60_000} minutes answers { ok: false, pending: true, request_id }: call again with { model, request_id } to collect it at no new charge. A refusal ({ ok: false, refused }) sent nothing and charged nothing. Models, with the price of one job: ${names}.`;
+}
+
+/** The fal tool on `deps` (falJob), each call's signal its own. */
+export function falTool(deps: () => Promise<Omit<FalJobDeps, "signal">> | Omit<FalJobDeps, "signal">, models: FalJobDeps["models"]): ToolRegistration<TSchema, JsonValue> {
+  return defineTool({
+    name: FAL_TOOL,
+    description: falDescription(models),
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        model: { type: "string", description: "The fal model id, one of the models this tool lists, e.g. fal-ai/flux/schnell." },
+        input: { type: "object", description: "The model's input as fal documents it, e.g. {\"prompt\": \"...\"}. Required to make a job." },
+        request_id: { type: "string", description: "To collect a job this run made before (an answer's request_id): no new job, no new charge. Leave out to make one." },
+      },
+      required: ["model"],
+    } as unknown as TSchema,
+    // A submit is a charge: a call a crash cut off is answered interrupted, never sent again.
+    replay: "unsafe",
+    execute: async (args, _api, context) => {
+      const answer = await falJob(args, { ...(await deps()), ...(context?.abortSignal ? { signal: context.abortSignal } : {}) });
+      return forModel(falText(answer), { details: answer as unknown as JsonValue });
+    },
+  });
+}
+
+/** The fal tool as a run's host binds it: the gateway at AGENT_MODEL_BASE_URL in `env`, the run's own model key the claim
+ *  laid there (claim-secrets.ts layGatewayRunKey), the agent's models (its tool settings' fal.models), the run's
+ *  Workspace and web_save's guard and slots for the outputs. */
+export function falToolOf(host: { env: NodeJS.ProcessEnv; toolSettings?: unknown; saveSlots?: SaveSlots }, work: () => Workspace, guard: () => Promise<Omit<PublicFetchOptions, "maxBytes" | "signal">>): ToolRegistration<TSchema, JsonValue> {
+  const models = falModelsOf((host.toolSettings as { fal?: { models?: unknown } } | undefined)?.fal?.models);
+  const base = falGatewayBase(host.env);
+  const key = gatewayRunKeyOf(host.env);
+  return falTool(async () => ({ base, key, models, work: work(), guard: await guard(), ...(host.saveSlots ? { slots: host.saveSlots } : {}) }), models);
+}

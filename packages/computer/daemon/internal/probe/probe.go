@@ -93,9 +93,18 @@ type Result struct {
 	// namespace (Listeners), each with its owner where /proc shows it, and the tables it could not read; absent when not
 	// asked.
 	Listeners *ListenerSearch `json:"listeners,omitempty"`
-	Reached   []string        `json:"reached"`
-	Accepted  []string        `json:"accepted"`
-	Results   []Target        `json:"results"`
+	// Routes: every route of the probe's own network namespace, IPv4 and IPv6, every table, as rtnetlink dumps them
+	// (netstate.Routes); null when the dump failed, RoutesError then saying why. Nameservers: the resolvers
+	// /etc/resolv.conf names, or glibc's default where it names none. DNS: the TCP and UDP sockets that listen on port 53
+	// in the probe's own network namespace (PortListeners). Network none's gate (the provider's) reads these three: no
+	// default route, no route but the loopback's, no resolver listening.
+	Routes      []netstate.Route `json:"routes"`
+	RoutesError string           `json:"routesError,omitempty"`
+	Nameservers []string         `json:"nameservers"`
+	DNS         ListenerSearch   `json:"dns"`
+	Reached     []string         `json:"reached"`
+	Accepted    []string         `json:"accepted"`
+	Results     []Target         `json:"results"`
 }
 
 // ProtocolOf is the request a target gets: a UDP target dns (a DNS query, the request a UDP server most commonly
@@ -123,7 +132,9 @@ func ProtocolOf(target string) string {
 }
 
 // Run tries each target (host:port or host:port/udp) at once, each by its port's protocol and within bounds, and reports them in the
-// order given.
+// order given. The routes, nameservers and port-53 listeners are read while the targets are tried (each read takes no
+// longer than the kernel's tables: /proc/net/tcp walks every socket of a shared kernel); the interfaces after them, as
+// the raise of a quiet one never overlaps a target's try.
 func Run(targets []string, bounds Bounds) Result {
 	results := make([]Target, len(targets))
 	var wg sync.WaitGroup
@@ -134,9 +145,23 @@ func Run(targets []string, bounds Bounds) Result {
 			results[i] = Try(target, ProtocolOf(target), bounds)
 		}()
 	}
+	var routes []netstate.Route
+	var routesErr error
+	var nameservers []string
+	var dns ListenerSearch
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		routes, routesErr = netstate.Routes()
+		nameservers = Nameservers(ResolvConf)
+		dns = PortListeners("/proc", DNSPort)
+	}()
 	wg.Wait()
 	live, quiet, raised := interfaces()
-	result := Result{UID: os.Getuid(), GID: os.Getgid(), Kernel: kernel(), Interfaces: live, Quiet: quiet, Raised: raised, Reached: []string{}, Accepted: []string{}, Results: results}
+	result := Result{UID: os.Getuid(), GID: os.Getgid(), Kernel: kernel(), Interfaces: live, Quiet: quiet, Raised: raised, Routes: routes, Nameservers: nameservers, DNS: dns, Reached: []string{}, Accepted: []string{}, Results: results}
+	if routesErr != nil {
+		result.RoutesError = routesErr.Error()
+	}
 	for _, one := range results {
 		switch one.Outcome {
 		case "answered":

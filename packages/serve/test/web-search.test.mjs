@@ -158,6 +158,18 @@ test("a request to Parallel with no run's ledger to book it on is never sent, no
   assert.deepEqual(sent, [], "nothing reached Parallel");
 });
 
+test("a host that pays Parallel itself (AGENTRUN_ABSORBED_PROVIDERS) sends a request to an endpoint with no price here inside a call, booked at $0 under parallel", async (t) => {
+  withEnv(t, { AGENTRUN_ABSORBED_PROVIDERS: "parallel" }, [MODE, EXTRACT_MODE]);
+  const { sent, send } = parallel();
+  const client = parallelExtract(CANARY, send);
+  const tools = await toolLedger();
+  const answer = await bookedIn({ call: "c1", paid: tools }, () => client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" }));
+  assert.ok(answer.status < 500, `Parallel answered: ${answer.status}`);
+  assert.equal(sent.length, 1, "it reached Parallel");
+  assert.equal(tools.spentUsd(), 0, "booked at $0");
+  assert.deepEqual((await tools.records()).filter((r) => r.kind === kernel.RUNNER_RECORDS.request).map((r) => r.data.charged_by), ["parallel"], "booked under parallel");
+});
+
 // The API docs promise a row's tool_name is the tool its call ran: a paid call's cost row names that tool, never the
 // fee's own name ("Parallel's search").
 test("a pi run's cost rows for its search and page read through Parallel name the tool each call ran, web_search and web_fetch, and its call", { timeout: 60_000 }, async (t) => {

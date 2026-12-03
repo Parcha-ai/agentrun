@@ -231,6 +231,10 @@ export type DefinitionInput = {
     web_save?: {
       permission?: "allow" | "ask" | "deny";
     };
+    fal?: {
+      permission?: "allow" | "ask" | "deny";
+      models?: Record<string, number>;
+    };
     email_search?: {
       permission?: "allow" | "ask" | "deny";
       scope?: "thread" | "mailbox";
@@ -644,7 +648,7 @@ export type RunError = {
   limit?: "usd" | "requests";
 };
 
-export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off";
+export type RunErrorCode = "run_failed" | "moderated" | "agent_not_runnable" | "needs_connection" | "needs_reconnect" | "connection_revoked" | "output_invalid" | "spend_cap_reached" | "wall_clock_timeout" | "input_expired" | "internal" | "computer_unavailable" | "runner_refused" | "harness_not_allowed" | "code_nodes_off" | "code_node_failed";
 
 export type NextAction = RequestAction | PersonAction;
 
@@ -819,6 +823,15 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+    used: number;
+  }>;
+  raises?: "never";
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -982,6 +995,7 @@ export type RunCreateInline = {
       usd: number;
     }>;
   };
+  raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -997,6 +1011,13 @@ export type RunCreateInline = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+  }>;
 };
 
 export type ExternalRef = {
@@ -1061,6 +1082,7 @@ export type RunCreate = {
       usd: number;
     }>;
   };
+  raises?: "never";
   model_key?: string;
   keys?: Record<string, string>;
   mcp_auth?: Record<string, {
@@ -1091,6 +1113,13 @@ export type RunCreate = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  tool_quotas?: Array<{
+    tools: Array<string>;
+    writes?: boolean;
+    most?: number;
+    ask?: boolean;
+    reason?: string;
+  }>;
   trigger_firing?: {
     trigger_id: string;
     firing_id: string;
@@ -1232,6 +1261,8 @@ export type Capabilities = {
   limits: Limits;
   budgets: {
     limits: boolean;
+    raises?: boolean;
+    tool_providers?: Array<string>;
     allowances: boolean;
   };
   learning_model: {
@@ -1250,6 +1281,9 @@ export type Capabilities = {
     pending: true;
     approve: boolean;
     approve_needs?: "password";
+    kept?: boolean;
+    judged_by?: "host" | null;
+    not_kept?: "no_launch_hook";
   };
   places: {
     modes: Array<"runner" | "sandbox">;
@@ -1436,6 +1470,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   replay_only?: boolean;
+  tool_quotas?: boolean;
   caller_run_id?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -1475,6 +1510,7 @@ export type Features = {
     header: "AgentRun-Workspace";
     enforced: boolean;
     required_for_tokens: boolean;
+    echoed: boolean;
     routes: Array<string>;
   };
   api_keys?: {
@@ -1505,6 +1541,7 @@ export type Features = {
     };
     public_url?: boolean;
   };
+  launch_hook?: boolean;
   sdk_runs?: {
     started_at: boolean;
     title: boolean;
@@ -2528,6 +2565,14 @@ export type GetCapacityResponse = {
   hand_backs: {
     window_minutes: number;
     count: number;
+  };
+};
+
+/** Whether this server's process is up and its event loop turns (GET /live). */
+export type GetLiveResponse = {
+  status: "ok" | "failing";
+  checks: {
+    event_loop: "ok" | "stalled";
   };
 };
 
@@ -5601,6 +5646,7 @@ export type GetRunUsageResponse = {
     attempt: number | null;
     billable: boolean;
     absorbed?: "create_race";
+    on_model_key?: true;
     usd: number | null;
     so_far_usd?: number;
     unpriced?: number;
@@ -6494,6 +6540,13 @@ export type ListToolKeysResponse = {
       reason: string;
       at?: string;
     } | null;
+    run_refusal: {
+      kind: "refused" | "no_credit";
+      status: number;
+      words: string;
+      at: string;
+      run_id: string;
+    } | null;
   }>;
   reenter: {
     reason: "seal_key_changed" | "file_unreadable";
@@ -6549,6 +6602,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   web_save?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  fal?: {
     permission?: "allow" | "ask" | "deny";
   };
   email_search?: {
@@ -7983,6 +8039,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   verifyNative: {"method":"POST","path":"/agents/{agent_id}/native/verify","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listApiKeys: {"method":"GET","path":"/settings/api-keys","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getCapacity: {"method":"GET","path":"/capacity","pathParams":[],"multiSegment":[],"query":["window"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getLive: {"method":"GET","path":"/live","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   completeCliLearningRun: {"method":"POST","path":"/cli-learning/runs/{run_id}/complete","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   enrollCliLearning: {"method":"POST","path":"/cli-learning/connections","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   cliLearningEvents: {"method":"POST","path":"/cli-learning/runs/{run_id}/events","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -8242,6 +8299,8 @@ export function resources(call: Call) {
     capabilities: {
       /** The runs waiting and held, the live runners and the recent hand-backs (GET /capacity). */
       getCapacity: (params?: GetCapacityParams, options?: RequestOptions): Promise<GetCapacityResponse> => call("getCapacity", [], undefined, params, options),
+      /** Whether this server's process is up and its event loop turns (GET /live). */
+      getLive: (options?: RequestOptions): Promise<GetLiveResponse> => call("getLive", [], undefined, undefined, options),
     },
     cliLearning: {
       /** Close an existing CLI prompt window exactly once (POST /cli-learning/runs/{run_id}/complete). */

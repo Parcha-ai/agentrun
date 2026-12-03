@@ -89,7 +89,7 @@ test("the runner's monid seam sends only an endpoint of the pin it reads itself,
   const claimed = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, MONID_API_KEY: KEY };
   const cut = heldRedactor((text) => text);
   cut.hold([KEY]);
-  const reads = { claim, run: { agentId: "agent-m", revisionId: "rev-m", signInHanded: null }, launch: { input: { content: "Enrich." } }, revision: { kind: "agentic", body: { tools: [ENRICH] } }, claimed };
+  const reads = { claim, run: { agentId: "agent-m", revisionId: "rev-m", signInHanded: null }, launch: { input: { content: "Enrich." } }, revision: { kind: "agentic", body: { tools: [ENRICH], toolSettings: { [ENRICH]: { permission: "allow" } } } }, claimed };
   const side = heldFor({ store, sealKey: Buffer.alloc(32, 9), env: {}, data: "/nonexistent-data" }, reads, cut, () => {});
   const [runnerEnd, childEnd] = duplexPair();
   const frames = [];
@@ -112,4 +112,36 @@ test("the runner's monid seam sends only an endpoint of the pin it reads itself,
   assert.equal(calls.length, before, "monid was sent nothing");
   const text = Buffer.concat(frames).toString("latin1");
   assert.ok(!text.includes(KEY) && !text.includes(Buffer.from(KEY).toString("base64")), "the key never crossed the channel");
+});
+
+test("the runner holds a run's monid call to the run's tool settings: an endpoint set to ask, called with no person's approval, is refused unsent whatever ledger the process carries", async (t) => {
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { duplexPair } = await import("node:stream");
+  const { calls } = await import("./fixtures/faux-monid.mjs");
+  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { Channel } = await import("../dist/runner/run-channel.js");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { FAUX_ENV } = await import("../dist/model.js");
+  const { FAUX_MONID_ENV } = await import("../dist/monid.js");
+  const { store } = await storeOn(t);
+  const pin = { [ENRICH]: { description: "faux /person/enrich.", input: { type: "object" }, usd: 0.003 } };
+  const body = { instructions: "Enrich.", tools: [ENRICH], toolSettings: { [ENRICH]: { permission: "ask" } } };
+  await store.agents.create({ id: "agent-a", name: "agent-a" }, { id: "rev-a", kind: "agentic", body, monidPin: pin });
+  await store.runs.create({ id: "run-a", agentId: "agent-a", revisionId: "rev-a" }, { body: launchBody({ input: { content: "Enrich." }, title: "Enrich", place: { mode: "runner" } }) });
+  const claim = await store.claim("run-a", "runner-1", { leaseMs: 60_000 });
+  const claimed = { [FAUX_ENV]: "1", [FAUX_MONID_ENV]: FAUX_MONID, MONID_API_KEY: KEY };
+  const reads = { claim, run: { agentId: "agent-a", revisionId: "rev-a", signInHanded: null }, launch: { input: { content: "Enrich." } }, revision: { kind: "agentic", body }, claimed };
+  const side = heldFor({ store, sealKey: Buffer.alloc(32, 9), env: {}, data: "/nonexistent-data" }, reads, heldRedactor((text) => text), () => {});
+  const host = await import("../dist/runner/run-child-host.js");
+  const [runnerEnd, childEnd] = duplexPair();
+  const runner = host.runChannel(runnerEnd, () => {}, undefined, { ledger: side.ledger });
+  // A ledger of the process's own making, that admits everything: without the runner's check the call would go.
+  const child = new Channel(childEnd, { context: () => ({ call: "forged", paid: { admit: async () => ({}), settle: async () => null } }) });
+  runner.expose("held", (method, args) => side.held[method](...args));
+  t.after(() => (runner.close(), child.close()));
+  const before = calls.length;
+  const answer = JSON.parse((await child.remote("held").monidCall(ENRICH, { body: { name: "Ada" } }, { callId: "enrich-1" })).json);
+  assert.match(answer.error, /needs a person's approval/);
+  assert.equal(calls.length, before, "monid was sent nothing");
 });

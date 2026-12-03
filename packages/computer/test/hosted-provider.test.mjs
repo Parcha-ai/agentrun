@@ -32,7 +32,6 @@ const H100 = { type: "H100", count: 1 };
 /** The fake's descriptor with one H100, as Daytona's offers. */
 const WITH_GPU = { descriptor: gpuDescriptor({ types: ["H100"], max: 1 }) };
 const HOUR = 3_600_000;
-const ACCEPTED_NOTE = "network: none; accepted with no answer (no bytes came back): 1.1.1.1:443, 8.8.8.8:443";
 const INSTALLER_NOTE = "the daemon was installed by root (uid 0), as root";
 const dir = mkdtempSync(join(tmpdir(), "computer-hosted-"));
 const DAEMON_PATH = join(dir, "computerd");
@@ -166,7 +165,8 @@ test("create names the computer from its request id, makes the machine with the 
 	const ref = made(await provider.create({ ...SPEC, labels: { team: "a" } }, { requestId: "claim-1#3" }));
 	assert.equal(ref.name, `computer-${createHash("sha256").update("claim-1#3").digest("hex").slice(0, 12)}`);
 	assert.equal(ref.name, nameOf("claim-1#3"));
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE]);
+	// Network none's accepted addresses are its tripwire's, after create answers (hosted-network-none.test.mjs).
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE]);
 	const m = only(fake);
 	const { request } = m;
 	assert.equal(request.name, ref.name);
@@ -196,12 +196,12 @@ test("every child host's session buses in /tmp (D-Bus, /tmp/dbus-*) are closed t
 	const { provider, fake } = setup({}, { sockets });
 	assert.equal(fake.host.facts.vendorSockets, undefined, "no host fact names them");
 	const ref = made(await create(provider));
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, "session buses in /tmp closed to the computer's user: /tmp/dbus-AAAAAAAAAA, /tmp/dbus-Y8OW6E3FDx", ACCEPTED_NOTE]);
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE, "session buses in /tmp closed to the computer's user: /tmp/dbus-AAAAAAAAAA, /tmp/dbus-Y8OW6E3FDx"]);
 	const runs = runsOf(fake, only(fake).id);
 	assert.deepEqual(runs.slice(0, 4), ["run install", "run sockets", "run start", "run stdio"], "closed after the install, before init starts");
 	assert.deepEqual(hostedCommands().sockets?.slice(4), ["/tmp/dbus-*"], "each pattern one argument");
 	const none = setup();
-	assert.deepEqual(made(await create(none.provider)).notes, [INSTALLER_NOTE, ACCEPTED_NOTE], "none found: nothing said");
+	assert.deepEqual(made(await create(none.provider)).notes, [INSTALLER_NOTE], "none found: nothing said");
 	assert.ok(runsOf(none.fake, only(none.fake).id).includes("run sockets"), "run all the same");
 	const failing = setup({}, { sockets, socketsFail: "/tmp/dbus-Y8OW6E3FDx" });
 	const refused = await create(failing.provider);
@@ -250,7 +250,7 @@ test("a host's rootOnly paths are made root's alone before anything of the creat
 	const ref = made(await create(provider));
 	assert.deepEqual(runsOf(fake, only(fake).id).slice(0, 5), ["run root-only", "run install", "run sockets", "run start", "run stdio"], "first, before the install and init");
 	assert.deepEqual(fake.uploads.map(({ rootOnly }) => rootOnly), [paths], "made root's alone before the daemon's upload");
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE], "nothing said");
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE], "nothing said");
 	assert.deepEqual(hostedCommands({ rootOnly: paths }).rootOnly.slice(4), paths, "each path one argument");
 	const pid1 = setup({}, { facts: { ...USER_FACTS, rootOnly: paths } });
 	made(await create(pid1.provider));
@@ -832,7 +832,6 @@ test("nothing left behind: a failure or an abort at any step after the machine e
 		["an X server that dies", { display: "dies" }, /X server/],
 		["a machine the vendor reads gone, failed in its words", { failed: "the image could not be pulled" }, /Fakehost could not start computer-[0-9a-f]{12}: the image could not be pulled/],
 		["a daemon's network holding more than its loopback", { box: { interfaces: ["lo", "eth0"] } }, /daemon network/],
-		["a probe target that answers", { box: { reached: ["1.1.1.1:443"] } }, /1\.1\.1\.1:443/],
 		["a daemon of another uid", { box: { status: { Uid: "0\t0\t0\t0" } } }, /daemon user/],
 	];
 	for (const [what, fakeOptions, words] of cases) {
@@ -1114,7 +1113,8 @@ test("a read past one chunk on a host with download: the first chunk through the
 	const [staged] = fake.stages;
 	assert.deepEqual([staged.uid, staged.gid, staged.path], ["2510", "2510", "/work/big.bin"], "copied as the daemon's user, read from its /proc/self/status");
 	assert.match(staged.copy, /^\/run\/agentrun-read\/[0-9a-f]{32}$/);
-	assert.deepEqual(fake.downloads.map(({ path }) => path), [staged.copy], "the copy came through download");
+	assert.equal(staged.max, BIG.length + 1, "the copy is held to the size the daemon read and one byte, so a file that grew shows");
+	assert.deepEqual(fake.downloads.map(({ path, maxBytes }) => [path, maxBytes]), [[staged.copy, BIG.length]], "the copy came through download, held to the size the daemon read");
 	assert.deepEqual(await copiesLeft(m), [], "the copy is removed");
 	const small = made(await readFile(connection.client, "/work/small.txt"));
 	assert.equal(Buffer.from(small).toString(), "small\n");
@@ -1132,6 +1132,8 @@ test("a read past one chunk stays the daemon's, chunk by chunk, where the host h
 		["no download", {}, 0, 0],
 		["the copy fails", { download: true, stage: "fail" }, 1, 0],
 		["the copy is short", { download: true, stage: "short" }, 1, 1],
+		// The file grew after the daemon read its size: the copy stops one byte past it, and its download is refused.
+		["the file grew", { download: true, stage: "long" }, 1, 0],
 	]) {
 		const { provider, fake } = setup({}, fakeOptions);
 		const ref = made(await create(provider));
@@ -1267,7 +1269,7 @@ test("a tar.pull on a host with download: begun by the daemon, its tar made as t
 	const [staged] = fake.treeStages;
 	assert.deepEqual([staged.uid, staged.gid, staged.path, staged.blocks], ["2510", "2510", "/work/tree", TREE_COPY_BYTES / 512], "made as the daemon's user, within the copy's bound");
 	assert.match(staged.copy, /^\/run\/agentrun-read\/[0-9a-f]{32}$/);
-	assert.deepEqual(fake.downloads.map(({ path }) => path), [staged.copy], "the copy came through download");
+	assert.deepEqual(fake.downloads.map(({ path, maxBytes }) => [path, maxBytes]), [[staged.copy, TREE_COPY_BYTES]], "the copy came through download, held to the tar's bound");
 	assert.deepEqual(await copiesLeft(m), [], "the copy is removed");
 	const begun = fake.requests.slice(before).find((r) => r.method === "tar.pull.begin");
 	assert.ok(fake.requests.slice(before).some((r) => r.method === "tar.pull.end" && r.params.id === "pull-1"), "the daemon's pull is ended");
@@ -1743,8 +1745,9 @@ test("create under none, with every form declared, is as before: no egress, no n
 	assert.equal(m.init.network, "", "no proxy");
 	assert.equal(policyReads(fake), 0);
 	const probe = fake.requests.find(({ method, params }) => method === "exec.run" && params.argv[1] === "probe" && params.argv.includes("--connect"));
-	assert.ok(!probe.params.argv.includes(RELAY), "the probe tries the configured targets alone");
-	assert.deepEqual(ref.notes, [INSTALLER_NOTE, ACCEPTED_NOTE]);
+	assert.ok(!probe.params.argv.includes(RELAY), "the tripwire's probe tries the configured targets alone");
+	assert.deepEqual(ref.notes, [INSTALLER_NOTE]);
+	assert.deepEqual(await ref.tripwire, { ok: true, value: undefined });
 	assert.equal(made(await provider.network(ref)), "none");
 });
 
@@ -2131,7 +2134,8 @@ test("Archil: a failed root step refuses in words that never hold the token, ini
 
 test("Archil: release lets the folder go (the final sync, then checkin as root), then deletes; a failed checkin still deletes, and says so through onNote", async () => {
 	const notes = [];
-	const { provider, fake } = setup({ onNote: (note) => notes.push(note) }, { box: { reached: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
+	// Nothing accepted: network none's tripwire says nothing on onNote either.
+	const { provider, fake } = setup({ onNote: (note) => notes.push(note) }, { box: { reached: [], accepted: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
 	assert.equal((await provider.release(ref, "delete")).ok, true);
 	const verbs = fake.rootRuns.map(({ verb }) => verb);

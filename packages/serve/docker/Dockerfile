@@ -12,16 +12,16 @@
 # was pinned. The base is plain Debian trixie, so no other Node is in any layer. Moves back to the official node image
 # next release.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS node
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg xz-utils >/dev/null \
+ && rm -rf /var/lib/apt/lists/*
+COPY packages/serve/docker/install-node.sh /usr/local/sbin/install-node.sh
 ARG TARGETARCH
 # The key that signed this release's SHASUMS256.txt, by fingerprint, read from nodejs/release-keys at a pinned commit.
 ARG NODE_VERSION=24.22.3
 ARG NODE_SIGNER=5BE8A3F6C8A5C01D106C0AD820B1A390B168D356
 ARG NODE_RELEASE_KEYS=481637f813e912c4aa3622d7964ab426c97b8e8d
-COPY packages/serve/docker/install-node.sh /usr/local/sbin/install-node.sh
-RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg xz-utils >/dev/null \
- && rm -rf /var/lib/apt/lists/* \
- && sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
+RUN sh /usr/local/sbin/install-node.sh "$NODE_VERSION" "$NODE_SIGNER" "$NODE_RELEASE_KEYS" /opt/node
 # npm 11.21.3 in place of the 11.19.1 this Node ships: 11.19.1 bundles brace-expansion 5.0.9 and undici 6.28.0, each with
 # a published advisory; 11.21.3 bundles 5.0.12 and 6.29.1. The server's npm installs a harness on first use
 # (src/harness-install.ts), so it stays in the image. Its tarball is pinned by sha256 and bundles every dependency, so the
@@ -35,7 +35,7 @@ RUN PATH="/opt/node/bin:$PATH" npm install --global --prefix /opt/node --offline
 # android.jar and core-for-system-modules.jar (platforms;android-35, r02), and d8 (build-tools;35.0.0), a jar the JDK
 # runs on either architecture. Each zip from Google pinned by sha256; the JDK's jar takes the three files out, so no
 # unzip is installed and nothing else of them is kept. The JDK is Eclipse Temurin 17's, pinned by digest (a multi-arch
-# index), as the build stage takes it.
+# index); the phoned stage takes it from here.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS android
 COPY --from=eclipse-temurin:17.0.21_9-jdk@sha256:5465815640e10433422217335e15a523a3e57021a1f2ae0fc3849380d237979f /opt/java/openjdk /opt/jdk-17
 ADD --checksum=sha256:0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0 https://dl.google.com/android/repository/platform-35_r02.zip /tmp/platform.zip
@@ -47,49 +47,133 @@ RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35
  && mv android-15/lib/d8.jar /opt/android-sdk/build-tools/35.0.0/lib/d8.jar \
  && rm -rf /tmp/x /tmp/platform.zip /tmp/build-tools.zip
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS build
+# The build is cut into stages by what each reads, so an edit rebuilds only the stages whose inputs it changed, and the
+# runtime lays what changes least first: a source edit reuses the installed dependencies and every build that does not
+# read the file, and replaces only the image's last, small layers. Go's build cache and npm's cache are cache mounts: no
+# layer holds one, they only speed a rebuild on a builder that keeps them, and Go and npm check what they take from one
+# (Go by the hash of each input, npm by the lock's sha512). pnpm's store is not a cache mount: see the deps stage.
+
+# The narrow inputs later stages take in place of whole files or folders (docker/build-inputs.mjs): the pnpm version
+# package.json pins, the files `pnpm install` reads (the lockfiles, the workspace's settings, each package's package.json
+# and, of each bin it links, the mode and `#!` line alone), and the computer package's version alone, which the daemon's
+# and phoned's builds stamp. This stage runs again for any change to the context, but its output changes only when one
+# of those does, so the stages that copy from it are reused for every other edit.
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS inputs
 COPY --from=node /opt/node/ /usr/local/
-RUN [ "$(node --version)" = v24.22.3 ]
-WORKDIR /src
-COPY . .
-# pnpm, the version package.json's packageManager pins, installs the workspace and the console as a checkout does
-# (nodeLinker: hoisted, so node_modules is laid out as npm's was). Its store is in /tmp/pnpm-store, removed after the
-# install: the tree's files are links to it, and the image keeps the tree alone.
-# The console (apps/console, its own lockfile) builds first, so the server's build copies it into its dist; then its
-# sources and dependencies go: the image keeps the built files alone.
-# The coding-agent CLIs the adapters develop against (dev dependencies, so pnpm installs them) are removed from the
-# image after the workspace build: the Claude Agent SDK with its platform packages (they hold the Claude CLI) and the
-# Codex CLI with its platform packages (they hold its binary), with their bin links. Each installs itself on first use
-# into the data's harnesses (src/harness-install.ts): docker/image-check.sh names them. Never `pnpm prune --prod`:
-# the pi packages the server loads are dev dependencies too.
-# Go, for the computer daemon (computerd), built for both architectures after the workspace, into the computer package's
-# dist, where a computer finds it; and for agentrun-runas (packages/serve/runas), the helper that starts each run's
-# process as a uid of its own, built for this image's architecture alone into /opt/runas, which the final stage copies.
-# Go 1.26.11, the version both go.mod files name, from the official image pinned by digest (a multi-arch index). The
-# toolchain stays in this stage; GOTOOLCHAIN=local fetches no other.
+RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.mjs /ctx /out
+
+# The computer daemon (computerd), built for both architectures into the computer package's dist, where a computer finds
+# it, from packages/computer/daemon and the package's version alone: its build stamps that version and records the source
+# it came from (dist/computerd.json). Go 1.26.11, the version both go.mod files name, from the official image pinned by
+# digest (a multi-arch index). The toolchain stays in this stage; GOTOOLCHAIN=local fetches no other. The runtime copies
+# dist as this stage leaves it, so it ends readable by all and writable by root alone (a+rX,go-w), as the build's tree
+# does.
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS computerd
+COPY --from=node /opt/node/ /usr/local/
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
-# A JDK 17 and the Android SDK's files (the android stage), for phoned, the phone's driver (dist/phoned.jar), which the
-# phone provider pushes to each phone: built after the daemon, the same way. Both stay in this stage.
+ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
+WORKDIR /src/packages/computer
+COPY --from=inputs /out/computer/package.json ./
+COPY packages/computer/scripts/build-daemon.mjs packages/computer/scripts/daemon-source.mjs scripts/
+COPY packages/computer/daemon daemon/
+RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
+    node scripts/build-daemon.mjs \
+ && test -x dist/computerd-linux-amd64 && test -x dist/computerd-linux-arm64 \
+ && (cd daemon && GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dist/computerd-fixture-linux-amd64 ./cmd/fixture) \
+ && chmod -R a+rX,go-w dist
+
+# agentrun-runas (packages/serve/runas), the helper that starts each run's process as a uid of its own, built for this
+# image's architecture alone, from its own folder; the final stage copies it.
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS runas
+COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
+WORKDIR /src/packages/serve/runas
+COPY packages/serve/runas/ ./
+RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
+    go build -trimpath -ldflags=-s -o /opt/runas/agentrun-runas .
+
+# phoned, the phone's driver (dist/phoned.jar), which the phone provider pushes to each phone, from
+# packages/computer/daemon-android and the package's version alone, with a JDK 17 and the Android SDK's files (the android
+# stage), which stay here. Its dist ends a+rX,go-w too.
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS phoned
+COPY --from=node /opt/node/ /usr/local/
 COPY --from=android /opt/jdk-17 /opt/jdk-17
 COPY --from=android /opt/android-sdk /opt/android-sdk
-RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(node -p "require('./package.json').packageManager.replace(/^pnpm@/, '')")" \
- && pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \
- && (cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store && pnpm run build) \
- && rm -rf /tmp/pnpm-store \
- && pnpm run build && test -f packages/serve/dist/console/index.html && rm -rf apps \
- && PATH="/usr/local/go/bin:$PATH" GOTOOLCHAIN=local GOCACHE=/tmp/go-build GOPATH=/tmp/go pnpm --filter @parcha/agentrun-computer run build:daemon \
- && test -x packages/computer/dist/computerd-linux-amd64 && test -x packages/computer/dist/computerd-linux-arm64 \
- && (cd packages/computer/daemon && PATH="/usr/local/go/bin:$PATH" GOTOOLCHAIN=local GOCACHE=/tmp/go-build GOPATH=/tmp/go CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-      go build -trimpath -ldflags="-s -w" -o ../dist/computerd-fixture-linux-amd64 ./cmd/fixture) \
- && (cd packages/serve/runas && PATH="/usr/local/go/bin:$PATH" GOTOOLCHAIN=local GOCACHE=/tmp/go-build GOPATH=/tmp/go CGO_ENABLED=0 \
-      go build -trimpath -ldflags=-s -o /opt/runas/agentrun-runas .) \
- && rm -rf /tmp/go-build /tmp/go \
- && JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk pnpm --filter @parcha/agentrun-computer run build:phoned \
- && pnpm --filter @parcha/agentrun-computer run check:phoned \
+WORKDIR /src/packages/computer
+COPY --from=inputs /out/computer/package.json ./
+COPY packages/computer/scripts/build-phoned.mjs packages/computer/scripts/android-sdk.mjs packages/computer/scripts/check-phoned-jar.mjs scripts/
+COPY packages/computer/daemon-android daemon-android/
+RUN JAVA_HOME=/opt/jdk-17 ANDROID_HOME=/opt/android-sdk node scripts/build-phoned.mjs \
+ && node scripts/check-phoned-jar.mjs \
+ && chmod -R a+rX,go-w dist
+
+# The workspace's dependencies. pnpm, the version package.json's packageManager pins (the inputs stage reads it out, so
+# no other edit to package.json fetches pnpm again), installs the workspace as a checkout does (nodeLinker: hoisted, so
+# node_modules is laid out as npm's was), from its install inputs alone. Its store sits beside the tree while it installs
+# and leaves in the same RUN, so no layer holds it. Never a cache mount: pnpm links each file from a store on the tree's
+# own filesystem, so files of one content (two builds of one binary, a package installed at two paths) are one inode in
+# the image, about 250 MB less of it, and a mount is another filesystem, where every file would be a copy. The console's
+# stage, the build stage and the runtime's dependencies all start from this stage, so a source edit installs nothing
+# again; an edit to a manifest, a lockfile, the workspace's settings or a bin's `#!` line does, and rebuilds those three.
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS deps
+COPY --from=node /opt/node/ /usr/local/
+RUN [ "$(node --version)" = v24.22.3 ]
+COPY --from=inputs /out/pnpm-version /tmp/pnpm-version
+RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(cat /tmp/pnpm-version)" \
+ && [ "$(pnpm --version)" = "$(cat /tmp/pnpm-version)" ]
+WORKDIR /src
+COPY --from=inputs /out/workspace/ ./
+RUN pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \
+ && rm -rf /tmp/pnpm-store
+
+# The console (apps/console, its own lockfile), built from its own inputs alone: its folder (its test files too: its
+# build type-checks them and Tailwind reads class names from them), the sources it imports through its aliases (INPUTS in
+# scripts/build-console.mjs: the DSL's, serve's timeline and tool names, web's text-urls and pi-browser's core), the
+# run-export fixture its share page's fixture imports, and the scripts its build runs. An edit to anything else leaves
+# this stage cached, and an import of a file it does not copy fails its build: the stage holds nothing else to read in
+# its place. (A glob over a folder it lacks would match nothing in silence; the one its build reads, Tailwind's
+# `content`, stays inside apps/console, and docker-context.test.mjs holds it there.)
+FROM deps AS console
+COPY --from=inputs /out/console/ ./
+RUN cd apps/console && pnpm install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store \
+ && rm -rf /tmp/pnpm-store
+COPY apps/console apps/console
+COPY packages/dsl/src packages/dsl/src
+COPY packages/serve/src/timeline packages/serve/src/timeline
+COPY packages/serve/src/tool-names.ts packages/serve/src/
+COPY packages/web/src/text-urls.ts packages/web/src/
+COPY packages/pi-browser/src/core packages/pi-browser/src/core
+COPY packages/serve/test/fixtures/run-export/golden.json packages/serve/test/fixtures/run-export/
+COPY scripts/build-console.mjs scripts/is-main.mjs scripts/pnpm-command.mjs scripts/pnpm-lock.mjs scripts/
+RUN cd apps/console && pnpm run build
+
+# The workspace's build, from the checkout without the console (the three entries below, with the manifests the deps stage
+# holds, are the context's allowlist less apps/console), so an edit to the console leaves the first RUN cached. It runs the
+# root build script without the console (package.json's `build`: check-node, then build-workspaces --console, which builds
+# the console beside the workspaces); the console's own stage builds that. packages/ comes whole, the Go and Java sources with it, since the image ships
+# them: an edit to those rebuilds the workspace too, besides its own stage.
+# The coding-agent CLIs the adapters develop against (dev dependencies, so pnpm installs them) are removed after the
+# workspace build, which type-checks against them: the Claude Agent SDK with its platform packages (they hold the Claude
+# CLI) and the Codex CLI with its platform packages (they hold its binary), with their bin links. Each installs itself on
+# first use into the data's harnesses (src/harness-install.ts): docker/image-check.sh names them. Never `pnpm prune --prod`:
+# the pi packages the server loads are dev dependencies too. The image's node_modules is the runtime-deps stage's, which
+# leaves them out by the same list; they go here too, so the harness bake below runs beside the tree the image ships.
+FROM deps AS build
+COPY tsconfig.base.json ./
+COPY scripts scripts
+COPY packages packages
+RUN node scripts/check-node.mjs && node scripts/build-workspaces.mjs \
  && rm -rf node_modules/@anthropic-ai/claude-agent-sdk node_modules/@anthropic-ai/claude-agent-sdk-* \
       node_modules/@anthropic-ai/claude-code node_modules/.bin/claude \
-      node_modules/@openai/codex node_modules/@openai/codex-* node_modules/.bin/codex \
- && chmod -R a+rX,go-w /src
+      node_modules/@openai/codex node_modules/@openai/codex-* node_modules/.bin/codex
+# The console the console's stage built, into the server's dist by the step of the server's build that copies it there
+# (scripts/copy-page.mjs, which the build above ran with no console to copy); then the console's files go: the image keeps
+# the built ones alone.
+# Every file ends readable by all and writable by root alone (a+rX,go-w). find changes only the files that are not, so
+# this layer holds no second copy of the dependency tree the install laid.
+COPY --from=console /src/apps/console/dist apps/console/dist
+RUN node packages/serve/scripts/copy-page.mjs && test -f packages/serve/dist/console/index.html && rm -rf apps \
+ && find /src ! -type l \( ! -perm -444 -o -perm /022 -o \( \( -type d -o -perm /111 \) ! -perm -111 \) \) -exec chmod a+rX,go-w {} +
 # The CLI harnesses this image runs without fetching them, when the build names them (AGENTRUN_BAKE_HARNESSES, say
 # claude-agent,codex; none by default, so the image ships no coding-agent CLI): each laid by the first use's own `npm ci`
 # from the lock serve ships, at its adapter's pin, every package held to its sha512, into /opt/harnesses (outside the
@@ -101,10 +185,22 @@ RUN npm install --global --ignore-scripts --no-audit --no-fund "pnpm@$(node -p "
 # it starts, is off there. Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
 # process the server's user starts from one is not dumpable; the seal holds their sha256, mode and size, which the server
 # checks without reading them. Nothing after the seal adds read back: only group and other write come off.
+# npm's cache is a cache mount: a rebuild on a builder that keeps it fetches no package again, and npm checks each one
+# against the lock's sha512 either way.
 ARG AGENTRUN_BAKE_HARNESSES=""
-RUN install -d -m 0755 /opt/harnesses \
+RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
+    install -d -m 0755 /opt/harnesses \
  && if [ -n "$AGENTRUN_BAKE_HARNESSES" ]; then node packages/serve/scripts/bake-harnesses.mjs /opt/harnesses "$AGENTRUN_BAKE_HARNESSES"; fi \
  && chmod -R go-w /opt/harnesses
+
+# What the image keeps of the workspace's dependencies: the installed tree without the coding-agent CLIs (the build stage's
+# list), every file readable by all and writable by root alone. It reads none of the checkout's source, so the runtime's
+# layer of it, by far the image's largest, is rebuilt only when an install input changes.
+FROM deps AS runtime-deps
+RUN rm -rf node_modules/@anthropic-ai/claude-agent-sdk node_modules/@anthropic-ai/claude-agent-sdk-* \
+      node_modules/@anthropic-ai/claude-code node_modules/.bin/claude \
+      node_modules/@openai/codex node_modules/@openai/codex-* node_modules/.bin/codex \
+ && find /src/node_modules ! -type l \( ! -perm -444 -o -perm /022 -o \( \( -type d -o -perm /111 \) ! -perm -111 \) \) -exec chmod a+rX,go-w {} +
 
 # adb (Android platform-tools), which the phone provider drives its phone with from this machine: r35.0.2, its zip
 # pinned by sha256. Google builds platform-tools for x86-64 Linux alone, so the arm64 image carries no adb, and the
@@ -210,20 +306,29 @@ RUN apt-get update -qq \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }
-COPY --from=build --chown=root:root /src /opt/agentrun
-COPY --from=build --chown=root:root /opt/harnesses /opt/harnesses
-# The one root the server takes the image's installs from (sealedExecOnly, harness-install.ts bakedLook): written here, as
+# The root the server takes the image's installs from (sealedExecOnly, harness-install.ts bakedLook): written here, as
 # root, read-only, never from the environment or a run's input.
 RUN install -d -o root -g root -m 0755 /etc/agentrun \
  && printf '/opt/harnesses\n' > /etc/agentrun/baked-harnesses \
  && chown root:root /etc/agentrun/baked-harnesses && chmod 0444 /etc/agentrun/baked-harnesses
-# The run helper (packages/serve/runas): root:node 0750, so only the server's user starts it, with the file capabilities
+# Everything from here to the build's tree below comes from stages that read none of the workspace's TypeScript (the run
+# helper's reads its own Go source alone), so an edit to it rebuilds none of these layers. They are in order of how
+# seldom they change.
+# The phone provider's adb on PATH, on amd64 (the adb stage); the arm64 image has none.
+COPY --from=adb /opt/adb/ /usr/local/bin/
+RUN [ "$(dpkg --print-architecture)" != amd64 ] || [ "$(command -v adb)" = /usr/local/bin/adb ]
+# The Docker client on PATH (the docker stage), the one docker in the image.
+COPY --from=docker /opt/docker/docker /usr/local/bin/docker
+RUN [ "$(command -v docker)" = /usr/local/bin/docker ] && docker --version | grep -qF 'Docker version 29.10.1, '
+# The recorder's ffmpeg on PATH, with its licence files (the ffmpeg stage). It is checked below, once the recorder is in.
+COPY --from=ffmpeg /opt/ffmpeg/ /usr/local/
+# The run helper (the runas stage): root:node 0750, so only the server's user starts it, with the file capabilities
 # it switches to a slot's uid by (setuid, setgid), empties the run's bounding set with (setpcap) and gives a run's folders
 # to its slot and back with (chown, kept alone while it does), each set here in the
 # final stage, where no later COPY can drop them. The build fails unless getcap reads exactly that set back and the
 # helper's own check finds it effective, as node, the user it runs as, and unless util-linux's flock is there: the runner
 # locks each run's slot on the data directory with it.
-COPY --from=build /opt/runas/agentrun-runas /usr/local/bin/agentrun-runas
+COPY --from=runas /opt/runas/agentrun-runas /usr/local/bin/agentrun-runas
 RUN chown root:node /usr/local/bin/agentrun-runas && chmod 0750 /usr/local/bin/agentrun-runas \
  && setcap cap_chown,cap_setuid,cap_setgid,cap_setpcap+ep /usr/local/bin/agentrun-runas \
  && caps="$(getcap /usr/local/bin/agentrun-runas)" \
@@ -232,6 +337,18 @@ RUN chown root:node /usr/local/bin/agentrun-runas && chmod 0750 /usr/local/bin/a
  && [ "$(stat -c '%U:%G %a' /usr/local/bin/agentrun-runas)" = "root:node 750" ] \
  && setpriv --reuid=node --regid=node --init-groups /usr/local/bin/agentrun-runas check \
  && flock --version >/dev/null
+# The workspace's dependencies (the runtime-deps stage), the tree's node_modules, by far the image's largest layer: it is
+# laid before the build's tree, so a source edit keeps it. One COPY, so the files pnpm linked to one inode stay one.
+COPY --from=runtime-deps --chown=root:root /src/node_modules /opt/agentrun/node_modules
+# The checkout's build, each top-level entry of the build's tree but node_modules (above), then the computer daemon and
+# phoned into the computer package's dist beside it (their own stages, each its own layer, so a change to one replaces a
+# few megabytes rather than the tree), then the baked harnesses.
+COPY --from=build --chown=root:root /src/package.json /src/pnpm-lock.yaml /src/pnpm-workspace.yaml /src/tsconfig.base.json /opt/agentrun/
+COPY --from=build --chown=root:root /src/scripts /opt/agentrun/scripts
+COPY --from=build --chown=root:root /src/packages /opt/agentrun/packages
+COPY --from=computerd --chown=root:root /src/packages/computer/dist/ /opt/agentrun/packages/computer/dist/
+COPY --from=phoned --chown=root:root /src/packages/computer/dist/phoned.jar /opt/agentrun/packages/computer/dist/phoned.jar
+COPY --from=build --chown=root:root /opt/harnesses /opt/harnesses
 # The build fails if any of it is left anywhere in the tree, a nested copy included, or if the Codex CLI the tree holds
 # is not the build its adapter is pinned to.
 RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
@@ -244,15 +361,8 @@ RUN [ "$(node --version)" = v24.22.3 ] && [ "$(command -v node)" = /usr/local/bi
 # its real path, so a link to it runs the same server CLI.
 RUN ln -s /opt/agentrun/packages/serve/launcher/agentrun-serve /usr/local/bin/agentrun-serve \
  && [ "$(command -v agentrun-serve)" = /usr/local/bin/agentrun-serve ]
-# The phone provider's adb on PATH, on amd64 (the adb stage); the arm64 image has none.
-COPY --from=adb /opt/adb/ /usr/local/bin/
-RUN [ "$(dpkg --print-architecture)" != amd64 ] || [ "$(command -v adb)" = /usr/local/bin/adb ]
-# The Docker client on PATH (the docker stage), the one docker in the image.
-COPY --from=docker /opt/docker/docker /usr/local/bin/docker
-RUN [ "$(command -v docker)" = /usr/local/bin/docker ] && docker --version | grep -qF 'Docker version 29.10.1, '
-# The recorder's ffmpeg on PATH, with its licence files (the ffmpeg stage). The build fails unless the recorder, run on it,
-# turns PNG frames and then JPEG frames into H.264 files (docker/ffmpeg-check.mjs).
-COPY --from=ffmpeg /opt/ffmpeg/ /usr/local/
+# The build fails unless the recorder, run on the ffmpeg above, turns PNG frames and then JPEG frames into H.264 files
+# (docker/ffmpeg-check.mjs).
 RUN [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && node /opt/agentrun/packages/serve/docker/ffmpeg-check.mjs
 WORKDIR /opt/agentrun
 USER node

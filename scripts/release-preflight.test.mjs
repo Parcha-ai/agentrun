@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, readdirSync } from 'node:fs';
 import { npmTree } from './pnpm-lock.mjs';
 import { fold } from './changes.mjs';
-import { checkManifest, launcherPins, checkNotice, checkPublished, noticeAppendices, checkReleaseAudit, checkReleaseDispatch, checkReleaseTree, heldPackages, listedPackages, ownVersionPackages, releaseLayers, releasePackages, releasePackageNames, releasePreflight } from './release-preflight.mjs';
+import { checkManifest, launcherPins, checkNotice, checkPublished, noticeAppendices, checkReleaseAudit, checkReleaseDispatch, checkReleaseTree, heldPackages, listedPackages, ownVersionPackages, releasePackages, releasePackageNames, releasePreflight } from './release-preflight.mjs';
 
 const exec = promisify(execFile);
 const version = '0.1.0-beta.1';
@@ -222,6 +222,17 @@ test('a high advisory blocks publication, with no exception to admit it: missing
   await assert.rejects(checkReleaseAudit(root, counts, before), /npm audit counts high or critical advisories it does not list/);
 }));
 
+test('with report (AGENTRUN_AUDIT=report) an advisory no exception accepts is answered, not thrown; a missing or mismatched report still stops publication', () => fixture(async root => {
+  const entry = { severity: 'critical', nodes: ['node_modules/brace-expansion'], via: [{ url: 'https://github.com/advisories/GHSA-qhr7-859c-m2p7', severity: 'critical' }] };
+  const counts = { info: 0, low: 0, moderate: 0, high: 0, critical: 1, total: 1 };
+  const report = { report: true };
+  await assert.rejects(checkReleaseAudit(root, counts, Date.now(), {}, report), /.release\/npm-audit.json is missing/);
+  await putJson(join(root, '.release/npm-audit.json'), { vulnerabilities: { 'brace-expansion': entry }, metadata: { vulnerabilities: counts } });
+  await assert.rejects(checkReleaseAudit(root, { ...counts, critical: 2, total: 2 }, Date.now(), {}, report), /differs from the verification receipt/);
+  assert.deepEqual(await checkReleaseAudit(root, counts, Date.now(), {}, report), { accepted: [], blocking: [{ package: 'brace-expansion', severity: 'critical' }] });
+  await assert.rejects(checkReleaseAudit(root, counts, Date.now()), /Critical dependency advisories block publication/, 'without report it blocks');
+}));
+
 test("publication reads the consumer's installed versions from the receipt for a requiredBy exception", () => fixture(async root => {
   const crossSpawn = { severity: 'critical', isDirect: false, effects: ['@earendil-works/pi-mcp'], nodes: ['node_modules/cross-spawn'],
     via: [{ url: 'https://github.com/advisories/GHSA-ghv9-86vm-4v8m', severity: 'critical' }] };
@@ -332,9 +343,6 @@ test('eve follows its publication hold and requires matching client and DSL pack
     assert.throws(() => checkManifest({ ...candidate, dependencies: { ...candidate.dependencies, [dependency]: '^0.1.0' } },
       'eve', candidate.version, candidate.license), /exact release version/);
   }
-  const layers = releaseLayers([...new Set([...releasePackages, 'eve'])]);
-  const layerOf = name => layers.findIndex(layer => layer.includes(name));
-  assert.ok(layerOf('eve') > layerOf('client') && layerOf('eve') > layerOf('dsl'));
 });
 
 test('a workspace package that is neither private nor in the release map fails the preflight; a private one does not', () => fixture(async root => {
@@ -347,13 +355,13 @@ test('a workspace package that is neither private nor in the release map fails t
   assert.deepEqual(repoPackages().filter(name => repoManifest(name).private !== true || listedPackages.includes(name)), [...listedPackages].sort(), 'the repository lists every package it may publish; a private one outside the map (computer-bench) is never published');
 }));
 
-// The workflow's publish step, up to its loop: run in a directory whose scripts/release-preflight.mjs is the one given.
+// The workflow's publish step, up to its checks: run in a directory whose scripts/release-preflight.mjs is the one given.
 const publishStep = () => {
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
-  const start = workflow.indexOf('set -euo pipefail', workflow.indexOf('Publish exact verified archives in dependency order'));
-  const end = workflow.indexOf('while read -r layer; do');
-  assert.ok(start > 0 && end > start, 'the publish step reads its packages and layers into variables before looping');
-  return `${workflow.slice(start, end)}echo "would publish: $packages"\necho "$layers" | sed 's/^/layer: /'\n`;
+  const start = workflow.indexOf('set -euo pipefail', workflow.indexOf('Publish the release packages'));
+  const end = workflow.indexOf('stop_check() {', start);
+  assert.ok(start > 0 && end > start, 'the publish step reads its packages into a variable before checking them');
+  return `${workflow.slice(start, end)}echo "would publish: $packages"\n`;
 };
 const runPublishStep = async (preflightModule) => {
   const run = cwd => exec('bash', ['-c', publishStep()], { cwd, env: { ...process.env, RELEASE_TAG: `v${version}` } }).then(out => ({ status: 0, ...out }), error => ({ status: error.code, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
@@ -369,14 +377,12 @@ const runPublishStep = async (preflightModule) => {
 test('the release workflow reads the publish set into a variable, so a failed read fails the step instead of publishing nothing', async () => {
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
   assert.match(workflow, /packages="\$\(node --input-type=module -e "import \{ releasePackages \} from '\.\/scripts\/release-preflight\.mjs'; console\.log\(releasePackages\.join\(' '\)\)"\)"\n\s+\[ -n "\$packages" \] \|\| \{ echo 'empty publish set' >&2; exit 1; \}\n/);
-  assert.match(workflow, /layers="\$\(node --input-type=module -e "import \{ releaseLayers \} from[^\n]*"\$packages"\)"\n\s+\[ -n "\$layers" \] \|\| \{ echo 'empty layer set' >&2; exit 1; \}\n\s+while read -r layer; do/);
   assert.doesNotMatch(workflow, /for package in \$\(/, 'errexit does not apply to a command substitution in a for-list');
   for (const name of listedPackages) assert.doesNotMatch(workflow, new RegExp(`for package in [^\\n]*\\b${name}\\b`), `${name} is not hard-coded in the publish loop`);
   // Run for real: the repository's own module prints the publish set; a module that throws, or prints nothing, stops the step before the loop.
   const ok = await runPublishStep(null);
   assert.equal(ok.status, 0, ok.stderr);
   assert.match(ok.stdout, new RegExp(`would publish: ${releasePackages.join(' ')}\\n`));
-  assert.deepEqual(ok.stdout.split('\n').filter(line => line.startsWith('layer: ')).map(line => line.slice('layer: '.length).split(' ')), releaseLayers(releasePackages), 'the step publishes the layers releaseLayers gives');
   const thrown = await runPublishStep("throw new Error('the import failed');\n");
   assert.notEqual(thrown.status, 0, 'an import that throws fails the step');
   assert.doesNotMatch(thrown.stdout, /would publish/);
@@ -384,28 +390,6 @@ test('the release workflow reads the publish set into a variable, so a failed re
   assert.notEqual(empty.status, 0, 'an empty publish set fails the step');
   assert.match(empty.stderr, /empty publish set/);
   assert.doesNotMatch(empty.stdout, /would publish/);
-});
-
-test('the publish set goes out in dependency layers: every package after the packages of the set it depends on, and a cycle is refused', async () => {
-  const layers = releaseLayers(releasePackages);
-  assert.deepEqual(layers.flat().sort(), [...releasePackages].sort(), 'every package is in exactly one layer');
-  const layerOf = Object.fromEntries(layers.flatMap((layer, index) => layer.map(directory => [directory, index])));
-  const byName = Object.fromEntries(Object.entries(releasePackageNames).map(([directory, name]) => [name, directory]));
-  for (const directory of releasePackages) {
-    const manifest = JSON.parse(readFileSync(new URL(`../packages/${directory}/package.json`, import.meta.url), 'utf8'));
-    for (const name of Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies, ...manifest.optionalDependencies })) {
-      if (byName[name] && releasePackages.includes(byName[name])) assert.ok(layerOf[byName[name]] < layerOf[directory], `${directory} is published after ${byName[name]}`);
-    }
-  }
-  assert.ok(layers.length < releasePackages.length, 'packages that do not depend on each other share a layer');
-  const root = await mkdtemp(join(tmpdir(), 'agentrun-layers-'));
-  try {
-    for (const [directory, depends] of [['a', '@x/b'], ['b', '@x/a']]) {
-      await mkdir(join(root, 'packages', directory), { recursive: true });
-      await writeFile(join(root, 'packages', directory, 'package.json'), JSON.stringify({ name: `@x/${directory}`, dependencies: { [depends]: '1.0.0' } }));
-    }
-    assert.throws(() => releaseLayers(['a', 'b'], root), /in a cycle: a -> b -> a/);
-  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('the held and published sets come from the tree being checked, not from the checkout the script runs in', () => fixture(async root => {
@@ -424,7 +408,6 @@ test('a package on its own version line is checked, named and published at its o
   const plan = await preflight(root);
   const order = plan.packages.map(pkg => pkg.directory);
   assert.ok(order.indexOf('agentrun') > order.indexOf('serve'), 'npx cannot install the command before the server it depends on is published');
-  assert.ok(releaseLayers(releasePackages).findIndex(layer => layer.includes('agentrun')) > releaseLayers(releasePackages).findIndex(layer => layer.includes('serve')), 'a layer after the server\'s');
   const entry = plan.packages.find(pkg => pkg.directory === 'agentrun');
   assert.deepEqual([entry.name, entry.version, entry.filename], ['@parcha/agentrun', '0.3.0', 'parcha-agentrun-0.3.0.tgz']);
   await putJson(join(root, 'packages', 'agentrun', 'package.json'), { ...manifest('agentrun'), version: '0.3.1-beta.1' });
@@ -499,7 +482,7 @@ test('the browser package is published: listed, not held, a release manifest at 
   assert.ok(plan.indexOf('@parcha/pi-browser') > plan.indexOf('@parcha/agentrun-jev'), 'in the plan, after the packages before it in the map');
 }));
 
-test('the computer package is published: listed, not held, a release manifest at the workspace version, in the first layer, and in the plan after decisions', () => fixture(async root => {
+test('the computer package is published: listed, not held, a release manifest at the workspace version, pinning no release package, and in the plan after decisions', () => fixture(async root => {
   // agentrun-serve uses it at build time only: a devDependency, imported with `import type`, so its published archive
   // needs nothing of it. Published now so a later runtime import, moved to serve's dependencies, installs it from the registry.
   assert.ok(releasePackages.includes('computer') && !heldPackages.includes('computer'), 'published from this checkout');
@@ -507,23 +490,21 @@ test('the computer package is published: listed, not held, a release manifest at
   const workspace = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const computer = repoManifest('computer');
   checkManifest(computer, 'computer', workspace.version, workspace.license);
-  // It depends on no package of the release, so it is published in the first layer, beside dsl.
+  // It depends on no package of the release.
   assert.deepEqual(Object.keys({ ...computer.dependencies, ...computer.peerDependencies, ...computer.optionalDependencies }).filter(name => name.startsWith('@parcha/')), []);
-  assert.ok(releaseLayers(releasePackages)[0].includes('computer'), 'in the first layer');
   const plan = (await preflight(root)).packages.map(pkg => pkg.directory);
   assert.ok(plan.indexOf('decisions') >= 0 && plan.indexOf('computer') > plan.indexOf('decisions'), 'in the plan, after decisions, the package before it in the map');
 }));
 
-test('the import package is published: listed, not held, a release manifest at the workspace version, in the first layer, and in the plan before serve', () => fixture(async root => {
+test('the import package is published: listed, not held, a release manifest at the workspace version, pinning no release package, and in the plan before serve', () => fixture(async root => {
   // agentrun-serve reads a home's coding-agent sessions with it at runtime, so it is published with serve, before it.
   assert.ok(releasePackages.includes('import') && !heldPackages.includes('import'), 'published from this checkout');
   const workspace = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const sessions = repoManifest('import');
   checkManifest(sessions, 'import', workspace.version, workspace.license);
   assert.equal(repoManifest('serve').dependencies?.['@parcha/agentrun-import'], workspace.version, 'serve depends on it at the release version');
-  // It depends on no package of the release, so it is published in the first layer, beside dsl.
+  // It depends on no package of the release.
   assert.deepEqual(Object.keys({ ...sessions.dependencies, ...sessions.peerDependencies, ...sessions.optionalDependencies }).filter(name => name.startsWith('@parcha/')), []);
-  assert.ok(releaseLayers(releasePackages)[0].includes('import'), 'in the first layer');
   const plan = (await preflight(root)).packages.map(pkg => pkg.directory);
   assert.ok(plan.indexOf('import') > plan.indexOf('pi-browser') && plan.indexOf('import') < plan.indexOf('serve'), 'in the plan, after pi-browser and before serve');
 }));
@@ -604,15 +585,19 @@ test('a tag that carries no fragment needs a clean tree, as before', () => tagge
 }));
 
 test('the release workflow folds what its tag carries after the daemon is built from the tagged tree, before it packs anything, and the preflight checks it after', () => {
+  // The build, the fold and the checks are .github/actions/release-archives, run by the verify job or by the merge queue's run.
+  const archives = readFileSync(new URL('../.github/actions/release-archives/action.yml', import.meta.url), 'utf8');
+  const inArchives = text => { const index = archives.indexOf(text); assert.ok(index > 0, `the archives action runs ${text}`); return index; };
+  const foldStep = inArchives('run: node scripts/changes.mjs --fold "${RELEASE_VERSION#v}"');
+  // The daemon is built from the tree as tagged, before the fold edits it.
+  assert.ok(inArchives('run: pnpm --filter @parcha/agentrun-computer run build:daemon') < foldStep, 'after the daemon is built');
+  assert.ok(foldStep < inArchives('run: pnpm run export:source'), 'before the source is exported');
+  assert.ok(foldStep < inArchives('run: pnpm run verify:packages --console'), 'before the archives are packed and verified');
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
   const at = text => { const index = workflow.indexOf(text); assert.ok(index > 0, `release.yml runs ${text}`); return index; };
-  const foldStep = at('run: node scripts/changes.mjs --fold "${RELEASE_TAG#v}"');
-  assert.ok(at('run: node scripts/release-ci-gate.mjs') < foldStep, 'after the tagged commit is known to have passed CI');
-  // Go writes a modified tree into a binary's build info (vcs.modified, a "+dirty" version): the daemon is built before the fold.
-  assert.ok(at('- run: pnpm --filter @parcha/agentrun-computer run build:daemon') < foldStep, 'after the daemon is built');
-  assert.ok(foldStep < at('- run: pnpm run export:source'), 'before the source is exported');
-  assert.ok(foldStep < at('- run: pnpm run verify:packages --console'), 'before the archives are packed and verified');
-  assert.ok(at('- run: pnpm run verify:packages --console') < at('- run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"'), 'the preflight reads the folded tree');
+  const built = at('uses: ./.github/actions/release-archives');
+  assert.ok(at('run: node scripts/release-ci-gate.mjs') < built, 'after the tagged commit is known to have passed CI');
+  assert.ok(built < at('- run: node scripts/release-preflight.mjs --tag "$RELEASE_TAG"'), 'the preflight reads the folded tree, and repacks this build');
 });
 
 test("a release is refused while a published package's own changelog still has entries under Unreleased; a held package's may keep them", () => fixture(async root => {

@@ -27,6 +27,7 @@ import { type Claim, ClaimRefused, type Command, type Journal, type Loop, type L
 import { FrameTooLarge } from "./run-channel.js";
 import { isFenced, type RunnerStore } from "./store-port.js";
 import { FINAL_STATES, type Fenced, RunFinal, type RunPatch, type RunState } from "../store/store.js";
+import type { CensusTally, CensusWatch } from "../run-census.js";
 import { Unanswered } from "../store/postgres/connection.js";
 import { clearWaitEnded } from "../browser-wait-ended.js";
 import { clearBrowserHeld } from "../browser-hold.js";
@@ -35,6 +36,7 @@ import { cutDeep, heldRedactor, mustSeed, processSecretRedactor, type Redact } f
 import { type LiveTickerOptions, withLiveTicker } from "./live-ticker.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { flushTraces, genAiTracing } from "../otel/tracer.js";
+import { type StepFields, stepNow, stepSpan } from "../step-marks.js";
 
 /** Tries of the re-read after a claim or release commit was answered Unanswered (the commit may have landed). */
 const UNKNOWN_READS = 5;
@@ -120,6 +122,13 @@ class EndNotWithdrawn extends Error {
   }
 }
 
+/** What a census line says of why a count failed: the error's code or name, never its message, which may name a file of
+ *  the run's. */
+const causeOf = (error: unknown): string => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : error instanceof Error ? error.name : "unknown";
+};
+
 /** The first wait after a stopped end that withdraws a call is refused; each later one doubles (RunnerOptions). */
 export const END_RETRY_BACKOFF_MS = 5_000;
 /** The command rows a row that cannot be delivered yet does not hold back (runner.ts deliver), beside a stop and a cancel:
@@ -199,8 +208,11 @@ export interface RunnerOptions {
    *  (run-census.ts; RunPatch.census): made just before each final patch this runner writes, while the run's launch
    *  still holds them, and undefined for a run that holds none. One not made within censusMs, or that fails, is left
    *  out, said as an error event (step "census", the run's id and why): the end then writes the marker "unscanned", and
-   *  the run's files are withheld from a cut read after it. Absent: no census (every such end writes the marker). */
-  census?: (runId: string) => Promise<RunPatch["census"] | undefined>;
+   *  the run's files are withheld from a cut read after it. Absent: no census (every such end writes the marker).
+   *  `watch` (run-census.ts CensusWatch) is filled as it goes: its tally (each census line's counts), the recoverable
+   *  marker the end writes in place of the bare one when none comes in time, and `retry`, which the runner runs once in
+   *  the background after that end (censusRetry). */
+  census?: (runId: string, watch: CensusWatch) => Promise<RunPatch["census"] | undefined>;
   /** The most a run's end waits for its census. Default CENSUS_MS. */
   censusMs?: number;
   /** A refused stopped end that withdraws a call (endRefused): the first wait, its cap, and the tries at the cap before
@@ -276,7 +288,19 @@ export type RunnerEvent =
    *  and the run's files are withheld from a cut read after it. `cause`: the error's code or name, or "timeout". Said
    *  beside the error event (step "census"), as its metric line (runner-metrics.ts): a runner whose every end fails it
    *  withholds every run's files. */
-  | { type: "census-failed"; runId: string; cause: string }
+  | { type: "census-failed"; runId: string; cause: string; ms: number; files: number; bytes: number }
+  /** A census made: at a run's end, or (`retry`) by the one retry after an end that made none, written in the marker's
+   *  place. `ms` its time, `files` and `bytes` what it read, `capped` when a cap cut the walk short (run-census.ts
+   *  CensusTally). */
+  | { type: "census"; runId: string; ms: number; files: number; bytes: number; capped: boolean; retry?: true }
+  /** The one retry after an end that made no census made none either, or could not write it (`cause`: "timeout", an
+   *  error's code or name, or "moved": the launch's census is no longer the marker it was made for). The run's files stay
+   *  withheld until an operator's `agentrun-serve recensus` or a continued run's next end counts them. */
+  | { type: "census-retry-failed"; runId: string; cause: string; ms: number; files: number; bytes: number }
+  /** One of a run's step marks (step-marks.ts) the runner itself says: `runner.wake`, it heard the run queued in this
+   *  process; `runner.claim`, its claim of the run answered (`ms` from its poll's start); `runner.claim.reads`, the
+   *  reads between the claim and the run's loop start. Said as its line (runner-metrics.ts metricLine). */
+  | { type: "step"; runId: string; step: string; ms: number; at: number; fields?: StepFields }
   | { type: "error"; runId?: string; step: string; message: string };
 
 /** Why a runner handed a run back, still running, for another claim: `drain`, its close stopped the run's loop after the
@@ -439,6 +463,8 @@ export function startRunner(options: RunnerOptions): Runner {
       // A listener's throw is its own.
     }
   };
+  /** Run `runId`'s step `step`, begun at `startedAt` (stepNow()) and ended now (step-marks.ts). */
+  const stepped = (runId: string, step: string, startedAt: number, fields?: StepFields) => emit({ type: "step", runId, step, ...stepSpan(startedAt), ...(fields ? { fields } : {}) });
   /** Each run's start line in flight, so its end line (announceEnd) never comes before it. */
   const startLines = new Map<string, Promise<void>>();
   /** A run's start, said once: only its first claim (from queued) says it, so a claim taken over after a lost one, or a
@@ -497,28 +523,79 @@ export function startRunner(options: RunnerOptions): Runner {
    *  never its message, which may name a file of the run's. */
   const censusFor = async (runId: string): Promise<Pick<RunPatch, "census">> => {
     if (!census) return {};
+    const watch: CensusWatch = { files: 0, bytes: 0, capped: false };
+    const began = performance.now();
+    const counting = census(runId, watch);
+    const { made, cause } = await within(counting, censusMs);
+    const ms = Math.round(performance.now() - began);
+    if (made && !watch.refused) {
+      emit({ type: "census", runId, ms, files: watch.files, bytes: watch.bytes, capped: watch.capped });
+      return { census: made };
+    }
+    // No count could be made (run-census.ts countBase): an earlier end left the bare marker, or a marker of values this
+    // launch doesn't hold. The end writes the marker it answered (or the bare one), and no retry can do better.
+    const why = watch.refused !== undefined ? `no census can be made (${watch.refused})` : cause === "timeout" ? `none within ${censusMs} ms` : cause !== undefined ? `it failed (${cause})` : undefined;
+    if (why === undefined) return {};
+    emit({ type: "error", runId, step: "census", message: `${why}: the end writes "unscanned", and the run's files are withheld from a cut read after it` });
+    emit({ type: "census-failed", runId, cause: watch.refused ?? cause ?? "unknown", ms, files: watch.files, bytes: watch.bytes });
+    if (watch.refused !== undefined) return made ? { census: made } : {};
+    if (!watch.marker) return {};
+    if (cause === "timeout") censusRetry(runId, watch.marker, () => counting, watch);
+    else if (watch.retry) {
+      const tally: CensusTally = { files: 0, bytes: 0, capped: false };
+      const again = watch.retry;
+      censusRetry(runId, watch.marker, () => again(tally), tally);
+    }
+    return { census: watch.marker };
+  };
+
+  /** `counting`'s answer within `ms`, or none: `cause` "timeout" past it, or the error's code or name when it fails (never
+   *  its message, which may name a file of the run's). The count itself is left to go on. */
+  const within = async <T>(counting: Promise<T>, ms: number): Promise<{ made?: T; cause?: string }> => {
     let stop = () => {};
-    let why: string | undefined;
-    let cause = "timeout";
-    const late = new Promise<undefined>((resolve) => {
-      const timer = setTimeout(() => {
-        why = `none within ${censusMs} ms`;
-        resolve(undefined);
-      }, censusMs);
+    const late = new Promise<{ cause: string }>((resolve) => {
+      const timer = setTimeout(() => resolve({ cause: "timeout" }), ms);
       stop = () => clearTimeout(timer);
     });
-    const failed = (error: unknown): undefined => {
-      const code = (error as { code?: unknown } | null)?.code;
-      cause = typeof code === "string" ? code : error instanceof Error ? error.name : "unknown";
-      why = `it failed (${cause})`;
-      return undefined;
-    };
-    const made = await Promise.race([census(runId).catch(failed), late]).finally(() => stop());
-    if (!made && why !== undefined) {
-      emit({ type: "error", runId, step: "census", message: `${why}: the end writes "unscanned", and the run's files are withheld from a cut read after it` });
-      emit({ type: "census-failed", runId, cause });
-    }
-    return made ? { census: made } : {};
+    return Promise.race([counting.then((made) => ({ made }), (error: unknown) => ({ cause: causeOf(error) })), late]).finally(() => stop());
+  };
+
+  /** The runs whose one census retry is under way: never two for a run. */
+  const censusRetries = new Set<string>();
+
+  /**
+   * The one retry after run `runId`'s end wrote `marker` (run-census.ts CensusMarker) with no census, in the background,
+   * with its own censusMs. `count`: the end's count still going when it ran out of time (no second walk over the same
+   * files), else the same count again when the end's failed; `tally` fills as it reads. Its census is written in the
+   * marker's place (store.runs.recensus) only while the launch still holds that marker and no sealed secrets: until the
+   * end lands (the launch still holds `marker.sealed`) it tries again every 200 ms within its time; a message that seals
+   * secrets again, or any later census, leaves it nothing to write. Said as a census line (`retry`), or as
+   * census-retry-failed. The values it counts with are in this process alone, opened before the end erased them.
+   */
+  const censusRetry = (runId: string, marker: NonNullable<RunPatch["census"]>, count: () => Promise<RunPatch["census"] | undefined>, tally: CensusTally): void => {
+    if (!store.runs.recensus || censusRetries.has(runId) || closed || killed) return;
+    const recensus = store.runs.recensus;
+    censusRetries.add(runId);
+    const began = performance.now();
+    const deadline = began + censusMs;
+    const failed = (cause: string) => emit({ type: "census-retry-failed", runId, cause, ms: Math.round(performance.now() - began), files: tally.files, bytes: tally.bytes });
+    void (async () => {
+      const { made, cause } = await within(count(), censusMs);
+      if (!made) return failed(cause ?? "empty");
+      for (;;) {
+        if (closed || killed) return failed("closed");
+        const wrote = await recensus(runId, made.json, marker);
+        if (wrote === "written") {
+          emit({ type: "census", runId, ms: Math.round(performance.now() - began), files: tally.files, bytes: tally.bytes, capped: tally.capped, retry: true });
+          return;
+        }
+        if (wrote === "moved") return failed("moved");
+        if (performance.now() + 200 > deadline) return failed("timeout");
+        await new Promise((resolve) => setTimeout(resolve, 200).unref());
+      }
+    })()
+      .catch((error: unknown) => failed(causeOf(error)))
+      .finally(() => censusRetries.delete(runId));
   };
 
   /** The run's journal with this runner's fence on its one write: after the claim is lost, commit throws ClaimLost. A
@@ -1358,6 +1435,8 @@ export function startRunner(options: RunnerOptions): Runner {
   const claimMore = async () => {
     if (polling || closed || killed) return;
     polling = true;
+    // Each claimed run's `runner.claim` step runs from here: the gate's read, then the claim's.
+    const polledAt = stepNow();
     try {
       const free = loops - runs.size - replaced.size;
       if (free <= 0) return;
@@ -1379,6 +1458,8 @@ export function startRunner(options: RunnerOptions): Runner {
         if (error instanceof Unanswered) await giveBackUnknown([]);
         throw error;
       }
+      for (const claim of claims) stepped(claim.runId, "runner.claim", polledAt, { from: claim.from, epoch: claim.epoch });
+      const claimedAt = stepNow();
       // Asked again, fresh, before any loop starts on what this poll claimed: a run claimed as the gate's answer changed is
       // given back untouched (released at its epoch, as a closing runner gives back a batch), for a runner that can serve it.
       if (claims.length > 0 && !(await gateOpen(true))) {
@@ -1452,6 +1533,7 @@ export function startRunner(options: RunnerOptions): Runner {
           await release(claim, {}).then(() => emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "give_back" }), () => {});
           continue;
         }
+        stepped(claim.runId, "runner.claim.reads", claimedAt);
         try {
           // An earlier hold of the run still settling (a lost claim's loop, or an end that landed before a reopen) keeps its
           // place until it settles, and this claim's loop starts only then: its process's cleanup of the run's folders
@@ -1623,7 +1705,10 @@ export function startRunner(options: RunnerOptions): Runner {
   // now, not at the next poll. A delivery already in flight marks the run, and one more delivery follows its end, so a row
   // written mid-delivery is never left to the next poll.
   unwatchCommands = store.watchCommands(({ runId, what }) => {
-    if (what === "queued") return claimNow();
+    if (what === "queued") {
+      stepped(runId, "runner.wake", stepNow());
+      return claimNow();
+    }
     if (what !== "written" || !delivering()) return;
     const held = runs.get(runId);
     if (held === undefined) return;

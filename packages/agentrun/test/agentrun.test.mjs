@@ -876,8 +876,10 @@ test("the setup skill asks every choice with the host's question tool, recommend
   assert.ok(skill.split(/^## /m)[1].startsWith("How to ask\n"), "How to ask is the first section, before anything that could read as 'just tell them'");
   const how = skillSection(skill, "How to ask");
   for (const tool of ["`AskUserQuestion`", "`request_user_input`", "`AskQuestion`", "`question`"]) assert.ok(how.includes(tool), tool);
-  assert.match(how, /Call the tool; don't write the choices as chat text when the tool is available\./);
-  assert.match(how, /Reply with a number\." Then stop\./, "a host with no tool gets a numbered fallback that stops the turn");
+  assert.match(how, /If you end the turn while a choice is unanswered, your final reply must contain\s+the question and every option/);
+  assert.match(how, /This applies even if the options already appeared in a tool or progress update/);
+  assert.match(how, /Return the complete question and all options as your final answer and finish the turn/);
+  assert.match(how, /Reply with a number\."\s+Then stop\./, "a host with no tool gets a numbered fallback that stops the turn");
   assert.match(how, /Never answer a question for the person, and never pass a flag that answers one\./);
   assert.doesNotMatch(skill, /\bbatch/i, "nothing tells the model to batch its questions into one message");
   const questions = setupQuestions(skill);
@@ -893,6 +895,20 @@ test("the setup skill asks every choice with the host's question tool, recommend
   }
   const options = Object.fromEntries(questions.map((q) => [q.header, q.options]));
   assert.deepEqual(options["Run where"], ["AgentRun Cloud", "Deploy locally", "Self host"]);
+  const codexExample = how.match(/^```json\n([\s\S]*?)\n```$/m);
+  assert.ok(codexExample, "Codex has a concrete question tool payload");
+  const { questions: codexQuestions } = JSON.parse(codexExample[1]);
+  assert.equal(codexQuestions.length, 1);
+  const [codex] = codexQuestions;
+  assert.equal(codex.title, questions[0].question);
+  assert.deepEqual(codex.options.map((option) => option.split(" — ")[0].replace(/ \(Recommended\)$/, "")), options["Run where"]);
+  assert.match(codex.options[0], /\(Recommended\) — /);
+  const where = skillSection(skill, "2. Choose where it runs");
+  const fallbackExample = where.match(/^```markdown\n([\s\S]*?)\n```$/m);
+  assert.ok(fallbackExample, "the destination has a concrete numbered fallback");
+  const fallbackChoices = [...fallbackExample[1].matchAll(/^(\d+)\. \*\*([^*]+)\*\*/gm)];
+  assert.deepEqual(fallbackChoices.map((choice) => Number(choice[1])), [1, 2, 3]);
+  assert.deepEqual(fallbackChoices.map((choice) => choice[2]), codex.options.map((option) => option.split(" — ")[0]));
   assert.deepEqual(options["Cloud agent"], ["Deploy an existing agent", "Create a new agent"]);
   assert.deepEqual(options.Scan, ["Check", "I'll tell you", "No, start fresh"]);
   assert.deepEqual(options.Host, ["My always-on machine", "Other providers"]);
@@ -941,13 +957,18 @@ test("the setup skill confirms Cloud funding for the selected workspace before d
   const loginAt = setup.indexOf('`~/.agentrun/bin/agentrun login --to "$BASE"`');
   assert.ok(loginAt > 0, "Cloud setup includes device authorization");
   const beforeLogin = setup.slice(0, loginAt);
-  assert.match(beforeLogin, /sign in and select the workspace.*funded or has no available credit.*Partner credits/);
+  assert.match(beforeLogin, /Draft a new agent as soon as you know its task.*before uploading or creating an agent/);
+  assert.match(beforeLogin, /sign in.*Reuse the Console's selected workspace.*funded or has no available credit.*Partner credits/);
   assert.match(beforeLogin, /until the Console confirms the funding or credit claim and shows available credit/);
   assert.match(beforeLogin, /use the question tool to confirm completion and wait for the answer/);
   assert.match(beforeLogin, /Do not generate a device code while the person is signing in, claiming credits or adding funds/);
   assert.match(beforeLogin, /Do not require every offer or a new payment when the workspace already has funding and available credit/);
-  assert.match(beforeLogin, /Require that workspace to match the one whose funding was confirmed; resolve a mismatch before preparing or uploading the agent/);
-  assert.match(setup.slice(loginAt), /approve it for the same funded workspace/);
+  assert.match(beforeLogin, /Check the saved login with `~\/\.agentrun\/bin\/agentrun api GET \/caller --base-url "\$BASE"`/);
+  assert.match(beforeLogin, /authenticated response's `workspace\.id` and `workspace\.name`/);
+  assert.doesNotMatch(setup, /source_deployment/, "deployment capabilities do not authenticate the caller");
+  assert.match(setup.slice(loginAt), /approve it for the funded workspace\. Then repeat the authenticated caller check/);
+  assert.match(setup.slice(loginAt), /Use the returned workspace as the destination\. Skip a separate confirmation when it matches their choice\. Resolve a mismatch before uploading or creating anything/);
+  assert.match(setup.slice(loginAt), /If the server does not serve `\/caller` or the workspace cannot be verified, open that server's Console/);
 });
 test("the setup skill's new Cloud agent commands discover choices, create once and read back the reviewed definition", (t) => {
   const cloud = skillSection(setupSkill(), "3. Start it where they chose").split(/^### /m).find((part) => part.startsWith("AgentRun Cloud\n"));

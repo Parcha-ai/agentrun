@@ -1201,6 +1201,12 @@ export interface Runs {
    *  written only while the run's epoch is still `epoch` and its lease has not run out, else nothing (false: the claim
    *  was lost or lapsed). StoreLaunchMissing when the run has no launch. */
   reseedLearning(runId: string, learning: unknown, epoch: number): Promise<boolean>;
+  /** Writes `census` as run `runId`'s launch census in the place of a marker an end wrote (run-census.ts CensusMarker),
+   *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
+   *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
+   *  marker has not landed yet); "moved" otherwise (a message sealed secrets again, a later end or another count wrote
+   *  the census, the run is gone): a count made for one marker never replaces another census. */
+  recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
    *  that member alone: what a runner reads for a whole batch of claims before any loop starts on them. A run that is no
@@ -1241,8 +1247,10 @@ export interface Runs {
    *  `scope` selects, before the limit, the runs the Agent Factory shows, never an imported one: `active`, every
    *  execution still going (a resumable agentic stop and a built-in learning run included); `review`, unarchived ended
    *  escalations and failures. `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
-   *  only the runs in it (Runs.workspace: the run's own, else its agent's). */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review"; before?: { startedAt: number; id: string }; workspace?: string }): Promise<RunRow[]>;
+   *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
+   *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
+   *  caller's and none's. */
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review"; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
@@ -2166,6 +2174,12 @@ export interface Store {
   /** Reads the store's schema version and its runner floor now, without a lock or a write: a runner reads it at each
    *  renewal (runner/main.ts), and stops once the floor is above the version its build knows. */
   schemaState?(): Promise<StoreSchemaState>;
+  /** The reads the server's readiness check makes (GET /v2/health: host.ts healthOf), on a connection the store keeps for
+   *  them alone: on Postgres a pool of one beside the store's pool (as a renew's lease connection is), so requests holding
+   *  every client of the pool never make a busy server read as not ready. Absent on SQLite, where every call takes its
+   *  turn on the one connection's queue, as these reads always have, and there is no pool to fill; and on a runner's
+   *  store. The server reads the store itself when it is absent. */
+  readonly readiness?: Pick<Store, "agents" | "runners">;
   /** Calls `hint` when the store may have changed under another process's write, so a reader of schemaState reads again
    *  at once rather than at its next timer (runner/main.ts watchFloor). A hint only, which may come for any write, its own
    *  too: SQLite's, from its file. None on Postgres, whose runner reads at each renewal. Answers the unsubscribe. */
